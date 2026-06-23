@@ -1,3 +1,4 @@
+use crate::compiler::CodeUnit;
 use serde::Deserialize;
 use serde_json::Value;
 use std::error::Error;
@@ -12,6 +13,14 @@ pub struct PyInstruction {
     pub argval: Value,
     pub argrepr: String,
     pub offset: usize,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExtractedCodeUnit {
+    name: String,
+    arg_count: usize,
+    varnames: Vec<String>,
+    instructions: Vec<PyInstruction>,
 }
 
 const EXTRACT_SCRIPT: &str = r#"
@@ -31,22 +40,40 @@ path = pathlib.Path(sys.argv[1])
 source = path.read_text(encoding='utf-8')
 code = compile(source, str(path), 'exec')
 
-instructions = []
-for instruction in dis.get_instructions(code):
-    instructions.append(
-        {
-            "opname": instruction.opname,
-            "arg": instruction.arg,
-            "argval": normalize(instruction.argval),
-            "argrepr": instruction.argrepr or "",
-            "offset": instruction.offset,
-        }
-    )
+def convert_instruction(instruction):
+    return {
+        "opname": instruction.opname,
+        "arg": instruction.arg,
+        "argval": normalize(instruction.argval),
+        "argrepr": instruction.argrepr or "",
+        "offset": instruction.offset,
+    }
 
-print(json.dumps(instructions, separators=(",", ":")))
+
+def convert_code(code_obj):
+    units = [
+        {
+            "name": code_obj.co_name,
+            "arg_count": code_obj.co_argcount,
+            "varnames": list(code_obj.co_varnames),
+            "instructions": [convert_instruction(i) for i in dis.get_instructions(code_obj)],
+        }
+    ]
+
+    for const in code_obj.co_consts:
+        if hasattr(const, "co_code"):
+            units.extend(convert_code(const))
+
+    return units
+
+
+units = convert_code(code)
+if units and units[0]["name"] == "<module>":
+    pass
+print(json.dumps(units, separators=(",", ":")))
 "#;
 
-pub fn extract_instructions(script_path: &Path) -> Result<Vec<PyInstruction>, Box<dyn Error>> {
+pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn Error>> {
     for candidate in ["python", "py", "python3"] {
         let mut command = Command::new(candidate);
         if candidate == "py" {
@@ -73,8 +100,16 @@ pub fn extract_instructions(script_path: &Path) -> Result<Vec<PyInstruction>, Bo
             .into());
         }
 
-        let instructions: Vec<PyInstruction> = serde_json::from_slice(&output.stdout)?;
-        return Ok(instructions);
+        let units: Vec<ExtractedCodeUnit> = serde_json::from_slice(&output.stdout)?;
+        return Ok(units
+            .into_iter()
+            .map(|unit| CodeUnit {
+                name: unit.name,
+                arg_count: unit.arg_count,
+                varnames: unit.varnames,
+                instructions: unit.instructions,
+            })
+            .collect());
     }
 
     Err(io::Error::new(

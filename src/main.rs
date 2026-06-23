@@ -36,12 +36,14 @@ fn run() -> Result<(), Box<dyn Error>> {
         None => default_output_path(&script_path),
     };
 
-    let instructions = python_bridge::extract_instructions(&script_path)?;
-    if instructions.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "No bytecode instructions found").into());
+    let code_units = python_bridge::extract_code_units(&script_path)?;
+    if code_units.is_empty() || code_units.iter().all(|unit| unit.instructions.is_empty()) {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidData, "No bytecode instructions found").into(),
+        );
     }
 
-    let llvm_ir = compiler::compile_to_llvm_ir(&instructions, &script_path).map_err(|msg| {
+    let llvm_ir = compiler::compile_units_to_llvm_ir(&code_units, &script_path).map_err(|msg| {
         io::Error::new(
             io::ErrorKind::InvalidData,
             format!("Bytecode to LLVM IR translation failed: {msg}"),
