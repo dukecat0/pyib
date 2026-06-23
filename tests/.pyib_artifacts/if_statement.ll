@@ -11,23 +11,41 @@ source_filename = "pyib"
 @list_comma = private unnamed_addr constant [3 x i8] c", \00", align 1
 @fmt_print_inline = private unnamed_addr constant [6 x i8] c"%.15g\00", align 1
 @list_close = private unnamed_addr constant [3 x i8] c"]\0A\00", align 1
+@dict_open = private unnamed_addr constant [2 x i8] c"{\00", align 1
+@dict_comma = private unnamed_addr constant [3 x i8] c", \00", align 1
+@fmt_print_inline.1 = private unnamed_addr constant [6 x i8] c"%.15g\00", align 1
+@dict_colon = private unnamed_addr constant [3 x i8] c": \00", align 1
+@fmt_print_inline.2 = private unnamed_addr constant [6 x i8] c"%.15g\00", align 1
+@dict_close = private unnamed_addr constant [3 x i8] c"}\0A\00", align 1
 @fmt_print = private unnamed_addr constant [7 x i8] c"%.15g\0A\00", align 1
-@true_text.1 = private unnamed_addr constant [6 x i8] c"True\0A\00", align 1
-@false_text.2 = private unnamed_addr constant [7 x i8] c"False\0A\00", align 1
-@str_const_0.3 = private unnamed_addr constant [7 x i8] c"HELLO\0A\00", align 1
-@str_const_1.4 = private unnamed_addr constant [7 x i8] c"WORLD\0A\00", align 1
-@str_const_2.5 = private unnamed_addr constant [18 x i8] c"a is less than b\0A\00", align 1
-@str_const_3.6 = private unnamed_addr constant [21 x i8] c"c is not equal to d\0A\00", align 1
-@list_open.7 = private unnamed_addr constant [2 x i8] c"[\00", align 1
-@list_comma.8 = private unnamed_addr constant [3 x i8] c", \00", align 1
-@fmt_print_inline.9 = private unnamed_addr constant [6 x i8] c"%.15g\00", align 1
-@list_close.10 = private unnamed_addr constant [3 x i8] c"]\0A\00", align 1
-@fmt_print.11 = private unnamed_addr constant [7 x i8] c"%.15g\0A\00", align 1
+@true_text.3 = private unnamed_addr constant [6 x i8] c"True\0A\00", align 1
+@false_text.4 = private unnamed_addr constant [7 x i8] c"False\0A\00", align 1
+@str_const_0.5 = private unnamed_addr constant [7 x i8] c"HELLO\0A\00", align 1
+@str_const_1.6 = private unnamed_addr constant [7 x i8] c"WORLD\0A\00", align 1
+@str_const_2.7 = private unnamed_addr constant [18 x i8] c"a is less than b\0A\00", align 1
+@str_const_3.8 = private unnamed_addr constant [21 x i8] c"c is not equal to d\0A\00", align 1
+@list_open.9 = private unnamed_addr constant [2 x i8] c"[\00", align 1
+@list_comma.10 = private unnamed_addr constant [3 x i8] c", \00", align 1
+@fmt_print_inline.11 = private unnamed_addr constant [6 x i8] c"%.15g\00", align 1
+@list_close.12 = private unnamed_addr constant [3 x i8] c"]\0A\00", align 1
+@dict_open.13 = private unnamed_addr constant [2 x i8] c"{\00", align 1
+@dict_comma.14 = private unnamed_addr constant [3 x i8] c", \00", align 1
+@fmt_print_inline.15 = private unnamed_addr constant [6 x i8] c"%.15g\00", align 1
+@dict_colon.16 = private unnamed_addr constant [3 x i8] c": \00", align 1
+@fmt_print_inline.17 = private unnamed_addr constant [6 x i8] c"%.15g\00", align 1
+@dict_close.18 = private unnamed_addr constant [3 x i8] c"}\0A\00", align 1
+@fmt_print.19 = private unnamed_addr constant [7 x i8] c"%.15g\0A\00", align 1
 
 ; Function Attrs: nocallback nofree nosync nounwind speculatable willreturn memory(none)
 declare double @llvm.floor.f64(double) #0
 
 declare i32 @printf(ptr, ...)
+
+declare ptr @malloc(i32)
+
+declare ptr @realloc(ptr, i32)
+
+declare void @free(ptr)
 
 declare void @exit(i32)
 
@@ -36,12 +54,21 @@ entry:
   %stack = alloca [1024 x double], align 8
   %stack_tags = alloca [1024 x i32], align 4
   %sp = alloca i32, align 4
-  %list_values = alloca [16 x [32 x double]], align 8
-  %list_tags = alloca [16 x [32 x i32]], align 4
+  %list_value_ptrs = alloca [16 x ptr], align 8
+  %list_tag_ptrs = alloca [16 x ptr], align 8
   %list_lengths = alloca [16 x i32], align 4
+  %list_capacities = alloca [16 x i32], align 4
   %next_list_id = alloca i32, align 4
+  %dict_key_values = alloca [16 x ptr], align 8
+  %dict_key_tags = alloca [16 x ptr], align 8
+  %dict_values = alloca [16 x ptr], align 8
+  %dict_value_tags = alloca [16 x ptr], align 8
+  %dict_lengths = alloca [16 x i32], align 4
+  %dict_capacities = alloca [16 x i32], align 4
+  %next_dict_id = alloca i32, align 4
   store i32 0, ptr %sp, align 4
   store i32 0, ptr %next_list_id, align 4
+  store i32 0, ptr %next_dict_id, align 4
   %a_ptr = alloca double, align 8
   %a_tag_ptr = alloca i32, align 4
   store double 0.000000e+00, ptr %a_ptr, align 8
@@ -195,79 +222,84 @@ b28:                                              ; preds = %b0
   br i1 %is_bool, label %print_bool, label %print_dispatch_non_bool
 
 b44:                                              ; preds = %print_after, %b0
-  %sp89 = load i32, ptr %sp, align 4
-  %push_slot90 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp89
-  store double 0.000000e+00, ptr %push_slot90, align 8
-  %push_tag_slot91 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp89
-  store i32 4, ptr %push_tag_slot91, align 4
-  %sp_inc92 = add i32 %sp89, 1
-  store i32 %sp_inc92, ptr %sp, align 4
   %sp93 = load i32, ptr %sp, align 4
   %push_slot94 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp93
-  store double 1.000000e+00, ptr %push_slot94, align 8
+  store double 0.000000e+00, ptr %push_slot94, align 8
   %push_tag_slot95 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp93
   store i32 4, ptr %push_tag_slot95, align 4
   %sp_inc96 = add i32 %sp93, 1
   store i32 %sp_inc96, ptr %sp, align 4
   %sp97 = load i32, ptr %sp, align 4
-  %sp_dec98 = sub i32 %sp97, 1
-  store i32 %sp_dec98, ptr %sp, align 4
-  %pop_slot99 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp_dec98
-  %pop_val100 = load double, ptr %pop_slot99, align 8
-  %pop_tag_slot101 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp_dec98
-  %pop_tag102 = load i32, ptr %pop_tag_slot101, align 4
-  %sp103 = load i32, ptr %sp, align 4
-  %sp_dec104 = sub i32 %sp103, 1
-  store i32 %sp_dec104, ptr %sp, align 4
-  %pop_slot105 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp_dec104
-  %pop_val106 = load double, ptr %pop_slot105, align 8
-  %pop_tag_slot107 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp_dec104
-  %pop_tag108 = load i32, ptr %pop_tag_slot107, align 4
-  %cmp109 = fcmp one double %pop_val106, %pop_val100
-  %cmp_f64110 = uitofp i1 %cmp109 to double
-  %sp111 = load i32, ptr %sp, align 4
-  %push_slot112 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp111
-  store double %cmp_f64110, ptr %push_slot112, align 8
-  %push_tag_slot113 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp111
-  store i32 1, ptr %push_tag_slot113, align 4
-  %sp_inc114 = add i32 %sp111, 1
-  store i32 %sp_inc114, ptr %sp, align 4
+  %push_slot98 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp97
+  store double 1.000000e+00, ptr %push_slot98, align 8
+  %push_tag_slot99 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp97
+  store i32 4, ptr %push_tag_slot99, align 4
+  %sp_inc100 = add i32 %sp97, 1
+  store i32 %sp_inc100, ptr %sp, align 4
+  %sp101 = load i32, ptr %sp, align 4
+  %sp_dec102 = sub i32 %sp101, 1
+  store i32 %sp_dec102, ptr %sp, align 4
+  %pop_slot103 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp_dec102
+  %pop_val104 = load double, ptr %pop_slot103, align 8
+  %pop_tag_slot105 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp_dec102
+  %pop_tag106 = load i32, ptr %pop_tag_slot105, align 4
+  %sp107 = load i32, ptr %sp, align 4
+  %sp_dec108 = sub i32 %sp107, 1
+  store i32 %sp_dec108, ptr %sp, align 4
+  %pop_slot109 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp_dec108
+  %pop_val110 = load double, ptr %pop_slot109, align 8
+  %pop_tag_slot111 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp_dec108
+  %pop_tag112 = load i32, ptr %pop_tag_slot111, align 4
+  %cmp113 = fcmp one double %pop_val110, %pop_val104
+  %cmp_f64114 = uitofp i1 %cmp113 to double
   %sp115 = load i32, ptr %sp, align 4
-  %sp_dec116 = sub i32 %sp115, 1
-  store i32 %sp_dec116, ptr %sp, align 4
-  %pop_slot117 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp_dec116
-  %pop_val118 = load double, ptr %pop_slot117, align 8
-  %pop_tag_slot119 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp_dec116
-  %pop_tag120 = load i32, ptr %pop_tag_slot119, align 4
-  %if_cmp121 = fcmp one double %pop_val118, 0.000000e+00
-  br i1 %if_cmp121, label %b54, label %b72
+  %push_slot116 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp115
+  store double %cmp_f64114, ptr %push_slot116, align 8
+  %push_tag_slot117 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp115
+  store i32 1, ptr %push_tag_slot117, align 4
+  %sp_inc118 = add i32 %sp115, 1
+  store i32 %sp_inc118, ptr %sp, align 4
+  %sp119 = load i32, ptr %sp, align 4
+  %sp_dec120 = sub i32 %sp119, 1
+  store i32 %sp_dec120, ptr %sp, align 4
+  %pop_slot121 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp_dec120
+  %pop_val122 = load double, ptr %pop_slot121, align 8
+  %pop_tag_slot123 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp_dec120
+  %pop_tag124 = load i32, ptr %pop_tag_slot123, align 4
+  %if_cmp125 = fcmp one double %pop_val122, 0.000000e+00
+  br i1 %if_cmp125, label %b54, label %b72
 
 b54:                                              ; preds = %b44
-  %sp122 = load i32, ptr %sp, align 4
-  %push_slot123 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp122
-  store double 3.000000e+00, ptr %push_slot123, align 8
-  %push_tag_slot124 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp122
-  store i32 4, ptr %push_tag_slot124, align 4
-  %sp_inc125 = add i32 %sp122, 1
-  store i32 %sp_inc125, ptr %sp, align 4
   %sp126 = load i32, ptr %sp, align 4
-  %sp_dec127 = sub i32 %sp126, 1
-  store i32 %sp_dec127, ptr %sp, align 4
-  %pop_slot128 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp_dec127
-  %pop_val129 = load double, ptr %pop_slot128, align 8
-  %pop_tag_slot130 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp_dec127
-  %pop_tag131 = load i32, ptr %pop_tag_slot130, align 4
-  %is_bool137 = icmp eq i32 %pop_tag131, 1
-  br i1 %is_bool137, label %print_bool132, label %print_dispatch_non_bool138
+  %push_slot127 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp126
+  store double 3.000000e+00, ptr %push_slot127, align 8
+  %push_tag_slot128 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp126
+  store i32 4, ptr %push_tag_slot128, align 4
+  %sp_inc129 = add i32 %sp126, 1
+  store i32 %sp_inc129, ptr %sp, align 4
+  %sp130 = load i32, ptr %sp, align 4
+  %sp_dec131 = sub i32 %sp130, 1
+  store i32 %sp_dec131, ptr %sp, align 4
+  %pop_slot132 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp_dec131
+  %pop_val133 = load double, ptr %pop_slot132, align 8
+  %pop_tag_slot134 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp_dec131
+  %pop_tag135 = load i32, ptr %pop_tag_slot134, align 4
+  %is_bool142 = icmp eq i32 %pop_tag135, 1
+  br i1 %is_bool142, label %print_bool136, label %print_dispatch_non_bool143
 
 b72:                                              ; preds = %b44
-  ret double 0.000000e+00
+  %return_value255 = alloca double, align 8
+  store double 0.000000e+00, ptr %return_value255, align 8
+  %list_free_count256 = load i32, ptr %next_list_id, align 4
+  %list_free_i257 = alloca i32, align 4
+  store i32 0, ptr %list_free_i257, align 4
+  br label %list_free_cond258
 
 print_bool:                                       ; preds = %b28
   %bool_true = fcmp one double %pop_val72, 0.000000e+00
   br i1 %bool_true, label %print_true, label %print_false
 
-print_string:                                     ; preds = %print_dispatch_non_list
+print_string:                                     ; preds = %print_dispatch_non_dict
   %string_id = fptoui double %pop_val72 to i32
   switch i32 %string_id, label %print_string_default [
     i32 0, label %print_string_0
@@ -285,25 +317,35 @@ print_list:                                       ; preds = %print_dispatch_non_
   store i32 0, ptr %print_list_i, align 4
   br label %print_list_cond
 
-print_number:                                     ; preds = %print_dispatch_non_list
+print_dict:                                       ; preds = %print_dispatch_non_list
+  %print_dict_open = call i32 (ptr, ...) @printf(ptr @dict_open)
+  %dict_len_id = fptoui double %pop_val72 to i32
+  %dict_length_ptr = getelementptr inbounds [16 x i32], ptr %dict_lengths, i32 0, i32 %dict_len_id
+  %dict_len = load i32, ptr %dict_length_ptr, align 4
+  %print_dict_id = fptoui double %pop_val72 to i32
+  %print_dict_i = alloca i32, align 4
+  store i32 0, ptr %print_dict_i, align 4
+  br label %print_dict_cond
+
+print_number:                                     ; preds = %print_dispatch_non_dict
   %print_number_call = call i32 (ptr, ...) @printf(ptr @fmt_print, double %pop_val72)
   br label %print_after
 
-print_after:                                      ; preds = %print_number, %print_list_after, %print_string_default, %print_string_3, %print_string_2, %print_string_1, %print_string_0, %print_false, %print_true
-  %sp79 = load i32, ptr %sp, align 4
-  %push_slot80 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp79
-  store double 0.000000e+00, ptr %push_slot80, align 8
-  %push_tag_slot81 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp79
-  store i32 0, ptr %push_tag_slot81, align 4
-  %sp_inc82 = add i32 %sp79, 1
-  store i32 %sp_inc82, ptr %sp, align 4
+print_after:                                      ; preds = %print_number, %print_dict_after, %print_list_after, %print_string_default, %print_string_3, %print_string_2, %print_string_1, %print_string_0, %print_false, %print_true
   %sp83 = load i32, ptr %sp, align 4
-  %sp_dec84 = sub i32 %sp83, 1
-  store i32 %sp_dec84, ptr %sp, align 4
-  %pop_slot85 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp_dec84
-  %pop_val86 = load double, ptr %pop_slot85, align 8
-  %pop_tag_slot87 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp_dec84
-  %pop_tag88 = load i32, ptr %pop_tag_slot87, align 4
+  %push_slot84 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp83
+  store double 0.000000e+00, ptr %push_slot84, align 8
+  %push_tag_slot85 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp83
+  store i32 0, ptr %push_tag_slot85, align 4
+  %sp_inc86 = add i32 %sp83, 1
+  store i32 %sp_inc86, ptr %sp, align 4
+  %sp87 = load i32, ptr %sp, align 4
+  %sp_dec88 = sub i32 %sp87, 1
+  store i32 %sp_dec88, ptr %sp, align 4
+  %pop_slot89 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp_dec88
+  %pop_val90 = load double, ptr %pop_slot89, align 8
+  %pop_tag_slot91 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp_dec88
+  %pop_tag92 = load i32, ptr %pop_tag_slot91, align 4
   br label %b44
 
 print_dispatch_non_bool:                          ; preds = %b28
@@ -311,6 +353,10 @@ print_dispatch_non_bool:                          ; preds = %b28
   br i1 %is_list, label %print_list, label %print_dispatch_non_list
 
 print_dispatch_non_list:                          ; preds = %print_dispatch_non_bool
+  %is_dict = icmp eq i32 %pop_tag74, 6
+  br i1 %is_dict, label %print_dict, label %print_dispatch_non_dict
+
+print_dispatch_non_dict:                          ; preds = %print_dispatch_non_list
   %is_string = icmp eq i32 %pop_tag74, 4
   br i1 %is_string, label %print_string, label %print_number
 
@@ -361,8 +407,12 @@ print_list_comma:                                 ; preds = %print_list_body
 
 print_list_value:                                 ; preds = %print_list_comma, %print_list_body
   %list_load_id = fptoui double %pop_val72 to i32
-  %list_value_ptr = getelementptr inbounds [16 x [32 x double]], ptr %list_values, i32 0, i32 %list_load_id, i32 %print_list_index78
-  %list_tag_ptr = getelementptr inbounds [16 x [32 x i32]], ptr %list_tags, i32 0, i32 %list_load_id, i32 %print_list_index78
+  %list_value_base_slot = getelementptr inbounds [16 x ptr], ptr %list_value_ptrs, i32 0, i32 %list_load_id
+  %list_value_base = load ptr, ptr %list_value_base_slot, align 8
+  %list_value_ptr = getelementptr inbounds double, ptr %list_value_base, i32 %print_list_index78
+  %list_tag_base_slot = getelementptr inbounds [16 x ptr], ptr %list_tag_ptrs, i32 0, i32 %list_load_id
+  %list_tag_base = load ptr, ptr %list_tag_base_slot, align 8
+  %list_tag_ptr = getelementptr inbounds i32, ptr %list_tag_base, i32 %print_list_index78
   %list_value = load double, ptr %list_value_ptr, align 8
   %list_tag = load i32, ptr %list_tag_ptr, align 4
   %print_inline_number_call = call i32 (ptr, ...) @printf(ptr @fmt_print_inline, double %list_value)
@@ -371,113 +421,326 @@ print_list_value:                                 ; preds = %print_list_comma, %
   store i32 %print_list_next, ptr %print_list_i, align 4
   br label %print_list_cond
 
-print_bool132:                                    ; preds = %b54
-  %bool_true142 = fcmp one double %pop_val129, 0.000000e+00
-  br i1 %bool_true142, label %print_true143, label %print_false144
+print_dict_cond:                                  ; preds = %print_dict_value, %print_dict
+  %print_dict_index = load i32, ptr %print_dict_i, align 4
+  %print_dict_keep_going = icmp ult i32 %print_dict_index, %dict_len
+  br i1 %print_dict_keep_going, label %print_dict_body, label %print_dict_after
 
-print_string133:                                  ; preds = %print_dispatch_non_list140
-  %string_id147 = fptoui double %pop_val129 to i32
-  switch i32 %string_id147, label %print_string_default148 [
-    i32 0, label %print_string_0149
-    i32 1, label %print_string_1150
-    i32 2, label %print_string_2151
-    i32 3, label %print_string_3152
+print_dict_body:                                  ; preds = %print_dict_cond
+  %print_dict_index79 = load i32, ptr %print_dict_i, align 4
+  %print_dict_is_first = icmp eq i32 %print_dict_index79, 0
+  br i1 %print_dict_is_first, label %print_dict_value, label %print_dict_comma
+
+print_dict_after:                                 ; preds = %print_dict_cond
+  %print_dict_close = call i32 (ptr, ...) @printf(ptr @dict_close)
+  br label %print_after
+
+print_dict_comma:                                 ; preds = %print_dict_body
+  %print_dict_comma_call = call i32 (ptr, ...) @printf(ptr @dict_comma)
+  br label %print_dict_value
+
+print_dict_value:                                 ; preds = %print_dict_comma, %print_dict_body
+  %dict_key_values_slot = getelementptr inbounds [16 x ptr], ptr %dict_key_values, i32 0, i32 %print_dict_id
+  %dict_key_values_base = load ptr, ptr %dict_key_values_slot, align 8
+  %dict_key_value_ptr = getelementptr inbounds double, ptr %dict_key_values_base, i32 %print_dict_index79
+  %print_dict_key = load double, ptr %dict_key_value_ptr, align 8
+  %dict_key_tags_slot = getelementptr inbounds [16 x ptr], ptr %dict_key_tags, i32 0, i32 %print_dict_id
+  %dict_key_tags_base = load ptr, ptr %dict_key_tags_slot, align 8
+  %dict_key_tag_ptr = getelementptr inbounds i32, ptr %dict_key_tags_base, i32 %print_dict_index79
+  %print_dict_key_tag = load i32, ptr %dict_key_tag_ptr, align 4
+  %dict_values_slot = getelementptr inbounds [16 x ptr], ptr %dict_values, i32 0, i32 %print_dict_id
+  %dict_values_base = load ptr, ptr %dict_values_slot, align 8
+  %dict_value_ptr = getelementptr inbounds double, ptr %dict_values_base, i32 %print_dict_index79
+  %print_dict_value80 = load double, ptr %dict_value_ptr, align 8
+  %dict_value_tags_slot = getelementptr inbounds [16 x ptr], ptr %dict_value_tags, i32 0, i32 %print_dict_id
+  %dict_value_tags_base = load ptr, ptr %dict_value_tags_slot, align 8
+  %dict_value_tag_ptr = getelementptr inbounds i32, ptr %dict_value_tags_base, i32 %print_dict_index79
+  %print_dict_value_tag = load i32, ptr %dict_value_tag_ptr, align 4
+  %print_inline_number_call81 = call i32 (ptr, ...) @printf(ptr @fmt_print_inline.1, double %print_dict_key)
+  %print_dict_colon = call i32 (ptr, ...) @printf(ptr @dict_colon)
+  %print_inline_number_call82 = call i32 (ptr, ...) @printf(ptr @fmt_print_inline.2, double %print_dict_value80)
+  %print_dict_current = load i32, ptr %print_dict_i, align 4
+  %print_dict_next = add i32 %print_dict_current, 1
+  store i32 %print_dict_next, ptr %print_dict_i, align 4
+  br label %print_dict_cond
+
+print_bool136:                                    ; preds = %b54
+  %bool_true149 = fcmp one double %pop_val133, 0.000000e+00
+  br i1 %bool_true149, label %print_true150, label %print_false151
+
+print_string137:                                  ; preds = %print_dispatch_non_dict147
+  %string_id154 = fptoui double %pop_val133 to i32
+  switch i32 %string_id154, label %print_string_default155 [
+    i32 0, label %print_string_0156
+    i32 1, label %print_string_1157
+    i32 2, label %print_string_2158
+    i32 3, label %print_string_3159
   ]
 
-print_list134:                                    ; preds = %print_dispatch_non_bool138
-  %print_list_open157 = call i32 (ptr, ...) @printf(ptr @list_open.7)
-  %list_len_id158 = fptoui double %pop_val129 to i32
-  %list_length_ptr159 = getelementptr inbounds [16 x i32], ptr %list_lengths, i32 0, i32 %list_len_id158
-  %list_len160 = load i32, ptr %list_length_ptr159, align 4
-  %print_list_i161 = alloca i32, align 4
-  store i32 0, ptr %print_list_i161, align 4
-  br label %print_list_cond162
+print_list138:                                    ; preds = %print_dispatch_non_bool143
+  %print_list_open164 = call i32 (ptr, ...) @printf(ptr @list_open.9)
+  %list_len_id165 = fptoui double %pop_val133 to i32
+  %list_length_ptr166 = getelementptr inbounds [16 x i32], ptr %list_lengths, i32 0, i32 %list_len_id165
+  %list_len167 = load i32, ptr %list_length_ptr166, align 4
+  %print_list_i168 = alloca i32, align 4
+  store i32 0, ptr %print_list_i168, align 4
+  br label %print_list_cond169
 
-print_number135:                                  ; preds = %print_dispatch_non_list140
-  %print_number_call181 = call i32 (ptr, ...) @printf(ptr @fmt_print.11, double %pop_val129)
-  br label %print_after136
+print_dict139:                                    ; preds = %print_dispatch_non_list145
+  %print_dict_open192 = call i32 (ptr, ...) @printf(ptr @dict_open.13)
+  %dict_len_id193 = fptoui double %pop_val133 to i32
+  %dict_length_ptr194 = getelementptr inbounds [16 x i32], ptr %dict_lengths, i32 0, i32 %dict_len_id193
+  %dict_len195 = load i32, ptr %dict_length_ptr194, align 4
+  %print_dict_id196 = fptoui double %pop_val133 to i32
+  %print_dict_i197 = alloca i32, align 4
+  store i32 0, ptr %print_dict_i197, align 4
+  br label %print_dict_cond198
 
-print_after136:                                   ; preds = %print_number135, %print_list_after164, %print_string_default148, %print_string_3152, %print_string_2151, %print_string_1150, %print_string_0149, %print_false144, %print_true143
-  %sp182 = load i32, ptr %sp, align 4
-  %push_slot183 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp182
-  store double 0.000000e+00, ptr %push_slot183, align 8
-  %push_tag_slot184 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp182
-  store i32 0, ptr %push_tag_slot184, align 4
-  %sp_inc185 = add i32 %sp182, 1
-  store i32 %sp_inc185, ptr %sp, align 4
-  %sp186 = load i32, ptr %sp, align 4
-  %sp_dec187 = sub i32 %sp186, 1
-  store i32 %sp_dec187, ptr %sp, align 4
-  %pop_slot188 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp_dec187
-  %pop_val189 = load double, ptr %pop_slot188, align 8
-  %pop_tag_slot190 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp_dec187
-  %pop_tag191 = load i32, ptr %pop_tag_slot190, align 4
-  ret double 0.000000e+00
+print_number140:                                  ; preds = %print_dispatch_non_dict147
+  %print_number_call230 = call i32 (ptr, ...) @printf(ptr @fmt_print.19, double %pop_val133)
+  br label %print_after141
 
-print_dispatch_non_bool138:                       ; preds = %b54
-  %is_list139 = icmp eq i32 %pop_tag131, 5
-  br i1 %is_list139, label %print_list134, label %print_dispatch_non_list140
+print_after141:                                   ; preds = %print_number140, %print_dict_after200, %print_list_after171, %print_string_default155, %print_string_3159, %print_string_2158, %print_string_1157, %print_string_0156, %print_false151, %print_true150
+  %sp231 = load i32, ptr %sp, align 4
+  %push_slot232 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp231
+  store double 0.000000e+00, ptr %push_slot232, align 8
+  %push_tag_slot233 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp231
+  store i32 0, ptr %push_tag_slot233, align 4
+  %sp_inc234 = add i32 %sp231, 1
+  store i32 %sp_inc234, ptr %sp, align 4
+  %sp235 = load i32, ptr %sp, align 4
+  %sp_dec236 = sub i32 %sp235, 1
+  store i32 %sp_dec236, ptr %sp, align 4
+  %pop_slot237 = getelementptr inbounds [1024 x double], ptr %stack, i32 0, i32 %sp_dec236
+  %pop_val238 = load double, ptr %pop_slot237, align 8
+  %pop_tag_slot239 = getelementptr inbounds [1024 x i32], ptr %stack_tags, i32 0, i32 %sp_dec236
+  %pop_tag240 = load i32, ptr %pop_tag_slot239, align 4
+  %return_value = alloca double, align 8
+  store double 0.000000e+00, ptr %return_value, align 8
+  %list_free_count = load i32, ptr %next_list_id, align 4
+  %list_free_i = alloca i32, align 4
+  store i32 0, ptr %list_free_i, align 4
+  br label %list_free_cond
 
-print_dispatch_non_list140:                       ; preds = %print_dispatch_non_bool138
-  %is_string141 = icmp eq i32 %pop_tag131, 4
-  br i1 %is_string141, label %print_string133, label %print_number135
+print_dispatch_non_bool143:                       ; preds = %b54
+  %is_list144 = icmp eq i32 %pop_tag135, 5
+  br i1 %is_list144, label %print_list138, label %print_dispatch_non_list145
 
-print_true143:                                    ; preds = %print_bool132
-  %print_true_call145 = call i32 (ptr, ...) @printf(ptr @true_text.1)
-  br label %print_after136
+print_dispatch_non_list145:                       ; preds = %print_dispatch_non_bool143
+  %is_dict146 = icmp eq i32 %pop_tag135, 6
+  br i1 %is_dict146, label %print_dict139, label %print_dispatch_non_dict147
 
-print_false144:                                   ; preds = %print_bool132
-  %print_false_call146 = call i32 (ptr, ...) @printf(ptr @false_text.2)
-  br label %print_after136
+print_dispatch_non_dict147:                       ; preds = %print_dispatch_non_list145
+  %is_string148 = icmp eq i32 %pop_tag135, 4
+  br i1 %is_string148, label %print_string137, label %print_number140
 
-print_string_default148:                          ; preds = %print_string133
-  br label %print_after136
+print_true150:                                    ; preds = %print_bool136
+  %print_true_call152 = call i32 (ptr, ...) @printf(ptr @true_text.3)
+  br label %print_after141
 
-print_string_0149:                                ; preds = %print_string133
-  %print_string_call153 = call i32 (ptr, ...) @printf(ptr @str_const_0.3)
-  br label %print_after136
+print_false151:                                   ; preds = %print_bool136
+  %print_false_call153 = call i32 (ptr, ...) @printf(ptr @false_text.4)
+  br label %print_after141
 
-print_string_1150:                                ; preds = %print_string133
-  %print_string_call154 = call i32 (ptr, ...) @printf(ptr @str_const_1.4)
-  br label %print_after136
+print_string_default155:                          ; preds = %print_string137
+  br label %print_after141
 
-print_string_2151:                                ; preds = %print_string133
-  %print_string_call155 = call i32 (ptr, ...) @printf(ptr @str_const_2.5)
-  br label %print_after136
+print_string_0156:                                ; preds = %print_string137
+  %print_string_call160 = call i32 (ptr, ...) @printf(ptr @str_const_0.5)
+  br label %print_after141
 
-print_string_3152:                                ; preds = %print_string133
-  %print_string_call156 = call i32 (ptr, ...) @printf(ptr @str_const_3.6)
-  br label %print_after136
+print_string_1157:                                ; preds = %print_string137
+  %print_string_call161 = call i32 (ptr, ...) @printf(ptr @str_const_1.6)
+  br label %print_after141
 
-print_list_cond162:                               ; preds = %print_list_value170, %print_list134
-  %print_list_index165 = load i32, ptr %print_list_i161, align 4
-  %print_list_keep_going166 = icmp ult i32 %print_list_index165, %list_len160
-  br i1 %print_list_keep_going166, label %print_list_body163, label %print_list_after164
+print_string_2158:                                ; preds = %print_string137
+  %print_string_call162 = call i32 (ptr, ...) @printf(ptr @str_const_2.7)
+  br label %print_after141
 
-print_list_body163:                               ; preds = %print_list_cond162
-  %print_list_index167 = load i32, ptr %print_list_i161, align 4
-  %print_list_is_first168 = icmp eq i32 %print_list_index167, 0
-  br i1 %print_list_is_first168, label %print_list_value170, label %print_list_comma169
+print_string_3159:                                ; preds = %print_string137
+  %print_string_call163 = call i32 (ptr, ...) @printf(ptr @str_const_3.8)
+  br label %print_after141
 
-print_list_after164:                              ; preds = %print_list_cond162
-  %print_list_close180 = call i32 (ptr, ...) @printf(ptr @list_close.10)
-  br label %print_after136
+print_list_cond169:                               ; preds = %print_list_value177, %print_list138
+  %print_list_index172 = load i32, ptr %print_list_i168, align 4
+  %print_list_keep_going173 = icmp ult i32 %print_list_index172, %list_len167
+  br i1 %print_list_keep_going173, label %print_list_body170, label %print_list_after171
 
-print_list_comma169:                              ; preds = %print_list_body163
-  %print_list_comma_call171 = call i32 (ptr, ...) @printf(ptr @list_comma.8)
-  br label %print_list_value170
+print_list_body170:                               ; preds = %print_list_cond169
+  %print_list_index174 = load i32, ptr %print_list_i168, align 4
+  %print_list_is_first175 = icmp eq i32 %print_list_index174, 0
+  br i1 %print_list_is_first175, label %print_list_value177, label %print_list_comma176
 
-print_list_value170:                              ; preds = %print_list_comma169, %print_list_body163
-  %list_load_id172 = fptoui double %pop_val129 to i32
-  %list_value_ptr173 = getelementptr inbounds [16 x [32 x double]], ptr %list_values, i32 0, i32 %list_load_id172, i32 %print_list_index167
-  %list_tag_ptr174 = getelementptr inbounds [16 x [32 x i32]], ptr %list_tags, i32 0, i32 %list_load_id172, i32 %print_list_index167
-  %list_value175 = load double, ptr %list_value_ptr173, align 8
-  %list_tag176 = load i32, ptr %list_tag_ptr174, align 4
-  %print_inline_number_call177 = call i32 (ptr, ...) @printf(ptr @fmt_print_inline.9, double %list_value175)
-  %print_list_current178 = load i32, ptr %print_list_i161, align 4
-  %print_list_next179 = add i32 %print_list_current178, 1
-  store i32 %print_list_next179, ptr %print_list_i161, align 4
-  br label %print_list_cond162
+print_list_after171:                              ; preds = %print_list_cond169
+  %print_list_close191 = call i32 (ptr, ...) @printf(ptr @list_close.12)
+  br label %print_after141
+
+print_list_comma176:                              ; preds = %print_list_body170
+  %print_list_comma_call178 = call i32 (ptr, ...) @printf(ptr @list_comma.10)
+  br label %print_list_value177
+
+print_list_value177:                              ; preds = %print_list_comma176, %print_list_body170
+  %list_load_id179 = fptoui double %pop_val133 to i32
+  %list_value_base_slot180 = getelementptr inbounds [16 x ptr], ptr %list_value_ptrs, i32 0, i32 %list_load_id179
+  %list_value_base181 = load ptr, ptr %list_value_base_slot180, align 8
+  %list_value_ptr182 = getelementptr inbounds double, ptr %list_value_base181, i32 %print_list_index174
+  %list_tag_base_slot183 = getelementptr inbounds [16 x ptr], ptr %list_tag_ptrs, i32 0, i32 %list_load_id179
+  %list_tag_base184 = load ptr, ptr %list_tag_base_slot183, align 8
+  %list_tag_ptr185 = getelementptr inbounds i32, ptr %list_tag_base184, i32 %print_list_index174
+  %list_value186 = load double, ptr %list_value_ptr182, align 8
+  %list_tag187 = load i32, ptr %list_tag_ptr185, align 4
+  %print_inline_number_call188 = call i32 (ptr, ...) @printf(ptr @fmt_print_inline.11, double %list_value186)
+  %print_list_current189 = load i32, ptr %print_list_i168, align 4
+  %print_list_next190 = add i32 %print_list_current189, 1
+  store i32 %print_list_next190, ptr %print_list_i168, align 4
+  br label %print_list_cond169
+
+print_dict_cond198:                               ; preds = %print_dict_value206, %print_dict139
+  %print_dict_index201 = load i32, ptr %print_dict_i197, align 4
+  %print_dict_keep_going202 = icmp ult i32 %print_dict_index201, %dict_len195
+  br i1 %print_dict_keep_going202, label %print_dict_body199, label %print_dict_after200
+
+print_dict_body199:                               ; preds = %print_dict_cond198
+  %print_dict_index203 = load i32, ptr %print_dict_i197, align 4
+  %print_dict_is_first204 = icmp eq i32 %print_dict_index203, 0
+  br i1 %print_dict_is_first204, label %print_dict_value206, label %print_dict_comma205
+
+print_dict_after200:                              ; preds = %print_dict_cond198
+  %print_dict_close229 = call i32 (ptr, ...) @printf(ptr @dict_close.18)
+  br label %print_after141
+
+print_dict_comma205:                              ; preds = %print_dict_body199
+  %print_dict_comma_call207 = call i32 (ptr, ...) @printf(ptr @dict_comma.14)
+  br label %print_dict_value206
+
+print_dict_value206:                              ; preds = %print_dict_comma205, %print_dict_body199
+  %dict_key_values_slot208 = getelementptr inbounds [16 x ptr], ptr %dict_key_values, i32 0, i32 %print_dict_id196
+  %dict_key_values_base209 = load ptr, ptr %dict_key_values_slot208, align 8
+  %dict_key_value_ptr210 = getelementptr inbounds double, ptr %dict_key_values_base209, i32 %print_dict_index203
+  %print_dict_key211 = load double, ptr %dict_key_value_ptr210, align 8
+  %dict_key_tags_slot212 = getelementptr inbounds [16 x ptr], ptr %dict_key_tags, i32 0, i32 %print_dict_id196
+  %dict_key_tags_base213 = load ptr, ptr %dict_key_tags_slot212, align 8
+  %dict_key_tag_ptr214 = getelementptr inbounds i32, ptr %dict_key_tags_base213, i32 %print_dict_index203
+  %print_dict_key_tag215 = load i32, ptr %dict_key_tag_ptr214, align 4
+  %dict_values_slot216 = getelementptr inbounds [16 x ptr], ptr %dict_values, i32 0, i32 %print_dict_id196
+  %dict_values_base217 = load ptr, ptr %dict_values_slot216, align 8
+  %dict_value_ptr218 = getelementptr inbounds double, ptr %dict_values_base217, i32 %print_dict_index203
+  %print_dict_value219 = load double, ptr %dict_value_ptr218, align 8
+  %dict_value_tags_slot220 = getelementptr inbounds [16 x ptr], ptr %dict_value_tags, i32 0, i32 %print_dict_id196
+  %dict_value_tags_base221 = load ptr, ptr %dict_value_tags_slot220, align 8
+  %dict_value_tag_ptr222 = getelementptr inbounds i32, ptr %dict_value_tags_base221, i32 %print_dict_index203
+  %print_dict_value_tag223 = load i32, ptr %dict_value_tag_ptr222, align 4
+  %print_inline_number_call224 = call i32 (ptr, ...) @printf(ptr @fmt_print_inline.15, double %print_dict_key211)
+  %print_dict_colon225 = call i32 (ptr, ...) @printf(ptr @dict_colon.16)
+  %print_inline_number_call226 = call i32 (ptr, ...) @printf(ptr @fmt_print_inline.17, double %print_dict_value219)
+  %print_dict_current227 = load i32, ptr %print_dict_i197, align 4
+  %print_dict_next228 = add i32 %print_dict_current227, 1
+  store i32 %print_dict_next228, ptr %print_dict_i197, align 4
+  br label %print_dict_cond198
+
+list_free_cond:                                   ; preds = %list_free_body, %print_after141
+  %list_free_index = load i32, ptr %list_free_i, align 4
+  %list_free_keep_going = icmp ult i32 %list_free_index, %list_free_count
+  br i1 %list_free_keep_going, label %list_free_body, label %list_free_after
+
+list_free_body:                                   ; preds = %list_free_cond
+  %list_free_index241 = load i32, ptr %list_free_i, align 4
+  %list_value_base_slot242 = getelementptr inbounds [16 x ptr], ptr %list_value_ptrs, i32 0, i32 %list_free_index241
+  %list_value_base243 = load ptr, ptr %list_value_base_slot242, align 8
+  %list_tag_base_slot244 = getelementptr inbounds [16 x ptr], ptr %list_tag_ptrs, i32 0, i32 %list_free_index241
+  %list_tag_base245 = load ptr, ptr %list_tag_base_slot244, align 8
+  call void @free(ptr %list_value_base243)
+  call void @free(ptr %list_tag_base245)
+  %list_free_current = load i32, ptr %list_free_i, align 4
+  %list_free_next = add i32 %list_free_current, 1
+  store i32 %list_free_next, ptr %list_free_i, align 4
+  br label %list_free_cond
+
+list_free_after:                                  ; preds = %list_free_cond
+  %dict_free_count = load i32, ptr %next_dict_id, align 4
+  %dict_free_i = alloca i32, align 4
+  store i32 0, ptr %dict_free_i, align 4
+  br label %dict_free_cond
+
+dict_free_cond:                                   ; preds = %dict_free_body, %list_free_after
+  %dict_free_index = load i32, ptr %dict_free_i, align 4
+  %dict_free_keep_going = icmp ult i32 %dict_free_index, %dict_free_count
+  br i1 %dict_free_keep_going, label %dict_free_body, label %dict_free_after
+
+dict_free_body:                                   ; preds = %dict_free_cond
+  %dict_free_index246 = load i32, ptr %dict_free_i, align 4
+  %dict_key_values_slot247 = getelementptr inbounds [16 x ptr], ptr %dict_key_values, i32 0, i32 %dict_free_index246
+  %dict_key_values_base248 = load ptr, ptr %dict_key_values_slot247, align 8
+  %dict_key_tags_slot249 = getelementptr inbounds [16 x ptr], ptr %dict_key_tags, i32 0, i32 %dict_free_index246
+  %dict_key_tags_base250 = load ptr, ptr %dict_key_tags_slot249, align 8
+  %dict_values_slot251 = getelementptr inbounds [16 x ptr], ptr %dict_values, i32 0, i32 %dict_free_index246
+  %dict_values_base252 = load ptr, ptr %dict_values_slot251, align 8
+  %dict_value_tags_slot253 = getelementptr inbounds [16 x ptr], ptr %dict_value_tags, i32 0, i32 %dict_free_index246
+  %dict_value_tags_base254 = load ptr, ptr %dict_value_tags_slot253, align 8
+  call void @free(ptr %dict_key_values_base248)
+  call void @free(ptr %dict_key_tags_base250)
+  call void @free(ptr %dict_values_base252)
+  call void @free(ptr %dict_value_tags_base254)
+  %dict_free_current = load i32, ptr %dict_free_i, align 4
+  %dict_free_next = add i32 %dict_free_current, 1
+  store i32 %dict_free_next, ptr %dict_free_i, align 4
+  br label %dict_free_cond
+
+dict_free_after:                                  ; preds = %dict_free_cond
+  %return_value_load = load double, ptr %return_value, align 8
+  ret double %return_value_load
+
+list_free_cond258:                                ; preds = %list_free_body259, %b72
+  %list_free_index261 = load i32, ptr %list_free_i257, align 4
+  %list_free_keep_going262 = icmp ult i32 %list_free_index261, %list_free_count256
+  br i1 %list_free_keep_going262, label %list_free_body259, label %list_free_after260
+
+list_free_body259:                                ; preds = %list_free_cond258
+  %list_free_index263 = load i32, ptr %list_free_i257, align 4
+  %list_value_base_slot264 = getelementptr inbounds [16 x ptr], ptr %list_value_ptrs, i32 0, i32 %list_free_index263
+  %list_value_base265 = load ptr, ptr %list_value_base_slot264, align 8
+  %list_tag_base_slot266 = getelementptr inbounds [16 x ptr], ptr %list_tag_ptrs, i32 0, i32 %list_free_index263
+  %list_tag_base267 = load ptr, ptr %list_tag_base_slot266, align 8
+  call void @free(ptr %list_value_base265)
+  call void @free(ptr %list_tag_base267)
+  %list_free_current268 = load i32, ptr %list_free_i257, align 4
+  %list_free_next269 = add i32 %list_free_current268, 1
+  store i32 %list_free_next269, ptr %list_free_i257, align 4
+  br label %list_free_cond258
+
+list_free_after260:                               ; preds = %list_free_cond258
+  %dict_free_count270 = load i32, ptr %next_dict_id, align 4
+  %dict_free_i271 = alloca i32, align 4
+  store i32 0, ptr %dict_free_i271, align 4
+  br label %dict_free_cond272
+
+dict_free_cond272:                                ; preds = %dict_free_body273, %list_free_after260
+  %dict_free_index275 = load i32, ptr %dict_free_i271, align 4
+  %dict_free_keep_going276 = icmp ult i32 %dict_free_index275, %dict_free_count270
+  br i1 %dict_free_keep_going276, label %dict_free_body273, label %dict_free_after274
+
+dict_free_body273:                                ; preds = %dict_free_cond272
+  %dict_free_index277 = load i32, ptr %dict_free_i271, align 4
+  %dict_key_values_slot278 = getelementptr inbounds [16 x ptr], ptr %dict_key_values, i32 0, i32 %dict_free_index277
+  %dict_key_values_base279 = load ptr, ptr %dict_key_values_slot278, align 8
+  %dict_key_tags_slot280 = getelementptr inbounds [16 x ptr], ptr %dict_key_tags, i32 0, i32 %dict_free_index277
+  %dict_key_tags_base281 = load ptr, ptr %dict_key_tags_slot280, align 8
+  %dict_values_slot282 = getelementptr inbounds [16 x ptr], ptr %dict_values, i32 0, i32 %dict_free_index277
+  %dict_values_base283 = load ptr, ptr %dict_values_slot282, align 8
+  %dict_value_tags_slot284 = getelementptr inbounds [16 x ptr], ptr %dict_value_tags, i32 0, i32 %dict_free_index277
+  %dict_value_tags_base285 = load ptr, ptr %dict_value_tags_slot284, align 8
+  call void @free(ptr %dict_key_values_base279)
+  call void @free(ptr %dict_key_tags_base281)
+  call void @free(ptr %dict_values_base283)
+  call void @free(ptr %dict_value_tags_base285)
+  %dict_free_current286 = load i32, ptr %dict_free_i271, align 4
+  %dict_free_next287 = add i32 %dict_free_current286, 1
+  store i32 %dict_free_next287, ptr %dict_free_i271, align 4
+  br label %dict_free_cond272
+
+dict_free_after274:                               ; preds = %dict_free_cond272
+  %return_value_load288 = load double, ptr %return_value255, align 8
+  ret double %return_value_load288
 }
 
 define i32 @main() {

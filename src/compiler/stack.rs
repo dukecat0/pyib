@@ -1,0 +1,152 @@
+fn push_bool<'ctx>(
+    state: &CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value: FloatValue<'ctx>,
+) -> Result<(), String> {
+    push_value(
+        state,
+        unit,
+        RuntimeValue {
+            value,
+            tag: tag_const(state, TAG_BOOL),
+        },
+    )
+}
+
+fn push_value<'ctx>(
+    state: &CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let known_string_id = if is_const_string_tag(state, value.tag) {
+        const_string_id(state, value.value)
+    } else {
+        None
+    };
+    let known_tag = value.tag.get_zero_extended_constant();
+    push_value_info(
+        state,
+        unit,
+        StackValueInfo {
+            runtime: value,
+            known_string_id,
+            known_tag,
+        },
+    )
+}
+
+fn push_value_info<'ctx>(
+    state: &CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value_info: StackValueInfo<'ctx>,
+) -> Result<(), String> {
+    let value = value_info.runtime;
+    let sp = state
+        .builder
+        .build_load(state.i32_type, unit.sp_ptr, "sp")
+        .map_err(builder_error)?
+        .into_int_value();
+    let zero = state.i32_type.const_zero();
+    let slot = unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(state.stack_type, unit.stack_ptr, &[zero, sp], "push_slot")
+            .map_err(builder_error)?
+    };
+    state
+        .builder
+        .build_store(slot, value.value)
+        .map_err(builder_error)?;
+    let tag_slot = unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(
+                state.tag_stack_type,
+                unit.tag_stack_ptr,
+                &[zero, sp],
+                "push_tag_slot",
+            )
+            .map_err(builder_error)?
+    };
+    state
+        .builder
+        .build_store(tag_slot, value.tag)
+        .map_err(builder_error)?;
+    let next_sp = state
+        .builder
+        .build_int_add(sp, state.i32_type.const_int(1, false), "sp_inc")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(unit.sp_ptr, next_sp)
+        .map_err(builder_error)?;
+    unit.known_string_stack.push(value_info.known_string_id);
+    unit.known_tag_stack.push(value_info.known_tag);
+    Ok(())
+}
+
+fn pop_value<'ctx>(
+    state: &CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    Ok(pop_value_info(state, unit)?.runtime)
+}
+
+fn pop_value_info<'ctx>(
+    state: &CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+) -> Result<StackValueInfo<'ctx>, String> {
+    let known_string_id = unit.known_string_stack.pop().flatten();
+    let known_tag = unit.known_tag_stack.pop().flatten();
+    let sp = state
+        .builder
+        .build_load(state.i32_type, unit.sp_ptr, "sp")
+        .map_err(builder_error)?
+        .into_int_value();
+    let next_sp = state
+        .builder
+        .build_int_sub(sp, state.i32_type.const_int(1, false), "sp_dec")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(unit.sp_ptr, next_sp)
+        .map_err(builder_error)?;
+    let zero = state.i32_type.const_zero();
+    let slot = unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(
+                state.stack_type,
+                unit.stack_ptr,
+                &[zero, next_sp],
+                "pop_slot",
+            )
+            .map_err(builder_error)?
+    };
+    let value = state
+        .builder
+        .build_load(state.f64_type, slot, "pop_val")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag_slot = unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(
+                state.tag_stack_type,
+                unit.tag_stack_ptr,
+                &[zero, next_sp],
+                "pop_tag_slot",
+            )
+            .map_err(builder_error)?
+    };
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_slot, "pop_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(StackValueInfo {
+        runtime: RuntimeValue { value, tag },
+        known_string_id,
+        known_tag,
+    })
+}

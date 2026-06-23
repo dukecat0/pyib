@@ -1,0 +1,126 @@
+fn emit_get_iter<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let iterable = pop_value_info(state, unit)?;
+    let for_iter_offset = *unit
+        .get_iter_to_for_iter
+        .get(&instruction.offset)
+        .ok_or_else(|| error_at(instruction, "GET_ITER is not followed by FOR_ITER"))?;
+
+    let current_ptr = state
+        .builder
+        .build_alloca(state.f64_type, &format!("iter{for_iter_offset}_current"))
+        .map_err(builder_error)?;
+    let end_ptr = state
+        .builder
+        .build_alloca(state.f64_type, &format!("iter{for_iter_offset}_end"))
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(current_ptr, state.f64_type.const_float(0.0))
+        .map_err(builder_error)?;
+    let list_len = emit_list_length(state, unit, iterable.runtime)?;
+    let list_len_f64 = state
+        .builder
+        .build_unsigned_int_to_float(list_len, state.f64_type, "list_iter_len_f64")
+        .map_err(builder_error)?;
+    let is_list = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            iterable.runtime.tag,
+            tag_const(state, TAG_LIST),
+            "iterable_is_list",
+        )
+        .map_err(builder_error)?;
+    let end_value = state
+        .builder
+        .build_select(is_list, list_len_f64, iterable.runtime.value, "iter_end_value")
+        .map_err(builder_error)?
+        .into_float_value();
+    state
+        .builder
+        .build_store(end_ptr, end_value)
+        .map_err(builder_error)?;
+
+    unit.iterators.insert(
+        for_iter_offset,
+        IteratorSlots {
+            current_ptr,
+            end_ptr,
+        },
+    );
+
+    push_value(state, unit, iterable.runtime)
+}
+
+fn emit_for_iter<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    next_bb: Option<BasicBlock<'ctx>>,
+) -> Result<(), String> {
+    let iter_marker_info = pop_value_info(state, unit)?;
+    let iter_marker = iter_marker_info.runtime;
+    let slots = *unit
+        .iterators
+        .get(&instruction.offset)
+        .ok_or_else(|| error_at(instruction, "FOR_ITER missing iterator state"))?;
+    let body_bb = next_bb.ok_or_else(|| error_at(instruction, "FOR_ITER has no body block"))?;
+    let end_offset = jump_target(instruction)?;
+    let end_bb = *unit.offset_to_block.get(&end_offset).ok_or_else(|| {
+        error_at(
+            instruction,
+            format!("FOR_ITER target offset {end_offset} not found"),
+        )
+    })?;
+
+    let current = state
+        .builder
+        .build_load(state.f64_type, slots.current_ptr, "iter_current")
+        .map_err(builder_error)?
+        .into_float_value();
+    let end = state
+        .builder
+        .build_load(state.f64_type, slots.end_ptr, "iter_end")
+        .map_err(builder_error)?
+        .into_float_value();
+    let in_range = state
+        .builder
+        .build_float_compare(FloatPredicate::OLT, current, end, "iter_has_next")
+        .map_err(builder_error)?;
+
+    let current_block = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| error_at(instruction, "missing current block for FOR_ITER"))?;
+    let function = current_block
+        .get_parent()
+        .ok_or_else(|| error_at(instruction, "missing current function for FOR_ITER"))?;
+    let yield_bb = state
+        .context
+        .append_basic_block(function, &format!("for{}_yield", instruction.offset));
+    state
+        .builder
+        .build_conditional_branch(in_range, yield_bb, end_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(yield_bb);
+    let next = state
+        .builder
+        .build_float_add(current, state.f64_type.const_float(1.0), "iter_next")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(slots.current_ptr, next)
+        .map_err(builder_error)?;
+    push_value(state, unit, iter_marker)?;
+    emit_push_iter_item(state, unit, iter_marker, current)?;
+    state
+        .builder
+        .build_unconditional_branch(body_bb)
+        .map_err(builder_error)?;
+    Ok(())
+}

@@ -1,0 +1,678 @@
+fn emit_load<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let name = extract_name(instruction)
+        .ok_or_else(|| error_at(instruction, "unable to resolve symbol name"))?;
+
+    if instruction.opname != "LOAD_FAST" && name == "print" {
+        unit.call_targets.push(CallTarget::Print);
+        return Ok(());
+    }
+
+    if instruction.opname != "LOAD_FAST" && name == "range" {
+        unit.call_targets.push(CallTarget::Range);
+        return Ok(());
+    }
+
+    if instruction.opname != "LOAD_FAST" && name == "len" {
+        unit.call_targets.push(CallTarget::Len);
+        return Ok(());
+    }
+
+    if instruction.opname != "LOAD_FAST" && name == "sum" {
+        unit.call_targets.push(CallTarget::Sum);
+        return Ok(());
+    }
+
+    if instruction.opname != "LOAD_FAST" && name == "min" {
+        unit.call_targets.push(CallTarget::Min);
+        return Ok(());
+    }
+
+    if instruction.opname != "LOAD_FAST" && name == "max" {
+        unit.call_targets.push(CallTarget::Max);
+        return Ok(());
+    }
+
+    if instruction.opname != "LOAD_FAST" && name == "abs" {
+        unit.call_targets.push(CallTarget::Abs);
+        return Ok(());
+    }
+
+    if instruction.opname != "LOAD_FAST" && name == "int" {
+        unit.call_targets.push(CallTarget::Int);
+        return Ok(());
+    }
+
+    if instruction.opname != "LOAD_FAST" && name == "float" {
+        unit.call_targets.push(CallTarget::Float);
+        return Ok(());
+    }
+
+    if instruction.opname != "LOAD_FAST" && name == "str" {
+        unit.call_targets.push(CallTarget::Str);
+        return Ok(());
+    }
+
+    if instruction.opname != "LOAD_FAST" && name == "list" {
+        unit.call_targets.push(CallTarget::List);
+        return Ok(());
+    }
+
+    if instruction.opname != "LOAD_FAST" && name == "reversed" {
+        unit.call_targets.push(CallTarget::Reversed);
+        return Ok(());
+    }
+
+    if instruction.opname != "LOAD_FAST" && matches!(name.as_str(), "exit" | "quit") {
+        unit.call_targets.push(CallTarget::Exit);
+        return Ok(());
+    }
+
+    if instruction.opname != "LOAD_FAST" && state.function_names.contains(&name) {
+        unit.call_targets.push(CallTarget::UserFunction(name));
+        return Ok(());
+    }
+
+    if let Some(id) = unit.known_string_locals.get(&name).copied() {
+        return push_string_id(state, unit, id);
+    }
+
+    let ptr = unit
+        .locals
+        .get(&name)
+        .ok_or_else(|| error_at(instruction, format!("symbol '{name}' is undefined")))?;
+    let value = state
+        .builder
+        .build_load(state.f64_type, *ptr, "load_var")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag_ptr = unit
+        .local_tags
+        .get(&name)
+        .ok_or_else(|| error_at(instruction, format!("symbol tag '{name}' is undefined")))?;
+    let tag = state
+        .builder
+        .build_load(state.i32_type, *tag_ptr, "load_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+    let known_tag = unit
+        .known_tag_locals
+        .get(&name)
+        .copied()
+        .or_else(|| tag.get_zero_extended_constant());
+    push_value_info(
+        state,
+        unit,
+        StackValueInfo {
+            runtime: RuntimeValue { value, tag },
+            known_string_id: None,
+            known_tag,
+        },
+    )
+}
+
+fn emit_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let argc = instruction
+        .arg
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| error_at(instruction, "CALL missing argument count"))?;
+
+    let mut args = Vec::with_capacity(argc);
+    for _ in 0..argc {
+        args.push(pop_value_info(state, unit)?);
+    }
+    args.reverse();
+
+    match unit.call_targets.pop() {
+        Some(CallTarget::Print) => {
+            for arg in args {
+                emit_print_value(state, unit, arg.runtime)?;
+            }
+            push_number(state, unit, state.f64_type.const_float(0.0))
+        }
+        Some(CallTarget::Range) => {
+            if args.len() != 1 {
+                return Err(error_at(
+                    instruction,
+                    format!("range currently supports exactly one argument, got {argc}"),
+                ));
+            }
+            push_value(
+                state,
+                unit,
+                RuntimeValue {
+                    value: args[0].runtime.value,
+                    tag: tag_const(state, TAG_RANGE),
+                },
+            )
+        }
+        Some(CallTarget::Len) => {
+            if args.len() != 1 {
+                return Err(error_at(instruction, format!("len expects one argument, got {argc}")));
+            }
+            let len = emit_len_value(state, unit, args[0])?;
+            push_number(state, unit, len)
+        }
+        Some(CallTarget::Sum) => {
+            if args.len() != 1 {
+                return Err(error_at(instruction, format!("sum expects one argument, got {argc}")));
+            }
+            let sum = emit_list_sum(state, unit, args[0].runtime)?;
+            push_number(state, unit, sum)
+        }
+        Some(CallTarget::Min) => {
+            if args.len() != 1 {
+                return Err(error_at(instruction, format!("min expects one argument, got {argc}")));
+            }
+            let min = emit_list_min_max(state, unit, args[0].runtime, false)?;
+            push_number(state, unit, min)
+        }
+        Some(CallTarget::Max) => {
+            if args.len() != 1 {
+                return Err(error_at(instruction, format!("max expects one argument, got {argc}")));
+            }
+            let max = emit_list_min_max(state, unit, args[0].runtime, true)?;
+            push_number(state, unit, max)
+        }
+        Some(CallTarget::Abs) => {
+            if args.len() != 1 {
+                return Err(error_at(instruction, format!("abs expects one argument, got {argc}")));
+            }
+            let value = args[0].runtime.value;
+            let zero = state.f64_type.const_float(0.0);
+            let neg = state
+                .builder
+                .build_float_neg(value, "abs_neg")
+                .map_err(builder_error)?;
+            let is_negative = state
+                .builder
+                .build_float_compare(FloatPredicate::OLT, value, zero, "abs_is_negative")
+                .map_err(builder_error)?;
+            let out = state
+                .builder
+                .build_select(is_negative, neg, value, "abs_value")
+                .map_err(builder_error)?
+                .into_float_value();
+            push_number(state, unit, out)
+        }
+        Some(CallTarget::Int) => {
+            if args.len() != 1 {
+                return Err(error_at(instruction, format!("int expects one argument, got {argc}")));
+            }
+            let int_value = state
+                .builder
+                .build_float_to_signed_int(args[0].runtime.value, state.i32_type, "int_cast")
+                .map_err(builder_error)?;
+            let out = state
+                .builder
+                .build_signed_int_to_float(int_value, state.f64_type, "int_cast_f64")
+                .map_err(builder_error)?;
+            push_number(state, unit, out)
+        }
+        Some(CallTarget::Float) => {
+            if args.len() != 1 {
+                return Err(error_at(instruction, format!("float expects one argument, got {argc}")));
+            }
+            push_number(state, unit, args[0].runtime.value)
+        }
+        Some(CallTarget::Str) => {
+            if args.len() != 1 {
+                return Err(error_at(instruction, format!("str expects one argument, got {argc}")));
+            }
+            push_value(state, unit, args[0].runtime)
+        }
+        Some(CallTarget::List) => {
+            if args.len() != 1 {
+                return Err(error_at(
+                    instruction,
+                    format!("list currently supports exactly one argument, got {argc}"),
+                ));
+            }
+            emit_list_copy(state, unit, args[0].runtime, false)
+        }
+        Some(CallTarget::Reversed) => {
+            if args.len() != 1 {
+                return Err(error_at(
+                    instruction,
+                    format!("reversed currently supports exactly one argument, got {argc}"),
+                ));
+            }
+            emit_list_copy(state, unit, args[0].runtime, true)
+        }
+        Some(CallTarget::ListMethod(name)) => emit_list_method(state, unit, instruction, &name, args),
+        Some(CallTarget::Exit) => {
+            let code = if args.is_empty() {
+                state.i32_type.const_zero()
+            } else if args.len() == 1 {
+                state
+                    .builder
+                    .build_float_to_signed_int(args[0].runtime.value, state.i32_type, "exit_code")
+                    .map_err(builder_error)?
+            } else {
+                return Err(error_at(
+                    instruction,
+                    format!("exit currently supports at most one argument, got {argc}"),
+                ));
+            };
+            state
+                .builder
+                .build_call(state.exit_fn, &[code.into()], "exit_call")
+                .map_err(builder_error)?;
+            state.builder.build_unreachable().map_err(builder_error)?;
+            Ok(())
+        }
+        Some(CallTarget::Format) => {
+            if args.len() != 1 {
+                return Err(error_at(
+                    instruction,
+                    format!("format currently supports exactly one argument, got {argc}"),
+                ));
+            }
+            let template = pop_value_info(state, unit)?;
+            let result = emit_string_format(state, instruction, template, args[0])?;
+            push_value(state, unit, result)
+        }
+        Some(CallTarget::UserFunction(name)) => {
+            let callee = *state
+                .functions
+                .get(&name)
+                .ok_or_else(|| error_at(instruction, format!("function '{name}' is undefined")))?;
+            if callee.count_params() as usize != argc {
+                return Err(error_at(
+                    instruction,
+                    format!(
+                        "function '{name}' expects {} arguments, got {argc}",
+                        callee.count_params()
+                    ),
+                ));
+            }
+            let args = args
+                .iter()
+                .map(|arg| arg.runtime.value.into())
+                .collect::<Vec<_>>();
+            let ret = state
+                .builder
+                .build_call(callee, &args, "call")
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| error_at(instruction, "function returned void"))?
+                .into_float_value();
+            let tag = *state.function_return_tags.get(&name).unwrap_or(&TAG_NUMBER);
+            push_value(
+                state,
+                unit,
+                RuntimeValue {
+                    value: ret,
+                    tag: tag_const(state, tag),
+                },
+            )
+        }
+        None => Err(error_at(instruction, "CALL has no callable target")),
+    }
+}
+
+fn emit_build_list<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let count = instruction
+        .arg
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| error_at(instruction, "BUILD_LIST missing element count"))?;
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        items.push(pop_value(state, unit)?);
+    }
+    items.reverse();
+
+    let id = allocate_list(state, unit)?;
+    let list = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(id, state.f64_type, "list_id_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_LIST),
+    };
+    for item in items {
+        emit_list_append_value(state, unit, list, item)?;
+    }
+    push_value(state, unit, list)
+}
+
+fn emit_const_array_list<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let items = const_array_values(state, instruction)?;
+    let id = allocate_list(state, unit)?;
+    let list = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(id, state.f64_type, "const_list_id_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_LIST),
+    };
+    for item in items {
+        emit_list_append_value(state, unit, list, item)?;
+    }
+    push_value(state, unit, list)
+}
+
+fn emit_list_extend<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let count = instruction
+        .arg
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| error_at(instruction, "LIST_EXTEND missing argument count"))?;
+    if count != 1 {
+        return Err(error_at(
+            instruction,
+            format!("LIST_EXTEND currently supports exactly one source, got {count}"),
+        ));
+    }
+    let source = pop_value_info(state, unit)?;
+    let target = pop_value(state, unit)?;
+    if known_or_const_tag(source, TAG_LIST) {
+        let length = emit_list_length(state, unit, source.runtime)?;
+        let index_ptr = state
+            .builder
+            .build_alloca(state.i32_type, "list_extend_i")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(index_ptr, state.i32_type.const_zero())
+            .map_err(builder_error)?;
+        emit_counted_loop(state, "list_extend", index_ptr, length, |state| {
+            let index = state
+                .builder
+                .build_load(state.i32_type, index_ptr, "list_extend_index")
+                .map_err(builder_error)?
+                .into_int_value();
+            let item = emit_list_load_index(state, unit, source.runtime, index)?;
+            emit_list_append_value(state, unit, target, item)
+        })?;
+    } else {
+        return Err(error_at(
+            instruction,
+            "LIST_EXTEND source is not a supported list value",
+        ));
+    }
+    push_value(state, unit, target)
+}
+
+fn emit_binary_subscr<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let index = pop_value(state, unit)?;
+    let container = pop_value_info(state, unit)?;
+    let value = if known_or_const_tag(container, TAG_DICT) {
+        emit_dict_load_key(state, unit, container.runtime, index)
+            .map_err(|msg| error_at(instruction, msg))?
+    } else {
+        let index = float_to_i32(state, index.value, "subscr_index")?;
+        emit_list_load_index(state, unit, container.runtime, index)
+            .map_err(|msg| error_at(instruction, msg))?
+    };
+    push_value(state, unit, value)
+}
+
+fn emit_store_subscr<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let index = pop_value(state, unit)?;
+    let container = pop_value_info(state, unit)?;
+    let value = pop_value(state, unit)?;
+    if known_or_const_tag(container, TAG_DICT) {
+        emit_dict_store_key(state, unit, container.runtime, index, value)
+            .map_err(|msg| error_at(instruction, msg))
+    } else {
+        let index = float_to_i32(state, index.value, "store_subscr_index")?;
+        emit_list_store_index(state, unit, container.runtime, index, value)
+            .map_err(|msg| error_at(instruction, msg))
+    }
+}
+
+fn emit_list_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    args: Vec<StackValueInfo<'ctx>>,
+) -> Result<(), String> {
+    let receiver = pop_value(state, unit)?;
+    match name {
+        "append" => {
+            if args.len() != 1 {
+                return Err(error_at(instruction, "append expects one argument"));
+            }
+            emit_list_append_value(state, unit, receiver, args[0].runtime)?;
+            push_number(state, unit, state.f64_type.const_float(0.0))
+        }
+        "pop" => {
+            if !args.is_empty() {
+                return Err(error_at(instruction, "pop currently supports no arguments"));
+            }
+            let value = emit_list_pop_value(state, unit, receiver)?;
+            push_value(state, unit, value)
+        }
+        "count" => {
+            if args.len() != 1 {
+                return Err(error_at(instruction, "count expects one argument"));
+            }
+            let value = emit_list_count_value(state, unit, receiver, args[0].runtime)?;
+            push_number(state, unit, value)
+        }
+        "index" => {
+            if args.len() != 1 {
+                return Err(error_at(instruction, "index expects one argument"));
+            }
+            let value = emit_list_index_value(state, unit, receiver, args[0].runtime)?;
+            push_number(state, unit, value)
+        }
+        "sort" => {
+            if !args.is_empty() {
+                return Err(error_at(instruction, "sort currently supports no arguments"));
+            }
+            emit_list_sort(state, unit, receiver)?;
+            push_number(state, unit, state.f64_type.const_float(0.0))
+        }
+        "reverse" => {
+            if !args.is_empty() {
+                return Err(error_at(instruction, "reverse currently supports no arguments"));
+            }
+            emit_list_reverse_in_place(state, unit, receiver)?;
+            push_number(state, unit, state.f64_type.const_float(0.0))
+        }
+        _ => Err(error_at(
+            instruction,
+            format!("list method '{name}' is not supported"),
+        )),
+    }
+}
+
+fn emit_len_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    value: StackValueInfo<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    if known_or_const_tag(value, TAG_STRING) {
+        let Some(id) = value
+            .known_string_id
+            .or_else(|| const_string_id(state, value.runtime.value))
+        else {
+            return Err("len currently requires known string constants".to_owned());
+        };
+        return Ok(state
+            .f64_type
+            .const_float(state.string_values[id].chars().count() as f64));
+    }
+    let len = if known_or_const_tag(value, TAG_DICT) {
+        emit_dict_length(state, unit, value.runtime)?
+    } else {
+        emit_list_length(state, unit, value.runtime)?
+    };
+    state
+        .builder
+        .build_unsigned_int_to_float(len, state.f64_type, "len_f64")
+        .map_err(builder_error)
+}
+
+fn emit_list_sum<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    let length = emit_list_length(state, unit, list)?;
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "list_sum_i")
+        .map_err(builder_error)?;
+    let sum_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "list_sum")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(sum_ptr, state.f64_type.const_float(0.0))
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "list_sum", index_ptr, length, |state| {
+        let index = state
+            .builder
+            .build_load(state.i32_type, index_ptr, "list_sum_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let item = emit_list_load_index(state, unit, list, index)?;
+        let current = state
+            .builder
+            .build_load(state.f64_type, sum_ptr, "list_sum_current")
+            .map_err(builder_error)?
+            .into_float_value();
+        let next = state
+            .builder
+            .build_float_add(current, item.value, "list_sum_next")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(sum_ptr, next)
+            .map_err(builder_error)?;
+        Ok(())
+    })?;
+    Ok(state
+        .builder
+        .build_load(state.f64_type, sum_ptr, "list_sum_result")
+        .map_err(builder_error)?
+        .into_float_value())
+}
+
+fn emit_list_min_max<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+    want_max: bool,
+) -> Result<FloatValue<'ctx>, String> {
+    let length = emit_list_length(state, unit, list)?;
+    let result_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "list_min_max")
+        .map_err(builder_error)?;
+    let zero = state.i32_type.const_zero();
+    let first = emit_list_load_index(state, unit, list, zero)?;
+    state
+        .builder
+        .build_store(result_ptr, first.value)
+        .map_err(builder_error)?;
+
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "list_min_max_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, state.i32_type.const_int(1, false))
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "list_min_max", index_ptr, length, |state| {
+        let index = state
+            .builder
+            .build_load(state.i32_type, index_ptr, "list_min_max_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let item = emit_list_load_index(state, unit, list, index)?;
+        let current = state
+            .builder
+            .build_load(state.f64_type, result_ptr, "list_min_max_current")
+            .map_err(builder_error)?
+            .into_float_value();
+        let pred = if want_max {
+            FloatPredicate::OGT
+        } else {
+            FloatPredicate::OLT
+        };
+        let should_replace = state
+            .builder
+            .build_float_compare(pred, item.value, current, "list_min_max_cmp")
+            .map_err(builder_error)?;
+        let next = state
+            .builder
+            .build_select(should_replace, item.value, current, "list_min_max_next")
+            .map_err(builder_error)?
+            .into_float_value();
+        state
+            .builder
+            .build_store(result_ptr, next)
+            .map_err(builder_error)?;
+        Ok(())
+    })?;
+    Ok(state
+        .builder
+        .build_load(state.f64_type, result_ptr, "list_min_max_result")
+        .map_err(builder_error)?
+        .into_float_value())
+}
+
+fn emit_load_attr<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let name = extract_name(instruction)
+        .ok_or_else(|| error_at(instruction, "unable to resolve attribute name"))?;
+    if matches!(
+        name.as_str(),
+        "append" | "pop" | "count" | "index" | "sort" | "reverse"
+    ) {
+        let receiver = pop_value(state, unit)?;
+        unit.call_targets
+            .push(CallTarget::ListMethod(name.to_owned()));
+        return push_value(state, unit, receiver);
+    }
+    if name == "format" {
+        unit.call_targets.push(CallTarget::Format);
+        Ok(())
+    } else {
+        Err(error_at(
+            instruction,
+            format!("attribute '{name}' is not supported by native lowering"),
+        ))
+    }
+}

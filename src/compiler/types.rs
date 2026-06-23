@@ -1,0 +1,113 @@
+const STACK_DEPTH: u32 = 1024;
+const TAG_NUMBER: u64 = 0;
+const TAG_BOOL: u64 = 1;
+const TAG_RANGE: u64 = 2;
+const TAG_STRING: u64 = 4;
+const TAG_LIST: u64 = 5;
+const TAG_DICT: u64 = 6;
+const MAX_LISTS: u32 = 16;
+const MAX_DICTS: u32 = 16;
+const INITIAL_LIST_CAPACITY: u64 = 8;
+const INITIAL_DICT_CAPACITY: u64 = 8;
+
+#[derive(Clone, Debug)]
+pub struct CodeUnit {
+    pub name: String,
+    pub arg_count: usize,
+    pub varnames: Vec<String>,
+    pub instructions: Vec<PyInstruction>,
+}
+
+struct CompilerState<'ctx> {
+    context: &'ctx Context,
+    module: Module<'ctx>,
+    builder: Builder<'ctx>,
+    f64_type: FloatType<'ctx>,
+    i32_type: IntType<'ctx>,
+    stack_type: ArrayType<'ctx>,
+    tag_stack_type: ArrayType<'ctx>,
+    ptr_type: PointerType<'ctx>,
+    list_ptrs_type: ArrayType<'ctx>,
+    list_lengths_type: ArrayType<'ctx>,
+    dict_ptrs_type: ArrayType<'ctx>,
+    dict_lengths_type: ArrayType<'ctx>,
+    floor_fn: FunctionValue<'ctx>,
+    printf_fn: FunctionValue<'ctx>,
+    malloc_fn: FunctionValue<'ctx>,
+    realloc_fn: FunctionValue<'ctx>,
+    free_fn: FunctionValue<'ctx>,
+    exit_fn: FunctionValue<'ctx>,
+    functions: HashMap<String, FunctionValue<'ctx>>,
+    function_names: HashSet<String>,
+    function_return_tags: HashMap<String, u64>,
+    string_ids: HashMap<String, usize>,
+    string_values: Vec<String>,
+}
+
+struct UnitState<'ctx> {
+    stack_ptr: PointerValue<'ctx>,
+    tag_stack_ptr: PointerValue<'ctx>,
+    sp_ptr: PointerValue<'ctx>,
+    locals: HashMap<String, PointerValue<'ctx>>,
+    local_tags: HashMap<String, PointerValue<'ctx>>,
+    list_value_ptrs_ptr: PointerValue<'ctx>,
+    list_tag_ptrs_ptr: PointerValue<'ctx>,
+    list_lengths_ptr: PointerValue<'ctx>,
+    list_capacities_ptr: PointerValue<'ctx>,
+    next_list_id_ptr: PointerValue<'ctx>,
+    dict_key_values_ptr: PointerValue<'ctx>,
+    dict_key_tags_ptr: PointerValue<'ctx>,
+    dict_values_ptr: PointerValue<'ctx>,
+    dict_value_tags_ptr: PointerValue<'ctx>,
+    dict_lengths_ptr: PointerValue<'ctx>,
+    dict_capacities_ptr: PointerValue<'ctx>,
+    next_dict_id_ptr: PointerValue<'ctx>,
+    known_string_locals: HashMap<String, usize>,
+    known_tag_locals: HashMap<String, u64>,
+    call_targets: Vec<CallTarget>,
+    blocks: Vec<BasicBlock<'ctx>>,
+    offset_to_block: HashMap<usize, BasicBlock<'ctx>>,
+    get_iter_to_for_iter: HashMap<usize, usize>,
+    iterators: HashMap<usize, IteratorSlots<'ctx>>,
+    known_string_stack: Vec<Option<usize>>,
+    known_tag_stack: Vec<Option<u64>>,
+}
+
+#[derive(Copy, Clone)]
+struct RuntimeValue<'ctx> {
+    value: FloatValue<'ctx>,
+    tag: IntValue<'ctx>,
+}
+
+#[derive(Copy, Clone)]
+struct StackValueInfo<'ctx> {
+    runtime: RuntimeValue<'ctx>,
+    known_string_id: Option<usize>,
+    known_tag: Option<u64>,
+}
+
+#[derive(Copy, Clone)]
+struct IteratorSlots<'ctx> {
+    current_ptr: PointerValue<'ctx>,
+    end_ptr: PointerValue<'ctx>,
+}
+
+#[derive(Clone, Debug)]
+enum CallTarget {
+    Print,
+    Range,
+    Len,
+    Sum,
+    Min,
+    Max,
+    Abs,
+    Int,
+    Float,
+    Str,
+    Exit,
+    Format,
+    List,
+    Reversed,
+    ListMethod(String),
+    UserFunction(String),
+}
