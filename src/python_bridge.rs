@@ -33,6 +33,8 @@ import sys
 def normalize(value):
     if isinstance(value, (bool, int, float, str)) or value is None:
         return value
+    if isinstance(value, (tuple, list)):
+        return [normalize(item) for item in value]
     return repr(value)
 
 

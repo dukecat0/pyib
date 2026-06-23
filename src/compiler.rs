@@ -14,8 +14,10 @@ const STACK_DEPTH: u32 = 1024;
 const TAG_NUMBER: u64 = 0;
 const TAG_BOOL: u64 = 1;
 const TAG_RANGE: u64 = 2;
-const TAG_ITER: u64 = 3;
 const TAG_STRING: u64 = 4;
+const TAG_LIST: u64 = 5;
+const MAX_LISTS: u32 = 16;
+const LIST_CAPACITY: u32 = 32;
 
 #[derive(Clone, Debug)]
 pub struct CodeUnit {
@@ -33,6 +35,9 @@ struct CompilerState<'ctx> {
     i32_type: IntType<'ctx>,
     stack_type: ArrayType<'ctx>,
     tag_stack_type: ArrayType<'ctx>,
+    list_values_type: ArrayType<'ctx>,
+    list_tags_type: ArrayType<'ctx>,
+    list_lengths_type: ArrayType<'ctx>,
     floor_fn: FunctionValue<'ctx>,
     printf_fn: FunctionValue<'ctx>,
     exit_fn: FunctionValue<'ctx>,
@@ -49,13 +54,19 @@ struct UnitState<'ctx> {
     sp_ptr: PointerValue<'ctx>,
     locals: HashMap<String, PointerValue<'ctx>>,
     local_tags: HashMap<String, PointerValue<'ctx>>,
+    list_values_ptr: PointerValue<'ctx>,
+    list_tags_ptr: PointerValue<'ctx>,
+    list_lengths_ptr: PointerValue<'ctx>,
+    next_list_id_ptr: PointerValue<'ctx>,
     known_string_locals: HashMap<String, usize>,
+    known_tag_locals: HashMap<String, u64>,
     call_targets: Vec<CallTarget>,
     blocks: Vec<BasicBlock<'ctx>>,
     offset_to_block: HashMap<usize, BasicBlock<'ctx>>,
     get_iter_to_for_iter: HashMap<usize, usize>,
     iterators: HashMap<usize, IteratorSlots<'ctx>>,
     known_string_stack: Vec<Option<usize>>,
+    known_tag_stack: Vec<Option<u64>>,
 }
 
 #[derive(Copy, Clone)]
@@ -68,6 +79,7 @@ struct RuntimeValue<'ctx> {
 struct StackValueInfo<'ctx> {
     runtime: RuntimeValue<'ctx>,
     known_string_id: Option<usize>,
+    known_tag: Option<u64>,
 }
 
 #[derive(Copy, Clone)]
@@ -82,6 +94,9 @@ enum CallTarget {
     Range,
     Exit,
     Format,
+    List,
+    Reversed,
+    ListMethod(String),
     UserFunction(String),
 }
 
@@ -94,6 +109,9 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     let i8_ptr = context.ptr_type(AddressSpace::default());
     let stack_type = f64_type.array_type(STACK_DEPTH);
     let tag_stack_type = i32_type.array_type(STACK_DEPTH);
+    let list_values_type = f64_type.array_type(LIST_CAPACITY).array_type(MAX_LISTS);
+    let list_tags_type = i32_type.array_type(LIST_CAPACITY).array_type(MAX_LISTS);
+    let list_lengths_type = i32_type.array_type(MAX_LISTS);
 
     let floor_fn = module.add_function(
         "llvm.floor.f64",
@@ -139,6 +157,9 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         i32_type,
         stack_type,
         tag_stack_type,
+        list_values_type,
+        list_tags_type,
+        list_lengths_type,
         floor_fn,
         printf_fn,
         exit_fn,
@@ -201,9 +222,29 @@ fn emit_code_unit<'ctx>(state: &mut CompilerState<'ctx>, unit: &CodeUnit) -> Res
         .builder
         .build_alloca(state.i32_type, "sp")
         .map_err(builder_error)?;
+    let list_values_ptr = state
+        .builder
+        .build_alloca(state.list_values_type, "list_values")
+        .map_err(builder_error)?;
+    let list_tags_ptr = state
+        .builder
+        .build_alloca(state.list_tags_type, "list_tags")
+        .map_err(builder_error)?;
+    let list_lengths_ptr = state
+        .builder
+        .build_alloca(state.list_lengths_type, "list_lengths")
+        .map_err(builder_error)?;
+    let next_list_id_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "next_list_id")
+        .map_err(builder_error)?;
     state
         .builder
         .build_store(sp_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(next_list_id_ptr, state.i32_type.const_zero())
         .map_err(builder_error)?;
 
     let mut locals = HashMap::new();
@@ -293,13 +334,19 @@ fn emit_code_unit<'ctx>(state: &mut CompilerState<'ctx>, unit: &CodeUnit) -> Res
         sp_ptr,
         locals,
         local_tags,
+        list_values_ptr,
+        list_tags_ptr,
+        list_lengths_ptr,
+        next_list_id_ptr,
         known_string_locals: HashMap::new(),
+        known_tag_locals: HashMap::new(),
         call_targets: Vec::new(),
         blocks: llvm_blocks,
         offset_to_block,
         get_iter_to_for_iter: collect_get_iter_successors(&unit.instructions),
         iterators: HashMap::new(),
         known_string_stack: Vec::new(),
+        known_tag_stack: Vec::new(),
     };
 
     for (block_index, block) in blocks.iter().enumerate() {
@@ -341,6 +388,9 @@ fn emit_instruction<'ctx>(
     match instruction.opname.as_str() {
         "CACHE" | "EXTENDED_ARG" | "NOP" | "RESUME" | "PUSH_NULL" | "PRECALL" => Ok(()),
         "LOAD_CONST" => {
+            if instruction.argval.as_array().is_some() {
+                return emit_const_array_list(state, unit, instruction);
+            }
             let value = const_runtime_value(state, instruction)?;
             push_value(state, unit, value)
         }
@@ -376,12 +426,20 @@ fn emit_instruction<'ctx>(
                 .or_else(|| const_string_id(state, value.value))
             {
                 if is_const_string_tag(state, value.tag) || state.string_values.get(id).is_some() {
-                    unit.known_string_locals.insert(name, id);
+                    unit.known_string_locals.insert(name.clone(), id);
                 } else {
                     unit.known_string_locals.remove(&name);
                 }
             } else {
                 unit.known_string_locals.remove(&name);
+            }
+            if let Some(tag) = value_info
+                .known_tag
+                .or_else(|| value.tag.get_zero_extended_constant())
+            {
+                unit.known_tag_locals.insert(name, tag);
+            } else {
+                unit.known_tag_locals.remove(&name);
             }
             Ok(())
         }
@@ -402,6 +460,10 @@ fn emit_instruction<'ctx>(
         "COMPARE_OP" => emit_compare_op(state, unit, instruction.argrepr.as_str()),
         "FORMAT_VALUE" => Ok(()),
         "BUILD_STRING" => emit_build_string(state, unit, instruction),
+        "BUILD_LIST" => emit_build_list(state, unit, instruction),
+        "LIST_EXTEND" => emit_list_extend(state, unit, instruction),
+        "BINARY_SUBSCR" => emit_binary_subscr(state, unit, instruction),
+        "STORE_SUBSCR" => emit_store_subscr(state, unit, instruction),
         "LOAD_ATTR" => emit_load_attr(state, unit, instruction),
         "GET_ITER" => emit_get_iter(state, unit, instruction),
         "FOR_ITER" => emit_for_iter(state, unit, instruction, next_bb),
@@ -477,6 +539,16 @@ fn emit_load<'ctx>(
         return Ok(());
     }
 
+    if instruction.opname != "LOAD_FAST" && name == "list" {
+        unit.call_targets.push(CallTarget::List);
+        return Ok(());
+    }
+
+    if instruction.opname != "LOAD_FAST" && name == "reversed" {
+        unit.call_targets.push(CallTarget::Reversed);
+        return Ok(());
+    }
+
     if instruction.opname != "LOAD_FAST" && matches!(name.as_str(), "exit" | "quit") {
         unit.call_targets.push(CallTarget::Exit);
         return Ok(());
@@ -509,7 +581,20 @@ fn emit_load<'ctx>(
         .build_load(state.i32_type, *tag_ptr, "load_tag")
         .map_err(builder_error)?
         .into_int_value();
-    push_value(state, unit, RuntimeValue { value, tag })
+    let known_tag = unit
+        .known_tag_locals
+        .get(&name)
+        .copied()
+        .or_else(|| tag.get_zero_extended_constant());
+    push_value_info(
+        state,
+        unit,
+        StackValueInfo {
+            runtime: RuntimeValue { value, tag },
+            known_string_id: None,
+            known_tag,
+        },
+    )
 }
 
 fn emit_call<'ctx>(
@@ -551,6 +636,25 @@ fn emit_call<'ctx>(
                 },
             )
         }
+        Some(CallTarget::List) => {
+            if args.len() != 1 {
+                return Err(error_at(
+                    instruction,
+                    format!("list currently supports exactly one argument, got {argc}"),
+                ));
+            }
+            emit_list_copy(state, unit, args[0].runtime, false)
+        }
+        Some(CallTarget::Reversed) => {
+            if args.len() != 1 {
+                return Err(error_at(
+                    instruction,
+                    format!("reversed currently supports exactly one argument, got {argc}"),
+                ));
+            }
+            emit_list_copy(state, unit, args[0].runtime, true)
+        }
+        Some(CallTarget::ListMethod(name)) => emit_list_method(state, unit, instruction, &name, args),
         Some(CallTarget::Exit) => {
             let code = if args.is_empty() {
                 state.i32_type.const_zero()
@@ -623,13 +727,200 @@ fn emit_call<'ctx>(
     }
 }
 
+fn emit_build_list<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let count = instruction
+        .arg
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| error_at(instruction, "BUILD_LIST missing element count"))?;
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        items.push(pop_value(state, unit)?);
+    }
+    items.reverse();
+
+    let id = allocate_list(state, unit)?;
+    let list = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(id, state.f64_type, "list_id_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_LIST),
+    };
+    for item in items {
+        emit_list_append_value(state, unit, list, item)?;
+    }
+    push_value(state, unit, list)
+}
+
+fn emit_const_array_list<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let items = const_array_values(state, instruction)?;
+    let id = allocate_list(state, unit)?;
+    let list = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(id, state.f64_type, "const_list_id_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_LIST),
+    };
+    for item in items {
+        emit_list_append_value(state, unit, list, item)?;
+    }
+    push_value(state, unit, list)
+}
+
+fn emit_list_extend<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let count = instruction
+        .arg
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| error_at(instruction, "LIST_EXTEND missing argument count"))?;
+    if count != 1 {
+        return Err(error_at(
+            instruction,
+            format!("LIST_EXTEND currently supports exactly one source, got {count}"),
+        ));
+    }
+    let source = pop_value_info(state, unit)?;
+    let target = pop_value(state, unit)?;
+    if known_or_const_tag(source, TAG_LIST) {
+        let length = emit_list_length(state, unit, source.runtime)?;
+        let index_ptr = state
+            .builder
+            .build_alloca(state.i32_type, "list_extend_i")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(index_ptr, state.i32_type.const_zero())
+            .map_err(builder_error)?;
+        emit_counted_loop(state, "list_extend", index_ptr, length, |state| {
+            let index = state
+                .builder
+                .build_load(state.i32_type, index_ptr, "list_extend_index")
+                .map_err(builder_error)?
+                .into_int_value();
+            let item = emit_list_load_index(state, unit, source.runtime, index)?;
+            emit_list_append_value(state, unit, target, item)
+        })?;
+    } else {
+        return Err(error_at(
+            instruction,
+            "LIST_EXTEND source is not a supported list value",
+        ));
+    }
+    push_value(state, unit, target)
+}
+
+fn emit_binary_subscr<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let index = pop_value(state, unit)?;
+    let list = pop_value(state, unit)?;
+    let index = float_to_i32(state, index.value, "subscr_index")?;
+    let value = emit_list_load_index(state, unit, list, index)
+        .map_err(|msg| error_at(instruction, msg))?;
+    push_value(state, unit, value)
+}
+
+fn emit_store_subscr<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let index = pop_value(state, unit)?;
+    let list = pop_value(state, unit)?;
+    let value = pop_value(state, unit)?;
+    let index = float_to_i32(state, index.value, "store_subscr_index")?;
+    emit_list_store_index(state, unit, list, index, value)
+        .map_err(|msg| error_at(instruction, msg))
+}
+
+fn emit_list_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    args: Vec<StackValueInfo<'ctx>>,
+) -> Result<(), String> {
+    let receiver = pop_value(state, unit)?;
+    match name {
+        "append" => {
+            if args.len() != 1 {
+                return Err(error_at(instruction, "append expects one argument"));
+            }
+            emit_list_append_value(state, unit, receiver, args[0].runtime)?;
+            push_number(state, unit, state.f64_type.const_float(0.0))
+        }
+        "pop" => {
+            if !args.is_empty() {
+                return Err(error_at(instruction, "pop currently supports no arguments"));
+            }
+            let value = emit_list_pop_value(state, unit, receiver)?;
+            push_value(state, unit, value)
+        }
+        "count" => {
+            if args.len() != 1 {
+                return Err(error_at(instruction, "count expects one argument"));
+            }
+            let value = emit_list_count_value(state, unit, receiver, args[0].runtime)?;
+            push_number(state, unit, value)
+        }
+        "index" => {
+            if args.len() != 1 {
+                return Err(error_at(instruction, "index expects one argument"));
+            }
+            let value = emit_list_index_value(state, unit, receiver, args[0].runtime)?;
+            push_number(state, unit, value)
+        }
+        "sort" => {
+            if !args.is_empty() {
+                return Err(error_at(instruction, "sort currently supports no arguments"));
+            }
+            emit_list_sort(state, unit, receiver)?;
+            push_number(state, unit, state.f64_type.const_float(0.0))
+        }
+        "reverse" => {
+            if !args.is_empty() {
+                return Err(error_at(instruction, "reverse currently supports no arguments"));
+            }
+            emit_list_reverse_in_place(state, unit, receiver)?;
+            push_number(state, unit, state.f64_type.const_float(0.0))
+        }
+        _ => Err(error_at(
+            instruction,
+            format!("list method '{name}' is not supported"),
+        )),
+    }
+}
+
 fn emit_load_attr<'ctx>(
-    _state: &mut CompilerState<'ctx>,
+    state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
 ) -> Result<(), String> {
     let name = extract_name(instruction)
         .ok_or_else(|| error_at(instruction, "unable to resolve attribute name"))?;
+    if matches!(
+        name.as_str(),
+        "append" | "pop" | "count" | "index" | "sort" | "reverse"
+    ) {
+        let receiver = pop_value(state, unit)?;
+        unit.call_targets
+            .push(CallTarget::ListMethod(name.to_owned()));
+        return push_value(state, unit, receiver);
+    }
     if name == "format" {
         unit.call_targets.push(CallTarget::Format);
         Ok(())
@@ -667,6 +958,7 @@ fn emit_build_string<'ctx>(
         result = StackValueInfo {
             known_string_id: const_string_id(state, runtime.value),
             runtime,
+            known_tag: runtime.tag.get_zero_extended_constant(),
         };
     }
     push_value(state, unit, result.runtime)
@@ -677,7 +969,7 @@ fn emit_get_iter<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
 ) -> Result<(), String> {
-    let iterable = pop_value(state, unit)?;
+    let iterable = pop_value_info(state, unit)?;
     let for_iter_offset = *unit
         .get_iter_to_for_iter
         .get(&instruction.offset)
@@ -695,9 +987,28 @@ fn emit_get_iter<'ctx>(
         .builder
         .build_store(current_ptr, state.f64_type.const_float(0.0))
         .map_err(builder_error)?;
+    let list_len = emit_list_length(state, unit, iterable.runtime)?;
+    let list_len_f64 = state
+        .builder
+        .build_unsigned_int_to_float(list_len, state.f64_type, "list_iter_len_f64")
+        .map_err(builder_error)?;
+    let is_list = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            iterable.runtime.tag,
+            tag_const(state, TAG_LIST),
+            "iterable_is_list",
+        )
+        .map_err(builder_error)?;
+    let end_value = state
+        .builder
+        .build_select(is_list, list_len_f64, iterable.runtime.value, "iter_end_value")
+        .map_err(builder_error)?
+        .into_float_value();
     state
         .builder
-        .build_store(end_ptr, iterable.value)
+        .build_store(end_ptr, end_value)
         .map_err(builder_error)?;
 
     unit.iterators.insert(
@@ -708,14 +1019,7 @@ fn emit_get_iter<'ctx>(
         },
     );
 
-    push_value(
-        state,
-        unit,
-        RuntimeValue {
-            value: state.f64_type.const_float(for_iter_offset as f64),
-            tag: tag_const(state, TAG_ITER),
-        },
-    )
+    push_value(state, unit, iterable.runtime)
 }
 
 fn emit_for_iter<'ctx>(
@@ -724,7 +1028,8 @@ fn emit_for_iter<'ctx>(
     instruction: &PyInstruction,
     next_bb: Option<BasicBlock<'ctx>>,
 ) -> Result<(), String> {
-    let _iter_marker = pop_value(state, unit)?;
+    let iter_marker_info = pop_value_info(state, unit)?;
+    let iter_marker = iter_marker_info.runtime;
     let slots = *unit
         .iterators
         .get(&instruction.offset)
@@ -777,20 +1082,571 @@ fn emit_for_iter<'ctx>(
         .builder
         .build_store(slots.current_ptr, next)
         .map_err(builder_error)?;
-    push_value(
-        state,
-        unit,
-        RuntimeValue {
-            value: state.f64_type.const_float(instruction.offset as f64),
-            tag: tag_const(state, TAG_ITER),
-        },
-    )?;
-    push_number(state, unit, current)?;
+    push_value(state, unit, iter_marker)?;
+    emit_push_iter_item(state, unit, iter_marker, current)?;
     state
         .builder
         .build_unconditional_branch(body_bb)
         .map_err(builder_error)?;
     Ok(())
+}
+
+fn allocate_list<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let id = state
+        .builder
+        .build_load(state.i32_type, unit.next_list_id_ptr, "list_id")
+        .map_err(builder_error)?
+        .into_int_value();
+    let next = state
+        .builder
+        .build_int_add(id, state.i32_type.const_int(1, false), "next_list_id")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(unit.next_list_id_ptr, next)
+        .map_err(builder_error)?;
+    let len_ptr = emit_list_length_ptr(state, unit, id)?;
+    state
+        .builder
+        .build_store(len_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    Ok(id)
+}
+
+fn emit_list_copy<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    source: RuntimeValue<'ctx>,
+    reverse: bool,
+) -> Result<(), String> {
+    let target_id = allocate_list(state, unit)?;
+    let target = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(target_id, state.f64_type, "copy_list_id_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_LIST),
+    };
+    let length = emit_list_length(state, unit, source)?;
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "list_copy_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "list_copy", index_ptr, length, |state| {
+        let index = state
+            .builder
+            .build_load(state.i32_type, index_ptr, "list_copy_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let source_index = if reverse {
+            let last = state
+                .builder
+                .build_int_sub(length, state.i32_type.const_int(1, false), "copy_last")
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_int_sub(last, index, "copy_reverse_index")
+                .map_err(builder_error)?
+        } else {
+            index
+        };
+        let item = emit_list_load_index(state, unit, source, source_index)?;
+        emit_list_append_value(state, unit, target, item)
+    })?;
+    push_value(state, unit, target)
+}
+
+fn emit_push_iter_item<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    iter_marker: RuntimeValue<'ctx>,
+    current: FloatValue<'ctx>,
+) -> Result<(), String> {
+    let current_block = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| "missing current block while yielding iterator item".to_owned())?;
+    let function = current_block
+        .get_parent()
+        .ok_or_else(|| "missing function while yielding iterator item".to_owned())?;
+    let list_bb = state.context.append_basic_block(function, "iter_yield_list");
+    let range_bb = state.context.append_basic_block(function, "iter_yield_range");
+    let after_bb = state.context.append_basic_block(function, "iter_yield_after");
+    let value_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "iter_item_value")
+        .map_err(builder_error)?;
+    let tag_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "iter_item_tag")
+        .map_err(builder_error)?;
+    let is_list = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            iter_marker.tag,
+            tag_const(state, TAG_LIST),
+            "iter_marker_is_list",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_list, list_bb, range_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(list_bb);
+    let index = float_to_i32(state, current, "list_iter_index")?;
+    let item = emit_list_load_index(state, unit, iter_marker, index)?;
+    state
+        .builder
+        .build_store(value_ptr, item.value)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(tag_ptr, item.tag)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(range_bb);
+    state
+        .builder
+        .build_store(value_ptr, current)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(tag_ptr, tag_const(state, TAG_NUMBER))
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(after_bb);
+    let value = state
+        .builder
+        .build_load(state.f64_type, value_ptr, "iter_item_value_load")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_ptr, "iter_item_tag_load")
+        .map_err(builder_error)?
+        .into_int_value();
+    push_value(state, unit, RuntimeValue { value, tag })
+}
+
+fn emit_list_append_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let id = float_to_i32(state, list.value, "append_list_id")?;
+    let len_ptr = emit_list_length_ptr(state, unit, id)?;
+    let len = state
+        .builder
+        .build_load(state.i32_type, len_ptr, "list_len")
+        .map_err(builder_error)?
+        .into_int_value();
+    emit_list_store_index(state, unit, list, len, value)?;
+    let next_len = state
+        .builder
+        .build_int_add(len, state.i32_type.const_int(1, false), "list_len_inc")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(len_ptr, next_len)
+        .map_err(builder_error)?;
+    Ok(())
+}
+
+fn emit_list_pop_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = float_to_i32(state, list.value, "pop_list_id")?;
+    let len_ptr = emit_list_length_ptr(state, unit, id)?;
+    let len = state
+        .builder
+        .build_load(state.i32_type, len_ptr, "list_len")
+        .map_err(builder_error)?
+        .into_int_value();
+    let index = state
+        .builder
+        .build_int_sub(len, state.i32_type.const_int(1, false), "pop_index")
+        .map_err(builder_error)?;
+    let value = emit_list_load_index(state, unit, list, index)?;
+    state
+        .builder
+        .build_store(len_ptr, index)
+        .map_err(builder_error)?;
+    Ok(value)
+}
+
+fn emit_list_count_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    let length = emit_list_length(state, unit, list)?;
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "list_count_i")
+        .map_err(builder_error)?;
+    let count_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "list_count")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(count_ptr, state.f64_type.const_float(0.0))
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "list_count", index_ptr, length, |state| {
+        let index = state
+            .builder
+            .build_load(state.i32_type, index_ptr, "list_count_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let item = emit_list_load_index(state, unit, list, index)?;
+        let eq = emit_runtime_equal(state, item, needle)?;
+        let current = state
+            .builder
+            .build_load(state.f64_type, count_ptr, "list_count_current")
+            .map_err(builder_error)?
+            .into_float_value();
+        let addend = state
+            .builder
+            .build_unsigned_int_to_float(eq, state.f64_type, "list_count_addend")
+            .map_err(builder_error)?;
+        let next = state
+            .builder
+            .build_float_add(current, addend, "list_count_next")
+            .map_err(builder_error)?;
+        state.builder.build_store(count_ptr, next).map_err(builder_error)?;
+        Ok(())
+    })?;
+    Ok(state
+        .builder
+        .build_load(state.f64_type, count_ptr, "list_count_result")
+        .map_err(builder_error)?
+        .into_float_value())
+}
+
+fn emit_list_index_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    let length = emit_list_length(state, unit, list)?;
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "list_index_i")
+        .map_err(builder_error)?;
+    let result_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "list_index_result")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(result_ptr, state.i32_type.const_int(u32::MAX as u64, false))
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "list_index", index_ptr, length, |state| {
+        let index = state
+            .builder
+            .build_load(state.i32_type, index_ptr, "list_index_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let result = state
+            .builder
+            .build_load(state.i32_type, result_ptr, "list_index_current")
+            .map_err(builder_error)?
+            .into_int_value();
+        let not_found = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                result,
+                state.i32_type.const_int(u32::MAX as u64, false),
+                "list_index_not_found",
+            )
+            .map_err(builder_error)?;
+        let item = emit_list_load_index(state, unit, list, index)?;
+        let eq = emit_runtime_equal(state, item, needle)?;
+        let should_store = state
+            .builder
+            .build_and(not_found, eq, "list_index_should_store")
+            .map_err(builder_error)?;
+        let next_result = state
+            .builder
+            .build_select(should_store, index, result, "list_index_next_result")
+            .map_err(builder_error)?
+            .into_int_value();
+        state
+            .builder
+            .build_store(result_ptr, next_result)
+            .map_err(builder_error)?;
+        Ok(())
+    })?;
+    let result = state
+        .builder
+        .build_load(state.i32_type, result_ptr, "list_index_result")
+        .map_err(builder_error)?
+        .into_int_value();
+    state
+        .builder
+        .build_signed_int_to_float(result, state.f64_type, "list_index_result_f64")
+        .map_err(builder_error)
+}
+
+fn emit_list_sort<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let length = emit_list_length(state, unit, list)?;
+    let i_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "list_sort_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(i_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "list_sort_outer", i_ptr, length, |state| {
+        let j_ptr = state
+            .builder
+            .build_alloca(state.i32_type, "list_sort_j")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(j_ptr, state.i32_type.const_zero())
+            .map_err(builder_error)?;
+        emit_counted_loop(state, "list_sort_inner", j_ptr, length, |state| {
+            let j = state
+                .builder
+                .build_load(state.i32_type, j_ptr, "list_sort_j_value")
+                .map_err(builder_error)?
+                .into_int_value();
+            let next = state
+                .builder
+                .build_int_add(j, state.i32_type.const_int(1, false), "list_sort_j_next")
+                .map_err(builder_error)?;
+            let in_bounds = state
+                .builder
+                .build_int_compare(inkwell::IntPredicate::ULT, next, length, "sort_next_in_bounds")
+                .map_err(builder_error)?;
+            let current_block = state
+                .builder
+                .get_insert_block()
+                .ok_or_else(|| "missing current block while sorting list".to_owned())?;
+            let function = current_block
+                .get_parent()
+                .ok_or_else(|| "missing function while sorting list".to_owned())?;
+            let compare_bb = state.context.append_basic_block(function, "list_sort_compare");
+            let after_bb = state.context.append_basic_block(function, "list_sort_after_compare");
+            state
+                .builder
+                .build_conditional_branch(in_bounds, compare_bb, after_bb)
+                .map_err(builder_error)?;
+            state.builder.position_at_end(compare_bb);
+            let lhs = emit_list_load_index(state, unit, list, j)?;
+            let rhs = emit_list_load_index(state, unit, list, next)?;
+            let swap = state
+                .builder
+                .build_float_compare(FloatPredicate::OGT, lhs.value, rhs.value, "list_sort_swap")
+                .map_err(builder_error)?;
+            let swap_bb = state.context.append_basic_block(function, "list_sort_swap");
+            state
+                .builder
+                .build_conditional_branch(swap, swap_bb, after_bb)
+                .map_err(builder_error)?;
+            state.builder.position_at_end(swap_bb);
+            emit_list_store_index(state, unit, list, j, rhs)?;
+            emit_list_store_index(state, unit, list, next, lhs)?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+            state.builder.position_at_end(after_bb);
+            Ok(())
+        })
+    })
+}
+
+fn emit_list_reverse_in_place<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let length = emit_list_length(state, unit, list)?;
+    let half = state
+        .builder
+        .build_int_unsigned_div(length, state.i32_type.const_int(2, false), "list_reverse_half")
+        .map_err(builder_error)?;
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "list_reverse_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "list_reverse", index_ptr, half, |state| {
+        let index = state
+            .builder
+            .build_load(state.i32_type, index_ptr, "list_reverse_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let last = state
+            .builder
+            .build_int_sub(length, state.i32_type.const_int(1, false), "list_reverse_last")
+            .map_err(builder_error)?;
+        let opposite = state
+            .builder
+            .build_int_sub(last, index, "list_reverse_opposite")
+            .map_err(builder_error)?;
+        let lhs = emit_list_load_index(state, unit, list, index)?;
+        let rhs = emit_list_load_index(state, unit, list, opposite)?;
+        emit_list_store_index(state, unit, list, index, rhs)?;
+        emit_list_store_index(state, unit, list, opposite, lhs)
+    })
+}
+
+fn emit_list_length<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let id = float_to_i32(state, list.value, "list_len_id")?;
+    let ptr = emit_list_length_ptr(state, unit, id)?;
+    Ok(state
+        .builder
+        .build_load(state.i32_type, ptr, "list_len")
+        .map_err(builder_error)?
+        .into_int_value())
+}
+
+fn emit_list_load_index<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+    index: IntValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = float_to_i32(state, list.value, "list_load_id")?;
+    let value_ptr = emit_list_value_ptr(state, unit, id, index)?;
+    let tag_ptr = emit_list_tag_ptr(state, unit, id, index)?;
+    let value = state
+        .builder
+        .build_load(state.f64_type, value_ptr, "list_value")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_ptr, "list_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue { value, tag })
+}
+
+fn emit_list_store_index<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+    index: IntValue<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let id = float_to_i32(state, list.value, "list_store_id")?;
+    let value_ptr = emit_list_value_ptr(state, unit, id, index)?;
+    let tag_ptr = emit_list_tag_ptr(state, unit, id, index)?;
+    state
+        .builder
+        .build_store(value_ptr, value.value)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(tag_ptr, value.tag)
+        .map_err(builder_error)?;
+    Ok(())
+}
+
+fn emit_list_length_ptr<'ctx>(
+    state: &CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    id: IntValue<'ctx>,
+) -> Result<PointerValue<'ctx>, String> {
+    let zero = state.i32_type.const_zero();
+    unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(
+                state.list_lengths_type,
+                unit.list_lengths_ptr,
+                &[zero, id],
+                "list_length_ptr",
+            )
+            .map_err(builder_error)
+    }
+}
+
+fn emit_list_value_ptr<'ctx>(
+    state: &CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    id: IntValue<'ctx>,
+    index: IntValue<'ctx>,
+) -> Result<PointerValue<'ctx>, String> {
+    let zero = state.i32_type.const_zero();
+    unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(
+                state.list_values_type,
+                unit.list_values_ptr,
+                &[zero, id, index],
+                "list_value_ptr",
+            )
+            .map_err(builder_error)
+    }
+}
+
+fn emit_list_tag_ptr<'ctx>(
+    state: &CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    id: IntValue<'ctx>,
+    index: IntValue<'ctx>,
+) -> Result<PointerValue<'ctx>, String> {
+    let zero = state.i32_type.const_zero();
+    unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(
+                state.list_tags_type,
+                unit.list_tags_ptr,
+                &[zero, id, index],
+                "list_tag_ptr",
+            )
+            .map_err(builder_error)
+    }
 }
 
 fn emit_print_value<'ctx>(
@@ -807,6 +1663,7 @@ fn emit_print_value<'ctx>(
         .ok_or_else(|| "missing current function while printing".to_owned())?;
     let bool_bb = state.context.append_basic_block(function, "print_bool");
     let string_bb = state.context.append_basic_block(function, "print_string");
+    let list_bb = state.context.append_basic_block(function, "print_list");
     let number_bb = state.context.append_basic_block(function, "print_number");
     let after_bb = state.context.append_basic_block(function, "print_after");
 
@@ -828,6 +1685,24 @@ fn emit_print_value<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(dispatch_non_bool);
+    let is_list = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            value.tag,
+            tag_const(state, TAG_LIST),
+            "is_list",
+        )
+        .map_err(builder_error)?;
+    let dispatch_non_list = state
+        .context
+        .append_basic_block(function, "print_dispatch_non_list");
+    state
+        .builder
+        .build_conditional_branch(is_list, list_bb, dispatch_non_list)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(dispatch_non_list);
     let is_string = state
         .builder
         .build_int_compare(
@@ -898,6 +1773,9 @@ fn emit_print_value<'ctx>(
     state.builder.position_at_end(string_bb);
     emit_print_string_value(state, value.value, after_bb)?;
 
+    state.builder.position_at_end(list_bb);
+    emit_print_list_value(state, unit, value, after_bb)?;
+
     state.builder.position_at_end(number_bb);
     let fmt = state
         .builder
@@ -918,6 +1796,119 @@ fn emit_print_value<'ctx>(
 
     state.builder.position_at_end(after_bb);
     let _ = unit;
+    Ok(())
+}
+
+fn emit_print_list_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+    after_bb: BasicBlock<'ctx>,
+) -> Result<(), String> {
+    let open = state
+        .builder
+        .build_global_string_ptr("[", "list_open")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_call(state.printf_fn, &[open.as_pointer_value().into()], "print_list_open")
+        .map_err(builder_error)?;
+    let length = emit_list_length(state, unit, list)?;
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "print_list_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "print_list", index_ptr, length, |state| {
+        let index = state
+            .builder
+            .build_load(state.i32_type, index_ptr, "print_list_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let is_first = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                index,
+                state.i32_type.const_zero(),
+                "print_list_is_first",
+            )
+            .map_err(builder_error)?;
+        let current_block = state
+            .builder
+            .get_insert_block()
+            .ok_or_else(|| "missing current block while printing list".to_owned())?;
+        let function = current_block
+            .get_parent()
+            .ok_or_else(|| "missing function while printing list".to_owned())?;
+        let comma_bb = state.context.append_basic_block(function, "print_list_comma");
+        let value_bb = state.context.append_basic_block(function, "print_list_value");
+        state
+            .builder
+            .build_conditional_branch(is_first, value_bb, comma_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(comma_bb);
+        let comma = state
+            .builder
+            .build_global_string_ptr(", ", "list_comma")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_call(
+                state.printf_fn,
+                &[comma.as_pointer_value().into()],
+                "print_list_comma_call",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(value_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(value_bb);
+        let item = emit_list_load_index(state, unit, list, index)?;
+        emit_print_inline_value(state, unit, item)
+    })?;
+    let close = state
+        .builder
+        .build_global_string_ptr("]\n", "list_close")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_call(
+            state.printf_fn,
+            &[close.as_pointer_value().into()],
+            "print_list_close",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+    Ok(())
+}
+
+fn emit_print_inline_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &UnitState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let fmt = state
+        .builder
+        .build_global_string_ptr("%.15g", "fmt_print_inline")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_call(
+            state.printf_fn,
+            &[fmt.as_pointer_value().into(), value.value.into()],
+            "print_inline_number_call",
+        )
+        .map_err(builder_error)?;
     Ok(())
 }
 
@@ -1210,6 +2201,109 @@ fn emit_compare_op<'ctx>(
     push_bool(state, unit, out)
 }
 
+fn emit_runtime_equal<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let tag_eq = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::EQ, lhs.tag, rhs.tag, "value_tag_eq")
+        .map_err(builder_error)?;
+    let value_eq = state
+        .builder
+        .build_float_compare(FloatPredicate::OEQ, lhs.value, rhs.value, "value_eq")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_and(tag_eq, value_eq, "runtime_eq")
+        .map_err(builder_error)
+}
+
+fn emit_counted_loop<'ctx, F>(
+    state: &mut CompilerState<'ctx>,
+    name: &str,
+    index_ptr: PointerValue<'ctx>,
+    end: IntValue<'ctx>,
+    mut body: F,
+) -> Result<(), String>
+where
+    F: FnMut(&mut CompilerState<'ctx>) -> Result<(), String>,
+{
+    let current_block = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| format!("missing current block before {name} loop"))?;
+    let function = current_block
+        .get_parent()
+        .ok_or_else(|| format!("missing current function before {name} loop"))?;
+    let cond_bb = state.context.append_basic_block(function, &format!("{name}_cond"));
+    let body_bb = state.context.append_basic_block(function, &format!("{name}_body"));
+    let after_bb = state.context.append_basic_block(function, &format!("{name}_after"));
+    state
+        .builder
+        .build_unconditional_branch(cond_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(cond_bb);
+    let index = state
+        .builder
+        .build_load(state.i32_type, index_ptr, &format!("{name}_index"))
+        .map_err(builder_error)?
+        .into_int_value();
+    let keep_going = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::ULT, index, end, &format!("{name}_keep_going"))
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(keep_going, body_bb, after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(body_bb);
+    body(state)?;
+    if !block_has_terminator(state) {
+        let current = state
+            .builder
+            .build_load(state.i32_type, index_ptr, &format!("{name}_current"))
+            .map_err(builder_error)?
+            .into_int_value();
+        let next = state
+            .builder
+            .build_int_add(current, state.i32_type.const_int(1, false), &format!("{name}_next"))
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(index_ptr, next)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(cond_bb)
+            .map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(after_bb);
+    Ok(())
+}
+
+fn float_to_i32<'ctx>(
+    state: &CompilerState<'ctx>,
+    value: FloatValue<'ctx>,
+    name: &str,
+) -> Result<IntValue<'ctx>, String> {
+    state
+        .builder
+        .build_float_to_unsigned_int(value, state.i32_type, name)
+        .map_err(builder_error)
+}
+
+fn known_or_const_tag(value: StackValueInfo<'_>, expected: u64) -> bool {
+    value
+        .known_tag
+        .or_else(|| value.runtime.tag.get_zero_extended_constant())
+        == Some(expected)
+}
+
 fn emit_conditional_jump<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -1286,6 +2380,24 @@ fn push_value<'ctx>(
     } else {
         None
     };
+    let known_tag = value.tag.get_zero_extended_constant();
+    push_value_info(
+        state,
+        unit,
+        StackValueInfo {
+            runtime: value,
+            known_string_id,
+            known_tag,
+        },
+    )
+}
+
+fn push_value_info<'ctx>(
+    state: &CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value_info: StackValueInfo<'ctx>,
+) -> Result<(), String> {
+    let value = value_info.runtime;
     let sp = state
         .builder
         .build_load(state.i32_type, unit.sp_ptr, "sp")
@@ -1325,7 +2437,8 @@ fn push_value<'ctx>(
         .builder
         .build_store(unit.sp_ptr, next_sp)
         .map_err(builder_error)?;
-    unit.known_string_stack.push(known_string_id);
+    unit.known_string_stack.push(value_info.known_string_id);
+    unit.known_tag_stack.push(value_info.known_tag);
     Ok(())
 }
 
@@ -1341,6 +2454,7 @@ fn pop_value_info<'ctx>(
     unit: &mut UnitState<'ctx>,
 ) -> Result<StackValueInfo<'ctx>, String> {
     let known_string_id = unit.known_string_stack.pop().flatten();
+    let known_tag = unit.known_tag_stack.pop().flatten();
     let sp = state
         .builder
         .build_load(state.i32_type, unit.sp_ptr, "sp")
@@ -1390,6 +2504,7 @@ fn pop_value_info<'ctx>(
     Ok(StackValueInfo {
         runtime: RuntimeValue { value, tag },
         known_string_id,
+        known_tag,
     })
 }
 
@@ -1411,7 +2526,19 @@ fn validate_supported_unit(unit: &CodeUnit) -> Result<(), String> {
 fn validate_const(instruction: &PyInstruction) -> Result<(), String> {
     match &instruction.argval {
         JsonValue::String(_) => Ok(()),
+        JsonValue::Array(values) => values
+            .iter()
+            .try_for_each(|value| validate_json_const(instruction, value)),
         _ => const_number(instruction).map(|_| ()),
+    }
+}
+
+fn validate_json_const(instruction: &PyInstruction, value: &JsonValue) -> Result<(), String> {
+    match value {
+        JsonValue::String(_) | JsonValue::Number(_) | JsonValue::Bool(_) | JsonValue::Null => {
+            Ok(())
+        }
+        _ => Err(error_at(instruction, "constant type is not supported")),
     }
 }
 
@@ -1448,6 +2575,61 @@ fn const_runtime_value<'ctx>(
         value: state.f64_type.const_float(const_number(instruction)?),
         tag: tag_const(state, const_tag(instruction)),
     })
+}
+
+fn const_array_values<'ctx>(
+    state: &CompilerState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<Vec<RuntimeValue<'ctx>>, String> {
+    let values = instruction
+        .argval
+        .as_array()
+        .ok_or_else(|| error_at(instruction, "LIST_EXTEND source constant is not an array"))?;
+    values
+        .iter()
+        .map(|value| const_json_runtime_value(state, instruction, value))
+        .collect()
+}
+
+fn const_json_runtime_value<'ctx>(
+    state: &CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    value: &JsonValue,
+) -> Result<RuntimeValue<'ctx>, String> {
+    match value {
+        JsonValue::Number(number) => Ok(RuntimeValue {
+            value: state.f64_type.const_float(
+                number
+                    .as_f64()
+                    .ok_or_else(|| error_at(instruction, "numeric list constant is not supported"))?,
+            ),
+            tag: tag_const(state, TAG_NUMBER),
+        }),
+        JsonValue::Bool(value) => Ok(RuntimeValue {
+            value: state
+                .f64_type
+                .const_float(if *value { 1.0 } else { 0.0 }),
+            tag: tag_const(state, TAG_BOOL),
+        }),
+        JsonValue::Null => Ok(RuntimeValue {
+            value: state.f64_type.const_float(0.0),
+            tag: tag_const(state, TAG_NUMBER),
+        }),
+        JsonValue::String(text) => {
+            let id = *state
+                .string_ids
+                .get(text)
+                .ok_or_else(|| error_at(instruction, "string list constant missing from string table"))?;
+            Ok(RuntimeValue {
+                value: state.f64_type.const_float(id as f64),
+                tag: tag_const(state, TAG_STRING),
+            })
+        }
+        JsonValue::Array(_) | JsonValue::Object(_) => Err(error_at(
+            instruction,
+            "nested constant list extension is not supported",
+        )),
+    }
 }
 
 fn const_tag(instruction: &PyInstruction) -> u64 {
@@ -1806,6 +2988,10 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "COMPARE_OP"
             | "FORMAT_VALUE"
             | "BUILD_STRING"
+            | "BUILD_LIST"
+            | "LIST_EXTEND"
+            | "BINARY_SUBSCR"
+            | "STORE_SUBSCR"
             | "LOAD_ATTR"
             | "GET_ITER"
             | "FOR_ITER"
