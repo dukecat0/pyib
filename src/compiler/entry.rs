@@ -11,6 +11,30 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     let list_lengths_type = i32_type.array_type(MAX_LISTS);
     let dict_ptrs_type = ptr_type.array_type(MAX_DICTS);
     let dict_lengths_type = i32_type.array_type(MAX_DICTS);
+    let list_value_ptrs_global = module.add_global(list_ptrs_type, None, "pyib_list_value_ptrs");
+    let list_tag_ptrs_global = module.add_global(list_ptrs_type, None, "pyib_list_tag_ptrs");
+    let list_lengths_global = module.add_global(list_lengths_type, None, "pyib_list_lengths");
+    let list_capacities_global = module.add_global(list_lengths_type, None, "pyib_list_capacities");
+    let next_list_id_global = module.add_global(i32_type, None, "pyib_next_list_id");
+    let dict_key_values_global = module.add_global(dict_ptrs_type, None, "pyib_dict_key_values");
+    let dict_key_tags_global = module.add_global(dict_ptrs_type, None, "pyib_dict_key_tags");
+    let dict_values_global = module.add_global(dict_ptrs_type, None, "pyib_dict_values");
+    let dict_value_tags_global = module.add_global(dict_ptrs_type, None, "pyib_dict_value_tags");
+    let dict_lengths_global = module.add_global(dict_lengths_type, None, "pyib_dict_lengths");
+    let dict_capacities_global = module.add_global(dict_lengths_type, None, "pyib_dict_capacities");
+    let next_dict_id_global = module.add_global(i32_type, None, "pyib_next_dict_id");
+    list_value_ptrs_global.set_initializer(&list_ptrs_type.const_zero());
+    list_tag_ptrs_global.set_initializer(&list_ptrs_type.const_zero());
+    list_lengths_global.set_initializer(&list_lengths_type.const_zero());
+    list_capacities_global.set_initializer(&list_lengths_type.const_zero());
+    next_list_id_global.set_initializer(&i32_type.const_zero());
+    dict_key_values_global.set_initializer(&dict_ptrs_type.const_zero());
+    dict_key_tags_global.set_initializer(&dict_ptrs_type.const_zero());
+    dict_values_global.set_initializer(&dict_ptrs_type.const_zero());
+    dict_value_tags_global.set_initializer(&dict_ptrs_type.const_zero());
+    dict_lengths_global.set_initializer(&dict_lengths_type.const_zero());
+    dict_capacities_global.set_initializer(&dict_lengths_type.const_zero());
+    next_dict_id_global.set_initializer(&i32_type.const_zero());
 
     let floor_fn = module.add_function(
         "llvm.floor.f64",
@@ -53,7 +77,11 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         } else {
             format!("py_fn_{}", sanitize_ident(&unit.name))
         };
-        let params = vec![f64_type.into(); unit.arg_count];
+        let mut params = Vec::with_capacity(unit.arg_count * 2);
+        for _ in 0..unit.arg_count {
+            params.push(f64_type.into());
+            params.push(i32_type.into());
+        }
         let function = module.add_function(&function_name, f64_type.fn_type(&params, false), None);
         function.set_linkage(Linkage::Internal);
         functions.insert(unit.name.clone(), function);
@@ -78,6 +106,18 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         list_lengths_type,
         dict_ptrs_type,
         dict_lengths_type,
+        list_value_ptrs_ptr: list_value_ptrs_global.as_pointer_value(),
+        list_tag_ptrs_ptr: list_tag_ptrs_global.as_pointer_value(),
+        list_lengths_ptr: list_lengths_global.as_pointer_value(),
+        list_capacities_ptr: list_capacities_global.as_pointer_value(),
+        next_list_id_ptr: next_list_id_global.as_pointer_value(),
+        dict_key_values_ptr: dict_key_values_global.as_pointer_value(),
+        dict_key_tags_ptr: dict_key_tags_global.as_pointer_value(),
+        dict_values_ptr: dict_values_global.as_pointer_value(),
+        dict_value_tags_ptr: dict_value_tags_global.as_pointer_value(),
+        dict_lengths_ptr: dict_lengths_global.as_pointer_value(),
+        dict_capacities_ptr: dict_capacities_global.as_pointer_value(),
+        next_dict_id_ptr: next_dict_id_global.as_pointer_value(),
         floor_fn,
         printf_fn,
         malloc_fn,
@@ -170,65 +210,21 @@ fn emit_code_unit<'ctx>(state: &mut CompilerState<'ctx>, unit: &CodeUnit) -> Res
         .builder
         .build_alloca(state.i32_type, "sp")
         .map_err(builder_error)?;
-    let list_value_ptrs_ptr = state
-        .builder
-        .build_alloca(state.list_ptrs_type, "list_value_ptrs")
-        .map_err(builder_error)?;
-    let list_tag_ptrs_ptr = state
-        .builder
-        .build_alloca(state.list_ptrs_type, "list_tag_ptrs")
-        .map_err(builder_error)?;
-    let list_lengths_ptr = state
-        .builder
-        .build_alloca(state.list_lengths_type, "list_lengths")
-        .map_err(builder_error)?;
-    let list_capacities_ptr = state
-        .builder
-        .build_alloca(state.list_lengths_type, "list_capacities")
-        .map_err(builder_error)?;
-    let next_list_id_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "next_list_id")
-        .map_err(builder_error)?;
-    let dict_key_values_ptr = state
-        .builder
-        .build_alloca(state.dict_ptrs_type, "dict_key_values")
-        .map_err(builder_error)?;
-    let dict_key_tags_ptr = state
-        .builder
-        .build_alloca(state.dict_ptrs_type, "dict_key_tags")
-        .map_err(builder_error)?;
-    let dict_values_ptr = state
-        .builder
-        .build_alloca(state.dict_ptrs_type, "dict_values")
-        .map_err(builder_error)?;
-    let dict_value_tags_ptr = state
-        .builder
-        .build_alloca(state.dict_ptrs_type, "dict_value_tags")
-        .map_err(builder_error)?;
-    let dict_lengths_ptr = state
-        .builder
-        .build_alloca(state.dict_lengths_type, "dict_lengths")
-        .map_err(builder_error)?;
-    let dict_capacities_ptr = state
-        .builder
-        .build_alloca(state.dict_lengths_type, "dict_capacities")
-        .map_err(builder_error)?;
-    let next_dict_id_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "next_dict_id")
-        .map_err(builder_error)?;
+    let list_value_ptrs_ptr = state.list_value_ptrs_ptr;
+    let list_tag_ptrs_ptr = state.list_tag_ptrs_ptr;
+    let list_lengths_ptr = state.list_lengths_ptr;
+    let list_capacities_ptr = state.list_capacities_ptr;
+    let next_list_id_ptr = state.next_list_id_ptr;
+    let dict_key_values_ptr = state.dict_key_values_ptr;
+    let dict_key_tags_ptr = state.dict_key_tags_ptr;
+    let dict_values_ptr = state.dict_values_ptr;
+    let dict_value_tags_ptr = state.dict_value_tags_ptr;
+    let dict_lengths_ptr = state.dict_lengths_ptr;
+    let dict_capacities_ptr = state.dict_capacities_ptr;
+    let next_dict_id_ptr = state.next_dict_id_ptr;
     state
         .builder
         .build_store(sp_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(next_list_id_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(next_dict_id_ptr, state.i32_type.const_zero())
         .map_err(builder_error)?;
 
     let mut locals = HashMap::new();
@@ -258,19 +254,27 @@ fn emit_code_unit<'ctx>(state: &mut CompilerState<'ctx>, unit: &CodeUnit) -> Res
     }
 
     let fast_names = collect_fast_index_names(unit);
-    for (index, arg) in function.get_param_iter().enumerate() {
+    for index in 0..unit.arg_count {
         if let Some(name) = fast_names.get(&index) {
             if let Some(ptr) = locals.get(name) {
+                let value_arg = function
+                    .get_nth_param((index * 2) as u32)
+                    .ok_or_else(|| format!("missing value parameter {index} for {}", unit.name))?
+                    .into_float_value();
                 state
                     .builder
-                    .build_store(*ptr, arg.into_float_value())
+                    .build_store(*ptr, value_arg)
                     .map_err(builder_error)?;
-                if let Some(tag_ptr) = local_tags.get(name) {
-                    state
-                        .builder
-                        .build_store(*tag_ptr, tag_const(state, TAG_NUMBER))
-                        .map_err(builder_error)?;
-                }
+            }
+            if let Some(tag_ptr) = local_tags.get(name) {
+                let tag_arg = function
+                    .get_nth_param((index * 2 + 1) as u32)
+                    .ok_or_else(|| format!("missing tag parameter {index} for {}", unit.name))?
+                    .into_int_value();
+                state
+                    .builder
+                    .build_store(*tag_ptr, tag_arg)
+                    .map_err(builder_error)?;
             }
         }
     }
@@ -303,6 +307,7 @@ fn emit_code_unit<'ctx>(state: &mut CompilerState<'ctx>, unit: &CodeUnit) -> Res
             iterators: HashMap::new(),
             known_string_stack: Vec::new(),
             known_tag_stack: Vec::new(),
+            cleanup_runtime_on_return: unit.name == "<module>",
         };
         emit_unit_return(state, &empty_unit, state.f64_type.const_float(0.0))?;
         return Ok(());
@@ -364,6 +369,7 @@ fn emit_code_unit<'ctx>(state: &mut CompilerState<'ctx>, unit: &CodeUnit) -> Res
         iterators: HashMap::new(),
         known_string_stack: Vec::new(),
         known_tag_stack: Vec::new(),
+        cleanup_runtime_on_return: unit.name == "<module>",
     };
 
     for (block_index, block) in blocks.iter().enumerate() {

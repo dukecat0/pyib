@@ -63,7 +63,9 @@ fn emit_unit_return<'ctx>(
         .builder
         .build_store(ret_ptr, value)
         .map_err(builder_error)?;
-    emit_free_lists(state, unit)?;
+    if unit.cleanup_runtime_on_return {
+        emit_free_lists(state, unit)?;
+    }
     let ret = state
         .builder
         .build_load(state.f64_type, ret_ptr, "return_value_load")

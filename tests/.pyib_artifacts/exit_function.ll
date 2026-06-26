@@ -1,6 +1,18 @@
 ; ModuleID = 'pyib'
 source_filename = "pyib"
 
+@pyib_list_value_ptrs = local_unnamed_addr global [16 x ptr] zeroinitializer
+@pyib_list_tag_ptrs = local_unnamed_addr global [16 x ptr] zeroinitializer
+@pyib_list_lengths = local_unnamed_addr global [16 x i32] zeroinitializer
+@pyib_list_capacities = local_unnamed_addr global [16 x i32] zeroinitializer
+@pyib_next_list_id = local_unnamed_addr global i32 0
+@pyib_dict_key_values = local_unnamed_addr global [16 x ptr] zeroinitializer
+@pyib_dict_key_tags = local_unnamed_addr global [16 x ptr] zeroinitializer
+@pyib_dict_values = local_unnamed_addr global [16 x ptr] zeroinitializer
+@pyib_dict_value_tags = local_unnamed_addr global [16 x ptr] zeroinitializer
+@pyib_dict_lengths = local_unnamed_addr global [16 x i32] zeroinitializer
+@pyib_dict_capacities = local_unnamed_addr global [16 x i32] zeroinitializer
+@pyib_next_dict_id = local_unnamed_addr global i32 0
 @str.3 = private unnamed_addr constant [7 x i8] c"before\00", align 1
 
 ; Function Attrs: nofree
