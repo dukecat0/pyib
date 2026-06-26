@@ -72,8 +72,10 @@ fn emit_instruction<'ctx>(
         }
         "BINARY_OP" => emit_binary_op(state, unit, instruction.argrepr.as_str()),
         "BINARY_ADD" => emit_binary_op(state, unit, "+"),
+        "INPLACE_ADD" => emit_binary_op(state, unit, "+="),
         "BINARY_SUBTRACT" => emit_binary_op(state, unit, "-"),
         "BINARY_MULTIPLY" => emit_binary_op(state, unit, "*"),
+        "INPLACE_MULTIPLY" => emit_binary_op(state, unit, "*="),
         "BINARY_FLOOR_DIVIDE" => emit_binary_op(state, unit, "//"),
         "BINARY_MODULO" => emit_binary_op(state, unit, "%"),
         "COMPARE_OP" => emit_compare_op(state, unit, instruction.argrepr.as_str()),
@@ -85,11 +87,11 @@ fn emit_instruction<'ctx>(
         "LIST_EXTEND" => emit_list_extend(state, unit, instruction),
         "BINARY_SUBSCR" => emit_binary_subscr(state, unit, instruction),
         "STORE_SUBSCR" => emit_store_subscr(state, unit, instruction),
-        "LOAD_ATTR" => emit_load_attr(state, unit, instruction),
+        "LOAD_ATTR" | "LOAD_METHOD" => emit_load_attr(state, unit, instruction),
         "GET_ITER" => emit_get_iter(state, unit, instruction),
         "FOR_ITER" => emit_for_iter(state, unit, instruction, next_bb),
         "END_FOR" => Ok(()),
-        "CALL" | "CALL_FUNCTION" => emit_call(state, unit, instruction),
+        "CALL" | "CALL_FUNCTION" | "CALL_METHOD" => emit_call(state, unit, instruction),
         "POP_TOP" => {
             let _ = pop_value(state, unit)?;
             Ok(())

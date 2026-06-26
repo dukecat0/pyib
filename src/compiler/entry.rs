@@ -55,11 +55,13 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         };
         let params = vec![f64_type.into(); unit.arg_count];
         let function = module.add_function(&function_name, f64_type.fn_type(&params, false), None);
+        function.set_linkage(Linkage::Internal);
         functions.insert(unit.name.clone(), function);
     }
 
     if !functions.contains_key("<module>") {
         let function = module.add_function("py_main", f64_type.fn_type(&[], false), None);
+        function.set_linkage(Linkage::Internal);
         functions.insert("<module>".to_owned(), function);
     }
 
@@ -115,7 +117,34 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         .module
         .verify()
         .map_err(|msg| format!("LLVM verification failed: {msg}"))?;
+    optimize_module_for_output(&state.module)?;
+    state
+        .module
+        .verify()
+        .map_err(|msg| format!("LLVM verification failed after optimization: {msg}"))?;
     Ok(state.module.print_to_string().to_string())
+}
+
+fn optimize_module_for_output(module: &Module<'_>) -> Result<(), String> {
+    Target::initialize_all(&InitializationConfig::default());
+
+    let target_triple = TargetMachine::get_default_triple();
+    let target = Target::from_triple(&target_triple)
+        .map_err(|msg| format!("failed to resolve LLVM target: {msg}"))?;
+    let target_machine = target
+        .create_target_machine(
+            &target_triple,
+            "generic",
+            "",
+            OptimizationLevel::Less,
+            RelocMode::PIC,
+            CodeModel::Default,
+        )
+        .ok_or_else(|| "failed to create LLVM target machine".to_owned())?;
+
+    module
+        .run_passes("default<O1>", &target_machine, PassBuilderOptions::create())
+        .map_err(|msg| format!("LLVM optimization failed: {msg}"))
 }
 
 fn emit_code_unit<'ctx>(state: &mut CompilerState<'ctx>, unit: &CodeUnit) -> Result<(), String> {
