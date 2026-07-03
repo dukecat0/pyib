@@ -1,18 +1,11 @@
 ; ModuleID = 'pyib'
 source_filename = "pyib"
 
-@pyib_list_value_ptrs = local_unnamed_addr global [16 x ptr] zeroinitializer
-@pyib_list_tag_ptrs = local_unnamed_addr global [16 x ptr] zeroinitializer
-@pyib_list_lengths = local_unnamed_addr global [16 x i32] zeroinitializer
-@pyib_list_capacities = local_unnamed_addr global [16 x i32] zeroinitializer
-@pyib_next_list_id = local_unnamed_addr global i32 0
-@pyib_dict_key_values = local_unnamed_addr global [16 x ptr] zeroinitializer
-@pyib_dict_key_tags = local_unnamed_addr global [16 x ptr] zeroinitializer
-@pyib_dict_values = local_unnamed_addr global [16 x ptr] zeroinitializer
-@pyib_dict_value_tags = local_unnamed_addr global [16 x ptr] zeroinitializer
-@pyib_dict_lengths = local_unnamed_addr global [16 x i32] zeroinitializer
-@pyib_dict_capacities = local_unnamed_addr global [16 x i32] zeroinitializer
-@pyib_next_dict_id = local_unnamed_addr global i32 0
+@pyib_list_value_ptrs = internal unnamed_addr global [16 x ptr] zeroinitializer
+@pyib_list_tag_ptrs = internal unnamed_addr global [16 x ptr] zeroinitializer
+@pyib_list_lengths = internal unnamed_addr global [16 x i32] zeroinitializer
+@pyib_list_capacities = internal unnamed_addr global [16 x i32] zeroinitializer
+@pyib_next_list_id = internal unnamed_addr global i32 0
 @fmt_print = private unnamed_addr constant [7 x i8] c"%.15g\0A\00", align 1
 
 ; Function Attrs: nofree nounwind
@@ -26,141 +19,51 @@ declare ptr @realloc(ptr, i32) local_unnamed_addr
 declare void @free(ptr allocptr nocapture noundef) local_unnamed_addr #1
 
 ; Function Attrs: nofree nosync nounwind memory(read, inaccessiblemem: none)
-define internal fastcc double @py_fn_best_value(double %0, i32 %1, double %2, double %3, i32 %4, double %5, i32 %6) unnamed_addr #2 {
+define internal fastcc double @py_fn_best_value(double %0, double %1, double %2, double %3) unnamed_addr #2 {
 entry:
-  %cmp = fcmp ugt double %2, 0.000000e+00
+  %cmp = fcmp ugt double %1, 0.000000e+00
   br i1 %cmp, label %b12, label %common.ret
 
-common.ret:                                       ; preds = %subscr_after, %subscr_after273, %b100, %b12, %entry
-  %common.ret.op = phi double [ 0.000000e+00, %entry ], [ 0.000000e+00, %b12 ], [ %fadd439, %b100 ], [ %call, %subscr_after273 ], [ %call, %subscr_after ]
+common.ret:                                       ; preds = %b28, %b62, %b100, %b12, %entry
+  %common.ret.op = phi double [ 0.000000e+00, %entry ], [ 0.000000e+00, %b12 ], [ %fadd392, %b100 ], [ %call, %b62 ], [ %call, %b28 ]
   ret double %common.ret.op
 
 b12:                                              ; preds = %entry
-  %len_is_dict = icmp eq i32 %4, 6
-  %list_len_id = fptoui double %3 to i32
-  %7 = sext i32 %list_len_id to i64
-  %list_length_ptr = getelementptr inbounds [16 x i32], ptr @pyib_list_lengths, i64 0, i64 %7
-  %dict_length_ptr = getelementptr inbounds [16 x i32], ptr @pyib_dict_lengths, i64 0, i64 %7
-  %storemerge.in = select i1 %len_is_dict, ptr %dict_length_ptr, ptr %list_length_ptr
-  %storemerge = load i32, ptr %storemerge.in, align 4
-  %len_f64 = uitofp i32 %storemerge to double
+  %list_len_id = fptoui double %2 to i32
+  %4 = sext i32 %list_len_id to i64
+  %list_length_ptr = getelementptr inbounds [16 x i32], ptr @pyib_list_lengths, i64 0, i64 %4
+  %list_len = load i32, ptr %list_length_ptr, align 4
+  %len_f64 = uitofp i32 %list_len to double
   %cmp67 = fcmp oeq double %0, %len_f64
   br i1 %cmp67, label %common.ret, label %b28
 
 b28:                                              ; preds = %b12
   %fadd = fadd double %0, 1.000000e+00
-  %call = tail call fastcc double @py_fn_best_value(double %fadd, i32 0, double %2, double %3, i32 %4, double %5, i32 %6)
-  br i1 %len_is_dict, label %subscr_dict, label %subscr_list
-
-b62:                                              ; preds = %subscr_after
-  %subscr_is_dict276 = icmp eq i32 %6, 6
-  br i1 %subscr_is_dict276, label %subscr_dict271, label %subscr_list272
-
-b100:                                             ; preds = %subscr_after273
-  br label %common.ret
-
-subscr_dict:                                      ; preds = %b28
-  %dict_len196 = load i32, ptr %dict_length_ptr, align 4
-  %dict_find_keep_going614.not = icmp eq i32 %dict_len196, 0
-  br i1 %dict_find_keep_going614.not, label %subscr_after, label %dict_find_body.lr.ph
-
-dict_find_body.lr.ph:                             ; preds = %subscr_dict
-  %dict_key_values_slot = getelementptr inbounds [16 x ptr], ptr @pyib_dict_key_values, i64 0, i64 %7
-  %dict_key_values_base = load ptr, ptr %dict_key_values_slot, align 8
-  %dict_key_tags_slot = getelementptr inbounds [16 x ptr], ptr @pyib_dict_key_tags, i64 0, i64 %7
-  %dict_key_tags_base = load ptr, ptr %dict_key_tags_slot, align 8
-  br label %dict_find_body
-
-subscr_list:                                      ; preds = %b28
+  %call = tail call fastcc double @py_fn_best_value(double %fadd, double %1, double %2, double %3)
   %subscr_index = fptoui double %0 to i32
-  br label %subscr_after
-
-subscr_after:                                     ; preds = %dict_find_body, %subscr_dict, %subscr_list
-  %pyib_list_value_ptrs.sink = phi ptr [ @pyib_list_value_ptrs, %subscr_list ], [ @pyib_dict_values, %subscr_dict ], [ @pyib_dict_values, %dict_find_body ]
-  %subscr_index.sink = phi i32 [ %subscr_index, %subscr_list ], [ -1, %subscr_dict ], [ %dict_find_next_result, %dict_find_body ]
-  %list_value_base_slot = getelementptr inbounds [16 x ptr], ptr %pyib_list_value_ptrs.sink, i64 0, i64 %7
+  %list_value_base_slot = getelementptr inbounds [16 x ptr], ptr @pyib_list_value_ptrs, i64 0, i64 %4
   %list_value_base = load ptr, ptr %list_value_base_slot, align 8
-  %8 = sext i32 %subscr_index.sink to i64
-  %list_value_ptr = getelementptr inbounds double, ptr %list_value_base, i64 %8
-  %storemerge608 = load double, ptr %list_value_ptr, align 8
-  %cmp234 = fcmp ugt double %storemerge608, %2
-  br i1 %cmp234, label %common.ret, label %b62
+  %5 = sext i32 %subscr_index to i64
+  %list_value_ptr = getelementptr inbounds double, ptr %list_value_base, i64 %5
+  %list_value = load double, ptr %list_value_ptr, align 8
+  %cmp228 = fcmp ugt double %list_value, %1
+  br i1 %cmp228, label %common.ret, label %b62
 
-dict_find_body:                                   ; preds = %dict_find_body.lr.ph, %dict_find_body
-  %dict_find_next612616 = phi i32 [ 0, %dict_find_body.lr.ph ], [ %dict_find_next, %dict_find_body ]
-  %dict_find_next_result613615 = phi i32 [ -1, %dict_find_body.lr.ph ], [ %dict_find_next_result, %dict_find_body ]
-  %dict_find_not_found_yet = icmp eq i32 %dict_find_next_result613615, -1
-  %9 = sext i32 %dict_find_next612616 to i64
-  %dict_key_value_ptr = getelementptr inbounds double, ptr %dict_key_values_base, i64 %9
-  %dict_key_value = load double, ptr %dict_key_value_ptr, align 8
-  %dict_key_tag_ptr = getelementptr inbounds i32, ptr %dict_key_tags_base, i64 %9
-  %dict_key_tag = load i32, ptr %dict_key_tag_ptr, align 4
-  %value_tag_eq = icmp eq i32 %dict_key_tag, %1
-  %value_eq = fcmp oeq double %dict_key_value, %0
-  %runtime_eq = and i1 %value_eq, %value_tag_eq
-  %dict_find_should_store = and i1 %dict_find_not_found_yet, %runtime_eq
-  %dict_find_next_result = select i1 %dict_find_should_store, i32 %dict_find_next612616, i32 %dict_find_next_result613615
-  %dict_find_next = add nuw i32 %dict_find_next612616, 1
-  %dict_find_keep_going = icmp ult i32 %dict_find_next, %dict_len196
-  br i1 %dict_find_keep_going, label %dict_find_body, label %subscr_after
+b62:                                              ; preds = %b28
+  %list_load_id269 = fptoui double %3 to i32
+  %6 = sext i32 %list_load_id269 to i64
+  %list_value_base_slot270 = getelementptr inbounds [16 x ptr], ptr @pyib_list_value_ptrs, i64 0, i64 %6
+  %list_value_base271 = load ptr, ptr %list_value_base_slot270, align 8
+  %list_value_ptr272 = getelementptr inbounds double, ptr %list_value_base271, i64 %5
+  %list_value276 = load double, ptr %list_value_ptr272, align 8
+  %fsub = fsub double %1, %list_value
+  %call375 = tail call fastcc double @py_fn_best_value(double %fadd, double %fsub, double %2, double %3)
+  %fadd392 = fadd double %list_value276, %call375
+  %cmp427 = fcmp ogt double %fadd392, %call
+  br i1 %cmp427, label %b100, label %common.ret
 
-subscr_dict271:                                   ; preds = %b62
-  %dict_load_id277 = fptoui double %5 to i32
-  %10 = sext i32 %dict_load_id277 to i64
-  %dict_length_ptr279 = getelementptr inbounds [16 x i32], ptr @pyib_dict_lengths, i64 0, i64 %10
-  %dict_len280 = load i32, ptr %dict_length_ptr279, align 4
-  %dict_find_keep_going287620.not = icmp eq i32 %dict_len280, 0
-  br i1 %dict_find_keep_going287620.not, label %dict_find_after285, label %dict_find_body284.lr.ph
-
-dict_find_body284.lr.ph:                          ; preds = %subscr_dict271
-  %dict_key_values_slot291 = getelementptr inbounds [16 x ptr], ptr @pyib_dict_key_values, i64 0, i64 %10
-  %dict_key_values_base292 = load ptr, ptr %dict_key_values_slot291, align 8
-  %dict_key_tags_slot295 = getelementptr inbounds [16 x ptr], ptr @pyib_dict_key_tags, i64 0, i64 %10
-  %dict_key_tags_base296 = load ptr, ptr %dict_key_tags_slot295, align 8
-  br label %dict_find_body284
-
-subscr_list272:                                   ; preds = %b62
-  %subscr_index315 = fptoui double %0 to i32
-  %list_load_id316 = fptoui double %5 to i32
-  %11 = sext i32 %list_load_id316 to i64
-  %list_value_base_slot317 = getelementptr inbounds [16 x ptr], ptr @pyib_list_value_ptrs, i64 0, i64 %11
-  br label %subscr_after273
-
-subscr_after273:                                  ; preds = %subscr_list272, %dict_find_after285
-  %subscr_index315.sink = phi i32 [ %subscr_index315, %subscr_list272 ], [ %dict_find_next_result303619.lcssa, %dict_find_after285 ]
-  %list_value_base318.sink.in = phi ptr [ %list_value_base_slot317, %subscr_list272 ], [ %dict_values_slot307, %dict_find_after285 ]
-  %list_value_base318.sink = load ptr, ptr %list_value_base318.sink.in, align 8
-  %12 = sext i32 %subscr_index315.sink to i64
-  %list_value_ptr319 = getelementptr inbounds double, ptr %list_value_base318.sink, i64 %12
-  %storemerge610 = load double, ptr %list_value_ptr319, align 8
-  %fsub = fsub double %2, %storemerge608
-  %call422 = tail call fastcc double @py_fn_best_value(double %fadd, i32 0, double %fsub, double %3, i32 %4, double %5, i32 %6)
-  %fadd439 = fadd double %storemerge610, %call422
-  %cmp474 = fcmp ogt double %fadd439, %call
-  br i1 %cmp474, label %b100, label %common.ret
-
-dict_find_body284:                                ; preds = %dict_find_body284.lr.ph, %dict_find_body284
-  %dict_find_next305618622 = phi i32 [ 0, %dict_find_body284.lr.ph ], [ %dict_find_next305, %dict_find_body284 ]
-  %dict_find_next_result303619621 = phi i32 [ -1, %dict_find_body284.lr.ph ], [ %dict_find_next_result303, %dict_find_body284 ]
-  %dict_find_not_found_yet290 = icmp eq i32 %dict_find_next_result303619621, -1
-  %13 = sext i32 %dict_find_next305618622 to i64
-  %dict_key_value_ptr293 = getelementptr inbounds double, ptr %dict_key_values_base292, i64 %13
-  %dict_key_value294 = load double, ptr %dict_key_value_ptr293, align 8
-  %dict_key_tag_ptr297 = getelementptr inbounds i32, ptr %dict_key_tags_base296, i64 %13
-  %dict_key_tag298 = load i32, ptr %dict_key_tag_ptr297, align 4
-  %value_tag_eq299 = icmp eq i32 %dict_key_tag298, %1
-  %value_eq300 = fcmp oeq double %dict_key_value294, %0
-  %runtime_eq301 = and i1 %value_eq300, %value_tag_eq299
-  %dict_find_should_store302 = and i1 %dict_find_not_found_yet290, %runtime_eq301
-  %dict_find_next_result303 = select i1 %dict_find_should_store302, i32 %dict_find_next305618622, i32 %dict_find_next_result303619621
-  %dict_find_next305 = add nuw i32 %dict_find_next305618622, 1
-  %dict_find_keep_going287 = icmp ult i32 %dict_find_next305, %dict_len280
-  br i1 %dict_find_keep_going287, label %dict_find_body284, label %dict_find_after285
-
-dict_find_after285:                               ; preds = %dict_find_body284, %subscr_dict271
-  %dict_find_next_result303619.lcssa = phi i32 [ -1, %subscr_dict271 ], [ %dict_find_next_result303, %dict_find_body284 ]
-  %dict_values_slot307 = getelementptr inbounds [16 x ptr], ptr @pyib_dict_values, i64 0, i64 %10
-  br label %subscr_after273
+b100:                                             ; preds = %b62
+  br label %common.ret
 }
 
 define noundef i32 @main() local_unnamed_addr {
@@ -231,10 +134,8 @@ list_grow23.i.i:                                  ; preds = %list_grow_after.i.i
   %list_new_capacity28.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled25.i.i, i32 %list_required_capacity26.i.i)
   %list_value_bytes29.i.i = shl i32 %list_new_capacity28.i.i, 3
   %list_tag_bytes30.i.i = shl i32 %list_new_capacity28.i.i, 2
-  %old_list_values33.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags34.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values35.i.i = tail call ptr @realloc(ptr %old_list_values33.i.i, i32 %list_value_bytes29.i.i)
-  %new_list_tags36.i.i = tail call ptr @realloc(ptr %old_list_tags34.i.i, i32 %list_tag_bytes30.i.i)
+  %new_list_values35.i.i = tail call ptr @realloc(ptr %list_value_base.i.i, i32 %list_value_bytes29.i.i)
+  %new_list_tags36.i.i = tail call ptr @realloc(ptr %list_tag_base.i.i, i32 %list_tag_bytes30.i.i)
   store ptr %new_list_values35.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags36.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity28.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -260,10 +161,8 @@ list_grow52.i.i:                                  ; preds = %list_grow_after24.i
   %list_new_capacity57.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled54.i.i, i32 %list_required_capacity55.i.i)
   %list_value_bytes58.i.i = shl i32 %list_new_capacity57.i.i, 3
   %list_tag_bytes59.i.i = shl i32 %list_new_capacity57.i.i, 2
-  %old_list_values62.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags63.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values64.i.i = tail call ptr @realloc(ptr %old_list_values62.i.i, i32 %list_value_bytes58.i.i)
-  %new_list_tags65.i.i = tail call ptr @realloc(ptr %old_list_tags63.i.i, i32 %list_tag_bytes59.i.i)
+  %new_list_values64.i.i = tail call ptr @realloc(ptr %list_value_base39.i.i, i32 %list_value_bytes58.i.i)
+  %new_list_tags65.i.i = tail call ptr @realloc(ptr %list_tag_base42.i.i, i32 %list_tag_bytes59.i.i)
   store ptr %new_list_values64.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags65.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity57.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -289,10 +188,8 @@ list_grow81.i.i:                                  ; preds = %list_grow_after53.i
   %list_new_capacity86.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled83.i.i, i32 %list_required_capacity84.i.i)
   %list_value_bytes87.i.i = shl i32 %list_new_capacity86.i.i, 3
   %list_tag_bytes88.i.i = shl i32 %list_new_capacity86.i.i, 2
-  %old_list_values91.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags92.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values93.i.i = tail call ptr @realloc(ptr %old_list_values91.i.i, i32 %list_value_bytes87.i.i)
-  %new_list_tags94.i.i = tail call ptr @realloc(ptr %old_list_tags92.i.i, i32 %list_tag_bytes88.i.i)
+  %new_list_values93.i.i = tail call ptr @realloc(ptr %list_value_base68.i.i, i32 %list_value_bytes87.i.i)
+  %new_list_tags94.i.i = tail call ptr @realloc(ptr %list_tag_base71.i.i, i32 %list_tag_bytes88.i.i)
   store ptr %new_list_values93.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags94.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity86.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -318,10 +215,8 @@ list_grow110.i.i:                                 ; preds = %list_grow_after82.i
   %list_new_capacity115.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled112.i.i, i32 %list_required_capacity113.i.i)
   %list_value_bytes116.i.i = shl i32 %list_new_capacity115.i.i, 3
   %list_tag_bytes117.i.i = shl i32 %list_new_capacity115.i.i, 2
-  %old_list_values120.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags121.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values122.i.i = tail call ptr @realloc(ptr %old_list_values120.i.i, i32 %list_value_bytes116.i.i)
-  %new_list_tags123.i.i = tail call ptr @realloc(ptr %old_list_tags121.i.i, i32 %list_tag_bytes117.i.i)
+  %new_list_values122.i.i = tail call ptr @realloc(ptr %list_value_base97.i.i, i32 %list_value_bytes116.i.i)
+  %new_list_tags123.i.i = tail call ptr @realloc(ptr %list_tag_base100.i.i, i32 %list_tag_bytes117.i.i)
   store ptr %new_list_values122.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags123.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity115.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -347,10 +242,8 @@ list_grow139.i.i:                                 ; preds = %list_grow_after111.
   %list_new_capacity144.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled141.i.i, i32 %list_required_capacity142.i.i)
   %list_value_bytes145.i.i = shl i32 %list_new_capacity144.i.i, 3
   %list_tag_bytes146.i.i = shl i32 %list_new_capacity144.i.i, 2
-  %old_list_values149.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags150.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values151.i.i = tail call ptr @realloc(ptr %old_list_values149.i.i, i32 %list_value_bytes145.i.i)
-  %new_list_tags152.i.i = tail call ptr @realloc(ptr %old_list_tags150.i.i, i32 %list_tag_bytes146.i.i)
+  %new_list_values151.i.i = tail call ptr @realloc(ptr %list_value_base126.i.i, i32 %list_value_bytes145.i.i)
+  %new_list_tags152.i.i = tail call ptr @realloc(ptr %list_tag_base129.i.i, i32 %list_tag_bytes146.i.i)
   store ptr %new_list_values151.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags152.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity144.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -376,10 +269,8 @@ list_grow168.i.i:                                 ; preds = %list_grow_after140.
   %list_new_capacity173.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled170.i.i, i32 %list_required_capacity171.i.i)
   %list_value_bytes174.i.i = shl i32 %list_new_capacity173.i.i, 3
   %list_tag_bytes175.i.i = shl i32 %list_new_capacity173.i.i, 2
-  %old_list_values178.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags179.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values180.i.i = tail call ptr @realloc(ptr %old_list_values178.i.i, i32 %list_value_bytes174.i.i)
-  %new_list_tags181.i.i = tail call ptr @realloc(ptr %old_list_tags179.i.i, i32 %list_tag_bytes175.i.i)
+  %new_list_values180.i.i = tail call ptr @realloc(ptr %list_value_base155.i.i, i32 %list_value_bytes174.i.i)
+  %new_list_tags181.i.i = tail call ptr @realloc(ptr %list_tag_base158.i.i, i32 %list_tag_bytes175.i.i)
   store ptr %new_list_values180.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags181.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity173.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -405,10 +296,8 @@ list_grow197.i.i:                                 ; preds = %list_grow_after169.
   %list_new_capacity202.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled199.i.i, i32 %list_required_capacity200.i.i)
   %list_value_bytes203.i.i = shl i32 %list_new_capacity202.i.i, 3
   %list_tag_bytes204.i.i = shl i32 %list_new_capacity202.i.i, 2
-  %old_list_values207.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags208.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values209.i.i = tail call ptr @realloc(ptr %old_list_values207.i.i, i32 %list_value_bytes203.i.i)
-  %new_list_tags210.i.i = tail call ptr @realloc(ptr %old_list_tags208.i.i, i32 %list_tag_bytes204.i.i)
+  %new_list_values209.i.i = tail call ptr @realloc(ptr %list_value_base184.i.i, i32 %list_value_bytes203.i.i)
+  %new_list_tags210.i.i = tail call ptr @realloc(ptr %list_tag_base187.i.i, i32 %list_tag_bytes204.i.i)
   store ptr %new_list_values209.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags210.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity202.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -434,10 +323,8 @@ list_grow226.i.i:                                 ; preds = %list_grow_after198.
   %list_new_capacity231.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled228.i.i, i32 %list_required_capacity229.i.i)
   %list_value_bytes232.i.i = shl i32 %list_new_capacity231.i.i, 3
   %list_tag_bytes233.i.i = shl i32 %list_new_capacity231.i.i, 2
-  %old_list_values236.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags237.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values238.i.i = tail call ptr @realloc(ptr %old_list_values236.i.i, i32 %list_value_bytes232.i.i)
-  %new_list_tags239.i.i = tail call ptr @realloc(ptr %old_list_tags237.i.i, i32 %list_tag_bytes233.i.i)
+  %new_list_values238.i.i = tail call ptr @realloc(ptr %list_value_base213.i.i, i32 %list_value_bytes232.i.i)
+  %new_list_tags239.i.i = tail call ptr @realloc(ptr %list_tag_base216.i.i, i32 %list_tag_bytes233.i.i)
   store ptr %new_list_values238.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags239.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity231.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -463,10 +350,8 @@ list_grow255.i.i:                                 ; preds = %list_grow_after227.
   %list_new_capacity260.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled257.i.i, i32 %list_required_capacity258.i.i)
   %list_value_bytes261.i.i = shl i32 %list_new_capacity260.i.i, 3
   %list_tag_bytes262.i.i = shl i32 %list_new_capacity260.i.i, 2
-  %old_list_values265.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags266.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values267.i.i = tail call ptr @realloc(ptr %old_list_values265.i.i, i32 %list_value_bytes261.i.i)
-  %new_list_tags268.i.i = tail call ptr @realloc(ptr %old_list_tags266.i.i, i32 %list_tag_bytes262.i.i)
+  %new_list_values267.i.i = tail call ptr @realloc(ptr %list_value_base242.i.i, i32 %list_value_bytes261.i.i)
+  %new_list_tags268.i.i = tail call ptr @realloc(ptr %list_tag_base245.i.i, i32 %list_tag_bytes262.i.i)
   store ptr %new_list_values267.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags268.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity260.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -492,10 +377,8 @@ list_grow284.i.i:                                 ; preds = %list_grow_after256.
   %list_new_capacity289.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled286.i.i, i32 %list_required_capacity287.i.i)
   %list_value_bytes290.i.i = shl i32 %list_new_capacity289.i.i, 3
   %list_tag_bytes291.i.i = shl i32 %list_new_capacity289.i.i, 2
-  %old_list_values294.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags295.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values296.i.i = tail call ptr @realloc(ptr %old_list_values294.i.i, i32 %list_value_bytes290.i.i)
-  %new_list_tags297.i.i = tail call ptr @realloc(ptr %old_list_tags295.i.i, i32 %list_tag_bytes291.i.i)
+  %new_list_values296.i.i = tail call ptr @realloc(ptr %list_value_base271.i.i, i32 %list_value_bytes290.i.i)
+  %new_list_tags297.i.i = tail call ptr @realloc(ptr %list_tag_base274.i.i, i32 %list_tag_bytes291.i.i)
   store ptr %new_list_values296.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags297.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity289.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -521,10 +404,8 @@ list_grow313.i.i:                                 ; preds = %list_grow_after285.
   %list_new_capacity318.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled315.i.i, i32 %list_required_capacity316.i.i)
   %list_value_bytes319.i.i = shl i32 %list_new_capacity318.i.i, 3
   %list_tag_bytes320.i.i = shl i32 %list_new_capacity318.i.i, 2
-  %old_list_values323.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags324.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values325.i.i = tail call ptr @realloc(ptr %old_list_values323.i.i, i32 %list_value_bytes319.i.i)
-  %new_list_tags326.i.i = tail call ptr @realloc(ptr %old_list_tags324.i.i, i32 %list_tag_bytes320.i.i)
+  %new_list_values325.i.i = tail call ptr @realloc(ptr %list_value_base300.i.i, i32 %list_value_bytes319.i.i)
+  %new_list_tags326.i.i = tail call ptr @realloc(ptr %list_tag_base303.i.i, i32 %list_tag_bytes320.i.i)
   store ptr %new_list_values325.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags326.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity318.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -550,10 +431,8 @@ list_grow342.i.i:                                 ; preds = %list_grow_after314.
   %list_new_capacity347.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled344.i.i, i32 %list_required_capacity345.i.i)
   %list_value_bytes348.i.i = shl i32 %list_new_capacity347.i.i, 3
   %list_tag_bytes349.i.i = shl i32 %list_new_capacity347.i.i, 2
-  %old_list_values352.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags353.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values354.i.i = tail call ptr @realloc(ptr %old_list_values352.i.i, i32 %list_value_bytes348.i.i)
-  %new_list_tags355.i.i = tail call ptr @realloc(ptr %old_list_tags353.i.i, i32 %list_tag_bytes349.i.i)
+  %new_list_values354.i.i = tail call ptr @realloc(ptr %list_value_base329.i.i, i32 %list_value_bytes348.i.i)
+  %new_list_tags355.i.i = tail call ptr @realloc(ptr %list_tag_base332.i.i, i32 %list_tag_bytes349.i.i)
   store ptr %new_list_values354.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags355.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity347.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -579,10 +458,8 @@ list_grow371.i.i:                                 ; preds = %list_grow_after343.
   %list_new_capacity376.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled373.i.i, i32 %list_required_capacity374.i.i)
   %list_value_bytes377.i.i = shl i32 %list_new_capacity376.i.i, 3
   %list_tag_bytes378.i.i = shl i32 %list_new_capacity376.i.i, 2
-  %old_list_values381.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags382.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values383.i.i = tail call ptr @realloc(ptr %old_list_values381.i.i, i32 %list_value_bytes377.i.i)
-  %new_list_tags384.i.i = tail call ptr @realloc(ptr %old_list_tags382.i.i, i32 %list_tag_bytes378.i.i)
+  %new_list_values383.i.i = tail call ptr @realloc(ptr %list_value_base358.i.i, i32 %list_value_bytes377.i.i)
+  %new_list_tags384.i.i = tail call ptr @realloc(ptr %list_tag_base361.i.i, i32 %list_tag_bytes378.i.i)
   store ptr %new_list_values383.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags384.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity376.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -608,10 +485,8 @@ list_grow400.i.i:                                 ; preds = %list_grow_after372.
   %list_new_capacity405.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled402.i.i, i32 %list_required_capacity403.i.i)
   %list_value_bytes406.i.i = shl i32 %list_new_capacity405.i.i, 3
   %list_tag_bytes407.i.i = shl i32 %list_new_capacity405.i.i, 2
-  %old_list_values410.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags411.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values412.i.i = tail call ptr @realloc(ptr %old_list_values410.i.i, i32 %list_value_bytes406.i.i)
-  %new_list_tags413.i.i = tail call ptr @realloc(ptr %old_list_tags411.i.i, i32 %list_tag_bytes407.i.i)
+  %new_list_values412.i.i = tail call ptr @realloc(ptr %list_value_base387.i.i, i32 %list_value_bytes406.i.i)
+  %new_list_tags413.i.i = tail call ptr @realloc(ptr %list_tag_base390.i.i, i32 %list_tag_bytes407.i.i)
   store ptr %new_list_values412.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags413.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity405.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -637,10 +512,8 @@ list_grow429.i.i:                                 ; preds = %list_grow_after401.
   %list_new_capacity434.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled431.i.i, i32 %list_required_capacity432.i.i)
   %list_value_bytes435.i.i = shl i32 %list_new_capacity434.i.i, 3
   %list_tag_bytes436.i.i = shl i32 %list_new_capacity434.i.i, 2
-  %old_list_values439.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags440.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values441.i.i = tail call ptr @realloc(ptr %old_list_values439.i.i, i32 %list_value_bytes435.i.i)
-  %new_list_tags442.i.i = tail call ptr @realloc(ptr %old_list_tags440.i.i, i32 %list_tag_bytes436.i.i)
+  %new_list_values441.i.i = tail call ptr @realloc(ptr %list_value_base416.i.i, i32 %list_value_bytes435.i.i)
+  %new_list_tags442.i.i = tail call ptr @realloc(ptr %list_tag_base419.i.i, i32 %list_tag_bytes436.i.i)
   store ptr %new_list_values441.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags442.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity434.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -666,10 +539,8 @@ list_grow458.i.i:                                 ; preds = %list_grow_after430.
   %list_new_capacity463.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled460.i.i, i32 %list_required_capacity461.i.i)
   %list_value_bytes464.i.i = shl i32 %list_new_capacity463.i.i, 3
   %list_tag_bytes465.i.i = shl i32 %list_new_capacity463.i.i, 2
-  %old_list_values468.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags469.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values470.i.i = tail call ptr @realloc(ptr %old_list_values468.i.i, i32 %list_value_bytes464.i.i)
-  %new_list_tags471.i.i = tail call ptr @realloc(ptr %old_list_tags469.i.i, i32 %list_tag_bytes465.i.i)
+  %new_list_values470.i.i = tail call ptr @realloc(ptr %list_value_base445.i.i, i32 %list_value_bytes464.i.i)
+  %new_list_tags471.i.i = tail call ptr @realloc(ptr %list_tag_base448.i.i, i32 %list_tag_bytes465.i.i)
   store ptr %new_list_values470.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags471.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity463.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -695,10 +566,8 @@ list_grow487.i.i:                                 ; preds = %list_grow_after459.
   %list_new_capacity492.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled489.i.i, i32 %list_required_capacity490.i.i)
   %list_value_bytes493.i.i = shl i32 %list_new_capacity492.i.i, 3
   %list_tag_bytes494.i.i = shl i32 %list_new_capacity492.i.i, 2
-  %old_list_values497.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags498.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values499.i.i = tail call ptr @realloc(ptr %old_list_values497.i.i, i32 %list_value_bytes493.i.i)
-  %new_list_tags500.i.i = tail call ptr @realloc(ptr %old_list_tags498.i.i, i32 %list_tag_bytes494.i.i)
+  %new_list_values499.i.i = tail call ptr @realloc(ptr %list_value_base474.i.i, i32 %list_value_bytes493.i.i)
+  %new_list_tags500.i.i = tail call ptr @realloc(ptr %list_tag_base477.i.i, i32 %list_tag_bytes494.i.i)
   store ptr %new_list_values499.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags500.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity492.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -724,10 +593,8 @@ list_grow516.i.i:                                 ; preds = %list_grow_after488.
   %list_new_capacity521.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled518.i.i, i32 %list_required_capacity519.i.i)
   %list_value_bytes522.i.i = shl i32 %list_new_capacity521.i.i, 3
   %list_tag_bytes523.i.i = shl i32 %list_new_capacity521.i.i, 2
-  %old_list_values526.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags527.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values528.i.i = tail call ptr @realloc(ptr %old_list_values526.i.i, i32 %list_value_bytes522.i.i)
-  %new_list_tags529.i.i = tail call ptr @realloc(ptr %old_list_tags527.i.i, i32 %list_tag_bytes523.i.i)
+  %new_list_values528.i.i = tail call ptr @realloc(ptr %list_value_base503.i.i, i32 %list_value_bytes522.i.i)
+  %new_list_tags529.i.i = tail call ptr @realloc(ptr %list_tag_base506.i.i, i32 %list_tag_bytes523.i.i)
   store ptr %new_list_values528.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags529.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity521.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -753,10 +620,8 @@ list_grow545.i.i:                                 ; preds = %list_grow_after517.
   %list_new_capacity550.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled547.i.i, i32 %list_required_capacity548.i.i)
   %list_value_bytes551.i.i = shl i32 %list_new_capacity550.i.i, 3
   %list_tag_bytes552.i.i = shl i32 %list_new_capacity550.i.i, 2
-  %old_list_values555.i.i = load ptr, ptr %list_value_base_slot8.i.i, align 8
-  %old_list_tags556.i.i = load ptr, ptr %list_tag_base_slot9.i.i, align 8
-  %new_list_values557.i.i = tail call ptr @realloc(ptr %old_list_values555.i.i, i32 %list_value_bytes551.i.i)
-  %new_list_tags558.i.i = tail call ptr @realloc(ptr %old_list_tags556.i.i, i32 %list_tag_bytes552.i.i)
+  %new_list_values557.i.i = tail call ptr @realloc(ptr %list_value_base532.i.i, i32 %list_value_bytes551.i.i)
+  %new_list_tags558.i.i = tail call ptr @realloc(ptr %list_tag_base535.i.i, i32 %list_tag_bytes552.i.i)
   store ptr %new_list_values557.i.i, ptr %list_value_base_slot8.i.i, align 8
   store ptr %new_list_tags558.i.i, ptr %list_tag_base_slot9.i.i, align 8
   store i32 %list_new_capacity550.i.i, ptr %list_capacity_ptr5.i.i, align 4
@@ -885,10 +750,8 @@ list_grow684.i.i:                                 ; preds = %list_grow_after656.
   %list_new_capacity689.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled686.i.i, i32 %list_required_capacity687.i.i)
   %list_value_bytes690.i.i = shl i32 %list_new_capacity689.i.i, 3
   %list_tag_bytes691.i.i = shl i32 %list_new_capacity689.i.i, 2
-  %old_list_values694.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags695.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values696.i.i = tail call ptr @realloc(ptr %old_list_values694.i.i, i32 %list_value_bytes690.i.i)
-  %new_list_tags697.i.i = tail call ptr @realloc(ptr %old_list_tags695.i.i, i32 %list_tag_bytes691.i.i)
+  %new_list_values696.i.i = tail call ptr @realloc(ptr %list_value_base671.i.i, i32 %list_value_bytes690.i.i)
+  %new_list_tags697.i.i = tail call ptr @realloc(ptr %list_tag_base674.i.i, i32 %list_tag_bytes691.i.i)
   store ptr %new_list_values696.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags697.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity689.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -914,10 +777,8 @@ list_grow713.i.i:                                 ; preds = %list_grow_after685.
   %list_new_capacity718.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled715.i.i, i32 %list_required_capacity716.i.i)
   %list_value_bytes719.i.i = shl i32 %list_new_capacity718.i.i, 3
   %list_tag_bytes720.i.i = shl i32 %list_new_capacity718.i.i, 2
-  %old_list_values723.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags724.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values725.i.i = tail call ptr @realloc(ptr %old_list_values723.i.i, i32 %list_value_bytes719.i.i)
-  %new_list_tags726.i.i = tail call ptr @realloc(ptr %old_list_tags724.i.i, i32 %list_tag_bytes720.i.i)
+  %new_list_values725.i.i = tail call ptr @realloc(ptr %list_value_base700.i.i, i32 %list_value_bytes719.i.i)
+  %new_list_tags726.i.i = tail call ptr @realloc(ptr %list_tag_base703.i.i, i32 %list_tag_bytes720.i.i)
   store ptr %new_list_values725.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags726.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity718.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -943,10 +804,8 @@ list_grow742.i.i:                                 ; preds = %list_grow_after714.
   %list_new_capacity747.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled744.i.i, i32 %list_required_capacity745.i.i)
   %list_value_bytes748.i.i = shl i32 %list_new_capacity747.i.i, 3
   %list_tag_bytes749.i.i = shl i32 %list_new_capacity747.i.i, 2
-  %old_list_values752.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags753.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values754.i.i = tail call ptr @realloc(ptr %old_list_values752.i.i, i32 %list_value_bytes748.i.i)
-  %new_list_tags755.i.i = tail call ptr @realloc(ptr %old_list_tags753.i.i, i32 %list_tag_bytes749.i.i)
+  %new_list_values754.i.i = tail call ptr @realloc(ptr %list_value_base729.i.i, i32 %list_value_bytes748.i.i)
+  %new_list_tags755.i.i = tail call ptr @realloc(ptr %list_tag_base732.i.i, i32 %list_tag_bytes749.i.i)
   store ptr %new_list_values754.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags755.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity747.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -972,10 +831,8 @@ list_grow771.i.i:                                 ; preds = %list_grow_after743.
   %list_new_capacity776.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled773.i.i, i32 %list_required_capacity774.i.i)
   %list_value_bytes777.i.i = shl i32 %list_new_capacity776.i.i, 3
   %list_tag_bytes778.i.i = shl i32 %list_new_capacity776.i.i, 2
-  %old_list_values781.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags782.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values783.i.i = tail call ptr @realloc(ptr %old_list_values781.i.i, i32 %list_value_bytes777.i.i)
-  %new_list_tags784.i.i = tail call ptr @realloc(ptr %old_list_tags782.i.i, i32 %list_tag_bytes778.i.i)
+  %new_list_values783.i.i = tail call ptr @realloc(ptr %list_value_base758.i.i, i32 %list_value_bytes777.i.i)
+  %new_list_tags784.i.i = tail call ptr @realloc(ptr %list_tag_base761.i.i, i32 %list_tag_bytes778.i.i)
   store ptr %new_list_values783.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags784.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity776.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -1001,10 +858,8 @@ list_grow800.i.i:                                 ; preds = %list_grow_after772.
   %list_new_capacity805.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled802.i.i, i32 %list_required_capacity803.i.i)
   %list_value_bytes806.i.i = shl i32 %list_new_capacity805.i.i, 3
   %list_tag_bytes807.i.i = shl i32 %list_new_capacity805.i.i, 2
-  %old_list_values810.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags811.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values812.i.i = tail call ptr @realloc(ptr %old_list_values810.i.i, i32 %list_value_bytes806.i.i)
-  %new_list_tags813.i.i = tail call ptr @realloc(ptr %old_list_tags811.i.i, i32 %list_tag_bytes807.i.i)
+  %new_list_values812.i.i = tail call ptr @realloc(ptr %list_value_base787.i.i, i32 %list_value_bytes806.i.i)
+  %new_list_tags813.i.i = tail call ptr @realloc(ptr %list_tag_base790.i.i, i32 %list_tag_bytes807.i.i)
   store ptr %new_list_values812.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags813.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity805.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -1030,10 +885,8 @@ list_grow829.i.i:                                 ; preds = %list_grow_after801.
   %list_new_capacity834.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled831.i.i, i32 %list_required_capacity832.i.i)
   %list_value_bytes835.i.i = shl i32 %list_new_capacity834.i.i, 3
   %list_tag_bytes836.i.i = shl i32 %list_new_capacity834.i.i, 2
-  %old_list_values839.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags840.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values841.i.i = tail call ptr @realloc(ptr %old_list_values839.i.i, i32 %list_value_bytes835.i.i)
-  %new_list_tags842.i.i = tail call ptr @realloc(ptr %old_list_tags840.i.i, i32 %list_tag_bytes836.i.i)
+  %new_list_values841.i.i = tail call ptr @realloc(ptr %list_value_base816.i.i, i32 %list_value_bytes835.i.i)
+  %new_list_tags842.i.i = tail call ptr @realloc(ptr %list_tag_base819.i.i, i32 %list_tag_bytes836.i.i)
   store ptr %new_list_values841.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags842.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity834.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -1059,10 +912,8 @@ list_grow858.i.i:                                 ; preds = %list_grow_after830.
   %list_new_capacity863.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled860.i.i, i32 %list_required_capacity861.i.i)
   %list_value_bytes864.i.i = shl i32 %list_new_capacity863.i.i, 3
   %list_tag_bytes865.i.i = shl i32 %list_new_capacity863.i.i, 2
-  %old_list_values868.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags869.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values870.i.i = tail call ptr @realloc(ptr %old_list_values868.i.i, i32 %list_value_bytes864.i.i)
-  %new_list_tags871.i.i = tail call ptr @realloc(ptr %old_list_tags869.i.i, i32 %list_tag_bytes865.i.i)
+  %new_list_values870.i.i = tail call ptr @realloc(ptr %list_value_base845.i.i, i32 %list_value_bytes864.i.i)
+  %new_list_tags871.i.i = tail call ptr @realloc(ptr %list_tag_base848.i.i, i32 %list_tag_bytes865.i.i)
   store ptr %new_list_values870.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags871.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity863.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -1088,10 +939,8 @@ list_grow887.i.i:                                 ; preds = %list_grow_after859.
   %list_new_capacity892.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled889.i.i, i32 %list_required_capacity890.i.i)
   %list_value_bytes893.i.i = shl i32 %list_new_capacity892.i.i, 3
   %list_tag_bytes894.i.i = shl i32 %list_new_capacity892.i.i, 2
-  %old_list_values897.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags898.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values899.i.i = tail call ptr @realloc(ptr %old_list_values897.i.i, i32 %list_value_bytes893.i.i)
-  %new_list_tags900.i.i = tail call ptr @realloc(ptr %old_list_tags898.i.i, i32 %list_tag_bytes894.i.i)
+  %new_list_values899.i.i = tail call ptr @realloc(ptr %list_value_base874.i.i, i32 %list_value_bytes893.i.i)
+  %new_list_tags900.i.i = tail call ptr @realloc(ptr %list_tag_base877.i.i, i32 %list_tag_bytes894.i.i)
   store ptr %new_list_values899.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags900.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity892.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -1117,10 +966,8 @@ list_grow916.i.i:                                 ; preds = %list_grow_after888.
   %list_new_capacity921.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled918.i.i, i32 %list_required_capacity919.i.i)
   %list_value_bytes922.i.i = shl i32 %list_new_capacity921.i.i, 3
   %list_tag_bytes923.i.i = shl i32 %list_new_capacity921.i.i, 2
-  %old_list_values926.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags927.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values928.i.i = tail call ptr @realloc(ptr %old_list_values926.i.i, i32 %list_value_bytes922.i.i)
-  %new_list_tags929.i.i = tail call ptr @realloc(ptr %old_list_tags927.i.i, i32 %list_tag_bytes923.i.i)
+  %new_list_values928.i.i = tail call ptr @realloc(ptr %list_value_base903.i.i, i32 %list_value_bytes922.i.i)
+  %new_list_tags929.i.i = tail call ptr @realloc(ptr %list_tag_base906.i.i, i32 %list_tag_bytes923.i.i)
   store ptr %new_list_values928.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags929.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity921.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -1146,10 +993,8 @@ list_grow945.i.i:                                 ; preds = %list_grow_after917.
   %list_new_capacity950.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled947.i.i, i32 %list_required_capacity948.i.i)
   %list_value_bytes951.i.i = shl i32 %list_new_capacity950.i.i, 3
   %list_tag_bytes952.i.i = shl i32 %list_new_capacity950.i.i, 2
-  %old_list_values955.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags956.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values957.i.i = tail call ptr @realloc(ptr %old_list_values955.i.i, i32 %list_value_bytes951.i.i)
-  %new_list_tags958.i.i = tail call ptr @realloc(ptr %old_list_tags956.i.i, i32 %list_tag_bytes952.i.i)
+  %new_list_values957.i.i = tail call ptr @realloc(ptr %list_value_base932.i.i, i32 %list_value_bytes951.i.i)
+  %new_list_tags958.i.i = tail call ptr @realloc(ptr %list_tag_base935.i.i, i32 %list_tag_bytes952.i.i)
   store ptr %new_list_values957.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags958.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity950.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -1175,10 +1020,8 @@ list_grow974.i.i:                                 ; preds = %list_grow_after946.
   %list_new_capacity979.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled976.i.i, i32 %list_required_capacity977.i.i)
   %list_value_bytes980.i.i = shl i32 %list_new_capacity979.i.i, 3
   %list_tag_bytes981.i.i = shl i32 %list_new_capacity979.i.i, 2
-  %old_list_values984.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags985.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values986.i.i = tail call ptr @realloc(ptr %old_list_values984.i.i, i32 %list_value_bytes980.i.i)
-  %new_list_tags987.i.i = tail call ptr @realloc(ptr %old_list_tags985.i.i, i32 %list_tag_bytes981.i.i)
+  %new_list_values986.i.i = tail call ptr @realloc(ptr %list_value_base961.i.i, i32 %list_value_bytes980.i.i)
+  %new_list_tags987.i.i = tail call ptr @realloc(ptr %list_tag_base964.i.i, i32 %list_tag_bytes981.i.i)
   store ptr %new_list_values986.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags987.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity979.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -1204,10 +1047,8 @@ list_grow1003.i.i:                                ; preds = %list_grow_after975.
   %list_new_capacity1008.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled1005.i.i, i32 %list_required_capacity1006.i.i)
   %list_value_bytes1009.i.i = shl i32 %list_new_capacity1008.i.i, 3
   %list_tag_bytes1010.i.i = shl i32 %list_new_capacity1008.i.i, 2
-  %old_list_values1013.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags1014.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values1015.i.i = tail call ptr @realloc(ptr %old_list_values1013.i.i, i32 %list_value_bytes1009.i.i)
-  %new_list_tags1016.i.i = tail call ptr @realloc(ptr %old_list_tags1014.i.i, i32 %list_tag_bytes1010.i.i)
+  %new_list_values1015.i.i = tail call ptr @realloc(ptr %list_value_base990.i.i, i32 %list_value_bytes1009.i.i)
+  %new_list_tags1016.i.i = tail call ptr @realloc(ptr %list_tag_base993.i.i, i32 %list_tag_bytes1010.i.i)
   store ptr %new_list_values1015.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags1016.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity1008.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -1233,10 +1074,8 @@ list_grow1032.i.i:                                ; preds = %list_grow_after1004
   %list_new_capacity1037.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled1034.i.i, i32 %list_required_capacity1035.i.i)
   %list_value_bytes1038.i.i = shl i32 %list_new_capacity1037.i.i, 3
   %list_tag_bytes1039.i.i = shl i32 %list_new_capacity1037.i.i, 2
-  %old_list_values1042.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags1043.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values1044.i.i = tail call ptr @realloc(ptr %old_list_values1042.i.i, i32 %list_value_bytes1038.i.i)
-  %new_list_tags1045.i.i = tail call ptr @realloc(ptr %old_list_tags1043.i.i, i32 %list_tag_bytes1039.i.i)
+  %new_list_values1044.i.i = tail call ptr @realloc(ptr %list_value_base1019.i.i, i32 %list_value_bytes1038.i.i)
+  %new_list_tags1045.i.i = tail call ptr @realloc(ptr %list_tag_base1022.i.i, i32 %list_tag_bytes1039.i.i)
   store ptr %new_list_values1044.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags1045.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity1037.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -1262,10 +1101,8 @@ list_grow1061.i.i:                                ; preds = %list_grow_after1033
   %list_new_capacity1066.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled1063.i.i, i32 %list_required_capacity1064.i.i)
   %list_value_bytes1067.i.i = shl i32 %list_new_capacity1066.i.i, 3
   %list_tag_bytes1068.i.i = shl i32 %list_new_capacity1066.i.i, 2
-  %old_list_values1071.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags1072.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values1073.i.i = tail call ptr @realloc(ptr %old_list_values1071.i.i, i32 %list_value_bytes1067.i.i)
-  %new_list_tags1074.i.i = tail call ptr @realloc(ptr %old_list_tags1072.i.i, i32 %list_tag_bytes1068.i.i)
+  %new_list_values1073.i.i = tail call ptr @realloc(ptr %list_value_base1048.i.i, i32 %list_value_bytes1067.i.i)
+  %new_list_tags1074.i.i = tail call ptr @realloc(ptr %list_tag_base1051.i.i, i32 %list_tag_bytes1068.i.i)
   store ptr %new_list_values1073.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags1074.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity1066.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -1291,10 +1128,8 @@ list_grow1090.i.i:                                ; preds = %list_grow_after1062
   %list_new_capacity1095.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled1092.i.i, i32 %list_required_capacity1093.i.i)
   %list_value_bytes1096.i.i = shl i32 %list_new_capacity1095.i.i, 3
   %list_tag_bytes1097.i.i = shl i32 %list_new_capacity1095.i.i, 2
-  %old_list_values1100.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags1101.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values1102.i.i = tail call ptr @realloc(ptr %old_list_values1100.i.i, i32 %list_value_bytes1096.i.i)
-  %new_list_tags1103.i.i = tail call ptr @realloc(ptr %old_list_tags1101.i.i, i32 %list_tag_bytes1097.i.i)
+  %new_list_values1102.i.i = tail call ptr @realloc(ptr %list_value_base1077.i.i, i32 %list_value_bytes1096.i.i)
+  %new_list_tags1103.i.i = tail call ptr @realloc(ptr %list_tag_base1080.i.i, i32 %list_tag_bytes1097.i.i)
   store ptr %new_list_values1102.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags1103.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity1095.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -1320,10 +1155,8 @@ list_grow1119.i.i:                                ; preds = %list_grow_after1091
   %list_new_capacity1124.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled1121.i.i, i32 %list_required_capacity1122.i.i)
   %list_value_bytes1125.i.i = shl i32 %list_new_capacity1124.i.i, 3
   %list_tag_bytes1126.i.i = shl i32 %list_new_capacity1124.i.i, 2
-  %old_list_values1129.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags1130.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values1131.i.i = tail call ptr @realloc(ptr %old_list_values1129.i.i, i32 %list_value_bytes1125.i.i)
-  %new_list_tags1132.i.i = tail call ptr @realloc(ptr %old_list_tags1130.i.i, i32 %list_tag_bytes1126.i.i)
+  %new_list_values1131.i.i = tail call ptr @realloc(ptr %list_value_base1106.i.i, i32 %list_value_bytes1125.i.i)
+  %new_list_tags1132.i.i = tail call ptr @realloc(ptr %list_tag_base1109.i.i, i32 %list_tag_bytes1126.i.i)
   store ptr %new_list_values1131.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags1132.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity1124.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -1349,10 +1182,8 @@ list_grow1148.i.i:                                ; preds = %list_grow_after1120
   %list_new_capacity1153.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled1150.i.i, i32 %list_required_capacity1151.i.i)
   %list_value_bytes1154.i.i = shl i32 %list_new_capacity1153.i.i, 3
   %list_tag_bytes1155.i.i = shl i32 %list_new_capacity1153.i.i, 2
-  %old_list_values1158.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags1159.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values1160.i.i = tail call ptr @realloc(ptr %old_list_values1158.i.i, i32 %list_value_bytes1154.i.i)
-  %new_list_tags1161.i.i = tail call ptr @realloc(ptr %old_list_tags1159.i.i, i32 %list_tag_bytes1155.i.i)
+  %new_list_values1160.i.i = tail call ptr @realloc(ptr %list_value_base1135.i.i, i32 %list_value_bytes1154.i.i)
+  %new_list_tags1161.i.i = tail call ptr @realloc(ptr %list_tag_base1138.i.i, i32 %list_tag_bytes1155.i.i)
   store ptr %new_list_values1160.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags1161.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity1153.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -1378,10 +1209,8 @@ list_grow1177.i.i:                                ; preds = %list_grow_after1149
   %list_new_capacity1182.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled1179.i.i, i32 %list_required_capacity1180.i.i)
   %list_value_bytes1183.i.i = shl i32 %list_new_capacity1182.i.i, 3
   %list_tag_bytes1184.i.i = shl i32 %list_new_capacity1182.i.i, 2
-  %old_list_values1187.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags1188.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values1189.i.i = tail call ptr @realloc(ptr %old_list_values1187.i.i, i32 %list_value_bytes1183.i.i)
-  %new_list_tags1190.i.i = tail call ptr @realloc(ptr %old_list_tags1188.i.i, i32 %list_tag_bytes1184.i.i)
+  %new_list_values1189.i.i = tail call ptr @realloc(ptr %list_value_base1164.i.i, i32 %list_value_bytes1183.i.i)
+  %new_list_tags1190.i.i = tail call ptr @realloc(ptr %list_tag_base1167.i.i, i32 %list_tag_bytes1184.i.i)
   store ptr %new_list_values1189.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags1190.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity1182.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -1407,10 +1236,8 @@ list_grow1206.i.i:                                ; preds = %list_grow_after1178
   %list_new_capacity1211.i.i = tail call i32 @llvm.umax.i32(i32 %list_capacity_doubled1208.i.i, i32 %list_required_capacity1209.i.i)
   %list_value_bytes1212.i.i = shl i32 %list_new_capacity1211.i.i, 3
   %list_tag_bytes1213.i.i = shl i32 %list_new_capacity1211.i.i, 2
-  %old_list_values1216.i.i = load ptr, ptr %list_value_base_slot645.i.i, align 8
-  %old_list_tags1217.i.i = load ptr, ptr %list_tag_base_slot646.i.i, align 8
-  %new_list_values1218.i.i = tail call ptr @realloc(ptr %old_list_values1216.i.i, i32 %list_value_bytes1212.i.i)
-  %new_list_tags1219.i.i = tail call ptr @realloc(ptr %old_list_tags1217.i.i, i32 %list_tag_bytes1213.i.i)
+  %new_list_values1218.i.i = tail call ptr @realloc(ptr %list_value_base1193.i.i, i32 %list_value_bytes1212.i.i)
+  %new_list_tags1219.i.i = tail call ptr @realloc(ptr %list_tag_base1196.i.i, i32 %list_tag_bytes1213.i.i)
   store ptr %new_list_values1218.i.i, ptr %list_value_base_slot645.i.i, align 8
   store ptr %new_list_tags1219.i.i, ptr %list_tag_base_slot646.i.i, align 8
   store i32 %list_new_capacity1211.i.i, ptr %list_capacity_ptr642.i.i, align 4
@@ -1475,50 +1302,26 @@ list_grow_after1271.i.i:                          ; preds = %list_grow1270.i.i, 
 py_fn_main.exit.i:                                ; preds = %list_grow_after1271.i.i, %list_grow_after1207.i.i
   %list_id_f64.i.i = uitofp i32 %list_id.i.i to double
   %list_id_f64634.i.i = uitofp i32 %list_id626.i.i to double
-  %call.i.i = tail call fastcc double @py_fn_best_value(double 0.000000e+00, i32 0, double 4.000000e+01, double %list_id_f64.i.i, i32 5, double %list_id_f64634.i.i, i32 5)
+  %call.i.i = tail call fastcc double @py_fn_best_value(double 0.000000e+00, double 4.000000e+01, double %list_id_f64.i.i, double %list_id_f64634.i.i)
   %print_number_call.i.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print, double %call.i.i)
   %list_free_count.i = load i32, ptr @pyib_next_list_id, align 4
-  %list_free_keep_going78.not.i = icmp eq i32 %list_free_count.i, 0
-  br i1 %list_free_keep_going78.not.i, label %list_free_after.i, label %list_free_body.i
+  %list_free_keep_going77.not.i = icmp eq i32 %list_free_count.i, 0
+  br i1 %list_free_keep_going77.not.i, label %py_main.exit, label %list_free_body.i
 
 list_free_body.i:                                 ; preds = %py_fn_main.exit.i, %list_free_body.i
-  %list_free_i.079.i = phi i32 [ %list_free_next.i, %list_free_body.i ], [ 0, %py_fn_main.exit.i ]
-  %48 = sext i32 %list_free_i.079.i to i64
+  %list_free_i.078.i = phi i32 [ %list_free_next.i, %list_free_body.i ], [ 0, %py_fn_main.exit.i ]
+  %48 = sext i32 %list_free_i.078.i to i64
   %list_value_base_slot.i = getelementptr inbounds [16 x ptr], ptr @pyib_list_value_ptrs, i64 0, i64 %48
   %list_value_base.i = load ptr, ptr %list_value_base_slot.i, align 8
   %list_tag_base_slot.i = getelementptr inbounds [16 x ptr], ptr @pyib_list_tag_ptrs, i64 0, i64 %48
   %list_tag_base.i = load ptr, ptr %list_tag_base_slot.i, align 8
   tail call void @free(ptr %list_value_base.i)
   tail call void @free(ptr %list_tag_base.i)
-  %list_free_next.i = add nuw i32 %list_free_i.079.i, 1
+  %list_free_next.i = add nuw i32 %list_free_i.078.i, 1
   %list_free_keep_going.i = icmp ult i32 %list_free_next.i, %list_free_count.i
-  br i1 %list_free_keep_going.i, label %list_free_body.i, label %list_free_after.i
+  br i1 %list_free_keep_going.i, label %list_free_body.i, label %py_main.exit
 
-list_free_after.i:                                ; preds = %list_free_body.i, %py_fn_main.exit.i
-  %dict_free_count.i = load i32, ptr @pyib_next_dict_id, align 4
-  %dict_free_keep_going80.not.i = icmp eq i32 %dict_free_count.i, 0
-  br i1 %dict_free_keep_going80.not.i, label %py_main.exit, label %dict_free_body.i
-
-dict_free_body.i:                                 ; preds = %list_free_after.i, %dict_free_body.i
-  %storemerge81.i = phi i32 [ %dict_free_next.i, %dict_free_body.i ], [ 0, %list_free_after.i ]
-  %49 = sext i32 %storemerge81.i to i64
-  %dict_key_values_slot.i = getelementptr inbounds [16 x ptr], ptr @pyib_dict_key_values, i64 0, i64 %49
-  %dict_key_values_base.i = load ptr, ptr %dict_key_values_slot.i, align 8
-  %dict_key_tags_slot.i = getelementptr inbounds [16 x ptr], ptr @pyib_dict_key_tags, i64 0, i64 %49
-  %dict_key_tags_base.i = load ptr, ptr %dict_key_tags_slot.i, align 8
-  %dict_values_slot.i = getelementptr inbounds [16 x ptr], ptr @pyib_dict_values, i64 0, i64 %49
-  %dict_values_base.i = load ptr, ptr %dict_values_slot.i, align 8
-  %dict_value_tags_slot.i = getelementptr inbounds [16 x ptr], ptr @pyib_dict_value_tags, i64 0, i64 %49
-  %dict_value_tags_base.i = load ptr, ptr %dict_value_tags_slot.i, align 8
-  tail call void @free(ptr %dict_key_values_base.i)
-  tail call void @free(ptr %dict_key_tags_base.i)
-  tail call void @free(ptr %dict_values_base.i)
-  tail call void @free(ptr %dict_value_tags_base.i)
-  %dict_free_next.i = add nuw i32 %storemerge81.i, 1
-  %dict_free_keep_going.i = icmp ult i32 %dict_free_next.i, %dict_free_count.i
-  br i1 %dict_free_keep_going.i, label %dict_free_body.i, label %py_main.exit
-
-py_main.exit:                                     ; preds = %dict_free_body.i, %list_free_after.i
+py_main.exit:                                     ; preds = %list_free_body.i, %py_fn_main.exit.i
   ret i32 0
 }
 

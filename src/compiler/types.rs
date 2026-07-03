@@ -54,6 +54,8 @@ struct CompilerState<'ctx> {
     function_return_tags: HashMap<String, u64>,
     string_ids: HashMap<String, usize>,
     string_values: Vec<String>,
+    uses_list: bool,
+    uses_dict: bool,
 }
 
 struct UnitState<'ctx> {

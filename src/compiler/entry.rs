@@ -1,4 +1,46 @@
+fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
+    let mut uses_list = false;
+    let mut uses_dict = false;
+    for unit in units {
+        for instr in &unit.instructions {
+            match instr.opname.as_str() {
+                "BUILD_LIST" | "LIST_EXTEND" => uses_list = true,
+                "BUILD_MAP" | "BUILD_CONST_KEY_MAP" => uses_dict = true,
+                "LOAD_CONST" if instr.argval.is_array() => uses_list = true,
+                "LOAD_NAME" | "LOAD_GLOBAL" => {
+                    let name = instr.argrepr.trim();
+                    match name {
+                        "list" | "reversed" | "sum" | "min" | "max" => uses_list = true,
+                        "dict" => uses_dict = true,
+                        _ => {}
+                    }
+                }
+                "LOAD_ATTR" | "LOAD_METHOD" => {
+                    let name = instr.argrepr.trim();
+                    match name {
+                        "append" | "pop" | "count" | "index" | "sort" | "reverse" => uses_list = true,
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (uses_list, uses_dict)
+}
+
+macro_rules! internal_global {
+    ($module:expr, $ty:expr, $name:expr) => {{
+        let gv = $module.add_global($ty, None, $name);
+        gv.set_linkage(Linkage::Internal);
+        gv.set_initializer(&$ty.const_zero());
+        gv.as_pointer_value()
+    }};
+}
+
 pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Result<String, String> {
+    let (uses_list, uses_dict) = scan_list_dict_usage(units);
+
     let context = Context::create();
     let module = context.create_module("pyib");
     let builder = context.create_builder();
@@ -11,30 +53,42 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     let list_lengths_type = i32_type.array_type(MAX_LISTS);
     let dict_ptrs_type = ptr_type.array_type(MAX_DICTS);
     let dict_lengths_type = i32_type.array_type(MAX_DICTS);
-    let list_value_ptrs_global = module.add_global(list_ptrs_type, None, "pyib_list_value_ptrs");
-    let list_tag_ptrs_global = module.add_global(list_ptrs_type, None, "pyib_list_tag_ptrs");
-    let list_lengths_global = module.add_global(list_lengths_type, None, "pyib_list_lengths");
-    let list_capacities_global = module.add_global(list_lengths_type, None, "pyib_list_capacities");
-    let next_list_id_global = module.add_global(i32_type, None, "pyib_next_list_id");
-    let dict_key_values_global = module.add_global(dict_ptrs_type, None, "pyib_dict_key_values");
-    let dict_key_tags_global = module.add_global(dict_ptrs_type, None, "pyib_dict_key_tags");
-    let dict_values_global = module.add_global(dict_ptrs_type, None, "pyib_dict_values");
-    let dict_value_tags_global = module.add_global(dict_ptrs_type, None, "pyib_dict_value_tags");
-    let dict_lengths_global = module.add_global(dict_lengths_type, None, "pyib_dict_lengths");
-    let dict_capacities_global = module.add_global(dict_lengths_type, None, "pyib_dict_capacities");
-    let next_dict_id_global = module.add_global(i32_type, None, "pyib_next_dict_id");
-    list_value_ptrs_global.set_initializer(&list_ptrs_type.const_zero());
-    list_tag_ptrs_global.set_initializer(&list_ptrs_type.const_zero());
-    list_lengths_global.set_initializer(&list_lengths_type.const_zero());
-    list_capacities_global.set_initializer(&list_lengths_type.const_zero());
-    next_list_id_global.set_initializer(&i32_type.const_zero());
-    dict_key_values_global.set_initializer(&dict_ptrs_type.const_zero());
-    dict_key_tags_global.set_initializer(&dict_ptrs_type.const_zero());
-    dict_values_global.set_initializer(&dict_ptrs_type.const_zero());
-    dict_value_tags_global.set_initializer(&dict_ptrs_type.const_zero());
-    dict_lengths_global.set_initializer(&dict_lengths_type.const_zero());
-    dict_capacities_global.set_initializer(&dict_lengths_type.const_zero());
-    next_dict_id_global.set_initializer(&i32_type.const_zero());
+
+    let (list_value_ptrs_ptr, list_tag_ptrs_ptr, list_lengths_ptr, list_capacities_ptr, next_list_id_ptr);
+    if uses_list {
+        list_value_ptrs_ptr = internal_global!(&module, list_ptrs_type, "pyib_list_value_ptrs");
+        list_tag_ptrs_ptr = internal_global!(&module, list_ptrs_type, "pyib_list_tag_ptrs");
+        list_lengths_ptr = internal_global!(&module, list_lengths_type, "pyib_list_lengths");
+        list_capacities_ptr = internal_global!(&module, list_lengths_type, "pyib_list_capacities");
+        next_list_id_ptr = internal_global!(&module, i32_type, "pyib_next_list_id");
+    } else {
+        let dummy = internal_global!(&module, ptr_type, "_");
+        list_value_ptrs_ptr = dummy;
+        list_tag_ptrs_ptr = dummy;
+        list_lengths_ptr = dummy;
+        list_capacities_ptr = dummy;
+        next_list_id_ptr = dummy;
+    }
+
+    let (dict_key_values_ptr, dict_key_tags_ptr, dict_values_ptr, dict_value_tags_ptr, dict_lengths_ptr, dict_capacities_ptr, next_dict_id_ptr);
+    if uses_dict {
+        dict_key_values_ptr = internal_global!(&module, dict_ptrs_type, "pyib_dict_key_values");
+        dict_key_tags_ptr = internal_global!(&module, dict_ptrs_type, "pyib_dict_key_tags");
+        dict_values_ptr = internal_global!(&module, dict_ptrs_type, "pyib_dict_values");
+        dict_value_tags_ptr = internal_global!(&module, dict_ptrs_type, "pyib_dict_value_tags");
+        dict_lengths_ptr = internal_global!(&module, dict_lengths_type, "pyib_dict_lengths");
+        dict_capacities_ptr = internal_global!(&module, dict_lengths_type, "pyib_dict_capacities");
+        next_dict_id_ptr = internal_global!(&module, i32_type, "pyib_next_dict_id");
+    } else {
+        let dummy = internal_global!(&module, ptr_type, "_");
+        dict_key_values_ptr = dummy;
+        dict_key_tags_ptr = dummy;
+        dict_values_ptr = dummy;
+        dict_value_tags_ptr = dummy;
+        dict_lengths_ptr = dummy;
+        dict_capacities_ptr = dummy;
+        next_dict_id_ptr = dummy;
+    }
 
     let floor_fn = module.add_function(
         "llvm.floor.f64",
@@ -106,18 +160,18 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         list_lengths_type,
         dict_ptrs_type,
         dict_lengths_type,
-        list_value_ptrs_ptr: list_value_ptrs_global.as_pointer_value(),
-        list_tag_ptrs_ptr: list_tag_ptrs_global.as_pointer_value(),
-        list_lengths_ptr: list_lengths_global.as_pointer_value(),
-        list_capacities_ptr: list_capacities_global.as_pointer_value(),
-        next_list_id_ptr: next_list_id_global.as_pointer_value(),
-        dict_key_values_ptr: dict_key_values_global.as_pointer_value(),
-        dict_key_tags_ptr: dict_key_tags_global.as_pointer_value(),
-        dict_values_ptr: dict_values_global.as_pointer_value(),
-        dict_value_tags_ptr: dict_value_tags_global.as_pointer_value(),
-        dict_lengths_ptr: dict_lengths_global.as_pointer_value(),
-        dict_capacities_ptr: dict_capacities_global.as_pointer_value(),
-        next_dict_id_ptr: next_dict_id_global.as_pointer_value(),
+        list_value_ptrs_ptr,
+        list_tag_ptrs_ptr,
+        list_lengths_ptr,
+        list_capacities_ptr,
+        next_list_id_ptr,
+        dict_key_values_ptr,
+        dict_key_tags_ptr,
+        dict_values_ptr,
+        dict_value_tags_ptr,
+        dict_lengths_ptr,
+        dict_capacities_ptr,
+        next_dict_id_ptr,
         floor_fn,
         printf_fn,
         malloc_fn,
@@ -129,6 +183,8 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         function_return_tags: infer_function_return_tags(units),
         string_ids,
         string_values,
+        uses_list,
+        uses_dict,
     };
 
     for unit in units {

@@ -21,25 +21,29 @@ fn emit_get_iter<'ctx>(
         .builder
         .build_store(current_ptr, state.f64_type.const_float(0.0))
         .map_err(builder_error)?;
-    let list_len = emit_list_length(state, unit, iterable.runtime)?;
-    let list_len_f64 = state
-        .builder
-        .build_unsigned_int_to_float(list_len, state.f64_type, "list_iter_len_f64")
-        .map_err(builder_error)?;
-    let is_list = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            iterable.runtime.tag,
-            tag_const(state, TAG_LIST),
-            "iterable_is_list",
-        )
-        .map_err(builder_error)?;
-    let end_value = state
-        .builder
-        .build_select(is_list, list_len_f64, iterable.runtime.value, "iter_end_value")
-        .map_err(builder_error)?
-        .into_float_value();
+    let end_value = if state.uses_list {
+        let list_len = emit_list_length(state, unit, iterable.runtime)?;
+        let list_len_f64 = state
+            .builder
+            .build_unsigned_int_to_float(list_len, state.f64_type, "list_iter_len_f64")
+            .map_err(builder_error)?;
+        let is_list = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                iterable.runtime.tag,
+                tag_const(state, TAG_LIST),
+                "iterable_is_list",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_select(is_list, list_len_f64, iterable.runtime.value, "iter_end_value")
+            .map_err(builder_error)?
+            .into_float_value()
+    } else {
+        iterable.runtime.value
+    };
     state
         .builder
         .build_store(end_ptr, end_value)
