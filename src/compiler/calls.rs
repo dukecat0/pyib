@@ -253,22 +253,23 @@ fn emit_call<'ctx>(
                 .functions
                 .get(&name)
                 .ok_or_else(|| error_at(instruction, format!("function '{name}' is undefined")))?;
-            if callee.count_params() as usize != argc {
+            if callee.count_params() as usize != argc * 2 {
                 return Err(error_at(
                     instruction,
                     format!(
                         "function '{name}' expects {} arguments, got {argc}",
-                        callee.count_params()
+                        callee.count_params() / 2
                     ),
                 ));
             }
-            let args = args
-                .iter()
-                .map(|arg| arg.runtime.value.into())
-                .collect::<Vec<_>>();
+            let mut call_args = Vec::with_capacity(argc * 2);
+            for arg in &args {
+                call_args.push(arg.runtime.value.into());
+                call_args.push(arg.runtime.tag.into());
+            }
             let ret = state
                 .builder
-                .build_call(callee, &args, "call")
+                .build_call(callee, &call_args, "call")
                 .map_err(builder_error)?
                 .try_as_basic_value()
                 .basic()
@@ -389,15 +390,146 @@ fn emit_binary_subscr<'ctx>(
 ) -> Result<(), String> {
     let index = pop_value(state, unit)?;
     let container = pop_value_info(state, unit)?;
-    let value = if known_or_const_tag(container, TAG_DICT) {
-        emit_dict_load_key(state, unit, container.runtime, index)
-            .map_err(|msg| error_at(instruction, msg))?
-    } else {
-        let index = float_to_i32(state, index.value, "subscr_index")?;
-        emit_list_load_index(state, unit, container.runtime, index)
-            .map_err(|msg| error_at(instruction, msg))?
-    };
-    push_value(state, unit, value)
+    match container
+        .known_tag
+        .or_else(|| container.runtime.tag.get_zero_extended_constant())
+    {
+        Some(TAG_DICT) => {
+            if !state.uses_dict {
+                return Err(error_at(instruction, "dict subscript on non-dict value"));
+            }
+            let value = emit_dict_load_key(state, unit, container.runtime, index)
+                .map_err(|msg| error_at(instruction, msg))?;
+            push_value(state, unit, value)
+        }
+        Some(_) => {
+            if !state.uses_list {
+                return Err(error_at(instruction, "list subscript on non-list value"));
+            }
+            let index = float_to_i32(state, index.value, "subscr_index")?;
+            let value = emit_list_load_index(state, unit, container.runtime, index)
+                .map_err(|msg| error_at(instruction, msg))?;
+            push_value(state, unit, value)
+        }
+        None => {
+            let current_block = state
+                .builder
+                .get_insert_block()
+                .ok_or_else(|| error_at(instruction, "missing current block for BINARY_SUBSCR"))?;
+            let function = current_block.get_parent().ok_or_else(|| {
+                error_at(instruction, "missing current function for BINARY_SUBSCR")
+            })?;
+            let after_bb = state.context.append_basic_block(function, "subscr_after");
+            let value_ptr = state
+                .builder
+                .build_alloca(state.f64_type, "subscr_value")
+                .map_err(builder_error)?;
+            let tag_ptr = state
+                .builder
+                .build_alloca(state.i32_type, "subscr_tag")
+                .map_err(builder_error)?;
+
+            if state.uses_dict && state.uses_list {
+                let dict_bb = state.context.append_basic_block(function, "subscr_dict");
+                let list_bb = state.context.append_basic_block(function, "subscr_list");
+                let is_dict = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        container.runtime.tag,
+                        tag_const(state, TAG_DICT),
+                        "subscr_is_dict",
+                    )
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_conditional_branch(is_dict, dict_bb, list_bb)
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(dict_bb);
+                let dict_value = emit_dict_load_key(state, unit, container.runtime, index)
+                    .map_err(|msg| error_at(instruction, msg))?;
+                state
+                    .builder
+                    .build_store(value_ptr, dict_value.value)
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_store(tag_ptr, dict_value.tag)
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_unconditional_branch(after_bb)
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(list_bb);
+                let list_index = float_to_i32(state, index.value, "subscr_index")?;
+                let list_value = emit_list_load_index(state, unit, container.runtime, list_index)
+                    .map_err(|msg| error_at(instruction, msg))?;
+                state
+                    .builder
+                    .build_store(value_ptr, list_value.value)
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_store(tag_ptr, list_value.tag)
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_unconditional_branch(after_bb)
+                    .map_err(builder_error)?;
+            } else if state.uses_dict {
+                let dict_value = emit_dict_load_key(state, unit, container.runtime, index)
+                    .map_err(|msg| error_at(instruction, msg))?;
+                state
+                    .builder
+                    .build_store(value_ptr, dict_value.value)
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_store(tag_ptr, dict_value.tag)
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_unconditional_branch(after_bb)
+                    .map_err(builder_error)?;
+            } else if state.uses_list {
+                let list_index = float_to_i32(state, index.value, "subscr_index")?;
+                let list_value = emit_list_load_index(state, unit, container.runtime, list_index)
+                    .map_err(|msg| error_at(instruction, msg))?;
+                state
+                    .builder
+                    .build_store(value_ptr, list_value.value)
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_store(tag_ptr, list_value.tag)
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_unconditional_branch(after_bb)
+                    .map_err(builder_error)?;
+            } else {
+                return Err(error_at(
+                    instruction,
+                    "BINARY_SUBSCR requires list or dict support",
+                ));
+            }
+
+            state.builder.position_at_end(after_bb);
+            let value = state
+                .builder
+                .build_load(state.f64_type, value_ptr, "subscr_value_load")
+                .map_err(builder_error)?
+                .into_float_value();
+            let tag = state
+                .builder
+                .build_load(state.i32_type, tag_ptr, "subscr_tag_load")
+                .map_err(builder_error)?
+                .into_int_value();
+            push_value(state, unit, RuntimeValue { value, tag })
+        }
+    }
 }
 
 fn emit_store_subscr<'ctx>(
@@ -408,13 +540,93 @@ fn emit_store_subscr<'ctx>(
     let index = pop_value(state, unit)?;
     let container = pop_value_info(state, unit)?;
     let value = pop_value(state, unit)?;
-    if known_or_const_tag(container, TAG_DICT) {
-        emit_dict_store_key(state, unit, container.runtime, index, value)
-            .map_err(|msg| error_at(instruction, msg))
-    } else {
-        let index = float_to_i32(state, index.value, "store_subscr_index")?;
-        emit_list_store_index(state, unit, container.runtime, index, value)
-            .map_err(|msg| error_at(instruction, msg))
+    match container
+        .known_tag
+        .or_else(|| container.runtime.tag.get_zero_extended_constant())
+    {
+        Some(TAG_DICT) => {
+            if !state.uses_dict {
+                return Err(error_at(instruction, "dict store on non-dict value"));
+            }
+            emit_dict_store_key(state, unit, container.runtime, index, value)
+                .map_err(|msg| error_at(instruction, msg))
+        }
+        Some(_) => {
+            if !state.uses_list {
+                return Err(error_at(instruction, "list store on non-list value"));
+            }
+            let index = float_to_i32(state, index.value, "store_subscr_index")?;
+            emit_list_store_index(state, unit, container.runtime, index, value)
+                .map_err(|msg| error_at(instruction, msg))
+        }
+        None => {
+            let current_block = state
+                .builder
+                .get_insert_block()
+                .ok_or_else(|| error_at(instruction, "missing current block for STORE_SUBSCR"))?;
+            let function = current_block.get_parent().ok_or_else(|| {
+                error_at(instruction, "missing current function for STORE_SUBSCR")
+            })?;
+            let after_bb = state.context.append_basic_block(function, "store_subscr_after");
+
+            if state.uses_dict && state.uses_list {
+                let dict_bb = state.context.append_basic_block(function, "store_subscr_dict");
+                let list_bb = state.context.append_basic_block(function, "store_subscr_list");
+                let is_dict = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        container.runtime.tag,
+                        tag_const(state, TAG_DICT),
+                        "store_subscr_is_dict",
+                    )
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_conditional_branch(is_dict, dict_bb, list_bb)
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(dict_bb);
+                emit_dict_store_key(state, unit, container.runtime, index, value)
+                    .map_err(|msg| error_at(instruction, msg))?;
+                state
+                    .builder
+                    .build_unconditional_branch(after_bb)
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(list_bb);
+                let list_index = float_to_i32(state, index.value, "store_subscr_index")?;
+                emit_list_store_index(state, unit, container.runtime, list_index, value)
+                    .map_err(|msg| error_at(instruction, msg))?;
+                state
+                    .builder
+                    .build_unconditional_branch(after_bb)
+                    .map_err(builder_error)?;
+            } else if state.uses_dict {
+                emit_dict_store_key(state, unit, container.runtime, index, value)
+                    .map_err(|msg| error_at(instruction, msg))?;
+                state
+                    .builder
+                    .build_unconditional_branch(after_bb)
+                    .map_err(builder_error)?;
+            } else if state.uses_list {
+                let list_index = float_to_i32(state, index.value, "store_subscr_index")?;
+                emit_list_store_index(state, unit, container.runtime, list_index, value)
+                    .map_err(|msg| error_at(instruction, msg))?;
+                state
+                    .builder
+                    .build_unconditional_branch(after_bb)
+                    .map_err(builder_error)?;
+            } else {
+                return Err(error_at(
+                    instruction,
+                    "STORE_SUBSCR requires list or dict support",
+                ));
+            }
+
+            state.builder.position_at_end(after_bb);
+            Ok(())
+        }
     }
 }
 
@@ -492,10 +704,105 @@ fn emit_len_value<'ctx>(
             .f64_type
             .const_float(state.string_values[id].chars().count() as f64));
     }
-    let len = if known_or_const_tag(value, TAG_DICT) {
-        emit_dict_length(state, unit, value.runtime)?
-    } else {
-        emit_list_length(state, unit, value.runtime)?
+    let len = match value
+        .known_tag
+        .or_else(|| value.runtime.tag.get_zero_extended_constant())
+    {
+        Some(TAG_DICT) => {
+            if !state.uses_dict {
+                return Err("len on non-dict value without dict support".to_owned());
+            }
+            emit_dict_length(state, unit, value.runtime)?
+        }
+        Some(_) => {
+            if !state.uses_list {
+                return Err("len on non-list value without list support".to_owned());
+            }
+            emit_list_length(state, unit, value.runtime)?
+        }
+        None => {
+            let current_block = state
+                .builder
+                .get_insert_block()
+                .ok_or_else(|| "missing current block for len".to_owned())?;
+            let function = current_block
+                .get_parent()
+                .ok_or_else(|| "missing current function for len".to_owned())?;
+            let after_bb = state.context.append_basic_block(function, "len_after");
+            let len_ptr = state
+                .builder
+                .build_alloca(state.i32_type, "len_result")
+                .map_err(builder_error)?;
+
+            if state.uses_dict && state.uses_list {
+                let dict_bb = state.context.append_basic_block(function, "len_dict");
+                let list_bb = state.context.append_basic_block(function, "len_list");
+                let is_dict = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        value.runtime.tag,
+                        tag_const(state, TAG_DICT),
+                        "len_is_dict",
+                    )
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_conditional_branch(is_dict, dict_bb, list_bb)
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(dict_bb);
+                let dict_len = emit_dict_length(state, unit, value.runtime)?;
+                state
+                    .builder
+                    .build_store(len_ptr, dict_len)
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_unconditional_branch(after_bb)
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(list_bb);
+                let list_len = emit_list_length(state, unit, value.runtime)?;
+                state
+                    .builder
+                    .build_store(len_ptr, list_len)
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_unconditional_branch(after_bb)
+                    .map_err(builder_error)?;
+            } else if state.uses_dict {
+                let dict_len = emit_dict_length(state, unit, value.runtime)?;
+                state
+                    .builder
+                    .build_store(len_ptr, dict_len)
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_unconditional_branch(after_bb)
+                    .map_err(builder_error)?;
+            } else if state.uses_list {
+                let list_len = emit_list_length(state, unit, value.runtime)?;
+                state
+                    .builder
+                    .build_store(len_ptr, list_len)
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_unconditional_branch(after_bb)
+                    .map_err(builder_error)?;
+            } else {
+                return Err("len requires list or dict support for dynamic values".to_owned());
+            }
+
+            state.builder.position_at_end(after_bb);
+            state
+                .builder
+                .build_load(state.i32_type, len_ptr, "len_result_load")
+                .map_err(builder_error)?
+                .into_int_value()
+        }
     };
     state
         .builder

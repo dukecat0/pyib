@@ -1,4 +1,46 @@
+fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
+    let mut uses_list = false;
+    let mut uses_dict = false;
+    for unit in units {
+        for instr in &unit.instructions {
+            match instr.opname.as_str() {
+                "BUILD_LIST" | "LIST_EXTEND" => uses_list = true,
+                "BUILD_MAP" | "BUILD_CONST_KEY_MAP" => uses_dict = true,
+                "LOAD_CONST" if instr.argval.is_array() => uses_list = true,
+                "LOAD_NAME" | "LOAD_GLOBAL" => {
+                    let name = instr.argrepr.trim();
+                    match name {
+                        "list" | "reversed" | "sum" | "min" | "max" => uses_list = true,
+                        "dict" => uses_dict = true,
+                        _ => {}
+                    }
+                }
+                "LOAD_ATTR" | "LOAD_METHOD" => {
+                    let name = instr.argrepr.trim();
+                    match name {
+                        "append" | "pop" | "count" | "index" | "sort" | "reverse" => uses_list = true,
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (uses_list, uses_dict)
+}
+
+macro_rules! internal_global {
+    ($module:expr, $ty:expr, $name:expr) => {{
+        let gv = $module.add_global($ty, None, $name);
+        gv.set_linkage(Linkage::Internal);
+        gv.set_initializer(&$ty.const_zero());
+        gv.as_pointer_value()
+    }};
+}
+
 pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Result<String, String> {
+    let (uses_list, uses_dict) = scan_list_dict_usage(units);
+
     let context = Context::create();
     let module = context.create_module("pyib");
     let builder = context.create_builder();
@@ -11,6 +53,42 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     let list_lengths_type = i32_type.array_type(MAX_LISTS);
     let dict_ptrs_type = ptr_type.array_type(MAX_DICTS);
     let dict_lengths_type = i32_type.array_type(MAX_DICTS);
+
+    let (list_value_ptrs_ptr, list_tag_ptrs_ptr, list_lengths_ptr, list_capacities_ptr, next_list_id_ptr);
+    if uses_list {
+        list_value_ptrs_ptr = internal_global!(&module, list_ptrs_type, "pyib_list_value_ptrs");
+        list_tag_ptrs_ptr = internal_global!(&module, list_ptrs_type, "pyib_list_tag_ptrs");
+        list_lengths_ptr = internal_global!(&module, list_lengths_type, "pyib_list_lengths");
+        list_capacities_ptr = internal_global!(&module, list_lengths_type, "pyib_list_capacities");
+        next_list_id_ptr = internal_global!(&module, i32_type, "pyib_next_list_id");
+    } else {
+        let dummy = internal_global!(&module, ptr_type, "_");
+        list_value_ptrs_ptr = dummy;
+        list_tag_ptrs_ptr = dummy;
+        list_lengths_ptr = dummy;
+        list_capacities_ptr = dummy;
+        next_list_id_ptr = dummy;
+    }
+
+    let (dict_key_values_ptr, dict_key_tags_ptr, dict_values_ptr, dict_value_tags_ptr, dict_lengths_ptr, dict_capacities_ptr, next_dict_id_ptr);
+    if uses_dict {
+        dict_key_values_ptr = internal_global!(&module, dict_ptrs_type, "pyib_dict_key_values");
+        dict_key_tags_ptr = internal_global!(&module, dict_ptrs_type, "pyib_dict_key_tags");
+        dict_values_ptr = internal_global!(&module, dict_ptrs_type, "pyib_dict_values");
+        dict_value_tags_ptr = internal_global!(&module, dict_ptrs_type, "pyib_dict_value_tags");
+        dict_lengths_ptr = internal_global!(&module, dict_lengths_type, "pyib_dict_lengths");
+        dict_capacities_ptr = internal_global!(&module, dict_lengths_type, "pyib_dict_capacities");
+        next_dict_id_ptr = internal_global!(&module, i32_type, "pyib_next_dict_id");
+    } else {
+        let dummy = internal_global!(&module, ptr_type, "_");
+        dict_key_values_ptr = dummy;
+        dict_key_tags_ptr = dummy;
+        dict_values_ptr = dummy;
+        dict_value_tags_ptr = dummy;
+        dict_lengths_ptr = dummy;
+        dict_capacities_ptr = dummy;
+        next_dict_id_ptr = dummy;
+    }
 
     let floor_fn = module.add_function(
         "llvm.floor.f64",
@@ -53,13 +131,19 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         } else {
             format!("py_fn_{}", sanitize_ident(&unit.name))
         };
-        let params = vec![f64_type.into(); unit.arg_count];
+        let mut params = Vec::with_capacity(unit.arg_count * 2);
+        for _ in 0..unit.arg_count {
+            params.push(f64_type.into());
+            params.push(i32_type.into());
+        }
         let function = module.add_function(&function_name, f64_type.fn_type(&params, false), None);
+        function.set_linkage(Linkage::Internal);
         functions.insert(unit.name.clone(), function);
     }
 
     if !functions.contains_key("<module>") {
         let function = module.add_function("py_main", f64_type.fn_type(&[], false), None);
+        function.set_linkage(Linkage::Internal);
         functions.insert("<module>".to_owned(), function);
     }
 
@@ -79,6 +163,18 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         list_lengths_type,
         dict_ptrs_type,
         dict_lengths_type,
+        list_value_ptrs_ptr,
+        list_tag_ptrs_ptr,
+        list_lengths_ptr,
+        list_capacities_ptr,
+        next_list_id_ptr,
+        dict_key_values_ptr,
+        dict_key_tags_ptr,
+        dict_values_ptr,
+        dict_value_tags_ptr,
+        dict_lengths_ptr,
+        dict_capacities_ptr,
+        next_dict_id_ptr,
         floor_fn,
         printf_fn,
         malloc_fn,
@@ -90,6 +186,8 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         function_return_tags,
         string_ids,
         string_values,
+        uses_list,
+        uses_dict,
     };
 
     for unit in units {
@@ -122,7 +220,34 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         .module
         .verify()
         .map_err(|msg| format!("LLVM verification failed: {msg}"))?;
+    optimize_module_for_output(&state.module)?;
+    state
+        .module
+        .verify()
+        .map_err(|msg| format!("LLVM verification failed after optimization: {msg}"))?;
     Ok(state.module.print_to_string().to_string())
+}
+
+fn optimize_module_for_output(module: &Module<'_>) -> Result<(), String> {
+    Target::initialize_all(&InitializationConfig::default());
+
+    let target_triple = TargetMachine::get_default_triple();
+    let target = Target::from_triple(&target_triple)
+        .map_err(|msg| format!("failed to resolve LLVM target: {msg}"))?;
+    let target_machine = target
+        .create_target_machine(
+            &target_triple,
+            "generic",
+            "",
+            OptimizationLevel::Less,
+            RelocMode::PIC,
+            CodeModel::Default,
+        )
+        .ok_or_else(|| "failed to create LLVM target machine".to_owned())?;
+
+    module
+        .run_passes("default<O1>", &target_machine, PassBuilderOptions::create())
+        .map_err(|msg| format!("LLVM optimization failed: {msg}"))
 }
 
 fn emit_code_unit<'ctx>(
@@ -152,65 +277,21 @@ fn emit_code_unit<'ctx>(
         .builder
         .build_alloca(state.i32_type, "sp")
         .map_err(builder_error)?;
-    let list_value_ptrs_ptr = state
-        .builder
-        .build_alloca(state.list_ptrs_type, "list_value_ptrs")
-        .map_err(builder_error)?;
-    let list_tag_ptrs_ptr = state
-        .builder
-        .build_alloca(state.list_ptrs_type, "list_tag_ptrs")
-        .map_err(builder_error)?;
-    let list_lengths_ptr = state
-        .builder
-        .build_alloca(state.list_lengths_type, "list_lengths")
-        .map_err(builder_error)?;
-    let list_capacities_ptr = state
-        .builder
-        .build_alloca(state.list_lengths_type, "list_capacities")
-        .map_err(builder_error)?;
-    let next_list_id_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "next_list_id")
-        .map_err(builder_error)?;
-    let dict_key_values_ptr = state
-        .builder
-        .build_alloca(state.dict_ptrs_type, "dict_key_values")
-        .map_err(builder_error)?;
-    let dict_key_tags_ptr = state
-        .builder
-        .build_alloca(state.dict_ptrs_type, "dict_key_tags")
-        .map_err(builder_error)?;
-    let dict_values_ptr = state
-        .builder
-        .build_alloca(state.dict_ptrs_type, "dict_values")
-        .map_err(builder_error)?;
-    let dict_value_tags_ptr = state
-        .builder
-        .build_alloca(state.dict_ptrs_type, "dict_value_tags")
-        .map_err(builder_error)?;
-    let dict_lengths_ptr = state
-        .builder
-        .build_alloca(state.dict_lengths_type, "dict_lengths")
-        .map_err(builder_error)?;
-    let dict_capacities_ptr = state
-        .builder
-        .build_alloca(state.dict_lengths_type, "dict_capacities")
-        .map_err(builder_error)?;
-    let next_dict_id_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "next_dict_id")
-        .map_err(builder_error)?;
+    let list_value_ptrs_ptr = state.list_value_ptrs_ptr;
+    let list_tag_ptrs_ptr = state.list_tag_ptrs_ptr;
+    let list_lengths_ptr = state.list_lengths_ptr;
+    let list_capacities_ptr = state.list_capacities_ptr;
+    let next_list_id_ptr = state.next_list_id_ptr;
+    let dict_key_values_ptr = state.dict_key_values_ptr;
+    let dict_key_tags_ptr = state.dict_key_tags_ptr;
+    let dict_values_ptr = state.dict_values_ptr;
+    let dict_value_tags_ptr = state.dict_value_tags_ptr;
+    let dict_lengths_ptr = state.dict_lengths_ptr;
+    let dict_capacities_ptr = state.dict_capacities_ptr;
+    let next_dict_id_ptr = state.next_dict_id_ptr;
     state
         .builder
         .build_store(sp_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(next_list_id_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(next_dict_id_ptr, state.i32_type.const_zero())
         .map_err(builder_error)?;
 
     let mut local_reprs = HashMap::new();
@@ -248,24 +329,36 @@ fn emit_code_unit<'ctx>(
     }
 
     let fast_names = collect_fast_index_names(unit);
-    for (index, arg) in function.get_param_iter().enumerate() {
+    for index in 0..unit.arg_count {
         if let Some(name) = fast_names.get(&index) {
             if let Some(repr) = local_reprs.get(name) {
                 match repr {
                     LocalRepr::Number { value } => {
+                        let value_arg = function
+                            .get_nth_param((index * 2) as u32)
+                            .ok_or_else(|| format!("missing value parameter {index} for {}", unit.name))?
+                            .into_float_value();
                         state
                             .builder
-                            .build_store(*value, arg.into_float_value())
+                            .build_store(*value, value_arg)
                             .map_err(builder_error)?;
                     }
                     LocalRepr::Tagged { value, tag } => {
+                        let value_arg = function
+                            .get_nth_param((index * 2) as u32)
+                            .ok_or_else(|| format!("missing value parameter {index} for {}", unit.name))?
+                            .into_float_value();
+                        let tag_arg = function
+                            .get_nth_param((index * 2 + 1) as u32)
+                            .ok_or_else(|| format!("missing tag parameter {index} for {}", unit.name))?
+                            .into_int_value();
                         state
                             .builder
-                            .build_store(*value, arg.into_float_value())
+                            .build_store(*value, value_arg)
                             .map_err(builder_error)?;
                         state
                             .builder
-                            .build_store(*tag, tag_const(state, TAG_NUMBER))
+                            .build_store(*tag, tag_arg)
                             .map_err(builder_error)?;
                     }
                 }
@@ -301,6 +394,7 @@ fn emit_code_unit<'ctx>(
             known_string_stack: Vec::new(),
             known_tag_stack: Vec::new(),
             range_for_iters: spec.range_for_iters.clone(),
+            cleanup_runtime_on_return: false,
         };
         emit_unit_return(state, &empty_unit, state.f64_type.const_float(0.0))?;
         return Ok(());
@@ -362,6 +456,7 @@ fn emit_code_unit<'ctx>(
         known_string_stack: Vec::new(),
         known_tag_stack: Vec::new(),
         range_for_iters: spec.range_for_iters,
+        cleanup_runtime_on_return: false,
     };
 
     for (block_index, block) in blocks.iter().enumerate() {

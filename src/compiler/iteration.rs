@@ -23,10 +23,9 @@ fn emit_get_iter<'ctx>(
         .builder
         .build_store(current_ptr, state.f64_type.const_float(0.0))
         .map_err(builder_error)?;
-
     let end_value = if is_known_range {
         iterable.runtime.value
-    } else {
+    } else if state.uses_list {
         let list_len = emit_list_length(state, unit, iterable.runtime)?;
         let list_len_f64 = state
             .builder
@@ -46,6 +45,8 @@ fn emit_get_iter<'ctx>(
             .build_select(is_list, list_len_f64, iterable.runtime.value, "iter_end_value")
             .map_err(builder_error)?
             .into_float_value()
+    } else {
+        iterable.runtime.value
     };
     state
         .builder

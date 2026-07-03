@@ -31,6 +31,18 @@ struct CompilerState<'ctx> {
     list_lengths_type: ArrayType<'ctx>,
     dict_ptrs_type: ArrayType<'ctx>,
     dict_lengths_type: ArrayType<'ctx>,
+    list_value_ptrs_ptr: PointerValue<'ctx>,
+    list_tag_ptrs_ptr: PointerValue<'ctx>,
+    list_lengths_ptr: PointerValue<'ctx>,
+    list_capacities_ptr: PointerValue<'ctx>,
+    next_list_id_ptr: PointerValue<'ctx>,
+    dict_key_values_ptr: PointerValue<'ctx>,
+    dict_key_tags_ptr: PointerValue<'ctx>,
+    dict_values_ptr: PointerValue<'ctx>,
+    dict_value_tags_ptr: PointerValue<'ctx>,
+    dict_lengths_ptr: PointerValue<'ctx>,
+    dict_capacities_ptr: PointerValue<'ctx>,
+    next_dict_id_ptr: PointerValue<'ctx>,
     floor_fn: FunctionValue<'ctx>,
     printf_fn: FunctionValue<'ctx>,
     malloc_fn: FunctionValue<'ctx>,
@@ -42,6 +54,8 @@ struct CompilerState<'ctx> {
     function_return_tags: HashMap<String, u64>,
     string_ids: HashMap<String, usize>,
     string_values: Vec<String>,
+    uses_list: bool,
+    uses_dict: bool,
 }
 
 enum LocalRepr<'ctx> {
@@ -81,6 +95,7 @@ struct UnitState<'ctx> {
     known_string_stack: Vec<Option<usize>>,
     known_tag_stack: Vec<Option<u64>>,
     range_for_iters: HashSet<usize>,
+    cleanup_runtime_on_return: bool,
 }
 
 #[derive(Copy, Clone)]

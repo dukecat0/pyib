@@ -135,28 +135,296 @@ fn tag_const<'ctx>(state: &CompilerState<'ctx>, tag: u64) -> IntValue<'ctx> {
 }
 
 fn infer_function_return_tags(units: &[CodeUnit]) -> HashMap<String, u64> {
-    let mut tags = HashMap::new();
-    for unit in units.iter().filter(|unit| unit.name != "<module>") {
-        let tag = infer_unit_return_tag(unit);
-        tags.insert(unit.name.clone(), tag);
+    let mut tags = units
+        .iter()
+        .filter(|unit| unit.name != "<module>")
+        .map(|unit| (unit.name.clone(), TAG_NUMBER))
+        .collect::<HashMap<_, _>>();
+
+    loop {
+        let mut changed = false;
+        for unit in units.iter().filter(|unit| unit.name != "<module>") {
+            let tag = infer_unit_return_tag(unit, &tags);
+            if tags.get(&unit.name).copied() != Some(tag) {
+                tags.insert(unit.name.clone(), tag);
+                changed = true;
+            }
+        }
+
+        if !changed {
+            break;
+        }
     }
+
     tags
 }
 
-fn infer_unit_return_tag(unit: &CodeUnit) -> u64 {
-    for (index, instruction) in unit.instructions.iter().enumerate() {
+fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String, u64>) -> u64 {
+    let mut stack: Vec<Option<u64>> = Vec::new();
+    let mut locals: HashMap<String, Option<u64>> = HashMap::new();
+    let mut call_targets: Vec<CallTarget> = Vec::new();
+    let mut return_tags = Vec::new();
+
+    for instruction in &unit.instructions {
         match instruction.opname.as_str() {
-            "RETURN_CONST" => return const_tag(instruction),
+            "LOAD_CONST" => {
+                let tag = if instruction.argval.as_array().is_some() {
+                    TAG_LIST
+                } else {
+                    const_tag(instruction)
+                };
+                stack.push(Some(tag));
+            }
+            "LOAD_SMALL_INT" => stack.push(Some(TAG_NUMBER)),
+            "LOAD_NAME" | "LOAD_FAST" | "LOAD_GLOBAL" => {
+                if instruction.opname != "LOAD_FAST" {
+                    if let Some(name) = extract_name(instruction) {
+                        if let Some(target) = infer_call_target(&name, function_return_tags) {
+                            call_targets.push(target);
+                            continue;
+                        }
+                        stack.push(locals.get(&name).copied().flatten());
+                        continue;
+                    }
+                }
+
+                let tag = extract_name(instruction)
+                    .and_then(|name| locals.get(&name).copied().flatten());
+                stack.push(tag);
+            }
+            "STORE_NAME" | "STORE_FAST" => {
+                let value = stack.pop().flatten();
+                if let Some(name) = extract_name(instruction) {
+                    locals.insert(name, value);
+                }
+            }
+            "UNARY_NEGATIVE" => {
+                let _ = stack.pop();
+                stack.push(Some(TAG_NUMBER));
+            }
+            "BINARY_OP" => {
+                let rhs = stack.pop().flatten();
+                let lhs = stack.pop().flatten();
+                stack.push(infer_binary_result_tag(instruction.argrepr.as_str(), lhs, rhs));
+            }
+            "BINARY_ADD" => {
+                let rhs = stack.pop().flatten();
+                let lhs = stack.pop().flatten();
+                stack.push(infer_binary_result_tag("+", lhs, rhs));
+            }
+            "INPLACE_ADD" => {
+                let rhs = stack.pop().flatten();
+                let lhs = stack.pop().flatten();
+                stack.push(infer_binary_result_tag("+=", lhs, rhs));
+            }
+            "BINARY_MODULO" => {
+                let rhs = stack.pop().flatten();
+                let lhs = stack.pop().flatten();
+                stack.push(infer_binary_result_tag("%", lhs, rhs));
+            }
+            "BINARY_SUBTRACT"
+            | "BINARY_MULTIPLY"
+            | "INPLACE_MULTIPLY"
+            | "BINARY_FLOOR_DIVIDE" => {
+                let _ = stack.pop();
+                let _ = stack.pop();
+                stack.push(Some(TAG_NUMBER));
+            }
+            "COMPARE_OP" => {
+                let _ = stack.pop();
+                let _ = stack.pop();
+                stack.push(Some(TAG_BOOL));
+            }
+            "FORMAT_VALUE" => {
+                let _ = stack.pop();
+                stack.push(Some(TAG_STRING));
+            }
+            "BUILD_STRING" => {
+                let count = instruction
+                    .arg
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(0);
+                for _ in 0..count {
+                    let _ = stack.pop();
+                }
+                stack.push(Some(TAG_STRING));
+            }
+            "BUILD_LIST" => {
+                let count = instruction
+                    .arg
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(0);
+                for _ in 0..count {
+                    let _ = stack.pop();
+                }
+                stack.push(Some(TAG_LIST));
+            }
+            "BUILD_MAP" => {
+                let count = instruction
+                    .arg
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(0);
+                for _ in 0..(count * 2) {
+                    let _ = stack.pop();
+                }
+                stack.push(Some(TAG_DICT));
+            }
+            "BUILD_CONST_KEY_MAP" => {
+                let count = instruction
+                    .arg
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(0);
+                let _ = stack.pop();
+                for _ in 0..count {
+                    let _ = stack.pop();
+                }
+                stack.push(Some(TAG_DICT));
+            }
+            "LIST_EXTEND" => {
+                let _ = stack.pop();
+                let _ = stack.pop();
+                stack.push(Some(TAG_LIST));
+            }
+            "BINARY_SUBSCR" => {
+                let _ = stack.pop();
+                let container_tag = stack.pop().flatten();
+                stack.push((container_tag == Some(TAG_STRING)).then_some(TAG_STRING));
+            }
+            "STORE_SUBSCR" => {
+                let _ = stack.pop();
+                let _ = stack.pop();
+                let _ = stack.pop();
+            }
+            "LOAD_ATTR" | "LOAD_METHOD" => {
+                let receiver_tag = stack.pop().flatten();
+                if let Some(name) = extract_name(instruction) {
+                    match name.as_str() {
+                        "append" | "pop" | "count" | "index" | "sort" | "reverse" => {
+                            stack.push(receiver_tag);
+                            call_targets.push(CallTarget::ListMethod(name));
+                        }
+                        "format" => {
+                            stack.push(receiver_tag);
+                            call_targets.push(CallTarget::Format);
+                        }
+                        _ => stack.push(None),
+                    }
+                } else {
+                    stack.push(None);
+                }
+            }
+            "CALL" | "CALL_FUNCTION" | "CALL_METHOD" => {
+                let argc = instruction
+                    .arg
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(0);
+                let mut args = Vec::with_capacity(argc);
+                for _ in 0..argc {
+                    args.push(stack.pop().flatten());
+                }
+                args.reverse();
+
+                let result_tag = match call_targets.pop() {
+                    Some(CallTarget::Print)
+                    | Some(CallTarget::Len)
+                    | Some(CallTarget::Sum)
+                    | Some(CallTarget::Min)
+                    | Some(CallTarget::Max)
+                    | Some(CallTarget::Abs)
+                    | Some(CallTarget::Int)
+                    | Some(CallTarget::Float) => Some(TAG_NUMBER),
+                    Some(CallTarget::Range) => Some(TAG_RANGE),
+                    Some(CallTarget::List) | Some(CallTarget::Reversed) => Some(TAG_LIST),
+                    Some(CallTarget::Str) => args.first().copied().flatten(),
+                    Some(CallTarget::Exit) => None,
+                    Some(CallTarget::Format) => {
+                        let _ = stack.pop();
+                        Some(TAG_STRING)
+                    }
+                    Some(CallTarget::UserFunction(name)) => {
+                        function_return_tags.get(&name).copied()
+                    }
+                    Some(CallTarget::ListMethod(name)) => {
+                        let _ = stack.pop();
+                        match name.as_str() {
+                            "append" | "count" | "index" | "sort" | "reverse" => {
+                                Some(TAG_NUMBER)
+                            }
+                            "pop" => None,
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                };
+
+                stack.push(result_tag);
+            }
+            "POP_TOP" => {
+                let _ = stack.pop();
+            }
+            "RETURN_CONST" => return_tags.push(const_tag(instruction)),
             "RETURN_VALUE" => {
-                if index > 0 && matches!(unit.instructions[index - 1].opname.as_str(), "COMPARE_OP")
-                {
-                    return TAG_BOOL;
+                if let Some(tag) = stack.pop().flatten() {
+                    return_tags.push(tag);
                 }
             }
             _ => {}
         }
     }
-    TAG_NUMBER
+
+    let Some(first_tag) = return_tags.first().copied() else {
+        return TAG_NUMBER;
+    };
+    if return_tags.iter().all(|tag| *tag == first_tag) {
+        first_tag
+    } else {
+        TAG_NUMBER
+    }
+}
+
+fn infer_call_target(
+    name: &str,
+    function_return_tags: &HashMap<String, u64>,
+) -> Option<CallTarget> {
+    match name {
+        "print" => Some(CallTarget::Print),
+        "range" => Some(CallTarget::Range),
+        "len" => Some(CallTarget::Len),
+        "sum" => Some(CallTarget::Sum),
+        "min" => Some(CallTarget::Min),
+        "max" => Some(CallTarget::Max),
+        "abs" => Some(CallTarget::Abs),
+        "int" => Some(CallTarget::Int),
+        "float" => Some(CallTarget::Float),
+        "str" => Some(CallTarget::Str),
+        "list" => Some(CallTarget::List),
+        "reversed" => Some(CallTarget::Reversed),
+        "exit" | "quit" => Some(CallTarget::Exit),
+        _ if function_return_tags.contains_key(name) => {
+            Some(CallTarget::UserFunction(name.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn infer_binary_result_tag(symbol: &str, lhs: Option<u64>, rhs: Option<u64>) -> Option<u64> {
+    match symbol {
+        "+" | "+=" if lhs == Some(TAG_STRING) || rhs == Some(TAG_STRING) => Some(TAG_STRING),
+        "%" | "%=" if lhs == Some(TAG_STRING) => Some(TAG_STRING),
+        "+"
+        | "+="
+        | "-"
+        | "-="
+        | "*"
+        | "*="
+        | "/"
+        | "/="
+        | "//"
+        | "//="
+        | "%"
+        | "%=" => Some(TAG_NUMBER),
+        _ => None,
+    }
 }
 
 fn collect_variable_names(unit: &CodeUnit) -> BTreeSet<String> {
@@ -256,7 +524,7 @@ fn collect_unit_string_constants(
                     stack.push(None);
                 }
             }
-            "BINARY_OP" if instruction.argrepr == "+" => {
+            "BINARY_OP" if matches!(instruction.argrepr.as_str(), "+" | "+=") => {
                 let rhs = stack.pop().flatten();
                 let lhs = stack.pop().flatten();
                 if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
@@ -267,7 +535,18 @@ fn collect_unit_string_constants(
                     stack.push(None);
                 }
             }
-            "BINARY_OP" if instruction.argrepr == "%" => {
+            "BINARY_ADD" | "INPLACE_ADD" => {
+                let rhs = stack.pop().flatten();
+                let lhs = stack.pop().flatten();
+                if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
+                    let rendered = format!("{lhs}{rhs}");
+                    intern_string(ids, values, &rendered);
+                    stack.push(Some(rendered));
+                } else {
+                    stack.push(None);
+                }
+            }
+            "BINARY_OP" if matches!(instruction.argrepr.as_str(), "%" | "%=") => {
                 let rhs = stack.pop().flatten();
                 let lhs = stack.pop().flatten();
                 if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
@@ -278,8 +557,19 @@ fn collect_unit_string_constants(
                     stack.push(None);
                 }
             }
-            "LOAD_ATTR" => {}
-            "CALL" | "CALL_FUNCTION" => {
+            "BINARY_MODULO" => {
+                let rhs = stack.pop().flatten();
+                let lhs = stack.pop().flatten();
+                if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
+                    let rendered = lhs.replace("%s", &rhs);
+                    intern_string(ids, values, &rendered);
+                    stack.push(Some(rendered));
+                } else {
+                    stack.push(None);
+                }
+            }
+            "LOAD_ATTR" | "LOAD_METHOD" => {}
+            "CALL" | "CALL_FUNCTION" | "CALL_METHOD" => {
                 let argc = instruction
                     .arg
                     .and_then(|value| usize::try_from(value).ok())
@@ -487,8 +777,10 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "UNARY_NEGATIVE"
             | "BINARY_OP"
             | "BINARY_ADD"
+            | "INPLACE_ADD"
             | "BINARY_SUBTRACT"
             | "BINARY_MULTIPLY"
+            | "INPLACE_MULTIPLY"
             | "BINARY_FLOOR_DIVIDE"
             | "BINARY_MODULO"
             | "COMPARE_OP"
@@ -501,6 +793,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "BINARY_SUBSCR"
             | "STORE_SUBSCR"
             | "LOAD_ATTR"
+            | "LOAD_METHOD"
             | "GET_ITER"
             | "FOR_ITER"
             | "END_FOR"
@@ -508,6 +801,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "MAKE_FUNCTION"
             | "CALL"
             | "CALL_FUNCTION"
+            | "CALL_METHOD"
             | "POP_TOP"
             | "POP_JUMP_IF_FALSE"
             | "POP_JUMP_FORWARD_IF_FALSE"
