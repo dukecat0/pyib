@@ -1,0 +1,748 @@
+use crate::python_bridge::PyInstruction;
+use serde_json::Value as JsonValue;
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AbstractType {
+    Bottom,
+    Number,
+    Bool,
+    String,
+    List,
+    Dict,
+    Range,
+    Top,
+}
+
+impl AbstractType {
+    fn meet(self, other: Self) -> Self {
+        use AbstractType::*;
+        match (self, other) {
+            (Bottom, value) | (value, Bottom) => value,
+            (Top, _) | (_, Top) => Top,
+            (left, right) if left == right => left,
+            _ => Top,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AbstractCallTarget {
+    Print,
+    Range,
+    Len,
+    Sum,
+    Min,
+    Max,
+    Abs,
+    Int,
+    Float,
+    Str,
+    List,
+    Reversed,
+    Exit,
+    Format,
+    ListMethod(String),
+    UserFunction(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TypeState {
+    locals: HashMap<String, AbstractType>,
+    stack: Vec<AbstractType>,
+    call_targets: Vec<AbstractCallTarget>,
+}
+
+impl TypeState {
+    fn bottom() -> Self {
+        Self {
+            locals: HashMap::new(),
+            stack: Vec::new(),
+            call_targets: Vec::new(),
+        }
+    }
+
+    fn entry(unit: &CodeUnit, param_names: &HashSet<String>) -> Self {
+        let mut locals = HashMap::new();
+        for name in collect_variable_names(unit) {
+            let ty = if param_names.contains(&name) {
+                AbstractType::Top
+            } else {
+                AbstractType::Number
+            };
+            locals.insert(name, ty);
+        }
+        Self {
+            locals,
+            stack: Vec::new(),
+            call_targets: Vec::new(),
+        }
+    }
+
+    fn merge(predecessors: impl Iterator<Item = Self>) -> Self {
+        let mut merged = Self::bottom();
+        let mut first = true;
+        for state in predecessors {
+            if first {
+                merged = state;
+                first = false;
+            } else {
+                merged = merged.meet_state(&state);
+            }
+        }
+        merged
+    }
+
+    fn meet_state(&self, other: &Self) -> Self {
+        let mut locals = HashMap::new();
+        let names: HashSet<String> = self
+            .locals
+            .keys()
+            .chain(other.locals.keys())
+            .cloned()
+            .collect();
+        for name in names {
+            let left = self.locals.get(&name).copied().unwrap_or(AbstractType::Bottom);
+            let right = other.locals.get(&name).copied().unwrap_or(AbstractType::Bottom);
+            locals.insert(name, left.meet(right));
+        }
+
+        let stack = if self.stack.len() == other.stack.len() {
+            self.stack
+                .iter()
+                .zip(other.stack.iter())
+                .map(|(left, right)| left.meet(*right))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        Self {
+            locals,
+            stack,
+            call_targets: Vec::new(),
+        }
+    }
+}
+
+fn return_tag_to_abstract(tag: u64) -> AbstractType {
+    match tag {
+        TAG_NUMBER => AbstractType::Number,
+        TAG_BOOL => AbstractType::Bool,
+        TAG_STRING => AbstractType::String,
+        TAG_LIST => AbstractType::List,
+        TAG_DICT => AbstractType::Dict,
+        TAG_RANGE => AbstractType::Range,
+        _ => AbstractType::Top,
+    }
+}
+
+fn abstract_const_type(instruction: &PyInstruction) -> AbstractType {
+    match &instruction.argval {
+        JsonValue::String(value) if !value.starts_with("<code object ") => AbstractType::String,
+        JsonValue::Bool(_) => AbstractType::Bool,
+        JsonValue::Array(_) => AbstractType::List,
+        _ => AbstractType::Number,
+    }
+}
+
+fn resolve_call_target(
+    name: &str,
+    opname: &str,
+    function_names: &HashSet<String>,
+) -> Option<AbstractCallTarget> {
+    if opname == "LOAD_FAST" {
+        return None;
+    }
+    match name {
+        "print" => Some(AbstractCallTarget::Print),
+        "range" => Some(AbstractCallTarget::Range),
+        "len" => Some(AbstractCallTarget::Len),
+        "sum" => Some(AbstractCallTarget::Sum),
+        "min" => Some(AbstractCallTarget::Min),
+        "max" => Some(AbstractCallTarget::Max),
+        "abs" => Some(AbstractCallTarget::Abs),
+        "int" => Some(AbstractCallTarget::Int),
+        "float" => Some(AbstractCallTarget::Float),
+        "str" => Some(AbstractCallTarget::Str),
+        "list" => Some(AbstractCallTarget::List),
+        "reversed" => Some(AbstractCallTarget::Reversed),
+        "exit" | "quit" => Some(AbstractCallTarget::Exit),
+        _ if function_names.contains(name) => {
+            Some(AbstractCallTarget::UserFunction(name.to_owned()))
+        }
+        _ => None,
+    }
+}
+
+fn transfer_instruction(
+    state: &mut TypeState,
+    instruction: &PyInstruction,
+    function_names: &HashSet<String>,
+    function_return_tags: &HashMap<String, u64>,
+    range_for_iters: &mut HashSet<usize>,
+) {
+    let pop_stack = |state: &mut TypeState| -> AbstractType {
+        state.stack.pop().unwrap_or(AbstractType::Top)
+    };
+
+    match instruction.opname.as_str() {
+        "CACHE" | "EXTENDED_ARG" | "NOP" | "RESUME" | "PUSH_NULL" | "PRECALL" | "END_FOR"
+        | "FORMAT_VALUE" => {}
+        "LOAD_CONST" => {
+            if instruction.argval.as_array().is_some() {
+                state.stack.push(AbstractType::List);
+            } else {
+                state.stack.push(abstract_const_type(instruction));
+            }
+        }
+        "LOAD_SMALL_INT" => state.stack.push(AbstractType::Number),
+        "LOAD_NAME" | "LOAD_GLOBAL" => {
+            if let Some(name) = extract_name(instruction) {
+                if let Some(target) = resolve_call_target(&name, instruction.opname.as_str(), function_names)
+                {
+                    state.call_targets.push(target);
+                } else {
+                    state
+                        .stack
+                        .push(*state.locals.get(&name).unwrap_or(&AbstractType::Top));
+                }
+            } else {
+                state.stack.push(AbstractType::Top);
+            }
+        }
+        "LOAD_FAST" => {
+            if let Some(name) = extract_name(instruction) {
+                state
+                    .stack
+                    .push(*state.locals.get(&name).unwrap_or(&AbstractType::Top));
+            } else {
+                state.stack.push(AbstractType::Top);
+            }
+        }
+        "STORE_NAME" | "STORE_FAST" => {
+            if let Some(name) = extract_name(instruction) {
+                let value = pop_stack(state);
+                state.locals.insert(name, value);
+            } else {
+                let _ = pop_stack(state);
+            }
+        }
+        "UNARY_NEGATIVE" => {
+            let value = pop_stack(state);
+            state.stack.push(if value == AbstractType::Number {
+                AbstractType::Number
+            } else {
+                AbstractType::Top
+            });
+        }
+        "BINARY_OP" | "BINARY_ADD" | "BINARY_SUBTRACT" | "BINARY_MULTIPLY"
+        | "BINARY_FLOOR_DIVIDE" | "BINARY_MODULO" => {
+            let rhs = pop_stack(state);
+            let lhs = pop_stack(state);
+            let symbol = if instruction.opname == "BINARY_OP" {
+                instruction.argrepr.as_str()
+            } else {
+                match instruction.opname.as_str() {
+                    "BINARY_ADD" => "+",
+                    "BINARY_SUBTRACT" => "-",
+                    "BINARY_MULTIPLY" => "*",
+                    "BINARY_FLOOR_DIVIDE" => "//",
+                    "BINARY_MODULO" => "%",
+                    _ => "",
+                }
+            };
+            let result = match symbol {
+                "+" | "+=" if lhs == AbstractType::String || rhs == AbstractType::String => {
+                    if lhs == AbstractType::String && rhs == AbstractType::String {
+                        AbstractType::String
+                    } else {
+                        AbstractType::Top
+                    }
+                }
+                "+" | "+=" | "-" | "-=" | "*" | "*=" | "/" | "/=" | "//" | "//=" | "%" | "%="
+                    if lhs == AbstractType::Number && rhs == AbstractType::Number =>
+                {
+                    AbstractType::Number
+                }
+                _ => AbstractType::Top,
+            };
+            state.stack.push(result);
+        }
+        "COMPARE_OP" => {
+            pop_stack(state);
+            pop_stack(state);
+            state.stack.push(AbstractType::Bool);
+        }
+        "BUILD_STRING" => {
+            let count = instruction.arg.unwrap_or(0).max(0) as usize;
+            for _ in 0..count {
+                pop_stack(state);
+            }
+            state.stack.push(AbstractType::String);
+        }
+        "BUILD_LIST" | "LIST_EXTEND" => {
+            if instruction.opname == "BUILD_LIST" {
+                let count = instruction.arg.unwrap_or(0).max(0) as usize;
+                for _ in 0..count {
+                    pop_stack(state);
+                }
+            } else {
+                pop_stack(state);
+                pop_stack(state);
+            }
+            state.stack.push(AbstractType::List);
+        }
+        "BUILD_MAP" | "BUILD_CONST_KEY_MAP" => {
+            let count = instruction.arg.unwrap_or(0).max(0) as usize;
+            for _ in 0..count {
+                pop_stack(state);
+            }
+            if instruction.opname == "BUILD_CONST_KEY_MAP" {
+                pop_stack(state);
+            }
+            state.stack.push(AbstractType::Dict);
+        }
+        "BINARY_SUBSCR" => {
+            pop_stack(state);
+            pop_stack(state);
+            state.stack.push(AbstractType::Top);
+        }
+        "STORE_SUBSCR" => {
+            pop_stack(state);
+            pop_stack(state);
+            pop_stack(state);
+        }
+        "LOAD_ATTR" => {
+            if let Some(name) = extract_name(instruction) {
+                if matches!(
+                    name.as_str(),
+                    "append" | "pop" | "count" | "index" | "sort" | "reverse"
+                ) {
+                    state
+                        .call_targets
+                        .push(AbstractCallTarget::ListMethod(name.to_owned()));
+                } else if name == "format" {
+                    state.call_targets.push(AbstractCallTarget::Format);
+                }
+            }
+        }
+        "GET_ITER" => {
+            let iterable = pop_stack(state);
+            state.stack.push(iterable);
+        }
+        "FOR_ITER" => {
+            let marker = pop_stack(state);
+            if marker == AbstractType::Range {
+                range_for_iters.insert(instruction.offset);
+                state.stack.push(AbstractType::Range);
+                state.stack.push(AbstractType::Number);
+            } else {
+                state.stack.push(marker);
+                state.stack.push(AbstractType::Top);
+            }
+        }
+        "CALL" | "CALL_FUNCTION" => {
+            let argc = instruction.arg.unwrap_or(0).max(0) as usize;
+            for _ in 0..argc {
+                pop_stack(state);
+            }
+            let result = match state.call_targets.pop() {
+                Some(AbstractCallTarget::Range) => AbstractType::Range,
+                Some(AbstractCallTarget::Format) => {
+                    pop_stack(state);
+                    AbstractType::String
+                }
+                Some(AbstractCallTarget::ListMethod(method)) => {
+                    if !state.stack.is_empty() {
+                        pop_stack(state);
+                    }
+                    match method.as_str() {
+                        "pop" => AbstractType::Top,
+                        _ => AbstractType::Number,
+                    }
+                }
+                Some(AbstractCallTarget::UserFunction(name)) => function_return_tags
+                    .get(&name)
+                    .copied()
+                    .map(return_tag_to_abstract)
+                    .unwrap_or(AbstractType::Top),
+                Some(AbstractCallTarget::Str) => AbstractType::Top,
+                Some(AbstractCallTarget::List) => AbstractType::List,
+                Some(AbstractCallTarget::Reversed) => AbstractType::List,
+                Some(AbstractCallTarget::Print)
+                | Some(AbstractCallTarget::Len)
+                | Some(AbstractCallTarget::Sum)
+                | Some(AbstractCallTarget::Min)
+                | Some(AbstractCallTarget::Max)
+                | Some(AbstractCallTarget::Abs)
+                | Some(AbstractCallTarget::Int)
+                | Some(AbstractCallTarget::Float)
+                | Some(AbstractCallTarget::Exit) => AbstractType::Number,
+                None => AbstractType::Top,
+            };
+            state.stack.push(result);
+        }
+        "POP_TOP" | "MAKE_FUNCTION" => {
+            pop_stack(state);
+            if instruction.opname == "MAKE_FUNCTION" {
+                state.stack.push(AbstractType::Number);
+            }
+        }
+        "RETURN_VALUE" | "RETURN_CONST" => {
+            pop_stack(state);
+        }
+        "POP_JUMP_IF_FALSE"
+        | "POP_JUMP_FORWARD_IF_FALSE"
+        | "POP_JUMP_BACKWARD_IF_FALSE"
+        | "POP_JUMP_IF_TRUE"
+        | "POP_JUMP_FORWARD_IF_TRUE"
+        | "POP_JUMP_BACKWARD_IF_TRUE" => {
+            pop_stack(state);
+        }
+        _ => {}
+    }
+}
+
+fn transfer_block(
+    instructions: &[PyInstruction],
+    mut state: TypeState,
+    function_names: &HashSet<String>,
+    function_return_tags: &HashMap<String, u64>,
+    range_for_iters: &mut HashSet<usize>,
+) -> TypeState {
+    for instruction in instructions {
+        transfer_instruction(
+            &mut state,
+            instruction,
+            function_names,
+            function_return_tags,
+            range_for_iters,
+        );
+    }
+    state
+}
+
+fn collect_block_predecessors(blocks: &[Vec<PyInstruction>]) -> Vec<Vec<usize>> {
+    let mut offset_to_index = HashMap::new();
+    for (index, block) in blocks.iter().enumerate() {
+        if let Some(first) = block.first() {
+            offset_to_index.insert(first.offset, index);
+        }
+    }
+
+    let mut predecessors = vec![Vec::new(); blocks.len()];
+    for (index, block) in blocks.iter().enumerate() {
+        let Some(last) = block.last() else {
+            continue;
+        };
+        match last.opname.as_str() {
+            "POP_JUMP_IF_FALSE"
+            | "POP_JUMP_FORWARD_IF_FALSE"
+            | "POP_JUMP_BACKWARD_IF_FALSE"
+            | "POP_JUMP_IF_TRUE"
+            | "POP_JUMP_FORWARD_IF_TRUE"
+            | "POP_JUMP_BACKWARD_IF_TRUE" => {
+                if let Ok(target) = jump_target(last) {
+                    if let Some(&target_index) = offset_to_index.get(&target) {
+                        predecessors[target_index].push(index);
+                    }
+                }
+                if index + 1 < blocks.len() {
+                    predecessors[index + 1].push(index);
+                }
+            }
+            "FOR_ITER" => {
+                if let Ok(target) = jump_target(last) {
+                    if let Some(&target_index) = offset_to_index.get(&target) {
+                        predecessors[target_index].push(index);
+                    }
+                }
+                if index + 1 < blocks.len() {
+                    predecessors[index + 1].push(index);
+                }
+            }
+            "JUMP_FORWARD" | "JUMP_BACKWARD" | "JUMP_ABSOLUTE" => {
+                if let Ok(target) = jump_target(last) {
+                    if let Some(&target_index) = offset_to_index.get(&target) {
+                        predecessors[target_index].push(index);
+                    }
+                }
+            }
+            "RETURN_VALUE" | "RETURN_CONST" => {}
+            _ => {
+                if index + 1 < blocks.len() {
+                    predecessors[index + 1].push(index);
+                }
+            }
+        }
+    }
+    predecessors
+}
+
+fn collect_param_names(unit: &CodeUnit) -> HashSet<String> {
+    unit.varnames
+        .iter()
+        .take(unit.arg_count)
+        .cloned()
+        .collect()
+}
+
+fn analyze_unit(
+    unit: &CodeUnit,
+    function_names: &HashSet<String>,
+    function_return_tags: &HashMap<String, u64>,
+) -> SpecializationInfo {
+    if unit.instructions.is_empty() {
+        return SpecializationInfo::default();
+    }
+
+    let leaders = build_cfg_leaders(&unit.instructions);
+    let blocks = split_blocks(&unit.instructions, &leaders);
+    let predecessors = collect_block_predecessors(&blocks);
+    let entry_state = TypeState::entry(unit, &collect_param_names(unit));
+
+    let mut in_states = vec![TypeState::bottom(); blocks.len()];
+    let mut out_states = vec![TypeState::bottom(); blocks.len()];
+    let mut range_for_iters = HashSet::new();
+
+    for _ in 0..64 {
+        let mut changed = false;
+        for (index, block) in blocks.iter().enumerate() {
+            let merged = if index == 0 {
+                entry_state.clone()
+            } else if predecessors[index].is_empty() {
+                TypeState::bottom()
+            } else {
+                TypeState::merge(predecessors[index].iter().map(|&pred| out_states[pred].clone()))
+            };
+
+            if merged != in_states[index] {
+                changed = true;
+            }
+            in_states[index] = merged.clone();
+
+            let mut block_ranges = range_for_iters.clone();
+            let new_out = transfer_block(
+                block,
+                merged,
+                function_names,
+                function_return_tags,
+                &mut block_ranges,
+            );
+            range_for_iters.extend(block_ranges);
+            if new_out != out_states[index] {
+                changed = true;
+            }
+            out_states[index] = new_out;
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut number_locals = HashSet::new();
+    for name in collect_variable_names(unit) {
+        let always_number = in_states.iter().chain(out_states.iter()).all(|state| {
+            matches!(
+                state.locals.get(&name),
+                None | Some(AbstractType::Number) | Some(AbstractType::Bottom)
+            )
+        });
+        if always_number {
+            number_locals.insert(name);
+        }
+    }
+
+    SpecializationInfo {
+        number_locals,
+        range_for_iters,
+    }
+}
+
+fn analyze_units(
+    units: &[CodeUnit],
+    function_names: &HashSet<String>,
+    function_return_tags: &HashMap<String, u64>,
+) -> HashMap<String, SpecializationInfo> {
+    units
+        .iter()
+        .map(|unit| {
+            (
+                unit.name.clone(),
+                analyze_unit(unit, function_names, function_return_tags),
+            )
+        })
+        .collect()
+}
+
+fn emit_load_local<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+) -> Result<(), String> {
+    if let Some(id) = unit.known_string_locals.get(name).copied() {
+        return push_string_id(state, unit, id);
+    }
+
+    let repr = unit
+        .local_reprs
+        .get(name)
+        .ok_or_else(|| error_at(instruction, format!("symbol '{name}' is undefined")))?;
+
+    match repr {
+        LocalRepr::Number { value } => {
+            let loaded = state
+                .builder
+                .build_load(state.f64_type, *value, "load_num_local")
+                .map_err(builder_error)?
+                .into_float_value();
+            push_value_info(
+                state,
+                unit,
+                StackValueInfo {
+                    runtime: RuntimeValue {
+                        value: loaded,
+                        tag: tag_const(state, TAG_NUMBER),
+                    },
+                    known_string_id: None,
+                    known_tag: Some(TAG_NUMBER),
+                },
+            )
+        }
+        LocalRepr::Tagged { value, tag } => {
+            let loaded = state
+                .builder
+                .build_load(state.f64_type, *value, "load_var")
+                .map_err(builder_error)?
+                .into_float_value();
+            let loaded_tag = state
+                .builder
+                .build_load(state.i32_type, *tag, "load_tag")
+                .map_err(builder_error)?
+                .into_int_value();
+            let known_tag = unit
+                .known_tag_locals
+                .get(name)
+                .copied()
+                .or_else(|| loaded_tag.get_zero_extended_constant());
+            push_value_info(
+                state,
+                unit,
+                StackValueInfo {
+                    runtime: RuntimeValue {
+                        value: loaded,
+                        tag: loaded_tag,
+                    },
+                    known_string_id: None,
+                    known_tag,
+                },
+            )
+        }
+    }
+}
+
+fn emit_store_local<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    value_info: StackValueInfo<'ctx>,
+) -> Result<(), String> {
+    let repr = unit
+        .local_reprs
+        .get(name)
+        .ok_or_else(|| error_at(instruction, format!("local '{name}' is not allocated")))?;
+
+    match repr {
+        LocalRepr::Number { value } => {
+            emit_guard_number(state, value_info)?;
+            state
+                .builder
+                .build_store(*value, value_info.runtime.value)
+                .map_err(builder_error)?;
+            unit.known_string_locals.remove(name);
+            unit.known_tag_locals.insert(name.to_owned(), TAG_NUMBER);
+        }
+        LocalRepr::Tagged { value, tag } => {
+            state
+                .builder
+                .build_store(*value, value_info.runtime.value)
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(*tag, value_info.runtime.tag)
+                .map_err(builder_error)?;
+            if let Some(id) = value_info
+                .known_string_id
+                .or_else(|| const_string_id(state, value_info.runtime.value))
+            {
+                if is_const_string_tag(state, value_info.runtime.tag)
+                    || state.string_values.get(id).is_some()
+                {
+                    unit.known_string_locals.insert(name.to_owned(), id);
+                } else {
+                    unit.known_string_locals.remove(name);
+                }
+            } else {
+                unit.known_string_locals.remove(name);
+            }
+            if let Some(tag_value) = value_info
+                .known_tag
+                .or_else(|| value_info.runtime.tag.get_zero_extended_constant())
+            {
+                unit.known_tag_locals.insert(name.to_owned(), tag_value);
+            } else {
+                unit.known_tag_locals.remove(name);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_guard_number<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value_info: StackValueInfo<'ctx>,
+) -> Result<(), String> {
+    if value_info.known_tag == Some(TAG_NUMBER) {
+        return Ok(());
+    }
+    if value_info.runtime.tag.get_zero_extended_constant() == Some(TAG_NUMBER) {
+        return Ok(());
+    }
+
+    let current_block = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| "missing current block for number guard".to_owned())?;
+    let function = current_block
+        .get_parent()
+        .ok_or_else(|| "missing function for number guard".to_owned())?;
+    let ok_bb = state.context.append_basic_block(function, "num_guard_ok");
+    let fail_bb = state.context.append_basic_block(function, "num_guard_fail");
+
+    let is_number = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            value_info.runtime.tag,
+            tag_const(state, TAG_NUMBER),
+            "is_number_tag",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_number, ok_bb, fail_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(fail_bb);
+    state
+        .builder
+        .build_call(state.exit_fn, &[state.i32_type.const_int(1, false).into()], "type_error")
+        .map_err(builder_error)?;
+    state.builder.build_unreachable().map_err(builder_error)?;
+
+    state.builder.position_at_end(ok_bb);
+    Ok(())
+}

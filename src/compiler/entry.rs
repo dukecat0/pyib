@@ -63,6 +63,9 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         functions.insert("<module>".to_owned(), function);
     }
 
+    let function_return_tags = infer_function_return_tags(units);
+    let unit_specializations = analyze_units(units, &function_names, &function_return_tags);
+
     let mut state = CompilerState {
         context: &context,
         module,
@@ -84,13 +87,17 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         exit_fn,
         functions,
         function_names,
-        function_return_tags: infer_function_return_tags(units),
+        function_return_tags,
         string_ids,
         string_values,
     };
 
     for unit in units {
-        emit_code_unit(&mut state, unit)?;
+        let spec = unit_specializations
+            .get(&unit.name)
+            .cloned()
+            .unwrap_or_default();
+        emit_code_unit(&mut state, unit, spec)?;
     }
 
     let main_fn = state
@@ -118,7 +125,11 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     Ok(state.module.print_to_string().to_string())
 }
 
-fn emit_code_unit<'ctx>(state: &mut CompilerState<'ctx>, unit: &CodeUnit) -> Result<(), String> {
+fn emit_code_unit<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &CodeUnit,
+    spec: SpecializationInfo,
+) -> Result<(), String> {
     validate_supported_unit(unit)?;
 
     let function = *state
@@ -202,45 +213,61 @@ fn emit_code_unit<'ctx>(state: &mut CompilerState<'ctx>, unit: &CodeUnit) -> Res
         .build_store(next_dict_id_ptr, state.i32_type.const_zero())
         .map_err(builder_error)?;
 
-    let mut locals = HashMap::new();
-    let mut local_tags = HashMap::new();
+    let mut local_reprs = HashMap::new();
     for name in collect_variable_names(unit) {
-        let ptr = state
-            .builder
-            .build_alloca(state.f64_type, &format!("{}_ptr", sanitize_ident(&name)))
-            .map_err(builder_error)?;
-        let tag_ptr = state
-            .builder
-            .build_alloca(
-                state.i32_type,
-                &format!("{}_tag_ptr", sanitize_ident(&name)),
-            )
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(ptr, state.f64_type.const_float(0.0))
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(tag_ptr, tag_const(state, TAG_NUMBER))
-            .map_err(builder_error)?;
-        locals.insert(name.clone(), ptr);
-        local_tags.insert(name, tag_ptr);
+        let ident = sanitize_ident(&name);
+        if spec.number_locals.contains(&name) {
+            let value = state
+                .builder
+                .build_alloca(state.f64_type, &format!("{ident}_num"))
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(value, state.f64_type.const_float(0.0))
+                .map_err(builder_error)?;
+            local_reprs.insert(name, LocalRepr::Number { value });
+        } else {
+            let value = state
+                .builder
+                .build_alloca(state.f64_type, &format!("{ident}_ptr"))
+                .map_err(builder_error)?;
+            let tag = state
+                .builder
+                .build_alloca(state.i32_type, &format!("{ident}_tag_ptr"))
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(value, state.f64_type.const_float(0.0))
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(tag, tag_const(state, TAG_NUMBER))
+                .map_err(builder_error)?;
+            local_reprs.insert(name, LocalRepr::Tagged { value, tag });
+        }
     }
 
     let fast_names = collect_fast_index_names(unit);
     for (index, arg) in function.get_param_iter().enumerate() {
         if let Some(name) = fast_names.get(&index) {
-            if let Some(ptr) = locals.get(name) {
-                state
-                    .builder
-                    .build_store(*ptr, arg.into_float_value())
-                    .map_err(builder_error)?;
-                if let Some(tag_ptr) = local_tags.get(name) {
-                    state
-                        .builder
-                        .build_store(*tag_ptr, tag_const(state, TAG_NUMBER))
-                        .map_err(builder_error)?;
+            if let Some(repr) = local_reprs.get(name) {
+                match repr {
+                    LocalRepr::Number { value } => {
+                        state
+                            .builder
+                            .build_store(*value, arg.into_float_value())
+                            .map_err(builder_error)?;
+                    }
+                    LocalRepr::Tagged { value, tag } => {
+                        state
+                            .builder
+                            .build_store(*value, arg.into_float_value())
+                            .map_err(builder_error)?;
+                        state
+                            .builder
+                            .build_store(*tag, tag_const(state, TAG_NUMBER))
+                            .map_err(builder_error)?;
+                    }
                 }
             }
         }
@@ -251,8 +278,7 @@ fn emit_code_unit<'ctx>(state: &mut CompilerState<'ctx>, unit: &CodeUnit) -> Res
             stack_ptr,
             tag_stack_ptr,
             sp_ptr,
-            locals,
-            local_tags,
+            local_reprs,
             list_value_ptrs_ptr,
             list_tag_ptrs_ptr,
             list_lengths_ptr,
@@ -274,6 +300,7 @@ fn emit_code_unit<'ctx>(state: &mut CompilerState<'ctx>, unit: &CodeUnit) -> Res
             iterators: HashMap::new(),
             known_string_stack: Vec::new(),
             known_tag_stack: Vec::new(),
+            range_for_iters: spec.range_for_iters.clone(),
         };
         emit_unit_return(state, &empty_unit, state.f64_type.const_float(0.0))?;
         return Ok(());
@@ -312,8 +339,7 @@ fn emit_code_unit<'ctx>(state: &mut CompilerState<'ctx>, unit: &CodeUnit) -> Res
         stack_ptr,
         tag_stack_ptr,
         sp_ptr,
-        locals,
-        local_tags,
+        local_reprs,
         list_value_ptrs_ptr,
         list_tag_ptrs_ptr,
         list_lengths_ptr,
@@ -335,6 +361,7 @@ fn emit_code_unit<'ctx>(state: &mut CompilerState<'ctx>, unit: &CodeUnit) -> Res
         iterators: HashMap::new(),
         known_string_stack: Vec::new(),
         known_tag_stack: Vec::new(),
+        range_for_iters: spec.range_for_iters,
     };
 
     for (block_index, block) in blocks.iter().enumerate() {

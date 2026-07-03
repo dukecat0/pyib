@@ -8,6 +8,8 @@ fn emit_get_iter<'ctx>(
         .get_iter_to_for_iter
         .get(&instruction.offset)
         .ok_or_else(|| error_at(instruction, "GET_ITER is not followed by FOR_ITER"))?;
+    let is_known_range = unit.range_for_iters.contains(&for_iter_offset)
+        || known_or_const_tag(iterable, TAG_RANGE);
 
     let current_ptr = state
         .builder
@@ -21,25 +23,30 @@ fn emit_get_iter<'ctx>(
         .builder
         .build_store(current_ptr, state.f64_type.const_float(0.0))
         .map_err(builder_error)?;
-    let list_len = emit_list_length(state, unit, iterable.runtime)?;
-    let list_len_f64 = state
-        .builder
-        .build_unsigned_int_to_float(list_len, state.f64_type, "list_iter_len_f64")
-        .map_err(builder_error)?;
-    let is_list = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            iterable.runtime.tag,
-            tag_const(state, TAG_LIST),
-            "iterable_is_list",
-        )
-        .map_err(builder_error)?;
-    let end_value = state
-        .builder
-        .build_select(is_list, list_len_f64, iterable.runtime.value, "iter_end_value")
-        .map_err(builder_error)?
-        .into_float_value();
+
+    let end_value = if is_known_range {
+        iterable.runtime.value
+    } else {
+        let list_len = emit_list_length(state, unit, iterable.runtime)?;
+        let list_len_f64 = state
+            .builder
+            .build_unsigned_int_to_float(list_len, state.f64_type, "list_iter_len_f64")
+            .map_err(builder_error)?;
+        let is_list = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                iterable.runtime.tag,
+                tag_const(state, TAG_LIST),
+                "iterable_is_list",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_select(is_list, list_len_f64, iterable.runtime.value, "iter_end_value")
+            .map_err(builder_error)?
+            .into_float_value()
+    };
     state
         .builder
         .build_store(end_ptr, end_value)
@@ -53,7 +60,19 @@ fn emit_get_iter<'ctx>(
         },
     );
 
-    push_value(state, unit, iterable.runtime)
+    push_value_info(
+        state,
+        unit,
+        StackValueInfo {
+            runtime: iterable.runtime,
+            known_string_id: iterable.known_string_id,
+            known_tag: if is_known_range {
+                Some(TAG_RANGE)
+            } else {
+                iterable.known_tag
+            },
+        },
+    )
 }
 
 fn emit_for_iter<'ctx>(
@@ -117,7 +136,24 @@ fn emit_for_iter<'ctx>(
         .build_store(slots.current_ptr, next)
         .map_err(builder_error)?;
     push_value(state, unit, iter_marker)?;
-    emit_push_iter_item(state, unit, iter_marker, current)?;
+    if unit.range_for_iters.contains(&instruction.offset)
+        || iter_marker_info.known_tag == Some(TAG_RANGE)
+    {
+        push_value_info(
+            state,
+            unit,
+            StackValueInfo {
+                runtime: RuntimeValue {
+                    value: current,
+                    tag: tag_const(state, TAG_NUMBER),
+                },
+                known_string_id: None,
+                known_tag: Some(TAG_NUMBER),
+            },
+        )?;
+    } else {
+        emit_push_iter_item(state, unit, iter_marker, current)?;
+    }
     state
         .builder
         .build_unconditional_branch(body_bb)

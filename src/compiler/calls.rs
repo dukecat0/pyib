@@ -80,38 +80,7 @@ fn emit_load<'ctx>(
         return push_string_id(state, unit, id);
     }
 
-    let ptr = unit
-        .locals
-        .get(&name)
-        .ok_or_else(|| error_at(instruction, format!("symbol '{name}' is undefined")))?;
-    let value = state
-        .builder
-        .build_load(state.f64_type, *ptr, "load_var")
-        .map_err(builder_error)?
-        .into_float_value();
-    let tag_ptr = unit
-        .local_tags
-        .get(&name)
-        .ok_or_else(|| error_at(instruction, format!("symbol tag '{name}' is undefined")))?;
-    let tag = state
-        .builder
-        .build_load(state.i32_type, *tag_ptr, "load_tag")
-        .map_err(builder_error)?
-        .into_int_value();
-    let known_tag = unit
-        .known_tag_locals
-        .get(&name)
-        .copied()
-        .or_else(|| tag.get_zero_extended_constant());
-    push_value_info(
-        state,
-        unit,
-        StackValueInfo {
-            runtime: RuntimeValue { value, tag },
-            known_string_id: None,
-            known_tag,
-        },
-    )
+    emit_load_local(state, unit, instruction, &name)
 }
 
 fn emit_call<'ctx>(

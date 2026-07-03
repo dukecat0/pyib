@@ -22,3 +22,4 @@ include!("compiler/printing.rs");
 include!("compiler/ops.rs");
 include!("compiler/stack.rs");
 include!("compiler/analysis.rs");
+include!("compiler/specialize.rs");

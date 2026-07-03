@@ -24,43 +24,7 @@ fn emit_instruction<'ctx>(
             let name = extract_name(instruction)
                 .ok_or_else(|| error_at(instruction, "unable to resolve store target"))?;
             let value_info = pop_value_info(state, unit)?;
-            let value = value_info.runtime;
-            let ptr = unit
-                .locals
-                .get(&name)
-                .ok_or_else(|| error_at(instruction, format!("local '{name}' is not allocated")))?;
-            let tag_ptr = unit.local_tags.get(&name).ok_or_else(|| {
-                error_at(instruction, format!("local tag '{name}' is not allocated"))
-            })?;
-            state
-                .builder
-                .build_store(*ptr, value.value)
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(*tag_ptr, value.tag)
-                .map_err(builder_error)?;
-            if let Some(id) = value_info
-                .known_string_id
-                .or_else(|| const_string_id(state, value.value))
-            {
-                if is_const_string_tag(state, value.tag) || state.string_values.get(id).is_some() {
-                    unit.known_string_locals.insert(name.clone(), id);
-                } else {
-                    unit.known_string_locals.remove(&name);
-                }
-            } else {
-                unit.known_string_locals.remove(&name);
-            }
-            if let Some(tag) = value_info
-                .known_tag
-                .or_else(|| value.tag.get_zero_extended_constant())
-            {
-                unit.known_tag_locals.insert(name, tag);
-            } else {
-                unit.known_tag_locals.remove(&name);
-            }
-            Ok(())
+            emit_store_local(state, unit, instruction, &name, value_info)
         }
         "UNARY_NEGATIVE" => {
             let value = pop_value(state, unit)?;

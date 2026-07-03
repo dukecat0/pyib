@@ -5,6 +5,67 @@ fn emit_binary_op<'ctx>(
 ) -> Result<(), String> {
     let rhs = pop_value_info(state, unit)?;
     let lhs = pop_value_info(state, unit)?;
+
+    let both_numbers = lhs.known_tag == Some(TAG_NUMBER) && rhs.known_tag == Some(TAG_NUMBER);
+    if both_numbers {
+        let out = match symbol {
+            "+" | "+=" => state
+                .builder
+                .build_float_add(lhs.runtime.value, rhs.runtime.value, "fadd")
+                .map_err(builder_error)?,
+            "-" | "-=" => state
+                .builder
+                .build_float_sub(lhs.runtime.value, rhs.runtime.value, "fsub")
+                .map_err(builder_error)?,
+            "*" | "*=" => state
+                .builder
+                .build_float_mul(lhs.runtime.value, rhs.runtime.value, "fmul")
+                .map_err(builder_error)?,
+            "/" | "/=" => state
+                .builder
+                .build_float_div(lhs.runtime.value, rhs.runtime.value, "fdiv")
+                .map_err(builder_error)?,
+            "//" | "//=" => {
+                let div = state
+                    .builder
+                    .build_float_div(lhs.runtime.value, rhs.runtime.value, "floor_div")
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_call(state.floor_fn, &[div.into()], "floor")
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "llvm.floor.f64 returned void".to_owned())?
+                    .into_float_value()
+            }
+            "%" | "%=" => {
+                let div = state
+                    .builder
+                    .build_float_div(lhs.runtime.value, rhs.runtime.value, "mod_div")
+                    .map_err(builder_error)?;
+                let floor = state
+                    .builder
+                    .build_call(state.floor_fn, &[div.into()], "mod_floor")
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "llvm.floor.f64 returned void".to_owned())?
+                    .into_float_value();
+                let mul = state
+                    .builder
+                    .build_float_mul(floor, rhs.runtime.value, "mod_mul")
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_float_sub(lhs.runtime.value, mul, "mod")
+                    .map_err(builder_error)?
+            }
+            _ => return Err(format!("binary operator '{symbol}' is not supported")),
+        };
+        return push_number(state, unit, out);
+    }
+
     if matches!(symbol, "+" | "+=")
         && (lhs.known_string_id.is_some()
             || rhs.known_string_id.is_some()

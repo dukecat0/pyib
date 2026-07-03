@@ -44,12 +44,21 @@ struct CompilerState<'ctx> {
     string_values: Vec<String>,
 }
 
+enum LocalRepr<'ctx> {
+    Number {
+        value: PointerValue<'ctx>,
+    },
+    Tagged {
+        value: PointerValue<'ctx>,
+        tag: PointerValue<'ctx>,
+    },
+}
+
 struct UnitState<'ctx> {
     stack_ptr: PointerValue<'ctx>,
     tag_stack_ptr: PointerValue<'ctx>,
     sp_ptr: PointerValue<'ctx>,
-    locals: HashMap<String, PointerValue<'ctx>>,
-    local_tags: HashMap<String, PointerValue<'ctx>>,
+    local_reprs: HashMap<String, LocalRepr<'ctx>>,
     list_value_ptrs_ptr: PointerValue<'ctx>,
     list_tag_ptrs_ptr: PointerValue<'ctx>,
     list_lengths_ptr: PointerValue<'ctx>,
@@ -71,6 +80,7 @@ struct UnitState<'ctx> {
     iterators: HashMap<usize, IteratorSlots<'ctx>>,
     known_string_stack: Vec<Option<usize>>,
     known_tag_stack: Vec<Option<u64>>,
+    range_for_iters: HashSet<usize>,
 }
 
 #[derive(Copy, Clone)]
@@ -90,6 +100,12 @@ struct StackValueInfo<'ctx> {
 struct IteratorSlots<'ctx> {
     current_ptr: PointerValue<'ctx>,
     end_ptr: PointerValue<'ctx>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct SpecializationInfo {
+    number_locals: HashSet<String>,
+    range_for_iters: HashSet<usize>,
 }
 
 #[derive(Clone, Debug)]
