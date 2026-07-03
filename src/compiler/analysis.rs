@@ -87,18 +87,16 @@ fn const_json_runtime_value<'ctx>(
     value: &JsonValue,
 ) -> Result<RuntimeValue<'ctx>, String> {
     match value {
-        JsonValue::Number(number) => Ok(RuntimeValue {
-            value: state.f64_type.const_float(
-                number
-                    .as_f64()
-                    .ok_or_else(|| error_at(instruction, "numeric list constant is not supported"))?,
-            ),
-            tag: tag_const(state, TAG_NUMBER),
-        }),
+        JsonValue::Number(number) => {
+            Ok(RuntimeValue {
+                value: state.f64_type.const_float(number.as_f64().ok_or_else(|| {
+                    error_at(instruction, "numeric list constant is not supported")
+                })?),
+                tag: tag_const(state, TAG_NUMBER),
+            })
+        }
         JsonValue::Bool(value) => Ok(RuntimeValue {
-            value: state
-                .f64_type
-                .const_float(if *value { 1.0 } else { 0.0 }),
+            value: state.f64_type.const_float(if *value { 1.0 } else { 0.0 }),
             tag: tag_const(state, TAG_BOOL),
         }),
         JsonValue::Null => Ok(RuntimeValue {
@@ -106,10 +104,12 @@ fn const_json_runtime_value<'ctx>(
             tag: tag_const(state, TAG_NUMBER),
         }),
         JsonValue::String(text) => {
-            let id = *state
-                .string_ids
-                .get(text)
-                .ok_or_else(|| error_at(instruction, "string list constant missing from string table"))?;
+            let id = *state.string_ids.get(text).ok_or_else(|| {
+                error_at(
+                    instruction,
+                    "string list constant missing from string table",
+                )
+            })?;
             Ok(RuntimeValue {
                 value: state.f64_type.const_float(id as f64),
                 tag: tag_const(state, TAG_STRING),
@@ -188,8 +188,8 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                     }
                 }
 
-                let tag = extract_name(instruction)
-                    .and_then(|name| locals.get(&name).copied().flatten());
+                let tag =
+                    extract_name(instruction).and_then(|name| locals.get(&name).copied().flatten());
                 stack.push(tag);
             }
             "STORE_NAME" | "STORE_FAST" => {
@@ -205,7 +205,11 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
             "BINARY_OP" => {
                 let rhs = stack.pop().flatten();
                 let lhs = stack.pop().flatten();
-                stack.push(infer_binary_result_tag(instruction.argrepr.as_str(), lhs, rhs));
+                stack.push(infer_binary_result_tag(
+                    instruction.argrepr.as_str(),
+                    lhs,
+                    rhs,
+                ));
             }
             "BINARY_ADD" => {
                 let rhs = stack.pop().flatten();
@@ -222,10 +226,7 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                 let lhs = stack.pop().flatten();
                 stack.push(infer_binary_result_tag("%", lhs, rhs));
             }
-            "BINARY_SUBTRACT"
-            | "BINARY_MULTIPLY"
-            | "INPLACE_MULTIPLY"
-            | "BINARY_FLOOR_DIVIDE" => {
+            "BINARY_SUBTRACT" | "BINARY_MULTIPLY" | "INPLACE_MULTIPLY" | "BINARY_FLOOR_DIVIDE" => {
                 let _ = stack.pop();
                 let _ = stack.pop();
                 stack.push(Some(TAG_NUMBER));
@@ -285,10 +286,24 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                 let _ = stack.pop();
                 stack.push(Some(TAG_LIST));
             }
+            "BUILD_SLICE" => {
+                let argc = instruction
+                    .arg
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(0);
+                for _ in 0..argc {
+                    let _ = stack.pop();
+                }
+                stack.push(Some(TAG_SLICE));
+            }
             "BINARY_SUBSCR" => {
-                let _ = stack.pop();
+                let index_tag = stack.pop().flatten();
                 let container_tag = stack.pop().flatten();
-                stack.push((container_tag == Some(TAG_STRING)).then_some(TAG_STRING));
+                if index_tag == Some(TAG_SLICE) {
+                    stack.push(Some(TAG_LIST));
+                } else {
+                    stack.push((container_tag == Some(TAG_STRING)).then_some(TAG_STRING));
+                }
             }
             "STORE_SUBSCR" => {
                 let _ = stack.pop();
@@ -347,9 +362,7 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                     Some(CallTarget::ListMethod(name)) => {
                         let _ = stack.pop();
                         match name.as_str() {
-                            "append" | "count" | "index" | "sort" | "reverse" => {
-                                Some(TAG_NUMBER)
-                            }
+                            "append" | "count" | "index" | "sort" | "reverse" => Some(TAG_NUMBER),
                             "pop" => None,
                             _ => None,
                         }
@@ -411,18 +424,9 @@ fn infer_binary_result_tag(symbol: &str, lhs: Option<u64>, rhs: Option<u64>) -> 
     match symbol {
         "+" | "+=" if lhs == Some(TAG_STRING) || rhs == Some(TAG_STRING) => Some(TAG_STRING),
         "%" | "%=" if lhs == Some(TAG_STRING) => Some(TAG_STRING),
-        "+"
-        | "+="
-        | "-"
-        | "-="
-        | "*"
-        | "*="
-        | "/"
-        | "/="
-        | "//"
-        | "//="
-        | "%"
-        | "%=" => Some(TAG_NUMBER),
+        "+" | "+=" | "-" | "-=" | "*" | "*=" | "/" | "/=" | "//" | "//=" | "%" | "%=" => {
+            Some(TAG_NUMBER)
+        }
         _ => None,
     }
 }
@@ -769,6 +773,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "PUSH_NULL"
             | "LOAD_SMALL_INT"
             | "LOAD_CONST"
+            | "BUILD_SLICE"
             | "LOAD_FAST"
             | "LOAD_NAME"
             | "LOAD_GLOBAL"

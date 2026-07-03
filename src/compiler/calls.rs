@@ -124,35 +124,50 @@ fn emit_call<'ctx>(
         }
         Some(CallTarget::Len) => {
             if args.len() != 1 {
-                return Err(error_at(instruction, format!("len expects one argument, got {argc}")));
+                return Err(error_at(
+                    instruction,
+                    format!("len expects one argument, got {argc}"),
+                ));
             }
             let len = emit_len_value(state, unit, args[0])?;
             push_number(state, unit, len)
         }
         Some(CallTarget::Sum) => {
             if args.len() != 1 {
-                return Err(error_at(instruction, format!("sum expects one argument, got {argc}")));
+                return Err(error_at(
+                    instruction,
+                    format!("sum expects one argument, got {argc}"),
+                ));
             }
             let sum = emit_list_sum(state, unit, args[0].runtime)?;
             push_number(state, unit, sum)
         }
         Some(CallTarget::Min) => {
             if args.len() != 1 {
-                return Err(error_at(instruction, format!("min expects one argument, got {argc}")));
+                return Err(error_at(
+                    instruction,
+                    format!("min expects one argument, got {argc}"),
+                ));
             }
             let min = emit_list_min_max(state, unit, args[0].runtime, false)?;
             push_number(state, unit, min)
         }
         Some(CallTarget::Max) => {
             if args.len() != 1 {
-                return Err(error_at(instruction, format!("max expects one argument, got {argc}")));
+                return Err(error_at(
+                    instruction,
+                    format!("max expects one argument, got {argc}"),
+                ));
             }
             let max = emit_list_min_max(state, unit, args[0].runtime, true)?;
             push_number(state, unit, max)
         }
         Some(CallTarget::Abs) => {
             if args.len() != 1 {
-                return Err(error_at(instruction, format!("abs expects one argument, got {argc}")));
+                return Err(error_at(
+                    instruction,
+                    format!("abs expects one argument, got {argc}"),
+                ));
             }
             let value = args[0].runtime.value;
             let zero = state.f64_type.const_float(0.0);
@@ -173,7 +188,10 @@ fn emit_call<'ctx>(
         }
         Some(CallTarget::Int) => {
             if args.len() != 1 {
-                return Err(error_at(instruction, format!("int expects one argument, got {argc}")));
+                return Err(error_at(
+                    instruction,
+                    format!("int expects one argument, got {argc}"),
+                ));
             }
             let int_value = state
                 .builder
@@ -187,13 +205,19 @@ fn emit_call<'ctx>(
         }
         Some(CallTarget::Float) => {
             if args.len() != 1 {
-                return Err(error_at(instruction, format!("float expects one argument, got {argc}")));
+                return Err(error_at(
+                    instruction,
+                    format!("float expects one argument, got {argc}"),
+                ));
             }
             push_number(state, unit, args[0].runtime.value)
         }
         Some(CallTarget::Str) => {
             if args.len() != 1 {
-                return Err(error_at(instruction, format!("str expects one argument, got {argc}")));
+                return Err(error_at(
+                    instruction,
+                    format!("str expects one argument, got {argc}"),
+                ));
             }
             push_value(state, unit, args[0].runtime)
         }
@@ -215,7 +239,9 @@ fn emit_call<'ctx>(
             }
             emit_list_copy(state, unit, args[0].runtime, true)
         }
-        Some(CallTarget::ListMethod(name)) => emit_list_method(state, unit, instruction, &name, args),
+        Some(CallTarget::ListMethod(name)) => {
+            emit_list_method(state, unit, instruction, &name, args)
+        }
         Some(CallTarget::Exit) => {
             let code = if args.is_empty() {
                 state.i32_type.const_zero()
@@ -390,6 +416,12 @@ fn emit_binary_subscr<'ctx>(
 ) -> Result<(), String> {
     let index = pop_value(state, unit)?;
     let container = pop_value_info(state, unit)?;
+
+    if index.tag.get_zero_extended_constant() == Some(TAG_SLICE) {
+        let slice_value = emit_list_slice(state, unit, instruction, container.runtime, index)?;
+        return push_value(state, unit, slice_value);
+    }
+
     match container
         .known_tag
         .or_else(|| container.runtime.tag.get_zero_extended_constant())
@@ -428,6 +460,39 @@ fn emit_binary_subscr<'ctx>(
                 .builder
                 .build_alloca(state.i32_type, "subscr_tag")
                 .map_err(builder_error)?;
+
+            let is_slice_index = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    index.tag,
+                    tag_const(state, TAG_SLICE),
+                    "subscr_is_slice",
+                )
+                .map_err(builder_error)?;
+            let slice_bb = state.context.append_basic_block(function, "subscr_slice");
+            let index_bb = state.context.append_basic_block(function, "subscr_index");
+            state
+                .builder
+                .build_conditional_branch(is_slice_index, slice_bb, index_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(slice_bb);
+            let slice_value = emit_list_slice(state, unit, instruction, container.runtime, index)?;
+            state
+                .builder
+                .build_store(value_ptr, slice_value.value)
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(tag_ptr, slice_value.tag)
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(index_bb);
 
             if state.uses_dict && state.uses_list {
                 let dict_bb = state.context.append_basic_block(function, "subscr_dict");
@@ -516,6 +581,11 @@ fn emit_binary_subscr<'ctx>(
                 ));
             }
 
+            if state.uses_dict && state.uses_list {
+                let _ = slice_bb;
+                let _ = index_bb;
+            }
+
             state.builder.position_at_end(after_bb);
             let value = state
                 .builder
@@ -537,9 +607,17 @@ fn emit_store_subscr<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
 ) -> Result<(), String> {
+    let value = pop_value(state, unit)?;
     let index = pop_value(state, unit)?;
     let container = pop_value_info(state, unit)?;
-    let value = pop_value(state, unit)?;
+
+    if index.tag.get_zero_extended_constant() == Some(TAG_SLICE) {
+        return Err(error_at(
+            instruction,
+            "slice assignment is not yet supported",
+        ));
+    }
+
     match container
         .known_tag
         .or_else(|| container.runtime.tag.get_zero_extended_constant())
@@ -567,11 +645,50 @@ fn emit_store_subscr<'ctx>(
             let function = current_block.get_parent().ok_or_else(|| {
                 error_at(instruction, "missing current function for STORE_SUBSCR")
             })?;
-            let after_bb = state.context.append_basic_block(function, "store_subscr_after");
+            let after_bb = state
+                .context
+                .append_basic_block(function, "store_subscr_after");
+
+            let is_slice = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    index.tag,
+                    tag_const(state, TAG_SLICE),
+                    "store_subscr_is_slice",
+                )
+                .map_err(builder_error)?;
+            let slice_bb = state
+                .context
+                .append_basic_block(function, "store_subscr_slice");
+            let index_bb = state
+                .context
+                .append_basic_block(function, "store_subscr_index");
+            state
+                .builder
+                .build_conditional_branch(is_slice, slice_bb, index_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(slice_bb);
+            state
+                .builder
+                .build_call(
+                    state.exit_fn,
+                    &[state.i32_type.const_int(1, false).into()],
+                    "unsupported_slice_assign",
+                )
+                .map_err(builder_error)?;
+            state.builder.build_unreachable().map_err(builder_error)?;
+
+            state.builder.position_at_end(index_bb);
 
             if state.uses_dict && state.uses_list {
-                let dict_bb = state.context.append_basic_block(function, "store_subscr_dict");
-                let list_bb = state.context.append_basic_block(function, "store_subscr_list");
+                let dict_bb = state
+                    .context
+                    .append_basic_block(function, "store_subscr_dict");
+                let list_bb = state
+                    .context
+                    .append_basic_block(function, "store_subscr_list");
                 let is_dict = state
                     .builder
                     .build_int_compare(
@@ -669,14 +786,20 @@ fn emit_list_method<'ctx>(
         }
         "sort" => {
             if !args.is_empty() {
-                return Err(error_at(instruction, "sort currently supports no arguments"));
+                return Err(error_at(
+                    instruction,
+                    "sort currently supports no arguments",
+                ));
             }
             emit_list_sort(state, unit, receiver)?;
             push_number(state, unit, state.f64_type.const_float(0.0))
         }
         "reverse" => {
             if !args.is_empty() {
-                return Err(error_at(instruction, "reverse currently supports no arguments"));
+                return Err(error_at(
+                    instruction,
+                    "reverse currently supports no arguments",
+                ));
             }
             emit_list_reverse_in_place(state, unit, receiver)?;
             push_number(state, unit, state.f64_type.const_float(0.0))

@@ -11,7 +11,13 @@ fn emit_instruction<'ctx>(
                 return emit_const_array_list(state, unit, instruction);
             }
             let value = const_runtime_value(state, instruction)?;
-            push_value(state, unit, value)
+            push_value(state, unit, value)?;
+            if instruction.argval.is_null() {
+                if let Some(entry) = unit.none_stack.last_mut() {
+                    *entry = true;
+                }
+            }
+            Ok(())
         }
         "LOAD_SMALL_INT" => {
             let value = instruction
@@ -87,6 +93,7 @@ fn emit_instruction<'ctx>(
             emit_unit_return(state, unit, ret.value)?;
             Ok(())
         }
+        "BUILD_SLICE" => emit_build_slice(state, unit, instruction),
         "RETURN_CONST" => {
             let ret = const_runtime_value(state, instruction).unwrap_or_else(|_| RuntimeValue {
                 value: state.f64_type.const_float(0.0),
@@ -100,4 +107,153 @@ fn emit_instruction<'ctx>(
             "opcode is not supported by native lowering",
         )),
     }
+}
+
+fn emit_build_slice<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let argc = instruction
+        .arg
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| error_at(instruction, "BUILD_SLICE missing arg"))?;
+    if argc != 2 && argc != 3 {
+        return Err(error_at(
+            instruction,
+            format!("BUILD_SLICE supports 2 or 3 arguments, got {argc}"),
+        ));
+    }
+
+    let step = if argc == 3 {
+        let step_none = unit.none_stack.last().copied().unwrap_or(false);
+        let step_val = pop_value_info(state, unit)?;
+        (step_val, step_none)
+    } else {
+        let fake = RuntimeValue {
+            value: state.f64_type.const_float(1.0),
+            tag: tag_const(state, TAG_NUMBER),
+        };
+        (
+            StackValueInfo {
+                runtime: fake,
+                known_string_id: None,
+                known_tag: Some(TAG_NUMBER),
+            },
+            true,
+        )
+    };
+
+    let end_none = unit.none_stack.last().copied().unwrap_or(false);
+    let end_val = pop_value_info(state, unit)?;
+    let start_none = unit.none_stack.last().copied().unwrap_or(false);
+    let start_val = pop_value_info(state, unit)?;
+
+    let slice_id = unit.next_slice_id;
+    unit.next_slice_id += 1;
+
+    let alloc_f64 = |name: &str| -> Result<_, String> {
+        state
+            .builder
+            .build_alloca(state.f64_type, name)
+            .map_err(builder_error)
+    };
+    let alloc_i32 = |name: &str| -> Result<_, String> {
+        state
+            .builder
+            .build_alloca(state.i32_type, name)
+            .map_err(builder_error)
+    };
+
+    let start_val_ptr = alloc_f64(&format!("slice{slice_id}_start_val"))?;
+    let start_tag_ptr = alloc_i32(&format!("slice{slice_id}_start_tag"))?;
+    let end_val_ptr = alloc_f64(&format!("slice{slice_id}_end_val"))?;
+    let end_tag_ptr = alloc_i32(&format!("slice{slice_id}_end_tag"))?;
+    let step_val_ptr = alloc_f64(&format!("slice{slice_id}_step_val"))?;
+    let step_tag_ptr = alloc_i32(&format!("slice{slice_id}_step_tag"))?;
+    let start_none_ptr = alloc_i32(&format!("slice{slice_id}_start_none"))?;
+    let end_none_ptr = alloc_i32(&format!("slice{slice_id}_end_none"))?;
+    let step_none_ptr = alloc_i32(&format!("slice{slice_id}_step_none"))?;
+
+    state
+        .builder
+        .build_store(start_val_ptr, start_val.runtime.value)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(start_tag_ptr, start_val.runtime.tag)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(end_val_ptr, end_val.runtime.value)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(end_tag_ptr, end_val.runtime.tag)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(step_val_ptr, step.0.runtime.value)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(step_tag_ptr, step.0.runtime.tag)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(
+            start_none_ptr,
+            state.i32_type.const_int(start_none as u64, false),
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(
+            end_none_ptr,
+            state.i32_type.const_int(end_none as u64, false),
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(
+            step_none_ptr,
+            state.i32_type.const_int(step.1 as u64, false),
+        )
+        .map_err(builder_error)?;
+
+    unit.slice_slots.insert(
+        slice_id,
+        SliceSlots {
+            start_val: start_val_ptr,
+            start_tag: start_tag_ptr,
+            end_val: end_val_ptr,
+            end_tag: end_tag_ptr,
+            step_val: step_val_ptr,
+            step_tag: step_tag_ptr,
+            start_none: start_none_ptr,
+            end_none: end_none_ptr,
+            step_none: step_none_ptr,
+        },
+    );
+
+    let slice_marker = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(
+                state.i32_type.const_int(slice_id as u64, false),
+                state.f64_type,
+                "slice_id_f64",
+            )
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_SLICE),
+    };
+
+    let is_slice_none = start_none || end_none || step.1;
+    push_value(state, unit, slice_marker)?;
+    if is_slice_none {
+        if let Some(entry) = unit.none_stack.last_mut() {
+            *entry = true;
+        }
+    }
+    Ok(())
 }

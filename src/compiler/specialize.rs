@@ -98,8 +98,16 @@ impl TypeState {
             .cloned()
             .collect();
         for name in names {
-            let left = self.locals.get(&name).copied().unwrap_or(AbstractType::Bottom);
-            let right = other.locals.get(&name).copied().unwrap_or(AbstractType::Bottom);
+            let left = self
+                .locals
+                .get(&name)
+                .copied()
+                .unwrap_or(AbstractType::Bottom);
+            let right = other
+                .locals
+                .get(&name)
+                .copied()
+                .unwrap_or(AbstractType::Bottom);
             locals.insert(name, left.meet(right));
         }
 
@@ -178,9 +186,8 @@ fn transfer_instruction(
     function_return_tags: &HashMap<String, u64>,
     range_for_iters: &mut HashSet<usize>,
 ) {
-    let pop_stack = |state: &mut TypeState| -> AbstractType {
-        state.stack.pop().unwrap_or(AbstractType::Top)
-    };
+    let pop_stack =
+        |state: &mut TypeState| -> AbstractType { state.stack.pop().unwrap_or(AbstractType::Top) };
 
     match instruction.opname.as_str() {
         "CACHE" | "EXTENDED_ARG" | "NOP" | "RESUME" | "PUSH_NULL" | "PRECALL" | "END_FOR"
@@ -195,7 +202,8 @@ fn transfer_instruction(
         "LOAD_SMALL_INT" => state.stack.push(AbstractType::Number),
         "LOAD_NAME" | "LOAD_GLOBAL" => {
             if let Some(name) = extract_name(instruction) {
-                if let Some(target) = resolve_call_target(&name, instruction.opname.as_str(), function_names)
+                if let Some(target) =
+                    resolve_call_target(&name, instruction.opname.as_str(), function_names)
                 {
                     state.call_targets.push(target);
                 } else {
@@ -232,8 +240,12 @@ fn transfer_instruction(
                 AbstractType::Top
             });
         }
-        "BINARY_OP" | "BINARY_ADD" | "BINARY_SUBTRACT" | "BINARY_MULTIPLY"
-        | "BINARY_FLOOR_DIVIDE" | "BINARY_MODULO" => {
+        "BINARY_OP"
+        | "BINARY_ADD"
+        | "BINARY_SUBTRACT"
+        | "BINARY_MULTIPLY"
+        | "BINARY_FLOOR_DIVIDE"
+        | "BINARY_MODULO" => {
             let rhs = pop_stack(state);
             let lhs = pop_stack(state);
             let symbol = if instruction.opname == "BINARY_OP" {
@@ -276,6 +288,13 @@ fn transfer_instruction(
                 pop_stack(state);
             }
             state.stack.push(AbstractType::String);
+        }
+        "BUILD_SLICE" => {
+            let argc = instruction.arg.unwrap_or(0).max(0) as usize;
+            for _ in 0..argc {
+                pop_stack(state);
+            }
+            state.stack.push(AbstractType::List);
         }
         "BUILD_LIST" | "LIST_EXTEND" => {
             if instruction.opname == "BUILD_LIST" {
@@ -477,11 +496,7 @@ fn collect_block_predecessors(blocks: &[Vec<PyInstruction>]) -> Vec<Vec<usize>> 
 }
 
 fn collect_param_names(unit: &CodeUnit) -> HashSet<String> {
-    unit.varnames
-        .iter()
-        .take(unit.arg_count)
-        .cloned()
-        .collect()
+    unit.varnames.iter().take(unit.arg_count).cloned().collect()
 }
 
 fn analyze_unit(
@@ -510,7 +525,11 @@ fn analyze_unit(
             } else if predecessors[index].is_empty() {
                 TypeState::bottom()
             } else {
-                TypeState::merge(predecessors[index].iter().map(|&pred| out_states[pred].clone()))
+                TypeState::merge(
+                    predecessors[index]
+                        .iter()
+                        .map(|&pred| out_states[pred].clone()),
+                )
             };
 
             if merged != in_states[index] {
@@ -735,7 +754,11 @@ fn emit_guard_number<'ctx>(
     state.builder.position_at_end(fail_bb);
     state
         .builder
-        .build_call(state.exit_fn, &[state.i32_type.const_int(1, false).into()], "type_error")
+        .build_call(
+            state.exit_fn,
+            &[state.i32_type.const_int(1, false).into()],
+            "type_error",
+        )
         .map_err(builder_error)?;
     state.builder.build_unreachable().map_err(builder_error)?;
 

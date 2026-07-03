@@ -18,10 +18,13 @@ fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
                 "LOAD_ATTR" | "LOAD_METHOD" => {
                     let name = instr.argrepr.trim();
                     match name {
-                        "append" | "pop" | "count" | "index" | "sort" | "reverse" => uses_list = true,
+                        "append" | "pop" | "count" | "index" | "sort" | "reverse" => {
+                            uses_list = true
+                        }
                         _ => {}
                     }
                 }
+                "BUILD_SLICE" => uses_list = true,
                 _ => {}
             }
         }
@@ -54,7 +57,13 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     let dict_ptrs_type = ptr_type.array_type(MAX_DICTS);
     let dict_lengths_type = i32_type.array_type(MAX_DICTS);
 
-    let (list_value_ptrs_ptr, list_tag_ptrs_ptr, list_lengths_ptr, list_capacities_ptr, next_list_id_ptr);
+    let (
+        list_value_ptrs_ptr,
+        list_tag_ptrs_ptr,
+        list_lengths_ptr,
+        list_capacities_ptr,
+        next_list_id_ptr,
+    );
     if uses_list {
         list_value_ptrs_ptr = internal_global!(&module, list_ptrs_type, "pyib_list_value_ptrs");
         list_tag_ptrs_ptr = internal_global!(&module, list_ptrs_type, "pyib_list_tag_ptrs");
@@ -70,7 +79,15 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         next_list_id_ptr = dummy;
     }
 
-    let (dict_key_values_ptr, dict_key_tags_ptr, dict_values_ptr, dict_value_tags_ptr, dict_lengths_ptr, dict_capacities_ptr, next_dict_id_ptr);
+    let (
+        dict_key_values_ptr,
+        dict_key_tags_ptr,
+        dict_values_ptr,
+        dict_value_tags_ptr,
+        dict_lengths_ptr,
+        dict_capacities_ptr,
+        next_dict_id_ptr,
+    );
     if uses_dict {
         dict_key_values_ptr = internal_global!(&module, dict_ptrs_type, "pyib_dict_key_values");
         dict_key_tags_ptr = internal_global!(&module, dict_ptrs_type, "pyib_dict_key_tags");
@@ -96,11 +113,8 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         None,
     );
     let printf_fn = module.add_function("printf", i32_type.fn_type(&[ptr_type.into()], true), None);
-    let malloc_fn = module.add_function(
-        "malloc",
-        ptr_type.fn_type(&[i32_type.into()], false),
-        None,
-    );
+    let malloc_fn =
+        module.add_function("malloc", ptr_type.fn_type(&[i32_type.into()], false), None);
     let realloc_fn = module.add_function(
         "realloc",
         ptr_type.fn_type(&[ptr_type.into(), i32_type.into()], false),
@@ -336,7 +350,9 @@ fn emit_code_unit<'ctx>(
                     LocalRepr::Number { value } => {
                         let value_arg = function
                             .get_nth_param((index * 2) as u32)
-                            .ok_or_else(|| format!("missing value parameter {index} for {}", unit.name))?
+                            .ok_or_else(|| {
+                                format!("missing value parameter {index} for {}", unit.name)
+                            })?
                             .into_float_value();
                         state
                             .builder
@@ -346,11 +362,15 @@ fn emit_code_unit<'ctx>(
                     LocalRepr::Tagged { value, tag } => {
                         let value_arg = function
                             .get_nth_param((index * 2) as u32)
-                            .ok_or_else(|| format!("missing value parameter {index} for {}", unit.name))?
+                            .ok_or_else(|| {
+                                format!("missing value parameter {index} for {}", unit.name)
+                            })?
                             .into_float_value();
                         let tag_arg = function
                             .get_nth_param((index * 2 + 1) as u32)
-                            .ok_or_else(|| format!("missing tag parameter {index} for {}", unit.name))?
+                            .ok_or_else(|| {
+                                format!("missing tag parameter {index} for {}", unit.name)
+                            })?
                             .into_int_value();
                         state
                             .builder
@@ -394,6 +414,9 @@ fn emit_code_unit<'ctx>(
             known_string_stack: Vec::new(),
             known_tag_stack: Vec::new(),
             range_for_iters: spec.range_for_iters.clone(),
+            slice_slots: HashMap::new(),
+            next_slice_id: 0,
+            none_stack: Vec::new(),
             cleanup_runtime_on_return: false,
         };
         emit_unit_return(state, &empty_unit, state.f64_type.const_float(0.0))?;
@@ -456,6 +479,9 @@ fn emit_code_unit<'ctx>(
         known_string_stack: Vec::new(),
         known_tag_stack: Vec::new(),
         range_for_iters: spec.range_for_iters,
+        slice_slots: HashMap::new(),
+        next_slice_id: 0,
+        none_stack: Vec::new(),
         cleanup_runtime_on_return: false,
     };
 

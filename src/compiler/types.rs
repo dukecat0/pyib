@@ -2,6 +2,7 @@ const STACK_DEPTH: u32 = 1024;
 const TAG_NUMBER: u64 = 0;
 const TAG_BOOL: u64 = 1;
 const TAG_RANGE: u64 = 2;
+const TAG_SLICE: u64 = 3;
 const TAG_STRING: u64 = 4;
 const TAG_LIST: u64 = 5;
 const TAG_DICT: u64 = 6;
@@ -95,6 +96,9 @@ struct UnitState<'ctx> {
     known_string_stack: Vec<Option<usize>>,
     known_tag_stack: Vec<Option<u64>>,
     range_for_iters: HashSet<usize>,
+    slice_slots: HashMap<u32, SliceSlots<'ctx>>,
+    next_slice_id: u32,
+    none_stack: Vec<bool>,
     cleanup_runtime_on_return: bool,
 }
 
@@ -115,6 +119,19 @@ struct StackValueInfo<'ctx> {
 struct IteratorSlots<'ctx> {
     current_ptr: PointerValue<'ctx>,
     end_ptr: PointerValue<'ctx>,
+}
+
+#[derive(Copy, Clone)]
+struct SliceSlots<'ctx> {
+    start_val: PointerValue<'ctx>,
+    start_tag: PointerValue<'ctx>,
+    end_val: PointerValue<'ctx>,
+    end_tag: PointerValue<'ctx>,
+    step_val: PointerValue<'ctx>,
+    step_tag: PointerValue<'ctx>,
+    start_none: PointerValue<'ctx>,
+    end_none: PointerValue<'ctx>,
+    step_none: PointerValue<'ctx>,
 }
 
 #[derive(Clone, Debug, Default)]

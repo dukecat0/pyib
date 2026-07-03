@@ -82,6 +82,7 @@ fn push_value_info<'ctx>(
         .map_err(builder_error)?;
     unit.known_string_stack.push(value_info.known_string_id);
     unit.known_tag_stack.push(value_info.known_tag);
+    unit.none_stack.push(false);
     Ok(())
 }
 
@@ -98,6 +99,7 @@ fn pop_value_info<'ctx>(
 ) -> Result<StackValueInfo<'ctx>, String> {
     let known_string_id = unit.known_string_stack.pop().flatten();
     let known_tag = unit.known_tag_stack.pop().flatten();
+    let _ = unit.none_stack.pop();
     let sp = state
         .builder
         .build_load(state.i32_type, unit.sp_ptr, "sp")

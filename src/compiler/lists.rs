@@ -20,21 +20,15 @@ fn allocate_list<'ctx>(
         .builder
         .build_store(len_ptr, state.i32_type.const_zero())
         .map_err(builder_error)?;
-    let capacity = state
-        .i32_type
-        .const_int(INITIAL_LIST_CAPACITY, false);
+    let capacity = state.i32_type.const_int(INITIAL_LIST_CAPACITY, false);
     let capacity_ptr = emit_list_capacity_ptr(state, unit, id)?;
     state
         .builder
         .build_store(capacity_ptr, capacity)
         .map_err(builder_error)?;
 
-    let values_size = state
-        .i32_type
-        .const_int(INITIAL_LIST_CAPACITY * 8, false);
-    let tags_size = state
-        .i32_type
-        .const_int(INITIAL_LIST_CAPACITY * 4, false);
+    let values_size = state.i32_type.const_int(INITIAL_LIST_CAPACITY * 8, false);
+    let tags_size = state.i32_type.const_int(INITIAL_LIST_CAPACITY * 4, false);
     let values_ptr = emit_malloc(state, values_size, "list_values_alloc")?;
     let tags_ptr = emit_malloc(state, tags_size, "list_tags_alloc")?;
     let values_slot = emit_list_value_base_slot(state, unit, id)?;
@@ -181,9 +175,15 @@ fn emit_push_iter_item<'ctx>(
         let function = current_block
             .get_parent()
             .ok_or_else(|| "missing function while yielding iterator item".to_owned())?;
-        let list_bb = state.context.append_basic_block(function, "iter_yield_list");
-        let range_bb = state.context.append_basic_block(function, "iter_yield_range");
-        let after_bb = state.context.append_basic_block(function, "iter_yield_after");
+        let list_bb = state
+            .context
+            .append_basic_block(function, "iter_yield_list");
+        let range_bb = state
+            .context
+            .append_basic_block(function, "iter_yield_range");
+        let after_bb = state
+            .context
+            .append_basic_block(function, "iter_yield_after");
         let value_ptr = state
             .builder
             .build_alloca(state.f64_type, "iter_item_value")
@@ -354,7 +354,10 @@ fn emit_list_count_value<'ctx>(
             .builder
             .build_float_add(current, addend, "list_count_next")
             .map_err(builder_error)?;
-        state.builder.build_store(count_ptr, next).map_err(builder_error)?;
+        state
+            .builder
+            .build_store(count_ptr, next)
+            .map_err(builder_error)?;
         Ok(())
     })?;
     Ok(state
@@ -470,7 +473,12 @@ fn emit_list_sort<'ctx>(
                 .map_err(builder_error)?;
             let in_bounds = state
                 .builder
-                .build_int_compare(inkwell::IntPredicate::ULT, next, length, "sort_next_in_bounds")
+                .build_int_compare(
+                    inkwell::IntPredicate::ULT,
+                    next,
+                    length,
+                    "sort_next_in_bounds",
+                )
                 .map_err(builder_error)?;
             let current_block = state
                 .builder
@@ -479,8 +487,12 @@ fn emit_list_sort<'ctx>(
             let function = current_block
                 .get_parent()
                 .ok_or_else(|| "missing function while sorting list".to_owned())?;
-            let compare_bb = state.context.append_basic_block(function, "list_sort_compare");
-            let after_bb = state.context.append_basic_block(function, "list_sort_after_compare");
+            let compare_bb = state
+                .context
+                .append_basic_block(function, "list_sort_compare");
+            let after_bb = state
+                .context
+                .append_basic_block(function, "list_sort_after_compare");
             state
                 .builder
                 .build_conditional_branch(in_bounds, compare_bb, after_bb)
@@ -518,7 +530,11 @@ fn emit_list_reverse_in_place<'ctx>(
     let length = emit_list_length(state, unit, list)?;
     let half = state
         .builder
-        .build_int_unsigned_div(length, state.i32_type.const_int(2, false), "list_reverse_half")
+        .build_int_unsigned_div(
+            length,
+            state.i32_type.const_int(2, false),
+            "list_reverse_half",
+        )
         .map_err(builder_error)?;
     let index_ptr = state
         .builder
@@ -536,7 +552,11 @@ fn emit_list_reverse_in_place<'ctx>(
             .into_int_value();
         let last = state
             .builder
-            .build_int_sub(length, state.i32_type.const_int(1, false), "list_reverse_last")
+            .build_int_sub(
+                length,
+                state.i32_type.const_int(1, false),
+                "list_reverse_last",
+            )
             .map_err(builder_error)?;
         let opposite = state
             .builder
@@ -753,7 +773,12 @@ fn emit_ensure_list_capacity<'ctx>(
         .into_int_value();
     let needs_growth = state
         .builder
-        .build_int_compare(inkwell::IntPredicate::UGE, index, capacity, "list_needs_growth")
+        .build_int_compare(
+            inkwell::IntPredicate::UGE,
+            index,
+            capacity,
+            "list_needs_growth",
+        )
         .map_err(builder_error)?;
     let current_block = state
         .builder
@@ -763,7 +788,9 @@ fn emit_ensure_list_capacity<'ctx>(
         .get_parent()
         .ok_or_else(|| "missing current function while growing list".to_owned())?;
     let grow_bb = state.context.append_basic_block(function, "list_grow");
-    let after_bb = state.context.append_basic_block(function, "list_grow_after");
+    let after_bb = state
+        .context
+        .append_basic_block(function, "list_grow_after");
     state
         .builder
         .build_conditional_branch(needs_growth, grow_bb, after_bb)
@@ -772,15 +799,28 @@ fn emit_ensure_list_capacity<'ctx>(
     state.builder.position_at_end(grow_bb);
     let doubled = state
         .builder
-        .build_int_mul(capacity, state.i32_type.const_int(2, false), "list_capacity_doubled")
+        .build_int_mul(
+            capacity,
+            state.i32_type.const_int(2, false),
+            "list_capacity_doubled",
+        )
         .map_err(builder_error)?;
     let required = state
         .builder
-        .build_int_add(index, state.i32_type.const_int(1, false), "list_required_capacity")
+        .build_int_add(
+            index,
+            state.i32_type.const_int(1, false),
+            "list_required_capacity",
+        )
         .map_err(builder_error)?;
     let doubled_enough = state
         .builder
-        .build_int_compare(inkwell::IntPredicate::UGE, doubled, required, "list_doubled_enough")
+        .build_int_compare(
+            inkwell::IntPredicate::UGE,
+            doubled,
+            required,
+            "list_doubled_enough",
+        )
         .map_err(builder_error)?;
     let new_capacity = state
         .builder
@@ -789,11 +829,19 @@ fn emit_ensure_list_capacity<'ctx>(
         .into_int_value();
     let value_bytes = state
         .builder
-        .build_int_mul(new_capacity, state.i32_type.const_int(8, false), "list_value_bytes")
+        .build_int_mul(
+            new_capacity,
+            state.i32_type.const_int(8, false),
+            "list_value_bytes",
+        )
         .map_err(builder_error)?;
     let tag_bytes = state
         .builder
-        .build_int_mul(new_capacity, state.i32_type.const_int(4, false), "list_tag_bytes")
+        .build_int_mul(
+            new_capacity,
+            state.i32_type.const_int(4, false),
+            "list_tag_bytes",
+        )
         .map_err(builder_error)?;
     let value_slot = emit_list_value_base_slot(state, unit, id)?;
     let tag_slot = emit_list_tag_base_slot(state, unit, id)?;
@@ -828,6 +876,390 @@ fn emit_ensure_list_capacity<'ctx>(
 
     state.builder.position_at_end(after_bb);
     Ok(())
+}
+
+fn emit_list_slice<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    list: RuntimeValue<'ctx>,
+    slice_marker: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let slice_id = state
+        .builder
+        .build_float_to_unsigned_int(slice_marker.value, state.i32_type, "slice_id")
+        .map_err(builder_error)?;
+    let slice_id_u32 = slice_id
+        .get_zero_extended_constant()
+        .and_then(|id| u32::try_from(id).ok());
+    let slots = slice_id_u32
+        .and_then(|id| unit.slice_slots.get(&id).copied())
+        .ok_or_else(|| error_at(instruction, "slice state not found"))?;
+
+    let start_val = state
+        .builder
+        .build_load(state.f64_type, slots.start_val, "slice_start_val")
+        .map_err(builder_error)?
+        .into_float_value();
+    let start_tag = state
+        .builder
+        .build_load(state.i32_type, slots.start_tag, "slice_start_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+    let end_val = state
+        .builder
+        .build_load(state.f64_type, slots.end_val, "slice_end_val")
+        .map_err(builder_error)?
+        .into_float_value();
+    let end_tag = state
+        .builder
+        .build_load(state.i32_type, slots.end_tag, "slice_end_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+    let step_val = state
+        .builder
+        .build_load(state.f64_type, slots.step_val, "slice_step_val")
+        .map_err(builder_error)?
+        .into_float_value();
+    let step_tag = state
+        .builder
+        .build_load(state.i32_type, slots.step_tag, "slice_step_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+    let start_none = state
+        .builder
+        .build_load(state.i32_type, slots.start_none, "slice_start_none")
+        .map_err(builder_error)?
+        .into_int_value();
+    let end_none = state
+        .builder
+        .build_load(state.i32_type, slots.end_none, "slice_end_none")
+        .map_err(builder_error)?
+        .into_int_value();
+    let step_none = state
+        .builder
+        .build_load(state.i32_type, slots.step_none, "slice_step_none")
+        .map_err(builder_error)?
+        .into_int_value();
+
+    let len = emit_list_length(state, unit, list)?;
+    let len_f64 = state
+        .builder
+        .build_unsigned_int_to_float(len, state.f64_type, "len_f64")
+        .map_err(builder_error)?;
+
+    let zero_f64 = state.f64_type.const_float(0.0);
+    let one_f64 = state.f64_type.const_float(1.0);
+    let zero_i32 = state.i32_type.const_zero();
+    let one_i32 = state.i32_type.const_int(1, false);
+
+    let step_is_positive = state
+        .builder
+        .build_float_compare(FloatPredicate::OGT, step_val, zero_f64, "step_positive")
+        .map_err(builder_error)?;
+    let actual_step = state
+        .builder
+        .build_select(
+            state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::NE,
+                    step_none,
+                    zero_i32,
+                    "step_is_none",
+                )
+                .map_err(builder_error)?,
+            one_f64,
+            step_val,
+            "actual_step",
+        )
+        .map_err(builder_error)?
+        .into_float_value();
+
+    let default_start = state
+        .builder
+        .build_select(
+            step_is_positive,
+            zero_f64,
+            state
+                .builder
+                .build_float_sub(len_f64, one_f64, "default_start_sub")
+                .map_err(builder_error)?,
+            "default_start",
+        )
+        .map_err(builder_error)?
+        .into_float_value();
+    let raw_start = state
+        .builder
+        .build_select(
+            state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::NE,
+                    start_none,
+                    zero_i32,
+                    "start_is_none",
+                )
+                .map_err(builder_error)?,
+            default_start,
+            start_val,
+            "raw_start",
+        )
+        .map_err(builder_error)?
+        .into_float_value();
+    let raw_start_neg = state
+        .builder
+        .build_float_compare(FloatPredicate::OLT, raw_start, zero_f64, "start_negative")
+        .map_err(builder_error)?;
+    let adjusted_start = state
+        .builder
+        .build_select(
+            raw_start_neg,
+            state
+                .builder
+                .build_float_add(raw_start, len_f64, "start_plus_len")
+                .map_err(builder_error)?,
+            raw_start,
+            "adjusted_start",
+        )
+        .map_err(builder_error)?
+        .into_float_value();
+    let actual_start_i32 = state
+        .builder
+        .build_float_to_signed_int(adjusted_start, state.i32_type, "actual_start")
+        .map_err(builder_error)?;
+    let actual_start = state
+        .builder
+        .build_select(
+            state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::SLT,
+                    actual_start_i32,
+                    zero_i32,
+                    "start_lt_zero",
+                )
+                .map_err(builder_error)?,
+            zero_i32,
+            actual_start_i32,
+            "clamped_start",
+        )
+        .map_err(builder_error)?
+        .into_int_value();
+
+    let default_end = state
+        .builder
+        .build_select(
+            step_is_positive,
+            len_f64,
+            state.f64_type.const_float(-1.0),
+            "default_end",
+        )
+        .map_err(builder_error)?
+        .into_float_value();
+    let raw_end = state
+        .builder
+        .build_select(
+            state
+                .builder
+                .build_int_compare(inkwell::IntPredicate::NE, end_none, zero_i32, "end_is_none")
+                .map_err(builder_error)?,
+            default_end,
+            end_val,
+            "raw_end",
+        )
+        .map_err(builder_error)?
+        .into_float_value();
+    let raw_end_neg = state
+        .builder
+        .build_float_compare(FloatPredicate::OLT, raw_end, zero_f64, "end_negative")
+        .map_err(builder_error)?;
+    let should_adjust_end = state
+        .builder
+        .build_and(
+            raw_end_neg,
+            state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    end_none,
+                    zero_i32,
+                    "end_not_none",
+                )
+                .map_err(builder_error)?,
+            "should_adjust_end",
+        )
+        .map_err(builder_error)?;
+    let adjusted_end = state
+        .builder
+        .build_select(
+            should_adjust_end,
+            state
+                .builder
+                .build_float_add(raw_end, len_f64, "end_plus_len")
+                .map_err(builder_error)?,
+            raw_end,
+            "adjusted_end",
+        )
+        .map_err(builder_error)?
+        .into_float_value();
+    let actual_end_i32 = state
+        .builder
+        .build_float_to_signed_int(adjusted_end, state.i32_type, "actual_end")
+        .map_err(builder_error)?;
+    let end_clamped_lo = state
+        .builder
+        .build_select(
+            state
+                .builder
+                .build_and(
+                    state
+                        .builder
+                        .build_int_compare(
+                            inkwell::IntPredicate::SLT,
+                            actual_end_i32,
+                            zero_i32,
+                            "end_lt_zero",
+                        )
+                        .map_err(builder_error)?,
+                    state
+                        .builder
+                        .build_int_compare(
+                            inkwell::IntPredicate::EQ,
+                            end_none,
+                            zero_i32,
+                            "end_not_none_lo",
+                        )
+                        .map_err(builder_error)?,
+                    "end_clamp_lo_cond",
+                )
+                .map_err(builder_error)?,
+            zero_i32,
+            actual_end_i32,
+            "clamped_end_lo",
+        )
+        .map_err(builder_error)?
+        .into_int_value();
+    let actual_end = state
+        .builder
+        .build_select(
+            state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::SGT,
+                    end_clamped_lo,
+                    len,
+                    "end_gt_len",
+                )
+                .map_err(builder_error)?,
+            len,
+            end_clamped_lo,
+            "clamped_end_hi",
+        )
+        .map_err(builder_error)?
+        .into_int_value();
+    let target_id = allocate_list(state, unit)?;
+    let target = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(target_id, state.f64_type, "slice_list_id_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_LIST),
+    };
+
+    let step_i32 = state
+        .builder
+        .build_float_to_signed_int(actual_step, state.i32_type, "step_i32")
+        .map_err(builder_error)?;
+
+    let current_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "slice_current")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(current_ptr, actual_start)
+        .map_err(builder_error)?;
+
+    let current_block = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| error_at(instruction, "missing current block for slice loop"))?;
+    let function = current_block
+        .get_parent()
+        .ok_or_else(|| error_at(instruction, "missing function for slice loop"))?;
+    let loop_cond = state
+        .context
+        .append_basic_block(function, "slice_loop_cond");
+    let loop_body = state
+        .context
+        .append_basic_block(function, "slice_loop_body");
+    let loop_after = state
+        .context
+        .append_basic_block(function, "slice_loop_after");
+
+    state
+        .builder
+        .build_unconditional_branch(loop_cond)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(loop_cond);
+    let current = state
+        .builder
+        .build_load(state.i32_type, current_ptr, "slice_current_load")
+        .map_err(builder_error)?
+        .into_int_value();
+    let in_range_positive = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SLT,
+            current,
+            actual_end,
+            "slice_in_range_pos",
+        )
+        .map_err(builder_error)?;
+    let in_range_negative = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SGT,
+            current,
+            actual_end,
+            "slice_in_range_neg",
+        )
+        .map_err(builder_error)?;
+    let in_range = state
+        .builder
+        .build_select(
+            step_is_positive,
+            in_range_positive,
+            in_range_negative,
+            "slice_in_range",
+        )
+        .map_err(builder_error)?
+        .into_int_value();
+    state
+        .builder
+        .build_conditional_branch(in_range, loop_body, loop_after)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(loop_body);
+    let item = emit_list_load_index(state, unit, list, current)?;
+    emit_list_append_value(state, unit, target, item)?;
+    let next = state
+        .builder
+        .build_int_add(current, step_i32, "slice_next")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(current_ptr, next)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(loop_cond)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(loop_after);
+    Ok(target)
 }
 
 fn emit_malloc<'ctx>(
