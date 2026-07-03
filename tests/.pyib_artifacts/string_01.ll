@@ -9,10 +9,10 @@ source_filename = "pyib"
 ; Function Attrs: nofree nounwind
 define noundef i32 @main() local_unnamed_addr #0 {
 entry:
-  %puts540.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.74)
-  %puts546.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.80)
-  %puts553.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.87)
-  %puts559.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.93)
+  %puts528.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.74)
+  %puts534.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.80)
+  %puts541.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.87)
+  %puts547.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.93)
   ret i32 0
 }
 

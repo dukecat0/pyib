@@ -10,13 +10,13 @@ declare noundef i32 @printf(ptr nocapture noundef readonly, ...) local_unnamed_a
 define internal fastcc double @py_fn_fib_recursive(double %0) unnamed_addr #1 {
 entry:
   %cmp = fcmp ugt double %0, 1.000000e+00
-  br i1 %cmp, label %b12, label %common.ret1
+  br i1 %cmp, label %b16, label %common.ret1
 
-common.ret1:                                      ; preds = %entry, %b12
-  %common.ret1.op = phi double [ %fadd, %b12 ], [ %0, %entry ]
+common.ret1:                                      ; preds = %entry, %b16
+  %common.ret1.op = phi double [ %fadd, %b16 ], [ %0, %entry ]
   ret double %common.ret1.op
 
-b12:                                              ; preds = %entry
+b16:                                              ; preds = %entry
   %fsub = fadd double %0, -1.000000e+00
   %call = tail call fastcc double @py_fn_fib_recursive(double %fsub)
   %fsub93 = fadd double %0, -2.000000e+00
