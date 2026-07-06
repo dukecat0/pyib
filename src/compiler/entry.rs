@@ -4,13 +4,15 @@ fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
     for unit in units {
         for instr in &unit.instructions {
             match instr.opname.as_str() {
-                "BUILD_LIST" | "LIST_EXTEND" => uses_list = true,
+                "BUILD_LIST" | "LIST_EXTEND" | "BUILD_TUPLE" | "UNPACK_SEQUENCE" => {
+                    uses_list = true
+                }
                 "BUILD_MAP" | "BUILD_CONST_KEY_MAP" => uses_dict = true,
                 "LOAD_CONST" if instr.argval.is_array() => uses_list = true,
                 "LOAD_NAME" | "LOAD_GLOBAL" => {
                     let name = instr.argrepr.trim();
                     match name {
-                        "list" | "reversed" | "sum" | "min" | "max" => uses_list = true,
+                        "list" | "tuple" | "reversed" | "sum" | "min" | "max" => uses_list = true,
                         "dict" => uses_dict = true,
                         _ => {}
                     }

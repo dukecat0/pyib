@@ -8,7 +8,7 @@ fn emit_instruction<'ctx>(
         "CACHE" | "EXTENDED_ARG" | "NOP" | "RESUME" | "PUSH_NULL" | "PRECALL" => Ok(()),
         "LOAD_CONST" => {
             if instruction.argval.as_array().is_some() {
-                return emit_const_array_list(state, unit, instruction);
+                return emit_const_array_tuple(state, unit, instruction);
             }
             let value = const_runtime_value(state, instruction)?;
             push_value(state, unit, value)?;
@@ -51,7 +51,10 @@ fn emit_instruction<'ctx>(
         "COMPARE_OP" => emit_compare_op(state, unit, instruction.argrepr.as_str()),
         "FORMAT_VALUE" => Ok(()),
         "BUILD_STRING" => emit_build_string(state, unit, instruction),
-        "BUILD_LIST" => emit_build_list(state, unit, instruction),
+        "BUILD_LIST" => emit_build_sequence(state, unit, instruction, TAG_LIST),
+        "BUILD_TUPLE" => emit_build_sequence(state, unit, instruction, TAG_TUPLE),
+        "UNPACK_SEQUENCE" => emit_unpack_sequence(state, unit, instruction),
+        "SWAP" => emit_swap(state, unit, instruction),
         "BUILD_MAP" => emit_build_map(state, unit, instruction),
         "BUILD_CONST_KEY_MAP" => emit_build_const_key_map(state, unit, instruction),
         "LIST_EXTEND" => emit_list_extend(state, unit, instruction),

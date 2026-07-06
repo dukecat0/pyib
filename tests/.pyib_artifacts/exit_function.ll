@@ -1,14 +1,14 @@
 ; ModuleID = 'pyib'
 source_filename = "pyib"
 
-@str.4 = private unnamed_addr constant [7 x i8] c"before\00", align 1
+@str.8 = private unnamed_addr constant [7 x i8] c"before\00", align 1
 
 declare void @exit(i32) local_unnamed_addr
 
 ; Function Attrs: noreturn
 define noundef i32 @main() local_unnamed_addr #0 {
 entry:
-  %puts22.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.4)
+  %puts50.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.8)
   tail call void @exit(i32 0)
   unreachable
 }

@@ -119,6 +119,7 @@ fn emit_list_copy<'ctx>(
     unit: &mut UnitState<'ctx>,
     source: RuntimeValue<'ctx>,
     reverse: bool,
+    target_tag: u64,
 ) -> Result<(), String> {
     let target_id = allocate_list(state, unit)?;
     let target = RuntimeValue {
@@ -126,7 +127,7 @@ fn emit_list_copy<'ctx>(
             .builder
             .build_unsigned_int_to_float(target_id, state.f64_type, "copy_list_id_f64")
             .map_err(builder_error)?,
-        tag: tag_const(state, TAG_LIST),
+        tag: tag_const(state, target_tag),
     };
     let length = emit_list_length(state, unit, source)?;
     let index_ptr = state
@@ -192,18 +193,19 @@ fn emit_push_iter_item<'ctx>(
             .builder
             .build_alloca(state.i32_type, "iter_item_tag")
             .map_err(builder_error)?;
-        let is_list = state
+        // Lists and tuples share the same storage; only ranges yield the raw counter.
+        let is_range = state
             .builder
             .build_int_compare(
                 inkwell::IntPredicate::EQ,
                 iter_marker.tag,
-                tag_const(state, TAG_LIST),
-                "iter_marker_is_list",
+                tag_const(state, TAG_RANGE),
+                "iter_marker_is_range",
             )
             .map_err(builder_error)?;
         state
             .builder
-            .build_conditional_branch(is_list, list_bb, range_bb)
+            .build_conditional_branch(is_range, range_bb, list_bb)
             .map_err(builder_error)?;
 
         state.builder.position_at_end(list_bb);
@@ -308,6 +310,35 @@ fn emit_list_pop_value<'ctx>(
         .build_store(len_ptr, index)
         .map_err(builder_error)?;
     Ok(value)
+}
+
+fn emit_unpack_sequence<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let count = instruction
+        .arg
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| error_at(instruction, "UNPACK_SEQUENCE missing element count"))?;
+    if !state.uses_list {
+        return Err(error_at(
+            instruction,
+            "UNPACK_SEQUENCE requires list support",
+        ));
+    }
+    let sequence = pop_value(state, unit)?;
+    // Elements are pushed right-to-left so the first element ends up on top.
+    for index in (0..count).rev() {
+        let item = emit_list_load_index(
+            state,
+            unit,
+            sequence,
+            state.i32_type.const_int(index as u64, false),
+        )?;
+        push_value(state, unit, item)?;
+    }
+    Ok(())
 }
 
 fn emit_list_count_value<'ctx>(

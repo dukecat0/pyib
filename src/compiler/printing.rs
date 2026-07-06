@@ -13,6 +13,7 @@ fn emit_print_value<'ctx>(
     let bool_bb = state.context.append_basic_block(function, "print_bool");
     let string_bb = state.context.append_basic_block(function, "print_string");
     let list_bb = state.context.append_basic_block(function, "print_list");
+    let tuple_bb = state.context.append_basic_block(function, "print_tuple");
     let dict_bb = state.context.append_basic_block(function, "print_dict");
     let number_bb = state.context.append_basic_block(function, "print_number");
     let after_bb = state.context.append_basic_block(function, "print_after");
@@ -53,6 +54,24 @@ fn emit_print_value<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(dispatch_non_list);
+    let is_tuple = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            value.tag,
+            tag_const(state, TAG_TUPLE),
+            "is_tuple",
+        )
+        .map_err(builder_error)?;
+    let dispatch_non_tuple = state
+        .context
+        .append_basic_block(function, "print_dispatch_non_tuple");
+    state
+        .builder
+        .build_conditional_branch(is_tuple, tuple_bb, dispatch_non_tuple)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(dispatch_non_tuple);
     let is_dict = state
         .builder
         .build_int_compare(
@@ -142,7 +161,10 @@ fn emit_print_value<'ctx>(
     emit_print_string_value(state, value.value, after_bb)?;
 
     state.builder.position_at_end(list_bb);
-    emit_print_list_value(state, unit, value, after_bb)?;
+    emit_print_sequence_value(state, unit, value, after_bb, false)?;
+
+    state.builder.position_at_end(tuple_bb);
+    emit_print_sequence_value(state, unit, value, after_bb, true)?;
 
     state.builder.position_at_end(dict_bb);
     emit_print_dict_value(state, unit, value, after_bb)?;
@@ -312,15 +334,16 @@ fn emit_print_dict_value<'ctx>(
     Ok(())
 }
 
-fn emit_print_list_value<'ctx>(
+fn emit_print_sequence_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
     after_bb: BasicBlock<'ctx>,
+    as_tuple: bool,
 ) -> Result<(), String> {
     let open = state
         .builder
-        .build_global_string_ptr("[", "list_open")
+        .build_global_string_ptr(if as_tuple { "(" } else { "[" }, "seq_open")
         .map_err(builder_error)?;
     state
         .builder
@@ -386,16 +409,63 @@ fn emit_print_list_value<'ctx>(
         let item = emit_list_load_index(state, unit, list, index)?;
         emit_print_inline_value(state, unit, item)
     })?;
+    if as_tuple {
+        // CPython renders single-element tuples with a trailing comma: (1,)
+        let current_block = state
+            .builder
+            .get_insert_block()
+            .ok_or_else(|| "missing current block while printing tuple".to_owned())?;
+        let function = current_block
+            .get_parent()
+            .ok_or_else(|| "missing function while printing tuple".to_owned())?;
+        let comma_bb = state
+            .context
+            .append_basic_block(function, "print_tuple_single_comma");
+        let close_bb = state.context.append_basic_block(function, "print_tuple_close");
+        let is_single = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                length,
+                state.i32_type.const_int(1, false),
+                "print_tuple_is_single",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_conditional_branch(is_single, comma_bb, close_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(comma_bb);
+        let comma = state
+            .builder
+            .build_global_string_ptr(",", "tuple_single_comma")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_call(
+                state.printf_fn,
+                &[comma.as_pointer_value().into()],
+                "print_tuple_single_comma_call",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(close_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(close_bb);
+    }
     let close = state
         .builder
-        .build_global_string_ptr("]\n", "list_close")
+        .build_global_string_ptr(if as_tuple { ")\n" } else { "]\n" }, "seq_close")
         .map_err(builder_error)?;
     state
         .builder
         .build_call(
             state.printf_fn,
             &[close.as_pointer_value().into()],
-            "print_list_close",
+            "print_seq_close",
         )
         .map_err(builder_error)?;
     state

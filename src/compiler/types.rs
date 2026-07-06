@@ -6,6 +6,7 @@ const TAG_SLICE: u64 = 3;
 const TAG_STRING: u64 = 4;
 const TAG_LIST: u64 = 5;
 const TAG_DICT: u64 = 6;
+const TAG_TUPLE: u64 = 7;
 const MAX_LISTS: u32 = 16;
 const MAX_DICTS: u32 = 16;
 const INITIAL_LIST_CAPACITY: u64 = 8;
@@ -155,6 +156,7 @@ enum CallTarget {
     Exit,
     Format,
     List,
+    Tuple,
     Reversed,
     ListMethod(String),
     UserFunction(String),

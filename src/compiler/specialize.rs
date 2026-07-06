@@ -5,6 +5,7 @@ enum AbstractType {
     Bool,
     String,
     List,
+    Tuple,
     Dict,
     Range,
     Top,
@@ -35,6 +36,7 @@ enum AbstractCallTarget {
     Float,
     Str,
     List,
+    Tuple,
     Reversed,
     Exit,
     Format,
@@ -135,6 +137,7 @@ fn return_tag_to_abstract(tag: u64) -> AbstractType {
         TAG_BOOL => AbstractType::Bool,
         TAG_STRING => AbstractType::String,
         TAG_LIST => AbstractType::List,
+        TAG_TUPLE => AbstractType::Tuple,
         TAG_DICT => AbstractType::Dict,
         TAG_RANGE => AbstractType::Range,
         _ => AbstractType::Top,
@@ -145,7 +148,7 @@ fn abstract_const_type(instruction: &PyInstruction) -> AbstractType {
     match &instruction.argval {
         JsonValue::String(value) if !value.starts_with("<code object ") => AbstractType::String,
         JsonValue::Bool(_) => AbstractType::Bool,
-        JsonValue::Array(_) => AbstractType::List,
+        JsonValue::Array(_) => AbstractType::Tuple,
         _ => AbstractType::Number,
     }
 }
@@ -170,6 +173,7 @@ fn resolve_call_target(
         "float" => Some(AbstractCallTarget::Float),
         "str" => Some(AbstractCallTarget::Str),
         "list" => Some(AbstractCallTarget::List),
+        "tuple" => Some(AbstractCallTarget::Tuple),
         "reversed" => Some(AbstractCallTarget::Reversed),
         "exit" | "quit" => Some(AbstractCallTarget::Exit),
         _ if function_names.contains(name) => {
@@ -308,6 +312,27 @@ fn transfer_instruction(
             }
             state.stack.push(AbstractType::List);
         }
+        "BUILD_TUPLE" => {
+            let count = instruction.arg.unwrap_or(0).max(0) as usize;
+            for _ in 0..count {
+                pop_stack(state);
+            }
+            state.stack.push(AbstractType::Tuple);
+        }
+        "UNPACK_SEQUENCE" => {
+            let count = instruction.arg.unwrap_or(0).max(0) as usize;
+            pop_stack(state);
+            for _ in 0..count {
+                state.stack.push(AbstractType::Top);
+            }
+        }
+        "SWAP" => {
+            let depth = instruction.arg.unwrap_or(0).max(0) as usize;
+            let len = state.stack.len();
+            if depth >= 2 && depth <= len {
+                state.stack.swap(len - 1, len - depth);
+            }
+        }
         "BUILD_MAP" | "BUILD_CONST_KEY_MAP" => {
             let count = instruction.arg.unwrap_or(0).max(0) as usize;
             for _ in 0..count {
@@ -384,6 +409,7 @@ fn transfer_instruction(
                     .unwrap_or(AbstractType::Top),
                 Some(AbstractCallTarget::Str) => AbstractType::Top,
                 Some(AbstractCallTarget::List) => AbstractType::List,
+                Some(AbstractCallTarget::Tuple) => AbstractType::Tuple,
                 Some(AbstractCallTarget::Reversed) => AbstractType::List,
                 Some(AbstractCallTarget::Print)
                 | Some(AbstractCallTarget::Len)

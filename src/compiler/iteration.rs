@@ -40,9 +40,22 @@ fn emit_get_iter<'ctx>(
                 "iterable_is_list",
             )
             .map_err(builder_error)?;
+        let is_tuple = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                iterable.runtime.tag,
+                tag_const(state, TAG_TUPLE),
+                "iterable_is_tuple",
+            )
+            .map_err(builder_error)?;
+        let is_sequence = state
+            .builder
+            .build_or(is_list, is_tuple, "iterable_is_sequence")
+            .map_err(builder_error)?;
         state
             .builder
-            .build_select(is_list, list_len_f64, iterable.runtime.value, "iter_end_value")
+            .build_select(is_sequence, list_len_f64, iterable.runtime.value, "iter_end_value")
             .map_err(builder_error)?
             .into_float_value()
     } else {

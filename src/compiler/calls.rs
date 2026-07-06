@@ -61,6 +61,11 @@ fn emit_load<'ctx>(
         return Ok(());
     }
 
+    if instruction.opname != "LOAD_FAST" && name == "tuple" {
+        unit.call_targets.push(CallTarget::Tuple);
+        return Ok(());
+    }
+
     if instruction.opname != "LOAD_FAST" && name == "reversed" {
         unit.call_targets.push(CallTarget::Reversed);
         return Ok(());
@@ -228,7 +233,16 @@ fn emit_call<'ctx>(
                     format!("list currently supports exactly one argument, got {argc}"),
                 ));
             }
-            emit_list_copy(state, unit, args[0].runtime, false)
+            emit_list_copy(state, unit, args[0].runtime, false, TAG_LIST)
+        }
+        Some(CallTarget::Tuple) => {
+            if args.len() != 1 {
+                return Err(error_at(
+                    instruction,
+                    format!("tuple currently supports exactly one argument, got {argc}"),
+                ));
+            }
+            emit_list_copy(state, unit, args[0].runtime, false, TAG_TUPLE)
         }
         Some(CallTarget::Reversed) => {
             if args.len() != 1 {
@@ -237,7 +251,7 @@ fn emit_call<'ctx>(
                     format!("reversed currently supports exactly one argument, got {argc}"),
                 ));
             }
-            emit_list_copy(state, unit, args[0].runtime, true)
+            emit_list_copy(state, unit, args[0].runtime, true, TAG_LIST)
         }
         Some(CallTarget::ListMethod(name)) => {
             emit_list_method(state, unit, instruction, &name, args)
@@ -315,15 +329,16 @@ fn emit_call<'ctx>(
     }
 }
 
-fn emit_build_list<'ctx>(
+fn emit_build_sequence<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
+    tag: u64,
 ) -> Result<(), String> {
     let count = instruction
         .arg
         .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(|| error_at(instruction, "BUILD_LIST missing element count"))?;
+        .ok_or_else(|| error_at(instruction, "build sequence missing element count"))?;
     let mut items = Vec::with_capacity(count);
     for _ in 0..count {
         items.push(pop_value(state, unit)?);
@@ -331,37 +346,37 @@ fn emit_build_list<'ctx>(
     items.reverse();
 
     let id = allocate_list(state, unit)?;
-    let list = RuntimeValue {
+    let sequence = RuntimeValue {
         value: state
             .builder
-            .build_unsigned_int_to_float(id, state.f64_type, "list_id_f64")
+            .build_unsigned_int_to_float(id, state.f64_type, "seq_id_f64")
             .map_err(builder_error)?,
-        tag: tag_const(state, TAG_LIST),
+        tag: tag_const(state, tag),
     };
     for item in items {
-        emit_list_append_value(state, unit, list, item)?;
+        emit_list_append_value(state, unit, sequence, item)?;
     }
-    push_value(state, unit, list)
+    push_value(state, unit, sequence)
 }
 
-fn emit_const_array_list<'ctx>(
+fn emit_const_array_tuple<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
 ) -> Result<(), String> {
     let items = const_array_values(state, instruction)?;
     let id = allocate_list(state, unit)?;
-    let list = RuntimeValue {
+    let tuple = RuntimeValue {
         value: state
             .builder
-            .build_unsigned_int_to_float(id, state.f64_type, "const_list_id_f64")
+            .build_unsigned_int_to_float(id, state.f64_type, "const_tuple_id_f64")
             .map_err(builder_error)?,
-        tag: tag_const(state, TAG_LIST),
+        tag: tag_const(state, TAG_TUPLE),
     };
     for item in items {
-        emit_list_append_value(state, unit, list, item)?;
+        emit_list_append_value(state, unit, tuple, item)?;
     }
-    push_value(state, unit, list)
+    push_value(state, unit, tuple)
 }
 
 fn emit_list_extend<'ctx>(
@@ -381,7 +396,7 @@ fn emit_list_extend<'ctx>(
     }
     let source = pop_value_info(state, unit)?;
     let target = pop_value(state, unit)?;
-    if known_or_const_tag(source, TAG_LIST) {
+    if known_or_const_tag(source, TAG_LIST) || known_or_const_tag(source, TAG_TUPLE) {
         let length = emit_list_length(state, unit, source.runtime)?;
         let index_ptr = state
             .builder

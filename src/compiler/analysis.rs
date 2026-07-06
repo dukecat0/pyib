@@ -169,7 +169,7 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
         match instruction.opname.as_str() {
             "LOAD_CONST" => {
                 let tag = if instruction.argval.as_array().is_some() {
-                    TAG_LIST
+                    TAG_TUPLE
                 } else {
                     const_tag(instruction)
                 };
@@ -250,7 +250,7 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                 }
                 stack.push(Some(TAG_STRING));
             }
-            "BUILD_LIST" => {
+            "BUILD_LIST" | "BUILD_TUPLE" => {
                 let count = instruction
                     .arg
                     .and_then(|value| usize::try_from(value).ok())
@@ -258,7 +258,31 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                 for _ in 0..count {
                     let _ = stack.pop();
                 }
-                stack.push(Some(TAG_LIST));
+                stack.push(Some(if instruction.opname == "BUILD_TUPLE" {
+                    TAG_TUPLE
+                } else {
+                    TAG_LIST
+                }));
+            }
+            "UNPACK_SEQUENCE" => {
+                let count = instruction
+                    .arg
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(0);
+                let _ = stack.pop();
+                for _ in 0..count {
+                    stack.push(None);
+                }
+            }
+            "SWAP" => {
+                let depth = instruction
+                    .arg
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(0);
+                let len = stack.len();
+                if depth >= 2 && depth <= len {
+                    stack.swap(len - 1, len - depth);
+                }
             }
             "BUILD_MAP" => {
                 let count = instruction
@@ -350,6 +374,7 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                     | Some(CallTarget::Float) => Some(TAG_NUMBER),
                     Some(CallTarget::Range) => Some(TAG_RANGE),
                     Some(CallTarget::List) | Some(CallTarget::Reversed) => Some(TAG_LIST),
+                    Some(CallTarget::Tuple) => Some(TAG_TUPLE),
                     Some(CallTarget::Str) => args.first().copied().flatten(),
                     Some(CallTarget::Exit) => None,
                     Some(CallTarget::Format) => {
@@ -411,6 +436,7 @@ fn infer_call_target(
         "float" => Some(CallTarget::Float),
         "str" => Some(CallTarget::Str),
         "list" => Some(CallTarget::List),
+        "tuple" => Some(CallTarget::Tuple),
         "reversed" => Some(CallTarget::Reversed),
         "exit" | "quit" => Some(CallTarget::Exit),
         _ if function_return_tags.contains_key(name) => {
@@ -452,6 +478,7 @@ fn collect_variable_names(unit: &CodeUnit) -> BTreeSet<String> {
                         | "float"
                         | "str"
                         | "list"
+                        | "tuple"
                         | "reversed"
                         | "exit"
                         | "quit"
@@ -596,6 +623,36 @@ fn collect_unit_string_constants(
                 let value = stack.pop().flatten();
                 if let Some(name) = extract_name(instruction) {
                     locals.insert(name, value);
+                }
+            }
+            "BUILD_TUPLE" => {
+                let count = instruction
+                    .arg
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(0);
+                for _ in 0..count {
+                    let _ = stack.pop();
+                }
+                stack.push(None);
+            }
+            "UNPACK_SEQUENCE" => {
+                let count = instruction
+                    .arg
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(0);
+                let _ = stack.pop();
+                for _ in 0..count {
+                    stack.push(None);
+                }
+            }
+            "SWAP" => {
+                let depth = instruction
+                    .arg
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(0);
+                let len = stack.len();
+                if depth >= 2 && depth <= len {
+                    stack.swap(len - 1, len - depth);
                 }
             }
             "POP_TOP" => {
@@ -792,6 +849,9 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "FORMAT_VALUE"
             | "BUILD_STRING"
             | "BUILD_LIST"
+            | "BUILD_TUPLE"
+            | "UNPACK_SEQUENCE"
+            | "SWAP"
             | "BUILD_MAP"
             | "BUILD_CONST_KEY_MAP"
             | "LIST_EXTEND"
