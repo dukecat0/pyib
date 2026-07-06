@@ -320,6 +320,12 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                 }
                 stack.push(Some(TAG_SLICE));
             }
+            "BINARY_SLICE" => {
+                let _ = stack.pop();
+                let _ = stack.pop();
+                let _ = stack.pop();
+                stack.push(Some(TAG_LIST));
+            }
             "BINARY_SUBSCR" => {
                 let index_tag = stack.pop().flatten();
                 let container_tag = stack.pop().flatten();
@@ -831,6 +837,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "LOAD_SMALL_INT"
             | "LOAD_CONST"
             | "BUILD_SLICE"
+            | "BINARY_SLICE"
             | "LOAD_FAST"
             | "LOAD_NAME"
             | "LOAD_GLOBAL"

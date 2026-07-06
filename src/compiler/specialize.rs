@@ -300,6 +300,12 @@ fn transfer_instruction(
             }
             state.stack.push(AbstractType::List);
         }
+        "BINARY_SLICE" => {
+            pop_stack(state);
+            pop_stack(state);
+            pop_stack(state);
+            state.stack.push(AbstractType::List);
+        }
         "BUILD_LIST" | "LIST_EXTEND" => {
             if instruction.opname == "BUILD_LIST" {
                 let count = instruction.arg.unwrap_or(0).max(0) as usize;

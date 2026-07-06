@@ -83,6 +83,7 @@ fn push_value_info<'ctx>(
     unit.known_string_stack.push(value_info.known_string_id);
     unit.known_tag_stack.push(value_info.known_tag);
     unit.none_stack.push(false);
+    unit.known_slice_stack.push(None);
     Ok(())
 }
 
@@ -121,6 +122,7 @@ fn pop_value_info<'ctx>(
     let known_string_id = unit.known_string_stack.pop().flatten();
     let known_tag = unit.known_tag_stack.pop().flatten();
     let _ = unit.none_stack.pop();
+    let _ = unit.known_slice_stack.pop();
     let sp = state
         .builder
         .build_load(state.i32_type, unit.sp_ptr, "sp")

@@ -909,54 +909,47 @@ fn emit_ensure_list_capacity<'ctx>(
     Ok(())
 }
 
-fn emit_list_slice<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-    list: RuntimeValue<'ctx>,
-    slice_marker: RuntimeValue<'ctx>,
-) -> Result<RuntimeValue<'ctx>, String> {
-    let slice_id = state
-        .builder
-        .build_float_to_unsigned_int(slice_marker.value, state.i32_type, "slice_id")
-        .map_err(builder_error)?;
-    let slice_id_u32 = slice_id
-        .get_zero_extended_constant()
-        .and_then(|id| u32::try_from(id).ok());
-    let slots = slice_id_u32
-        .and_then(|id| unit.slice_slots.get(&id).copied())
-        .ok_or_else(|| error_at(instruction, "slice state not found"))?;
+struct SliceOperands<'ctx> {
+    start_val: FloatValue<'ctx>,
+    start_none: IntValue<'ctx>,
+    end_val: FloatValue<'ctx>,
+    end_none: IntValue<'ctx>,
+    step_val: FloatValue<'ctx>,
+    step_none: IntValue<'ctx>,
+}
 
+fn resolve_slice_slots<'ctx>(
+    unit: &UnitState<'ctx>,
+    slice_marker: RuntimeValue<'ctx>,
+    known_slice_id: Option<u32>,
+) -> Option<SliceSlots<'ctx>> {
+    slice_marker
+        .value
+        .get_constant()
+        .map(|(value, _)| value as u32)
+        .or(known_slice_id)
+        .and_then(|id| unit.slice_slots.get(&id).copied())
+}
+
+fn emit_load_slice_operands<'ctx>(
+    state: &CompilerState<'ctx>,
+    slots: SliceSlots<'ctx>,
+) -> Result<SliceOperands<'ctx>, String> {
     let start_val = state
         .builder
         .build_load(state.f64_type, slots.start_val, "slice_start_val")
         .map_err(builder_error)?
         .into_float_value();
-    let start_tag = state
-        .builder
-        .build_load(state.i32_type, slots.start_tag, "slice_start_tag")
-        .map_err(builder_error)?
-        .into_int_value();
     let end_val = state
         .builder
         .build_load(state.f64_type, slots.end_val, "slice_end_val")
         .map_err(builder_error)?
         .into_float_value();
-    let end_tag = state
-        .builder
-        .build_load(state.i32_type, slots.end_tag, "slice_end_tag")
-        .map_err(builder_error)?
-        .into_int_value();
     let step_val = state
         .builder
         .build_load(state.f64_type, slots.step_val, "slice_step_val")
         .map_err(builder_error)?
         .into_float_value();
-    let step_tag = state
-        .builder
-        .build_load(state.i32_type, slots.step_tag, "slice_step_tag")
-        .map_err(builder_error)?
-        .into_int_value();
     let start_none = state
         .builder
         .build_load(state.i32_type, slots.start_none, "slice_start_none")
@@ -972,6 +965,68 @@ fn emit_list_slice<'ctx>(
         .build_load(state.i32_type, slots.step_none, "slice_step_none")
         .map_err(builder_error)?
         .into_int_value();
+    Ok(SliceOperands {
+        start_val,
+        start_none,
+        end_val,
+        end_none,
+        step_val,
+        step_none,
+    })
+}
+
+fn emit_binary_slice<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let end_none = unit.none_stack.last().copied().unwrap_or(false);
+    let end = pop_value_info(state, unit)?;
+    let start_none = unit.none_stack.last().copied().unwrap_or(false);
+    let start = pop_value_info(state, unit)?;
+    let container = pop_value_info(state, unit)?;
+
+    let operands = SliceOperands {
+        start_val: start.runtime.value,
+        start_none: state.i32_type.const_int(start_none as u64, false),
+        end_val: end.runtime.value,
+        end_none: state.i32_type.const_int(end_none as u64, false),
+        step_val: state.f64_type.const_float(1.0),
+        step_none: state.i32_type.const_int(1, false),
+    };
+    let value = emit_list_slice_operands(state, unit, instruction, container.runtime, operands)?;
+    push_value(state, unit, value)
+}
+
+fn emit_list_slice<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    list: RuntimeValue<'ctx>,
+    slice_marker: RuntimeValue<'ctx>,
+    known_slice_id: Option<u32>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let slots = resolve_slice_slots(unit, slice_marker, known_slice_id)
+        .ok_or_else(|| error_at(instruction, "slice state not found"))?;
+    let operands = emit_load_slice_operands(state, slots)?;
+    emit_list_slice_operands(state, unit, instruction, list, operands)
+}
+
+fn emit_list_slice_operands<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    list: RuntimeValue<'ctx>,
+    operands: SliceOperands<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let SliceOperands {
+        start_val,
+        start_none,
+        end_val,
+        end_none,
+        step_val,
+        step_none,
+    } = operands;
 
     let len = emit_list_length(state, unit, list)?;
     let len_f64 = state

@@ -7,8 +7,8 @@ const TAG_STRING: u64 = 4;
 const TAG_LIST: u64 = 5;
 const TAG_DICT: u64 = 6;
 const TAG_TUPLE: u64 = 7;
-const MAX_LISTS: u32 = 16;
-const MAX_DICTS: u32 = 16;
+const MAX_LISTS: u32 = 256;
+const MAX_DICTS: u32 = 256;
 const INITIAL_LIST_CAPACITY: u64 = 8;
 const INITIAL_DICT_CAPACITY: u64 = 8;
 
@@ -100,6 +100,7 @@ struct UnitState<'ctx> {
     slice_slots: HashMap<u32, SliceSlots<'ctx>>,
     next_slice_id: u32,
     none_stack: Vec<bool>,
+    known_slice_stack: Vec<Option<u32>>,
     cleanup_runtime_on_return: bool,
 }
 

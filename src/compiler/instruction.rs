@@ -97,6 +97,7 @@ fn emit_instruction<'ctx>(
             Ok(())
         }
         "BUILD_SLICE" => emit_build_slice(state, unit, instruction),
+        "BINARY_SLICE" => emit_binary_slice(state, unit, instruction),
         "RETURN_CONST" => {
             let ret = const_runtime_value(state, instruction).unwrap_or_else(|_| RuntimeValue {
                 value: state.f64_type.const_float(0.0),
@@ -257,6 +258,9 @@ fn emit_build_slice<'ctx>(
         if let Some(entry) = unit.none_stack.last_mut() {
             *entry = true;
         }
+    }
+    if let Some(entry) = unit.known_slice_stack.last_mut() {
+        *entry = Some(slice_id);
     }
     Ok(())
 }

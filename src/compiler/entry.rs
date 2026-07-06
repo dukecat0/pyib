@@ -26,7 +26,7 @@ fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
                         _ => {}
                     }
                 }
-                "BUILD_SLICE" => uses_list = true,
+                "BUILD_SLICE" | "BINARY_SLICE" => uses_list = true,
                 _ => {}
             }
         }
@@ -419,6 +419,7 @@ fn emit_code_unit<'ctx>(
             slice_slots: HashMap::new(),
             next_slice_id: 0,
             none_stack: Vec::new(),
+            known_slice_stack: Vec::new(),
             cleanup_runtime_on_return: false,
         };
         emit_unit_return(state, &empty_unit, state.f64_type.const_float(0.0))?;
@@ -484,6 +485,7 @@ fn emit_code_unit<'ctx>(
         slice_slots: HashMap::new(),
         next_slice_id: 0,
         none_stack: Vec::new(),
+        known_slice_stack: Vec::new(),
         cleanup_runtime_on_return: false,
     };
 

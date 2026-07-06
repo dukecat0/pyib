@@ -1,10 +1,10 @@
 ; ModuleID = 'pyib'
 source_filename = "pyib"
 
-@pyib_list_value_ptrs = internal unnamed_addr global [16 x ptr] zeroinitializer
-@pyib_list_tag_ptrs = internal unnamed_addr global [16 x ptr] zeroinitializer
-@pyib_list_lengths = internal unnamed_addr global [16 x i32] zeroinitializer
-@pyib_list_capacities = internal unnamed_addr global [16 x i32] zeroinitializer
+@pyib_list_value_ptrs = internal unnamed_addr global [256 x ptr] zeroinitializer
+@pyib_list_tag_ptrs = internal unnamed_addr global [256 x ptr] zeroinitializer
+@pyib_list_lengths = internal unnamed_addr global [256 x i32] zeroinitializer
+@pyib_list_capacities = internal unnamed_addr global [256 x i32] zeroinitializer
 @pyib_next_list_id = internal unnamed_addr global i32 0
 @fmt_print.158 = private unnamed_addr constant [7 x i8] c"%.15g\0A\00", align 1
 
@@ -21,28 +21,28 @@ entry:
   %next_list_id.i = add i32 %list_id.i, 1
   store i32 %next_list_id.i, ptr @pyib_next_list_id, align 4
   %0 = sext i32 %list_id.i to i64
-  %list_length_ptr.i = getelementptr inbounds [16 x i32], ptr @pyib_list_lengths, i64 0, i64 %0
+  %list_length_ptr.i = getelementptr inbounds [256 x i32], ptr @pyib_list_lengths, i64 0, i64 %0
   store i32 0, ptr %list_length_ptr.i, align 4
-  %list_capacity_ptr.i = getelementptr inbounds [16 x i32], ptr @pyib_list_capacities, i64 0, i64 %0
+  %list_capacity_ptr.i = getelementptr inbounds [256 x i32], ptr @pyib_list_capacities, i64 0, i64 %0
   store i32 8, ptr %list_capacity_ptr.i, align 4
   %list_values_alloc.i = tail call ptr @malloc(i32 64)
   %list_tags_alloc.i = tail call ptr @malloc(i32 32)
-  %list_value_base_slot.i = getelementptr inbounds [16 x ptr], ptr @pyib_list_value_ptrs, i64 0, i64 %0
-  %list_tag_base_slot.i = getelementptr inbounds [16 x ptr], ptr @pyib_list_tag_ptrs, i64 0, i64 %0
+  %list_value_base_slot.i = getelementptr inbounds [256 x ptr], ptr @pyib_list_value_ptrs, i64 0, i64 %0
+  %list_tag_base_slot.i = getelementptr inbounds [256 x ptr], ptr @pyib_list_tag_ptrs, i64 0, i64 %0
   store ptr %list_values_alloc.i, ptr %list_value_base_slot.i, align 8
   store ptr %list_tags_alloc.i, ptr %list_tag_base_slot.i, align 8
   %list_id2.i = load i32, ptr @pyib_next_list_id, align 4
   %next_list_id3.i = add i32 %list_id2.i, 1
   store i32 %next_list_id3.i, ptr @pyib_next_list_id, align 4
   %1 = sext i32 %list_id2.i to i64
-  %list_length_ptr4.i = getelementptr inbounds [16 x i32], ptr @pyib_list_lengths, i64 0, i64 %1
+  %list_length_ptr4.i = getelementptr inbounds [256 x i32], ptr @pyib_list_lengths, i64 0, i64 %1
   store i32 0, ptr %list_length_ptr4.i, align 4
-  %list_capacity_ptr5.i = getelementptr inbounds [16 x i32], ptr @pyib_list_capacities, i64 0, i64 %1
+  %list_capacity_ptr5.i = getelementptr inbounds [256 x i32], ptr @pyib_list_capacities, i64 0, i64 %1
   store i32 8, ptr %list_capacity_ptr5.i, align 4
   %list_values_alloc6.i = tail call ptr @malloc(i32 64)
   %list_tags_alloc7.i = tail call ptr @malloc(i32 32)
-  %list_value_base_slot8.i = getelementptr inbounds [16 x ptr], ptr @pyib_list_value_ptrs, i64 0, i64 %1
-  %list_tag_base_slot9.i = getelementptr inbounds [16 x ptr], ptr @pyib_list_tag_ptrs, i64 0, i64 %1
+  %list_value_base_slot8.i = getelementptr inbounds [256 x ptr], ptr @pyib_list_value_ptrs, i64 0, i64 %1
+  %list_tag_base_slot9.i = getelementptr inbounds [256 x ptr], ptr @pyib_list_tag_ptrs, i64 0, i64 %1
   store ptr %list_values_alloc6.i, ptr %list_value_base_slot8.i, align 8
   store ptr %list_tags_alloc7.i, ptr %list_tag_base_slot9.i, align 8
   %list_len.i = load i32, ptr %list_length_ptr4.i, align 4

@@ -395,7 +395,8 @@ fn emit_list_extend<'ctx>(
         ));
     }
     let source = pop_value_info(state, unit)?;
-    let target = pop_value(state, unit)?;
+    let target_info = pop_value_info(state, unit)?;
+    let target = target_info.runtime;
     if known_or_const_tag(source, TAG_LIST) || known_or_const_tag(source, TAG_TUPLE) {
         let length = emit_list_length(state, unit, source.runtime)?;
         let index_ptr = state
@@ -421,7 +422,7 @@ fn emit_list_extend<'ctx>(
             "LIST_EXTEND source is not a supported list value",
         ));
     }
-    push_value(state, unit, target)
+    push_value_info(state, unit, target_info)
 }
 
 fn emit_binary_subscr<'ctx>(
@@ -429,11 +430,20 @@ fn emit_binary_subscr<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
 ) -> Result<(), String> {
-    let index = pop_value(state, unit)?;
+    let known_slice_id = unit.known_slice_stack.last().copied().flatten();
+    let index_info = pop_value_info(state, unit)?;
+    let index = index_info.runtime;
     let container = pop_value_info(state, unit)?;
 
-    if index.tag.get_zero_extended_constant() == Some(TAG_SLICE) {
-        let slice_value = emit_list_slice(state, unit, instruction, container.runtime, index)?;
+    if known_or_const_tag(index_info, TAG_SLICE) {
+        let slice_value = emit_list_slice(
+            state,
+            unit,
+            instruction,
+            container.runtime,
+            index,
+            known_slice_id,
+        )?;
         return push_value(state, unit, slice_value);
     }
 
@@ -493,19 +503,35 @@ fn emit_binary_subscr<'ctx>(
                 .map_err(builder_error)?;
 
             state.builder.position_at_end(slice_bb);
-            let slice_value = emit_list_slice(state, unit, instruction, container.runtime, index)?;
-            state
-                .builder
-                .build_store(value_ptr, slice_value.value)
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(tag_ptr, slice_value.tag)
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_unconditional_branch(after_bb)
-                .map_err(builder_error)?;
+            if let Some(slots) = resolve_slice_slots(unit, index, known_slice_id) {
+                let operands = emit_load_slice_operands(state, slots)?;
+                let slice_value =
+                    emit_list_slice_operands(state, unit, instruction, container.runtime, operands)?;
+                state
+                    .builder
+                    .build_store(value_ptr, slice_value.value)
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_store(tag_ptr, slice_value.tag)
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_unconditional_branch(after_bb)
+                    .map_err(builder_error)?;
+            } else {
+                // No compile-time slice state exists for this value, so a slice
+                // tag can never reach this branch at runtime.
+                state
+                    .builder
+                    .build_call(
+                        state.exit_fn,
+                        &[state.i32_type.const_int(1, false).into()],
+                        "unsupported_dynamic_slice",
+                    )
+                    .map_err(builder_error)?;
+                state.builder.build_unreachable().map_err(builder_error)?;
+            }
 
             state.builder.position_at_end(index_bb);
 
@@ -622,11 +648,12 @@ fn emit_store_subscr<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
 ) -> Result<(), String> {
-    let value = pop_value(state, unit)?;
-    let index = pop_value(state, unit)?;
+    let index_info = pop_value_info(state, unit)?;
+    let index = index_info.runtime;
     let container = pop_value_info(state, unit)?;
+    let value = pop_value(state, unit)?;
 
-    if index.tag.get_zero_extended_constant() == Some(TAG_SLICE) {
+    if known_or_const_tag(index_info, TAG_SLICE) {
         return Err(error_at(
             instruction,
             "slice assignment is not yet supported",
