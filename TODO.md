@@ -1,21 +1,75 @@
-1. Dictionaries
-     Add dict literals, key lookup, assignment, printing, and len(dict). This is the biggest everyday Python gap after lists.
+# TODO
 
-  2. Runtime errors
-     Add proper checks/messages for list index out of range, pop from empty list, divide by zero, unsupported min([]), and missing list.index.
+Roadmap for further development, roughly in priority order.
 
-  3. Real string runtime
-     Current strings are mostly constants. Dynamic str(), concatenation, list string elements, and formatted values would be much better with heap-backed
-     strings.
+Done from the previous list: dictionaries (literals, lookup, assignment,
+printing, `len`), tagged function returns, list slicing, and tuples
+(literals, unpacking, `a, b = b, a` swap, `tuple()`/`list()` conversion,
+iteration, printing).
 
-  4. Function return tags
-     Functions currently return only the numeric value cleanly. To return lists, strings, or bools reliably, functions need to return both value and tag.
+## Correctness first (small, high-value)
 
-  5. More list features
-     Slicing, insert, remove, clear, extend, len(reversed(...)), negative indexes.
+- [x] **Dynamic list/dict allocation.** The id tables now live on the heap and
+  double via `realloc` whenever `next_list_id`/`next_dict_id` reaches the table
+  capacity (starting at 256), so unbounded allocation no longer corrupts
+  memory. Covered by `tests/table_growth.py`. Ids are still never reused, so a
+  long-running loop leaks per-object buffers; a free-list needs liveness
+  tracking that the runtime doesn't have yet.
+- [ ] **Negative indexing.** `a[-1]` goes through `float_to_i32` (unsigned
+  conversion) in `emit_list_load_index` and reads garbage. Slices handle
+  negative bounds; plain subscripts don't.
+- [ ] **Runtime error messages.** Type guards and unsupported paths call
+  `exit(1)` with no output. Print a one-line diagnostic ("TypeError at offset
+  N") before exiting, and add checks for index out of range, pop from empty
+  list, divide by zero, and `min`/`max` of an empty sequence.
+- [ ] **Multi-arg `print`.** `print(a, b)` prints each value on its own line;
+  CPython separates with spaces on one line. Also, nested containers print
+  elements with `%.15g` only, so `[[1, 2]]`, and strings or bools inside lists,
+  render incorrectly.
+- [ ] **Audit `known_tag_locals` across control flow.** The compile-time tag map
+  persists linearly across basic blocks, so a variable assigned different types
+  on two branches can be miscompiled after the merge point. The specializer
+  already computes per-block states; the emitter should consume those instead.
 
-  6. Keyword/default arguments
-     Useful for more realistic Python functions and builtins.
+## Language features (by likely impact)
 
-  7. Tuples
-     Similar to immutable lists, and CPython bytecode uses tuple constants often.
+- [ ] **Runtime strings.** The string table only handles compile-time constants;
+  `str(n)`, runtime concatenation, and f-strings with computed values silently
+  produce wrong results rather than erroring. Most user-visible gap. Needs
+  heap-backed strings.
+- [ ] **`range(start, stop[, step])`.** `range` accepts exactly one argument
+  today.
+- [ ] **Comprehensions.** List comps need `LIST_APPEND` (dict comps `MAP_ADD`);
+  mostly reuses existing machinery.
+- [ ] **`in` operator** (`CONTAINS_OP`) for lists, tuples, and dicts.
+- [ ] **Dict improvements.** Iteration (`for k in d`),
+  `.keys()`/`.values()`/`.items()`/`.get()`, and replacing the linear-scan
+  lookup with hashing once dicts grow.
+- [ ] **More list methods.** `insert`, `remove`, `clear`, `extend`,
+  `pop(index)`.
+- [ ] **`and`/`or`/`not`, chained comparisons, `COPY` opcode.** Cheap wins for
+  expression coverage.
+- [ ] **Slice assignment** (`STORE_SLICE`), and tuple slices keeping
+  `TAG_TUPLE` instead of decaying to lists.
+- [ ] **Keyword and default arguments** for user functions and builtins.
+- [ ] Longer-term: exceptions (`try`/`except`), classes, generators,
+  star-unpacking (`UNPACK_EX`).
+
+## Toolchain & infra
+
+- [ ] **Pin the Python bytecode version.** `python_bridge` takes the first
+  interpreter on PATH; on Windows `python` is 3.14 while the compiler targets
+  3.12 opcodes. Probe `sys.version_info` and reject/warn on mismatch, or add
+  the 3.13/3.14 opcode variants (`POP_ITER`, `LOAD_FAST_BORROW`,
+  `BINARY_OP []`, ...).
+- [ ] **CI.** A GitHub Actions job (Linux, LLVM 18, Python 3.12) running
+  `tests/run_compare.py` would have caught the `STORE_SUBSCR` operand-order bug
+  and the 3.12 `BINARY_SLICE` regression.
+- [ ] **Fix or document the Windows build.** `llvm-sys` fails under MSVC when a
+  global msys64 `CFLAGS` leaks in; the build is WSL-only in practice.
+- [ ] **Convert `include!` files to real modules** with unit tests for the
+  analysis passes (`infer_unit_return_tag` and the specializer are pure
+  functions — easy to test without LLVM).
+- [ ] **Differential fuzzing.** Generate small random programs in the supported
+  subset and diff against CPython; `tests/run_compare.py` is already most of
+  the harness.

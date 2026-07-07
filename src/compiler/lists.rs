@@ -15,6 +15,15 @@ fn allocate_list<'ctx>(
         .builder
         .build_store(unit.next_list_id_ptr, next)
         .map_err(builder_error)?;
+    emit_grow_id_table(
+        state,
+        id,
+        unit.list_table_capacity_ptr,
+        &[unit.list_value_ptrs_ptr, unit.list_tag_ptrs_ptr],
+        &[unit.list_lengths_ptr, unit.list_capacities_ptr],
+        INITIAL_LIST_TABLE_CAPACITY,
+        "list",
+    )?;
     let len_ptr = emit_list_length_ptr(state, unit, id)?;
     state
         .builder
@@ -111,7 +120,52 @@ fn emit_free_lists<'ctx>(
             .build_call(state.free_fn, &[tag_ptr.into()], "free_list_tags")
             .map_err(builder_error)?;
         Ok(())
-    })
+    })?;
+    emit_free_id_tables(
+        state,
+        unit.list_table_capacity_ptr,
+        unit.next_list_id_ptr,
+        &[
+            unit.list_value_ptrs_ptr,
+            unit.list_tag_ptrs_ptr,
+            unit.list_lengths_ptr,
+            unit.list_capacities_ptr,
+        ],
+        "list",
+    )
+}
+
+fn emit_free_id_tables<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    table_capacity_ptr: PointerValue<'ctx>,
+    next_id_ptr: PointerValue<'ctx>,
+    tables: &[PointerValue<'ctx>],
+    label: &str,
+) -> Result<(), String> {
+    for table_ptr in tables {
+        let base = state
+            .builder
+            .build_load(state.ptr_type, *table_ptr, &format!("{label}_table_free"))
+            .map_err(builder_error)?
+            .into_pointer_value();
+        state
+            .builder
+            .build_call(state.free_fn, &[base.into()], "free_id_table")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(*table_ptr, state.ptr_type.const_null())
+            .map_err(builder_error)?;
+    }
+    state
+        .builder
+        .build_store(table_capacity_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(next_id_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    Ok(())
 }
 
 fn emit_list_copy<'ctx>(
@@ -657,23 +711,38 @@ fn emit_list_store_index<'ctx>(
     Ok(())
 }
 
+fn emit_id_table_slot<'ctx>(
+    state: &CompilerState<'ctx>,
+    table_ptr: PointerValue<'ctx>,
+    element_type: BasicTypeEnum<'ctx>,
+    id: IntValue<'ctx>,
+    name: &str,
+) -> Result<PointerValue<'ctx>, String> {
+    let base = state
+        .builder
+        .build_load(state.ptr_type, table_ptr, &format!("{name}_base"))
+        .map_err(builder_error)?
+        .into_pointer_value();
+    unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(element_type, base, &[id], name)
+            .map_err(builder_error)
+    }
+}
+
 fn emit_list_length_ptr<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
-    let zero = state.i32_type.const_zero();
-    unsafe {
-        state
-            .builder
-            .build_in_bounds_gep(
-                state.list_lengths_type,
-                unit.list_lengths_ptr,
-                &[zero, id],
-                "list_length_ptr",
-            )
-            .map_err(builder_error)
-    }
+    emit_id_table_slot(
+        state,
+        unit.list_lengths_ptr,
+        state.i32_type.into(),
+        id,
+        "list_length_ptr",
+    )
 }
 
 fn emit_list_capacity_ptr<'ctx>(
@@ -681,18 +750,13 @@ fn emit_list_capacity_ptr<'ctx>(
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
-    let zero = state.i32_type.const_zero();
-    unsafe {
-        state
-            .builder
-            .build_in_bounds_gep(
-                state.list_lengths_type,
-                unit.list_capacities_ptr,
-                &[zero, id],
-                "list_capacity_ptr",
-            )
-            .map_err(builder_error)
-    }
+    emit_id_table_slot(
+        state,
+        unit.list_capacities_ptr,
+        state.i32_type.into(),
+        id,
+        "list_capacity_ptr",
+    )
 }
 
 fn emit_list_value_base_slot<'ctx>(
@@ -700,18 +764,13 @@ fn emit_list_value_base_slot<'ctx>(
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
-    let zero = state.i32_type.const_zero();
-    unsafe {
-        state
-            .builder
-            .build_in_bounds_gep(
-                state.list_ptrs_type,
-                unit.list_value_ptrs_ptr,
-                &[zero, id],
-                "list_value_base_slot",
-            )
-            .map_err(builder_error)
-    }
+    emit_id_table_slot(
+        state,
+        unit.list_value_ptrs_ptr,
+        state.ptr_type.into(),
+        id,
+        "list_value_base_slot",
+    )
 }
 
 fn emit_list_tag_base_slot<'ctx>(
@@ -719,18 +778,13 @@ fn emit_list_tag_base_slot<'ctx>(
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
-    let zero = state.i32_type.const_zero();
-    unsafe {
-        state
-            .builder
-            .build_in_bounds_gep(
-                state.list_ptrs_type,
-                unit.list_tag_ptrs_ptr,
-                &[zero, id],
-                "list_tag_base_slot",
-            )
-            .map_err(builder_error)
-    }
+    emit_id_table_slot(
+        state,
+        unit.list_tag_ptrs_ptr,
+        state.ptr_type.into(),
+        id,
+        "list_tag_base_slot",
+    )
 }
 
 fn emit_list_value_base<'ctx>(
@@ -1377,4 +1431,124 @@ fn emit_realloc<'ctx>(
         .basic()
         .ok_or_else(|| "realloc returned void".to_owned())?
         .into_pointer_value())
+}
+
+// The id tables start out null with capacity 0; realloc(null, n) behaves as
+// malloc, so the first allocation also takes this path. Freshly grown slots
+// need no zeroing because allocate_list/allocate_dict initialize every field
+// of a new id before it is read.
+fn emit_grow_id_table<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    id: IntValue<'ctx>,
+    table_capacity_ptr: PointerValue<'ctx>,
+    ptr_tables: &[PointerValue<'ctx>],
+    i32_tables: &[PointerValue<'ctx>],
+    initial_capacity: u64,
+    label: &str,
+) -> Result<(), String> {
+    let capacity = state
+        .builder
+        .build_load(
+            state.i32_type,
+            table_capacity_ptr,
+            &format!("{label}_table_capacity"),
+        )
+        .map_err(builder_error)?
+        .into_int_value();
+    let needs_growth = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::UGE,
+            id,
+            capacity,
+            &format!("{label}_table_needs_growth"),
+        )
+        .map_err(builder_error)?;
+    let current_block = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| format!("missing current block while growing {label} table"))?;
+    let function = current_block
+        .get_parent()
+        .ok_or_else(|| format!("missing current function while growing {label} table"))?;
+    let grow_bb = state
+        .context
+        .append_basic_block(function, &format!("{label}_table_grow"));
+    let after_bb = state
+        .context
+        .append_basic_block(function, &format!("{label}_table_grow_after"));
+    state
+        .builder
+        .build_conditional_branch(needs_growth, grow_bb, after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(grow_bb);
+    let is_empty = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            capacity,
+            state.i32_type.const_zero(),
+            &format!("{label}_table_is_empty"),
+        )
+        .map_err(builder_error)?;
+    let doubled = state
+        .builder
+        .build_int_mul(
+            capacity,
+            state.i32_type.const_int(2, false),
+            &format!("{label}_table_doubled"),
+        )
+        .map_err(builder_error)?;
+    let new_capacity = state
+        .builder
+        .build_select(
+            is_empty,
+            state.i32_type.const_int(initial_capacity, false),
+            doubled,
+            &format!("{label}_table_new_capacity"),
+        )
+        .map_err(builder_error)?
+        .into_int_value();
+    let ptr_bytes = state
+        .builder
+        .build_int_mul(
+            new_capacity,
+            state.i32_type.const_int(8, false),
+            &format!("{label}_table_ptr_bytes"),
+        )
+        .map_err(builder_error)?;
+    let i32_bytes = state
+        .builder
+        .build_int_mul(
+            new_capacity,
+            state.i32_type.const_int(4, false),
+            &format!("{label}_table_i32_bytes"),
+        )
+        .map_err(builder_error)?;
+    for (tables, bytes) in [(ptr_tables, ptr_bytes), (i32_tables, i32_bytes)] {
+        for table_ptr in tables {
+            let old = state
+                .builder
+                .build_load(state.ptr_type, *table_ptr, &format!("{label}_table_old"))
+                .map_err(builder_error)?
+                .into_pointer_value();
+            let new = emit_realloc(state, old, bytes, &format!("{label}_table_new"))?;
+            state
+                .builder
+                .build_store(*table_ptr, new)
+                .map_err(builder_error)?;
+        }
+    }
+    state
+        .builder
+        .build_store(table_capacity_ptr, new_capacity)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(after_bb);
+    Ok(())
 }

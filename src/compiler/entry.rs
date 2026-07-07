@@ -54,10 +54,6 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     let ptr_type = context.ptr_type(AddressSpace::default());
     let stack_type = f64_type.array_type(STACK_DEPTH);
     let tag_stack_type = i32_type.array_type(STACK_DEPTH);
-    let list_ptrs_type = ptr_type.array_type(MAX_LISTS);
-    let list_lengths_type = i32_type.array_type(MAX_LISTS);
-    let dict_ptrs_type = ptr_type.array_type(MAX_DICTS);
-    let dict_lengths_type = i32_type.array_type(MAX_DICTS);
 
     let (
         list_value_ptrs_ptr,
@@ -65,13 +61,15 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         list_lengths_ptr,
         list_capacities_ptr,
         next_list_id_ptr,
+        list_table_capacity_ptr,
     );
     if uses_list {
-        list_value_ptrs_ptr = internal_global!(&module, list_ptrs_type, "pyib_list_value_ptrs");
-        list_tag_ptrs_ptr = internal_global!(&module, list_ptrs_type, "pyib_list_tag_ptrs");
-        list_lengths_ptr = internal_global!(&module, list_lengths_type, "pyib_list_lengths");
-        list_capacities_ptr = internal_global!(&module, list_lengths_type, "pyib_list_capacities");
+        list_value_ptrs_ptr = internal_global!(&module, ptr_type, "pyib_list_value_ptrs");
+        list_tag_ptrs_ptr = internal_global!(&module, ptr_type, "pyib_list_tag_ptrs");
+        list_lengths_ptr = internal_global!(&module, ptr_type, "pyib_list_lengths");
+        list_capacities_ptr = internal_global!(&module, ptr_type, "pyib_list_capacities");
         next_list_id_ptr = internal_global!(&module, i32_type, "pyib_next_list_id");
+        list_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_list_table_capacity");
     } else {
         let dummy = internal_global!(&module, ptr_type, "_");
         list_value_ptrs_ptr = dummy;
@@ -79,6 +77,7 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         list_lengths_ptr = dummy;
         list_capacities_ptr = dummy;
         next_list_id_ptr = dummy;
+        list_table_capacity_ptr = dummy;
     }
 
     let (
@@ -89,15 +88,17 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         dict_lengths_ptr,
         dict_capacities_ptr,
         next_dict_id_ptr,
+        dict_table_capacity_ptr,
     );
     if uses_dict {
-        dict_key_values_ptr = internal_global!(&module, dict_ptrs_type, "pyib_dict_key_values");
-        dict_key_tags_ptr = internal_global!(&module, dict_ptrs_type, "pyib_dict_key_tags");
-        dict_values_ptr = internal_global!(&module, dict_ptrs_type, "pyib_dict_values");
-        dict_value_tags_ptr = internal_global!(&module, dict_ptrs_type, "pyib_dict_value_tags");
-        dict_lengths_ptr = internal_global!(&module, dict_lengths_type, "pyib_dict_lengths");
-        dict_capacities_ptr = internal_global!(&module, dict_lengths_type, "pyib_dict_capacities");
+        dict_key_values_ptr = internal_global!(&module, ptr_type, "pyib_dict_key_values");
+        dict_key_tags_ptr = internal_global!(&module, ptr_type, "pyib_dict_key_tags");
+        dict_values_ptr = internal_global!(&module, ptr_type, "pyib_dict_values");
+        dict_value_tags_ptr = internal_global!(&module, ptr_type, "pyib_dict_value_tags");
+        dict_lengths_ptr = internal_global!(&module, ptr_type, "pyib_dict_lengths");
+        dict_capacities_ptr = internal_global!(&module, ptr_type, "pyib_dict_capacities");
         next_dict_id_ptr = internal_global!(&module, i32_type, "pyib_next_dict_id");
+        dict_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_dict_table_capacity");
     } else {
         let dummy = internal_global!(&module, ptr_type, "_");
         dict_key_values_ptr = dummy;
@@ -107,6 +108,7 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         dict_lengths_ptr = dummy;
         dict_capacities_ptr = dummy;
         next_dict_id_ptr = dummy;
+        dict_table_capacity_ptr = dummy;
     }
 
     let floor_fn = module.add_function(
@@ -175,15 +177,12 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         stack_type,
         tag_stack_type,
         ptr_type,
-        list_ptrs_type,
-        list_lengths_type,
-        dict_ptrs_type,
-        dict_lengths_type,
         list_value_ptrs_ptr,
         list_tag_ptrs_ptr,
         list_lengths_ptr,
         list_capacities_ptr,
         next_list_id_ptr,
+        list_table_capacity_ptr,
         dict_key_values_ptr,
         dict_key_tags_ptr,
         dict_values_ptr,
@@ -191,6 +190,7 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         dict_lengths_ptr,
         dict_capacities_ptr,
         next_dict_id_ptr,
+        dict_table_capacity_ptr,
         floor_fn,
         printf_fn,
         malloc_fn,
@@ -298,6 +298,7 @@ fn emit_code_unit<'ctx>(
     let list_lengths_ptr = state.list_lengths_ptr;
     let list_capacities_ptr = state.list_capacities_ptr;
     let next_list_id_ptr = state.next_list_id_ptr;
+    let list_table_capacity_ptr = state.list_table_capacity_ptr;
     let dict_key_values_ptr = state.dict_key_values_ptr;
     let dict_key_tags_ptr = state.dict_key_tags_ptr;
     let dict_values_ptr = state.dict_values_ptr;
@@ -305,6 +306,7 @@ fn emit_code_unit<'ctx>(
     let dict_lengths_ptr = state.dict_lengths_ptr;
     let dict_capacities_ptr = state.dict_capacities_ptr;
     let next_dict_id_ptr = state.next_dict_id_ptr;
+    let dict_table_capacity_ptr = state.dict_table_capacity_ptr;
     state
         .builder
         .build_store(sp_ptr, state.i32_type.const_zero())
@@ -399,6 +401,7 @@ fn emit_code_unit<'ctx>(
             list_lengths_ptr,
             list_capacities_ptr,
             next_list_id_ptr,
+            list_table_capacity_ptr,
             dict_key_values_ptr,
             dict_key_tags_ptr,
             dict_values_ptr,
@@ -406,6 +409,7 @@ fn emit_code_unit<'ctx>(
             dict_lengths_ptr,
             dict_capacities_ptr,
             next_dict_id_ptr,
+            dict_table_capacity_ptr,
             known_string_locals: HashMap::new(),
             known_tag_locals: HashMap::new(),
             call_targets: Vec::new(),
@@ -465,6 +469,7 @@ fn emit_code_unit<'ctx>(
         list_lengths_ptr,
         list_capacities_ptr,
         next_list_id_ptr,
+        list_table_capacity_ptr,
         dict_key_values_ptr,
         dict_key_tags_ptr,
         dict_values_ptr,
@@ -472,6 +477,7 @@ fn emit_code_unit<'ctx>(
         dict_lengths_ptr,
         dict_capacities_ptr,
         next_dict_id_ptr,
+        dict_table_capacity_ptr,
         known_string_locals: HashMap::new(),
         known_tag_locals: HashMap::new(),
         call_targets: Vec::new(),

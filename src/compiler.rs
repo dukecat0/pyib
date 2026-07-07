@@ -5,7 +5,7 @@ use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
 use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine};
-use inkwell::types::{ArrayType, FloatType, IntType, PointerType};
+use inkwell::types::{ArrayType, BasicTypeEnum, FloatType, IntType, PointerType};
 use inkwell::values::{FloatValue, FunctionValue, IntValue, PointerValue};
 use inkwell::{AddressSpace, FloatPredicate, OptimizationLevel};
 use serde_json::Value as JsonValue;

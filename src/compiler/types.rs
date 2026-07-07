@@ -7,8 +7,8 @@ const TAG_STRING: u64 = 4;
 const TAG_LIST: u64 = 5;
 const TAG_DICT: u64 = 6;
 const TAG_TUPLE: u64 = 7;
-const MAX_LISTS: u32 = 256;
-const MAX_DICTS: u32 = 256;
+const INITIAL_LIST_TABLE_CAPACITY: u64 = 256;
+const INITIAL_DICT_TABLE_CAPACITY: u64 = 256;
 const INITIAL_LIST_CAPACITY: u64 = 8;
 const INITIAL_DICT_CAPACITY: u64 = 8;
 
@@ -29,15 +29,12 @@ struct CompilerState<'ctx> {
     stack_type: ArrayType<'ctx>,
     tag_stack_type: ArrayType<'ctx>,
     ptr_type: PointerType<'ctx>,
-    list_ptrs_type: ArrayType<'ctx>,
-    list_lengths_type: ArrayType<'ctx>,
-    dict_ptrs_type: ArrayType<'ctx>,
-    dict_lengths_type: ArrayType<'ctx>,
     list_value_ptrs_ptr: PointerValue<'ctx>,
     list_tag_ptrs_ptr: PointerValue<'ctx>,
     list_lengths_ptr: PointerValue<'ctx>,
     list_capacities_ptr: PointerValue<'ctx>,
     next_list_id_ptr: PointerValue<'ctx>,
+    list_table_capacity_ptr: PointerValue<'ctx>,
     dict_key_values_ptr: PointerValue<'ctx>,
     dict_key_tags_ptr: PointerValue<'ctx>,
     dict_values_ptr: PointerValue<'ctx>,
@@ -45,6 +42,7 @@ struct CompilerState<'ctx> {
     dict_lengths_ptr: PointerValue<'ctx>,
     dict_capacities_ptr: PointerValue<'ctx>,
     next_dict_id_ptr: PointerValue<'ctx>,
+    dict_table_capacity_ptr: PointerValue<'ctx>,
     floor_fn: FunctionValue<'ctx>,
     printf_fn: FunctionValue<'ctx>,
     malloc_fn: FunctionValue<'ctx>,
@@ -80,6 +78,7 @@ struct UnitState<'ctx> {
     list_lengths_ptr: PointerValue<'ctx>,
     list_capacities_ptr: PointerValue<'ctx>,
     next_list_id_ptr: PointerValue<'ctx>,
+    list_table_capacity_ptr: PointerValue<'ctx>,
     dict_key_values_ptr: PointerValue<'ctx>,
     dict_key_tags_ptr: PointerValue<'ctx>,
     dict_values_ptr: PointerValue<'ctx>,
@@ -87,6 +86,7 @@ struct UnitState<'ctx> {
     dict_lengths_ptr: PointerValue<'ctx>,
     dict_capacities_ptr: PointerValue<'ctx>,
     next_dict_id_ptr: PointerValue<'ctx>,
+    dict_table_capacity_ptr: PointerValue<'ctx>,
     known_string_locals: HashMap<String, usize>,
     known_tag_locals: HashMap<String, u64>,
     call_targets: Vec<CallTarget>,

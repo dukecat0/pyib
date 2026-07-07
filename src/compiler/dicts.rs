@@ -83,6 +83,20 @@ fn allocate_dict<'ctx>(
         .builder
         .build_store(unit.next_dict_id_ptr, next)
         .map_err(builder_error)?;
+    emit_grow_id_table(
+        state,
+        id,
+        unit.dict_table_capacity_ptr,
+        &[
+            unit.dict_key_values_ptr,
+            unit.dict_key_tags_ptr,
+            unit.dict_values_ptr,
+            unit.dict_value_tags_ptr,
+        ],
+        &[unit.dict_lengths_ptr, unit.dict_capacities_ptr],
+        INITIAL_DICT_TABLE_CAPACITY,
+        "dict",
+    )?;
     let len_ptr = emit_dict_length_ptr(state, unit, id)?;
     state
         .builder
@@ -347,7 +361,21 @@ fn emit_free_dicts<'ctx>(
                 .map_err(builder_error)?;
         }
         Ok(())
-    })
+    })?;
+    emit_free_id_tables(
+        state,
+        unit.dict_table_capacity_ptr,
+        unit.next_dict_id_ptr,
+        &[
+            unit.dict_key_values_ptr,
+            unit.dict_key_tags_ptr,
+            unit.dict_values_ptr,
+            unit.dict_value_tags_ptr,
+            unit.dict_lengths_ptr,
+            unit.dict_capacities_ptr,
+        ],
+        "dict",
+    )
 }
 
 fn emit_ensure_dict_capacity<'ctx>(
@@ -444,13 +472,7 @@ fn emit_dict_i32_slot<'ctx>(
     id: IntValue<'ctx>,
     name: &str,
 ) -> Result<PointerValue<'ctx>, String> {
-    let zero = state.i32_type.const_zero();
-    unsafe {
-        state
-            .builder
-            .build_in_bounds_gep(state.dict_lengths_type, base, &[zero, id], name)
-            .map_err(builder_error)
-    }
+    emit_id_table_slot(state, base, state.i32_type.into(), id, name)
 }
 
 fn emit_dict_key_values_slot<'ctx>(
@@ -491,13 +513,7 @@ fn emit_dict_ptr_slot<'ctx>(
     id: IntValue<'ctx>,
     name: &str,
 ) -> Result<PointerValue<'ctx>, String> {
-    let zero = state.i32_type.const_zero();
-    unsafe {
-        state
-            .builder
-            .build_in_bounds_gep(state.dict_ptrs_type, base, &[zero, id], name)
-            .map_err(builder_error)
-    }
+    emit_id_table_slot(state, base, state.ptr_type.into(), id, name)
 }
 
 fn emit_dict_key_values_base<'ctx>(

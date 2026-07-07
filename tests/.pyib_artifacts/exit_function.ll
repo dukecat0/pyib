@@ -8,7 +8,7 @@ declare void @exit(i32) local_unnamed_addr
 ; Function Attrs: noreturn
 define noundef i32 @main() local_unnamed_addr #0 {
 entry:
-  %puts50.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.8)
+  %puts53.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.8)
   tail call void @exit(i32 0)
   unreachable
 }
