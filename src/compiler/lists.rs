@@ -589,7 +589,7 @@ fn emit_list_remove<'ctx>(
         .builder
         .build_store(shift_i_ptr, shift_start)
         .map_err(builder_error)?;
-    emit_counted_loop(state, "remove_shift", shift_i_ptr, next_len, |state| {
+    emit_counted_loop(state, "remove_shift", shift_i_ptr, len, |state| {
         let i = state
             .builder
             .build_load(state.i32_type, shift_i_ptr, "remove_shift_index")
