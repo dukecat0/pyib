@@ -57,7 +57,16 @@ iteration, printing).
   today.
 - [ ] **Comprehensions.** List comps need `LIST_APPEND` (dict comps `MAP_ADD`);
   mostly reuses existing machinery.
-- [ ] **`in` operator** (`CONTAINS_OP`) for lists, tuples, and dicts.
+- [x] **`in` operator** (`CONTAINS_OP`) for lists, tuples, and dicts. `x in c`
+  and `x not in c` lower to `emit_contains_op` (`src/compiler/ops.rs`). Lists and
+  tuples reuse the linear `emit_list_count_value` scan (membership is `count != 0`)
+  and dicts reuse `emit_dict_find_index` over the keys, so equality follows the
+  same tag+value rules as `==`/`count`/`index` (content-based string `==` is still
+  unsupported, so string-element membership matches only when ids coincide). The
+  container tag is resolved at compile time when known, with a runtime tag
+  dispatch (dict vs. list/tuple) mirroring `emit_binary_subscr` when it isn't.
+  Covered by `tests/in_operator.py`. Limitation: substring membership
+  (`'a' in 'abc'`) is not implemented.
 - [ ] **Dict improvements.** Iteration (`for k in d`),
   `.keys()`/`.values()`/`.items()`/`.get()`, and replacing the linear-scan
   lookup with hashing once dicts grow.

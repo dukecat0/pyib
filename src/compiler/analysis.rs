@@ -231,7 +231,7 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                 let _ = stack.pop();
                 stack.push(Some(TAG_NUMBER));
             }
-            "COMPARE_OP" => {
+            "COMPARE_OP" | "CONTAINS_OP" => {
                 let _ = stack.pop();
                 let _ = stack.pop();
                 stack.push(Some(TAG_BOOL));
@@ -888,6 +888,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "BINARY_FLOOR_DIVIDE"
             | "BINARY_MODULO"
             | "COMPARE_OP"
+            | "CONTAINS_OP"
             | "FORMAT_VALUE"
             | "BUILD_STRING"
             | "BUILD_LIST"

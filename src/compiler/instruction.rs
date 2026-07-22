@@ -49,6 +49,7 @@ fn emit_instruction<'ctx>(
         "BINARY_FLOOR_DIVIDE" => emit_binary_op_checked(state, unit, instruction, "//".to_owned()),
         "BINARY_MODULO" => emit_binary_op_checked(state, unit, instruction, "%".to_owned()),
         "COMPARE_OP" => emit_compare_op(state, unit, instruction.argrepr.as_str()),
+        "CONTAINS_OP" => emit_contains_op(state, unit, instruction),
         "FORMAT_VALUE" => emit_format_value(state, unit, instruction),
         "BUILD_STRING" => emit_build_string(state, unit, instruction),
         "BUILD_LIST" => emit_build_sequence(state, unit, instruction, TAG_LIST),

@@ -180,6 +180,196 @@ fn emit_compare_op<'ctx>(
     push_bool(state, unit, out)
 }
 
+fn emit_contains_op<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    // CONTAINS_OP arg is 0 for `in` and 1 for `not in`.
+    let negate = instruction.arg == Some(1);
+    // Stack layout is [needle, container] with the container on top.
+    let container = pop_value_info(state, unit)?;
+    let needle = pop_value(state, unit)?;
+
+    let membership = match container
+        .known_tag
+        .or_else(|| container.runtime.tag.get_zero_extended_constant())
+    {
+        Some(TAG_DICT) => {
+            if !state.uses_dict {
+                return Err(error_at(instruction, "'in' on non-dict value"));
+            }
+            emit_dict_contains(state, unit, container.runtime, needle)?
+        }
+        Some(TAG_LIST) | Some(TAG_TUPLE) => {
+            if !state.uses_list {
+                return Err(error_at(instruction, "'in' on non-sequence value"));
+            }
+            emit_sequence_contains(state, unit, container.runtime, needle)?
+        }
+        Some(other) => {
+            return Err(error_at(
+                instruction,
+                format!("'in' is only supported for lists, tuples, and dicts (tag {other})"),
+            ));
+        }
+        None => emit_contains_dynamic(state, unit, instruction, container.runtime, needle)?,
+    };
+
+    let result_bit = if negate {
+        state
+            .builder
+            .build_not(membership, "not_in")
+            .map_err(builder_error)?
+    } else {
+        membership
+    };
+    let result = state
+        .builder
+        .build_unsigned_int_to_float(result_bit, state.f64_type, "contains_f64")
+        .map_err(builder_error)?;
+    push_bool(state, unit, result)
+}
+
+/// Membership test for lists and tuples. Returns an `i1` that is set when the
+/// needle equals at least one element of the sequence.
+fn emit_sequence_contains<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    sequence: RuntimeValue<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let count = emit_list_count_value(state, unit, sequence, needle)?;
+    state
+        .builder
+        .build_float_compare(
+            FloatPredicate::ONE,
+            count,
+            state.f64_type.const_float(0.0),
+            "seq_contains",
+        )
+        .map_err(builder_error)
+}
+
+/// Membership test for dicts (key lookup). Returns an `i1` that is set when the
+/// needle matches a key in the dict.
+fn emit_dict_contains<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    dict: RuntimeValue<'ctx>,
+    key: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let id = float_to_i32(state, dict.value, "dict_contains_id")?;
+    let len = emit_dict_length(state, unit, dict)?;
+    let found = emit_dict_find_index(state, unit, id, len, key)?;
+    state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            found,
+            state.i32_type.const_int(u32::MAX as u64, false),
+            "dict_contains_found",
+        )
+        .map_err(builder_error)
+}
+
+/// Membership test when the container tag is not known at compile time. Emits a
+/// runtime dispatch on the tag, mirroring the fallback in `emit_binary_subscr`.
+fn emit_contains_dynamic<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    container: RuntimeValue<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let result_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "contains_result")
+        .map_err(builder_error)?;
+
+    let store_bit = |state: &CompilerState<'ctx>, bit: IntValue<'ctx>| -> Result<(), String> {
+        let widened = state
+            .builder
+            .build_int_z_extend(bit, state.i32_type, "contains_bit")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(result_ptr, widened)
+            .map_err(builder_error)?;
+        Ok(())
+    };
+
+    if state.uses_dict && state.uses_list {
+        let current_block = state
+            .builder
+            .get_insert_block()
+            .ok_or_else(|| error_at(instruction, "missing current block for CONTAINS_OP"))?;
+        let function = current_block
+            .get_parent()
+            .ok_or_else(|| error_at(instruction, "missing current function for CONTAINS_OP"))?;
+        let dict_bb = state.context.append_basic_block(function, "contains_dict");
+        let seq_bb = state.context.append_basic_block(function, "contains_seq");
+        let after_bb = state.context.append_basic_block(function, "contains_after");
+        let is_dict = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                container.tag,
+                tag_const(state, TAG_DICT),
+                "contains_is_dict",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_conditional_branch(is_dict, dict_bb, seq_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(dict_bb);
+        let dict_bit = emit_dict_contains(state, unit, container, needle)?;
+        store_bit(state, dict_bit)?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(seq_bb);
+        let seq_bit = emit_sequence_contains(state, unit, container, needle)?;
+        store_bit(state, seq_bit)?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(after_bb);
+    } else if state.uses_dict {
+        let dict_bit = emit_dict_contains(state, unit, container, needle)?;
+        store_bit(state, dict_bit)?;
+    } else if state.uses_list {
+        let seq_bit = emit_sequence_contains(state, unit, container, needle)?;
+        store_bit(state, seq_bit)?;
+    } else {
+        return Err(error_at(
+            instruction,
+            "'in' requires a list, tuple, or dict operand",
+        ));
+    }
+
+    let flag = state
+        .builder
+        .build_load(state.i32_type, result_ptr, "contains_flag")
+        .map_err(builder_error)?
+        .into_int_value();
+    state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            flag,
+            state.i32_type.const_zero(),
+            "contains_bit_set",
+        )
+        .map_err(builder_error)
+}
+
 fn emit_runtime_equal<'ctx>(
     state: &mut CompilerState<'ctx>,
     lhs: RuntimeValue<'ctx>,

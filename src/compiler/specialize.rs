@@ -281,7 +281,7 @@ fn transfer_instruction(
             };
             state.stack.push(result);
         }
-        "COMPARE_OP" => {
+        "COMPARE_OP" | "CONTAINS_OP" => {
             pop_stack(state);
             pop_stack(state);
             state.stack.push(AbstractType::Bool);
