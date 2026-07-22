@@ -366,6 +366,358 @@ fn emit_list_pop_value<'ctx>(
     Ok(value)
 }
 
+fn emit_list_insert<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+    index: RuntimeValue<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let id = float_to_i32(state, list.value, "insert_list_id")?;
+    let insert_pos = float_to_i32(state, index.value, "insert_index")?;
+    let len_ptr = emit_list_length_ptr(state, unit, id)?;
+    let len = state
+        .builder
+        .build_load(state.i32_type, len_ptr, "list_len")
+        .map_err(builder_error)?
+        .into_int_value();
+    emit_ensure_list_capacity(state, unit, list, len)?;
+    let current_block = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| "missing current block for list insert".to_owned())?;
+    let function = current_block
+        .get_parent()
+        .ok_or_else(|| "missing current function for list insert".to_owned())?;
+    let shift_bb = state
+        .context
+        .append_basic_block(function, "insert_shift");
+    let after_shift_bb = state
+        .context
+        .append_basic_block(function, "insert_after_shift");
+    let at_end = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            insert_pos,
+            len,
+            "insert_at_end",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(at_end, after_shift_bb, shift_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(shift_bb);
+    let shift_i_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "insert_shift_i")
+        .map_err(builder_error)?;
+    let one = state.i32_type.const_int(1, false);
+    let shift_start = state
+        .builder
+        .build_int_sub(len, one, "insert_shift_start")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(shift_i_ptr, shift_start)
+        .map_err(builder_error)?;
+    emit_counted_loop_reverse(state, "insert_shift", shift_i_ptr, insert_pos, |state| {
+        let i = state
+            .builder
+            .build_load(state.i32_type, shift_i_ptr, "insert_shift_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let src = emit_list_load_index(state, unit, list, i)?;
+        let dst = state
+            .builder
+            .build_int_add(i, one, "insert_shift_dst")
+            .map_err(builder_error)?;
+        emit_list_store_index(state, unit, list, dst, src)
+    })?;
+    state
+        .builder
+        .build_unconditional_branch(after_shift_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(after_shift_bb);
+    emit_list_store_index(state, unit, list, insert_pos, value)?;
+    let next_len = state
+        .builder
+        .build_int_add(len, one, "list_len_inc")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(len_ptr, next_len)
+        .map_err(builder_error)?;
+    Ok(())
+}
+
+fn emit_list_remove<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let id = float_to_i32(state, list.value, "remove_list_id")?;
+    let len_ptr = emit_list_length_ptr(state, unit, id)?;
+    let len = state
+        .builder
+        .build_load(state.i32_type, len_ptr, "list_len")
+        .map_err(builder_error)?
+        .into_int_value();
+    let i_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "remove_i")
+        .map_err(builder_error)?;
+    let found_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "remove_found")
+        .map_err(builder_error)?;
+    let found_pos_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "remove_found_pos")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(i_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(found_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(
+            found_pos_ptr,
+            state.i32_type.const_int(u32::MAX as u64, false),
+        )
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "remove_scan", i_ptr, len, |state| {
+        let i = state
+            .builder
+            .build_load(state.i32_type, i_ptr, "remove_scan_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let item = emit_list_load_index(state, unit, list, i)?;
+        let eq = emit_runtime_equal(state, item, needle)?;
+        let current_found = state
+            .builder
+            .build_load(state.i32_type, found_ptr, "remove_current_found")
+            .map_err(builder_error)?
+            .into_int_value();
+        let not_yet_found = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                current_found,
+                state.i32_type.const_zero(),
+                "remove_not_yet_found",
+            )
+            .map_err(builder_error)?;
+        let should_store = state
+            .builder
+            .build_and(not_yet_found, eq, "remove_should_store")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(found_ptr, should_store)
+            .map_err(builder_error)?;
+        let prev_pos = state
+            .builder
+            .build_load(state.i32_type, found_pos_ptr, "remove_prev_pos")
+            .map_err(builder_error)?
+            .into_int_value();
+        let new_pos = state
+            .builder
+            .build_select(should_store, i, prev_pos, "remove_new_pos")
+            .map_err(builder_error)?
+            .into_int_value();
+        state
+            .builder
+            .build_store(found_pos_ptr, new_pos)
+            .map_err(builder_error)?;
+        Ok(())
+    })?;
+    let found = state
+        .builder
+        .build_load(state.i32_type, found_ptr, "remove_found_final")
+        .map_err(builder_error)?
+        .into_int_value();
+    let not_found = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            found,
+            state.i32_type.const_zero(),
+            "remove_not_found",
+        )
+        .map_err(builder_error)?;
+    let current_block = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| "missing current block for list remove".to_owned())?;
+    let function = current_block
+        .get_parent()
+        .ok_or_else(|| "missing current function for list remove".to_owned())?;
+    let not_found_bb = state
+        .context
+        .append_basic_block(function, "remove_not_found");
+    let shift_bb = state
+        .context
+        .append_basic_block(function, "remove_shift");
+    let after_bb = state
+        .context
+        .append_basic_block(function, "remove_after");
+    state
+        .builder
+        .build_conditional_branch(not_found, not_found_bb, shift_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(not_found_bb);
+    state
+        .builder
+        .build_call(
+            state.exit_fn,
+            &[state.i32_type.const_int(1, false).into()],
+            "remove_not_found_exit",
+        )
+        .map_err(builder_error)?;
+    state.builder.build_unreachable().map_err(builder_error)?;
+    state.builder.position_at_end(shift_bb);
+    let found_pos = state
+        .builder
+        .build_load(state.i32_type, found_pos_ptr, "remove_found_pos")
+        .map_err(builder_error)?
+        .into_int_value();
+    let one = state.i32_type.const_int(1, false);
+    let shift_start = state
+        .builder
+        .build_int_add(found_pos, one, "remove_shift_start")
+        .map_err(builder_error)?;
+    let next_len = state
+        .builder
+        .build_int_sub(len, one, "remove_next_len")
+        .map_err(builder_error)?;
+    let shift_i_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "remove_shift_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(shift_i_ptr, shift_start)
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "remove_shift", shift_i_ptr, next_len, |state| {
+        let i = state
+            .builder
+            .build_load(state.i32_type, shift_i_ptr, "remove_shift_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let src = emit_list_load_index(state, unit, list, i)?;
+        let dst = state
+            .builder
+            .build_int_sub(i, one, "remove_shift_dst")
+            .map_err(builder_error)?;
+        emit_list_store_index(state, unit, list, dst, src)
+    })?;
+    state
+        .builder
+        .build_store(len_ptr, next_len)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(after_bb);
+    Ok(())
+}
+
+fn emit_list_clear<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let id = float_to_i32(state, list.value, "clear_list_id")?;
+    let len_ptr = emit_list_length_ptr(state, unit, id)?;
+    state
+        .builder
+        .build_store(len_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    Ok(())
+}
+
+fn emit_list_extend_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+    source: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let src_len = emit_list_length(state, unit, source)?;
+    let i_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "extend_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(i_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "extend_loop", i_ptr, src_len, |state| {
+        let i = state
+            .builder
+            .build_load(state.i32_type, i_ptr, "extend_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let item = emit_list_load_index(state, unit, source, i)?;
+        emit_list_append_value(state, unit, list, item)
+    })
+}
+
+fn emit_list_pop_at_index<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+    index: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = float_to_i32(state, list.value, "pop_idx_list_id")?;
+    let pop_idx = float_to_i32(state, index.value, "pop_idx_index")?;
+    let len_ptr = emit_list_length_ptr(state, unit, id)?;
+    let len = state
+        .builder
+        .build_load(state.i32_type, len_ptr, "list_len")
+        .map_err(builder_error)?
+        .into_int_value();
+    let value = emit_list_load_index(state, unit, list, pop_idx)?;
+    let one = state.i32_type.const_int(1, false);
+    let next_len = state
+        .builder
+        .build_int_sub(len, one, "pop_idx_next_len")
+        .map_err(builder_error)?;
+    let shift_i_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "pop_idx_shift_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(shift_i_ptr, pop_idx)
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "pop_idx_shift", shift_i_ptr, next_len, |state| {
+        let i = state
+            .builder
+            .build_load(state.i32_type, shift_i_ptr, "pop_idx_shift_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let src = state
+            .builder
+            .build_int_add(i, one, "pop_idx_shift_src")
+            .map_err(builder_error)?;
+        let item = emit_list_load_index(state, unit, list, src)?;
+        emit_list_store_index(state, unit, list, i, item)
+    })?;
+    state
+        .builder
+        .build_store(len_ptr, next_len)
+        .map_err(builder_error)?;
+    Ok(value)
+}
+
 fn emit_unpack_sequence<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,

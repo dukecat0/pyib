@@ -856,10 +856,14 @@ fn emit_list_method<'ctx>(
             push_number(state, unit, state.f64_type.const_float(0.0))
         }
         "pop" => {
-            if !args.is_empty() {
-                return Err(error_at(instruction, "pop currently supports no arguments"));
+            if args.len() > 1 {
+                return Err(error_at(instruction, "pop expects at most one argument"));
             }
-            let value = emit_list_pop_value(state, unit, receiver)?;
+            let value = if args.is_empty() {
+                emit_list_pop_value(state, unit, receiver)?
+            } else {
+                emit_list_pop_at_index(state, unit, receiver, args[0].runtime)?
+            };
             push_value(state, unit, value)
         }
         "count" => {
@@ -894,6 +898,34 @@ fn emit_list_method<'ctx>(
                 ));
             }
             emit_list_reverse_in_place(state, unit, receiver)?;
+            push_number(state, unit, state.f64_type.const_float(0.0))
+        }
+        "insert" => {
+            if args.len() != 2 {
+                return Err(error_at(instruction, "insert expects two arguments"));
+            }
+            emit_list_insert(state, unit, receiver, args[0].runtime, args[1].runtime)?;
+            push_number(state, unit, state.f64_type.const_float(0.0))
+        }
+        "remove" => {
+            if args.len() != 1 {
+                return Err(error_at(instruction, "remove expects one argument"));
+            }
+            emit_list_remove(state, unit, receiver, args[0].runtime)?;
+            push_number(state, unit, state.f64_type.const_float(0.0))
+        }
+        "clear" => {
+            if !args.is_empty() {
+                return Err(error_at(instruction, "clear expects no arguments"));
+            }
+            emit_list_clear(state, unit, receiver)?;
+            push_number(state, unit, state.f64_type.const_float(0.0))
+        }
+        "extend" => {
+            if args.len() != 1 {
+                return Err(error_at(instruction, "extend expects one argument"));
+            }
+            emit_list_extend_method(state, unit, receiver, args[0].runtime)?;
             push_number(state, unit, state.f64_type.const_float(0.0))
         }
         _ => Err(error_at(
@@ -1157,6 +1189,7 @@ fn emit_load_attr<'ctx>(
     if matches!(
         name.as_str(),
         "append" | "pop" | "count" | "index" | "sort" | "reverse"
+            | "insert" | "remove" | "clear" | "extend"
     ) {
         let receiver = pop_value(state, unit)?;
         unit.call_targets
