@@ -7,7 +7,14 @@ source_filename = "pyib"
 @pyib_list_capacities = internal unnamed_addr global ptr null
 @pyib_next_list_id = internal unnamed_addr global i32 0
 @pyib_list_table_capacity = internal unnamed_addr global i32 0
+@pyib_string_ptrs = internal unnamed_addr global ptr null
+@pyib_string_lengths = internal unnamed_addr global ptr null
 @fmt_print = private unnamed_addr constant [7 x i8] c"%.15g\0A\00", align 1
+@str_data_0 = private unnamed_addr constant [11 x i8] c"make_zeros\00", align 1
+@str_data_1 = private unnamed_addr constant [6 x i8] c"solve\00", align 1
+@str_data_2 = private unnamed_addr constant [5 x i8] c"main\00", align 1
+@str_data_3 = private unnamed_addr constant [5 x i8] c"True\00", align 1
+@str_data_4 = private unnamed_addr constant [6 x i8] c"False\00", align 1
 
 ; Function Attrs: nofree nounwind
 declare noundef i32 @printf(ptr nocapture noundef readonly, ...) local_unnamed_addr #0
@@ -239,6 +246,28 @@ b160:                                             ; preds = %b88, %b76, %b64, %b
 
 define noundef i32 @main() local_unnamed_addr {
 entry:
+  %string_ptrs_alloc = tail call ptr @malloc(i32 40)
+  %string_lengths_alloc = tail call ptr @malloc(i32 20)
+  store ptr %string_ptrs_alloc, ptr @pyib_string_ptrs, align 8
+  store ptr %string_lengths_alloc, ptr @pyib_string_lengths, align 8
+  store ptr @str_data_0, ptr %string_ptrs_alloc, align 8
+  store i32 10, ptr %string_lengths_alloc, align 4
+  %string_init_ptr_slot1 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 8
+  store ptr @str_data_1, ptr %string_init_ptr_slot1, align 8
+  %string_init_len_slot2 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 4
+  store i32 5, ptr %string_init_len_slot2, align 4
+  %string_init_ptr_slot3 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 16
+  store ptr @str_data_2, ptr %string_init_ptr_slot3, align 8
+  %string_init_len_slot4 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 8
+  store i32 4, ptr %string_init_len_slot4, align 4
+  %string_init_ptr_slot5 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 24
+  store ptr @str_data_3, ptr %string_init_ptr_slot5, align 8
+  %string_init_len_slot6 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 12
+  store i32 4, ptr %string_init_len_slot6, align 4
+  %string_init_ptr_slot7 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 32
+  store ptr @str_data_4, ptr %string_init_ptr_slot7, align 8
+  %string_init_len_slot8 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 16
+  store i32 5, ptr %string_init_len_slot8, align 4
   %call.i.i = tail call fastcc double @py_fn_make_zeros(double 1.100000e+01)
   %call86.i.i = tail call fastcc double @py_fn_make_zeros(double 2.100000e+01)
   %call108.i.i = tail call fastcc double @py_fn_make_zeros(double 2.100000e+01)

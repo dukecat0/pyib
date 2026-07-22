@@ -469,10 +469,6 @@ fn emit_list_remove<'ctx>(
         .builder
         .build_alloca(state.i32_type, "remove_i")
         .map_err(builder_error)?;
-    let found_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "remove_found")
-        .map_err(builder_error)?;
     let found_pos_ptr = state
         .builder
         .build_alloca(state.i32_type, "remove_found_pos")
@@ -483,15 +479,12 @@ fn emit_list_remove<'ctx>(
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(found_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
         .build_store(
             found_pos_ptr,
             state.i32_type.const_int(u32::MAX as u64, false),
         )
         .map_err(builder_error)?;
+    let sentinel = state.i32_type.const_int(u32::MAX as u64, false);
     emit_counted_loop(state, "remove_scan", i_ptr, len, |state| {
         let i = state
             .builder
@@ -500,17 +493,17 @@ fn emit_list_remove<'ctx>(
             .into_int_value();
         let item = emit_list_load_index(state, unit, list, i)?;
         let eq = emit_runtime_equal(state, item, needle)?;
-        let current_found = state
+        let prev_pos = state
             .builder
-            .build_load(state.i32_type, found_ptr, "remove_current_found")
+            .build_load(state.i32_type, found_pos_ptr, "remove_prev_pos")
             .map_err(builder_error)?
             .into_int_value();
         let not_yet_found = state
             .builder
             .build_int_compare(
                 inkwell::IntPredicate::EQ,
-                current_found,
-                state.i32_type.const_zero(),
+                prev_pos,
+                sentinel,
                 "remove_not_yet_found",
             )
             .map_err(builder_error)?;
@@ -518,15 +511,6 @@ fn emit_list_remove<'ctx>(
             .builder
             .build_and(not_yet_found, eq, "remove_should_store")
             .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(found_ptr, should_store)
-            .map_err(builder_error)?;
-        let prev_pos = state
-            .builder
-            .build_load(state.i32_type, found_pos_ptr, "remove_prev_pos")
-            .map_err(builder_error)?
-            .into_int_value();
         let new_pos = state
             .builder
             .build_select(should_store, i, prev_pos, "remove_new_pos")
@@ -538,18 +522,18 @@ fn emit_list_remove<'ctx>(
             .map_err(builder_error)?;
         Ok(())
     })?;
-    let found = state
+    let found_pos = state
         .builder
-        .build_load(state.i32_type, found_ptr, "remove_found_final")
+        .build_load(state.i32_type, found_pos_ptr, "remove_found_pos")
         .map_err(builder_error)?
         .into_int_value();
     let not_found = state
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
-            found,
-            state.i32_type.const_zero(),
-            "remove_not_found",
+            found_pos,
+            sentinel,
+            "remove_not_found_final",
         )
         .map_err(builder_error)?;
     let current_block = state
