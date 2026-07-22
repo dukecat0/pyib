@@ -94,13 +94,21 @@ fn default_output_path(script_path: &Path) -> PathBuf {
 }
 
 fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Error>> {
-    let status = Command::new("clang")
+    let mut command = Command::new("clang");
+    command
         .arg("-O2")
         .arg("-x")
         .arg("ir")
         .arg(ir_path)
         .arg("-o")
-        .arg(output_path)
+        .arg(output_path);
+    // math intrinsics (e.g. llvm.floor.f64) lower to libm calls; on macOS and
+    // Windows these live in the default system libraries, but ELF targets need
+    // libm linked explicitly.
+    if !cfg!(any(target_os = "macos", target_os = "windows")) {
+        command.arg("-lm");
+    }
+    let status = command
         .status()
         .map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {

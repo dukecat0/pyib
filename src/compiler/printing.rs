@@ -500,63 +500,26 @@ fn emit_print_string_value<'ctx>(
     value: FloatValue<'ctx>,
     after_bb: BasicBlock<'ctx>,
 ) -> Result<(), String> {
-    let current_block = state
-        .builder
-        .get_insert_block()
-        .ok_or_else(|| "missing current block while printing string".to_owned())?;
-    let function = current_block
-        .get_parent()
-        .ok_or_else(|| "missing current function while printing string".to_owned())?;
+    // Look the string's buffer up in the heap table and print it followed by a
+    // newline. Using "%s\n" (rather than the buffer as the format string) is
+    // also safe for text that contains '%'.
     let id = state
         .builder
         .build_float_to_unsigned_int(value, state.i32_type, "string_id")
         .map_err(builder_error)?;
-
-    let default_bb = state
-        .context
-        .append_basic_block(function, "print_string_default");
-    let cases = state
-        .string_values
-        .iter()
-        .enumerate()
-        .map(|(idx, _)| {
-            (
-                state.i32_type.const_int(idx as u64, false),
-                state
-                    .context
-                    .append_basic_block(function, &format!("print_string_{idx}")),
-            )
-        })
-        .collect::<Vec<_>>();
+    let ptr = emit_string_ptr(state, id)?;
+    let fmt = state
+        .builder
+        .build_global_string_ptr("%s\n", "print_string_fmt")
+        .map_err(builder_error)?;
     state
         .builder
-        .build_switch(id, default_bb, &cases)
+        .build_call(
+            state.printf_fn,
+            &[fmt.as_pointer_value().into(), ptr.into()],
+            "print_string_call",
+        )
         .map_err(builder_error)?;
-
-    let string_values = state.string_values.clone();
-    for (idx, text) in string_values.iter().enumerate() {
-        let case_bb = cases[idx].1;
-        state.builder.position_at_end(case_bb);
-        let text = format!("{text}\n");
-        let ptr = state
-            .builder
-            .build_global_string_ptr(&text, &format!("str_const_{idx}"))
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_call(
-                state.printf_fn,
-                &[ptr.as_pointer_value().into()],
-                "print_string_call",
-            )
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_unconditional_branch(after_bb)
-            .map_err(builder_error)?;
-    }
-
-    state.builder.position_at_end(default_bb);
     state
         .builder
         .build_unconditional_branch(after_bb)
@@ -589,7 +552,7 @@ fn emit_string_concat<'ctx>(
 }
 
 fn emit_percent_string_format<'ctx>(
-    state: &CompilerState<'ctx>,
+    state: &mut CompilerState<'ctx>,
     template: StackValueInfo<'ctx>,
     arg: StackValueInfo<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
@@ -599,18 +562,20 @@ fn emit_percent_string_format<'ctx>(
     else {
         return Err("format template must be a known string constant".to_owned());
     };
-    let Some(arg_id) = arg
+    if let Some(arg_id) = arg
         .known_string_id
         .or_else(|| const_string_id(state, arg.runtime.value))
-    else {
-        return Err("format argument must be a known string constant".to_owned());
-    };
-    let rendered = state.string_values[template_id].replace("%s", &state.string_values[arg_id]);
-    runtime_string_value(state, string_id(state, &rendered)?)
+    {
+        let rendered = state.string_values[template_id].replace("%s", &state.string_values[arg_id]);
+        return runtime_string_value(state, string_id(state, &rendered)?);
+    }
+    // The argument is only known at runtime; substitute on the heap.
+    let template_text = state.string_values[template_id].clone();
+    emit_format_substitute(state, &template_text, "%s", arg)
 }
 
 fn emit_string_format<'ctx>(
-    state: &CompilerState<'ctx>,
+    state: &mut CompilerState<'ctx>,
     instruction: &PyInstruction,
     template: StackValueInfo<'ctx>,
     arg: StackValueInfo<'ctx>,
@@ -624,17 +589,17 @@ fn emit_string_format<'ctx>(
             "format template must be a known string constant",
         ));
     };
-    let Some(arg_id) = arg
+    if let Some(arg_id) = arg
         .known_string_id
         .or_else(|| const_string_id(state, arg.runtime.value))
-    else {
-        return Err(error_at(
-            instruction,
-            "format argument must be a known string constant",
-        ));
-    };
-    let rendered = state.string_values[template_id].replacen("{}", &state.string_values[arg_id], 1);
-    runtime_string_value(state, string_id(state, &rendered)?)
+    {
+        let rendered =
+            state.string_values[template_id].replacen("{}", &state.string_values[arg_id], 1);
+        return runtime_string_value(state, string_id(state, &rendered)?);
+    }
+    // The argument is only known at runtime; substitute on the heap.
+    let template_text = state.string_values[template_id].clone();
+    emit_format_substitute(state, &template_text, "{}", arg)
 }
 
 fn push_string_id<'ctx>(

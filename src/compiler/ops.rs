@@ -71,12 +71,21 @@ fn emit_binary_op<'ctx>(
     }
 
     if matches!(symbol, "+" | "+=")
-        && (lhs.known_string_id.is_some()
-            || rhs.known_string_id.is_some()
-            || is_const_string_tag(state, lhs.runtime.tag)
-            || is_const_string_tag(state, rhs.runtime.tag))
+        && (known_or_const_tag(lhs, TAG_STRING) || known_or_const_tag(rhs, TAG_STRING))
     {
-        let value = emit_string_concat(state, lhs, rhs)?;
+        let lhs_const = lhs
+            .known_string_id
+            .or_else(|| const_string_id(state, lhs.runtime.value));
+        let rhs_const = rhs
+            .known_string_id
+            .or_else(|| const_string_id(state, rhs.runtime.value));
+        // Fold when both operands are compile-time constants; otherwise build
+        // the concatenation on the heap.
+        let value = if lhs_const.is_some() && rhs_const.is_some() {
+            emit_string_concat(state, lhs, rhs)?
+        } else {
+            emit_runtime_concat(state, lhs.runtime, rhs.runtime)?
+        };
         return push_value(state, unit, value);
     }
     if matches!(symbol, "%" | "%=")

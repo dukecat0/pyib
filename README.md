@@ -19,8 +19,15 @@ Python script, but in binary
 - Arithmetic: `UNARY_NEGATIVE`, `BINARY_OP` for `+ - * // % & | ^ << >>`
 - Calls: `PRECALL`, `CALL`, `CALL_FUNCTION` (builtin `print` only)
 - Exceptions: `PUSH_EXC_INFO`, `CHECK_EXC_MATCH`, `POP_EXCEPT`, `RERAISE`, `RAISE_VARARGS`, `COPY`, `LOAD_ASSERTION_ERROR` (driven by the code object's exception table)
+- Strings: `BUILD_STRING`, `FORMAT_VALUE` (f-strings), `str()`, `+` concatenation, single-substitution `%s`/`{}` formatting
 
 Current native value support is focused on integer arithmetic and single-argument `print` with integer/string/None.
+
+Strings are heap-backed (`src/compiler/heap_strings.rs`): every value is an id
+into module-global tables, with compile-time constants preloaded and runtime
+values (`str(n)`, concatenation, computed f-strings) allocated on the heap.
+Numbers render with `%.15g`; f-string format specs, multi-argument formatting,
+and content-based string comparison are not yet supported.
 
 `try`/`except` is lowered from CPython 3.12's exception table. Bare, typed, and
 tuple `except` clauses, `except ... as e`, `else`, `finally`, `raise`, bare

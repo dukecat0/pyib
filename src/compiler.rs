@@ -26,3 +26,4 @@ include!("compiler/stack.rs");
 include!("compiler/analysis.rs");
 include!("compiler/specialize.rs");
 include!("compiler/exceptions.rs");
+include!("compiler/heap_strings.rs");

@@ -139,7 +139,28 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     let exc_type_ptr = internal_global!(&module, i32_type, "pyib_exc_type");
     let exc_current_ptr = internal_global!(&module, i32_type, "pyib_exc_current");
 
-    let (string_ids, string_values) = collect_string_constants(units);
+    let snprintf_fn = module.add_function(
+        "snprintf",
+        i32_type.fn_type(&[ptr_type.into(), i32_type.into(), ptr_type.into()], true),
+        None,
+    );
+    let memcpy_fn = module.add_function(
+        "memcpy",
+        ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into()], false),
+        None,
+    );
+    let string_ptrs_ptr = internal_global!(&module, ptr_type, "pyib_string_ptrs");
+    let string_lengths_ptr = internal_global!(&module, ptr_type, "pyib_string_lengths");
+    let next_string_id_ptr = internal_global!(&module, i32_type, "pyib_next_string_id");
+    let string_table_capacity_ptr =
+        internal_global!(&module, i32_type, "pyib_string_table_capacity");
+
+    let (mut string_ids, mut string_values) = collect_string_constants(units);
+    // Reserve stable ids for the strings the runtime `str()`/f-string conversions
+    // need for booleans and None.
+    let true_string_id = intern_string(&mut string_ids, &mut string_values, "True");
+    let false_string_id = intern_string(&mut string_ids, &mut string_values, "False");
+    let num_string_constants = string_values.len();
 
     let function_names: HashSet<String> = units
         .iter()
@@ -202,6 +223,15 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         realloc_fn,
         free_fn,
         exit_fn,
+        snprintf_fn,
+        memcpy_fn,
+        string_ptrs_ptr,
+        string_lengths_ptr,
+        next_string_id_ptr,
+        string_table_capacity_ptr,
+        num_string_constants,
+        true_string_id,
+        false_string_id,
         functions,
         function_names,
         function_return_tags,
@@ -231,6 +261,7 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         .functions
         .get("<module>")
         .ok_or_else(|| "missing <module> function".to_owned())?;
+    emit_string_table_init(&mut state)?;
     state
         .builder
         .build_call(py_main, &[], "py_main_ret")
@@ -515,17 +546,25 @@ fn emit_code_unit<'ctx>(
     };
 
     build_exc_handler_maps(state, &mut unit_state, function);
+    let jump_targets = collect_jump_targets(&unit.instructions, &unit.exception_table);
 
     for (block_index, block) in blocks.iter().enumerate() {
         let bb = unit_state.blocks[block_index];
         let next_bb = unit_state.blocks.get(block_index + 1).copied();
         state.builder.position_at_end(bb);
 
-        // Handler blocks are only entered through a landing pad, which rebuilds
-        // the runtime stack. Force the compile-time shadow stacks to match.
         if let Some(offset) = block.first().map(|instruction| instruction.offset) {
+            // Handler blocks are only entered through a landing pad, which
+            // rebuilds the runtime stack. Force the shadow stacks to match.
             if let Some((depth, lasti)) = unit_state.exc_handler_info.get(&offset).copied() {
                 reset_shadow_for_handler(&mut unit_state, depth, lasti);
+            }
+            // Blocks reachable by a jump may be entered with a local holding a
+            // different value than the straight-line predecessor left it (loop
+            // back-edges, branch merges). Drop stale constant-value tracking;
+            // the value is reloaded from the local's slot instead.
+            if jump_targets.contains(&offset) {
+                unit_state.known_string_locals.clear();
             }
         }
 

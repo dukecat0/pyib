@@ -31,13 +31,13 @@ entry:
   %list_table_needs_growth.not.i = icmp ult i32 %list_id.i, %list_table_capacity.i
   br i1 %list_table_needs_growth.not.i, label %list_table_grow_after.i, label %list_table_grow.i
 
-b148.i:                                           ; preds = %list_grow_after1076.i, %list_table_grow_after844.i
+b90.i:                                            ; preds = %list_grow_after1076.i, %list_table_grow_after844.i
   %list_length_ptr_base1124.i = load ptr, ptr @pyib_list_lengths, align 8
   %list_length_ptr1125.i = getelementptr inbounds i32, ptr %list_length_ptr_base1124.i, i64 %23
   %list_len1126.i = load i32, ptr %list_length_ptr1125.i, align 4
   %list_iter_len_f641127.i = uitofp i32 %list_len1126.i to double
-  %iter_has_next11441471.not.i = icmp eq i32 %list_len1126.i, 0
-  br i1 %iter_has_next11441471.not.i, label %py_main.exit, label %for154_yield.i
+  %iter_has_next_pos11461487.not.i = icmp eq i32 %list_len1126.i, 0
+  br i1 %iter_has_next_pos11461487.not.i, label %py_main.exit, label %for94_yield.i
 
 list_table_grow.i:                                ; preds = %entry
   %list_table_is_empty.i = icmp eq i32 %list_table_capacity.i, 0
@@ -552,10 +552,10 @@ list_grow_after446.i:                             ; preds = %list_grow445.i, %li
   %13 = sext i32 %list_load_id531.i to i64
   %list_value_base_slot533.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base462.i, i64 %13
   %list_value_base534.i = load ptr, ptr %list_value_base_slot533.i, align 8
-  %list_value_ptr535.i = getelementptr inbounds double, ptr %list_value_base534.i, i64 1
+  %list_value_ptr535.i = getelementptr inbounds nuw i8, ptr %list_value_base534.i, i64 8
   %list_tag_base_slot537.i = getelementptr inbounds ptr, ptr %list_tag_base_slot_base466.i, i64 %13
   %list_tag_base538.i = load ptr, ptr %list_tag_base_slot537.i, align 8
-  %list_tag_ptr539.i = getelementptr inbounds i32, ptr %list_tag_base538.i, i64 1
+  %list_tag_ptr539.i = getelementptr inbounds nuw i8, ptr %list_tag_base538.i, i64 4
   %list_value540.i = load double, ptr %list_value_ptr535.i, align 8
   %list_tag541.i = load i32, ptr %list_tag_ptr539.i, align 4
   switch i32 %list_tag541.i, label %print_number.i [
@@ -571,14 +571,14 @@ print_bool.i:                                     ; preds = %list_grow_after446.
   br i1 %bool_true.i, label %print_false.i, label %print_true.i
 
 print_list.i:                                     ; preds = %list_grow_after446.i
-  %putchar1424.i = tail call i32 @putchar(i32 91)
+  %putchar1440.i = tail call i32 @putchar(i32 91)
   %list_len_id.i = fptoui double %list_value540.i to i32
   %list_length_ptr_base552.i = load ptr, ptr @pyib_list_lengths, align 8
   %14 = sext i32 %list_len_id.i to i64
   %list_length_ptr553.i = getelementptr inbounds i32, ptr %list_length_ptr_base552.i, i64 %14
   %list_len554.i = load i32, ptr %list_length_ptr553.i, align 4
-  %print_list_keep_going1457.not.i = icmp eq i32 %list_len554.i, 0
-  br i1 %print_list_keep_going1457.not.i, label %print_list_after.i, label %print_list_value.peel.i
+  %print_list_keep_going1473.not.i = icmp eq i32 %list_len554.i, 0
+  br i1 %print_list_keep_going1473.not.i, label %print_list_after.i, label %print_list_value.peel.i
 
 print_list_value.peel.i:                          ; preds = %print_list.i
   %list_value_base_slot_base557.peel.i = load ptr, ptr @pyib_list_value_ptrs, align 8
@@ -590,7 +590,7 @@ print_list_value.peel.i:                          ; preds = %print_list.i
   br i1 %print_list_keep_going.peel.not.i, label %print_list_after.i, label %print_list_body.i
 
 print_tuple.i:                                    ; preds = %list_grow_after446.i
-  %putchar1422.i = tail call i32 @putchar(i32 40)
+  %putchar1438.i = tail call i32 @putchar(i32 40)
   %list_len_id568.i = fptoui double %list_value540.i to i32
   %list_length_ptr_base569.i = load ptr, ptr @pyib_list_lengths, align 8
   %15 = sext i32 %list_len_id568.i to i64
@@ -605,8 +605,8 @@ print_list_value581.peel.i:                       ; preds = %print_tuple.i
   %list_value_base586.peel.i = load ptr, ptr %list_value_base_slot585.peel.i, align 8
   %list_value592.peel.i = load double, ptr %list_value_base586.peel.i, align 8
   %print_inline_number_call594.peel.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print_inline.33, double %list_value592.peel.i)
-  %cond1480.i = icmp eq i32 %list_len571.i, 1
-  br i1 %cond1480.i, label %print_tuple_single_comma.i, label %print_list_body574.i
+  %cond1496.i = icmp eq i32 %list_len571.i, 1
+  br i1 %cond1496.i, label %print_tuple_single_comma.i, label %print_list_body574.i
 
 print_dict.i:                                     ; preds = %list_grow_after446.i
   %putchar.i = tail call i32 @putchar(i32 123)
@@ -620,7 +620,7 @@ print_after.i:                                    ; preds = %print_tuple_close.i
   %list_value_base_slot_base636.i = load ptr, ptr @pyib_list_value_ptrs, align 8
   %list_value_base_slot637.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base636.i, i64 %9
   %list_value_base638.i = load ptr, ptr %list_value_base_slot637.i, align 8
-  %list_value_ptr639.i = getelementptr inbounds double, ptr %list_value_base638.i, i64 2
+  %list_value_ptr639.i = getelementptr inbounds nuw i8, ptr %list_value_base638.i, i64 16
   %list_tag_base_slot_base640.i = load ptr, ptr @pyib_list_tag_ptrs, align 8
   %list_value644.i = load double, ptr %list_value_ptr639.i, align 8
   %list_load_id673.i = fptoui double %list_value644.i to i32
@@ -640,47 +640,47 @@ print_after.i:                                    ; preds = %print_tuple_close.i
   ]
 
 print_true.i:                                     ; preds = %print_bool.i
-  %puts1428.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.53)
+  %puts1444.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.53)
   br label %print_after.i
 
 print_false.i:                                    ; preds = %print_bool.i
-  %puts1427.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.52)
+  %puts1443.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.52)
   br label %print_after.i
 
 print_list_body.i:                                ; preds = %print_list_value.peel.i, %print_list_body.i
-  %storemerge14251458.i = phi i32 [ %print_list_next.i, %print_list_body.i ], [ 1, %print_list_value.peel.i ]
+  %storemerge14411474.i = phi i32 [ %print_list_next.i, %print_list_body.i ], [ 1, %print_list_value.peel.i ]
   %print_list_comma_call.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @list_comma.32)
   %list_value_base_slot_base557.i = load ptr, ptr @pyib_list_value_ptrs, align 8
   %list_value_base_slot558.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base557.i, i64 %14
   %list_value_base559.i = load ptr, ptr %list_value_base_slot558.i, align 8
-  %17 = sext i32 %storemerge14251458.i to i64
+  %17 = sext i32 %storemerge14411474.i to i64
   %list_value_ptr560.i = getelementptr inbounds double, ptr %list_value_base559.i, i64 %17
   %list_value565.i = load double, ptr %list_value_ptr560.i, align 8
   %print_inline_number_call.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print_inline.33, double %list_value565.i)
-  %print_list_next.i = add nuw i32 %storemerge14251458.i, 1
+  %print_list_next.i = add nuw i32 %storemerge14411474.i, 1
   %print_list_keep_going.i = icmp ult i32 %print_list_next.i, %list_len554.i
   br i1 %print_list_keep_going.i, label %print_list_body.i, label %print_list_after.i, !llvm.loop !0
 
 print_list_after.i:                               ; preds = %print_list_body.i, %print_list_value.peel.i, %print_list.i
-  %puts1426.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.51)
+  %puts1442.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.51)
   br label %print_after.i
 
 print_list_body574.i:                             ; preds = %print_list_value581.peel.i, %print_list_body574.i
-  %storemerge1456.i = phi i32 [ %print_list_next596.i, %print_list_body574.i ], [ 1, %print_list_value581.peel.i ]
+  %storemerge1472.i = phi i32 [ %print_list_next596.i, %print_list_body574.i ], [ 1, %print_list_value581.peel.i ]
   %print_list_comma_call582.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @list_comma.32)
   %list_value_base_slot_base584.i = load ptr, ptr @pyib_list_value_ptrs, align 8
   %list_value_base_slot585.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base584.i, i64 %15
   %list_value_base586.i = load ptr, ptr %list_value_base_slot585.i, align 8
-  %18 = sext i32 %storemerge1456.i to i64
+  %18 = sext i32 %storemerge1472.i to i64
   %list_value_ptr587.i = getelementptr inbounds double, ptr %list_value_base586.i, i64 %18
   %list_value592.i = load double, ptr %list_value_ptr587.i, align 8
   %print_inline_number_call594.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print_inline.33, double %list_value592.i)
-  %print_list_next596.i = add nuw i32 %storemerge1456.i, 1
+  %print_list_next596.i = add nuw i32 %storemerge1472.i, 1
   %print_list_keep_going577.i = icmp ult i32 %print_list_next596.i, %list_len571.i
   br i1 %print_list_keep_going577.i, label %print_list_body574.i, label %print_tuple_close.i, !llvm.loop !2
 
 print_tuple_single_comma.i:                       ; preds = %print_list_value581.peel.i
-  %putchar1423.i = tail call i32 @putchar(i32 44)
+  %putchar1439.i = tail call i32 @putchar(i32 44)
   br label %print_tuple_close.i
 
 print_tuple_close.i:                              ; preds = %print_list_body574.i, %print_tuple_single_comma.i, %print_tuple.i
@@ -692,14 +692,14 @@ print_bool696.i:                                  ; preds = %print_after.i
   br i1 %bool_true712.i, label %print_false714.i, label %print_true713.i
 
 print_list698.i:                                  ; preds = %print_after.i
-  %putchar1434.i = tail call i32 @putchar(i32 91)
+  %putchar1450.i = tail call i32 @putchar(i32 91)
   %list_len_id720.i = fptoui double %list_value682.i to i32
   %list_length_ptr_base721.i = load ptr, ptr @pyib_list_lengths, align 8
   %19 = sext i32 %list_len_id720.i to i64
   %list_length_ptr722.i = getelementptr inbounds i32, ptr %list_length_ptr_base721.i, i64 %19
   %list_len723.i = load i32, ptr %list_length_ptr722.i, align 4
-  %print_list_keep_going7291461.not.i = icmp eq i32 %list_len723.i, 0
-  br i1 %print_list_keep_going7291461.not.i, label %print_list_after727.i, label %print_list_value733.peel.i
+  %print_list_keep_going7291477.not.i = icmp eq i32 %list_len723.i, 0
+  br i1 %print_list_keep_going7291477.not.i, label %print_list_after727.i, label %print_list_value733.peel.i
 
 print_list_value733.peel.i:                       ; preds = %print_list698.i
   %list_value_base_slot_base736.peel.i = load ptr, ptr @pyib_list_value_ptrs, align 8
@@ -711,14 +711,14 @@ print_list_value733.peel.i:                       ; preds = %print_list698.i
   br i1 %print_list_keep_going729.peel.not.i, label %print_list_after727.i, label %print_list_body726.i
 
 print_tuple699.i:                                 ; preds = %print_after.i
-  %putchar1430.i = tail call i32 @putchar(i32 40)
+  %putchar1446.i = tail call i32 @putchar(i32 40)
   %list_len_id751.i = fptoui double %list_value682.i to i32
   %list_length_ptr_base752.i = load ptr, ptr @pyib_list_lengths, align 8
   %20 = sext i32 %list_len_id751.i to i64
   %list_length_ptr753.i = getelementptr inbounds i32, ptr %list_length_ptr_base752.i, i64 %20
   %list_len754.i = load i32, ptr %list_length_ptr753.i, align 4
-  %cond1481.i = icmp eq i32 %list_len754.i, 0
-  br i1 %cond1481.i, label %print_tuple_close781.i, label %print_list_value764.peel.i
+  %cond1497.i = icmp eq i32 %list_len754.i, 0
+  br i1 %cond1497.i, label %print_tuple_close781.i, label %print_list_value764.peel.i
 
 print_list_value764.peel.i:                       ; preds = %print_tuple699.i
   %list_value_base_slot_base767.peel.i = load ptr, ptr @pyib_list_value_ptrs, align 8
@@ -726,11 +726,11 @@ print_list_value764.peel.i:                       ; preds = %print_tuple699.i
   %list_value_base769.peel.i = load ptr, ptr %list_value_base_slot768.peel.i, align 8
   %list_value775.peel.i = load double, ptr %list_value_base769.peel.i, align 8
   %print_inline_number_call777.peel.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print_inline.33, double %list_value775.peel.i)
-  %cond1482.i = icmp eq i32 %list_len754.i, 1
-  br i1 %cond1482.i, label %print_tuple_single_comma780.i, label %print_list_body757.i
+  %cond1498.i = icmp eq i32 %list_len754.i, 1
+  br i1 %cond1498.i, label %print_tuple_single_comma780.i, label %print_list_body757.i
 
 print_dict700.i:                                  ; preds = %print_after.i
-  %putchar1429.i = tail call i32 @putchar(i32 123)
+  %putchar1445.i = tail call i32 @putchar(i32 123)
   unreachable
 
 print_number701.i:                                ; preds = %print_after.i
@@ -746,51 +746,51 @@ print_after702.i:                                 ; preds = %print_tuple_close78
   br i1 %list_table_needs_growth842.not.i, label %list_table_grow_after844.i, label %list_table_grow843.i
 
 print_true713.i:                                  ; preds = %print_bool696.i
-  %puts1438.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.53)
+  %puts1454.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.53)
   br label %print_after702.i
 
 print_false714.i:                                 ; preds = %print_bool696.i
-  %puts1437.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.52)
+  %puts1453.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.52)
   br label %print_after702.i
 
 print_list_body726.i:                             ; preds = %print_list_value733.peel.i, %print_list_body726.i
-  %storemerge14351462.i = phi i32 [ %print_list_next748.i, %print_list_body726.i ], [ 1, %print_list_value733.peel.i ]
+  %storemerge14511478.i = phi i32 [ %print_list_next748.i, %print_list_body726.i ], [ 1, %print_list_value733.peel.i ]
   %print_list_comma_call734.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @list_comma.32)
   %list_value_base_slot_base736.i = load ptr, ptr @pyib_list_value_ptrs, align 8
   %list_value_base_slot737.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base736.i, i64 %19
   %list_value_base738.i = load ptr, ptr %list_value_base_slot737.i, align 8
-  %21 = sext i32 %storemerge14351462.i to i64
+  %21 = sext i32 %storemerge14511478.i to i64
   %list_value_ptr739.i = getelementptr inbounds double, ptr %list_value_base738.i, i64 %21
   %list_value744.i = load double, ptr %list_value_ptr739.i, align 8
   %print_inline_number_call746.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print_inline.33, double %list_value744.i)
-  %print_list_next748.i = add nuw i32 %storemerge14351462.i, 1
+  %print_list_next748.i = add nuw i32 %storemerge14511478.i, 1
   %print_list_keep_going729.i = icmp ult i32 %print_list_next748.i, %list_len723.i
   br i1 %print_list_keep_going729.i, label %print_list_body726.i, label %print_list_after727.i, !llvm.loop !3
 
 print_list_after727.i:                            ; preds = %print_list_body726.i, %print_list_value733.peel.i, %print_list698.i
-  %puts1436.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.51)
+  %puts1452.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.51)
   br label %print_after702.i
 
 print_list_body757.i:                             ; preds = %print_list_value764.peel.i, %print_list_body757.i
-  %storemerge14311460.i = phi i32 [ %print_list_next779.i, %print_list_body757.i ], [ 1, %print_list_value764.peel.i ]
+  %storemerge14471476.i = phi i32 [ %print_list_next779.i, %print_list_body757.i ], [ 1, %print_list_value764.peel.i ]
   %print_list_comma_call765.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @list_comma.32)
   %list_value_base_slot_base767.i = load ptr, ptr @pyib_list_value_ptrs, align 8
   %list_value_base_slot768.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base767.i, i64 %20
   %list_value_base769.i = load ptr, ptr %list_value_base_slot768.i, align 8
-  %22 = sext i32 %storemerge14311460.i to i64
+  %22 = sext i32 %storemerge14471476.i to i64
   %list_value_ptr770.i = getelementptr inbounds double, ptr %list_value_base769.i, i64 %22
   %list_value775.i = load double, ptr %list_value_ptr770.i, align 8
   %print_inline_number_call777.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print_inline.33, double %list_value775.i)
-  %print_list_next779.i = add nuw i32 %storemerge14311460.i, 1
+  %print_list_next779.i = add nuw i32 %storemerge14471476.i, 1
   %print_list_keep_going760.i = icmp ult i32 %print_list_next779.i, %list_len754.i
   br i1 %print_list_keep_going760.i, label %print_list_body757.i, label %print_tuple_close781.i, !llvm.loop !4
 
 print_tuple_single_comma780.i:                    ; preds = %print_list_value764.peel.i
-  %putchar1432.i = tail call i32 @putchar(i32 44)
+  %putchar1448.i = tail call i32 @putchar(i32 44)
   br label %print_tuple_close781.i
 
 print_tuple_close781.i:                           ; preds = %print_list_body757.i, %print_tuple_single_comma780.i, %print_tuple699.i
-  %puts1433.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.50)
+  %puts1449.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.50)
   br label %print_after702.i
 
 list_table_grow843.i:                             ; preds = %print_after702.i
@@ -834,13 +834,13 @@ list_table_grow_after844.i:                       ; preds = %list_table_grow843.
   %list_length_ptr893.i = getelementptr inbounds i32, ptr %list_length_ptr_base892.i, i64 %9
   %list_len894.i = load i32, ptr %list_length_ptr893.i, align 4
   %list_iter_len_f64.i = uitofp i32 %list_len894.i to double
-  %iter_has_next1464.not.i = icmp eq i32 %list_len894.i, 0
-  br i1 %iter_has_next1464.not.i, label %b148.i, label %for88_yield.i
+  %iter_has_next_pos1480.not.i = icmp eq i32 %list_len894.i, 0
+  br i1 %iter_has_next_pos1480.not.i, label %b90.i, label %for62_yield.i
 
-for88_yield.i:                                    ; preds = %list_table_grow_after844.i, %list_grow_after1076.i
-  %iter_next14631465.i = phi double [ %iter_next.i, %list_grow_after1076.i ], [ 0.000000e+00, %list_table_grow_after844.i ]
-  %iter_next.i = fadd double %iter_next14631465.i, 1.000000e+00
-  %list_iter_index.i = fptoui double %iter_next14631465.i to i32
+for62_yield.i:                                    ; preds = %list_table_grow_after844.i, %list_grow_after1076.i
+  %iter_next14791481.i = phi double [ %iter_next.i, %list_grow_after1076.i ], [ 0.000000e+00, %list_table_grow_after844.i ]
+  %iter_next.i = fadd double %iter_next14791481.i, 1.000000e+00
+  %list_iter_index.i = fptoui double %iter_next14791481.i to i32
   %list_value_base_slot_base910.i = load ptr, ptr @pyib_list_value_ptrs, align 8
   %list_value_base_slot911.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base910.i, i64 %9
   %list_value_base912.i = load ptr, ptr %list_value_base_slot911.i, align 8
@@ -852,7 +852,7 @@ for88_yield.i:                                    ; preds = %list_table_grow_aft
   %list_value_base_slot977.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base910.i, i64 %25
   %list_value_base978.i = load ptr, ptr %list_value_base_slot977.i, align 8
   %list_value984.i = load double, ptr %list_value_base978.i, align 8
-  %list_value_ptr1025.i = getelementptr inbounds double, ptr %list_value_base978.i, i64 1
+  %list_value_ptr1025.i = getelementptr inbounds nuw i8, ptr %list_value_base978.i, i64 8
   %list_value1030.i = load double, ptr %list_value_ptr1025.i, align 8
   %fadd.i = fadd double %list_value984.i, %list_value1030.i
   %list_length_ptr_base1067.i = load ptr, ptr @pyib_list_lengths, align 8
@@ -864,7 +864,7 @@ for88_yield.i:                                    ; preds = %list_table_grow_aft
   %list_needs_growth1074.not.i = icmp ult i32 %list_len1069.i, %list_capacity1073.i
   br i1 %list_needs_growth1074.not.i, label %list_grow_after1076.i, label %list_grow1075.i
 
-list_grow1075.i:                                  ; preds = %for88_yield.i
+list_grow1075.i:                                  ; preds = %for62_yield.i
   %list_tag_base_slot_base980.i = load ptr, ptr @pyib_list_tag_ptrs, align 8
   %list_capacity_doubled1077.i = shl i32 %list_capacity1073.i, 1
   %list_required_capacity1078.i = add i32 %list_len1069.i, 1
@@ -882,7 +882,7 @@ list_grow1075.i:                                  ; preds = %for88_yield.i
   store i32 %list_new_capacity1080.i, ptr %list_capacity_ptr1072.i, align 4
   br label %list_grow_after1076.i
 
-list_grow_after1076.i:                            ; preds = %list_grow1075.i, %for88_yield.i
+list_grow_after1076.i:                            ; preds = %list_grow1075.i, %for62_yield.i
   %list_value_base_slot_base1092.i = load ptr, ptr @pyib_list_value_ptrs, align 8
   %list_value_base_slot1093.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base1092.i, i64 %23
   %list_value_base1094.i = load ptr, ptr %list_value_base_slot1093.i, align 8
@@ -896,135 +896,135 @@ list_grow_after1076.i:                            ; preds = %list_grow1075.i, %f
   store i32 0, ptr %list_tag_ptr1099.i, align 4
   %list_len_inc1100.i = add i32 %list_len1069.i, 1
   store i32 %list_len_inc1100.i, ptr %list_length_ptr1068.i, align 4
-  %iter_has_next.i = fcmp olt double %iter_next.i, %list_iter_len_f64.i
-  br i1 %iter_has_next.i, label %for88_yield.i, label %b148.i
+  %iter_has_next_pos.i = fcmp olt double %iter_next.i, %list_iter_len_f64.i
+  br i1 %iter_has_next_pos.i, label %for62_yield.i, label %b90.i
 
-for154_yield.i:                                   ; preds = %b148.i, %print_after1198.i
-  %iter_next114514701472.i = phi double [ %iter_next1145.i, %print_after1198.i ], [ 0.000000e+00, %b148.i ]
-  %iter_next1145.i = fadd double %iter_next114514701472.i, 1.000000e+00
-  %list_iter_index1156.i = fptoui double %iter_next114514701472.i to i32
-  %list_value_base_slot_base1158.i = load ptr, ptr @pyib_list_value_ptrs, align 8
-  %list_value_base_slot1159.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base1158.i, i64 %23
-  %list_value_base1160.i = load ptr, ptr %list_value_base_slot1159.i, align 8
-  %27 = sext i32 %list_iter_index1156.i to i64
-  %list_value_ptr1161.i = getelementptr inbounds double, ptr %list_value_base1160.i, i64 %27
-  %list_tag_base_slot_base1162.i = load ptr, ptr @pyib_list_tag_ptrs, align 8
-  %list_tag_base_slot1163.i = getelementptr inbounds ptr, ptr %list_tag_base_slot_base1162.i, i64 %23
-  %list_tag_base1164.i = load ptr, ptr %list_tag_base_slot1163.i, align 8
-  %list_tag_ptr1165.i = getelementptr inbounds i32, ptr %list_tag_base1164.i, i64 %27
-  %list_value1166.i = load double, ptr %list_value_ptr1161.i, align 8
-  %list_tag1167.i = load i32, ptr %list_tag_ptr1165.i, align 4
-  switch i32 %list_tag1167.i, label %print_number1197.i [
-    i32 1, label %print_bool1192.i
-    i32 5, label %print_list1194.i
-    i32 7, label %print_tuple1195.i
-    i32 6, label %print_dict1196.i
-    i32 4, label %print_after1198.i
+for94_yield.i:                                    ; preds = %b90.i, %print_after1202.i
+  %iter_next114914861488.i = phi double [ %iter_next1149.i, %print_after1202.i ], [ 0.000000e+00, %b90.i ]
+  %iter_next1149.i = fadd double %iter_next114914861488.i, 1.000000e+00
+  %list_iter_index1160.i = fptoui double %iter_next114914861488.i to i32
+  %list_value_base_slot_base1162.i = load ptr, ptr @pyib_list_value_ptrs, align 8
+  %list_value_base_slot1163.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base1162.i, i64 %23
+  %list_value_base1164.i = load ptr, ptr %list_value_base_slot1163.i, align 8
+  %27 = sext i32 %list_iter_index1160.i to i64
+  %list_value_ptr1165.i = getelementptr inbounds double, ptr %list_value_base1164.i, i64 %27
+  %list_tag_base_slot_base1166.i = load ptr, ptr @pyib_list_tag_ptrs, align 8
+  %list_tag_base_slot1167.i = getelementptr inbounds ptr, ptr %list_tag_base_slot_base1166.i, i64 %23
+  %list_tag_base1168.i = load ptr, ptr %list_tag_base_slot1167.i, align 8
+  %list_tag_ptr1169.i = getelementptr inbounds i32, ptr %list_tag_base1168.i, i64 %27
+  %list_value1170.i = load double, ptr %list_value_ptr1165.i, align 8
+  %list_tag1171.i = load i32, ptr %list_tag_ptr1169.i, align 4
+  switch i32 %list_tag1171.i, label %print_number1201.i [
+    i32 1, label %print_bool1196.i
+    i32 5, label %print_list1198.i
+    i32 7, label %print_tuple1199.i
+    i32 6, label %print_dict1200.i
+    i32 4, label %print_after1202.i
   ]
 
-print_bool1192.i:                                 ; preds = %for154_yield.i
-  %bool_true1208.i = fcmp ueq double %list_value1166.i, 0.000000e+00
-  br i1 %bool_true1208.i, label %print_false1210.i, label %print_true1209.i
+print_bool1196.i:                                 ; preds = %for94_yield.i
+  %bool_true1212.i = fcmp ueq double %list_value1170.i, 0.000000e+00
+  br i1 %bool_true1212.i, label %print_false1214.i, label %print_true1213.i
 
-print_list1194.i:                                 ; preds = %for154_yield.i
-  %putchar1446.i = tail call i32 @putchar(i32 91)
-  %list_len_id1216.i = fptoui double %list_value1166.i to i32
-  %list_length_ptr_base1217.i = load ptr, ptr @pyib_list_lengths, align 8
-  %28 = sext i32 %list_len_id1216.i to i64
-  %list_length_ptr1218.i = getelementptr inbounds i32, ptr %list_length_ptr_base1217.i, i64 %28
-  %list_len1219.i = load i32, ptr %list_length_ptr1218.i, align 4
-  %print_list_keep_going12251468.not.i = icmp eq i32 %list_len1219.i, 0
-  br i1 %print_list_keep_going12251468.not.i, label %print_list_after1223.i, label %print_list_value1229.peel.i
+print_list1198.i:                                 ; preds = %for94_yield.i
+  %putchar1462.i = tail call i32 @putchar(i32 91)
+  %list_len_id1220.i = fptoui double %list_value1170.i to i32
+  %list_length_ptr_base1221.i = load ptr, ptr @pyib_list_lengths, align 8
+  %28 = sext i32 %list_len_id1220.i to i64
+  %list_length_ptr1222.i = getelementptr inbounds i32, ptr %list_length_ptr_base1221.i, i64 %28
+  %list_len1223.i = load i32, ptr %list_length_ptr1222.i, align 4
+  %print_list_keep_going12291484.not.i = icmp eq i32 %list_len1223.i, 0
+  br i1 %print_list_keep_going12291484.not.i, label %print_list_after1227.i, label %print_list_value1233.peel.i
 
-print_list_value1229.peel.i:                      ; preds = %print_list1194.i
-  %list_value_base_slot_base1232.peel.i = load ptr, ptr @pyib_list_value_ptrs, align 8
-  %list_value_base_slot1233.peel.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base1232.peel.i, i64 %28
-  %list_value_base1234.peel.i = load ptr, ptr %list_value_base_slot1233.peel.i, align 8
-  %list_value1240.peel.i = load double, ptr %list_value_base1234.peel.i, align 8
-  %print_inline_number_call1242.peel.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print_inline.33, double %list_value1240.peel.i)
-  %print_list_keep_going1225.peel.not.i = icmp eq i32 %list_len1219.i, 1
-  br i1 %print_list_keep_going1225.peel.not.i, label %print_list_after1223.i, label %print_list_body1222.i
+print_list_value1233.peel.i:                      ; preds = %print_list1198.i
+  %list_value_base_slot_base1236.peel.i = load ptr, ptr @pyib_list_value_ptrs, align 8
+  %list_value_base_slot1237.peel.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base1236.peel.i, i64 %28
+  %list_value_base1238.peel.i = load ptr, ptr %list_value_base_slot1237.peel.i, align 8
+  %list_value1244.peel.i = load double, ptr %list_value_base1238.peel.i, align 8
+  %print_inline_number_call1246.peel.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print_inline.33, double %list_value1244.peel.i)
+  %print_list_keep_going1229.peel.not.i = icmp eq i32 %list_len1223.i, 1
+  br i1 %print_list_keep_going1229.peel.not.i, label %print_list_after1227.i, label %print_list_body1226.i
 
-print_tuple1195.i:                                ; preds = %for154_yield.i
-  %putchar1442.i = tail call i32 @putchar(i32 40)
-  %list_len_id1247.i = fptoui double %list_value1166.i to i32
-  %list_length_ptr_base1248.i = load ptr, ptr @pyib_list_lengths, align 8
-  %29 = sext i32 %list_len_id1247.i to i64
-  %list_length_ptr1249.i = getelementptr inbounds i32, ptr %list_length_ptr_base1248.i, i64 %29
-  %list_len1250.i = load i32, ptr %list_length_ptr1249.i, align 4
-  %cond1483.i = icmp eq i32 %list_len1250.i, 0
-  br i1 %cond1483.i, label %print_tuple_close1277.i, label %print_list_value1260.peel.i
+print_tuple1199.i:                                ; preds = %for94_yield.i
+  %putchar1458.i = tail call i32 @putchar(i32 40)
+  %list_len_id1251.i = fptoui double %list_value1170.i to i32
+  %list_length_ptr_base1252.i = load ptr, ptr @pyib_list_lengths, align 8
+  %29 = sext i32 %list_len_id1251.i to i64
+  %list_length_ptr1253.i = getelementptr inbounds i32, ptr %list_length_ptr_base1252.i, i64 %29
+  %list_len1254.i = load i32, ptr %list_length_ptr1253.i, align 4
+  %cond1499.i = icmp eq i32 %list_len1254.i, 0
+  br i1 %cond1499.i, label %print_tuple_close1281.i, label %print_list_value1264.peel.i
 
-print_list_value1260.peel.i:                      ; preds = %print_tuple1195.i
-  %list_value_base_slot_base1263.peel.i = load ptr, ptr @pyib_list_value_ptrs, align 8
-  %list_value_base_slot1264.peel.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base1263.peel.i, i64 %29
-  %list_value_base1265.peel.i = load ptr, ptr %list_value_base_slot1264.peel.i, align 8
-  %list_value1271.peel.i = load double, ptr %list_value_base1265.peel.i, align 8
-  %print_inline_number_call1273.peel.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print_inline.33, double %list_value1271.peel.i)
-  %cond1484.i = icmp eq i32 %list_len1250.i, 1
-  br i1 %cond1484.i, label %print_tuple_single_comma1276.i, label %print_list_body1253.i
+print_list_value1264.peel.i:                      ; preds = %print_tuple1199.i
+  %list_value_base_slot_base1267.peel.i = load ptr, ptr @pyib_list_value_ptrs, align 8
+  %list_value_base_slot1268.peel.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base1267.peel.i, i64 %29
+  %list_value_base1269.peel.i = load ptr, ptr %list_value_base_slot1268.peel.i, align 8
+  %list_value1275.peel.i = load double, ptr %list_value_base1269.peel.i, align 8
+  %print_inline_number_call1277.peel.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print_inline.33, double %list_value1275.peel.i)
+  %cond1500.i = icmp eq i32 %list_len1254.i, 1
+  br i1 %cond1500.i, label %print_tuple_single_comma1280.i, label %print_list_body1257.i
 
-print_dict1196.i:                                 ; preds = %for154_yield.i
-  %putchar1441.i = tail call i32 @putchar(i32 123)
+print_dict1200.i:                                 ; preds = %for94_yield.i
+  %putchar1457.i = tail call i32 @putchar(i32 123)
   unreachable
 
-print_number1197.i:                               ; preds = %for154_yield.i
-  %print_number_call1324.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print.42, double %list_value1166.i)
-  br label %print_after1198.i
+print_number1201.i:                               ; preds = %for94_yield.i
+  %print_number_call1328.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print.42, double %list_value1170.i)
+  br label %print_after1202.i
 
-print_after1198.i:                                ; preds = %print_tuple_close1277.i, %print_list_after1223.i, %print_false1210.i, %print_true1209.i, %print_number1197.i, %for154_yield.i
-  %iter_has_next1144.i = fcmp olt double %iter_next1145.i, %list_iter_len_f641127.i
-  br i1 %iter_has_next1144.i, label %for154_yield.i, label %py_main.exit
+print_after1202.i:                                ; preds = %print_tuple_close1281.i, %print_list_after1227.i, %print_false1214.i, %print_true1213.i, %print_number1201.i, %for94_yield.i
+  %iter_has_next_pos1146.i = fcmp olt double %iter_next1149.i, %list_iter_len_f641127.i
+  br i1 %iter_has_next_pos1146.i, label %for94_yield.i, label %py_main.exit
 
-print_true1209.i:                                 ; preds = %print_bool1192.i
-  %puts1450.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.53)
-  br label %print_after1198.i
+print_true1213.i:                                 ; preds = %print_bool1196.i
+  %puts1466.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.53)
+  br label %print_after1202.i
 
-print_false1210.i:                                ; preds = %print_bool1192.i
-  %puts1449.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.52)
-  br label %print_after1198.i
+print_false1214.i:                                ; preds = %print_bool1196.i
+  %puts1465.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.52)
+  br label %print_after1202.i
 
-print_list_body1222.i:                            ; preds = %print_list_value1229.peel.i, %print_list_body1222.i
-  %storemerge14471469.i = phi i32 [ %print_list_next1244.i, %print_list_body1222.i ], [ 1, %print_list_value1229.peel.i ]
-  %print_list_comma_call1230.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @list_comma.32)
-  %list_value_base_slot_base1232.i = load ptr, ptr @pyib_list_value_ptrs, align 8
-  %list_value_base_slot1233.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base1232.i, i64 %28
-  %list_value_base1234.i = load ptr, ptr %list_value_base_slot1233.i, align 8
-  %30 = sext i32 %storemerge14471469.i to i64
-  %list_value_ptr1235.i = getelementptr inbounds double, ptr %list_value_base1234.i, i64 %30
-  %list_value1240.i = load double, ptr %list_value_ptr1235.i, align 8
-  %print_inline_number_call1242.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print_inline.33, double %list_value1240.i)
-  %print_list_next1244.i = add nuw i32 %storemerge14471469.i, 1
-  %print_list_keep_going1225.i = icmp ult i32 %print_list_next1244.i, %list_len1219.i
-  br i1 %print_list_keep_going1225.i, label %print_list_body1222.i, label %print_list_after1223.i, !llvm.loop !5
+print_list_body1226.i:                            ; preds = %print_list_value1233.peel.i, %print_list_body1226.i
+  %storemerge14631485.i = phi i32 [ %print_list_next1248.i, %print_list_body1226.i ], [ 1, %print_list_value1233.peel.i ]
+  %print_list_comma_call1234.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @list_comma.32)
+  %list_value_base_slot_base1236.i = load ptr, ptr @pyib_list_value_ptrs, align 8
+  %list_value_base_slot1237.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base1236.i, i64 %28
+  %list_value_base1238.i = load ptr, ptr %list_value_base_slot1237.i, align 8
+  %30 = sext i32 %storemerge14631485.i to i64
+  %list_value_ptr1239.i = getelementptr inbounds double, ptr %list_value_base1238.i, i64 %30
+  %list_value1244.i = load double, ptr %list_value_ptr1239.i, align 8
+  %print_inline_number_call1246.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print_inline.33, double %list_value1244.i)
+  %print_list_next1248.i = add nuw i32 %storemerge14631485.i, 1
+  %print_list_keep_going1229.i = icmp ult i32 %print_list_next1248.i, %list_len1223.i
+  br i1 %print_list_keep_going1229.i, label %print_list_body1226.i, label %print_list_after1227.i, !llvm.loop !5
 
-print_list_after1223.i:                           ; preds = %print_list_body1222.i, %print_list_value1229.peel.i, %print_list1194.i
-  %puts1448.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.51)
-  br label %print_after1198.i
+print_list_after1227.i:                           ; preds = %print_list_body1226.i, %print_list_value1233.peel.i, %print_list1198.i
+  %puts1464.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.51)
+  br label %print_after1202.i
 
-print_list_body1253.i:                            ; preds = %print_list_value1260.peel.i, %print_list_body1253.i
-  %storemerge14431467.i = phi i32 [ %print_list_next1275.i, %print_list_body1253.i ], [ 1, %print_list_value1260.peel.i ]
-  %print_list_comma_call1261.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @list_comma.32)
-  %list_value_base_slot_base1263.i = load ptr, ptr @pyib_list_value_ptrs, align 8
-  %list_value_base_slot1264.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base1263.i, i64 %29
-  %list_value_base1265.i = load ptr, ptr %list_value_base_slot1264.i, align 8
-  %31 = sext i32 %storemerge14431467.i to i64
-  %list_value_ptr1266.i = getelementptr inbounds double, ptr %list_value_base1265.i, i64 %31
-  %list_value1271.i = load double, ptr %list_value_ptr1266.i, align 8
-  %print_inline_number_call1273.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print_inline.33, double %list_value1271.i)
-  %print_list_next1275.i = add nuw i32 %storemerge14431467.i, 1
-  %print_list_keep_going1256.i = icmp ult i32 %print_list_next1275.i, %list_len1250.i
-  br i1 %print_list_keep_going1256.i, label %print_list_body1253.i, label %print_tuple_close1277.i, !llvm.loop !6
+print_list_body1257.i:                            ; preds = %print_list_value1264.peel.i, %print_list_body1257.i
+  %storemerge14591483.i = phi i32 [ %print_list_next1279.i, %print_list_body1257.i ], [ 1, %print_list_value1264.peel.i ]
+  %print_list_comma_call1265.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @list_comma.32)
+  %list_value_base_slot_base1267.i = load ptr, ptr @pyib_list_value_ptrs, align 8
+  %list_value_base_slot1268.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base1267.i, i64 %29
+  %list_value_base1269.i = load ptr, ptr %list_value_base_slot1268.i, align 8
+  %31 = sext i32 %storemerge14591483.i to i64
+  %list_value_ptr1270.i = getelementptr inbounds double, ptr %list_value_base1269.i, i64 %31
+  %list_value1275.i = load double, ptr %list_value_ptr1270.i, align 8
+  %print_inline_number_call1277.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print_inline.33, double %list_value1275.i)
+  %print_list_next1279.i = add nuw i32 %storemerge14591483.i, 1
+  %print_list_keep_going1260.i = icmp ult i32 %print_list_next1279.i, %list_len1254.i
+  br i1 %print_list_keep_going1260.i, label %print_list_body1257.i, label %print_tuple_close1281.i, !llvm.loop !6
 
-print_tuple_single_comma1276.i:                   ; preds = %print_list_value1260.peel.i
-  %putchar1444.i = tail call i32 @putchar(i32 44)
-  br label %print_tuple_close1277.i
+print_tuple_single_comma1280.i:                   ; preds = %print_list_value1264.peel.i
+  %putchar1460.i = tail call i32 @putchar(i32 44)
+  br label %print_tuple_close1281.i
 
-print_tuple_close1277.i:                          ; preds = %print_list_body1253.i, %print_tuple_single_comma1276.i, %print_tuple1195.i
-  %puts1445.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.50)
-  br label %print_after1198.i
+print_tuple_close1281.i:                          ; preds = %print_list_body1257.i, %print_tuple_single_comma1280.i, %print_tuple1199.i
+  %puts1461.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.50)
+  br label %print_after1202.i
 
-py_main.exit:                                     ; preds = %print_after1198.i, %b148.i
+py_main.exit:                                     ; preds = %print_after1202.i, %b90.i
   ret i32 0
 }
 

@@ -381,7 +381,7 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                     Some(CallTarget::Range) => Some(TAG_RANGE),
                     Some(CallTarget::List) | Some(CallTarget::Reversed) => Some(TAG_LIST),
                     Some(CallTarget::Tuple) => Some(TAG_TUPLE),
-                    Some(CallTarget::Str) => args.first().copied().flatten(),
+                    Some(CallTarget::Str) => Some(TAG_STRING),
                     Some(CallTarget::Exit) => None,
                     Some(CallTarget::Format) => {
                         let _ = stack.pop();
@@ -717,6 +717,32 @@ fn build_cfg_leaders(
         }
     }
     leaders
+}
+
+/// Offsets that are reached by a jump or exception edge (loop headers, branch
+/// merges, handler entries). Compile-time constant tracking for locals is only
+/// sound within straight-line code, so it must be reset when entering one of
+/// these blocks.
+fn collect_jump_targets(
+    instructions: &[PyInstruction],
+    exc_table: &[ExceptionEntry],
+) -> HashSet<usize> {
+    let mut targets = HashSet::new();
+    for instruction in instructions {
+        if (is_conditional_jump(&instruction.opname)
+            || is_unconditional_jump(&instruction.opname)
+            || instruction.opname == "FOR_ITER")
+            && jump_target(instruction).is_ok()
+        {
+            if let Ok(target) = jump_target(instruction) {
+                targets.insert(target);
+            }
+        }
+    }
+    for entry in exc_table {
+        targets.insert(entry.target);
+    }
+    targets
 }
 
 fn collect_get_iter_successors(instructions: &[PyInstruction]) -> HashMap<usize, usize> {

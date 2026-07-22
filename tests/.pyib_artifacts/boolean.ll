@@ -1,14 +1,14 @@
 ; ModuleID = 'pyib'
 source_filename = "pyib"
 
-@str.26 = private unnamed_addr constant [5 x i8] c"True\00", align 1
-@str.27 = private unnamed_addr constant [6 x i8] c"False\00", align 1
+@str.28 = private unnamed_addr constant [5 x i8] c"True\00", align 1
+@str.29 = private unnamed_addr constant [6 x i8] c"False\00", align 1
 
 ; Function Attrs: nofree nounwind
 define noundef i32 @main() local_unnamed_addr #0 {
 entry:
-  %puts258.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.26)
-  %puts259.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.27)
+  %puts285.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.28)
+  %puts286.i = tail call i32 @puts(ptr nonnull dereferenceable(1) @str.29)
   ret i32 0
 }
 

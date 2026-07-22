@@ -1,0 +1,503 @@
+// Heap-backed runtime strings.
+//
+// Every string value is `TAG_STRING` with its `value` slot holding an integer id
+// into a pair of module-global tables:
+//   * `pyib_string_ptrs`    - `char**`, each entry a NUL-terminated byte buffer
+//   * `pyib_string_lengths` - `i32*`, the character count of each string
+//
+// Compile-time string constants occupy ids `0..num_string_constants` and are
+// preloaded at program start (their buffers point at static globals). Values
+// produced at runtime (`str(n)`, concatenation, f-strings) allocate a fresh
+// buffer with `malloc` and are appended with ids `>= num_string_constants`; the
+// tables grow via `realloc`, mirroring the list/dict id tables. Strings are
+// immutable, so buffers are never mutated in place and are intentionally leaked
+// (the process is short-lived).
+
+/// Populate the string table with the compile-time constants. Emitted once at
+/// the start of `main`, before `py_main` runs.
+fn emit_string_table_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
+    let count = state.num_string_constants;
+    if count == 0 {
+        // No constants: the tables stay null with capacity 0 and grow lazily.
+        return Ok(());
+    }
+    let capacity = state.i32_type.const_int(count as u64, false);
+    let ptrs = emit_malloc(
+        state,
+        state.i32_type.const_int(count as u64 * 8, false),
+        "string_ptrs_alloc",
+    )?;
+    let lengths = emit_malloc(
+        state,
+        state.i32_type.const_int(count as u64 * 4, false),
+        "string_lengths_alloc",
+    )?;
+    state
+        .builder
+        .build_store(state.string_ptrs_ptr, ptrs)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(state.string_lengths_ptr, lengths)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(state.string_table_capacity_ptr, capacity)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(state.next_string_id_ptr, capacity)
+        .map_err(builder_error)?;
+
+    let string_values = state.string_values.clone();
+    for (index, text) in string_values.iter().enumerate() {
+        let global = state
+            .builder
+            .build_global_string_ptr(text, &format!("str_data_{index}"))
+            .map_err(builder_error)?
+            .as_pointer_value();
+        let idx = state.i32_type.const_int(index as u64, false);
+        let ptr_slot = unsafe {
+            state
+                .builder
+                .build_in_bounds_gep(state.ptr_type, ptrs, &[idx], "string_init_ptr_slot")
+                .map_err(builder_error)?
+        };
+        state
+            .builder
+            .build_store(ptr_slot, global)
+            .map_err(builder_error)?;
+        let len_slot = unsafe {
+            state
+                .builder
+                .build_in_bounds_gep(state.i32_type, lengths, &[idx], "string_init_len_slot")
+                .map_err(builder_error)?
+        };
+        state
+            .builder
+            .build_store(
+                len_slot,
+                state.i32_type.const_int(text.chars().count() as u64, false),
+            )
+            .map_err(builder_error)?;
+    }
+    Ok(())
+}
+
+/// Load the byte-buffer pointer for string `id`.
+fn emit_string_ptr<'ctx>(
+    state: &CompilerState<'ctx>,
+    id: IntValue<'ctx>,
+) -> Result<PointerValue<'ctx>, String> {
+    let base = state
+        .builder
+        .build_load(state.ptr_type, state.string_ptrs_ptr, "string_ptrs_base")
+        .map_err(builder_error)?
+        .into_pointer_value();
+    let slot = unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(state.ptr_type, base, &[id], "string_ptr_slot")
+            .map_err(builder_error)?
+    };
+    Ok(state
+        .builder
+        .build_load(state.ptr_type, slot, "string_ptr")
+        .map_err(builder_error)?
+        .into_pointer_value())
+}
+
+/// Load the character length of string `id`.
+fn emit_string_len<'ctx>(
+    state: &CompilerState<'ctx>,
+    id: IntValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let base = state
+        .builder
+        .build_load(state.ptr_type, state.string_lengths_ptr, "string_lengths_base")
+        .map_err(builder_error)?
+        .into_pointer_value();
+    let slot = unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(state.i32_type, base, &[id], "string_len_slot")
+            .map_err(builder_error)?
+    };
+    Ok(state
+        .builder
+        .build_load(state.i32_type, slot, "string_len")
+        .map_err(builder_error)?
+        .into_int_value())
+}
+
+/// Append a freshly built buffer to the string table, returning the new id as a
+/// float (ready to store in a `TAG_STRING` value slot).
+fn emit_register_string<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    buffer: PointerValue<'ctx>,
+    length: IntValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    let id = state
+        .builder
+        .build_load(state.i32_type, state.next_string_id_ptr, "new_string_id")
+        .map_err(builder_error)?
+        .into_int_value();
+    emit_grow_id_table(
+        state,
+        id,
+        state.string_table_capacity_ptr,
+        &[state.string_ptrs_ptr],
+        &[state.string_lengths_ptr],
+        INITIAL_STRING_TABLE_CAPACITY,
+        "string",
+    )?;
+    let ptr_base = state
+        .builder
+        .build_load(state.ptr_type, state.string_ptrs_ptr, "string_ptrs_store_base")
+        .map_err(builder_error)?
+        .into_pointer_value();
+    let ptr_slot = unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(state.ptr_type, ptr_base, &[id], "string_store_ptr_slot")
+            .map_err(builder_error)?
+    };
+    state
+        .builder
+        .build_store(ptr_slot, buffer)
+        .map_err(builder_error)?;
+    let len_base = state
+        .builder
+        .build_load(state.ptr_type, state.string_lengths_ptr, "string_lengths_store_base")
+        .map_err(builder_error)?
+        .into_pointer_value();
+    let len_slot = unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(state.i32_type, len_base, &[id], "string_store_len_slot")
+            .map_err(builder_error)?
+    };
+    state
+        .builder
+        .build_store(len_slot, length)
+        .map_err(builder_error)?;
+    let next = state
+        .builder
+        .build_int_add(id, state.i32_type.const_int(1, false), "next_string_id")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(state.next_string_id_ptr, next)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unsigned_int_to_float(id, state.f64_type, "new_string_id_f64")
+        .map_err(builder_error)
+}
+
+/// Format a numeric value as a decimal string (matching `print`'s `%.15g`).
+fn emit_number_to_string<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: FloatValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let buffer = emit_malloc(state, state.i32_type.const_int(32, false), "num_str_buf")?;
+    let fmt = state
+        .builder
+        .build_global_string_ptr("%.15g", "num_str_fmt")
+        .map_err(builder_error)?;
+    let written = state
+        .builder
+        .build_call(
+            state.snprintf_fn,
+            &[
+                buffer.into(),
+                state.i32_type.const_int(32, false).into(),
+                fmt.as_pointer_value().into(),
+                value.into(),
+            ],
+            "num_str_len",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "snprintf returned void".to_owned())?
+        .into_int_value();
+    let id = emit_register_string(state, buffer, written)?;
+    Ok(RuntimeValue {
+        value: id,
+        tag: tag_const(state, TAG_STRING),
+    })
+}
+
+/// Convert any value to its `str()` representation.
+fn emit_to_string<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: StackValueInfo<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let known = value
+        .known_tag
+        .or_else(|| value.runtime.tag.get_zero_extended_constant());
+    match known {
+        Some(TAG_STRING) => Ok(value.runtime),
+        Some(TAG_BOOL) => Ok(RuntimeValue {
+            value: emit_bool_string_id(state, value.runtime.value)?,
+            tag: tag_const(state, TAG_STRING),
+        }),
+        Some(TAG_NUMBER) => emit_number_to_string(state, value.runtime.value),
+        Some(other) => Err(format!(
+            "str() of a value with tag {other} is not supported"
+        )),
+        None => emit_to_string_runtime(state, value.runtime),
+    }
+}
+
+fn emit_bool_string_id<'ctx>(
+    state: &CompilerState<'ctx>,
+    value: FloatValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    let is_true = state
+        .builder
+        .build_float_compare(FloatPredicate::ONE, value, state.f64_type.const_float(0.0), "bool_str_true")
+        .map_err(builder_error)?;
+    Ok(state
+        .builder
+        .build_select(
+            is_true,
+            state.f64_type.const_float(state.true_string_id as f64),
+            state.f64_type.const_float(state.false_string_id as f64),
+            "bool_str_id",
+        )
+        .map_err(builder_error)?
+        .into_float_value())
+}
+
+/// Runtime `str()` dispatch when the value's tag is not known at compile time.
+fn emit_to_string_runtime<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while converting to string".to_owned())?;
+    let result_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "str_result_id")
+        .map_err(builder_error)?;
+
+    let string_bb = state.context.append_basic_block(function, "str_is_string");
+    let bool_bb = state.context.append_basic_block(function, "str_is_bool");
+    let number_bb = state.context.append_basic_block(function, "str_is_number");
+    let after_bb = state.context.append_basic_block(function, "str_after");
+    let check_bool_bb = state.context.append_basic_block(function, "str_check_bool");
+
+    let is_string = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::EQ, value.tag, tag_const(state, TAG_STRING), "str_tag_is_string")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_string, string_bb, check_bool_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(check_bool_bb);
+    let is_bool = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::EQ, value.tag, tag_const(state, TAG_BOOL), "str_tag_is_bool")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_bool, bool_bb, number_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(string_bb);
+    state.builder.build_store(result_ptr, value.value).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+
+    state.builder.position_at_end(bool_bb);
+    let bool_id = emit_bool_string_id(state, value.value)?;
+    state.builder.build_store(result_ptr, bool_id).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+
+    state.builder.position_at_end(number_bb);
+    let number = emit_number_to_string(state, value.value)?;
+    state.builder.build_store(result_ptr, number.value).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+
+    state.builder.position_at_end(after_bb);
+    let id = state
+        .builder
+        .build_load(state.f64_type, result_ptr, "str_result")
+        .map_err(builder_error)?
+        .into_float_value();
+    Ok(RuntimeValue {
+        value: id,
+        tag: tag_const(state, TAG_STRING),
+    })
+}
+
+/// Build a string by substituting `arg` (converted with `str()`) into a
+/// compile-time-constant `template` at its first `placeholder` occurrence.
+/// Used for `"..%s.." % x` and `"..{}..".format(x)` when the argument is only
+/// known at runtime.
+fn emit_format_substitute<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    template: &str,
+    placeholder: &str,
+    arg: StackValueInfo<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let Some(split) = template.find(placeholder) else {
+        return Err(format!("format template has no '{placeholder}' placeholder"));
+    };
+    let prefix = &template[..split];
+    let suffix = &template[split + placeholder.len()..];
+
+    let arg_string = emit_to_string(state, arg)?;
+    let arg_id = float_to_i32(state, arg_string.value, "fmt_arg_id")?;
+    let arg_ptr = emit_string_ptr(state, arg_id)?;
+    let arg_len = emit_string_len(state, arg_id)?;
+
+    let prefix_len = state.i32_type.const_int(prefix.len() as u64, false);
+    let suffix_len = state.i32_type.const_int(suffix.len() as u64, false);
+    let prefix_chars = prefix.chars().count() as u64;
+    let suffix_chars = suffix.chars().count() as u64;
+
+    let total_bytes = state
+        .builder
+        .build_int_add(
+            state
+                .builder
+                .build_int_add(prefix_len, arg_len, "fmt_prefix_arg")
+                .map_err(builder_error)?,
+            suffix_len,
+            "fmt_total_bytes",
+        )
+        .map_err(builder_error)?;
+    let buf_size = state
+        .builder
+        .build_int_add(total_bytes, state.i32_type.const_int(1, false), "fmt_buf_size")
+        .map_err(builder_error)?;
+    let buffer = emit_malloc(state, buf_size, "fmt_buf")?;
+
+    let i8 = state.context.i8_type();
+    if !prefix.is_empty() {
+        let prefix_global = state
+            .builder
+            .build_global_string_ptr(prefix, "fmt_prefix")
+            .map_err(builder_error)?
+            .as_pointer_value();
+        state
+            .builder
+            .build_call(state.memcpy_fn, &[buffer.into(), prefix_global.into(), prefix_len.into()], "fmt_copy_prefix")
+            .map_err(builder_error)?;
+    }
+    let after_prefix = unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(i8, buffer, &[prefix_len], "fmt_after_prefix")
+            .map_err(builder_error)?
+    };
+    state
+        .builder
+        .build_call(state.memcpy_fn, &[after_prefix.into(), arg_ptr.into(), arg_len.into()], "fmt_copy_arg")
+        .map_err(builder_error)?;
+    if !suffix.is_empty() {
+        let prefix_arg_len = state
+            .builder
+            .build_int_add(prefix_len, arg_len, "fmt_prefix_arg_len")
+            .map_err(builder_error)?;
+        let after_arg = unsafe {
+            state
+                .builder
+                .build_in_bounds_gep(i8, buffer, &[prefix_arg_len], "fmt_after_arg")
+                .map_err(builder_error)?
+        };
+        let suffix_global = state
+            .builder
+            .build_global_string_ptr(suffix, "fmt_suffix")
+            .map_err(builder_error)?
+            .as_pointer_value();
+        state
+            .builder
+            .build_call(state.memcpy_fn, &[after_arg.into(), suffix_global.into(), suffix_len.into()], "fmt_copy_suffix")
+            .map_err(builder_error)?;
+    }
+    let terminator = unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(i8, buffer, &[total_bytes], "fmt_terminator")
+            .map_err(builder_error)?
+    };
+    state
+        .builder
+        .build_store(terminator, i8.const_zero())
+        .map_err(builder_error)?;
+
+    // Character length: constant prefix/suffix plus the runtime argument length.
+    let char_len = state
+        .builder
+        .build_int_add(
+            arg_len,
+            state.i32_type.const_int(prefix_chars + suffix_chars, false),
+            "fmt_char_len",
+        )
+        .map_err(builder_error)?;
+    let id = emit_register_string(state, buffer, char_len)?;
+    Ok(RuntimeValue {
+        value: id,
+        tag: tag_const(state, TAG_STRING),
+    })
+}
+
+/// Concatenate two runtime strings into a freshly allocated buffer.
+fn emit_runtime_concat<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let lhs_id = float_to_i32(state, lhs.value, "concat_lhs_id")?;
+    let rhs_id = float_to_i32(state, rhs.value, "concat_rhs_id")?;
+    let lhs_ptr = emit_string_ptr(state, lhs_id)?;
+    let lhs_len = emit_string_len(state, lhs_id)?;
+    let rhs_ptr = emit_string_ptr(state, rhs_id)?;
+    let rhs_len = emit_string_len(state, rhs_id)?;
+    let total = state
+        .builder
+        .build_int_add(lhs_len, rhs_len, "concat_len")
+        .map_err(builder_error)?;
+    let buf_size = state
+        .builder
+        .build_int_add(total, state.i32_type.const_int(1, false), "concat_buf_size")
+        .map_err(builder_error)?;
+    let buffer = emit_malloc(state, buf_size, "concat_buf")?;
+    state
+        .builder
+        .build_call(state.memcpy_fn, &[buffer.into(), lhs_ptr.into(), lhs_len.into()], "concat_copy_lhs")
+        .map_err(builder_error)?;
+    let second = unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(state.context.i8_type(), buffer, &[lhs_len], "concat_second")
+            .map_err(builder_error)?
+    };
+    state
+        .builder
+        .build_call(state.memcpy_fn, &[second.into(), rhs_ptr.into(), rhs_len.into()], "concat_copy_rhs")
+        .map_err(builder_error)?;
+    let terminator = unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(state.context.i8_type(), buffer, &[total], "concat_terminator")
+            .map_err(builder_error)?
+    };
+    state
+        .builder
+        .build_store(terminator, state.context.i8_type().const_zero())
+        .map_err(builder_error)?;
+    let id = emit_register_string(state, buffer, total)?;
+    Ok(RuntimeValue {
+        value: id,
+        tag: tag_const(state, TAG_STRING),
+    })
+}

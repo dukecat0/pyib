@@ -11,6 +11,7 @@ const TAG_EXCEPTION: u64 = 8;
 const TAG_EXC_CLASS: u64 = 9;
 const INITIAL_LIST_TABLE_CAPACITY: u64 = 256;
 const INITIAL_DICT_TABLE_CAPACITY: u64 = 256;
+const INITIAL_STRING_TABLE_CAPACITY: u64 = 256;
 const INITIAL_LIST_CAPACITY: u64 = 8;
 const INITIAL_DICT_CAPACITY: u64 = 8;
 
@@ -52,6 +53,15 @@ struct CompilerState<'ctx> {
     realloc_fn: FunctionValue<'ctx>,
     free_fn: FunctionValue<'ctx>,
     exit_fn: FunctionValue<'ctx>,
+    snprintf_fn: FunctionValue<'ctx>,
+    memcpy_fn: FunctionValue<'ctx>,
+    string_ptrs_ptr: PointerValue<'ctx>,
+    string_lengths_ptr: PointerValue<'ctx>,
+    next_string_id_ptr: PointerValue<'ctx>,
+    string_table_capacity_ptr: PointerValue<'ctx>,
+    num_string_constants: usize,
+    true_string_id: usize,
+    false_string_id: usize,
     functions: HashMap<String, FunctionValue<'ctx>>,
     function_names: HashSet<String>,
     function_return_tags: HashMap<String, u64>,

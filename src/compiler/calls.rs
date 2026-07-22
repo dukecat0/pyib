@@ -256,7 +256,8 @@ fn emit_call<'ctx>(
                     format!("str expects one argument, got {argc}"),
                 ));
             }
-            push_value(state, unit, args[0].runtime)
+            let rendered = emit_to_string(state, args[0])?;
+            push_value(state, unit, rendered)
         }
         Some(CallTarget::List) => {
             if args.len() != 1 {
@@ -908,15 +909,21 @@ fn emit_len_value<'ctx>(
     value: StackValueInfo<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
     if known_or_const_tag(value, TAG_STRING) {
-        let Some(id) = value
+        if let Some(id) = value
             .known_string_id
             .or_else(|| const_string_id(state, value.runtime.value))
-        else {
-            return Err("len currently requires known string constants".to_owned());
-        };
-        return Ok(state
-            .f64_type
-            .const_float(state.string_values[id].chars().count() as f64));
+        {
+            return Ok(state
+                .f64_type
+                .const_float(state.string_values[id].chars().count() as f64));
+        }
+        // Runtime string: read its length from the heap table.
+        let id = float_to_i32(state, value.runtime.value, "len_string_id")?;
+        let length = emit_string_len(state, id)?;
+        return state
+            .builder
+            .build_unsigned_int_to_float(length, state.f64_type, "len_string_f64")
+            .map_err(builder_error);
     }
     let len = match value
         .known_tag

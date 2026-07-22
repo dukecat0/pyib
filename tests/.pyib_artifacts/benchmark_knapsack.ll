@@ -16,63 +16,65 @@ declare ptr @malloc(i32) local_unnamed_addr
 
 declare ptr @realloc(ptr, i32) local_unnamed_addr
 
-declare void @exit(i32) local_unnamed_addr
+; Function Attrs: nofree
+declare void @exit(i32) local_unnamed_addr #1
 
-define internal fastcc double @py_fn_best_value(double %0, i32 %1, double %2, double %3, double %4) unnamed_addr {
+; Function Attrs: nofree
+define internal fastcc double @py_fn_best_value(double %0, i32 %1, double %2, double %3, double %4) unnamed_addr #1 {
 entry:
   %cmp = fcmp ugt double %2, 0.000000e+00
-  br i1 %cmp, label %b14, label %common.ret
+  br i1 %cmp, label %b12, label %common.ret
 
-common.ret:                                       ; preds = %subscr_index, %b98, %b160, %b14, %entry
-  %common.ret.op = phi double [ 0.000000e+00, %entry ], [ 0.000000e+00, %b14 ], [ %fadd378, %b160 ], [ %call, %b98 ], [ %call, %subscr_index ]
+common.ret:                                       ; preds = %subscr_index, %b62, %b100, %b12, %entry
+  %common.ret.op = phi double [ 0.000000e+00, %entry ], [ 0.000000e+00, %b12 ], [ %fadd398, %b100 ], [ %call, %b62 ], [ %call, %subscr_index ]
   ret double %common.ret.op
 
-b14:                                              ; preds = %entry
+b12:                                              ; preds = %entry
   %list_len_id = fptoui double %3 to i32
   %list_length_ptr_base = load ptr, ptr @pyib_list_lengths, align 8
   %5 = sext i32 %list_len_id to i64
   %list_length_ptr = getelementptr inbounds i32, ptr %list_length_ptr_base, i64 %5
   %list_len = load i32, ptr %list_length_ptr, align 4
   %len_f64 = uitofp i32 %list_len to double
-  %cmp57 = fcmp oeq double %len_f64, %0
-  br i1 %cmp57, label %common.ret, label %b44
+  %cmp67 = fcmp oeq double %0, %len_f64
+  br i1 %cmp67, label %common.ret, label %b28
 
-b44:                                              ; preds = %b14
+b28:                                              ; preds = %b12
   %fadd = fadd double %0, 1.000000e+00
   %call = tail call fastcc double @py_fn_best_value(double %fadd, i32 0, double %2, double %3, double %4)
   %subscr_is_slice = icmp eq i32 %1, 3
   br i1 %subscr_is_slice, label %subscr_slice, label %subscr_index
 
-b98:                                              ; preds = %subscr_index
-  %list_load_id253 = fptoui double %4 to i32
-  %6 = sext i32 %list_load_id253 to i64
-  %list_value_base_slot255 = getelementptr inbounds ptr, ptr %list_value_base_slot_base, i64 %6
-  %list_value_base256 = load ptr, ptr %list_value_base_slot255, align 8
-  %list_value_ptr257 = getelementptr inbounds double, ptr %list_value_base256, i64 %7
-  %list_value262 = load double, ptr %list_value_ptr257, align 8
+b62:                                              ; preds = %subscr_index
+  %list_load_id273 = fptoui double %4 to i32
+  %6 = sext i32 %list_load_id273 to i64
+  %list_value_base_slot275 = getelementptr inbounds ptr, ptr %list_value_base_slot_base, i64 %6
+  %list_value_base276 = load ptr, ptr %list_value_base_slot275, align 8
+  %list_value_ptr277 = getelementptr inbounds double, ptr %list_value_base276, i64 %7
+  %list_value282 = load double, ptr %list_value_ptr277, align 8
   %fsub = fsub double %2, %list_value
-  %call361 = tail call fastcc double @py_fn_best_value(double %fadd, i32 0, double %fsub, double %3, double %4)
-  %fadd378 = fadd double %list_value262, %call361
-  %cmp413 = fcmp ogt double %fadd378, %call
-  br i1 %cmp413, label %b160, label %common.ret
+  %call381 = tail call fastcc double @py_fn_best_value(double %fadd, i32 0, double %fsub, double %3, double %4)
+  %fadd398 = fadd double %list_value282, %call381
+  %cmp433 = fcmp ogt double %fadd398, %call
+  br i1 %cmp433, label %b100, label %common.ret
 
-b160:                                             ; preds = %b98
+b100:                                             ; preds = %b62
   br label %common.ret
 
-subscr_slice:                                     ; preds = %b44
-  tail call void @exit(i32 1)
+subscr_slice:                                     ; preds = %b28
+  tail call void @exit(i32 1) #3
   unreachable
 
-subscr_index:                                     ; preds = %b44
-  %subscr_index174 = fptoui double %0 to i32
+subscr_index:                                     ; preds = %b28
+  %subscr_index194 = fptoui double %0 to i32
   %list_value_base_slot_base = load ptr, ptr @pyib_list_value_ptrs, align 8
   %list_value_base_slot = getelementptr inbounds ptr, ptr %list_value_base_slot_base, i64 %5
   %list_value_base = load ptr, ptr %list_value_base_slot, align 8
-  %7 = sext i32 %subscr_index174 to i64
+  %7 = sext i32 %subscr_index194 to i64
   %list_value_ptr = getelementptr inbounds double, ptr %list_value_base, i64 %7
   %list_value = load double, ptr %list_value_ptr, align 8
-  %cmp209 = fcmp ugt double %list_value, %2
-  br i1 %cmp209, label %common.ret, label %b98
+  %cmp229 = fcmp ugt double %list_value, %2
+  br i1 %cmp229, label %common.ret, label %b62
 }
 
 define noundef i32 @main() local_unnamed_addr {
@@ -926,15 +928,15 @@ list_grow_after689.i.i:                           ; preds = %list_grow688.i.i, %
   %list_length_ptr_base725.i.i = load ptr, ptr @pyib_list_lengths, align 8
   %list_length_ptr726.i.i = getelementptr inbounds i32, ptr %list_length_ptr_base725.i.i, i64 %1
   %list_len727.i.i = load i32, ptr %list_length_ptr726.i.i, align 4
-  %list_extend_keep_going1782.not.i.i = icmp eq i32 %list_len727.i.i, 0
-  br i1 %list_extend_keep_going1782.not.i.i, label %list_extend_after.i.i, label %list_extend_body.i.i
+  %list_extend_keep_going1795.not.i.i = icmp eq i32 %list_len727.i.i, 0
+  br i1 %list_extend_keep_going1795.not.i.i, label %list_extend_after.i.i, label %list_extend_body.i.i
 
 list_extend_body.i.i:                             ; preds = %list_grow_after689.i.i, %list_grow_after747.i.i
-  %storemerge1783.i.i = phi i32 [ %list_extend_next.i.i, %list_grow_after747.i.i ], [ 0, %list_grow_after689.i.i ]
+  %storemerge1796.i.i = phi i32 [ %list_extend_next.i.i, %list_grow_after747.i.i ], [ 0, %list_grow_after689.i.i ]
   %list_value_base_slot_base729.i.i = load ptr, ptr @pyib_list_value_ptrs, align 8
   %list_value_base_slot730.i.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base729.i.i, i64 %1
   %list_value_base731.i.i = load ptr, ptr %list_value_base_slot730.i.i, align 8
-  %22 = sext i32 %storemerge1783.i.i to i64
+  %22 = sext i32 %storemerge1796.i.i to i64
   %list_value_ptr732.i.i = getelementptr inbounds double, ptr %list_value_base731.i.i, i64 %22
   %list_tag_base_slot_base733.i.i = load ptr, ptr @pyib_list_tag_ptrs, align 8
   %list_tag_base_slot734.i.i = getelementptr inbounds ptr, ptr %list_tag_base_slot_base733.i.i, i64 %1
@@ -990,7 +992,7 @@ list_grow_after747.i.i:                           ; preds = %list_grow746.i.i, %
   store i32 %list_tag.i.i, ptr %list_tag_ptr770.i.i, align 4
   %list_len_inc771.i.i = add i32 %list_len740.i.i, 1
   store i32 %list_len_inc771.i.i, ptr %list_length_ptr739.i.i, align 4
-  %list_extend_next.i.i = add nuw i32 %storemerge1783.i.i, 1
+  %list_extend_next.i.i = add nuw i32 %storemerge1796.i.i, 1
   %list_extend_keep_going.i.i = icmp ult i32 %list_extend_next.i.i, %list_len727.i.i
   br i1 %list_extend_keep_going.i.i, label %list_extend_body.i.i, label %list_extend_after.i.i
 
@@ -1836,15 +1838,15 @@ list_grow_after1521.i.i:                          ; preds = %list_grow1520.i.i, 
   %list_length_ptr_base1563.i.i = load ptr, ptr @pyib_list_lengths, align 8
   %list_length_ptr1564.i.i = getelementptr inbounds i32, ptr %list_length_ptr_base1563.i.i, i64 %25
   %list_len1565.i.i = load i32, ptr %list_length_ptr1564.i.i, align 4
-  %list_extend_keep_going15711784.not.i.i = icmp eq i32 %list_len1565.i.i, 0
-  br i1 %list_extend_keep_going15711784.not.i.i, label %py_main.exit, label %list_extend_body1568.i.i
+  %list_extend_keep_going15711797.not.i.i = icmp eq i32 %list_len1565.i.i, 0
+  br i1 %list_extend_keep_going15711797.not.i.i, label %py_main.exit, label %list_extend_body1568.i.i
 
 list_extend_body1568.i.i:                         ; preds = %list_grow_after1521.i.i, %list_grow_after1594.i.i
-  %storemerge17791785.i.i = phi i32 [ %list_extend_next1620.i.i, %list_grow_after1594.i.i ], [ 0, %list_grow_after1521.i.i ]
+  %storemerge17921798.i.i = phi i32 [ %list_extend_next1620.i.i, %list_grow_after1594.i.i ], [ 0, %list_grow_after1521.i.i ]
   %list_value_base_slot_base1574.i.i = load ptr, ptr @pyib_list_value_ptrs, align 8
   %list_value_base_slot1575.i.i = getelementptr inbounds ptr, ptr %list_value_base_slot_base1574.i.i, i64 %25
   %list_value_base1576.i.i = load ptr, ptr %list_value_base_slot1575.i.i, align 8
-  %46 = sext i32 %storemerge17791785.i.i to i64
+  %46 = sext i32 %storemerge17921798.i.i to i64
   %list_value_ptr1577.i.i = getelementptr inbounds double, ptr %list_value_base1576.i.i, i64 %46
   %list_tag_base_slot_base1578.i.i = load ptr, ptr @pyib_list_tag_ptrs, align 8
   %list_tag_base_slot1579.i.i = getelementptr inbounds ptr, ptr %list_tag_base_slot_base1578.i.i, i64 %25
@@ -1892,7 +1894,7 @@ list_grow_after1594.i.i:                          ; preds = %list_grow1593.i.i, 
   store i32 %list_tag1583.i.i, ptr %list_tag_ptr1617.i.i, align 4
   %list_len_inc1618.i.i = add i32 %list_len1587.i.i, 1
   store i32 %list_len_inc1618.i.i, ptr %list_length_ptr1586.i.i, align 4
-  %list_extend_next1620.i.i = add nuw i32 %storemerge17791785.i.i, 1
+  %list_extend_next1620.i.i = add nuw i32 %storemerge17921798.i.i, 1
   %list_extend_keep_going1571.i.i = icmp ult i32 %list_extend_next1620.i.i, %list_len1565.i.i
   br i1 %list_extend_keep_going1571.i.i, label %list_extend_body1568.i.i, label %py_main.exit
 
@@ -1905,7 +1907,9 @@ py_main.exit:                                     ; preds = %list_grow_after1594
 }
 
 ; Function Attrs: nocallback nofree nosync nounwind speculatable willreturn memory(none)
-declare i32 @llvm.umax.i32(i32, i32) #1
+declare i32 @llvm.umax.i32(i32, i32) #2
 
 attributes #0 = { nofree nounwind }
-attributes #1 = { nocallback nofree nosync nounwind speculatable willreturn memory(none) }
+attributes #1 = { nofree }
+attributes #2 = { nocallback nofree nosync nounwind speculatable willreturn memory(none) }
+attributes #3 = { cold }

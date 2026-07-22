@@ -30,13 +30,29 @@ iteration, printing).
   persists linearly across basic blocks, so a variable assigned different types
   on two branches can be miscompiled after the merge point. The specializer
   already computes per-block states; the emitter should consume those instead.
+  Note: the sibling `known_string_locals` (constant-*value* tracking) is already
+  cleared at jump/branch/loop entries via `collect_jump_targets`; `known_tag_locals`
+  still needs the same treatment.
 
 ## Language features (by likely impact)
 
-- [ ] **Runtime strings.** The string table only handles compile-time constants;
-  `str(n)`, runtime concatenation, and f-strings with computed values silently
-  produce wrong results rather than erroring. Most user-visible gap. Needs
-  heap-backed strings.
+- [x] **Runtime strings.** Strings are now heap-backed. A pair of module-global
+  tables (`pyib_string_ptrs` / `pyib_string_lengths`) holds every string by id;
+  compile-time constants are preloaded at startup and runtime values are
+  `malloc`'d and appended, with the tables growing via `realloc` like the
+  list/dict id tables (`src/compiler/heap_strings.rs`). Working: `str(n)` of
+  numbers/bools/strings, runtime `+` concatenation, f-strings with computed
+  values (`FORMAT_VALUE`/`BUILD_STRING`), single-substitution `%s` and `{}`
+  formatting with runtime arguments, and `len()` of a runtime string. Constant
+  expressions are still folded at compile time. Fixing this also required
+  dropping stale `known_string_locals` constant tracking at loop/branch entries
+  (see `collect_jump_targets`) so a string rebuilt in a loop is reloaded rather
+  than pinned to its first value. Covered by `tests/strings_runtime.py` and
+  `tests/strings_format.py`. Limitations: strings are immutable and never freed
+  (leaked at exit); numbers render with `%.15g` (matching `print`, not always
+  CPython's `repr`); f-string format specs (`{x:.2f}`) and `!r`/`!s` conversions
+  are ignored; multi-argument/tuple `%`/`.format` and content-based string `==`
+  are still unsupported; and length is counted in bytes (ASCII-correct only).
 - [x] **`range(start, stop[, step])`.** `range` accepts exactly one argument
   today.
 - [ ] **Comprehensions.** List comps need `LIST_APPEND` (dict comps `MAP_ADD`);
