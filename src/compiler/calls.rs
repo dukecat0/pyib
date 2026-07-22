@@ -81,6 +81,19 @@ fn emit_load<'ctx>(
         return Ok(());
     }
 
+    if instruction.opname != "LOAD_FAST" {
+        if let Some(code) = exception_code_for_name(&name) {
+            return push_value(
+                state,
+                unit,
+                RuntimeValue {
+                    value: state.f64_type.const_float(code as f64),
+                    tag: tag_const(state, TAG_EXC_CLASS),
+                },
+            );
+        }
+    }
+
     if let Some(id) = unit.known_string_locals.get(&name).copied() {
         return push_string_id(state, unit, id);
     }
@@ -342,9 +355,26 @@ fn emit_call<'ctx>(
                     value: ret,
                     tag: tag_const(state, tag),
                 },
-            )
+            )?;
+            // The callee may have propagated an exception; redirect if so.
+            emit_propagation_check(state, unit, instruction)
         }
-        None => Err(error_at(instruction, "CALL has no callable target")),
+        None => {
+            // Calling an exception class (e.g. `ValueError("msg")`) constructs an
+            // exception instance carrying the class's type code.
+            if unit.known_tag_stack.last().copied().flatten() == Some(TAG_EXC_CLASS) {
+                let cls = pop_value(state, unit)?;
+                return push_value(
+                    state,
+                    unit,
+                    RuntimeValue {
+                        value: cls.value,
+                        tag: tag_const(state, TAG_EXCEPTION),
+                    },
+                );
+            }
+            Err(error_at(instruction, "CALL has no callable target"))
+        }
     }
 }
 

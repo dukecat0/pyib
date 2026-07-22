@@ -540,7 +540,7 @@ fn analyze_unit(
         return SpecializationInfo::default();
     }
 
-    let leaders = build_cfg_leaders(&unit.instructions);
+    let leaders = build_cfg_leaders(&unit.instructions, &unit.exception_table);
     let blocks = split_blocks(&unit.instructions, &leaders);
     let predecessors = collect_block_predecessors(&blocks);
     let entry_state = TypeState::entry(unit, &collect_param_names(unit));
@@ -588,8 +588,24 @@ fn analyze_unit(
         }
     }
 
+    // Names bound by `except ... as e` (and explicit `del`) receive a
+    // DELETE_NAME/DELETE_FAST. Exception bindings hold a tagged value, not a
+    // number, so keep them in the tagged representation regardless of what the
+    // (exception-unaware) type analysis inferred.
+    let deleted_names: HashSet<String> = unit
+        .instructions
+        .iter()
+        .filter(|instruction| {
+            matches!(instruction.opname.as_str(), "DELETE_NAME" | "DELETE_FAST")
+        })
+        .filter_map(extract_name)
+        .collect();
+
     let mut number_locals = HashSet::new();
     for name in collect_variable_names(unit) {
+        if deleted_names.contains(&name) {
+            continue;
+        }
         let always_number = in_states.iter().chain(out_states.iter()).all(|state| {
             matches!(
                 state.locals.get(&name),

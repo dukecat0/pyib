@@ -7,6 +7,8 @@ const TAG_STRING: u64 = 4;
 const TAG_LIST: u64 = 5;
 const TAG_DICT: u64 = 6;
 const TAG_TUPLE: u64 = 7;
+const TAG_EXCEPTION: u64 = 8;
+const TAG_EXC_CLASS: u64 = 9;
 const INITIAL_LIST_TABLE_CAPACITY: u64 = 256;
 const INITIAL_DICT_TABLE_CAPACITY: u64 = 256;
 const INITIAL_LIST_CAPACITY: u64 = 8;
@@ -18,6 +20,7 @@ pub struct CodeUnit {
     pub arg_count: usize,
     pub varnames: Vec<String>,
     pub instructions: Vec<PyInstruction>,
+    pub exception_table: Vec<ExceptionEntry>,
 }
 
 struct CompilerState<'ctx> {
@@ -56,6 +59,9 @@ struct CompilerState<'ctx> {
     string_values: Vec<String>,
     uses_list: bool,
     uses_dict: bool,
+    uses_exceptions: bool,
+    exc_type_ptr: PointerValue<'ctx>,
+    exc_current_ptr: PointerValue<'ctx>,
 }
 
 enum LocalRepr<'ctx> {
@@ -103,6 +109,9 @@ struct UnitState<'ctx> {
     known_slice_stack: Vec<Option<u32>>,
     range_args: Option<(FloatValue<'ctx>, FloatValue<'ctx>, FloatValue<'ctx>)>,
     cleanup_runtime_on_return: bool,
+    exc_table: Vec<ExceptionEntry>,
+    exc_landing_pads: HashMap<usize, BasicBlock<'ctx>>,
+    exc_handler_info: HashMap<usize, (usize, bool)>,
 }
 
 #[derive(Copy, Clone)]

@@ -1,4 +1,4 @@
-use crate::python_bridge::PyInstruction;
+use crate::python_bridge::{ExceptionEntry, PyInstruction};
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::{Builder, BuilderError};
 use inkwell::context::Context;
@@ -25,3 +25,4 @@ include!("compiler/ops.rs");
 include!("compiler/stack.rs");
 include!("compiler/analysis.rs");
 include!("compiler/specialize.rs");
+include!("compiler/exceptions.rs");

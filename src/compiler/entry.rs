@@ -134,6 +134,11 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         context.void_type().fn_type(&[i32_type.into()], false),
         None,
     );
+
+    let uses_exceptions = uses_exceptions(units);
+    let exc_type_ptr = internal_global!(&module, i32_type, "pyib_exc_type");
+    let exc_current_ptr = internal_global!(&module, i32_type, "pyib_exc_current");
+
     let (string_ids, string_values) = collect_string_constants(units);
 
     let function_names: HashSet<String> = units
@@ -204,6 +209,9 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         string_values,
         uses_list,
         uses_dict,
+        uses_exceptions,
+        exc_type_ptr,
+        exc_current_ptr,
     };
 
     for unit in units {
@@ -227,6 +235,9 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         .builder
         .build_call(py_main, &[], "py_main_ret")
         .map_err(builder_error)?;
+    if state.uses_exceptions {
+        emit_uncaught_report(&mut state, main_fn)?;
+    }
     state
         .builder
         .build_return(Some(&state.i32_type.const_zero()))
@@ -426,12 +437,15 @@ fn emit_code_unit<'ctx>(
             known_slice_stack: Vec::new(),
             range_args: None,
             cleanup_runtime_on_return: false,
+            exc_table: Vec::new(),
+            exc_landing_pads: HashMap::new(),
+            exc_handler_info: HashMap::new(),
         };
         emit_unit_return(state, &empty_unit, state.f64_type.const_float(0.0))?;
         return Ok(());
     }
 
-    let leaders = build_cfg_leaders(&unit.instructions);
+    let leaders = build_cfg_leaders(&unit.instructions, &unit.exception_table);
     let blocks = split_blocks(&unit.instructions, &leaders);
     let mut llvm_blocks = Vec::with_capacity(blocks.len());
     let mut offset_to_block = HashMap::new();
@@ -495,12 +509,25 @@ fn emit_code_unit<'ctx>(
         known_slice_stack: Vec::new(),
         range_args: None,
         cleanup_runtime_on_return: false,
+        exc_table: unit.exception_table.clone(),
+        exc_landing_pads: HashMap::new(),
+        exc_handler_info: HashMap::new(),
     };
+
+    build_exc_handler_maps(state, &mut unit_state, function);
 
     for (block_index, block) in blocks.iter().enumerate() {
         let bb = unit_state.blocks[block_index];
         let next_bb = unit_state.blocks.get(block_index + 1).copied();
         state.builder.position_at_end(bb);
+
+        // Handler blocks are only entered through a landing pad, which rebuilds
+        // the runtime stack. Force the compile-time shadow stacks to match.
+        if let Some(offset) = block.first().map(|instruction| instruction.offset) {
+            if let Some((depth, lasti)) = unit_state.exc_handler_info.get(&offset).copied() {
+                reset_shadow_for_handler(&mut unit_state, depth, lasti);
+            }
+        }
 
         for instruction in block {
             if block_has_terminator(state) {
@@ -520,6 +547,8 @@ fn emit_code_unit<'ctx>(
             }
         }
     }
+
+    emit_landing_pads(state, &unit_state)?;
 
     Ok(())
 }

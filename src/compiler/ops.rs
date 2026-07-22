@@ -6,6 +6,10 @@ fn emit_binary_op<'ctx>(
     let rhs = pop_value_info(state, unit)?;
     let lhs = pop_value_info(state, unit)?;
 
+    if state.uses_exceptions && is_division_symbol(symbol) {
+        emit_zero_division_check(state, rhs.runtime.value)?;
+    }
+
     let both_numbers = lhs.known_tag == Some(TAG_NUMBER) && rhs.known_tag == Some(TAG_NUMBER);
     if both_numbers {
         let out = match symbol {

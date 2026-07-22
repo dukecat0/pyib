@@ -52,8 +52,25 @@ iteration, printing).
 - [ ] **Slice assignment** (`STORE_SLICE`), and tuple slices keeping
   `TAG_TUPLE` instead of decaying to lists.
 - [ ] **Keyword and default arguments** for user functions and builtins.
-- [ ] Longer-term: exceptions (`try`/`except`), classes, generators,
-  star-unpacking (`UNPACK_EX`).
+- [x] **Exceptions (`try`/`except`).** The 3.12 zero-cost model is now lowered:
+  `python_bridge` extracts each code object's exception table, and the compiler
+  drives control flow from it (`PUSH_EXC_INFO`, `CHECK_EXC_MATCH`, `POP_EXCEPT`,
+  `RERAISE`, `RAISE_VARARGS`, `COPY`). Exceptions are modelled as integer type
+  codes (see `src/compiler/exceptions.rs`); two globals `pyib_exc_type` /
+  `pyib_exc_current` carry the in-flight and being-handled exception. Supported:
+  bare/typed/tuple `except`, `except ... as e`, base-class matching
+  (`ArithmeticError`/`LookupError`/`Exception`), `else`, `finally`, `raise`,
+  bare re-raise, `assert`, and propagation across user-function calls. Covered by
+  `tests/exceptions_basic.py`, `tests/exceptions_raise.py`, and
+  `tests/exceptions_control.py`. Limitations: exceptions carry no value/message
+  or traceback (only a type code); `ZeroDivisionError` is the only builtin
+  operation wired to raise, and only when the program uses exception constructs
+  (a bare `1 // 0` with no surrounding `try` anywhere still yields `inf`); an
+  uncaught exception writes a one-line `<TypeName>` to stderr and exits 1 rather
+  than a CPython traceback.
+- [ ] Longer-term: classes, generators, star-unpacking (`UNPACK_EX`), and richer
+  exceptions (messages/args, `raise ... from`, custom exception classes, more
+  builtin operations wired to raise: index-out-of-range, `KeyError`, etc.).
 
 ## Toolchain & infra
 

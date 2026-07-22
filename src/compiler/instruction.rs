@@ -40,14 +40,14 @@ fn emit_instruction<'ctx>(
                 .map_err(builder_error)?;
             push_number(state, unit, out)
         }
-        "BINARY_OP" => emit_binary_op(state, unit, instruction.argrepr.as_str()),
+        "BINARY_OP" => emit_binary_op_checked(state, unit, instruction, instruction.argrepr.clone()),
         "BINARY_ADD" => emit_binary_op(state, unit, "+"),
         "INPLACE_ADD" => emit_binary_op(state, unit, "+="),
         "BINARY_SUBTRACT" => emit_binary_op(state, unit, "-"),
         "BINARY_MULTIPLY" => emit_binary_op(state, unit, "*"),
         "INPLACE_MULTIPLY" => emit_binary_op(state, unit, "*="),
-        "BINARY_FLOOR_DIVIDE" => emit_binary_op(state, unit, "//"),
-        "BINARY_MODULO" => emit_binary_op(state, unit, "%"),
+        "BINARY_FLOOR_DIVIDE" => emit_binary_op_checked(state, unit, instruction, "//".to_owned()),
+        "BINARY_MODULO" => emit_binary_op_checked(state, unit, instruction, "%".to_owned()),
         "COMPARE_OP" => emit_compare_op(state, unit, instruction.argrepr.as_str()),
         "FORMAT_VALUE" => Ok(()),
         "BUILD_STRING" => emit_build_string(state, unit, instruction),
@@ -65,6 +65,14 @@ fn emit_instruction<'ctx>(
         "FOR_ITER" => emit_for_iter(state, unit, instruction, next_bb),
         "END_FOR" => Ok(()),
         "CALL" | "CALL_FUNCTION" | "CALL_METHOD" => emit_call(state, unit, instruction),
+        "PUSH_EXC_INFO" => emit_push_exc_info(state, unit),
+        "CHECK_EXC_MATCH" => emit_check_exc_match(state, unit),
+        "POP_EXCEPT" => emit_pop_except(state, unit),
+        "RERAISE" => emit_reraise(state, unit, instruction),
+        "RAISE_VARARGS" => emit_raise_varargs(state, unit, instruction),
+        "COPY" => emit_copy(state, unit, instruction),
+        "LOAD_ASSERTION_ERROR" => emit_load_assertion_error(state, unit),
+        "DELETE_NAME" | "DELETE_FAST" => Ok(()),
         "POP_TOP" => {
             let _ = pop_value(state, unit)?;
             Ok(())

@@ -679,10 +679,18 @@ fn intern_string(ids: &mut HashMap<String, usize>, values: &mut Vec<String>, val
     id
 }
 
-fn build_cfg_leaders(instructions: &[PyInstruction]) -> BTreeSet<usize> {
+fn build_cfg_leaders(
+    instructions: &[PyInstruction],
+    exc_table: &[ExceptionEntry],
+) -> BTreeSet<usize> {
     let mut leaders = BTreeSet::new();
     if let Some(first) = instructions.first() {
         leaders.insert(first.offset);
+    }
+
+    // Every exception handler is the head of its own block.
+    for entry in exc_table {
+        leaders.insert(entry.target);
     }
 
     for (index, instruction) in instructions.iter().enumerate() {
@@ -701,6 +709,7 @@ fn build_cfg_leaders(instructions: &[PyInstruction]) -> BTreeSet<usize> {
             || instruction.opname == "FOR_ITER"
             || instruction.opname == "RETURN_VALUE"
             || instruction.opname == "RETURN_CONST"
+            || is_raise_terminator(&instruction.opname)
         {
             if let Some(next) = instructions.get(index + 1) {
                 leaders.insert(next.offset);
@@ -886,7 +895,20 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "JUMP_ABSOLUTE"
             | "RETURN_VALUE"
             | "RETURN_CONST"
+            | "PUSH_EXC_INFO"
+            | "CHECK_EXC_MATCH"
+            | "POP_EXCEPT"
+            | "RERAISE"
+            | "RAISE_VARARGS"
+            | "COPY"
+            | "DELETE_NAME"
+            | "DELETE_FAST"
+            | "LOAD_ASSERTION_ERROR"
     )
+}
+
+fn is_raise_terminator(opname: &str) -> bool {
+    matches!(opname, "RAISE_VARARGS" | "RERAISE")
 }
 
 fn block_has_terminator(state: &CompilerState<'_>) -> bool {

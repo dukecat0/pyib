@@ -18,8 +18,17 @@ Python script, but in binary
 - Constants and names: `LOAD_CONST`, `LOAD_SMALL_INT`, `LOAD_NAME`, `LOAD_GLOBAL`, `LOAD_FAST`, `STORE_NAME`, `STORE_FAST`
 - Arithmetic: `UNARY_NEGATIVE`, `BINARY_OP` for `+ - * // % & | ^ << >>`
 - Calls: `PRECALL`, `CALL`, `CALL_FUNCTION` (builtin `print` only)
+- Exceptions: `PUSH_EXC_INFO`, `CHECK_EXC_MATCH`, `POP_EXCEPT`, `RERAISE`, `RAISE_VARARGS`, `COPY`, `LOAD_ASSERTION_ERROR` (driven by the code object's exception table)
 
 Current native value support is focused on integer arithmetic and single-argument `print` with integer/string/None.
+
+`try`/`except` is lowered from CPython 3.12's exception table. Bare, typed, and
+tuple `except` clauses, `except ... as e`, `else`, `finally`, `raise`, bare
+re-raise, `assert`, and propagation across user-function calls are supported.
+Exceptions are represented as integer type codes rather than objects, so they
+carry no message or traceback; `ZeroDivisionError` is currently the only builtin
+operation wired to raise (and only inside programs that use exception
+constructs). See `src/compiler/exceptions.rs`.
 
 For broader compatibility, unsupported scripts (for example ones with imports like `import os`) are compiled into a launcher binary that executes the original script with `py/python/python3` at runtime.
 
