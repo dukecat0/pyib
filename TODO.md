@@ -62,9 +62,12 @@ iteration, printing).
   3.12 opcodes. Probe `sys.version_info` and reject/warn on mismatch, or add
   the 3.13/3.14 opcode variants (`POP_ITER`, `LOAD_FAST_BORROW`,
   `BINARY_OP []`, ...).
-- [ ] **CI.** A GitHub Actions job (Linux, LLVM 18, Python 3.12) running
+- [x] **CI.** A GitHub Actions job (Linux, LLVM 18, Python 3.12) running
   `tests/run_compare.py` would have caught the `STORE_SUBSCR` operand-order bug
-  and the 3.12 `BINARY_SLICE` regression.
+  and the 3.12 `BINARY_SLICE` regression. Added in
+  `.github/workflows/ci.yml`: installs `llvm-18-dev`/`clang-18` from the Ubuntu
+  24.04 repos, pins Python 3.12, builds release, and diffs every
+  `tests/*.py` against CPython on push/PR. Fails the build on any mismatch.
 - [ ] **Fix or document the Windows build.** `llvm-sys` fails under MSVC when a
   global msys64 `CFLAGS` leaks in; the build is WSL-only in practice.
 - [ ] **Convert `include!` files to real modules** with unit tests for the
