@@ -19,12 +19,21 @@ fn emit_get_iter<'ctx>(
         .builder
         .build_alloca(state.f64_type, &format!("iter{for_iter_offset}_end"))
         .map_err(builder_error)?;
-    state
+    let step_ptr = state
         .builder
-        .build_store(current_ptr, state.f64_type.const_float(0.0))
+        .build_alloca(state.f64_type, &format!("iter{for_iter_offset}_step"))
         .map_err(builder_error)?;
-    let end_value = if is_known_range {
-        iterable.runtime.value
+
+    let (start_value, end_value, step_value) = if is_known_range {
+        if let Some((start, stop, step)) = unit.range_args.take() {
+            (start, stop, step)
+        } else {
+            (
+                state.f64_type.const_float(0.0),
+                iterable.runtime.value,
+                state.f64_type.const_float(1.0),
+            )
+        }
     } else if state.uses_list {
         let list_len = emit_list_length(state, unit, iterable.runtime)?;
         let list_len_f64 = state
@@ -53,17 +62,35 @@ fn emit_get_iter<'ctx>(
             .builder
             .build_or(is_list, is_tuple, "iterable_is_sequence")
             .map_err(builder_error)?;
-        state
+        let end = state
             .builder
             .build_select(is_sequence, list_len_f64, iterable.runtime.value, "iter_end_value")
             .map_err(builder_error)?
-            .into_float_value()
+            .into_float_value();
+        (
+            state.f64_type.const_float(0.0),
+            end,
+            state.f64_type.const_float(1.0),
+        )
     } else {
-        iterable.runtime.value
+        (
+            state.f64_type.const_float(0.0),
+            iterable.runtime.value,
+            state.f64_type.const_float(1.0),
+        )
     };
+
+    state
+        .builder
+        .build_store(current_ptr, start_value)
+        .map_err(builder_error)?;
     state
         .builder
         .build_store(end_ptr, end_value)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(step_ptr, step_value)
         .map_err(builder_error)?;
 
     unit.iterators.insert(
@@ -71,6 +98,7 @@ fn emit_get_iter<'ctx>(
         IteratorSlots {
             current_ptr,
             end_ptr,
+            step_ptr,
         },
     );
 
@@ -120,10 +148,30 @@ fn emit_for_iter<'ctx>(
         .build_load(state.f64_type, slots.end_ptr, "iter_end")
         .map_err(builder_error)?
         .into_float_value();
+    let step = state
+        .builder
+        .build_load(state.f64_type, slots.step_ptr, "iter_step")
+        .map_err(builder_error)?
+        .into_float_value();
+
+    let zero = state.f64_type.const_float(0.0);
+    let step_is_positive = state
+        .builder
+        .build_float_compare(FloatPredicate::OGT, step, zero, "iter_step_positive")
+        .map_err(builder_error)?;
+    let in_range_pos = state
+        .builder
+        .build_float_compare(FloatPredicate::OLT, current, end, "iter_has_next_pos")
+        .map_err(builder_error)?;
+    let in_range_neg = state
+        .builder
+        .build_float_compare(FloatPredicate::OGT, current, end, "iter_has_next_neg")
+        .map_err(builder_error)?;
     let in_range = state
         .builder
-        .build_float_compare(FloatPredicate::OLT, current, end, "iter_has_next")
-        .map_err(builder_error)?;
+        .build_select(step_is_positive, in_range_pos, in_range_neg, "iter_has_next")
+        .map_err(builder_error)?
+        .into_int_value();
 
     let current_block = state
         .builder
@@ -143,7 +191,7 @@ fn emit_for_iter<'ctx>(
     state.builder.position_at_end(yield_bb);
     let next = state
         .builder
-        .build_float_add(current, state.f64_type.const_float(1.0), "iter_next")
+        .build_float_add(current, step, "iter_next")
         .map_err(builder_error)?;
     state
         .builder

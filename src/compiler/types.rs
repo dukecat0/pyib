@@ -101,6 +101,7 @@ struct UnitState<'ctx> {
     next_slice_id: u32,
     none_stack: Vec<bool>,
     known_slice_stack: Vec<Option<u32>>,
+    range_args: Option<(FloatValue<'ctx>, FloatValue<'ctx>, FloatValue<'ctx>)>,
     cleanup_runtime_on_return: bool,
 }
 
@@ -121,6 +122,7 @@ struct StackValueInfo<'ctx> {
 struct IteratorSlots<'ctx> {
     current_ptr: PointerValue<'ctx>,
     end_ptr: PointerValue<'ctx>,
+    step_ptr: PointerValue<'ctx>,
 }
 
 #[derive(Copy, Clone)]

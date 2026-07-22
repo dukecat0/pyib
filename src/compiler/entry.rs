@@ -424,6 +424,7 @@ fn emit_code_unit<'ctx>(
             next_slice_id: 0,
             none_stack: Vec::new(),
             known_slice_stack: Vec::new(),
+            range_args: None,
             cleanup_runtime_on_return: false,
         };
         emit_unit_return(state, &empty_unit, state.f64_type.const_float(0.0))?;
@@ -492,6 +493,7 @@ fn emit_code_unit<'ctx>(
         next_slice_id: 0,
         none_stack: Vec::new(),
         known_slice_stack: Vec::new(),
+        range_args: None,
         cleanup_runtime_on_return: false,
     };
 

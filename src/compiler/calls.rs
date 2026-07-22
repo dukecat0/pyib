@@ -112,17 +112,36 @@ fn emit_call<'ctx>(
             push_number(state, unit, state.f64_type.const_float(0.0))
         }
         Some(CallTarget::Range) => {
-            if args.len() != 1 {
+            if args.len() < 1 || args.len() > 3 {
                 return Err(error_at(
                     instruction,
-                    format!("range currently supports exactly one argument, got {argc}"),
+                    format!("range expects 1 to 3 arguments, got {argc}"),
                 ));
             }
+            let (start, stop, step) = match args.len() {
+                1 => (
+                    state.f64_type.const_float(0.0),
+                    args[0].runtime.value,
+                    state.f64_type.const_float(1.0),
+                ),
+                2 => (
+                    args[0].runtime.value,
+                    args[1].runtime.value,
+                    state.f64_type.const_float(1.0),
+                ),
+                3 => (
+                    args[0].runtime.value,
+                    args[1].runtime.value,
+                    args[2].runtime.value,
+                ),
+                _ => unreachable!(),
+            };
+            unit.range_args = Some((start, stop, step));
             push_value(
                 state,
                 unit,
                 RuntimeValue {
-                    value: args[0].runtime.value,
+                    value: stop,
                     tag: tag_const(state, TAG_RANGE),
                 },
             )
