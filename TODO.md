@@ -37,7 +37,7 @@ iteration, printing).
   `str(n)`, runtime concatenation, and f-strings with computed values silently
   produce wrong results rather than erroring. Most user-visible gap. Needs
   heap-backed strings.
-- [ ] **`range(start, stop[, step])`.** `range` accepts exactly one argument
+- [x] **`range(start, stop[, step])`.** `range` accepts exactly one argument
   today.
 - [ ] **Comprehensions.** List comps need `LIST_APPEND` (dict comps `MAP_ADD`);
   mostly reuses existing machinery.
