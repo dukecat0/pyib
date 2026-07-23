@@ -1,3 +1,71 @@
+/// Computes the exclusive upper bound for iterating `iterable`. Lists and tuples
+/// iterate over their length; dicts iterate over their keys (also their length);
+/// anything else keeps its raw value, which is the `stop` bound for ranges. The
+/// per-container branches are compiled in only when that container type is used.
+fn emit_iterable_end<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    iterable: RuntimeValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    let mut end = iterable.value;
+    if state.uses_list {
+        let list_len = emit_list_length(state, unit, iterable)?;
+        let list_len_f64 = state
+            .builder
+            .build_unsigned_int_to_float(list_len, state.f64_type, "list_iter_len_f64")
+            .map_err(builder_error)?;
+        let is_list = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                iterable.tag,
+                tag_const(state, TAG_LIST),
+                "iterable_is_list",
+            )
+            .map_err(builder_error)?;
+        let is_tuple = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                iterable.tag,
+                tag_const(state, TAG_TUPLE),
+                "iterable_is_tuple",
+            )
+            .map_err(builder_error)?;
+        let is_sequence = state
+            .builder
+            .build_or(is_list, is_tuple, "iterable_is_sequence")
+            .map_err(builder_error)?;
+        end = state
+            .builder
+            .build_select(is_sequence, list_len_f64, end, "iter_end_value")
+            .map_err(builder_error)?
+            .into_float_value();
+    }
+    if state.uses_dict {
+        let dict_len = emit_dict_length(state, unit, iterable)?;
+        let dict_len_f64 = state
+            .builder
+            .build_unsigned_int_to_float(dict_len, state.f64_type, "dict_iter_len_f64")
+            .map_err(builder_error)?;
+        let is_dict = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                iterable.tag,
+                tag_const(state, TAG_DICT),
+                "iterable_is_dict",
+            )
+            .map_err(builder_error)?;
+        end = state
+            .builder
+            .build_select(is_dict, dict_len_f64, end, "iter_end_value_dict")
+            .map_err(builder_error)?
+            .into_float_value();
+    }
+    Ok(end)
+}
+
 fn emit_get_iter<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -34,48 +102,11 @@ fn emit_get_iter<'ctx>(
                 state.f64_type.const_float(1.0),
             )
         }
-    } else if state.uses_list {
-        let list_len = emit_list_length(state, unit, iterable.runtime)?;
-        let list_len_f64 = state
-            .builder
-            .build_unsigned_int_to_float(list_len, state.f64_type, "list_iter_len_f64")
-            .map_err(builder_error)?;
-        let is_list = state
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::EQ,
-                iterable.runtime.tag,
-                tag_const(state, TAG_LIST),
-                "iterable_is_list",
-            )
-            .map_err(builder_error)?;
-        let is_tuple = state
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::EQ,
-                iterable.runtime.tag,
-                tag_const(state, TAG_TUPLE),
-                "iterable_is_tuple",
-            )
-            .map_err(builder_error)?;
-        let is_sequence = state
-            .builder
-            .build_or(is_list, is_tuple, "iterable_is_sequence")
-            .map_err(builder_error)?;
-        let end = state
-            .builder
-            .build_select(is_sequence, list_len_f64, iterable.runtime.value, "iter_end_value")
-            .map_err(builder_error)?
-            .into_float_value();
+    } else {
+        let end = emit_iterable_end(state, unit, iterable.runtime)?;
         (
             state.f64_type.const_float(0.0),
             end,
-            state.f64_type.const_float(1.0),
-        )
-    } else {
-        (
-            state.f64_type.const_float(0.0),
-            iterable.runtime.value,
             state.f64_type.const_float(1.0),
         )
     };

@@ -9,6 +9,7 @@ const TAG_DICT: u64 = 6;
 const TAG_TUPLE: u64 = 7;
 const TAG_EXCEPTION: u64 = 8;
 const TAG_EXC_CLASS: u64 = 9;
+const TAG_NONE: u64 = 10;
 const INITIAL_LIST_TABLE_CAPACITY: u64 = 256;
 const INITIAL_DICT_TABLE_CAPACITY: u64 = 256;
 const INITIAL_STRING_TABLE_CAPACITY: u64 = 256;
@@ -181,5 +182,6 @@ enum CallTarget {
     Tuple,
     Reversed,
     ListMethod(String),
+    DictMethod(String),
     UserFunction(String),
 }

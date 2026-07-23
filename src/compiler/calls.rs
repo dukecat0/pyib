@@ -289,6 +289,9 @@ fn emit_call<'ctx>(
         Some(CallTarget::ListMethod(name)) => {
             emit_list_method(state, unit, instruction, &name, args)
         }
+        Some(CallTarget::DictMethod(name)) => {
+            emit_dict_method(state, unit, instruction, &name, args)
+        }
         Some(CallTarget::Exit) => {
             let code = if args.is_empty() {
                 state.i32_type.const_zero()
@@ -1194,6 +1197,12 @@ fn emit_load_attr<'ctx>(
         let receiver = pop_value(state, unit)?;
         unit.call_targets
             .push(CallTarget::ListMethod(name.to_owned()));
+        return push_value(state, unit, receiver);
+    }
+    if matches!(name.as_str(), "keys" | "values" | "items" | "get") {
+        let receiver = pop_value(state, unit)?;
+        unit.call_targets
+            .push(CallTarget::DictMethod(name.to_owned()));
         return push_value(state, unit, receiver);
     }
     if name == "format" {

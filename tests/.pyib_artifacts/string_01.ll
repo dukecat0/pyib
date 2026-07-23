@@ -33,53 +33,53 @@ entry:
   store i32 11, ptr @pyib_next_string_id, align 4
   store ptr @str_data_0, ptr %string_ptrs_alloc, align 8
   store i32 6, ptr %string_lengths_alloc, align 4
-  %string_init_ptr_slot1 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 8
+  %string_init_ptr_slot1 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 1
   store ptr @str_data_1, ptr %string_init_ptr_slot1, align 8
-  %string_init_len_slot2 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 4
+  %string_init_len_slot2 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 1
   store i32 38, ptr %string_init_len_slot2, align 4
-  %string_init_ptr_slot3 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 16
+  %string_init_ptr_slot3 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 2
   store ptr @str_data_2, ptr %string_init_ptr_slot3, align 8
-  %string_init_len_slot4 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 8
+  %string_init_len_slot4 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 2
   store i32 44, ptr %string_init_len_slot4, align 4
-  %string_init_ptr_slot5 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 24
+  %string_init_ptr_slot5 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 3
   store ptr @str_data_3, ptr %string_init_ptr_slot5, align 8
-  %string_init_len_slot6 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 12
+  %string_init_len_slot6 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 3
   store i32 10, ptr %string_init_len_slot6, align 4
-  %string_init_ptr_slot7 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 32
+  %string_init_ptr_slot7 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 4
   store ptr @str_data_4, ptr %string_init_ptr_slot7, align 8
-  %string_init_len_slot8 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 16
+  %string_init_len_slot8 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 4
   store i32 16, ptr %string_init_len_slot8, align 4
-  %string_init_ptr_slot9 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 40
+  %string_init_ptr_slot9 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 5
   store ptr @str_data_5, ptr %string_init_ptr_slot9, align 8
-  %string_init_len_slot10 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 20
+  %string_init_len_slot10 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 5
   store i32 25, ptr %string_init_len_slot10, align 4
-  %string_init_ptr_slot11 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 48
+  %string_init_ptr_slot11 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 6
   store ptr @str_data_6, ptr %string_init_ptr_slot11, align 8
-  %string_init_len_slot12 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 24
+  %string_init_len_slot12 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 6
   store i32 29, ptr %string_init_len_slot12, align 4
-  %string_init_ptr_slot13 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 56
+  %string_init_ptr_slot13 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 7
   store ptr @str_data_7, ptr %string_init_ptr_slot13, align 8
-  %string_init_len_slot14 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 28
+  %string_init_len_slot14 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 7
   store i32 35, ptr %string_init_len_slot14, align 4
-  %string_init_ptr_slot15 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 64
+  %string_init_ptr_slot15 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 8
   store ptr @str_data_8, ptr %string_init_ptr_slot15, align 8
-  %string_init_len_slot16 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 32
+  %string_init_len_slot16 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 8
   store i32 39, ptr %string_init_len_slot16, align 4
-  %string_init_ptr_slot17 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 72
+  %string_init_ptr_slot17 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 9
   store ptr @str_data_9, ptr %string_init_ptr_slot17, align 8
-  %string_init_len_slot18 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 36
+  %string_init_len_slot18 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 9
   store i32 4, ptr %string_init_len_slot18, align 4
-  %string_init_ptr_slot19 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 80
+  %string_init_ptr_slot19 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 10
   store ptr @str_data_10, ptr %string_init_ptr_slot19, align 8
-  %string_init_len_slot20 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 40
+  %string_init_len_slot20 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 10
   store i32 5, ptr %string_init_len_slot20, align 4
   %string_ptr.i = load ptr, ptr %string_init_ptr_slot3, align 8
   %puts.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr.i)
   %string_ptrs_base111.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_ptr_slot112.i = getelementptr inbounds nuw i8, ptr %string_ptrs_base111.i, i64 24
+  %string_ptr_slot112.i = getelementptr inbounds ptr, ptr %string_ptrs_base111.i, i64 3
   %string_ptr113.i = load ptr, ptr %string_ptr_slot112.i, align 8
   %string_lengths_base.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_len_slot.i = getelementptr inbounds nuw i8, ptr %string_lengths_base.i, i64 12
+  %string_len_slot.i = getelementptr inbounds i32, ptr %string_lengths_base.i, i64 3
   %string_len.i = load i32, ptr %string_len_slot.i, align 4
   %string_ptr116.i = load ptr, ptr %string_ptrs_base111.i, align 8
   %string_len119.i = load i32, ptr %string_lengths_base.i, align 4
@@ -123,16 +123,16 @@ py_main.exit:                                     ; preds = %entry, %string_tabl
   store i32 %concat_len.i, ptr %string_store_len_slot137.i, align 4
   %next_string_id138.i = add i32 %new_string_id120.i, 1
   store i32 %next_string_id138.i, ptr @pyib_next_string_id, align 4
-  %string_ptr174.i = load ptr, ptr %string_store_ptr_slot135.i, align 8
-  %puts695.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr174.i)
-  %string_ptrs_base348.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_ptr_slot349.i = getelementptr inbounds nuw i8, ptr %string_ptrs_base348.i, i64 48
-  %string_ptr350.i = load ptr, ptr %string_ptr_slot349.i, align 8
-  %puts696.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr350.i)
-  %string_ptrs_base524.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_ptr_slot525.i = getelementptr inbounds nuw i8, ptr %string_ptrs_base524.i, i64 64
-  %string_ptr526.i = load ptr, ptr %string_ptr_slot525.i, align 8
-  %puts697.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr526.i)
+  %string_ptr177.i = load ptr, ptr %string_store_ptr_slot135.i, align 8
+  %puts707.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr177.i)
+  %string_ptrs_base355.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_ptr_slot356.i = getelementptr inbounds ptr, ptr %string_ptrs_base355.i, i64 6
+  %string_ptr357.i = load ptr, ptr %string_ptr_slot356.i, align 8
+  %puts708.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr357.i)
+  %string_ptrs_base535.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_ptr_slot536.i = getelementptr inbounds ptr, ptr %string_ptrs_base535.i, i64 8
+  %string_ptr537.i = load ptr, ptr %string_ptr_slot536.i, align 8
+  %puts709.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr537.i)
   ret i32 0
 }
 

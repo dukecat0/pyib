@@ -348,6 +348,10 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                             stack.push(receiver_tag);
                             call_targets.push(CallTarget::ListMethod(name));
                         }
+                        "keys" | "values" | "items" | "get" => {
+                            stack.push(receiver_tag);
+                            call_targets.push(CallTarget::DictMethod(name));
+                        }
                         "format" => {
                             stack.push(receiver_tag);
                             call_targets.push(CallTarget::Format);
@@ -395,6 +399,13 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                         match name.as_str() {
                             "append" | "count" | "index" | "sort" | "reverse" => Some(TAG_NUMBER),
                             "pop" => None,
+                            _ => None,
+                        }
+                    }
+                    Some(CallTarget::DictMethod(name)) => {
+                        let _ = stack.pop();
+                        match name.as_str() {
+                            "keys" | "values" | "items" => Some(TAG_LIST),
                             _ => None,
                         }
                     }
@@ -533,6 +544,16 @@ fn collect_unit_string_constants(
                         stack.push(Some(value.clone()));
                     }
                 } else {
+                    // Tuple/list constants (e.g. the key tuple of a
+                    // BUILD_CONST_KEY_MAP) carry their string elements only
+                    // here, so intern those too or lookups miss the table.
+                    if let Some(elements) = instruction.argval.as_array() {
+                        for element in elements {
+                            if let JsonValue::String(text) = element {
+                                intern_string(ids, values, text);
+                            }
+                        }
+                    }
                     stack.push(None);
                 }
             }

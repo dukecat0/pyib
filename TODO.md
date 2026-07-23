@@ -67,9 +67,25 @@ iteration, printing).
   dispatch (dict vs. list/tuple) mirroring `emit_binary_subscr` when it isn't.
   Covered by `tests/in_operator.py`. Limitation: substring membership
   (`'a' in 'abc'`) is not implemented.
-- [ ] **Dict improvements.** Iteration (`for k in d`),
-  `.keys()`/`.values()`/`.items()`/`.get()`, and replacing the linear-scan
-  lookup with hashing once dicts grow.
+- [x] **Dict improvements.** Iteration (`for k in d`) yields keys in insertion
+  order (`emit_get_iter`/`emit_push_iter_item` grew a dict branch alongside the
+  existing list/tuple/range ones, driven off the runtime tag). `.keys()` and
+  `.values()` return fresh lists, `.items()` a list of `(key, value)` tuples,
+  and `.get(key[, default])` returns the stored value or the default (None when
+  omitted, using a new `TAG_NONE` that `print` renders as `None`); all four are
+  lowered in `emit_dict_method` (`src/compiler/dicts.rs`) and dispatched like the
+  list methods. Fixing this also required interning string elements of tuple
+  constants (the key tuple of a `BUILD_CONST_KEY_MAP`), which previously landed
+  in the string table only if the same literal also appeared as a bare
+  `LOAD_CONST`. Covered by `tests/dict_iter.py` and `tests/dict_methods.py`.
+  Limitations: lookup is still a linear scan (no hashing yet), so large dicts are
+  O(n) per access; string-key equality is still id-based (content-based string
+  `==` is unimplemented), and `.keys()`/`.values()`/`.items()` return plain lists
+  rather than live views, so `print(d.keys())` shows `[...]` instead of CPython's
+  `dict_keys([...])`.
+- [ ] **Dict hashing.** Replace the linear-scan lookup
+  (`emit_dict_find_index`) with an open-addressed hash table once dicts grow, so
+  membership, subscript, and `.get()` stop being O(n).
 - [ ] **More list methods.** `insert`, `remove`, `clear`, `extend`,
   `pop(index)`.
 - [ ] **`and`/`or`/`not`, chained comparisons, `COPY` opcode.** Cheap wins for

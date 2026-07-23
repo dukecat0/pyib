@@ -5,8 +5,8 @@ source_filename = "pyib"
 @pyib_string_lengths = internal unnamed_addr global ptr null
 @pyib_next_string_id = internal unnamed_addr global i32 0
 @pyib_string_table_capacity = internal unnamed_addr global i32 0
-@num_str_fmt.269 = private unnamed_addr constant [6 x i8] c"%.15g\00", align 1
-@fmt_print.288 = private unnamed_addr constant [7 x i8] c"%.15g\0A\00", align 1
+@num_str_fmt.282 = private unnamed_addr constant [6 x i8] c"%.15g\00", align 1
+@fmt_print.302 = private unnamed_addr constant [7 x i8] c"%.15g\0A\00", align 1
 @str_data_0 = private unnamed_addr constant [17 x i8] c"already a string\00", align 1
 @str_data_1 = private unnamed_addr constant [9 x i8] c"value = \00", align 1
 @str_data_2 = private unnamed_addr constant [6 x i8] c" and \00", align 1
@@ -43,75 +43,75 @@ entry:
   store i32 14, ptr @pyib_next_string_id, align 4
   store ptr @str_data_0, ptr %string_ptrs_alloc, align 8
   store i32 16, ptr %string_lengths_alloc, align 4
-  %string_init_ptr_slot1 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 8
+  %string_init_ptr_slot1 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 1
   store ptr @str_data_1, ptr %string_init_ptr_slot1, align 8
-  %string_init_len_slot2 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 4
+  %string_init_len_slot2 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 1
   store i32 8, ptr %string_init_len_slot2, align 4
-  %string_init_ptr_slot3 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 16
+  %string_init_ptr_slot3 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 2
   store ptr @str_data_2, ptr %string_init_ptr_slot3, align 8
-  %string_init_len_slot4 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 8
+  %string_init_len_slot4 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 2
   store i32 5, ptr %string_init_len_slot4, align 4
-  %string_init_ptr_slot5 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 24
+  %string_init_ptr_slot5 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 3
   store ptr @str_data_3, ptr %string_init_ptr_slot5, align 8
-  %string_init_len_slot6 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 12
+  %string_init_len_slot6 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 3
   store i32 2, ptr %string_init_len_slot6, align 4
-  %string_init_ptr_slot7 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 32
+  %string_init_ptr_slot7 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 4
   store ptr @str_data_4, ptr %string_init_ptr_slot7, align 8
-  %string_init_len_slot8 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 16
+  %string_init_len_slot8 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 4
   store i32 12, ptr %string_init_len_slot8, align 4
-  %string_init_ptr_slot9 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 40
+  %string_init_ptr_slot9 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 5
   store ptr @str_data_5, ptr %string_init_ptr_slot9, align 8
-  %string_init_len_slot10 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 20
+  %string_init_len_slot10 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 5
   store i32 6, ptr %string_init_len_slot10, align 4
-  %string_init_ptr_slot11 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 48
+  %string_init_ptr_slot11 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 6
   store ptr @str_data_6, ptr %string_init_ptr_slot11, align 8
-  %string_init_len_slot12 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 24
+  %string_init_len_slot12 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 6
   store i32 2, ptr %string_init_len_slot12, align 4
-  %string_init_ptr_slot13 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 56
+  %string_init_ptr_slot13 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 7
   store ptr @str_data_7, ptr %string_init_ptr_slot13, align 8
-  %string_init_len_slot14 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 28
+  %string_init_len_slot14 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 7
   store i32 6, ptr %string_init_len_slot14, align 4
-  %string_init_ptr_slot15 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 64
+  %string_init_ptr_slot15 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 8
   store ptr @str_data_8, ptr %string_init_ptr_slot15, align 8
-  %string_init_len_slot16 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 32
+  %string_init_len_slot16 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 8
   store i32 12, ptr %string_init_len_slot16, align 4
-  %string_init_ptr_slot17 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 72
+  %string_init_ptr_slot17 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 9
   store ptr @str_data_9, ptr %string_init_ptr_slot17, align 8
-  %string_init_len_slot18 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 36
+  %string_init_len_slot18 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 9
   store i32 0, ptr %string_init_len_slot18, align 4
-  %string_init_ptr_slot19 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 80
+  %string_init_ptr_slot19 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 10
   store ptr @str_data_10, ptr %string_init_ptr_slot19, align 8
-  %string_init_len_slot20 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 40
+  %string_init_len_slot20 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 10
   store i32 3, ptr %string_init_len_slot20, align 4
-  %string_init_ptr_slot21 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 88
+  %string_init_ptr_slot21 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 11
   store ptr @str_data_11, ptr %string_init_ptr_slot21, align 8
-  %string_init_len_slot22 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 44
+  %string_init_len_slot22 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 11
   store i32 3, ptr %string_init_len_slot22, align 4
-  %string_init_ptr_slot23 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 96
+  %string_init_ptr_slot23 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 12
   store ptr @str_data_12, ptr %string_init_ptr_slot23, align 8
-  %string_init_len_slot24 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 48
+  %string_init_len_slot24 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 12
   store i32 4, ptr %string_init_len_slot24, align 4
-  %string_init_ptr_slot25 = getelementptr inbounds nuw i8, ptr %string_ptrs_alloc, i64 104
+  %string_init_ptr_slot25 = getelementptr inbounds ptr, ptr %string_ptrs_alloc, i64 13
   store ptr @str_data_13, ptr %string_init_ptr_slot25, align 8
-  %string_init_len_slot26 = getelementptr inbounds nuw i8, ptr %string_lengths_alloc, i64 52
+  %string_init_len_slot26 = getelementptr inbounds i32, ptr %string_lengths_alloc, i64 13
   store i32 5, ptr %string_init_len_slot26, align 4
   %num_str_buf.i = tail call ptr @malloc(i32 32)
-  %num_str_len.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf.i, i32 32, ptr nonnull @num_str_fmt.269, double 4.200000e+01)
+  %num_str_len.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf.i, i32 32, ptr nonnull @num_str_fmt.282, double 4.200000e+01)
   %new_string_id.i = load i32, ptr @pyib_next_string_id, align 4
   %string_table_capacity.i = load i32, ptr @pyib_string_table_capacity, align 4
   %string_table_needs_growth.not.i = icmp ult i32 %new_string_id.i, %string_table_capacity.i
   br i1 %string_table_needs_growth.not.i, label %string_table_grow_after.i, label %string_table_grow.i
 
-b244.i:                                           ; preds = %string_table_grow_after3224.i
-  %string_store_ptr_slot3235.i.le = getelementptr inbounds ptr, ptr %string_ptrs_store_base3234.i, i64 %46
-  %string_ptr3286.i = load ptr, ptr %string_store_ptr_slot3235.i.le, align 8
-  %puts4205.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr3286.i)
-  %num_str_buf3423.i = tail call ptr @malloc(i32 32)
-  %num_str_len3424.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf3423.i, i32 32, ptr nonnull @num_str_fmt.269, double 4.200000e+01)
-  %new_string_id3425.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity3426.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth3427.not.i = icmp ult i32 %new_string_id3425.i, %string_table_capacity3426.i
-  br i1 %string_table_needs_growth3427.not.i, label %string_table_grow_after3429.i, label %string_table_grow3428.i
+b610.i:                                           ; preds = %string_table_grow_after3272.i
+  %string_store_ptr_slot3283.i.le = getelementptr inbounds ptr, ptr %string_ptrs_store_base3282.i, i64 %46
+  %string_ptr3337.i = load ptr, ptr %string_store_ptr_slot3283.i.le, align 8
+  %puts4269.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr3337.i)
+  %num_str_buf3475.i = tail call ptr @malloc(i32 32)
+  %num_str_len3476.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf3475.i, i32 32, ptr nonnull @num_str_fmt.282, double 4.200000e+01)
+  %new_string_id3477.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity3478.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth3479.not.i = icmp ult i32 %new_string_id3477.i, %string_table_capacity3478.i
+  br i1 %string_table_needs_growth3479.not.i, label %string_table_grow_after3481.i, label %string_table_grow3480.i
 
 string_table_grow.i:                              ; preds = %entry
   %string_table_is_empty.i = icmp eq i32 %string_table_capacity.i, 0
@@ -141,7 +141,7 @@ string_table_grow_after.i:                        ; preds = %string_table_grow.i
   %string_ptr.i = load ptr, ptr %string_store_ptr_slot.i, align 8
   %puts.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr.i)
   %num_str_buf102.i = tail call ptr @malloc(i32 32)
-  %num_str_len103.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf102.i, i32 32, ptr nonnull @num_str_fmt.269, double 8.400000e+01)
+  %num_str_len103.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf102.i, i32 32, ptr nonnull @num_str_fmt.282, double 8.400000e+01)
   %new_string_id104.i = load i32, ptr @pyib_next_string_id, align 4
   %string_table_capacity105.i = load i32, ptr @pyib_string_table_capacity, align 4
   %string_table_needs_growth106.not.i = icmp ult i32 %new_string_id104.i, %string_table_capacity105.i
@@ -172,1057 +172,1057 @@ string_table_grow_after108.i:                     ; preds = %string_table_grow10
   store i32 %num_str_len103.i, ptr %string_store_len_slot121.i, align 4
   %next_string_id122.i = add i32 %new_string_id104.i, 1
   store i32 %next_string_id122.i, ptr @pyib_next_string_id, align 4
-  %string_ptr158.i = load ptr, ptr %string_store_ptr_slot119.i, align 8
-  %puts4193.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr158.i)
-  %num_str_buf290.i = tail call ptr @malloc(i32 32)
-  %num_str_len291.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf290.i, i32 32, ptr nonnull @num_str_fmt.269, double -7.000000e+00)
-  %new_string_id292.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity293.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth294.not.i = icmp ult i32 %new_string_id292.i, %string_table_capacity293.i
-  br i1 %string_table_needs_growth294.not.i, label %string_table_grow_after296.i, label %string_table_grow295.i
+  %string_ptr161.i = load ptr, ptr %string_store_ptr_slot119.i, align 8
+  %puts4257.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr161.i)
+  %num_str_buf294.i = tail call ptr @malloc(i32 32)
+  %num_str_len295.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf294.i, i32 32, ptr nonnull @num_str_fmt.282, double -7.000000e+00)
+  %new_string_id296.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity297.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth298.not.i = icmp ult i32 %new_string_id296.i, %string_table_capacity297.i
+  br i1 %string_table_needs_growth298.not.i, label %string_table_grow_after300.i, label %string_table_grow299.i
 
-string_table_grow295.i:                           ; preds = %string_table_grow_after108.i
-  %string_table_is_empty297.i = icmp eq i32 %string_table_capacity293.i, 0
-  %string_table_doubled298.i = shl i32 %string_table_capacity293.i, 1
-  %string_table_new_capacity299.i = select i1 %string_table_is_empty297.i, i32 256, i32 %string_table_doubled298.i
-  %string_table_ptr_bytes300.i = shl i32 %string_table_new_capacity299.i, 3
-  %string_table_i32_bytes301.i = shl i32 %string_table_new_capacity299.i, 2
-  %string_table_old302.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new303.i = tail call ptr @realloc(ptr %string_table_old302.i, i32 %string_table_ptr_bytes300.i)
-  store ptr %string_table_new303.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old304.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new305.i = tail call ptr @realloc(ptr %string_table_old304.i, i32 %string_table_i32_bytes301.i)
-  store ptr %string_table_new305.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity299.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after296.i
+string_table_grow299.i:                           ; preds = %string_table_grow_after108.i
+  %string_table_is_empty301.i = icmp eq i32 %string_table_capacity297.i, 0
+  %string_table_doubled302.i = shl i32 %string_table_capacity297.i, 1
+  %string_table_new_capacity303.i = select i1 %string_table_is_empty301.i, i32 256, i32 %string_table_doubled302.i
+  %string_table_ptr_bytes304.i = shl i32 %string_table_new_capacity303.i, 3
+  %string_table_i32_bytes305.i = shl i32 %string_table_new_capacity303.i, 2
+  %string_table_old306.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new307.i = tail call ptr @realloc(ptr %string_table_old306.i, i32 %string_table_ptr_bytes304.i)
+  store ptr %string_table_new307.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old308.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new309.i = tail call ptr @realloc(ptr %string_table_old308.i, i32 %string_table_i32_bytes305.i)
+  store ptr %string_table_new309.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity303.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after300.i
 
-string_table_grow_after296.i:                     ; preds = %string_table_grow295.i, %string_table_grow_after108.i
-  %string_ptrs_store_base306.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %2 = sext i32 %new_string_id292.i to i64
-  %string_store_ptr_slot307.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base306.i, i64 %2
-  store ptr %num_str_buf290.i, ptr %string_store_ptr_slot307.i, align 8
-  %string_lengths_store_base308.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot309.i = getelementptr inbounds i32, ptr %string_lengths_store_base308.i, i64 %2
-  store i32 %num_str_len291.i, ptr %string_store_len_slot309.i, align 4
-  %next_string_id310.i = add i32 %new_string_id292.i, 1
-  store i32 %next_string_id310.i, ptr @pyib_next_string_id, align 4
-  %string_ptr346.i = load ptr, ptr %string_store_ptr_slot307.i, align 8
-  %puts4194.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr346.i)
-  %num_str_buf478.i = tail call ptr @malloc(i32 32)
-  %num_str_len479.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf478.i, i32 32, ptr nonnull @num_str_fmt.269, double 3.500000e+00)
-  %new_string_id480.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity481.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth482.not.i = icmp ult i32 %new_string_id480.i, %string_table_capacity481.i
-  br i1 %string_table_needs_growth482.not.i, label %string_table_grow_after484.i, label %string_table_grow483.i
+string_table_grow_after300.i:                     ; preds = %string_table_grow299.i, %string_table_grow_after108.i
+  %string_ptrs_store_base310.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %2 = sext i32 %new_string_id296.i to i64
+  %string_store_ptr_slot311.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base310.i, i64 %2
+  store ptr %num_str_buf294.i, ptr %string_store_ptr_slot311.i, align 8
+  %string_lengths_store_base312.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot313.i = getelementptr inbounds i32, ptr %string_lengths_store_base312.i, i64 %2
+  store i32 %num_str_len295.i, ptr %string_store_len_slot313.i, align 4
+  %next_string_id314.i = add i32 %new_string_id296.i, 1
+  store i32 %next_string_id314.i, ptr @pyib_next_string_id, align 4
+  %string_ptr353.i = load ptr, ptr %string_store_ptr_slot311.i, align 8
+  %puts4258.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr353.i)
+  %num_str_buf486.i = tail call ptr @malloc(i32 32)
+  %num_str_len487.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf486.i, i32 32, ptr nonnull @num_str_fmt.282, double 3.500000e+00)
+  %new_string_id488.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity489.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth490.not.i = icmp ult i32 %new_string_id488.i, %string_table_capacity489.i
+  br i1 %string_table_needs_growth490.not.i, label %string_table_grow_after492.i, label %string_table_grow491.i
 
-string_table_grow483.i:                           ; preds = %string_table_grow_after296.i
-  %string_table_is_empty485.i = icmp eq i32 %string_table_capacity481.i, 0
-  %string_table_doubled486.i = shl i32 %string_table_capacity481.i, 1
-  %string_table_new_capacity487.i = select i1 %string_table_is_empty485.i, i32 256, i32 %string_table_doubled486.i
-  %string_table_ptr_bytes488.i = shl i32 %string_table_new_capacity487.i, 3
-  %string_table_i32_bytes489.i = shl i32 %string_table_new_capacity487.i, 2
-  %string_table_old490.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new491.i = tail call ptr @realloc(ptr %string_table_old490.i, i32 %string_table_ptr_bytes488.i)
-  store ptr %string_table_new491.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old492.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new493.i = tail call ptr @realloc(ptr %string_table_old492.i, i32 %string_table_i32_bytes489.i)
-  store ptr %string_table_new493.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity487.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after484.i
+string_table_grow491.i:                           ; preds = %string_table_grow_after300.i
+  %string_table_is_empty493.i = icmp eq i32 %string_table_capacity489.i, 0
+  %string_table_doubled494.i = shl i32 %string_table_capacity489.i, 1
+  %string_table_new_capacity495.i = select i1 %string_table_is_empty493.i, i32 256, i32 %string_table_doubled494.i
+  %string_table_ptr_bytes496.i = shl i32 %string_table_new_capacity495.i, 3
+  %string_table_i32_bytes497.i = shl i32 %string_table_new_capacity495.i, 2
+  %string_table_old498.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new499.i = tail call ptr @realloc(ptr %string_table_old498.i, i32 %string_table_ptr_bytes496.i)
+  store ptr %string_table_new499.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old500.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new501.i = tail call ptr @realloc(ptr %string_table_old500.i, i32 %string_table_i32_bytes497.i)
+  store ptr %string_table_new501.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity495.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after492.i
 
-string_table_grow_after484.i:                     ; preds = %string_table_grow483.i, %string_table_grow_after296.i
-  %string_ptrs_store_base494.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %3 = sext i32 %new_string_id480.i to i64
-  %string_store_ptr_slot495.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base494.i, i64 %3
-  store ptr %num_str_buf478.i, ptr %string_store_ptr_slot495.i, align 8
-  %string_lengths_store_base496.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot497.i = getelementptr inbounds i32, ptr %string_lengths_store_base496.i, i64 %3
-  store i32 %num_str_len479.i, ptr %string_store_len_slot497.i, align 4
-  %next_string_id498.i = add i32 %new_string_id480.i, 1
-  store i32 %next_string_id498.i, ptr @pyib_next_string_id, align 4
-  %string_ptr534.i = load ptr, ptr %string_store_ptr_slot495.i, align 8
-  %puts4195.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr534.i)
-  %string_ptrs_base698.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_ptr_slot699.i = getelementptr inbounds nuw i8, ptr %string_ptrs_base698.i, i64 96
-  %string_ptr700.i = load ptr, ptr %string_ptr_slot699.i, align 8
-  %puts4196.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr700.i)
-  %string_ptrs_base866.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_ptr_slot867.i = getelementptr inbounds nuw i8, ptr %string_ptrs_base866.i, i64 104
-  %string_ptr868.i = load ptr, ptr %string_ptr_slot867.i, align 8
-  %puts4197.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr868.i)
-  %string_ptrs_base1032.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_ptr1034.i = load ptr, ptr %string_ptrs_base1032.i, align 8
-  %puts4198.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr1034.i)
-  %num_str_buf1171.i = tail call ptr @malloc(i32 32)
-  %num_str_len1172.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf1171.i, i32 32, ptr nonnull @num_str_fmt.269, double 4.200000e+01)
-  %new_string_id1173.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity1174.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth1175.not.i = icmp ult i32 %new_string_id1173.i, %string_table_capacity1174.i
-  br i1 %string_table_needs_growth1175.not.i, label %string_table_grow_after1177.i, label %string_table_grow1176.i
+string_table_grow_after492.i:                     ; preds = %string_table_grow491.i, %string_table_grow_after300.i
+  %string_ptrs_store_base502.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %3 = sext i32 %new_string_id488.i to i64
+  %string_store_ptr_slot503.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base502.i, i64 %3
+  store ptr %num_str_buf486.i, ptr %string_store_ptr_slot503.i, align 8
+  %string_lengths_store_base504.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot505.i = getelementptr inbounds i32, ptr %string_lengths_store_base504.i, i64 %3
+  store i32 %num_str_len487.i, ptr %string_store_len_slot505.i, align 4
+  %next_string_id506.i = add i32 %new_string_id488.i, 1
+  store i32 %next_string_id506.i, ptr @pyib_next_string_id, align 4
+  %string_ptr545.i = load ptr, ptr %string_store_ptr_slot503.i, align 8
+  %puts4259.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr545.i)
+  %string_ptrs_base713.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_ptr_slot714.i = getelementptr inbounds ptr, ptr %string_ptrs_base713.i, i64 12
+  %string_ptr715.i = load ptr, ptr %string_ptr_slot714.i, align 8
+  %puts4260.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr715.i)
+  %string_ptrs_base885.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_ptr_slot886.i = getelementptr inbounds ptr, ptr %string_ptrs_base885.i, i64 13
+  %string_ptr887.i = load ptr, ptr %string_ptr_slot886.i, align 8
+  %puts4261.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr887.i)
+  %string_ptrs_base1055.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_ptr1057.i = load ptr, ptr %string_ptrs_base1055.i, align 8
+  %puts4262.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr1057.i)
+  %num_str_buf1195.i = tail call ptr @malloc(i32 32)
+  %num_str_len1196.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf1195.i, i32 32, ptr nonnull @num_str_fmt.282, double 4.200000e+01)
+  %new_string_id1197.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity1198.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth1199.not.i = icmp ult i32 %new_string_id1197.i, %string_table_capacity1198.i
+  br i1 %string_table_needs_growth1199.not.i, label %string_table_grow_after1201.i, label %string_table_grow1200.i
 
-string_table_grow1176.i:                          ; preds = %string_table_grow_after484.i
-  %string_table_is_empty1178.i = icmp eq i32 %string_table_capacity1174.i, 0
-  %string_table_doubled1179.i = shl i32 %string_table_capacity1174.i, 1
-  %string_table_new_capacity1180.i = select i1 %string_table_is_empty1178.i, i32 256, i32 %string_table_doubled1179.i
-  %string_table_ptr_bytes1181.i = shl i32 %string_table_new_capacity1180.i, 3
-  %string_table_i32_bytes1182.i = shl i32 %string_table_new_capacity1180.i, 2
-  %string_table_old1183.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new1184.i = tail call ptr @realloc(ptr %string_table_old1183.i, i32 %string_table_ptr_bytes1181.i)
-  store ptr %string_table_new1184.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old1185.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new1186.i = tail call ptr @realloc(ptr %string_table_old1185.i, i32 %string_table_i32_bytes1182.i)
-  store ptr %string_table_new1186.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity1180.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after1177.i
+string_table_grow1200.i:                          ; preds = %string_table_grow_after492.i
+  %string_table_is_empty1202.i = icmp eq i32 %string_table_capacity1198.i, 0
+  %string_table_doubled1203.i = shl i32 %string_table_capacity1198.i, 1
+  %string_table_new_capacity1204.i = select i1 %string_table_is_empty1202.i, i32 256, i32 %string_table_doubled1203.i
+  %string_table_ptr_bytes1205.i = shl i32 %string_table_new_capacity1204.i, 3
+  %string_table_i32_bytes1206.i = shl i32 %string_table_new_capacity1204.i, 2
+  %string_table_old1207.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new1208.i = tail call ptr @realloc(ptr %string_table_old1207.i, i32 %string_table_ptr_bytes1205.i)
+  store ptr %string_table_new1208.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old1209.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new1210.i = tail call ptr @realloc(ptr %string_table_old1209.i, i32 %string_table_i32_bytes1206.i)
+  store ptr %string_table_new1210.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity1204.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after1201.i
 
-string_table_grow_after1177.i:                    ; preds = %string_table_grow1176.i, %string_table_grow_after484.i
-  %string_ptrs_store_base1187.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %4 = sext i32 %new_string_id1173.i to i64
-  %string_store_ptr_slot1188.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1187.i, i64 %4
-  store ptr %num_str_buf1171.i, ptr %string_store_ptr_slot1188.i, align 8
-  %string_lengths_store_base1189.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot1190.i = getelementptr inbounds i32, ptr %string_lengths_store_base1189.i, i64 %4
-  store i32 %num_str_len1172.i, ptr %string_store_len_slot1190.i, align 4
-  %next_string_id1191.i = add i32 %new_string_id1173.i, 1
-  store i32 %next_string_id1191.i, ptr @pyib_next_string_id, align 4
-  %string_ptr_slot1210.i = getelementptr inbounds nuw i8, ptr %string_ptrs_store_base1187.i, i64 8
-  %string_ptr1211.i = load ptr, ptr %string_ptr_slot1210.i, align 8
-  %string_len_slot.i = getelementptr inbounds nuw i8, ptr %string_lengths_store_base1189.i, i64 4
+string_table_grow_after1201.i:                    ; preds = %string_table_grow1200.i, %string_table_grow_after492.i
+  %string_ptrs_store_base1211.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %4 = sext i32 %new_string_id1197.i to i64
+  %string_store_ptr_slot1212.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1211.i, i64 %4
+  store ptr %num_str_buf1195.i, ptr %string_store_ptr_slot1212.i, align 8
+  %string_lengths_store_base1213.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot1214.i = getelementptr inbounds i32, ptr %string_lengths_store_base1213.i, i64 %4
+  store i32 %num_str_len1196.i, ptr %string_store_len_slot1214.i, align 4
+  %next_string_id1215.i = add i32 %new_string_id1197.i, 1
+  store i32 %next_string_id1215.i, ptr @pyib_next_string_id, align 4
+  %string_ptr_slot1234.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1211.i, i64 1
+  %string_ptr1235.i = load ptr, ptr %string_ptr_slot1234.i, align 8
+  %string_len_slot.i = getelementptr inbounds i32, ptr %string_lengths_store_base1213.i, i64 1
   %string_len.i = load i32, ptr %string_len_slot.i, align 4
-  %string_ptr1214.i = load ptr, ptr %string_store_ptr_slot1188.i, align 8
-  %concat_len.i = add i32 %string_len.i, %num_str_len1172.i
+  %string_ptr1238.i = load ptr, ptr %string_store_ptr_slot1212.i, align 8
+  %concat_len.i = add i32 %string_len.i, %num_str_len1196.i
   %concat_buf_size.i = add i32 %concat_len.i, 1
   %concat_buf.i = tail call ptr @malloc(i32 %concat_buf_size.i)
-  %concat_copy_lhs.i = tail call ptr @memcpy(ptr %concat_buf.i, ptr %string_ptr1211.i, i32 %string_len.i)
+  %concat_copy_lhs.i = tail call ptr @memcpy(ptr %concat_buf.i, ptr %string_ptr1235.i, i32 %string_len.i)
   %5 = sext i32 %string_len.i to i64
   %concat_second.i = getelementptr inbounds i8, ptr %concat_buf.i, i64 %5
-  %concat_copy_rhs.i = tail call ptr @memcpy(ptr %concat_second.i, ptr %string_ptr1214.i, i32 %num_str_len1172.i)
+  %concat_copy_rhs.i = tail call ptr @memcpy(ptr %concat_second.i, ptr %string_ptr1238.i, i32 %num_str_len1196.i)
   %6 = sext i32 %concat_len.i to i64
   %concat_terminator.i = getelementptr inbounds i8, ptr %concat_buf.i, i64 %6
   store i8 0, ptr %concat_terminator.i, align 1
-  %new_string_id1218.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity1219.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth1220.not.i = icmp ult i32 %new_string_id1218.i, %string_table_capacity1219.i
-  br i1 %string_table_needs_growth1220.not.i, label %string_table_grow_after1222.i, label %string_table_grow1221.i
+  %new_string_id1242.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity1243.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth1244.not.i = icmp ult i32 %new_string_id1242.i, %string_table_capacity1243.i
+  br i1 %string_table_needs_growth1244.not.i, label %string_table_grow_after1246.i, label %string_table_grow1245.i
 
-string_table_grow1221.i:                          ; preds = %string_table_grow_after1177.i
-  %string_table_is_empty1223.i = icmp eq i32 %string_table_capacity1219.i, 0
-  %string_table_doubled1224.i = shl i32 %string_table_capacity1219.i, 1
-  %string_table_new_capacity1225.i = select i1 %string_table_is_empty1223.i, i32 256, i32 %string_table_doubled1224.i
-  %string_table_ptr_bytes1226.i = shl i32 %string_table_new_capacity1225.i, 3
-  %string_table_i32_bytes1227.i = shl i32 %string_table_new_capacity1225.i, 2
-  %string_table_old1228.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new1229.i = tail call ptr @realloc(ptr %string_table_old1228.i, i32 %string_table_ptr_bytes1226.i)
-  store ptr %string_table_new1229.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old1230.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new1231.i = tail call ptr @realloc(ptr %string_table_old1230.i, i32 %string_table_i32_bytes1227.i)
-  store ptr %string_table_new1231.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity1225.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after1222.i
+string_table_grow1245.i:                          ; preds = %string_table_grow_after1201.i
+  %string_table_is_empty1247.i = icmp eq i32 %string_table_capacity1243.i, 0
+  %string_table_doubled1248.i = shl i32 %string_table_capacity1243.i, 1
+  %string_table_new_capacity1249.i = select i1 %string_table_is_empty1247.i, i32 256, i32 %string_table_doubled1248.i
+  %string_table_ptr_bytes1250.i = shl i32 %string_table_new_capacity1249.i, 3
+  %string_table_i32_bytes1251.i = shl i32 %string_table_new_capacity1249.i, 2
+  %string_table_old1252.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new1253.i = tail call ptr @realloc(ptr %string_table_old1252.i, i32 %string_table_ptr_bytes1250.i)
+  store ptr %string_table_new1253.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old1254.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new1255.i = tail call ptr @realloc(ptr %string_table_old1254.i, i32 %string_table_i32_bytes1251.i)
+  store ptr %string_table_new1255.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity1249.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after1246.i
 
-string_table_grow_after1222.i:                    ; preds = %string_table_grow1221.i, %string_table_grow_after1177.i
-  %string_ptrs_store_base1232.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %7 = sext i32 %new_string_id1218.i to i64
-  %string_store_ptr_slot1233.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1232.i, i64 %7
-  store ptr %concat_buf.i, ptr %string_store_ptr_slot1233.i, align 8
-  %string_lengths_store_base1234.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot1235.i = getelementptr inbounds i32, ptr %string_lengths_store_base1234.i, i64 %7
-  store i32 %concat_len.i, ptr %string_store_len_slot1235.i, align 4
-  %next_string_id1236.i = add i32 %new_string_id1218.i, 1
-  store i32 %next_string_id1236.i, ptr @pyib_next_string_id, align 4
-  %string_ptr1272.i = load ptr, ptr %string_store_ptr_slot1233.i, align 8
-  %puts4199.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr1272.i)
-  %num_str_buf1405.i = tail call ptr @malloc(i32 32)
-  %num_str_len1406.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf1405.i, i32 32, ptr nonnull @num_str_fmt.269, double 4.200000e+01)
-  %new_string_id1407.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity1408.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth1409.not.i = icmp ult i32 %new_string_id1407.i, %string_table_capacity1408.i
-  br i1 %string_table_needs_growth1409.not.i, label %string_table_grow_after1411.i, label %string_table_grow1410.i
+string_table_grow_after1246.i:                    ; preds = %string_table_grow1245.i, %string_table_grow_after1201.i
+  %string_ptrs_store_base1256.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %7 = sext i32 %new_string_id1242.i to i64
+  %string_store_ptr_slot1257.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1256.i, i64 %7
+  store ptr %concat_buf.i, ptr %string_store_ptr_slot1257.i, align 8
+  %string_lengths_store_base1258.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot1259.i = getelementptr inbounds i32, ptr %string_lengths_store_base1258.i, i64 %7
+  store i32 %concat_len.i, ptr %string_store_len_slot1259.i, align 4
+  %next_string_id1260.i = add i32 %new_string_id1242.i, 1
+  store i32 %next_string_id1260.i, ptr @pyib_next_string_id, align 4
+  %string_ptr1299.i = load ptr, ptr %string_store_ptr_slot1257.i, align 8
+  %puts4263.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr1299.i)
+  %num_str_buf1433.i = tail call ptr @malloc(i32 32)
+  %num_str_len1434.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf1433.i, i32 32, ptr nonnull @num_str_fmt.282, double 4.200000e+01)
+  %new_string_id1435.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity1436.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth1437.not.i = icmp ult i32 %new_string_id1435.i, %string_table_capacity1436.i
+  br i1 %string_table_needs_growth1437.not.i, label %string_table_grow_after1439.i, label %string_table_grow1438.i
 
-string_table_grow1410.i:                          ; preds = %string_table_grow_after1222.i
-  %string_table_is_empty1412.i = icmp eq i32 %string_table_capacity1408.i, 0
-  %string_table_doubled1413.i = shl i32 %string_table_capacity1408.i, 1
-  %string_table_new_capacity1414.i = select i1 %string_table_is_empty1412.i, i32 256, i32 %string_table_doubled1413.i
-  %string_table_ptr_bytes1415.i = shl i32 %string_table_new_capacity1414.i, 3
-  %string_table_i32_bytes1416.i = shl i32 %string_table_new_capacity1414.i, 2
-  %string_table_old1417.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new1418.i = tail call ptr @realloc(ptr %string_table_old1417.i, i32 %string_table_ptr_bytes1415.i)
-  store ptr %string_table_new1418.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old1419.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new1420.i = tail call ptr @realloc(ptr %string_table_old1419.i, i32 %string_table_i32_bytes1416.i)
-  store ptr %string_table_new1420.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity1414.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after1411.i
+string_table_grow1438.i:                          ; preds = %string_table_grow_after1246.i
+  %string_table_is_empty1440.i = icmp eq i32 %string_table_capacity1436.i, 0
+  %string_table_doubled1441.i = shl i32 %string_table_capacity1436.i, 1
+  %string_table_new_capacity1442.i = select i1 %string_table_is_empty1440.i, i32 256, i32 %string_table_doubled1441.i
+  %string_table_ptr_bytes1443.i = shl i32 %string_table_new_capacity1442.i, 3
+  %string_table_i32_bytes1444.i = shl i32 %string_table_new_capacity1442.i, 2
+  %string_table_old1445.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new1446.i = tail call ptr @realloc(ptr %string_table_old1445.i, i32 %string_table_ptr_bytes1443.i)
+  store ptr %string_table_new1446.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old1447.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new1448.i = tail call ptr @realloc(ptr %string_table_old1447.i, i32 %string_table_i32_bytes1444.i)
+  store ptr %string_table_new1448.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity1442.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after1439.i
 
-string_table_grow_after1411.i:                    ; preds = %string_table_grow1410.i, %string_table_grow_after1222.i
-  %string_ptrs_store_base1421.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %8 = sext i32 %new_string_id1407.i to i64
-  %string_store_ptr_slot1422.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1421.i, i64 %8
-  store ptr %num_str_buf1405.i, ptr %string_store_ptr_slot1422.i, align 8
-  %string_lengths_store_base1423.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot1424.i = getelementptr inbounds i32, ptr %string_lengths_store_base1423.i, i64 %8
-  store i32 %num_str_len1406.i, ptr %string_store_len_slot1424.i, align 4
-  %next_string_id1425.i = add i32 %new_string_id1407.i, 1
-  store i32 %next_string_id1425.i, ptr @pyib_next_string_id, align 4
-  %string_ptr1451.i = load ptr, ptr %string_store_ptr_slot1422.i, align 8
-  %string_ptr_slot1456.i = getelementptr inbounds nuw i8, ptr %string_ptrs_store_base1421.i, i64 16
-  %string_ptr1457.i = load ptr, ptr %string_ptr_slot1456.i, align 8
-  %string_len_slot1459.i = getelementptr inbounds nuw i8, ptr %string_lengths_store_base1423.i, i64 8
-  %string_len1460.i = load i32, ptr %string_len_slot1459.i, align 4
-  %concat_len1461.i = add i32 %string_len1460.i, %num_str_len1406.i
-  %concat_buf_size1462.i = add i32 %concat_len1461.i, 1
-  %concat_buf1463.i = tail call ptr @malloc(i32 %concat_buf_size1462.i)
-  %concat_copy_lhs1464.i = tail call ptr @memcpy(ptr %concat_buf1463.i, ptr %string_ptr1451.i, i32 %num_str_len1406.i)
-  %9 = sext i32 %num_str_len1406.i to i64
-  %concat_second1465.i = getelementptr inbounds i8, ptr %concat_buf1463.i, i64 %9
-  %concat_copy_rhs1466.i = tail call ptr @memcpy(ptr %concat_second1465.i, ptr %string_ptr1457.i, i32 %string_len1460.i)
-  %10 = sext i32 %concat_len1461.i to i64
-  %concat_terminator1467.i = getelementptr inbounds i8, ptr %concat_buf1463.i, i64 %10
-  store i8 0, ptr %concat_terminator1467.i, align 1
-  %new_string_id1468.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity1469.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth1470.not.i = icmp ult i32 %new_string_id1468.i, %string_table_capacity1469.i
-  br i1 %string_table_needs_growth1470.not.i, label %string_table_grow_after1472.i, label %string_table_grow1471.i
+string_table_grow_after1439.i:                    ; preds = %string_table_grow1438.i, %string_table_grow_after1246.i
+  %string_ptrs_store_base1449.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %8 = sext i32 %new_string_id1435.i to i64
+  %string_store_ptr_slot1450.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1449.i, i64 %8
+  store ptr %num_str_buf1433.i, ptr %string_store_ptr_slot1450.i, align 8
+  %string_lengths_store_base1451.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot1452.i = getelementptr inbounds i32, ptr %string_lengths_store_base1451.i, i64 %8
+  store i32 %num_str_len1434.i, ptr %string_store_len_slot1452.i, align 4
+  %next_string_id1453.i = add i32 %new_string_id1435.i, 1
+  store i32 %next_string_id1453.i, ptr @pyib_next_string_id, align 4
+  %string_ptr1479.i = load ptr, ptr %string_store_ptr_slot1450.i, align 8
+  %string_ptr_slot1484.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1449.i, i64 2
+  %string_ptr1485.i = load ptr, ptr %string_ptr_slot1484.i, align 8
+  %string_len_slot1487.i = getelementptr inbounds i32, ptr %string_lengths_store_base1451.i, i64 2
+  %string_len1488.i = load i32, ptr %string_len_slot1487.i, align 4
+  %concat_len1489.i = add i32 %string_len1488.i, %num_str_len1434.i
+  %concat_buf_size1490.i = add i32 %concat_len1489.i, 1
+  %concat_buf1491.i = tail call ptr @malloc(i32 %concat_buf_size1490.i)
+  %concat_copy_lhs1492.i = tail call ptr @memcpy(ptr %concat_buf1491.i, ptr %string_ptr1479.i, i32 %num_str_len1434.i)
+  %9 = sext i32 %num_str_len1434.i to i64
+  %concat_second1493.i = getelementptr inbounds i8, ptr %concat_buf1491.i, i64 %9
+  %concat_copy_rhs1494.i = tail call ptr @memcpy(ptr %concat_second1493.i, ptr %string_ptr1485.i, i32 %string_len1488.i)
+  %10 = sext i32 %concat_len1489.i to i64
+  %concat_terminator1495.i = getelementptr inbounds i8, ptr %concat_buf1491.i, i64 %10
+  store i8 0, ptr %concat_terminator1495.i, align 1
+  %new_string_id1496.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity1497.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth1498.not.i = icmp ult i32 %new_string_id1496.i, %string_table_capacity1497.i
+  br i1 %string_table_needs_growth1498.not.i, label %string_table_grow_after1500.i, label %string_table_grow1499.i
 
-string_table_grow1471.i:                          ; preds = %string_table_grow_after1411.i
-  %string_table_is_empty1473.i = icmp eq i32 %string_table_capacity1469.i, 0
-  %string_table_doubled1474.i = shl i32 %string_table_capacity1469.i, 1
-  %string_table_new_capacity1475.i = select i1 %string_table_is_empty1473.i, i32 256, i32 %string_table_doubled1474.i
-  %string_table_ptr_bytes1476.i = shl i32 %string_table_new_capacity1475.i, 3
-  %string_table_i32_bytes1477.i = shl i32 %string_table_new_capacity1475.i, 2
-  %string_table_old1478.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new1479.i = tail call ptr @realloc(ptr %string_table_old1478.i, i32 %string_table_ptr_bytes1476.i)
-  store ptr %string_table_new1479.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old1480.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new1481.i = tail call ptr @realloc(ptr %string_table_old1480.i, i32 %string_table_i32_bytes1477.i)
-  store ptr %string_table_new1481.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity1475.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after1472.i
+string_table_grow1499.i:                          ; preds = %string_table_grow_after1439.i
+  %string_table_is_empty1501.i = icmp eq i32 %string_table_capacity1497.i, 0
+  %string_table_doubled1502.i = shl i32 %string_table_capacity1497.i, 1
+  %string_table_new_capacity1503.i = select i1 %string_table_is_empty1501.i, i32 256, i32 %string_table_doubled1502.i
+  %string_table_ptr_bytes1504.i = shl i32 %string_table_new_capacity1503.i, 3
+  %string_table_i32_bytes1505.i = shl i32 %string_table_new_capacity1503.i, 2
+  %string_table_old1506.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new1507.i = tail call ptr @realloc(ptr %string_table_old1506.i, i32 %string_table_ptr_bytes1504.i)
+  store ptr %string_table_new1507.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old1508.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new1509.i = tail call ptr @realloc(ptr %string_table_old1508.i, i32 %string_table_i32_bytes1505.i)
+  store ptr %string_table_new1509.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity1503.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after1500.i
 
-string_table_grow_after1472.i:                    ; preds = %string_table_grow1471.i, %string_table_grow_after1411.i
-  %string_ptrs_store_base1482.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %11 = sext i32 %new_string_id1468.i to i64
-  %string_store_ptr_slot1483.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1482.i, i64 %11
-  store ptr %concat_buf1463.i, ptr %string_store_ptr_slot1483.i, align 8
-  %string_lengths_store_base1484.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot1485.i = getelementptr inbounds i32, ptr %string_lengths_store_base1484.i, i64 %11
-  store i32 %concat_len1461.i, ptr %string_store_len_slot1485.i, align 4
-  %next_string_id1486.i = add i32 %new_string_id1468.i, 1
-  store i32 %next_string_id1486.i, ptr @pyib_next_string_id, align 4
-  %num_str_buf1523.i = tail call ptr @malloc(i32 32)
-  %num_str_len1524.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf1523.i, i32 32, ptr nonnull @num_str_fmt.269, double 4.300000e+01)
-  %new_string_id1525.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity1526.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth1527.not.i = icmp ult i32 %new_string_id1525.i, %string_table_capacity1526.i
-  br i1 %string_table_needs_growth1527.not.i, label %string_table_grow_after1529.i, label %string_table_grow1528.i
+string_table_grow_after1500.i:                    ; preds = %string_table_grow1499.i, %string_table_grow_after1439.i
+  %string_ptrs_store_base1510.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %11 = sext i32 %new_string_id1496.i to i64
+  %string_store_ptr_slot1511.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1510.i, i64 %11
+  store ptr %concat_buf1491.i, ptr %string_store_ptr_slot1511.i, align 8
+  %string_lengths_store_base1512.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot1513.i = getelementptr inbounds i32, ptr %string_lengths_store_base1512.i, i64 %11
+  store i32 %concat_len1489.i, ptr %string_store_len_slot1513.i, align 4
+  %next_string_id1514.i = add i32 %new_string_id1496.i, 1
+  store i32 %next_string_id1514.i, ptr @pyib_next_string_id, align 4
+  %num_str_buf1551.i = tail call ptr @malloc(i32 32)
+  %num_str_len1552.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf1551.i, i32 32, ptr nonnull @num_str_fmt.282, double 4.300000e+01)
+  %new_string_id1553.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity1554.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth1555.not.i = icmp ult i32 %new_string_id1553.i, %string_table_capacity1554.i
+  br i1 %string_table_needs_growth1555.not.i, label %string_table_grow_after1557.i, label %string_table_grow1556.i
 
-string_table_grow1528.i:                          ; preds = %string_table_grow_after1472.i
-  %string_table_is_empty1530.i = icmp eq i32 %string_table_capacity1526.i, 0
-  %string_table_doubled1531.i = shl i32 %string_table_capacity1526.i, 1
-  %string_table_new_capacity1532.i = select i1 %string_table_is_empty1530.i, i32 256, i32 %string_table_doubled1531.i
-  %string_table_ptr_bytes1533.i = shl i32 %string_table_new_capacity1532.i, 3
-  %string_table_i32_bytes1534.i = shl i32 %string_table_new_capacity1532.i, 2
-  %string_table_old1535.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new1536.i = tail call ptr @realloc(ptr %string_table_old1535.i, i32 %string_table_ptr_bytes1533.i)
-  store ptr %string_table_new1536.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old1537.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new1538.i = tail call ptr @realloc(ptr %string_table_old1537.i, i32 %string_table_i32_bytes1534.i)
-  store ptr %string_table_new1538.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity1532.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after1529.i
+string_table_grow1556.i:                          ; preds = %string_table_grow_after1500.i
+  %string_table_is_empty1558.i = icmp eq i32 %string_table_capacity1554.i, 0
+  %string_table_doubled1559.i = shl i32 %string_table_capacity1554.i, 1
+  %string_table_new_capacity1560.i = select i1 %string_table_is_empty1558.i, i32 256, i32 %string_table_doubled1559.i
+  %string_table_ptr_bytes1561.i = shl i32 %string_table_new_capacity1560.i, 3
+  %string_table_i32_bytes1562.i = shl i32 %string_table_new_capacity1560.i, 2
+  %string_table_old1563.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new1564.i = tail call ptr @realloc(ptr %string_table_old1563.i, i32 %string_table_ptr_bytes1561.i)
+  store ptr %string_table_new1564.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old1565.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new1566.i = tail call ptr @realloc(ptr %string_table_old1565.i, i32 %string_table_i32_bytes1562.i)
+  store ptr %string_table_new1566.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity1560.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after1557.i
 
-string_table_grow_after1529.i:                    ; preds = %string_table_grow1528.i, %string_table_grow_after1472.i
-  %string_ptrs_store_base1539.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %12 = sext i32 %new_string_id1525.i to i64
-  %string_store_ptr_slot1540.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1539.i, i64 %12
-  store ptr %num_str_buf1523.i, ptr %string_store_ptr_slot1540.i, align 8
-  %string_lengths_store_base1541.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot1542.i = getelementptr inbounds i32, ptr %string_lengths_store_base1541.i, i64 %12
-  store i32 %num_str_len1524.i, ptr %string_store_len_slot1542.i, align 4
-  %next_string_id1543.i = add i32 %new_string_id1525.i, 1
-  store i32 %next_string_id1543.i, ptr @pyib_next_string_id, align 4
-  %string_ptr_slot1564.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1539.i, i64 %11
-  %string_ptr1565.i = load ptr, ptr %string_ptr_slot1564.i, align 8
-  %string_len_slot1567.i = getelementptr inbounds i32, ptr %string_lengths_store_base1541.i, i64 %11
-  %string_len1568.i = load i32, ptr %string_len_slot1567.i, align 4
-  %string_ptr1571.i = load ptr, ptr %string_store_ptr_slot1540.i, align 8
-  %concat_len1575.i = add i32 %string_len1568.i, %num_str_len1524.i
-  %concat_buf_size1576.i = add i32 %concat_len1575.i, 1
-  %concat_buf1577.i = tail call ptr @malloc(i32 %concat_buf_size1576.i)
-  %concat_copy_lhs1578.i = tail call ptr @memcpy(ptr %concat_buf1577.i, ptr %string_ptr1565.i, i32 %string_len1568.i)
-  %13 = sext i32 %string_len1568.i to i64
-  %concat_second1579.i = getelementptr inbounds i8, ptr %concat_buf1577.i, i64 %13
-  %concat_copy_rhs1580.i = tail call ptr @memcpy(ptr %concat_second1579.i, ptr %string_ptr1571.i, i32 %num_str_len1524.i)
-  %14 = sext i32 %concat_len1575.i to i64
-  %concat_terminator1581.i = getelementptr inbounds i8, ptr %concat_buf1577.i, i64 %14
-  store i8 0, ptr %concat_terminator1581.i, align 1
-  %new_string_id1582.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity1583.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth1584.not.i = icmp ult i32 %new_string_id1582.i, %string_table_capacity1583.i
-  br i1 %string_table_needs_growth1584.not.i, label %string_table_grow_after1586.i, label %string_table_grow1585.i
+string_table_grow_after1557.i:                    ; preds = %string_table_grow1556.i, %string_table_grow_after1500.i
+  %string_ptrs_store_base1567.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %12 = sext i32 %new_string_id1553.i to i64
+  %string_store_ptr_slot1568.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1567.i, i64 %12
+  store ptr %num_str_buf1551.i, ptr %string_store_ptr_slot1568.i, align 8
+  %string_lengths_store_base1569.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot1570.i = getelementptr inbounds i32, ptr %string_lengths_store_base1569.i, i64 %12
+  store i32 %num_str_len1552.i, ptr %string_store_len_slot1570.i, align 4
+  %next_string_id1571.i = add i32 %new_string_id1553.i, 1
+  store i32 %next_string_id1571.i, ptr @pyib_next_string_id, align 4
+  %string_ptr_slot1592.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1567.i, i64 %11
+  %string_ptr1593.i = load ptr, ptr %string_ptr_slot1592.i, align 8
+  %string_len_slot1595.i = getelementptr inbounds i32, ptr %string_lengths_store_base1569.i, i64 %11
+  %string_len1596.i = load i32, ptr %string_len_slot1595.i, align 4
+  %string_ptr1599.i = load ptr, ptr %string_store_ptr_slot1568.i, align 8
+  %concat_len1603.i = add i32 %string_len1596.i, %num_str_len1552.i
+  %concat_buf_size1604.i = add i32 %concat_len1603.i, 1
+  %concat_buf1605.i = tail call ptr @malloc(i32 %concat_buf_size1604.i)
+  %concat_copy_lhs1606.i = tail call ptr @memcpy(ptr %concat_buf1605.i, ptr %string_ptr1593.i, i32 %string_len1596.i)
+  %13 = sext i32 %string_len1596.i to i64
+  %concat_second1607.i = getelementptr inbounds i8, ptr %concat_buf1605.i, i64 %13
+  %concat_copy_rhs1608.i = tail call ptr @memcpy(ptr %concat_second1607.i, ptr %string_ptr1599.i, i32 %num_str_len1552.i)
+  %14 = sext i32 %concat_len1603.i to i64
+  %concat_terminator1609.i = getelementptr inbounds i8, ptr %concat_buf1605.i, i64 %14
+  store i8 0, ptr %concat_terminator1609.i, align 1
+  %new_string_id1610.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity1611.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth1612.not.i = icmp ult i32 %new_string_id1610.i, %string_table_capacity1611.i
+  br i1 %string_table_needs_growth1612.not.i, label %string_table_grow_after1614.i, label %string_table_grow1613.i
 
-string_table_grow1585.i:                          ; preds = %string_table_grow_after1529.i
-  %string_table_is_empty1587.i = icmp eq i32 %string_table_capacity1583.i, 0
-  %string_table_doubled1588.i = shl i32 %string_table_capacity1583.i, 1
-  %string_table_new_capacity1589.i = select i1 %string_table_is_empty1587.i, i32 256, i32 %string_table_doubled1588.i
-  %string_table_ptr_bytes1590.i = shl i32 %string_table_new_capacity1589.i, 3
-  %string_table_i32_bytes1591.i = shl i32 %string_table_new_capacity1589.i, 2
-  %string_table_old1592.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new1593.i = tail call ptr @realloc(ptr %string_table_old1592.i, i32 %string_table_ptr_bytes1590.i)
-  store ptr %string_table_new1593.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old1594.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new1595.i = tail call ptr @realloc(ptr %string_table_old1594.i, i32 %string_table_i32_bytes1591.i)
-  store ptr %string_table_new1595.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity1589.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after1586.i
+string_table_grow1613.i:                          ; preds = %string_table_grow_after1557.i
+  %string_table_is_empty1615.i = icmp eq i32 %string_table_capacity1611.i, 0
+  %string_table_doubled1616.i = shl i32 %string_table_capacity1611.i, 1
+  %string_table_new_capacity1617.i = select i1 %string_table_is_empty1615.i, i32 256, i32 %string_table_doubled1616.i
+  %string_table_ptr_bytes1618.i = shl i32 %string_table_new_capacity1617.i, 3
+  %string_table_i32_bytes1619.i = shl i32 %string_table_new_capacity1617.i, 2
+  %string_table_old1620.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new1621.i = tail call ptr @realloc(ptr %string_table_old1620.i, i32 %string_table_ptr_bytes1618.i)
+  store ptr %string_table_new1621.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old1622.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new1623.i = tail call ptr @realloc(ptr %string_table_old1622.i, i32 %string_table_i32_bytes1619.i)
+  store ptr %string_table_new1623.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity1617.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after1614.i
 
-string_table_grow_after1586.i:                    ; preds = %string_table_grow1585.i, %string_table_grow_after1529.i
-  %string_ptrs_store_base1596.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %15 = sext i32 %new_string_id1582.i to i64
-  %string_store_ptr_slot1597.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1596.i, i64 %15
-  store ptr %concat_buf1577.i, ptr %string_store_ptr_slot1597.i, align 8
-  %string_lengths_store_base1598.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot1599.i = getelementptr inbounds i32, ptr %string_lengths_store_base1598.i, i64 %15
-  store i32 %concat_len1575.i, ptr %string_store_len_slot1599.i, align 4
-  %next_string_id1600.i = add i32 %new_string_id1582.i, 1
-  store i32 %next_string_id1600.i, ptr @pyib_next_string_id, align 4
-  %string_ptr1636.i = load ptr, ptr %string_store_ptr_slot1597.i, align 8
-  %puts4200.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr1636.i)
-  %num_str_buf1773.i = tail call ptr @malloc(i32 32)
-  %num_str_len1774.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf1773.i, i32 32, ptr nonnull @num_str_fmt.269, double 4.200000e+01)
-  %new_string_id1775.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity1776.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth1777.not.i = icmp ult i32 %new_string_id1775.i, %string_table_capacity1776.i
-  br i1 %string_table_needs_growth1777.not.i, label %string_table_grow_after1779.i, label %string_table_grow1778.i
+string_table_grow_after1614.i:                    ; preds = %string_table_grow1613.i, %string_table_grow_after1557.i
+  %string_ptrs_store_base1624.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %15 = sext i32 %new_string_id1610.i to i64
+  %string_store_ptr_slot1625.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1624.i, i64 %15
+  store ptr %concat_buf1605.i, ptr %string_store_ptr_slot1625.i, align 8
+  %string_lengths_store_base1626.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot1627.i = getelementptr inbounds i32, ptr %string_lengths_store_base1626.i, i64 %15
+  store i32 %concat_len1603.i, ptr %string_store_len_slot1627.i, align 4
+  %next_string_id1628.i = add i32 %new_string_id1610.i, 1
+  store i32 %next_string_id1628.i, ptr @pyib_next_string_id, align 4
+  %string_ptr1667.i = load ptr, ptr %string_store_ptr_slot1625.i, align 8
+  %puts4264.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr1667.i)
+  %num_str_buf1805.i = tail call ptr @malloc(i32 32)
+  %num_str_len1806.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf1805.i, i32 32, ptr nonnull @num_str_fmt.282, double 4.200000e+01)
+  %new_string_id1807.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity1808.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth1809.not.i = icmp ult i32 %new_string_id1807.i, %string_table_capacity1808.i
+  br i1 %string_table_needs_growth1809.not.i, label %string_table_grow_after1811.i, label %string_table_grow1810.i
 
-string_table_grow1778.i:                          ; preds = %string_table_grow_after1586.i
-  %string_table_is_empty1780.i = icmp eq i32 %string_table_capacity1776.i, 0
-  %string_table_doubled1781.i = shl i32 %string_table_capacity1776.i, 1
-  %string_table_new_capacity1782.i = select i1 %string_table_is_empty1780.i, i32 256, i32 %string_table_doubled1781.i
-  %string_table_ptr_bytes1783.i = shl i32 %string_table_new_capacity1782.i, 3
-  %string_table_i32_bytes1784.i = shl i32 %string_table_new_capacity1782.i, 2
-  %string_table_old1785.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new1786.i = tail call ptr @realloc(ptr %string_table_old1785.i, i32 %string_table_ptr_bytes1783.i)
-  store ptr %string_table_new1786.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old1787.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new1788.i = tail call ptr @realloc(ptr %string_table_old1787.i, i32 %string_table_i32_bytes1784.i)
-  store ptr %string_table_new1788.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity1782.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after1779.i
+string_table_grow1810.i:                          ; preds = %string_table_grow_after1614.i
+  %string_table_is_empty1812.i = icmp eq i32 %string_table_capacity1808.i, 0
+  %string_table_doubled1813.i = shl i32 %string_table_capacity1808.i, 1
+  %string_table_new_capacity1814.i = select i1 %string_table_is_empty1812.i, i32 256, i32 %string_table_doubled1813.i
+  %string_table_ptr_bytes1815.i = shl i32 %string_table_new_capacity1814.i, 3
+  %string_table_i32_bytes1816.i = shl i32 %string_table_new_capacity1814.i, 2
+  %string_table_old1817.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new1818.i = tail call ptr @realloc(ptr %string_table_old1817.i, i32 %string_table_ptr_bytes1815.i)
+  store ptr %string_table_new1818.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old1819.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new1820.i = tail call ptr @realloc(ptr %string_table_old1819.i, i32 %string_table_i32_bytes1816.i)
+  store ptr %string_table_new1820.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity1814.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after1811.i
 
-string_table_grow_after1779.i:                    ; preds = %string_table_grow1778.i, %string_table_grow_after1586.i
-  %string_ptrs_store_base1789.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %16 = sext i32 %new_string_id1775.i to i64
-  %string_store_ptr_slot1790.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1789.i, i64 %16
-  store ptr %num_str_buf1773.i, ptr %string_store_ptr_slot1790.i, align 8
-  %string_lengths_store_base1791.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot1792.i = getelementptr inbounds i32, ptr %string_lengths_store_base1791.i, i64 %16
-  store i32 %num_str_len1774.i, ptr %string_store_len_slot1792.i, align 4
-  %next_string_id1793.i = add i32 %new_string_id1775.i, 1
-  store i32 %next_string_id1793.i, ptr @pyib_next_string_id, align 4
-  %string_ptr_slot1814.i = getelementptr inbounds nuw i8, ptr %string_ptrs_store_base1789.i, i64 24
-  %string_ptr1815.i = load ptr, ptr %string_ptr_slot1814.i, align 8
-  %string_len_slot1817.i = getelementptr inbounds nuw i8, ptr %string_lengths_store_base1791.i, i64 12
-  %string_len1818.i = load i32, ptr %string_len_slot1817.i, align 4
-  %string_ptr1821.i = load ptr, ptr %string_store_ptr_slot1790.i, align 8
-  %concat_len1825.i = add i32 %string_len1818.i, %num_str_len1774.i
-  %concat_buf_size1826.i = add i32 %concat_len1825.i, 1
-  %concat_buf1827.i = tail call ptr @malloc(i32 %concat_buf_size1826.i)
-  %concat_copy_lhs1828.i = tail call ptr @memcpy(ptr %concat_buf1827.i, ptr %string_ptr1815.i, i32 %string_len1818.i)
-  %17 = sext i32 %string_len1818.i to i64
-  %concat_second1829.i = getelementptr inbounds i8, ptr %concat_buf1827.i, i64 %17
-  %concat_copy_rhs1830.i = tail call ptr @memcpy(ptr %concat_second1829.i, ptr %string_ptr1821.i, i32 %num_str_len1774.i)
-  %18 = sext i32 %concat_len1825.i to i64
-  %concat_terminator1831.i = getelementptr inbounds i8, ptr %concat_buf1827.i, i64 %18
-  store i8 0, ptr %concat_terminator1831.i, align 1
-  %new_string_id1832.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity1833.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth1834.not.i = icmp ult i32 %new_string_id1832.i, %string_table_capacity1833.i
-  br i1 %string_table_needs_growth1834.not.i, label %string_table_grow_after1836.i, label %string_table_grow1835.i
+string_table_grow_after1811.i:                    ; preds = %string_table_grow1810.i, %string_table_grow_after1614.i
+  %string_ptrs_store_base1821.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %16 = sext i32 %new_string_id1807.i to i64
+  %string_store_ptr_slot1822.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1821.i, i64 %16
+  store ptr %num_str_buf1805.i, ptr %string_store_ptr_slot1822.i, align 8
+  %string_lengths_store_base1823.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot1824.i = getelementptr inbounds i32, ptr %string_lengths_store_base1823.i, i64 %16
+  store i32 %num_str_len1806.i, ptr %string_store_len_slot1824.i, align 4
+  %next_string_id1825.i = add i32 %new_string_id1807.i, 1
+  store i32 %next_string_id1825.i, ptr @pyib_next_string_id, align 4
+  %string_ptr_slot1846.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1821.i, i64 3
+  %string_ptr1847.i = load ptr, ptr %string_ptr_slot1846.i, align 8
+  %string_len_slot1849.i = getelementptr inbounds i32, ptr %string_lengths_store_base1823.i, i64 3
+  %string_len1850.i = load i32, ptr %string_len_slot1849.i, align 4
+  %string_ptr1853.i = load ptr, ptr %string_store_ptr_slot1822.i, align 8
+  %concat_len1857.i = add i32 %string_len1850.i, %num_str_len1806.i
+  %concat_buf_size1858.i = add i32 %concat_len1857.i, 1
+  %concat_buf1859.i = tail call ptr @malloc(i32 %concat_buf_size1858.i)
+  %concat_copy_lhs1860.i = tail call ptr @memcpy(ptr %concat_buf1859.i, ptr %string_ptr1847.i, i32 %string_len1850.i)
+  %17 = sext i32 %string_len1850.i to i64
+  %concat_second1861.i = getelementptr inbounds i8, ptr %concat_buf1859.i, i64 %17
+  %concat_copy_rhs1862.i = tail call ptr @memcpy(ptr %concat_second1861.i, ptr %string_ptr1853.i, i32 %num_str_len1806.i)
+  %18 = sext i32 %concat_len1857.i to i64
+  %concat_terminator1863.i = getelementptr inbounds i8, ptr %concat_buf1859.i, i64 %18
+  store i8 0, ptr %concat_terminator1863.i, align 1
+  %new_string_id1864.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity1865.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth1866.not.i = icmp ult i32 %new_string_id1864.i, %string_table_capacity1865.i
+  br i1 %string_table_needs_growth1866.not.i, label %string_table_grow_after1868.i, label %string_table_grow1867.i
 
-string_table_grow1835.i:                          ; preds = %string_table_grow_after1779.i
-  %string_table_is_empty1837.i = icmp eq i32 %string_table_capacity1833.i, 0
-  %string_table_doubled1838.i = shl i32 %string_table_capacity1833.i, 1
-  %string_table_new_capacity1839.i = select i1 %string_table_is_empty1837.i, i32 256, i32 %string_table_doubled1838.i
-  %string_table_ptr_bytes1840.i = shl i32 %string_table_new_capacity1839.i, 3
-  %string_table_i32_bytes1841.i = shl i32 %string_table_new_capacity1839.i, 2
-  %string_table_old1842.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new1843.i = tail call ptr @realloc(ptr %string_table_old1842.i, i32 %string_table_ptr_bytes1840.i)
-  store ptr %string_table_new1843.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old1844.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new1845.i = tail call ptr @realloc(ptr %string_table_old1844.i, i32 %string_table_i32_bytes1841.i)
-  store ptr %string_table_new1845.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity1839.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after1836.i
+string_table_grow1867.i:                          ; preds = %string_table_grow_after1811.i
+  %string_table_is_empty1869.i = icmp eq i32 %string_table_capacity1865.i, 0
+  %string_table_doubled1870.i = shl i32 %string_table_capacity1865.i, 1
+  %string_table_new_capacity1871.i = select i1 %string_table_is_empty1869.i, i32 256, i32 %string_table_doubled1870.i
+  %string_table_ptr_bytes1872.i = shl i32 %string_table_new_capacity1871.i, 3
+  %string_table_i32_bytes1873.i = shl i32 %string_table_new_capacity1871.i, 2
+  %string_table_old1874.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new1875.i = tail call ptr @realloc(ptr %string_table_old1874.i, i32 %string_table_ptr_bytes1872.i)
+  store ptr %string_table_new1875.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old1876.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new1877.i = tail call ptr @realloc(ptr %string_table_old1876.i, i32 %string_table_i32_bytes1873.i)
+  store ptr %string_table_new1877.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity1871.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after1868.i
 
-string_table_grow_after1836.i:                    ; preds = %string_table_grow1835.i, %string_table_grow_after1779.i
-  %string_ptrs_store_base1846.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %19 = sext i32 %new_string_id1832.i to i64
-  %string_store_ptr_slot1847.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1846.i, i64 %19
-  store ptr %concat_buf1827.i, ptr %string_store_ptr_slot1847.i, align 8
-  %string_lengths_store_base1848.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot1849.i = getelementptr inbounds i32, ptr %string_lengths_store_base1848.i, i64 %19
-  store i32 %concat_len1825.i, ptr %string_store_len_slot1849.i, align 4
-  %next_string_id1850.i = add i32 %new_string_id1832.i, 1
-  store i32 %next_string_id1850.i, ptr @pyib_next_string_id, align 4
-  %string_ptr1886.i = load ptr, ptr %string_store_ptr_slot1847.i, align 8
-  %puts4201.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr1886.i)
-  %num_str_buf2019.i = tail call ptr @malloc(i32 32)
-  %num_str_len2020.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf2019.i, i32 32, ptr nonnull @num_str_fmt.269, double 4.200000e+01)
-  %new_string_id2021.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity2022.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth2023.not.i = icmp ult i32 %new_string_id2021.i, %string_table_capacity2022.i
-  br i1 %string_table_needs_growth2023.not.i, label %string_table_grow_after2025.i, label %string_table_grow2024.i
+string_table_grow_after1868.i:                    ; preds = %string_table_grow1867.i, %string_table_grow_after1811.i
+  %string_ptrs_store_base1878.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %19 = sext i32 %new_string_id1864.i to i64
+  %string_store_ptr_slot1879.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base1878.i, i64 %19
+  store ptr %concat_buf1859.i, ptr %string_store_ptr_slot1879.i, align 8
+  %string_lengths_store_base1880.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot1881.i = getelementptr inbounds i32, ptr %string_lengths_store_base1880.i, i64 %19
+  store i32 %concat_len1857.i, ptr %string_store_len_slot1881.i, align 4
+  %next_string_id1882.i = add i32 %new_string_id1864.i, 1
+  store i32 %next_string_id1882.i, ptr @pyib_next_string_id, align 4
+  %string_ptr1921.i = load ptr, ptr %string_store_ptr_slot1879.i, align 8
+  %puts4265.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr1921.i)
+  %num_str_buf2055.i = tail call ptr @malloc(i32 32)
+  %num_str_len2056.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf2055.i, i32 32, ptr nonnull @num_str_fmt.282, double 4.200000e+01)
+  %new_string_id2057.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity2058.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth2059.not.i = icmp ult i32 %new_string_id2057.i, %string_table_capacity2058.i
+  br i1 %string_table_needs_growth2059.not.i, label %string_table_grow_after2061.i, label %string_table_grow2060.i
 
-string_table_grow2024.i:                          ; preds = %string_table_grow_after1836.i
-  %string_table_is_empty2026.i = icmp eq i32 %string_table_capacity2022.i, 0
-  %string_table_doubled2027.i = shl i32 %string_table_capacity2022.i, 1
-  %string_table_new_capacity2028.i = select i1 %string_table_is_empty2026.i, i32 256, i32 %string_table_doubled2027.i
-  %string_table_ptr_bytes2029.i = shl i32 %string_table_new_capacity2028.i, 3
-  %string_table_i32_bytes2030.i = shl i32 %string_table_new_capacity2028.i, 2
-  %string_table_old2031.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new2032.i = tail call ptr @realloc(ptr %string_table_old2031.i, i32 %string_table_ptr_bytes2029.i)
-  store ptr %string_table_new2032.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old2033.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new2034.i = tail call ptr @realloc(ptr %string_table_old2033.i, i32 %string_table_i32_bytes2030.i)
-  store ptr %string_table_new2034.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity2028.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after2025.i
+string_table_grow2060.i:                          ; preds = %string_table_grow_after1868.i
+  %string_table_is_empty2062.i = icmp eq i32 %string_table_capacity2058.i, 0
+  %string_table_doubled2063.i = shl i32 %string_table_capacity2058.i, 1
+  %string_table_new_capacity2064.i = select i1 %string_table_is_empty2062.i, i32 256, i32 %string_table_doubled2063.i
+  %string_table_ptr_bytes2065.i = shl i32 %string_table_new_capacity2064.i, 3
+  %string_table_i32_bytes2066.i = shl i32 %string_table_new_capacity2064.i, 2
+  %string_table_old2067.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new2068.i = tail call ptr @realloc(ptr %string_table_old2067.i, i32 %string_table_ptr_bytes2065.i)
+  store ptr %string_table_new2068.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old2069.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new2070.i = tail call ptr @realloc(ptr %string_table_old2069.i, i32 %string_table_i32_bytes2066.i)
+  store ptr %string_table_new2070.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity2064.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after2061.i
 
-string_table_grow_after2025.i:                    ; preds = %string_table_grow2024.i, %string_table_grow_after1836.i
-  %string_ptrs_store_base2035.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %20 = sext i32 %new_string_id2021.i to i64
-  %string_store_ptr_slot2036.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2035.i, i64 %20
-  store ptr %num_str_buf2019.i, ptr %string_store_ptr_slot2036.i, align 8
-  %string_lengths_store_base2037.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot2038.i = getelementptr inbounds i32, ptr %string_lengths_store_base2037.i, i64 %20
-  store i32 %num_str_len2020.i, ptr %string_store_len_slot2038.i, align 4
-  %next_string_id2039.i = add i32 %new_string_id2021.i, 1
-  store i32 %next_string_id2039.i, ptr @pyib_next_string_id, align 4
-  %num_str_buf2081.i = tail call ptr @malloc(i32 32)
-  %num_str_len2082.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf2081.i, i32 32, ptr nonnull @num_str_fmt.269, double 8.400000e+01)
-  %new_string_id2083.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity2084.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth2085.not.i = icmp ult i32 %new_string_id2083.i, %string_table_capacity2084.i
-  br i1 %string_table_needs_growth2085.not.i, label %string_table_grow_after2087.i, label %string_table_grow2086.i
+string_table_grow_after2061.i:                    ; preds = %string_table_grow2060.i, %string_table_grow_after1868.i
+  %string_ptrs_store_base2071.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %20 = sext i32 %new_string_id2057.i to i64
+  %string_store_ptr_slot2072.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2071.i, i64 %20
+  store ptr %num_str_buf2055.i, ptr %string_store_ptr_slot2072.i, align 8
+  %string_lengths_store_base2073.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot2074.i = getelementptr inbounds i32, ptr %string_lengths_store_base2073.i, i64 %20
+  store i32 %num_str_len2056.i, ptr %string_store_len_slot2074.i, align 4
+  %next_string_id2075.i = add i32 %new_string_id2057.i, 1
+  store i32 %next_string_id2075.i, ptr @pyib_next_string_id, align 4
+  %num_str_buf2117.i = tail call ptr @malloc(i32 32)
+  %num_str_len2118.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf2117.i, i32 32, ptr nonnull @num_str_fmt.282, double 8.400000e+01)
+  %new_string_id2119.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity2120.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth2121.not.i = icmp ult i32 %new_string_id2119.i, %string_table_capacity2120.i
+  br i1 %string_table_needs_growth2121.not.i, label %string_table_grow_after2123.i, label %string_table_grow2122.i
 
-string_table_grow2086.i:                          ; preds = %string_table_grow_after2025.i
-  %string_table_is_empty2088.i = icmp eq i32 %string_table_capacity2084.i, 0
-  %string_table_doubled2089.i = shl i32 %string_table_capacity2084.i, 1
-  %string_table_new_capacity2090.i = select i1 %string_table_is_empty2088.i, i32 256, i32 %string_table_doubled2089.i
-  %string_table_ptr_bytes2091.i = shl i32 %string_table_new_capacity2090.i, 3
-  %string_table_i32_bytes2092.i = shl i32 %string_table_new_capacity2090.i, 2
-  %string_table_old2093.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new2094.i = tail call ptr @realloc(ptr %string_table_old2093.i, i32 %string_table_ptr_bytes2091.i)
-  store ptr %string_table_new2094.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old2095.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new2096.i = tail call ptr @realloc(ptr %string_table_old2095.i, i32 %string_table_i32_bytes2092.i)
-  store ptr %string_table_new2096.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity2090.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after2087.i
+string_table_grow2122.i:                          ; preds = %string_table_grow_after2061.i
+  %string_table_is_empty2124.i = icmp eq i32 %string_table_capacity2120.i, 0
+  %string_table_doubled2125.i = shl i32 %string_table_capacity2120.i, 1
+  %string_table_new_capacity2126.i = select i1 %string_table_is_empty2124.i, i32 256, i32 %string_table_doubled2125.i
+  %string_table_ptr_bytes2127.i = shl i32 %string_table_new_capacity2126.i, 3
+  %string_table_i32_bytes2128.i = shl i32 %string_table_new_capacity2126.i, 2
+  %string_table_old2129.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new2130.i = tail call ptr @realloc(ptr %string_table_old2129.i, i32 %string_table_ptr_bytes2127.i)
+  store ptr %string_table_new2130.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old2131.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new2132.i = tail call ptr @realloc(ptr %string_table_old2131.i, i32 %string_table_i32_bytes2128.i)
+  store ptr %string_table_new2132.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity2126.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after2123.i
 
-string_table_grow_after2087.i:                    ; preds = %string_table_grow2086.i, %string_table_grow_after2025.i
-  %string_ptrs_store_base2097.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %21 = sext i32 %new_string_id2083.i to i64
-  %string_store_ptr_slot2098.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2097.i, i64 %21
-  store ptr %num_str_buf2081.i, ptr %string_store_ptr_slot2098.i, align 8
-  %string_lengths_store_base2099.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot2100.i = getelementptr inbounds i32, ptr %string_lengths_store_base2099.i, i64 %21
-  store i32 %num_str_len2082.i, ptr %string_store_len_slot2100.i, align 4
-  %next_string_id2101.i = add i32 %new_string_id2083.i, 1
-  store i32 %next_string_id2101.i, ptr @pyib_next_string_id, align 4
-  %string_ptr_slot2128.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2097.i, i64 %20
-  %string_ptr2129.i = load ptr, ptr %string_ptr_slot2128.i, align 8
-  %string_len_slot2131.i = getelementptr inbounds i32, ptr %string_lengths_store_base2099.i, i64 %20
-  %string_len2132.i = load i32, ptr %string_len_slot2131.i, align 4
-  %string_ptr_slot2134.i = getelementptr inbounds nuw i8, ptr %string_ptrs_store_base2097.i, i64 32
-  %string_ptr2135.i = load ptr, ptr %string_ptr_slot2134.i, align 8
-  %string_len_slot2137.i = getelementptr inbounds nuw i8, ptr %string_lengths_store_base2099.i, i64 16
-  %string_len2138.i = load i32, ptr %string_len_slot2137.i, align 4
-  %concat_len2139.i = add i32 %string_len2138.i, %string_len2132.i
-  %concat_buf_size2140.i = add i32 %concat_len2139.i, 1
-  %concat_buf2141.i = tail call ptr @malloc(i32 %concat_buf_size2140.i)
-  %concat_copy_lhs2142.i = tail call ptr @memcpy(ptr %concat_buf2141.i, ptr %string_ptr2129.i, i32 %string_len2132.i)
-  %22 = sext i32 %string_len2132.i to i64
-  %concat_second2143.i = getelementptr inbounds i8, ptr %concat_buf2141.i, i64 %22
-  %concat_copy_rhs2144.i = tail call ptr @memcpy(ptr %concat_second2143.i, ptr %string_ptr2135.i, i32 %string_len2138.i)
-  %23 = sext i32 %concat_len2139.i to i64
-  %concat_terminator2145.i = getelementptr inbounds i8, ptr %concat_buf2141.i, i64 %23
-  store i8 0, ptr %concat_terminator2145.i, align 1
-  %new_string_id2146.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity2147.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth2148.not.i = icmp ult i32 %new_string_id2146.i, %string_table_capacity2147.i
-  br i1 %string_table_needs_growth2148.not.i, label %string_table_grow_after2150.i, label %string_table_grow2149.i
+string_table_grow_after2123.i:                    ; preds = %string_table_grow2122.i, %string_table_grow_after2061.i
+  %string_ptrs_store_base2133.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %21 = sext i32 %new_string_id2119.i to i64
+  %string_store_ptr_slot2134.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2133.i, i64 %21
+  store ptr %num_str_buf2117.i, ptr %string_store_ptr_slot2134.i, align 8
+  %string_lengths_store_base2135.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot2136.i = getelementptr inbounds i32, ptr %string_lengths_store_base2135.i, i64 %21
+  store i32 %num_str_len2118.i, ptr %string_store_len_slot2136.i, align 4
+  %next_string_id2137.i = add i32 %new_string_id2119.i, 1
+  store i32 %next_string_id2137.i, ptr @pyib_next_string_id, align 4
+  %string_ptr_slot2164.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2133.i, i64 %20
+  %string_ptr2165.i = load ptr, ptr %string_ptr_slot2164.i, align 8
+  %string_len_slot2167.i = getelementptr inbounds i32, ptr %string_lengths_store_base2135.i, i64 %20
+  %string_len2168.i = load i32, ptr %string_len_slot2167.i, align 4
+  %string_ptr_slot2170.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2133.i, i64 4
+  %string_ptr2171.i = load ptr, ptr %string_ptr_slot2170.i, align 8
+  %string_len_slot2173.i = getelementptr inbounds i32, ptr %string_lengths_store_base2135.i, i64 4
+  %string_len2174.i = load i32, ptr %string_len_slot2173.i, align 4
+  %concat_len2175.i = add i32 %string_len2174.i, %string_len2168.i
+  %concat_buf_size2176.i = add i32 %concat_len2175.i, 1
+  %concat_buf2177.i = tail call ptr @malloc(i32 %concat_buf_size2176.i)
+  %concat_copy_lhs2178.i = tail call ptr @memcpy(ptr %concat_buf2177.i, ptr %string_ptr2165.i, i32 %string_len2168.i)
+  %22 = sext i32 %string_len2168.i to i64
+  %concat_second2179.i = getelementptr inbounds i8, ptr %concat_buf2177.i, i64 %22
+  %concat_copy_rhs2180.i = tail call ptr @memcpy(ptr %concat_second2179.i, ptr %string_ptr2171.i, i32 %string_len2174.i)
+  %23 = sext i32 %concat_len2175.i to i64
+  %concat_terminator2181.i = getelementptr inbounds i8, ptr %concat_buf2177.i, i64 %23
+  store i8 0, ptr %concat_terminator2181.i, align 1
+  %new_string_id2182.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity2183.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth2184.not.i = icmp ult i32 %new_string_id2182.i, %string_table_capacity2183.i
+  br i1 %string_table_needs_growth2184.not.i, label %string_table_grow_after2186.i, label %string_table_grow2185.i
 
-string_table_grow2149.i:                          ; preds = %string_table_grow_after2087.i
-  %string_table_is_empty2151.i = icmp eq i32 %string_table_capacity2147.i, 0
-  %string_table_doubled2152.i = shl i32 %string_table_capacity2147.i, 1
-  %string_table_new_capacity2153.i = select i1 %string_table_is_empty2151.i, i32 256, i32 %string_table_doubled2152.i
-  %string_table_ptr_bytes2154.i = shl i32 %string_table_new_capacity2153.i, 3
-  %string_table_i32_bytes2155.i = shl i32 %string_table_new_capacity2153.i, 2
-  %string_table_old2156.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new2157.i = tail call ptr @realloc(ptr %string_table_old2156.i, i32 %string_table_ptr_bytes2154.i)
-  store ptr %string_table_new2157.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old2158.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new2159.i = tail call ptr @realloc(ptr %string_table_old2158.i, i32 %string_table_i32_bytes2155.i)
-  store ptr %string_table_new2159.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity2153.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after2150.i
+string_table_grow2185.i:                          ; preds = %string_table_grow_after2123.i
+  %string_table_is_empty2187.i = icmp eq i32 %string_table_capacity2183.i, 0
+  %string_table_doubled2188.i = shl i32 %string_table_capacity2183.i, 1
+  %string_table_new_capacity2189.i = select i1 %string_table_is_empty2187.i, i32 256, i32 %string_table_doubled2188.i
+  %string_table_ptr_bytes2190.i = shl i32 %string_table_new_capacity2189.i, 3
+  %string_table_i32_bytes2191.i = shl i32 %string_table_new_capacity2189.i, 2
+  %string_table_old2192.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new2193.i = tail call ptr @realloc(ptr %string_table_old2192.i, i32 %string_table_ptr_bytes2190.i)
+  store ptr %string_table_new2193.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old2194.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new2195.i = tail call ptr @realloc(ptr %string_table_old2194.i, i32 %string_table_i32_bytes2191.i)
+  store ptr %string_table_new2195.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity2189.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after2186.i
 
-string_table_grow_after2150.i:                    ; preds = %string_table_grow2149.i, %string_table_grow_after2087.i
-  %string_ptrs_store_base2160.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %24 = sext i32 %new_string_id2146.i to i64
-  %string_store_ptr_slot2161.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2160.i, i64 %24
-  store ptr %concat_buf2141.i, ptr %string_store_ptr_slot2161.i, align 8
-  %string_lengths_store_base2162.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot2163.i = getelementptr inbounds i32, ptr %string_lengths_store_base2162.i, i64 %24
-  store i32 %concat_len2139.i, ptr %string_store_len_slot2163.i, align 4
-  %next_string_id2164.i = add i32 %new_string_id2146.i, 1
-  store i32 %next_string_id2164.i, ptr @pyib_next_string_id, align 4
-  %string_ptr2170.i = load ptr, ptr %string_store_ptr_slot2161.i, align 8
-  %string_ptr_slot2175.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2160.i, i64 %21
-  %string_ptr2176.i = load ptr, ptr %string_ptr_slot2175.i, align 8
-  %string_len_slot2178.i = getelementptr inbounds i32, ptr %string_lengths_store_base2162.i, i64 %21
-  %string_len2179.i = load i32, ptr %string_len_slot2178.i, align 4
-  %concat_len2180.i = add i32 %string_len2179.i, %concat_len2139.i
-  %concat_buf_size2181.i = add i32 %concat_len2180.i, 1
-  %concat_buf2182.i = tail call ptr @malloc(i32 %concat_buf_size2181.i)
-  %concat_copy_lhs2183.i = tail call ptr @memcpy(ptr %concat_buf2182.i, ptr %string_ptr2170.i, i32 %concat_len2139.i)
-  %concat_second2184.i = getelementptr inbounds i8, ptr %concat_buf2182.i, i64 %23
-  %concat_copy_rhs2185.i = tail call ptr @memcpy(ptr %concat_second2184.i, ptr %string_ptr2176.i, i32 %string_len2179.i)
-  %25 = sext i32 %concat_len2180.i to i64
-  %concat_terminator2186.i = getelementptr inbounds i8, ptr %concat_buf2182.i, i64 %25
-  store i8 0, ptr %concat_terminator2186.i, align 1
-  %new_string_id2187.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity2188.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth2189.not.i = icmp ult i32 %new_string_id2187.i, %string_table_capacity2188.i
-  br i1 %string_table_needs_growth2189.not.i, label %string_table_grow_after2191.i, label %string_table_grow2190.i
+string_table_grow_after2186.i:                    ; preds = %string_table_grow2185.i, %string_table_grow_after2123.i
+  %string_ptrs_store_base2196.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %24 = sext i32 %new_string_id2182.i to i64
+  %string_store_ptr_slot2197.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2196.i, i64 %24
+  store ptr %concat_buf2177.i, ptr %string_store_ptr_slot2197.i, align 8
+  %string_lengths_store_base2198.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot2199.i = getelementptr inbounds i32, ptr %string_lengths_store_base2198.i, i64 %24
+  store i32 %concat_len2175.i, ptr %string_store_len_slot2199.i, align 4
+  %next_string_id2200.i = add i32 %new_string_id2182.i, 1
+  store i32 %next_string_id2200.i, ptr @pyib_next_string_id, align 4
+  %string_ptr2206.i = load ptr, ptr %string_store_ptr_slot2197.i, align 8
+  %string_ptr_slot2211.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2196.i, i64 %21
+  %string_ptr2212.i = load ptr, ptr %string_ptr_slot2211.i, align 8
+  %string_len_slot2214.i = getelementptr inbounds i32, ptr %string_lengths_store_base2198.i, i64 %21
+  %string_len2215.i = load i32, ptr %string_len_slot2214.i, align 4
+  %concat_len2216.i = add i32 %string_len2215.i, %concat_len2175.i
+  %concat_buf_size2217.i = add i32 %concat_len2216.i, 1
+  %concat_buf2218.i = tail call ptr @malloc(i32 %concat_buf_size2217.i)
+  %concat_copy_lhs2219.i = tail call ptr @memcpy(ptr %concat_buf2218.i, ptr %string_ptr2206.i, i32 %concat_len2175.i)
+  %concat_second2220.i = getelementptr inbounds i8, ptr %concat_buf2218.i, i64 %23
+  %concat_copy_rhs2221.i = tail call ptr @memcpy(ptr %concat_second2220.i, ptr %string_ptr2212.i, i32 %string_len2215.i)
+  %25 = sext i32 %concat_len2216.i to i64
+  %concat_terminator2222.i = getelementptr inbounds i8, ptr %concat_buf2218.i, i64 %25
+  store i8 0, ptr %concat_terminator2222.i, align 1
+  %new_string_id2223.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity2224.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth2225.not.i = icmp ult i32 %new_string_id2223.i, %string_table_capacity2224.i
+  br i1 %string_table_needs_growth2225.not.i, label %string_table_grow_after2227.i, label %string_table_grow2226.i
 
-string_table_grow2190.i:                          ; preds = %string_table_grow_after2150.i
-  %string_table_is_empty2192.i = icmp eq i32 %string_table_capacity2188.i, 0
-  %string_table_doubled2193.i = shl i32 %string_table_capacity2188.i, 1
-  %string_table_new_capacity2194.i = select i1 %string_table_is_empty2192.i, i32 256, i32 %string_table_doubled2193.i
-  %string_table_ptr_bytes2195.i = shl i32 %string_table_new_capacity2194.i, 3
-  %string_table_i32_bytes2196.i = shl i32 %string_table_new_capacity2194.i, 2
-  %string_table_old2197.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new2198.i = tail call ptr @realloc(ptr %string_table_old2197.i, i32 %string_table_ptr_bytes2195.i)
-  store ptr %string_table_new2198.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old2199.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new2200.i = tail call ptr @realloc(ptr %string_table_old2199.i, i32 %string_table_i32_bytes2196.i)
-  store ptr %string_table_new2200.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity2194.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after2191.i
+string_table_grow2226.i:                          ; preds = %string_table_grow_after2186.i
+  %string_table_is_empty2228.i = icmp eq i32 %string_table_capacity2224.i, 0
+  %string_table_doubled2229.i = shl i32 %string_table_capacity2224.i, 1
+  %string_table_new_capacity2230.i = select i1 %string_table_is_empty2228.i, i32 256, i32 %string_table_doubled2229.i
+  %string_table_ptr_bytes2231.i = shl i32 %string_table_new_capacity2230.i, 3
+  %string_table_i32_bytes2232.i = shl i32 %string_table_new_capacity2230.i, 2
+  %string_table_old2233.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new2234.i = tail call ptr @realloc(ptr %string_table_old2233.i, i32 %string_table_ptr_bytes2231.i)
+  store ptr %string_table_new2234.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old2235.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new2236.i = tail call ptr @realloc(ptr %string_table_old2235.i, i32 %string_table_i32_bytes2232.i)
+  store ptr %string_table_new2236.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity2230.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after2227.i
 
-string_table_grow_after2191.i:                    ; preds = %string_table_grow2190.i, %string_table_grow_after2150.i
-  %string_ptrs_store_base2201.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %26 = sext i32 %new_string_id2187.i to i64
-  %string_store_ptr_slot2202.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2201.i, i64 %26
-  store ptr %concat_buf2182.i, ptr %string_store_ptr_slot2202.i, align 8
-  %string_lengths_store_base2203.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot2204.i = getelementptr inbounds i32, ptr %string_lengths_store_base2203.i, i64 %26
-  store i32 %concat_len2180.i, ptr %string_store_len_slot2204.i, align 4
-  %next_string_id2205.i = add i32 %new_string_id2187.i, 1
-  store i32 %next_string_id2205.i, ptr @pyib_next_string_id, align 4
-  %string_ptr2241.i = load ptr, ptr %string_store_ptr_slot2202.i, align 8
-  %puts4202.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr2241.i)
-  %num_str_buf2402.i = tail call ptr @malloc(i32 32)
-  %num_str_len2403.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf2402.i, i32 32, ptr nonnull @num_str_fmt.269, double 4.200000e+01)
-  %new_string_id2404.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity2405.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth2406.not.i = icmp ult i32 %new_string_id2404.i, %string_table_capacity2405.i
-  br i1 %string_table_needs_growth2406.not.i, label %string_table_grow_after2408.i, label %string_table_grow2407.i
+string_table_grow_after2227.i:                    ; preds = %string_table_grow2226.i, %string_table_grow_after2186.i
+  %string_ptrs_store_base2237.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %26 = sext i32 %new_string_id2223.i to i64
+  %string_store_ptr_slot2238.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2237.i, i64 %26
+  store ptr %concat_buf2218.i, ptr %string_store_ptr_slot2238.i, align 8
+  %string_lengths_store_base2239.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot2240.i = getelementptr inbounds i32, ptr %string_lengths_store_base2239.i, i64 %26
+  store i32 %concat_len2216.i, ptr %string_store_len_slot2240.i, align 4
+  %next_string_id2241.i = add i32 %new_string_id2223.i, 1
+  store i32 %next_string_id2241.i, ptr @pyib_next_string_id, align 4
+  %string_ptr2280.i = load ptr, ptr %string_store_ptr_slot2238.i, align 8
+  %puts4266.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr2280.i)
+  %num_str_buf2442.i = tail call ptr @malloc(i32 32)
+  %num_str_len2443.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf2442.i, i32 32, ptr nonnull @num_str_fmt.282, double 4.200000e+01)
+  %new_string_id2444.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity2445.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth2446.not.i = icmp ult i32 %new_string_id2444.i, %string_table_capacity2445.i
+  br i1 %string_table_needs_growth2446.not.i, label %string_table_grow_after2448.i, label %string_table_grow2447.i
 
-string_table_grow2407.i:                          ; preds = %string_table_grow_after2191.i
-  %string_table_is_empty2409.i = icmp eq i32 %string_table_capacity2405.i, 0
-  %string_table_doubled2410.i = shl i32 %string_table_capacity2405.i, 1
-  %string_table_new_capacity2411.i = select i1 %string_table_is_empty2409.i, i32 256, i32 %string_table_doubled2410.i
-  %string_table_ptr_bytes2412.i = shl i32 %string_table_new_capacity2411.i, 3
-  %string_table_i32_bytes2413.i = shl i32 %string_table_new_capacity2411.i, 2
-  %string_table_old2414.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new2415.i = tail call ptr @realloc(ptr %string_table_old2414.i, i32 %string_table_ptr_bytes2412.i)
-  store ptr %string_table_new2415.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old2416.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new2417.i = tail call ptr @realloc(ptr %string_table_old2416.i, i32 %string_table_i32_bytes2413.i)
-  store ptr %string_table_new2417.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity2411.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after2408.i
+string_table_grow2447.i:                          ; preds = %string_table_grow_after2227.i
+  %string_table_is_empty2449.i = icmp eq i32 %string_table_capacity2445.i, 0
+  %string_table_doubled2450.i = shl i32 %string_table_capacity2445.i, 1
+  %string_table_new_capacity2451.i = select i1 %string_table_is_empty2449.i, i32 256, i32 %string_table_doubled2450.i
+  %string_table_ptr_bytes2452.i = shl i32 %string_table_new_capacity2451.i, 3
+  %string_table_i32_bytes2453.i = shl i32 %string_table_new_capacity2451.i, 2
+  %string_table_old2454.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new2455.i = tail call ptr @realloc(ptr %string_table_old2454.i, i32 %string_table_ptr_bytes2452.i)
+  store ptr %string_table_new2455.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old2456.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new2457.i = tail call ptr @realloc(ptr %string_table_old2456.i, i32 %string_table_i32_bytes2453.i)
+  store ptr %string_table_new2457.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity2451.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after2448.i
 
-string_table_grow_after2408.i:                    ; preds = %string_table_grow2407.i, %string_table_grow_after2191.i
-  %string_ptrs_store_base2418.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %27 = sext i32 %new_string_id2404.i to i64
-  %string_store_ptr_slot2419.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2418.i, i64 %27
-  store ptr %num_str_buf2402.i, ptr %string_store_ptr_slot2419.i, align 8
-  %string_lengths_store_base2420.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot2421.i = getelementptr inbounds i32, ptr %string_lengths_store_base2420.i, i64 %27
-  store i32 %num_str_len2403.i, ptr %string_store_len_slot2421.i, align 4
-  %next_string_id2422.i = add i32 %new_string_id2404.i, 1
-  store i32 %next_string_id2422.i, ptr @pyib_next_string_id, align 4
-  %string_ptr_slot2473.i = getelementptr inbounds nuw i8, ptr %string_ptrs_store_base2418.i, i64 40
-  %string_ptr2474.i = load ptr, ptr %string_ptr_slot2473.i, align 8
-  %string_len_slot2476.i = getelementptr inbounds nuw i8, ptr %string_lengths_store_base2420.i, i64 20
-  %string_len2477.i = load i32, ptr %string_len_slot2476.i, align 4
-  %string_ptr_slot2479.i = getelementptr inbounds nuw i8, ptr %string_ptrs_store_base2418.i, i64 48
-  %string_ptr2480.i = load ptr, ptr %string_ptr_slot2479.i, align 8
-  %string_len_slot2482.i = getelementptr inbounds nuw i8, ptr %string_lengths_store_base2420.i, i64 24
-  %string_len2483.i = load i32, ptr %string_len_slot2482.i, align 4
-  %concat_len2484.i = add i32 %string_len2483.i, %string_len2477.i
-  %concat_buf_size2485.i = add i32 %concat_len2484.i, 1
-  %concat_buf2486.i = tail call ptr @malloc(i32 %concat_buf_size2485.i)
-  %concat_copy_lhs2487.i = tail call ptr @memcpy(ptr %concat_buf2486.i, ptr %string_ptr2474.i, i32 %string_len2477.i)
-  %28 = sext i32 %string_len2477.i to i64
-  %concat_second2488.i = getelementptr inbounds i8, ptr %concat_buf2486.i, i64 %28
-  %concat_copy_rhs2489.i = tail call ptr @memcpy(ptr %concat_second2488.i, ptr %string_ptr2480.i, i32 %string_len2483.i)
-  %29 = sext i32 %concat_len2484.i to i64
-  %concat_terminator2490.i = getelementptr inbounds i8, ptr %concat_buf2486.i, i64 %29
-  store i8 0, ptr %concat_terminator2490.i, align 1
-  %new_string_id2491.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity2492.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth2493.not.i = icmp ult i32 %new_string_id2491.i, %string_table_capacity2492.i
-  br i1 %string_table_needs_growth2493.not.i, label %string_table_grow_after2495.i, label %string_table_grow2494.i
+string_table_grow_after2448.i:                    ; preds = %string_table_grow2447.i, %string_table_grow_after2227.i
+  %string_ptrs_store_base2458.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %27 = sext i32 %new_string_id2444.i to i64
+  %string_store_ptr_slot2459.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2458.i, i64 %27
+  store ptr %num_str_buf2442.i, ptr %string_store_ptr_slot2459.i, align 8
+  %string_lengths_store_base2460.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot2461.i = getelementptr inbounds i32, ptr %string_lengths_store_base2460.i, i64 %27
+  store i32 %num_str_len2443.i, ptr %string_store_len_slot2461.i, align 4
+  %next_string_id2462.i = add i32 %new_string_id2444.i, 1
+  store i32 %next_string_id2462.i, ptr @pyib_next_string_id, align 4
+  %string_ptr_slot2513.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2458.i, i64 5
+  %string_ptr2514.i = load ptr, ptr %string_ptr_slot2513.i, align 8
+  %string_len_slot2516.i = getelementptr inbounds i32, ptr %string_lengths_store_base2460.i, i64 5
+  %string_len2517.i = load i32, ptr %string_len_slot2516.i, align 4
+  %string_ptr_slot2519.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2458.i, i64 6
+  %string_ptr2520.i = load ptr, ptr %string_ptr_slot2519.i, align 8
+  %string_len_slot2522.i = getelementptr inbounds i32, ptr %string_lengths_store_base2460.i, i64 6
+  %string_len2523.i = load i32, ptr %string_len_slot2522.i, align 4
+  %concat_len2524.i = add i32 %string_len2523.i, %string_len2517.i
+  %concat_buf_size2525.i = add i32 %concat_len2524.i, 1
+  %concat_buf2526.i = tail call ptr @malloc(i32 %concat_buf_size2525.i)
+  %concat_copy_lhs2527.i = tail call ptr @memcpy(ptr %concat_buf2526.i, ptr %string_ptr2514.i, i32 %string_len2517.i)
+  %28 = sext i32 %string_len2517.i to i64
+  %concat_second2528.i = getelementptr inbounds i8, ptr %concat_buf2526.i, i64 %28
+  %concat_copy_rhs2529.i = tail call ptr @memcpy(ptr %concat_second2528.i, ptr %string_ptr2520.i, i32 %string_len2523.i)
+  %29 = sext i32 %concat_len2524.i to i64
+  %concat_terminator2530.i = getelementptr inbounds i8, ptr %concat_buf2526.i, i64 %29
+  store i8 0, ptr %concat_terminator2530.i, align 1
+  %new_string_id2531.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity2532.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth2533.not.i = icmp ult i32 %new_string_id2531.i, %string_table_capacity2532.i
+  br i1 %string_table_needs_growth2533.not.i, label %string_table_grow_after2535.i, label %string_table_grow2534.i
 
-string_table_grow2494.i:                          ; preds = %string_table_grow_after2408.i
-  %string_table_is_empty2496.i = icmp eq i32 %string_table_capacity2492.i, 0
-  %string_table_doubled2497.i = shl i32 %string_table_capacity2492.i, 1
-  %string_table_new_capacity2498.i = select i1 %string_table_is_empty2496.i, i32 256, i32 %string_table_doubled2497.i
-  %string_table_ptr_bytes2499.i = shl i32 %string_table_new_capacity2498.i, 3
-  %string_table_i32_bytes2500.i = shl i32 %string_table_new_capacity2498.i, 2
-  %string_table_old2501.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new2502.i = tail call ptr @realloc(ptr %string_table_old2501.i, i32 %string_table_ptr_bytes2499.i)
-  store ptr %string_table_new2502.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old2503.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new2504.i = tail call ptr @realloc(ptr %string_table_old2503.i, i32 %string_table_i32_bytes2500.i)
-  store ptr %string_table_new2504.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity2498.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after2495.i
+string_table_grow2534.i:                          ; preds = %string_table_grow_after2448.i
+  %string_table_is_empty2536.i = icmp eq i32 %string_table_capacity2532.i, 0
+  %string_table_doubled2537.i = shl i32 %string_table_capacity2532.i, 1
+  %string_table_new_capacity2538.i = select i1 %string_table_is_empty2536.i, i32 256, i32 %string_table_doubled2537.i
+  %string_table_ptr_bytes2539.i = shl i32 %string_table_new_capacity2538.i, 3
+  %string_table_i32_bytes2540.i = shl i32 %string_table_new_capacity2538.i, 2
+  %string_table_old2541.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new2542.i = tail call ptr @realloc(ptr %string_table_old2541.i, i32 %string_table_ptr_bytes2539.i)
+  store ptr %string_table_new2542.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old2543.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new2544.i = tail call ptr @realloc(ptr %string_table_old2543.i, i32 %string_table_i32_bytes2540.i)
+  store ptr %string_table_new2544.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity2538.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after2535.i
 
-string_table_grow_after2495.i:                    ; preds = %string_table_grow2494.i, %string_table_grow_after2408.i
-  %string_ptrs_store_base2505.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %30 = sext i32 %new_string_id2491.i to i64
-  %string_store_ptr_slot2506.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2505.i, i64 %30
-  store ptr %concat_buf2486.i, ptr %string_store_ptr_slot2506.i, align 8
-  %string_lengths_store_base2507.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot2508.i = getelementptr inbounds i32, ptr %string_lengths_store_base2507.i, i64 %30
-  store i32 %concat_len2484.i, ptr %string_store_len_slot2508.i, align 4
-  %next_string_id2509.i = add i32 %new_string_id2491.i, 1
-  store i32 %next_string_id2509.i, ptr @pyib_next_string_id, align 4
-  %string_ptr2515.i = load ptr, ptr %string_store_ptr_slot2506.i, align 8
-  %string_ptr_slot2520.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2505.i, i64 %27
-  %string_ptr2521.i = load ptr, ptr %string_ptr_slot2520.i, align 8
-  %string_len_slot2523.i = getelementptr inbounds i32, ptr %string_lengths_store_base2507.i, i64 %27
-  %string_len2524.i = load i32, ptr %string_len_slot2523.i, align 4
-  %concat_len2525.i = add i32 %string_len2524.i, %concat_len2484.i
-  %concat_buf_size2526.i = add i32 %concat_len2525.i, 1
-  %concat_buf2527.i = tail call ptr @malloc(i32 %concat_buf_size2526.i)
-  %concat_copy_lhs2528.i = tail call ptr @memcpy(ptr %concat_buf2527.i, ptr %string_ptr2515.i, i32 %concat_len2484.i)
-  %concat_second2529.i = getelementptr inbounds i8, ptr %concat_buf2527.i, i64 %29
-  %concat_copy_rhs2530.i = tail call ptr @memcpy(ptr %concat_second2529.i, ptr %string_ptr2521.i, i32 %string_len2524.i)
-  %31 = sext i32 %concat_len2525.i to i64
-  %concat_terminator2531.i = getelementptr inbounds i8, ptr %concat_buf2527.i, i64 %31
-  store i8 0, ptr %concat_terminator2531.i, align 1
-  %new_string_id2532.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity2533.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth2534.not.i = icmp ult i32 %new_string_id2532.i, %string_table_capacity2533.i
-  br i1 %string_table_needs_growth2534.not.i, label %string_table_grow_after2536.i, label %string_table_grow2535.i
+string_table_grow_after2535.i:                    ; preds = %string_table_grow2534.i, %string_table_grow_after2448.i
+  %string_ptrs_store_base2545.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %30 = sext i32 %new_string_id2531.i to i64
+  %string_store_ptr_slot2546.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2545.i, i64 %30
+  store ptr %concat_buf2526.i, ptr %string_store_ptr_slot2546.i, align 8
+  %string_lengths_store_base2547.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot2548.i = getelementptr inbounds i32, ptr %string_lengths_store_base2547.i, i64 %30
+  store i32 %concat_len2524.i, ptr %string_store_len_slot2548.i, align 4
+  %next_string_id2549.i = add i32 %new_string_id2531.i, 1
+  store i32 %next_string_id2549.i, ptr @pyib_next_string_id, align 4
+  %string_ptr2555.i = load ptr, ptr %string_store_ptr_slot2546.i, align 8
+  %string_ptr_slot2560.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2545.i, i64 %27
+  %string_ptr2561.i = load ptr, ptr %string_ptr_slot2560.i, align 8
+  %string_len_slot2563.i = getelementptr inbounds i32, ptr %string_lengths_store_base2547.i, i64 %27
+  %string_len2564.i = load i32, ptr %string_len_slot2563.i, align 4
+  %concat_len2565.i = add i32 %string_len2564.i, %concat_len2524.i
+  %concat_buf_size2566.i = add i32 %concat_len2565.i, 1
+  %concat_buf2567.i = tail call ptr @malloc(i32 %concat_buf_size2566.i)
+  %concat_copy_lhs2568.i = tail call ptr @memcpy(ptr %concat_buf2567.i, ptr %string_ptr2555.i, i32 %concat_len2524.i)
+  %concat_second2569.i = getelementptr inbounds i8, ptr %concat_buf2567.i, i64 %29
+  %concat_copy_rhs2570.i = tail call ptr @memcpy(ptr %concat_second2569.i, ptr %string_ptr2561.i, i32 %string_len2564.i)
+  %31 = sext i32 %concat_len2565.i to i64
+  %concat_terminator2571.i = getelementptr inbounds i8, ptr %concat_buf2567.i, i64 %31
+  store i8 0, ptr %concat_terminator2571.i, align 1
+  %new_string_id2572.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity2573.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth2574.not.i = icmp ult i32 %new_string_id2572.i, %string_table_capacity2573.i
+  br i1 %string_table_needs_growth2574.not.i, label %string_table_grow_after2576.i, label %string_table_grow2575.i
 
-string_table_grow2535.i:                          ; preds = %string_table_grow_after2495.i
-  %string_table_is_empty2537.i = icmp eq i32 %string_table_capacity2533.i, 0
-  %string_table_doubled2538.i = shl i32 %string_table_capacity2533.i, 1
-  %string_table_new_capacity2539.i = select i1 %string_table_is_empty2537.i, i32 256, i32 %string_table_doubled2538.i
-  %string_table_ptr_bytes2540.i = shl i32 %string_table_new_capacity2539.i, 3
-  %string_table_i32_bytes2541.i = shl i32 %string_table_new_capacity2539.i, 2
-  %string_table_old2542.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new2543.i = tail call ptr @realloc(ptr %string_table_old2542.i, i32 %string_table_ptr_bytes2540.i)
-  store ptr %string_table_new2543.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old2544.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new2545.i = tail call ptr @realloc(ptr %string_table_old2544.i, i32 %string_table_i32_bytes2541.i)
-  store ptr %string_table_new2545.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity2539.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after2536.i
+string_table_grow2575.i:                          ; preds = %string_table_grow_after2535.i
+  %string_table_is_empty2577.i = icmp eq i32 %string_table_capacity2573.i, 0
+  %string_table_doubled2578.i = shl i32 %string_table_capacity2573.i, 1
+  %string_table_new_capacity2579.i = select i1 %string_table_is_empty2577.i, i32 256, i32 %string_table_doubled2578.i
+  %string_table_ptr_bytes2580.i = shl i32 %string_table_new_capacity2579.i, 3
+  %string_table_i32_bytes2581.i = shl i32 %string_table_new_capacity2579.i, 2
+  %string_table_old2582.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new2583.i = tail call ptr @realloc(ptr %string_table_old2582.i, i32 %string_table_ptr_bytes2580.i)
+  store ptr %string_table_new2583.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old2584.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new2585.i = tail call ptr @realloc(ptr %string_table_old2584.i, i32 %string_table_i32_bytes2581.i)
+  store ptr %string_table_new2585.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity2579.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after2576.i
 
-string_table_grow_after2536.i:                    ; preds = %string_table_grow2535.i, %string_table_grow_after2495.i
-  %string_ptrs_store_base2546.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %32 = sext i32 %new_string_id2532.i to i64
-  %string_store_ptr_slot2547.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2546.i, i64 %32
-  store ptr %concat_buf2527.i, ptr %string_store_ptr_slot2547.i, align 8
-  %string_lengths_store_base2548.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot2549.i = getelementptr inbounds i32, ptr %string_lengths_store_base2548.i, i64 %32
-  store i32 %concat_len2525.i, ptr %string_store_len_slot2549.i, align 4
-  %next_string_id2550.i = add i32 %new_string_id2532.i, 1
-  store i32 %next_string_id2550.i, ptr @pyib_next_string_id, align 4
-  %string_ptr2586.i = load ptr, ptr %string_store_ptr_slot2547.i, align 8
-  %puts4203.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr2586.i)
-  %num_str_buf2722.i = tail call ptr @malloc(i32 32)
-  %num_str_len2723.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf2722.i, i32 32, ptr nonnull @num_str_fmt.269, double 7.000000e+00)
-  %new_string_id2724.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity2725.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth2726.not.i = icmp ult i32 %new_string_id2724.i, %string_table_capacity2725.i
-  br i1 %string_table_needs_growth2726.not.i, label %string_table_grow_after2728.i, label %string_table_grow2727.i
+string_table_grow_after2576.i:                    ; preds = %string_table_grow2575.i, %string_table_grow_after2535.i
+  %string_ptrs_store_base2586.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %32 = sext i32 %new_string_id2572.i to i64
+  %string_store_ptr_slot2587.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2586.i, i64 %32
+  store ptr %concat_buf2567.i, ptr %string_store_ptr_slot2587.i, align 8
+  %string_lengths_store_base2588.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot2589.i = getelementptr inbounds i32, ptr %string_lengths_store_base2588.i, i64 %32
+  store i32 %concat_len2565.i, ptr %string_store_len_slot2589.i, align 4
+  %next_string_id2590.i = add i32 %new_string_id2572.i, 1
+  store i32 %next_string_id2590.i, ptr @pyib_next_string_id, align 4
+  %string_ptr2629.i = load ptr, ptr %string_store_ptr_slot2587.i, align 8
+  %puts4267.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr2629.i)
+  %num_str_buf2766.i = tail call ptr @malloc(i32 32)
+  %num_str_len2767.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf2766.i, i32 32, ptr nonnull @num_str_fmt.282, double 7.000000e+00)
+  %new_string_id2768.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity2769.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth2770.not.i = icmp ult i32 %new_string_id2768.i, %string_table_capacity2769.i
+  br i1 %string_table_needs_growth2770.not.i, label %string_table_grow_after2772.i, label %string_table_grow2771.i
 
-string_table_grow2727.i:                          ; preds = %string_table_grow_after2536.i
-  %string_table_is_empty2729.i = icmp eq i32 %string_table_capacity2725.i, 0
-  %string_table_doubled2730.i = shl i32 %string_table_capacity2725.i, 1
-  %string_table_new_capacity2731.i = select i1 %string_table_is_empty2729.i, i32 256, i32 %string_table_doubled2730.i
-  %string_table_ptr_bytes2732.i = shl i32 %string_table_new_capacity2731.i, 3
-  %string_table_i32_bytes2733.i = shl i32 %string_table_new_capacity2731.i, 2
-  %string_table_old2734.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new2735.i = tail call ptr @realloc(ptr %string_table_old2734.i, i32 %string_table_ptr_bytes2732.i)
-  store ptr %string_table_new2735.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old2736.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new2737.i = tail call ptr @realloc(ptr %string_table_old2736.i, i32 %string_table_i32_bytes2733.i)
-  store ptr %string_table_new2737.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity2731.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after2728.i
+string_table_grow2771.i:                          ; preds = %string_table_grow_after2576.i
+  %string_table_is_empty2773.i = icmp eq i32 %string_table_capacity2769.i, 0
+  %string_table_doubled2774.i = shl i32 %string_table_capacity2769.i, 1
+  %string_table_new_capacity2775.i = select i1 %string_table_is_empty2773.i, i32 256, i32 %string_table_doubled2774.i
+  %string_table_ptr_bytes2776.i = shl i32 %string_table_new_capacity2775.i, 3
+  %string_table_i32_bytes2777.i = shl i32 %string_table_new_capacity2775.i, 2
+  %string_table_old2778.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new2779.i = tail call ptr @realloc(ptr %string_table_old2778.i, i32 %string_table_ptr_bytes2776.i)
+  store ptr %string_table_new2779.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old2780.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new2781.i = tail call ptr @realloc(ptr %string_table_old2780.i, i32 %string_table_i32_bytes2777.i)
+  store ptr %string_table_new2781.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity2775.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after2772.i
 
-string_table_grow_after2728.i:                    ; preds = %string_table_grow2727.i, %string_table_grow_after2536.i
-  %string_ptrs_store_base2738.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %33 = sext i32 %new_string_id2724.i to i64
-  %string_store_ptr_slot2739.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2738.i, i64 %33
-  store ptr %num_str_buf2722.i, ptr %string_store_ptr_slot2739.i, align 8
-  %string_lengths_store_base2740.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot2741.i = getelementptr inbounds i32, ptr %string_lengths_store_base2740.i, i64 %33
-  store i32 %num_str_len2723.i, ptr %string_store_len_slot2741.i, align 4
-  %next_string_id2742.i = add i32 %new_string_id2724.i, 1
-  store i32 %next_string_id2742.i, ptr @pyib_next_string_id, align 4
-  %num_str_buf2762.i = tail call ptr @malloc(i32 32)
-  %num_str_len2763.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf2762.i, i32 32, ptr nonnull @num_str_fmt.269, double 1.200000e+01)
-  %new_string_id2764.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity2765.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth2766.not.i = icmp ult i32 %new_string_id2764.i, %string_table_capacity2765.i
-  br i1 %string_table_needs_growth2766.not.i, label %string_table_grow_after2768.i, label %string_table_grow2767.i
+string_table_grow_after2772.i:                    ; preds = %string_table_grow2771.i, %string_table_grow_after2576.i
+  %string_ptrs_store_base2782.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %33 = sext i32 %new_string_id2768.i to i64
+  %string_store_ptr_slot2783.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2782.i, i64 %33
+  store ptr %num_str_buf2766.i, ptr %string_store_ptr_slot2783.i, align 8
+  %string_lengths_store_base2784.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot2785.i = getelementptr inbounds i32, ptr %string_lengths_store_base2784.i, i64 %33
+  store i32 %num_str_len2767.i, ptr %string_store_len_slot2785.i, align 4
+  %next_string_id2786.i = add i32 %new_string_id2768.i, 1
+  store i32 %next_string_id2786.i, ptr @pyib_next_string_id, align 4
+  %num_str_buf2806.i = tail call ptr @malloc(i32 32)
+  %num_str_len2807.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf2806.i, i32 32, ptr nonnull @num_str_fmt.282, double 1.200000e+01)
+  %new_string_id2808.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity2809.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth2810.not.i = icmp ult i32 %new_string_id2808.i, %string_table_capacity2809.i
+  br i1 %string_table_needs_growth2810.not.i, label %string_table_grow_after2812.i, label %string_table_grow2811.i
 
-string_table_grow2767.i:                          ; preds = %string_table_grow_after2728.i
-  %string_table_is_empty2769.i = icmp eq i32 %string_table_capacity2765.i, 0
-  %string_table_doubled2770.i = shl i32 %string_table_capacity2765.i, 1
-  %string_table_new_capacity2771.i = select i1 %string_table_is_empty2769.i, i32 256, i32 %string_table_doubled2770.i
-  %string_table_ptr_bytes2772.i = shl i32 %string_table_new_capacity2771.i, 3
-  %string_table_i32_bytes2773.i = shl i32 %string_table_new_capacity2771.i, 2
-  %string_table_old2774.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new2775.i = tail call ptr @realloc(ptr %string_table_old2774.i, i32 %string_table_ptr_bytes2772.i)
-  store ptr %string_table_new2775.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old2776.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new2777.i = tail call ptr @realloc(ptr %string_table_old2776.i, i32 %string_table_i32_bytes2773.i)
-  store ptr %string_table_new2777.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity2771.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after2768.i
+string_table_grow2811.i:                          ; preds = %string_table_grow_after2772.i
+  %string_table_is_empty2813.i = icmp eq i32 %string_table_capacity2809.i, 0
+  %string_table_doubled2814.i = shl i32 %string_table_capacity2809.i, 1
+  %string_table_new_capacity2815.i = select i1 %string_table_is_empty2813.i, i32 256, i32 %string_table_doubled2814.i
+  %string_table_ptr_bytes2816.i = shl i32 %string_table_new_capacity2815.i, 3
+  %string_table_i32_bytes2817.i = shl i32 %string_table_new_capacity2815.i, 2
+  %string_table_old2818.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new2819.i = tail call ptr @realloc(ptr %string_table_old2818.i, i32 %string_table_ptr_bytes2816.i)
+  store ptr %string_table_new2819.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old2820.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new2821.i = tail call ptr @realloc(ptr %string_table_old2820.i, i32 %string_table_i32_bytes2817.i)
+  store ptr %string_table_new2821.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity2815.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after2812.i
 
-string_table_grow_after2768.i:                    ; preds = %string_table_grow2767.i, %string_table_grow_after2728.i
-  %string_ptrs_store_base2778.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %34 = sext i32 %new_string_id2764.i to i64
-  %string_store_ptr_slot2779.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2778.i, i64 %34
-  store ptr %num_str_buf2762.i, ptr %string_store_ptr_slot2779.i, align 8
-  %string_lengths_store_base2780.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot2781.i = getelementptr inbounds i32, ptr %string_lengths_store_base2780.i, i64 %34
-  store i32 %num_str_len2763.i, ptr %string_store_len_slot2781.i, align 4
-  %next_string_id2782.i = add i32 %new_string_id2764.i, 1
-  store i32 %next_string_id2782.i, ptr @pyib_next_string_id, align 4
-  %string_ptr_slot2815.i = getelementptr inbounds nuw i8, ptr %string_ptrs_store_base2778.i, i64 56
-  %string_ptr2816.i = load ptr, ptr %string_ptr_slot2815.i, align 8
-  %string_len_slot2818.i = getelementptr inbounds nuw i8, ptr %string_lengths_store_base2780.i, i64 28
-  %string_len2819.i = load i32, ptr %string_len_slot2818.i, align 4
-  %string_ptr_slot2821.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2778.i, i64 %33
-  %string_ptr2822.i = load ptr, ptr %string_ptr_slot2821.i, align 8
-  %string_len_slot2824.i = getelementptr inbounds i32, ptr %string_lengths_store_base2780.i, i64 %33
-  %string_len2825.i = load i32, ptr %string_len_slot2824.i, align 4
-  %concat_len2826.i = add i32 %string_len2825.i, %string_len2819.i
-  %concat_buf_size2827.i = add i32 %concat_len2826.i, 1
-  %concat_buf2828.i = tail call ptr @malloc(i32 %concat_buf_size2827.i)
-  %concat_copy_lhs2829.i = tail call ptr @memcpy(ptr %concat_buf2828.i, ptr %string_ptr2816.i, i32 %string_len2819.i)
-  %35 = sext i32 %string_len2819.i to i64
-  %concat_second2830.i = getelementptr inbounds i8, ptr %concat_buf2828.i, i64 %35
-  %concat_copy_rhs2831.i = tail call ptr @memcpy(ptr %concat_second2830.i, ptr %string_ptr2822.i, i32 %string_len2825.i)
-  %36 = sext i32 %concat_len2826.i to i64
-  %concat_terminator2832.i = getelementptr inbounds i8, ptr %concat_buf2828.i, i64 %36
-  store i8 0, ptr %concat_terminator2832.i, align 1
-  %new_string_id2833.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity2834.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth2835.not.i = icmp ult i32 %new_string_id2833.i, %string_table_capacity2834.i
-  br i1 %string_table_needs_growth2835.not.i, label %string_table_grow_after2837.i, label %string_table_grow2836.i
+string_table_grow_after2812.i:                    ; preds = %string_table_grow2811.i, %string_table_grow_after2772.i
+  %string_ptrs_store_base2822.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %34 = sext i32 %new_string_id2808.i to i64
+  %string_store_ptr_slot2823.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2822.i, i64 %34
+  store ptr %num_str_buf2806.i, ptr %string_store_ptr_slot2823.i, align 8
+  %string_lengths_store_base2824.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot2825.i = getelementptr inbounds i32, ptr %string_lengths_store_base2824.i, i64 %34
+  store i32 %num_str_len2807.i, ptr %string_store_len_slot2825.i, align 4
+  %next_string_id2826.i = add i32 %new_string_id2808.i, 1
+  store i32 %next_string_id2826.i, ptr @pyib_next_string_id, align 4
+  %string_ptr_slot2859.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2822.i, i64 7
+  %string_ptr2860.i = load ptr, ptr %string_ptr_slot2859.i, align 8
+  %string_len_slot2862.i = getelementptr inbounds i32, ptr %string_lengths_store_base2824.i, i64 7
+  %string_len2863.i = load i32, ptr %string_len_slot2862.i, align 4
+  %string_ptr_slot2865.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2822.i, i64 %33
+  %string_ptr2866.i = load ptr, ptr %string_ptr_slot2865.i, align 8
+  %string_len_slot2868.i = getelementptr inbounds i32, ptr %string_lengths_store_base2824.i, i64 %33
+  %string_len2869.i = load i32, ptr %string_len_slot2868.i, align 4
+  %concat_len2870.i = add i32 %string_len2869.i, %string_len2863.i
+  %concat_buf_size2871.i = add i32 %concat_len2870.i, 1
+  %concat_buf2872.i = tail call ptr @malloc(i32 %concat_buf_size2871.i)
+  %concat_copy_lhs2873.i = tail call ptr @memcpy(ptr %concat_buf2872.i, ptr %string_ptr2860.i, i32 %string_len2863.i)
+  %35 = sext i32 %string_len2863.i to i64
+  %concat_second2874.i = getelementptr inbounds i8, ptr %concat_buf2872.i, i64 %35
+  %concat_copy_rhs2875.i = tail call ptr @memcpy(ptr %concat_second2874.i, ptr %string_ptr2866.i, i32 %string_len2869.i)
+  %36 = sext i32 %concat_len2870.i to i64
+  %concat_terminator2876.i = getelementptr inbounds i8, ptr %concat_buf2872.i, i64 %36
+  store i8 0, ptr %concat_terminator2876.i, align 1
+  %new_string_id2877.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity2878.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth2879.not.i = icmp ult i32 %new_string_id2877.i, %string_table_capacity2878.i
+  br i1 %string_table_needs_growth2879.not.i, label %string_table_grow_after2881.i, label %string_table_grow2880.i
 
-string_table_grow2836.i:                          ; preds = %string_table_grow_after2768.i
-  %string_table_is_empty2838.i = icmp eq i32 %string_table_capacity2834.i, 0
-  %string_table_doubled2839.i = shl i32 %string_table_capacity2834.i, 1
-  %string_table_new_capacity2840.i = select i1 %string_table_is_empty2838.i, i32 256, i32 %string_table_doubled2839.i
-  %string_table_ptr_bytes2841.i = shl i32 %string_table_new_capacity2840.i, 3
-  %string_table_i32_bytes2842.i = shl i32 %string_table_new_capacity2840.i, 2
-  %string_table_old2843.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new2844.i = tail call ptr @realloc(ptr %string_table_old2843.i, i32 %string_table_ptr_bytes2841.i)
-  store ptr %string_table_new2844.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old2845.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new2846.i = tail call ptr @realloc(ptr %string_table_old2845.i, i32 %string_table_i32_bytes2842.i)
-  store ptr %string_table_new2846.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity2840.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after2837.i
+string_table_grow2880.i:                          ; preds = %string_table_grow_after2812.i
+  %string_table_is_empty2882.i = icmp eq i32 %string_table_capacity2878.i, 0
+  %string_table_doubled2883.i = shl i32 %string_table_capacity2878.i, 1
+  %string_table_new_capacity2884.i = select i1 %string_table_is_empty2882.i, i32 256, i32 %string_table_doubled2883.i
+  %string_table_ptr_bytes2885.i = shl i32 %string_table_new_capacity2884.i, 3
+  %string_table_i32_bytes2886.i = shl i32 %string_table_new_capacity2884.i, 2
+  %string_table_old2887.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new2888.i = tail call ptr @realloc(ptr %string_table_old2887.i, i32 %string_table_ptr_bytes2885.i)
+  store ptr %string_table_new2888.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old2889.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new2890.i = tail call ptr @realloc(ptr %string_table_old2889.i, i32 %string_table_i32_bytes2886.i)
+  store ptr %string_table_new2890.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity2884.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after2881.i
 
-string_table_grow_after2837.i:                    ; preds = %string_table_grow2836.i, %string_table_grow_after2768.i
-  %string_ptrs_store_base2847.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %37 = sext i32 %new_string_id2833.i to i64
-  %string_store_ptr_slot2848.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2847.i, i64 %37
-  store ptr %concat_buf2828.i, ptr %string_store_ptr_slot2848.i, align 8
-  %string_lengths_store_base2849.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot2850.i = getelementptr inbounds i32, ptr %string_lengths_store_base2849.i, i64 %37
-  store i32 %concat_len2826.i, ptr %string_store_len_slot2850.i, align 4
-  %next_string_id2851.i = add i32 %new_string_id2833.i, 1
-  store i32 %next_string_id2851.i, ptr @pyib_next_string_id, align 4
-  %string_ptr2857.i = load ptr, ptr %string_store_ptr_slot2848.i, align 8
-  %string_ptr_slot2862.i = getelementptr inbounds nuw i8, ptr %string_ptrs_store_base2847.i, i64 64
-  %string_ptr2863.i = load ptr, ptr %string_ptr_slot2862.i, align 8
-  %string_len_slot2865.i = getelementptr inbounds nuw i8, ptr %string_lengths_store_base2849.i, i64 32
-  %string_len2866.i = load i32, ptr %string_len_slot2865.i, align 4
-  %concat_len2867.i = add i32 %string_len2866.i, %concat_len2826.i
-  %concat_buf_size2868.i = add i32 %concat_len2867.i, 1
-  %concat_buf2869.i = tail call ptr @malloc(i32 %concat_buf_size2868.i)
-  %concat_copy_lhs2870.i = tail call ptr @memcpy(ptr %concat_buf2869.i, ptr %string_ptr2857.i, i32 %concat_len2826.i)
-  %concat_second2871.i = getelementptr inbounds i8, ptr %concat_buf2869.i, i64 %36
-  %concat_copy_rhs2872.i = tail call ptr @memcpy(ptr %concat_second2871.i, ptr %string_ptr2863.i, i32 %string_len2866.i)
-  %38 = sext i32 %concat_len2867.i to i64
-  %concat_terminator2873.i = getelementptr inbounds i8, ptr %concat_buf2869.i, i64 %38
-  store i8 0, ptr %concat_terminator2873.i, align 1
-  %new_string_id2874.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity2875.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth2876.not.i = icmp ult i32 %new_string_id2874.i, %string_table_capacity2875.i
-  br i1 %string_table_needs_growth2876.not.i, label %string_table_grow_after2878.i, label %string_table_grow2877.i
+string_table_grow_after2881.i:                    ; preds = %string_table_grow2880.i, %string_table_grow_after2812.i
+  %string_ptrs_store_base2891.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %37 = sext i32 %new_string_id2877.i to i64
+  %string_store_ptr_slot2892.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2891.i, i64 %37
+  store ptr %concat_buf2872.i, ptr %string_store_ptr_slot2892.i, align 8
+  %string_lengths_store_base2893.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot2894.i = getelementptr inbounds i32, ptr %string_lengths_store_base2893.i, i64 %37
+  store i32 %concat_len2870.i, ptr %string_store_len_slot2894.i, align 4
+  %next_string_id2895.i = add i32 %new_string_id2877.i, 1
+  store i32 %next_string_id2895.i, ptr @pyib_next_string_id, align 4
+  %string_ptr2901.i = load ptr, ptr %string_store_ptr_slot2892.i, align 8
+  %string_ptr_slot2906.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2891.i, i64 8
+  %string_ptr2907.i = load ptr, ptr %string_ptr_slot2906.i, align 8
+  %string_len_slot2909.i = getelementptr inbounds i32, ptr %string_lengths_store_base2893.i, i64 8
+  %string_len2910.i = load i32, ptr %string_len_slot2909.i, align 4
+  %concat_len2911.i = add i32 %string_len2910.i, %concat_len2870.i
+  %concat_buf_size2912.i = add i32 %concat_len2911.i, 1
+  %concat_buf2913.i = tail call ptr @malloc(i32 %concat_buf_size2912.i)
+  %concat_copy_lhs2914.i = tail call ptr @memcpy(ptr %concat_buf2913.i, ptr %string_ptr2901.i, i32 %concat_len2870.i)
+  %concat_second2915.i = getelementptr inbounds i8, ptr %concat_buf2913.i, i64 %36
+  %concat_copy_rhs2916.i = tail call ptr @memcpy(ptr %concat_second2915.i, ptr %string_ptr2907.i, i32 %string_len2910.i)
+  %38 = sext i32 %concat_len2911.i to i64
+  %concat_terminator2917.i = getelementptr inbounds i8, ptr %concat_buf2913.i, i64 %38
+  store i8 0, ptr %concat_terminator2917.i, align 1
+  %new_string_id2918.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity2919.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth2920.not.i = icmp ult i32 %new_string_id2918.i, %string_table_capacity2919.i
+  br i1 %string_table_needs_growth2920.not.i, label %string_table_grow_after2922.i, label %string_table_grow2921.i
 
-string_table_grow2877.i:                          ; preds = %string_table_grow_after2837.i
-  %string_table_is_empty2879.i = icmp eq i32 %string_table_capacity2875.i, 0
-  %string_table_doubled2880.i = shl i32 %string_table_capacity2875.i, 1
-  %string_table_new_capacity2881.i = select i1 %string_table_is_empty2879.i, i32 256, i32 %string_table_doubled2880.i
-  %string_table_ptr_bytes2882.i = shl i32 %string_table_new_capacity2881.i, 3
-  %string_table_i32_bytes2883.i = shl i32 %string_table_new_capacity2881.i, 2
-  %string_table_old2884.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new2885.i = tail call ptr @realloc(ptr %string_table_old2884.i, i32 %string_table_ptr_bytes2882.i)
-  store ptr %string_table_new2885.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old2886.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new2887.i = tail call ptr @realloc(ptr %string_table_old2886.i, i32 %string_table_i32_bytes2883.i)
-  store ptr %string_table_new2887.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity2881.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after2878.i
+string_table_grow2921.i:                          ; preds = %string_table_grow_after2881.i
+  %string_table_is_empty2923.i = icmp eq i32 %string_table_capacity2919.i, 0
+  %string_table_doubled2924.i = shl i32 %string_table_capacity2919.i, 1
+  %string_table_new_capacity2925.i = select i1 %string_table_is_empty2923.i, i32 256, i32 %string_table_doubled2924.i
+  %string_table_ptr_bytes2926.i = shl i32 %string_table_new_capacity2925.i, 3
+  %string_table_i32_bytes2927.i = shl i32 %string_table_new_capacity2925.i, 2
+  %string_table_old2928.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new2929.i = tail call ptr @realloc(ptr %string_table_old2928.i, i32 %string_table_ptr_bytes2926.i)
+  store ptr %string_table_new2929.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old2930.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new2931.i = tail call ptr @realloc(ptr %string_table_old2930.i, i32 %string_table_i32_bytes2927.i)
+  store ptr %string_table_new2931.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity2925.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after2922.i
 
-string_table_grow_after2878.i:                    ; preds = %string_table_grow2877.i, %string_table_grow_after2837.i
-  %string_ptrs_store_base2888.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %39 = sext i32 %new_string_id2874.i to i64
-  %string_store_ptr_slot2889.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2888.i, i64 %39
-  store ptr %concat_buf2869.i, ptr %string_store_ptr_slot2889.i, align 8
-  %string_lengths_store_base2890.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot2891.i = getelementptr inbounds i32, ptr %string_lengths_store_base2890.i, i64 %39
-  store i32 %concat_len2867.i, ptr %string_store_len_slot2891.i, align 4
-  %next_string_id2892.i = add i32 %new_string_id2874.i, 1
-  store i32 %next_string_id2892.i, ptr @pyib_next_string_id, align 4
-  %string_ptr2898.i = load ptr, ptr %string_store_ptr_slot2889.i, align 8
-  %string_ptr_slot2903.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2888.i, i64 %34
-  %string_ptr2904.i = load ptr, ptr %string_ptr_slot2903.i, align 8
-  %string_len_slot2906.i = getelementptr inbounds i32, ptr %string_lengths_store_base2890.i, i64 %34
-  %string_len2907.i = load i32, ptr %string_len_slot2906.i, align 4
-  %concat_len2908.i = add i32 %string_len2907.i, %concat_len2867.i
-  %concat_buf_size2909.i = add i32 %concat_len2908.i, 1
-  %concat_buf2910.i = tail call ptr @malloc(i32 %concat_buf_size2909.i)
-  %concat_copy_lhs2911.i = tail call ptr @memcpy(ptr %concat_buf2910.i, ptr %string_ptr2898.i, i32 %concat_len2867.i)
-  %concat_second2912.i = getelementptr inbounds i8, ptr %concat_buf2910.i, i64 %38
-  %concat_copy_rhs2913.i = tail call ptr @memcpy(ptr %concat_second2912.i, ptr %string_ptr2904.i, i32 %string_len2907.i)
-  %40 = sext i32 %concat_len2908.i to i64
-  %concat_terminator2914.i = getelementptr inbounds i8, ptr %concat_buf2910.i, i64 %40
-  store i8 0, ptr %concat_terminator2914.i, align 1
-  %new_string_id2915.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity2916.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth2917.not.i = icmp ult i32 %new_string_id2915.i, %string_table_capacity2916.i
-  br i1 %string_table_needs_growth2917.not.i, label %string_table_grow_after2919.i, label %string_table_grow2918.i
+string_table_grow_after2922.i:                    ; preds = %string_table_grow2921.i, %string_table_grow_after2881.i
+  %string_ptrs_store_base2932.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %39 = sext i32 %new_string_id2918.i to i64
+  %string_store_ptr_slot2933.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2932.i, i64 %39
+  store ptr %concat_buf2913.i, ptr %string_store_ptr_slot2933.i, align 8
+  %string_lengths_store_base2934.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot2935.i = getelementptr inbounds i32, ptr %string_lengths_store_base2934.i, i64 %39
+  store i32 %concat_len2911.i, ptr %string_store_len_slot2935.i, align 4
+  %next_string_id2936.i = add i32 %new_string_id2918.i, 1
+  store i32 %next_string_id2936.i, ptr @pyib_next_string_id, align 4
+  %string_ptr2942.i = load ptr, ptr %string_store_ptr_slot2933.i, align 8
+  %string_ptr_slot2947.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2932.i, i64 %34
+  %string_ptr2948.i = load ptr, ptr %string_ptr_slot2947.i, align 8
+  %string_len_slot2950.i = getelementptr inbounds i32, ptr %string_lengths_store_base2934.i, i64 %34
+  %string_len2951.i = load i32, ptr %string_len_slot2950.i, align 4
+  %concat_len2952.i = add i32 %string_len2951.i, %concat_len2911.i
+  %concat_buf_size2953.i = add i32 %concat_len2952.i, 1
+  %concat_buf2954.i = tail call ptr @malloc(i32 %concat_buf_size2953.i)
+  %concat_copy_lhs2955.i = tail call ptr @memcpy(ptr %concat_buf2954.i, ptr %string_ptr2942.i, i32 %concat_len2911.i)
+  %concat_second2956.i = getelementptr inbounds i8, ptr %concat_buf2954.i, i64 %38
+  %concat_copy_rhs2957.i = tail call ptr @memcpy(ptr %concat_second2956.i, ptr %string_ptr2948.i, i32 %string_len2951.i)
+  %40 = sext i32 %concat_len2952.i to i64
+  %concat_terminator2958.i = getelementptr inbounds i8, ptr %concat_buf2954.i, i64 %40
+  store i8 0, ptr %concat_terminator2958.i, align 1
+  %new_string_id2959.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity2960.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth2961.not.i = icmp ult i32 %new_string_id2959.i, %string_table_capacity2960.i
+  br i1 %string_table_needs_growth2961.not.i, label %string_table_grow_after2963.i, label %string_table_grow2962.i
 
-string_table_grow2918.i:                          ; preds = %string_table_grow_after2878.i
-  %string_table_is_empty2920.i = icmp eq i32 %string_table_capacity2916.i, 0
-  %string_table_doubled2921.i = shl i32 %string_table_capacity2916.i, 1
-  %string_table_new_capacity2922.i = select i1 %string_table_is_empty2920.i, i32 256, i32 %string_table_doubled2921.i
-  %string_table_ptr_bytes2923.i = shl i32 %string_table_new_capacity2922.i, 3
-  %string_table_i32_bytes2924.i = shl i32 %string_table_new_capacity2922.i, 2
-  %string_table_old2925.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new2926.i = tail call ptr @realloc(ptr %string_table_old2925.i, i32 %string_table_ptr_bytes2923.i)
-  store ptr %string_table_new2926.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old2927.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new2928.i = tail call ptr @realloc(ptr %string_table_old2927.i, i32 %string_table_i32_bytes2924.i)
-  store ptr %string_table_new2928.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity2922.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after2919.i
+string_table_grow2962.i:                          ; preds = %string_table_grow_after2922.i
+  %string_table_is_empty2964.i = icmp eq i32 %string_table_capacity2960.i, 0
+  %string_table_doubled2965.i = shl i32 %string_table_capacity2960.i, 1
+  %string_table_new_capacity2966.i = select i1 %string_table_is_empty2964.i, i32 256, i32 %string_table_doubled2965.i
+  %string_table_ptr_bytes2967.i = shl i32 %string_table_new_capacity2966.i, 3
+  %string_table_i32_bytes2968.i = shl i32 %string_table_new_capacity2966.i, 2
+  %string_table_old2969.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new2970.i = tail call ptr @realloc(ptr %string_table_old2969.i, i32 %string_table_ptr_bytes2967.i)
+  store ptr %string_table_new2970.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old2971.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new2972.i = tail call ptr @realloc(ptr %string_table_old2971.i, i32 %string_table_i32_bytes2968.i)
+  store ptr %string_table_new2972.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity2966.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after2963.i
 
-string_table_grow_after2919.i:                    ; preds = %string_table_grow2918.i, %string_table_grow_after2878.i
-  %string_ptrs_store_base2929.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %41 = sext i32 %new_string_id2915.i to i64
-  %string_store_ptr_slot2930.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2929.i, i64 %41
-  store ptr %concat_buf2910.i, ptr %string_store_ptr_slot2930.i, align 8
-  %string_lengths_store_base2931.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot2932.i = getelementptr inbounds i32, ptr %string_lengths_store_base2931.i, i64 %41
-  store i32 %concat_len2908.i, ptr %string_store_len_slot2932.i, align 4
-  %next_string_id2933.i = add i32 %new_string_id2915.i, 1
-  store i32 %next_string_id2933.i, ptr @pyib_next_string_id, align 4
-  %string_ptr2969.i = load ptr, ptr %string_store_ptr_slot2930.i, align 8
-  %puts4204.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr2969.i)
-  br label %for226_yield.i
+string_table_grow_after2963.i:                    ; preds = %string_table_grow2962.i, %string_table_grow_after2922.i
+  %string_ptrs_store_base2973.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %41 = sext i32 %new_string_id2959.i to i64
+  %string_store_ptr_slot2974.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base2973.i, i64 %41
+  store ptr %concat_buf2954.i, ptr %string_store_ptr_slot2974.i, align 8
+  %string_lengths_store_base2975.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot2976.i = getelementptr inbounds i32, ptr %string_lengths_store_base2975.i, i64 %41
+  store i32 %concat_len2952.i, ptr %string_store_len_slot2976.i, align 4
+  %next_string_id2977.i = add i32 %new_string_id2959.i, 1
+  store i32 %next_string_id2977.i, ptr @pyib_next_string_id, align 4
+  %string_ptr3016.i = load ptr, ptr %string_store_ptr_slot2974.i, align 8
+  %puts4268.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr3016.i)
+  br label %for576_yield.i
 
-for226_yield.i:                                   ; preds = %string_table_grow_after3224.i, %string_table_grow_after2919.i
-  %joined_ptr.04212.i = phi double [ %new_string_id_f643239.i, %string_table_grow_after3224.i ], [ 9.000000e+00, %string_table_grow_after2919.i ]
-  %iter_next42094211.int.i = phi i32 [ %iter_next.int.i, %string_table_grow_after3224.i ], [ 0, %string_table_grow_after2919.i ]
-  %indvar.conv.i = uitofp nneg i32 %iter_next42094211.int.i to double
-  %iter_next.int.i = add nuw nsw i32 %iter_next42094211.int.i, 1
-  %num_str_buf3161.i = tail call ptr @malloc(i32 32)
-  %num_str_len3162.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf3161.i, i32 32, ptr nonnull @num_str_fmt.269, double %indvar.conv.i)
-  %new_string_id3163.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity3164.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth3165.not.i = icmp ult i32 %new_string_id3163.i, %string_table_capacity3164.i
-  br i1 %string_table_needs_growth3165.not.i, label %string_table_grow_after3167.i, label %string_table_grow3166.i
+for576_yield.i:                                   ; preds = %string_table_grow_after3272.i, %string_table_grow_after2963.i
+  %joined_ptr.04276.i = phi double [ %new_string_id_f643287.i, %string_table_grow_after3272.i ], [ 9.000000e+00, %string_table_grow_after2963.i ]
+  %iter_next42734275.int.i = phi i32 [ %iter_next.int.i, %string_table_grow_after3272.i ], [ 0, %string_table_grow_after2963.i ]
+  %indvar.conv.i = sitofp i32 %iter_next42734275.int.i to double
+  %iter_next.int.i = add nuw nsw i32 %iter_next42734275.int.i, 1
+  %num_str_buf3209.i = tail call ptr @malloc(i32 32)
+  %num_str_len3210.i = tail call i32 (ptr, i32, ptr, ...) @snprintf(ptr %num_str_buf3209.i, i32 32, ptr nonnull @num_str_fmt.282, double %indvar.conv.i)
+  %new_string_id3211.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity3212.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth3213.not.i = icmp ult i32 %new_string_id3211.i, %string_table_capacity3212.i
+  br i1 %string_table_needs_growth3213.not.i, label %string_table_grow_after3215.i, label %string_table_grow3214.i
 
-string_table_grow3166.i:                          ; preds = %for226_yield.i
-  %string_table_is_empty3168.i = icmp eq i32 %string_table_capacity3164.i, 0
-  %string_table_doubled3169.i = shl i32 %string_table_capacity3164.i, 1
-  %string_table_new_capacity3170.i = select i1 %string_table_is_empty3168.i, i32 256, i32 %string_table_doubled3169.i
-  %string_table_ptr_bytes3171.i = shl i32 %string_table_new_capacity3170.i, 3
-  %string_table_i32_bytes3172.i = shl i32 %string_table_new_capacity3170.i, 2
-  %string_table_old3173.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new3174.i = tail call ptr @realloc(ptr %string_table_old3173.i, i32 %string_table_ptr_bytes3171.i)
-  store ptr %string_table_new3174.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old3175.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new3176.i = tail call ptr @realloc(ptr %string_table_old3175.i, i32 %string_table_i32_bytes3172.i)
-  store ptr %string_table_new3176.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity3170.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after3167.i
+string_table_grow3214.i:                          ; preds = %for576_yield.i
+  %string_table_is_empty3216.i = icmp eq i32 %string_table_capacity3212.i, 0
+  %string_table_doubled3217.i = shl i32 %string_table_capacity3212.i, 1
+  %string_table_new_capacity3218.i = select i1 %string_table_is_empty3216.i, i32 256, i32 %string_table_doubled3217.i
+  %string_table_ptr_bytes3219.i = shl i32 %string_table_new_capacity3218.i, 3
+  %string_table_i32_bytes3220.i = shl i32 %string_table_new_capacity3218.i, 2
+  %string_table_old3221.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new3222.i = tail call ptr @realloc(ptr %string_table_old3221.i, i32 %string_table_ptr_bytes3219.i)
+  store ptr %string_table_new3222.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old3223.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new3224.i = tail call ptr @realloc(ptr %string_table_old3223.i, i32 %string_table_i32_bytes3220.i)
+  store ptr %string_table_new3224.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity3218.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after3215.i
 
-string_table_grow_after3167.i:                    ; preds = %string_table_grow3166.i, %for226_yield.i
-  %string_ptrs_store_base3177.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %42 = sext i32 %new_string_id3163.i to i64
-  %string_store_ptr_slot3178.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base3177.i, i64 %42
-  store ptr %num_str_buf3161.i, ptr %string_store_ptr_slot3178.i, align 8
-  %string_lengths_store_base3179.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot3180.i = getelementptr inbounds i32, ptr %string_lengths_store_base3179.i, i64 %42
-  store i32 %num_str_len3162.i, ptr %string_store_len_slot3180.i, align 4
-  %next_string_id3181.i = add i32 %new_string_id3163.i, 1
-  store i32 %next_string_id3181.i, ptr @pyib_next_string_id, align 4
-  %concat_lhs_id3199.i = fptoui double %joined_ptr.04212.i to i32
-  %43 = sext i32 %concat_lhs_id3199.i to i64
-  %string_ptr_slot3202.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base3177.i, i64 %43
-  %string_ptr3203.i = load ptr, ptr %string_ptr_slot3202.i, align 8
-  %string_len_slot3205.i = getelementptr inbounds i32, ptr %string_lengths_store_base3179.i, i64 %43
-  %string_len3206.i = load i32, ptr %string_len_slot3205.i, align 4
-  %string_ptr3209.i = load ptr, ptr %string_store_ptr_slot3178.i, align 8
-  %concat_len3213.i = add i32 %string_len3206.i, %num_str_len3162.i
-  %concat_buf_size3214.i = add i32 %concat_len3213.i, 1
-  %concat_buf3215.i = tail call ptr @malloc(i32 %concat_buf_size3214.i)
-  %concat_copy_lhs3216.i = tail call ptr @memcpy(ptr %concat_buf3215.i, ptr %string_ptr3203.i, i32 %string_len3206.i)
-  %44 = sext i32 %string_len3206.i to i64
-  %concat_second3217.i = getelementptr inbounds i8, ptr %concat_buf3215.i, i64 %44
-  %concat_copy_rhs3218.i = tail call ptr @memcpy(ptr %concat_second3217.i, ptr %string_ptr3209.i, i32 %num_str_len3162.i)
-  %45 = sext i32 %concat_len3213.i to i64
-  %concat_terminator3219.i = getelementptr inbounds i8, ptr %concat_buf3215.i, i64 %45
-  store i8 0, ptr %concat_terminator3219.i, align 1
-  %new_string_id3220.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity3221.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth3222.not.i = icmp ult i32 %new_string_id3220.i, %string_table_capacity3221.i
-  br i1 %string_table_needs_growth3222.not.i, label %string_table_grow_after3224.i, label %string_table_grow3223.i
+string_table_grow_after3215.i:                    ; preds = %string_table_grow3214.i, %for576_yield.i
+  %string_ptrs_store_base3225.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %42 = sext i32 %new_string_id3211.i to i64
+  %string_store_ptr_slot3226.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base3225.i, i64 %42
+  store ptr %num_str_buf3209.i, ptr %string_store_ptr_slot3226.i, align 8
+  %string_lengths_store_base3227.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot3228.i = getelementptr inbounds i32, ptr %string_lengths_store_base3227.i, i64 %42
+  store i32 %num_str_len3210.i, ptr %string_store_len_slot3228.i, align 4
+  %next_string_id3229.i = add i32 %new_string_id3211.i, 1
+  store i32 %next_string_id3229.i, ptr @pyib_next_string_id, align 4
+  %concat_lhs_id3247.i = fptoui double %joined_ptr.04276.i to i32
+  %43 = sext i32 %concat_lhs_id3247.i to i64
+  %string_ptr_slot3250.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base3225.i, i64 %43
+  %string_ptr3251.i = load ptr, ptr %string_ptr_slot3250.i, align 8
+  %string_len_slot3253.i = getelementptr inbounds i32, ptr %string_lengths_store_base3227.i, i64 %43
+  %string_len3254.i = load i32, ptr %string_len_slot3253.i, align 4
+  %string_ptr3257.i = load ptr, ptr %string_store_ptr_slot3226.i, align 8
+  %concat_len3261.i = add i32 %string_len3254.i, %num_str_len3210.i
+  %concat_buf_size3262.i = add i32 %concat_len3261.i, 1
+  %concat_buf3263.i = tail call ptr @malloc(i32 %concat_buf_size3262.i)
+  %concat_copy_lhs3264.i = tail call ptr @memcpy(ptr %concat_buf3263.i, ptr %string_ptr3251.i, i32 %string_len3254.i)
+  %44 = sext i32 %string_len3254.i to i64
+  %concat_second3265.i = getelementptr inbounds i8, ptr %concat_buf3263.i, i64 %44
+  %concat_copy_rhs3266.i = tail call ptr @memcpy(ptr %concat_second3265.i, ptr %string_ptr3257.i, i32 %num_str_len3210.i)
+  %45 = sext i32 %concat_len3261.i to i64
+  %concat_terminator3267.i = getelementptr inbounds i8, ptr %concat_buf3263.i, i64 %45
+  store i8 0, ptr %concat_terminator3267.i, align 1
+  %new_string_id3268.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity3269.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth3270.not.i = icmp ult i32 %new_string_id3268.i, %string_table_capacity3269.i
+  br i1 %string_table_needs_growth3270.not.i, label %string_table_grow_after3272.i, label %string_table_grow3271.i
 
-string_table_grow3223.i:                          ; preds = %string_table_grow_after3167.i
-  %string_table_is_empty3225.i = icmp eq i32 %string_table_capacity3221.i, 0
-  %string_table_doubled3226.i = shl i32 %string_table_capacity3221.i, 1
-  %string_table_new_capacity3227.i = select i1 %string_table_is_empty3225.i, i32 256, i32 %string_table_doubled3226.i
-  %string_table_ptr_bytes3228.i = shl i32 %string_table_new_capacity3227.i, 3
-  %string_table_i32_bytes3229.i = shl i32 %string_table_new_capacity3227.i, 2
-  %string_table_old3230.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new3231.i = tail call ptr @realloc(ptr %string_table_old3230.i, i32 %string_table_ptr_bytes3228.i)
-  store ptr %string_table_new3231.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old3232.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new3233.i = tail call ptr @realloc(ptr %string_table_old3232.i, i32 %string_table_i32_bytes3229.i)
-  store ptr %string_table_new3233.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity3227.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after3224.i
+string_table_grow3271.i:                          ; preds = %string_table_grow_after3215.i
+  %string_table_is_empty3273.i = icmp eq i32 %string_table_capacity3269.i, 0
+  %string_table_doubled3274.i = shl i32 %string_table_capacity3269.i, 1
+  %string_table_new_capacity3275.i = select i1 %string_table_is_empty3273.i, i32 256, i32 %string_table_doubled3274.i
+  %string_table_ptr_bytes3276.i = shl i32 %string_table_new_capacity3275.i, 3
+  %string_table_i32_bytes3277.i = shl i32 %string_table_new_capacity3275.i, 2
+  %string_table_old3278.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new3279.i = tail call ptr @realloc(ptr %string_table_old3278.i, i32 %string_table_ptr_bytes3276.i)
+  store ptr %string_table_new3279.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old3280.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new3281.i = tail call ptr @realloc(ptr %string_table_old3280.i, i32 %string_table_i32_bytes3277.i)
+  store ptr %string_table_new3281.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity3275.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after3272.i
 
-string_table_grow_after3224.i:                    ; preds = %string_table_grow3223.i, %string_table_grow_after3167.i
-  %string_ptrs_store_base3234.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %46 = sext i32 %new_string_id3220.i to i64
-  %string_store_ptr_slot3235.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base3234.i, i64 %46
-  store ptr %concat_buf3215.i, ptr %string_store_ptr_slot3235.i, align 8
-  %string_lengths_store_base3236.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot3237.i = getelementptr inbounds i32, ptr %string_lengths_store_base3236.i, i64 %46
-  store i32 %concat_len3213.i, ptr %string_store_len_slot3237.i, align 4
-  %next_string_id3238.i = add i32 %new_string_id3220.i, 1
-  store i32 %next_string_id3238.i, ptr @pyib_next_string_id, align 4
-  %new_string_id_f643239.i = uitofp i32 %new_string_id3220.i to double
-  %iter_has_next_pos.i = icmp samesign ult i32 %iter_next42094211.int.i, 4
-  br i1 %iter_has_next_pos.i, label %for226_yield.i, label %b244.i
+string_table_grow_after3272.i:                    ; preds = %string_table_grow3271.i, %string_table_grow_after3215.i
+  %string_ptrs_store_base3282.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %46 = sext i32 %new_string_id3268.i to i64
+  %string_store_ptr_slot3283.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base3282.i, i64 %46
+  store ptr %concat_buf3263.i, ptr %string_store_ptr_slot3283.i, align 8
+  %string_lengths_store_base3284.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot3285.i = getelementptr inbounds i32, ptr %string_lengths_store_base3284.i, i64 %46
+  store i32 %concat_len3261.i, ptr %string_store_len_slot3285.i, align 4
+  %next_string_id3286.i = add i32 %new_string_id3268.i, 1
+  store i32 %next_string_id3286.i, ptr @pyib_next_string_id, align 4
+  %new_string_id_f643287.i = uitofp i32 %new_string_id3268.i to double
+  %iter_has_next_pos.i = icmp ult i32 %iter_next42734275.int.i, 4
+  br i1 %iter_has_next_pos.i, label %for576_yield.i, label %b610.i
 
-string_table_grow3428.i:                          ; preds = %b244.i
-  %string_table_is_empty3430.i = icmp eq i32 %string_table_capacity3426.i, 0
-  %string_table_doubled3431.i = shl i32 %string_table_capacity3426.i, 1
-  %string_table_new_capacity3432.i = select i1 %string_table_is_empty3430.i, i32 256, i32 %string_table_doubled3431.i
-  %string_table_ptr_bytes3433.i = shl i32 %string_table_new_capacity3432.i, 3
-  %string_table_i32_bytes3434.i = shl i32 %string_table_new_capacity3432.i, 2
-  %string_table_old3435.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new3436.i = tail call ptr @realloc(ptr %string_table_old3435.i, i32 %string_table_ptr_bytes3433.i)
-  store ptr %string_table_new3436.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old3437.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new3438.i = tail call ptr @realloc(ptr %string_table_old3437.i, i32 %string_table_i32_bytes3434.i)
-  store ptr %string_table_new3438.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity3432.i, ptr @pyib_string_table_capacity, align 4
-  br label %string_table_grow_after3429.i
+string_table_grow3480.i:                          ; preds = %b610.i
+  %string_table_is_empty3482.i = icmp eq i32 %string_table_capacity3478.i, 0
+  %string_table_doubled3483.i = shl i32 %string_table_capacity3478.i, 1
+  %string_table_new_capacity3484.i = select i1 %string_table_is_empty3482.i, i32 256, i32 %string_table_doubled3483.i
+  %string_table_ptr_bytes3485.i = shl i32 %string_table_new_capacity3484.i, 3
+  %string_table_i32_bytes3486.i = shl i32 %string_table_new_capacity3484.i, 2
+  %string_table_old3487.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new3488.i = tail call ptr @realloc(ptr %string_table_old3487.i, i32 %string_table_ptr_bytes3485.i)
+  store ptr %string_table_new3488.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old3489.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new3490.i = tail call ptr @realloc(ptr %string_table_old3489.i, i32 %string_table_i32_bytes3486.i)
+  store ptr %string_table_new3490.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity3484.i, ptr @pyib_string_table_capacity, align 4
+  br label %string_table_grow_after3481.i
 
-string_table_grow_after3429.i:                    ; preds = %string_table_grow3428.i, %b244.i
-  %string_ptrs_store_base3439.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %47 = sext i32 %new_string_id3425.i to i64
-  %string_store_ptr_slot3440.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base3439.i, i64 %47
-  store ptr %num_str_buf3423.i, ptr %string_store_ptr_slot3440.i, align 8
-  %string_lengths_store_base3441.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot3442.i = getelementptr inbounds i32, ptr %string_lengths_store_base3441.i, i64 %47
-  store i32 %num_str_len3424.i, ptr %string_store_len_slot3442.i, align 4
-  %next_string_id3443.i = add i32 %new_string_id3425.i, 1
-  store i32 %next_string_id3443.i, ptr @pyib_next_string_id, align 4
-  %string_ptr_slot3464.i = getelementptr inbounds nuw i8, ptr %string_ptrs_store_base3439.i, i64 80
-  %string_ptr3465.i = load ptr, ptr %string_ptr_slot3464.i, align 8
-  %string_len_slot3467.i = getelementptr inbounds nuw i8, ptr %string_lengths_store_base3441.i, i64 40
-  %string_len3468.i = load i32, ptr %string_len_slot3467.i, align 4
-  %string_ptr3471.i = load ptr, ptr %string_store_ptr_slot3440.i, align 8
-  %concat_len3475.i = add i32 %string_len3468.i, %num_str_len3424.i
-  %concat_buf_size3476.i = add i32 %concat_len3475.i, 1
-  %concat_buf3477.i = tail call ptr @malloc(i32 %concat_buf_size3476.i)
-  %concat_copy_lhs3478.i = tail call ptr @memcpy(ptr %concat_buf3477.i, ptr %string_ptr3465.i, i32 %string_len3468.i)
-  %48 = sext i32 %string_len3468.i to i64
-  %concat_second3479.i = getelementptr inbounds i8, ptr %concat_buf3477.i, i64 %48
-  %concat_copy_rhs3480.i = tail call ptr @memcpy(ptr %concat_second3479.i, ptr %string_ptr3471.i, i32 %num_str_len3424.i)
-  %49 = sext i32 %concat_len3475.i to i64
-  %concat_terminator3481.i = getelementptr inbounds i8, ptr %concat_buf3477.i, i64 %49
-  store i8 0, ptr %concat_terminator3481.i, align 1
-  %new_string_id3482.i = load i32, ptr @pyib_next_string_id, align 4
-  %string_table_capacity3483.i = load i32, ptr @pyib_string_table_capacity, align 4
-  %string_table_needs_growth3484.not.i = icmp ult i32 %new_string_id3482.i, %string_table_capacity3483.i
-  br i1 %string_table_needs_growth3484.not.i, label %py_main.exit, label %string_table_grow3485.i
+string_table_grow_after3481.i:                    ; preds = %string_table_grow3480.i, %b610.i
+  %string_ptrs_store_base3491.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %47 = sext i32 %new_string_id3477.i to i64
+  %string_store_ptr_slot3492.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base3491.i, i64 %47
+  store ptr %num_str_buf3475.i, ptr %string_store_ptr_slot3492.i, align 8
+  %string_lengths_store_base3493.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot3494.i = getelementptr inbounds i32, ptr %string_lengths_store_base3493.i, i64 %47
+  store i32 %num_str_len3476.i, ptr %string_store_len_slot3494.i, align 4
+  %next_string_id3495.i = add i32 %new_string_id3477.i, 1
+  store i32 %next_string_id3495.i, ptr @pyib_next_string_id, align 4
+  %string_ptr_slot3516.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base3491.i, i64 10
+  %string_ptr3517.i = load ptr, ptr %string_ptr_slot3516.i, align 8
+  %string_len_slot3519.i = getelementptr inbounds i32, ptr %string_lengths_store_base3493.i, i64 10
+  %string_len3520.i = load i32, ptr %string_len_slot3519.i, align 4
+  %string_ptr3523.i = load ptr, ptr %string_store_ptr_slot3492.i, align 8
+  %concat_len3527.i = add i32 %string_len3520.i, %num_str_len3476.i
+  %concat_buf_size3528.i = add i32 %concat_len3527.i, 1
+  %concat_buf3529.i = tail call ptr @malloc(i32 %concat_buf_size3528.i)
+  %concat_copy_lhs3530.i = tail call ptr @memcpy(ptr %concat_buf3529.i, ptr %string_ptr3517.i, i32 %string_len3520.i)
+  %48 = sext i32 %string_len3520.i to i64
+  %concat_second3531.i = getelementptr inbounds i8, ptr %concat_buf3529.i, i64 %48
+  %concat_copy_rhs3532.i = tail call ptr @memcpy(ptr %concat_second3531.i, ptr %string_ptr3523.i, i32 %num_str_len3476.i)
+  %49 = sext i32 %concat_len3527.i to i64
+  %concat_terminator3533.i = getelementptr inbounds i8, ptr %concat_buf3529.i, i64 %49
+  store i8 0, ptr %concat_terminator3533.i, align 1
+  %new_string_id3534.i = load i32, ptr @pyib_next_string_id, align 4
+  %string_table_capacity3535.i = load i32, ptr @pyib_string_table_capacity, align 4
+  %string_table_needs_growth3536.not.i = icmp ult i32 %new_string_id3534.i, %string_table_capacity3535.i
+  br i1 %string_table_needs_growth3536.not.i, label %py_main.exit, label %string_table_grow3537.i
 
-string_table_grow3485.i:                          ; preds = %string_table_grow_after3429.i
-  %string_table_is_empty3487.i = icmp eq i32 %string_table_capacity3483.i, 0
-  %string_table_doubled3488.i = shl i32 %string_table_capacity3483.i, 1
-  %string_table_new_capacity3489.i = select i1 %string_table_is_empty3487.i, i32 256, i32 %string_table_doubled3488.i
-  %string_table_ptr_bytes3490.i = shl i32 %string_table_new_capacity3489.i, 3
-  %string_table_i32_bytes3491.i = shl i32 %string_table_new_capacity3489.i, 2
-  %string_table_old3492.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_table_new3493.i = tail call ptr @realloc(ptr %string_table_old3492.i, i32 %string_table_ptr_bytes3490.i)
-  store ptr %string_table_new3493.i, ptr @pyib_string_ptrs, align 8
-  %string_table_old3494.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_table_new3495.i = tail call ptr @realloc(ptr %string_table_old3494.i, i32 %string_table_i32_bytes3491.i)
-  store ptr %string_table_new3495.i, ptr @pyib_string_lengths, align 8
-  store i32 %string_table_new_capacity3489.i, ptr @pyib_string_table_capacity, align 4
+string_table_grow3537.i:                          ; preds = %string_table_grow_after3481.i
+  %string_table_is_empty3539.i = icmp eq i32 %string_table_capacity3535.i, 0
+  %string_table_doubled3540.i = shl i32 %string_table_capacity3535.i, 1
+  %string_table_new_capacity3541.i = select i1 %string_table_is_empty3539.i, i32 256, i32 %string_table_doubled3540.i
+  %string_table_ptr_bytes3542.i = shl i32 %string_table_new_capacity3541.i, 3
+  %string_table_i32_bytes3543.i = shl i32 %string_table_new_capacity3541.i, 2
+  %string_table_old3544.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_table_new3545.i = tail call ptr @realloc(ptr %string_table_old3544.i, i32 %string_table_ptr_bytes3542.i)
+  store ptr %string_table_new3545.i, ptr @pyib_string_ptrs, align 8
+  %string_table_old3546.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_table_new3547.i = tail call ptr @realloc(ptr %string_table_old3546.i, i32 %string_table_i32_bytes3543.i)
+  store ptr %string_table_new3547.i, ptr @pyib_string_lengths, align 8
+  store i32 %string_table_new_capacity3541.i, ptr @pyib_string_table_capacity, align 4
   br label %py_main.exit
 
-py_main.exit:                                     ; preds = %string_table_grow_after3429.i, %string_table_grow3485.i
-  %string_ptrs_store_base3496.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %50 = sext i32 %new_string_id3482.i to i64
-  %string_store_ptr_slot3497.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base3496.i, i64 %50
-  store ptr %concat_buf3477.i, ptr %string_store_ptr_slot3497.i, align 8
-  %string_lengths_store_base3498.i = load ptr, ptr @pyib_string_lengths, align 8
-  %string_store_len_slot3499.i = getelementptr inbounds i32, ptr %string_lengths_store_base3498.i, i64 %50
-  store i32 %concat_len3475.i, ptr %string_store_len_slot3499.i, align 4
-  %next_string_id3500.i = add i32 %new_string_id3482.i, 1
-  store i32 %next_string_id3500.i, ptr @pyib_next_string_id, align 4
-  %len_string_f64.i = uitofp i32 %concat_len3475.i to double
-  %print_number_call3672.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print.288, double %len_string_f64.i)
-  %string_ptrs_base3717.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_ptr_slot3718.i = getelementptr inbounds ptr, ptr %string_ptrs_base3717.i, i64 %50
-  %string_ptr3719.i = load ptr, ptr %string_ptr_slot3718.i, align 8
-  %puts4206.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr3719.i)
-  %string_ptrs_base3873.i = load ptr, ptr @pyib_string_ptrs, align 8
-  %string_ptr_slot3874.i = getelementptr inbounds nuw i8, ptr %string_ptrs_base3873.i, i64 88
-  %string_ptr3875.i = load ptr, ptr %string_ptr_slot3874.i, align 8
-  %puts4207.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr3875.i)
+py_main.exit:                                     ; preds = %string_table_grow_after3481.i, %string_table_grow3537.i
+  %string_ptrs_store_base3548.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %50 = sext i32 %new_string_id3534.i to i64
+  %string_store_ptr_slot3549.i = getelementptr inbounds ptr, ptr %string_ptrs_store_base3548.i, i64 %50
+  store ptr %concat_buf3529.i, ptr %string_store_ptr_slot3549.i, align 8
+  %string_lengths_store_base3550.i = load ptr, ptr @pyib_string_lengths, align 8
+  %string_store_len_slot3551.i = getelementptr inbounds i32, ptr %string_lengths_store_base3550.i, i64 %50
+  store i32 %concat_len3527.i, ptr %string_store_len_slot3551.i, align 4
+  %next_string_id3552.i = add i32 %new_string_id3534.i, 1
+  store i32 %next_string_id3552.i, ptr @pyib_next_string_id, align 4
+  %len_string_f64.i = uitofp i32 %concat_len3527.i to double
+  %print_number_call3728.i = tail call i32 (ptr, ...) @printf(ptr nonnull dereferenceable(1) @fmt_print.302, double %len_string_f64.i)
+  %string_ptrs_base3776.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_ptr_slot3777.i = getelementptr inbounds ptr, ptr %string_ptrs_base3776.i, i64 %50
+  %string_ptr3778.i = load ptr, ptr %string_ptr_slot3777.i, align 8
+  %puts4270.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr3778.i)
+  %string_ptrs_base3936.i = load ptr, ptr @pyib_string_ptrs, align 8
+  %string_ptr_slot3937.i = getelementptr inbounds ptr, ptr %string_ptrs_base3936.i, i64 11
+  %string_ptr3938.i = load ptr, ptr %string_ptr_slot3937.i, align 8
+  %puts4271.i = tail call i32 @puts(ptr nonnull dereferenceable(1) %string_ptr3938.i)
   ret i32 0
 }
 

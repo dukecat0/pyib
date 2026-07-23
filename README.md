@@ -20,6 +20,7 @@ Python script, but in binary
 - Calls: `PRECALL`, `CALL`, `CALL_FUNCTION` (builtin `print` only)
 - Exceptions: `PUSH_EXC_INFO`, `CHECK_EXC_MATCH`, `POP_EXCEPT`, `RERAISE`, `RAISE_VARARGS`, `COPY`, `LOAD_ASSERTION_ERROR` (driven by the code object's exception table)
 - Strings: `BUILD_STRING`, `FORMAT_VALUE` (f-strings), `str()`, `+` concatenation, single-substitution `%s`/`{}` formatting
+- Dicts: literals, subscript load/store, `len`, `in`, printing, iteration (`for k in d`), `.keys()`/`.values()`/`.items()`, and `.get(key[, default])`. Lookup is a linear scan (no hashing yet), and views are returned as plain lists.
 
 Current native value support is focused on integer arithmetic and single-argument `print` with integer/string/None.
 

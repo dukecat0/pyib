@@ -326,6 +326,222 @@ fn emit_dict_find_index<'ctx>(
         .into_int_value())
 }
 
+fn emit_dict_key_at<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    id: IntValue<'ctx>,
+    index: IntValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let value = state
+        .builder
+        .build_load(state.f64_type, emit_dict_key_value_ptr(state, unit, id, index)?, "dict_iter_key")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, emit_dict_key_tag_ptr(state, unit, id, index)?, "dict_iter_key_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue { value, tag })
+}
+
+fn emit_dict_value_at<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    id: IntValue<'ctx>,
+    index: IntValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let value = state
+        .builder
+        .build_load(state.f64_type, emit_dict_value_ptr(state, unit, id, index)?, "dict_iter_value")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, emit_dict_value_tag_ptr(state, unit, id, index)?, "dict_iter_value_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue { value, tag })
+}
+
+/// Lowers `dict.keys()`/`.values()`/`.items()`/`.get()`. The receiver has
+/// already been re-pushed by `emit_load_attr`, so pop it back off here.
+fn emit_dict_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    args: Vec<StackValueInfo<'ctx>>,
+) -> Result<(), String> {
+    let receiver = pop_value(state, unit)?;
+    match name {
+        "keys" | "values" => {
+            if !args.is_empty() {
+                return Err(error_at(instruction, format!("{name} expects no arguments")));
+            }
+            emit_dict_collect(state, unit, receiver, name == "values")
+        }
+        "items" => {
+            if !args.is_empty() {
+                return Err(error_at(instruction, "items expects no arguments"));
+            }
+            emit_dict_items(state, unit, receiver)
+        }
+        "get" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(error_at(instruction, "get expects one or two arguments"));
+            }
+            let default = if args.len() == 2 {
+                args[1].runtime
+            } else {
+                RuntimeValue {
+                    value: state.f64_type.const_float(0.0),
+                    tag: tag_const(state, TAG_NONE),
+                }
+            };
+            let value = emit_dict_get(state, unit, receiver, args[0].runtime, default)?;
+            push_value(state, unit, value)
+        }
+        _ => Err(error_at(
+            instruction,
+            format!("dict method '{name}' is not supported"),
+        )),
+    }
+}
+
+/// Builds a fresh list containing every key (or value) of `dict`, in insertion
+/// order. Backs `.keys()` and `.values()`; the result is a plain list so it can
+/// be iterated, `len`'d, or converted with `list(...)`.
+fn emit_dict_collect<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    dict: RuntimeValue<'ctx>,
+    want_values: bool,
+) -> Result<(), String> {
+    let target_id = allocate_list(state, unit)?;
+    let target = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(target_id, state.f64_type, "dict_view_id_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_LIST),
+    };
+    let length = emit_dict_length(state, unit, dict)?;
+    let id = float_to_i32(state, dict.value, "dict_view_id")?;
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "dict_view_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "dict_view", index_ptr, length, |state| {
+        let index = state
+            .builder
+            .build_load(state.i32_type, index_ptr, "dict_view_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let item = if want_values {
+            emit_dict_value_at(state, unit, id, index)?
+        } else {
+            emit_dict_key_at(state, unit, id, index)?
+        };
+        emit_list_append_value(state, unit, target, item)
+    })?;
+    push_value(state, unit, target)
+}
+
+/// Builds a list of `(key, value)` tuples for `.items()`, one two-element tuple
+/// per entry in insertion order.
+fn emit_dict_items<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    dict: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let target_id = allocate_list(state, unit)?;
+    let target = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(target_id, state.f64_type, "dict_items_id_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_LIST),
+    };
+    let length = emit_dict_length(state, unit, dict)?;
+    let id = float_to_i32(state, dict.value, "dict_items_id")?;
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "dict_items_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "dict_items", index_ptr, length, |state| {
+        let index = state
+            .builder
+            .build_load(state.i32_type, index_ptr, "dict_items_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let key = emit_dict_key_at(state, unit, id, index)?;
+        let value = emit_dict_value_at(state, unit, id, index)?;
+        let tuple_id = allocate_list(state, unit)?;
+        let tuple = RuntimeValue {
+            value: state
+                .builder
+                .build_unsigned_int_to_float(tuple_id, state.f64_type, "dict_item_tuple_id_f64")
+                .map_err(builder_error)?,
+            tag: tag_const(state, TAG_TUPLE),
+        };
+        emit_list_append_value(state, unit, tuple, key)?;
+        emit_list_append_value(state, unit, tuple, value)?;
+        emit_list_append_value(state, unit, target, tuple)
+    })?;
+    push_value(state, unit, target)
+}
+
+/// Lowers `dict.get(key[, default])`. Returns the stored value when the key is
+/// present, otherwise `default` (None when omitted). The value buffers are
+/// always allocated with a non-zero capacity, so loading at a clamped index is
+/// safe even on a miss and lets us avoid a branch.
+fn emit_dict_get<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    dict: RuntimeValue<'ctx>,
+    key: RuntimeValue<'ctx>,
+    default: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = float_to_i32(state, dict.value, "dict_get_id")?;
+    let len = emit_dict_length(state, unit, dict)?;
+    let index = emit_dict_find_index(state, unit, id, len, key)?;
+    let not_found = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            index,
+            state.i32_type.const_int(u32::MAX as u64, false),
+            "dict_get_not_found",
+        )
+        .map_err(builder_error)?;
+    let safe_index = state
+        .builder
+        .build_select(not_found, state.i32_type.const_zero(), index, "dict_get_index")
+        .map_err(builder_error)?
+        .into_int_value();
+    let found = emit_dict_value_at(state, unit, id, safe_index)?;
+    let value = state
+        .builder
+        .build_select(not_found, default.value, found.value, "dict_get_value")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_select(not_found, default.tag, found.tag, "dict_get_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue { value, tag })
+}
+
 fn emit_free_dicts<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,

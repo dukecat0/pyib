@@ -41,6 +41,7 @@ enum AbstractCallTarget {
     Exit,
     Format,
     ListMethod(String),
+    DictMethod(String),
     UserFunction(String),
 }
 
@@ -368,6 +369,10 @@ fn transfer_instruction(
                     state
                         .call_targets
                         .push(AbstractCallTarget::ListMethod(name.to_owned()));
+                } else if matches!(name.as_str(), "keys" | "values" | "items" | "get") {
+                    state
+                        .call_targets
+                        .push(AbstractCallTarget::DictMethod(name.to_owned()));
                 } else if name == "format" {
                     state.call_targets.push(AbstractCallTarget::Format);
                 }
@@ -406,6 +411,16 @@ fn transfer_instruction(
                     match method.as_str() {
                         "pop" => AbstractType::Top,
                         _ => AbstractType::Number,
+                    }
+                }
+                Some(AbstractCallTarget::DictMethod(method)) => {
+                    if !state.stack.is_empty() {
+                        pop_stack(state);
+                    }
+                    match method.as_str() {
+                        // keys/values/items return fresh lists; get returns any value.
+                        "get" => AbstractType::Top,
+                        _ => AbstractType::List,
                     }
                 }
                 Some(AbstractCallTarget::UserFunction(name)) => function_return_tags

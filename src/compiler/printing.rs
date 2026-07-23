@@ -15,6 +15,7 @@ fn emit_print_value<'ctx>(
     let list_bb = state.context.append_basic_block(function, "print_list");
     let tuple_bb = state.context.append_basic_block(function, "print_tuple");
     let dict_bb = state.context.append_basic_block(function, "print_dict");
+    let none_bb = state.context.append_basic_block(function, "print_none");
     let number_bb = state.context.append_basic_block(function, "print_number");
     let after_bb = state.context.append_basic_block(function, "print_after");
 
@@ -99,9 +100,27 @@ fn emit_print_value<'ctx>(
             "is_string",
         )
         .map_err(builder_error)?;
+    let dispatch_non_string = state
+        .context
+        .append_basic_block(function, "print_dispatch_non_string");
     state
         .builder
-        .build_conditional_branch(is_string, string_bb, number_bb)
+        .build_conditional_branch(is_string, string_bb, dispatch_non_string)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(dispatch_non_string);
+    let is_none = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            value.tag,
+            tag_const(state, TAG_NONE),
+            "is_none",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_none, none_bb, number_bb)
         .map_err(builder_error)?;
 
     state.builder.position_at_end(bool_bb);
@@ -168,6 +187,24 @@ fn emit_print_value<'ctx>(
 
     state.builder.position_at_end(dict_bb);
     emit_print_dict_value(state, unit, value, after_bb)?;
+
+    state.builder.position_at_end(none_bb);
+    let none_text = state
+        .builder
+        .build_global_string_ptr("None\n", "none_text")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_call(
+            state.printf_fn,
+            &[none_text.as_pointer_value().into()],
+            "print_none_call",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
 
     state.builder.position_at_end(number_bb);
     let fmt = state

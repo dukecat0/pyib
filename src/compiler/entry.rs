@@ -23,6 +23,12 @@ fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
                         "append" | "pop" | "count" | "index" | "sort" | "reverse" => {
                             uses_list = true
                         }
+                        // keys/values/items build fresh lists (items of tuples).
+                        "keys" | "values" | "items" => {
+                            uses_list = true;
+                            uses_dict = true;
+                        }
+                        "get" => uses_dict = true,
                         _ => {}
                     }
                 }
