@@ -1,1 +1,5 @@
 target
+
+# Compiled test binaries; the .ll snapshots in this dir are tracked.
+tests/.pyib_artifacts/*
+!tests/.pyib_artifacts/*.ll
