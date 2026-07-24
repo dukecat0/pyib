@@ -1004,6 +1004,43 @@ fn emit_list_length<'ctx>(
         .into_int_value())
 }
 
+/// Convert a user-supplied subscript index to a concrete list offset,
+/// applying Python's negative-index convention (`a[-1]` == `a[len - 1]`).
+/// Uses a signed float->int conversion so negatives survive, then adds the
+/// list length when the index is below zero. Non-negative indices are returned
+/// unchanged, matching the previous `float_to_i32` behaviour.
+fn emit_normalize_list_index<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    list: RuntimeValue<'ctx>,
+    index_val: FloatValue<'ctx>,
+    name: &str,
+) -> Result<IntValue<'ctx>, String> {
+    let raw = state
+        .builder
+        .build_float_to_signed_int(index_val, state.i32_type, &format!("{name}_raw"))
+        .map_err(builder_error)?;
+    let is_negative = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SLT,
+            raw,
+            state.i32_type.const_zero(),
+            &format!("{name}_is_neg"),
+        )
+        .map_err(builder_error)?;
+    let len = emit_list_length(state, unit, list)?;
+    let adjusted = state
+        .builder
+        .build_int_add(raw, len, &format!("{name}_plus_len"))
+        .map_err(builder_error)?;
+    Ok(state
+        .builder
+        .build_select(is_negative, adjusted, raw, name)
+        .map_err(builder_error)?
+        .into_int_value())
+}
+
 fn emit_list_load_index<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,

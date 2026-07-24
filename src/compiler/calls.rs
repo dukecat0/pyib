@@ -513,7 +513,13 @@ fn emit_binary_subscr<'ctx>(
             if !state.uses_list {
                 return Err(error_at(instruction, "list subscript on non-list value"));
             }
-            let index = float_to_i32(state, index.value, "subscr_index")?;
+            let index = emit_normalize_list_index(
+                state,
+                unit,
+                container.runtime,
+                index.value,
+                "subscr_index",
+            )?;
             let value = emit_list_load_index(state, unit, container.runtime, index)
                 .map_err(|msg| error_at(instruction, msg))?;
             push_value(state, unit, value)
@@ -619,7 +625,13 @@ fn emit_binary_subscr<'ctx>(
                     .map_err(builder_error)?;
 
                 state.builder.position_at_end(list_bb);
-                let list_index = float_to_i32(state, index.value, "subscr_index")?;
+                let list_index = emit_normalize_list_index(
+                    state,
+                    unit,
+                    container.runtime,
+                    index.value,
+                    "subscr_index",
+                )?;
                 let list_value = emit_list_load_index(state, unit, container.runtime, list_index)
                     .map_err(|msg| error_at(instruction, msg))?;
                 state
@@ -650,7 +662,13 @@ fn emit_binary_subscr<'ctx>(
                     .build_unconditional_branch(after_bb)
                     .map_err(builder_error)?;
             } else if state.uses_list {
-                let list_index = float_to_i32(state, index.value, "subscr_index")?;
+                let list_index = emit_normalize_list_index(
+                    state,
+                    unit,
+                    container.runtime,
+                    index.value,
+                    "subscr_index",
+                )?;
                 let list_value = emit_list_load_index(state, unit, container.runtime, list_index)
                     .map_err(|msg| error_at(instruction, msg))?;
                 state
@@ -725,7 +743,13 @@ fn emit_store_subscr<'ctx>(
             if !state.uses_list {
                 return Err(error_at(instruction, "list store on non-list value"));
             }
-            let index = float_to_i32(state, index.value, "store_subscr_index")?;
+            let index = emit_normalize_list_index(
+                state,
+                unit,
+                container.runtime,
+                index.value,
+                "store_subscr_index",
+            )?;
             emit_list_store_index(state, unit, container.runtime, index, value)
                 .map_err(|msg| error_at(instruction, msg))
         }
@@ -804,7 +828,13 @@ fn emit_store_subscr<'ctx>(
                     .map_err(builder_error)?;
 
                 state.builder.position_at_end(list_bb);
-                let list_index = float_to_i32(state, index.value, "store_subscr_index")?;
+                let list_index = emit_normalize_list_index(
+                    state,
+                    unit,
+                    container.runtime,
+                    index.value,
+                    "store_subscr_index",
+                )?;
                 emit_list_store_index(state, unit, container.runtime, list_index, value)
                     .map_err(|msg| error_at(instruction, msg))?;
                 state
@@ -819,7 +849,13 @@ fn emit_store_subscr<'ctx>(
                     .build_unconditional_branch(after_bb)
                     .map_err(builder_error)?;
             } else if state.uses_list {
-                let list_index = float_to_i32(state, index.value, "store_subscr_index")?;
+                let list_index = emit_normalize_list_index(
+                    state,
+                    unit,
+                    container.runtime,
+                    index.value,
+                    "store_subscr_index",
+                )?;
                 emit_list_store_index(state, unit, container.runtime, list_index, value)
                     .map_err(|msg| error_at(instruction, msg))?;
                 state

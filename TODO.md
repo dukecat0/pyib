@@ -15,9 +15,14 @@ iteration, printing).
   memory. Covered by `tests/table_growth.py`. Ids are still never reused, so a
   long-running loop leaks per-object buffers; a free-list needs liveness
   tracking that the runtime doesn't have yet.
-- [ ] **Negative indexing.** `a[-1]` goes through `float_to_i32` (unsigned
-  conversion) in `emit_list_load_index` and reads garbage. Slices handle
-  negative bounds; plain subscripts don't.
+- [x] **Negative indexing.** Subscript indices now flow through
+  `emit_normalize_list_index`, which converts with a *signed* float->int cast
+  and adds the list length when the index is negative (`a[-1]` == `a[len - 1]`),
+  matching CPython. Applied to every list/tuple `BINARY_SUBSCR` and
+  `STORE_SUBSCR` path (known-tag and the runtime dict/list dispatch branches).
+  Slices already handled negative bounds. Covered by `tests/negative_index.py`.
+  Out-of-range negatives still read/write garbage rather than raising
+  `IndexError` (see the runtime error messages item below).
 - [ ] **Runtime error messages.** Type guards and unsupported paths call
   `exit(1)` with no output. Print a one-line diagnostic ("TypeError at offset
   N") before exiting, and add checks for index out of range, pop from empty
