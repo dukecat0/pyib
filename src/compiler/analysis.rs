@@ -202,6 +202,20 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                 let _ = stack.pop();
                 stack.push(Some(TAG_NUMBER));
             }
+            "UNARY_NOT" => {
+                let _ = stack.pop();
+                stack.push(Some(TAG_BOOL));
+            }
+            "COPY" => {
+                let depth = instruction
+                    .arg
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(0);
+                let copied = (depth >= 1 && depth <= stack.len())
+                    .then(|| stack[stack.len() - depth])
+                    .flatten();
+                stack.push(copied);
+            }
             "BINARY_OP" => {
                 let rhs = stack.pop().flatten();
                 let lhs = stack.pop().flatten();
@@ -879,6 +893,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "STORE_FAST"
             | "STORE_NAME"
             | "UNARY_NEGATIVE"
+            | "UNARY_NOT"
             | "BINARY_OP"
             | "BINARY_ADD"
             | "INPLACE_ADD"

@@ -40,6 +40,27 @@ fn emit_instruction<'ctx>(
                 .map_err(builder_error)?;
             push_number(state, unit, out)
         }
+        "UNARY_NOT" => {
+            // `not x` is truthiness-inverted: falsy (0.0) becomes True, anything
+            // else becomes False. This mirrors the `value != 0` truthiness test
+            // in `emit_conditional_jump`, so containers/strings follow the same
+            // (id-based, not emptiness-based) notion of truthiness as branches.
+            let value = pop_value(state, unit)?;
+            let is_falsy = state
+                .builder
+                .build_float_compare(
+                    FloatPredicate::OEQ,
+                    value.value,
+                    state.f64_type.const_float(0.0),
+                    "not_is_falsy",
+                )
+                .map_err(builder_error)?;
+            let out = state
+                .builder
+                .build_unsigned_int_to_float(is_falsy, state.f64_type, "not_f64")
+                .map_err(builder_error)?;
+            push_bool(state, unit, out)
+        }
         "BINARY_OP" => emit_binary_op_checked(state, unit, instruction, instruction.argrepr.clone()),
         "BINARY_ADD" => emit_binary_op(state, unit, "+"),
         "INPLACE_ADD" => emit_binary_op(state, unit, "+="),

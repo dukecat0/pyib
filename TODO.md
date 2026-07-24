@@ -77,8 +77,20 @@ iteration, printing).
   lookup with hashing once dicts grow.
 - [ ] **More list methods.** `insert`, `remove`, `clear`, `extend`,
   `pop(index)`.
-- [ ] **`and`/`or`/`not`, chained comparisons, `COPY` opcode.** Cheap wins for
-  expression coverage.
+- [x] **`and`/`or`/`not`, chained comparisons, `COPY` opcode.** `and`/`or` and
+  chained comparisons (`a < b < c`) already lower through the existing
+  `COPY`/`SWAP`/`POP_JUMP_IF_*`/`COMPARE_OP` opcodes and short-circuit
+  correctly (side effects included). The only missing piece was `UNARY_NOT`,
+  now lowered in `emit_instruction` as a truthiness inversion (`value == 0.0`
+  → bool), consistent with the `value != 0` test in `emit_conditional_jump`.
+  `COPY` — previously only exercised by exceptions — was unmodeled in both
+  abstract-stack passes (`infer_unit_return_tag` and the specializer); it is
+  now modeled so a value copied across a branch (as `and`/`or`/chains do)
+  keeps the merge-point stack depths in sync and doesn't skew unboxing.
+  Covered by `tests/boolean_logic.py`. Limitation: `not`/`if`/`while`
+  truthiness is id-based, so a non-empty container or string can still be
+  treated as truthy-by-id rather than by emptiness (e.g. `not []` is unreliable
+  when the list's id is nonzero) — shared with the existing branch lowering.
 - [ ] **Slice assignment** (`STORE_SLICE`), and tuple slices keeping
   `TAG_TUPLE` instead of decaying to lists.
 - [ ] **Keyword and default arguments** for user functions and builtins.

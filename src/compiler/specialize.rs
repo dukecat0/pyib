@@ -286,6 +286,20 @@ fn transfer_instruction(
             pop_stack(state);
             state.stack.push(AbstractType::Bool);
         }
+        "UNARY_NOT" => {
+            pop_stack(state);
+            state.stack.push(AbstractType::Bool);
+        }
+        "COPY" => {
+            let depth = instruction.arg.unwrap_or(0).max(0) as usize;
+            let len = state.stack.len();
+            let copied = if depth >= 1 && depth <= len {
+                state.stack[len - depth]
+            } else {
+                AbstractType::Top
+            };
+            state.stack.push(copied);
+        }
         "BUILD_STRING" => {
             let count = instruction.arg.unwrap_or(0).max(0) as usize;
             for _ in 0..count {
