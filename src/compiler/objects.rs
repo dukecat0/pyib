@@ -16,6 +16,26 @@
 // resolves to `CallTarget::Print`, so classes are not first-class values -- they
 // cannot be stored in a variable, passed to a function, or subclassed yet.
 
+/// Push the value held in a module global.
+fn emit_load_global_slot<'ctx>(
+    state: &CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value_ptr: PointerValue<'ctx>,
+    tag_ptr: PointerValue<'ctx>,
+) -> Result<(), String> {
+    let value = state
+        .builder
+        .build_load(state.f64_type, value_ptr, "global_value")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_ptr, "global_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+    push_value(state, unit, RuntimeValue { value, tag })
+}
+
 /// Method names that belong to `list`. Shared with `str` for `count`/`index`,
 /// which is why those stay on the list path.
 fn is_list_method(name: &str) -> bool {

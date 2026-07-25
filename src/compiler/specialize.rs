@@ -482,6 +482,14 @@ fn transfer_instruction(
         }
         // Sets pending keyword names for the next CALL; no stack effect.
         "KW_NAMES" => {}
+        // Consumes the level and fromlist constants, leaves the module.
+        "IMPORT_NAME" => {
+            pop_stack(state);
+            pop_stack(state);
+            state.stack.push(AbstractType::Top);
+        }
+        // Leaves a member without consuming the module.
+        "IMPORT_FROM" => state.stack.push(AbstractType::Top),
         // `obj.name = value` consumes both.
         "STORE_ATTR" => {
             pop_stack(state);

@@ -9,15 +9,30 @@ fn emit_load<'ctx>(
     // A class name is a callable that constructs an instance. Like the builtins
     // below, this means classes are not first-class values -- they resolve at
     // the load site rather than becoming something you can store or pass.
-    if instruction.opname != "LOAD_FAST" && state.classes.contains_key(&name) {
-        // ...except while building a class, where a class name is a *base*, not
-        // something being called. `collect_classes` already recorded the bases,
-        // so the load only has to leave a value for the CALL to discard.
-        if matches!(unit.call_targets.last(), Some(CallTarget::BuildClass)) {
-            return push_number(state, unit, state.f64_type.const_float(0.0));
+    // An imported module used as `mymod.thing`. Nothing is pushed: the next
+    // LOAD_ATTR consumes the marker and resolves the qualified symbol, the same
+    // way builtin names resolve at their load site.
+    if instruction.opname != "LOAD_FAST" {
+        if let Some(target) = state.module_refs.get(&qualify(&unit.module, &name)) {
+            unit.call_targets
+                .push(CallTarget::ModuleRef(target.clone()));
+            return Ok(());
         }
-        unit.call_targets.push(CallTarget::Class(name));
-        return Ok(());
+    }
+
+    if instruction.opname != "LOAD_FAST" {
+        let resolved = state.resolve_symbol(&unit.module, &name);
+        if state.classes.contains_key(&resolved) {
+            // ...except while building a class, where a class name is a *base*,
+            // not something being called. `collect_classes` already recorded the
+            // bases, so the load only has to leave a value for the CALL to
+            // discard.
+            if matches!(unit.call_targets.last(), Some(CallTarget::BuildClass)) {
+                return push_number(state, unit, state.f64_type.const_float(0.0));
+            }
+            unit.call_targets.push(CallTarget::Class(resolved));
+            return Ok(());
+        }
     }
 
     if instruction.opname != "LOAD_FAST" && name == "print" {
@@ -90,9 +105,12 @@ fn emit_load<'ctx>(
         return Ok(());
     }
 
-    if instruction.opname != "LOAD_FAST" && state.function_names.contains(&name) {
-        unit.call_targets.push(CallTarget::UserFunction(name));
-        return Ok(());
+    if instruction.opname != "LOAD_FAST" {
+        let resolved = state.resolve_symbol(&unit.module, &name);
+        if state.function_names.contains(&resolved) {
+            unit.call_targets.push(CallTarget::UserFunction(resolved));
+            return Ok(());
+        }
     }
 
     if instruction.opname != "LOAD_FAST" {
@@ -425,6 +443,11 @@ fn emit_call<'ctx>(
         Some(CallTarget::BuildClass) => {
             push_number(state, unit, state.f64_type.const_float(0.0))
         }
+        // `mymod(...)` -- a module is not callable.
+        Some(CallTarget::ModuleRef(source)) => Err(error_at(
+            instruction,
+            format!("module '{source}' is not callable"),
+        )),
         Some(CallTarget::Exit) => {
             let code = if args.is_empty() {
                 state.i32_type.const_zero()
@@ -1397,6 +1420,29 @@ fn emit_load_attr<'ctx>(
 ) -> Result<(), String> {
     let name = extract_name(instruction)
         .ok_or_else(|| error_at(instruction, "unable to resolve attribute name"))?;
+
+    // `mymod.thing`: the preceding LOAD_NAME left a module marker instead of a
+    // value, so resolve the qualified symbol and bind it as if it had been
+    // named directly.
+    if let Some(CallTarget::ModuleRef(source)) = unit.call_targets.last().cloned() {
+        unit.call_targets.pop();
+        let qualified = qualify(&source, &name);
+        if state.function_names.contains(&qualified) {
+            unit.call_targets.push(CallTarget::UserFunction(qualified));
+            return Ok(());
+        }
+        if state.classes.contains_key(&qualified) {
+            unit.call_targets.push(CallTarget::Class(qualified));
+            return Ok(());
+        }
+        if let Some((value, tag)) = state.module_globals.get(&qualified).copied() {
+            return emit_load_global_slot(state, unit, value, tag);
+        }
+        return Err(error_at(
+            instruction,
+            format!("module '{source}' has no member '{name}' that pyib can resolve"),
+        ));
+    }
 
     // 3.12 sets the low oparg bit for a method-style load (`xs.count(3)` and
     // `obj.m()` push NULL|self); a plain read (`self.count`) does not. That bit

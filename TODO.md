@@ -278,20 +278,36 @@ iteration, printing).
   Inheriting from a class pyib does not know (`ABC`) contributes no members
   rather than failing, which is why an ABC subclass works once its methods are
   all concrete.
-- [ ] **Imports (`IMPORT_NAME` / `IMPORT_FROM`).** The last structural blocker
-  for compiling platformdirs, which is 58 `IMPORT_NAME` and 47 `IMPORT_FROM`
-  across seven modules. Two separable halves:
-  * *Local modules*: compile an import graph into one binary. Needs the bridge
-    to discover and extract imported `.py` files, unit names namespaced per
-    module (`mymod:f`, since `f` may exist in several), each module body emitted
-    as its own init function called in dependency order before `py_main`, and
-    module globals qualified per module. The globals work above is the
-    prerequisite — imported names are module-level names, so this was
-    unimplementable until they lived somewhere shared.
-  * *Stdlib modules*: `os`, `sys`, `pathlib`, `ctypes` have no Python source to
-    compile and need native implementations behind the same import machinery.
-    platformdirs is mostly a wrapper over these, so this is where the real
-    surface area is (see the analysis in the README of what it touches).
+- [x] **Local module imports.** The bridge walks the import graph from the
+  compiled script, extracts every local `.py` it finds, and emits their units
+  imports-first. Every symbol is keyed `module:name`, so two modules may define
+  the same function, class, or constant. Each module body becomes its own
+  `py_module_*` initialiser, and `main` runs them in that order before the
+  script's own body — so an imported name is initialised before any importer can
+  read it, and a module imported twice is still initialised once.
+  `collect_import_aliases` reads the bindings: `from m import f` maps
+  `importer:f` to `m:f`, and `import m` records a module reference that the
+  following `LOAD_ATTR` resolves. Both are compile-time only; there is no module
+  object at runtime. Working: `from m import f/Class/CONST`, `import m` with
+  `m.f`, `as` aliases, transitive imports, import-time side effects, and
+  imported names used inside functions, methods, and classes. Covered by
+  `tests/imports/`, which `tests/run_compare.py` now picks up via `*/main.py`
+  (a multi-module test is a directory whose siblings must not be compiled
+  standalone).
+
+  Two things had to be rejected rather than guessed. Importing a module that is
+  not compiled alongside the script (`import os`) names the module in the error.
+  And a name that is both imported and rebound in the same module is refused:
+  Python decides which binding is live by statement order, pyib resolves names
+  without any notion of order, so either choice is silently wrong somewhere.
+  `from m import *` is unsupported (`CALL_INTRINSIC_1`), as are relative and
+  dotted imports.
+- [ ] **Stdlib modules.** `os`, `sys`, `pathlib`, `ctypes`, `re`, `configparser`
+  have no Python source to compile, so they need native implementations behind
+  the import machinery that now exists. This is the bulk of what platformdirs
+  actually touches: `os.environ`/`os.path.join`/`os.path.expanduser`,
+  `sys.platform`, `pathlib.Path`, and `ctypes.windll` on Windows. Worth doing as
+  a builtin-module table that `IMPORT_NAME` consults before failing.
 - [ ] Longer-term: generators, star-unpacking (`UNPACK_EX`), and richer
   exceptions (messages/args, `raise ... from`, custom exception classes, more
   builtin operations wired to raise: index-out-of-range, `KeyError`, etc.).

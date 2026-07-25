@@ -57,11 +57,11 @@ def main() -> int:
         print(f"Expected compiler binary not found: {pyib_bin}", file=sys.stderr)
         return 2
 
-    tests = sorted(
-        p
-        for p in tests_dir.glob("*.py")
-        if p.name != script_path.name
-    )
+    # Single-file tests sit directly in tests/. A multi-module test is a
+    # subdirectory with a main.py; its siblings are imported, not compiled on
+    # their own, so they must not be picked up as tests themselves.
+    tests = sorted(p for p in tests_dir.glob("*.py") if p.name != script_path.name)
+    tests += sorted(tests_dir.glob("*/main.py"))
 
     if not tests:
         print("No Python test files found.")
@@ -70,18 +70,27 @@ def main() -> int:
     failures: list[str] = []
 
     for test in tests:
-        print(f"\n==> {test.name}")
+        label = (
+            test.name
+            if test.parent == tests_dir
+            else f"{test.parent.name}/{test.name}"
+        )
+        print(f"\n==> {label}")
 
-        expected = run_command([python_exe, str(test)], project_root)
+        # CPython resolves imports relative to the script's own directory, so a
+        # multi-module test has to run from there.
+        expected = run_command([python_exe, str(test)], test.parent)
 
-        compiled_bin = artifacts_dir / test.stem
+        compiled_bin = artifacts_dir / (
+            test.stem if test.parent == tests_dir else test.parent.name
+        )
         compile_result = run_command([str(pyib_bin), str(test), str(compiled_bin)], project_root)
 
         if compile_result.returncode != 0:
             failures.append(
                 "\n".join(
                     [
-                        f"[FAIL] {test.name}: compiler failed",
+                        f"[FAIL] {label}: compiler failed",
                         f"compiler exit: {compile_result.returncode}",
                         "compiler stdout:",
                         compile_result.stdout.rstrip(),
@@ -104,7 +113,7 @@ def main() -> int:
             failures.append(
                 "\n".join(
                     [
-                        f"[FAIL] {test.name}: output mismatch",
+                        f"[FAIL] {label}: output mismatch",
                         f"python exit:   {expected.returncode}",
                         f"compiled exit: {actual.returncode}",
                         "--- python stdout ---",

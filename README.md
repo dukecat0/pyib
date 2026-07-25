@@ -19,6 +19,7 @@ Python script, but in binary
 - Arithmetic: `UNARY_NEGATIVE`, `BINARY_OP` for `+ - * // % & | ^ << >>`
 - Calls: `PRECALL`, `CALL`, `CALL_FUNCTION`, `KW_NAMES`, `MAKE_FUNCTION` (with a
   defaults tuple)
+- Imports: `IMPORT_NAME`, `IMPORT_FROM` (local modules only)
 - Identity: `IS_OP`, `POP_JUMP_IF_NONE`, `POP_JUMP_IF_NOT_NONE`
 - Exceptions: `PUSH_EXC_INFO`, `CHECK_EXC_MATCH`, `POP_EXCEPT`, `RERAISE`, `RAISE_VARARGS`, `COPY`, `LOAD_ASSERTION_ERROR` (driven by the code object's exception table)
 - Strings: `BUILD_STRING`, `FORMAT_VALUE` (f-strings), `str()`, `+` concatenation, single-substitution `%s`/`{}` formatting
@@ -47,6 +48,13 @@ on the receiver's class. Instances are `TAG_OBJECT` and store their attributes
 in a dict. `super()`, `@staticmethod`/`@classmethod`, parameterised decorators,
 class-level variables, property setters, and classes as first-class values are
 rejected with a named error.
+
+Imports of modules that sit next to the compiled script work: the whole import
+graph is compiled into one binary, each module body running as an initialiser in
+dependency order. `from m import f`, `import m` with `m.f`, `as` aliases, and
+transitive imports are all resolved at compile time, so symbols are keyed
+`module:name` and two modules may reuse the same names. Standard-library and
+installed modules are not compiled, and `import os` says so.
 
 Module-level variables live in LLVM globals, so functions and methods see them;
 `global x` rebinds one. A function-local of the same name still shadows rather

@@ -46,6 +46,14 @@ macro_rules! internal_global {
 }
 
 pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Result<String, String> {
+    let known_modules: HashSet<String> =
+        units.iter().map(|unit| unit.module.clone()).collect();
+    let (aliases, module_refs) = collect_import_aliases(units, &known_modules);
+    let imported_names: HashSet<String> = aliases
+        .keys()
+        .chain(module_refs.keys())
+        .cloned()
+        .collect();
     let classes = collect_classes(units);
     let (uses_list, mut uses_dict) = scan_list_dict_usage(units);
     // Instance attributes are stored in a dict, so any class forces the dict
@@ -228,7 +236,7 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
 
     let function_names: HashSet<String> = units
         .iter()
-        .filter(|unit| unit.name != "<module>")
+        .filter(|unit| !unit.is_module_body)
         .map(|unit| unit.name.clone())
         .collect();
 
@@ -246,8 +254,10 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         if classes.contains_key(&unit.name) {
             continue;
         }
-        let function_name = if unit.name == "<module>" {
-            "py_main".to_owned()
+        // Each module body becomes its own initialiser; `main` runs them in the
+        // order the bridge emitted them, which is imports-first.
+        let function_name = if unit.is_module_body {
+            format!("py_module_{}", sanitize_ident(&unit.module))
         } else {
             format!("py_fn_{}", sanitize_ident(&unit.name))
         };
@@ -262,11 +272,18 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         functions.insert(unit.name.clone(), function);
     }
 
-    if !functions.contains_key("<module>") {
+    if !functions.contains_key(MAIN_MODULE_BODY) {
         let function = module.add_function("py_main", tagged_type.fn_type(&[], false), None);
         function.set_linkage(Linkage::Internal);
-        functions.insert("<module>".to_owned(), function);
+        functions.insert(MAIN_MODULE_BODY.to_owned(), function);
     }
+
+    // Module bodies in dependency order: imported modules first, main last.
+    let module_bodies: Vec<String> = units
+        .iter()
+        .filter(|unit| unit.is_module_body)
+        .map(|unit| unit.name.clone())
+        .collect();
 
     let function_params: HashMap<String, Vec<String>> = units
         .iter()
@@ -286,7 +303,7 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     // Module-level variables live in globals so functions can read them; see
     // `collect_module_globals`.
     let module_globals: HashMap<String, (PointerValue, PointerValue)> =
-        collect_module_globals(units, &function_names, &classes)
+        collect_module_globals(units, &function_names, &classes, &imported_names)
             .into_iter()
             .map(|name| {
                 let ident = sanitize_ident(&name);
@@ -295,6 +312,8 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
                 (name, (value, tag))
             })
             .collect();
+
+    check_import_shadowing(units, &aliases, &module_refs, &function_names, &classes)?;
 
     let function_return_tags = infer_function_return_tags(units);
     let unit_specializations = analyze_units(units, &function_names, &function_return_tags);
@@ -354,6 +373,9 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         uses_dict,
         classes,
         module_globals,
+        aliases,
+        module_refs,
+        known_modules,
         object_class_ptr,
         object_attrs_ptr,
         next_object_id_ptr,
@@ -387,17 +409,22 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         .add_function("main", state.i32_type.fn_type(&[], false), None);
     let entry = state.context.append_basic_block(main_fn, "entry");
     state.builder.position_at_end(entry);
-    let py_main = *state
-        .functions
-        .get("<module>")
-        .ok_or_else(|| "missing <module> function".to_owned())?;
     emit_string_table_init(&mut state)?;
-    state
-        .builder
-        .build_call(py_main, &[], "py_main_ret")
-        .map_err(builder_error)?;
-    if state.uses_exceptions {
-        emit_uncaught_report(&mut state, main_fn)?;
+    // Run every module body, imports before the module that imports them, so a
+    // name is initialised before any importer can read it.
+    for body in &module_bodies {
+        let initialiser = *state
+            .functions
+            .get(body)
+            .ok_or_else(|| format!("missing module body '{body}'"))?;
+        state
+            .builder
+            .build_call(initialiser, &[], "module_init")
+            .map_err(builder_error)?;
+        // A module body that raises must not let later bodies run.
+        if state.uses_exceptions {
+            emit_uncaught_report(&mut state, main_fn)?;
+        }
     }
     state
         .builder
@@ -497,7 +524,10 @@ fn emit_code_unit<'ctx>(
     for name in collect_variable_names(unit) {
         let ident = sanitize_ident(&name);
         if unit_global_names.contains(&name) {
-            if let Some((value, tag)) = state.module_globals.get(&name).copied() {
+            // Through the alias map, so `from m import LIMIT` binds the local
+            // name to *m*'s global rather than looking for one of our own.
+            let key = state.resolve_symbol(&unit.module, &name);
+            if let Some((value, tag)) = state.module_globals.get(&key).copied() {
                 local_reprs.insert(name, LocalRepr::Tagged { value, tag });
                 continue;
             }
@@ -601,6 +631,7 @@ fn emit_code_unit<'ctx>(
             object_attrs_ptr,
             next_object_id_ptr,
             object_table_capacity_ptr,
+            module: unit.module.clone(),
             known_string_locals: HashMap::new(),
             known_tag_locals: HashMap::new(),
             call_targets: Vec::new(),
@@ -678,6 +709,7 @@ fn emit_code_unit<'ctx>(
         object_attrs_ptr: state.object_attrs_ptr,
         next_object_id_ptr: state.next_object_id_ptr,
         object_table_capacity_ptr: state.object_table_capacity_ptr,
+        module: unit.module.clone(),
         known_string_locals: HashMap::new(),
         known_tag_locals: HashMap::new(),
         call_targets: Vec::new(),

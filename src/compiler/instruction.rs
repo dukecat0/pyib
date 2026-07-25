@@ -30,6 +30,14 @@ fn emit_instruction<'ctx>(
             let name = extract_name(instruction)
                 .ok_or_else(|| error_at(instruction, "unable to resolve store target"))?;
             let value_info = pop_value_info(state, unit)?;
+            // `from m import x` ends in STORE_NAME x, but the value on the stack
+            // is the placeholder IMPORT_FROM left behind. The binding is already
+            // resolved at compile time, and storing here would overwrite the
+            // exporting module's global with that placeholder.
+            let key = qualify(&unit.module, &name);
+            if state.aliases.contains_key(&key) || state.module_refs.contains_key(&key) {
+                return Ok(());
+            }
             emit_store_local(state, unit, instruction, &name, value_info)
         }
         "UNARY_NEGATIVE" => {
@@ -73,6 +81,26 @@ fn emit_instruction<'ctx>(
         "CONTAINS_OP" => emit_contains_op(state, unit, instruction),
         "IS_OP" => emit_is_op(state, unit, instruction),
         "STORE_ATTR" => emit_store_attr(state, unit, instruction),
+        // Imports are resolved at compile time by `collect_import_aliases`;
+        // these only have to keep the value stack balanced. IMPORT_NAME
+        // consumes the level and fromlist constants and leaves the module,
+        // IMPORT_FROM leaves a member without consuming the module.
+        "IMPORT_NAME" => {
+            let source = extract_name(instruction).unwrap_or_default();
+            if !state.known_modules.contains(&source) {
+                return Err(error_at(
+                    instruction,
+                    format!(
+                        "cannot import '{source}': only modules compiled alongside this script \
+                         are supported, not installed or standard-library modules"
+                    ),
+                ));
+            }
+            let _fromlist = pop_value(state, unit)?;
+            let _level = pop_value(state, unit)?;
+            push_number(state, unit, state.f64_type.const_float(0.0))
+        }
+        "IMPORT_FROM" => push_number(state, unit, state.f64_type.const_float(0.0)),
         // The class object itself is never materialised: `collect_classes` has
         // already read everything needed off the bytecode. Push a marker so the
         // matching CALL knows to discard its arguments.

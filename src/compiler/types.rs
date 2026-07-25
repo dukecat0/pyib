@@ -16,6 +16,8 @@ const TAG_NONE: u64 = 10;
 /// A class instance. Payload is an object id indexing `pyib_object_class` (the
 /// instance's class) and `pyib_object_attrs` (a dict id holding its attributes).
 const TAG_OBJECT: u64 = 11;
+/// Unit name of the compiled script's own module body.
+const MAIN_MODULE_BODY: &str = "__main__:<module>";
 const INITIAL_OBJECT_TABLE_CAPACITY: u64 = 256;
 
 /// A class found in the bytecode. Classes are resolved entirely at compile time:
@@ -49,6 +51,12 @@ pub struct CodeUnit {
     /// `co_qualname`: `f`, `Greeter.hello`, `outer.<locals>.inner`. Unique
     /// within a module, unlike `co_name`.
     pub name: String,
+    /// The module this unit came from: `__main__` for the compiled script,
+    /// otherwise the imported module's name.
+    pub module: String,
+    /// Whether this unit is a module body (its `<module>` code object) rather
+    /// than a function, method, or class body.
+    pub is_module_body: bool,
     /// `co_name`. Only used where the bare method name matters.
     // `allow`, not removal: rustc 1.95's dead-code lint ICEs ("slice index
     // starts at N but ends at M") when it reports an unused field in an
@@ -137,6 +145,12 @@ struct CompilerState<'ctx> {
     /// Module-level variables, as `(value, tag)` global pointers. Shared by the
     /// module body and every function that reads them.
     module_globals: HashMap<String, (PointerValue<'ctx>, PointerValue<'ctx>)>,
+    /// `from m import f` bindings: `importer:f` -> `m:f`.
+    aliases: HashMap<String, String>,
+    /// `import m` bindings: `importer:m` -> the module name `m`.
+    module_refs: HashMap<String, String>,
+    /// Every module compiled into this binary.
+    known_modules: HashSet<String>,
     /// Class id per object id.
     object_class_ptr: PointerValue<'ctx>,
     /// Attribute dict id per object id.
@@ -184,6 +198,9 @@ struct UnitState<'ctx> {
     known_string_locals: HashMap<String, usize>,
     known_tag_locals: HashMap<String, u64>,
     call_targets: Vec<CallTarget>,
+    /// The module this unit belongs to. Bare names in the bytecode resolve
+    /// against it, since every symbol is keyed `module:name`.
+    module: String,
     /// Names set by `KW_NAMES`, naming the trailing arguments of the next
     /// `CALL`. Taken (and cleared) when that `CALL` is lowered.
     pending_kw_names: Option<Vec<String>>,
@@ -206,6 +223,23 @@ struct UnitState<'ctx> {
 }
 
 impl<'ctx> CompilerState<'ctx> {
+    /// The key a bare name refers to inside `module`.
+    ///
+    /// A definition in the module itself wins over an import of the same name,
+    /// matching the common case where a `def` follows the import and rebinds it.
+    /// pyib resolves names without tracking statement order, so the reverse
+    /// ordering -- importing over an earlier local definition -- is not modelled.
+    fn resolve_symbol(&self, module: &str, name: &str) -> String {
+        let key = qualify(module, name);
+        if self.function_names.contains(&key)
+            || self.classes.contains_key(&key)
+            || self.module_globals.contains_key(&key)
+        {
+            return key;
+        }
+        self.aliases.get(&key).cloned().unwrap_or(key)
+    }
+
     fn uses_objects(&self) -> bool {
         !self.classes.is_empty()
     }
@@ -354,5 +388,8 @@ enum CallTarget {
     Method(String),
     /// The `LOAD_BUILD_CLASS` call itself, which is discarded.
     BuildClass,
+    /// An imported module named in `mymod.thing`; the following `LOAD_ATTR`
+    /// resolves the qualified symbol.
+    ModuleRef(String),
     UserFunction(String),
 }

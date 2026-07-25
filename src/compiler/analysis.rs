@@ -152,13 +152,13 @@ fn none_value<'ctx>(state: &CompilerState<'ctx>) -> RuntimeValue<'ctx> {
 fn infer_function_return_tags(units: &[CodeUnit]) -> HashMap<String, Option<u64>> {
     let mut tags = units
         .iter()
-        .filter(|unit| unit.name != "<module>")
+        .filter(|unit| !unit.is_module_body)
         .map(|unit| (unit.name.clone(), None))
         .collect::<HashMap<_, _>>();
 
     loop {
         let mut changed = false;
-        for unit in units.iter().filter(|unit| unit.name != "<module>") {
+        for unit in units.iter().filter(|unit| !unit.is_module_body) {
             let tag = infer_unit_return_tag(unit, &tags);
             if tags.get(&unit.name).copied() != Some(tag) {
                 tags.insert(unit.name.clone(), tag);
@@ -444,6 +444,7 @@ fn infer_unit_return_tag(
                         None
                     }
                     Some(CallTarget::BuildClass) => Some(TAG_NUMBER),
+                    Some(CallTarget::ModuleRef(_)) => None,
                     Some(CallTarget::StringMethod(name)) => {
                         // Pops the receiver the LOAD_ATTR pushed back.
                         let _ = stack.pop();
@@ -530,6 +531,7 @@ fn collect_module_globals(
     units: &[CodeUnit],
     function_names: &HashSet<String>,
     classes: &HashMap<String, ClassInfo>,
+    imported: &HashSet<String>,
 ) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for unit in units {
@@ -538,7 +540,7 @@ fn collect_module_globals(
             // `global x` binds the same variable with STORE_GLOBAL, and may be
             // the only place it is ever assigned.
             let binds = match instruction.opname.as_str() {
-                "STORE_NAME" => unit.name == "<module>",
+                "STORE_NAME" => unit.is_module_body,
                 "STORE_GLOBAL" => true,
                 _ => false,
             };
@@ -548,10 +550,15 @@ fn collect_module_globals(
             let Some(name) = extract_name(instruction) else {
                 continue;
             };
-            if function_names.contains(&name) || classes.contains_key(&name) {
+            let key = qualify(&unit.module, &name);
+            // An import binds with STORE_NAME too, but the name lives in the
+            // exporting module; giving the importer its own global would shadow
+            // the real one with an uninitialised copy.
+            if function_names.contains(&key) || classes.contains_key(&key) || imported.contains(&key)
+            {
                 continue;
             }
-            names.insert(name);
+            names.insert(key);
         }
     }
     names
@@ -561,7 +568,7 @@ fn collect_module_globals(
 /// locals. CPython has already made the decision: inside a function a global
 /// read is `LOAD_GLOBAL` and a local is `LOAD_FAST`, so the opcode is exact.
 fn collect_unit_global_names(unit: &CodeUnit) -> BTreeSet<String> {
-    let module_level = unit.name == "<module>";
+    let module_level = unit.is_module_body;
     let mut names = BTreeSet::new();
     for instruction in &unit.instructions {
         let is_global_access = match instruction.opname.as_str() {
@@ -622,11 +629,150 @@ fn collect_fast_index_names(unit: &CodeUnit) -> BTreeMap<usize, String> {
         .collect()
 }
 
+/// A symbol's key: every function, class, and module global is stored under
+/// `module:name` so two modules can define the same name.
+fn qualify(module: &str, name: &str) -> String {
+    format!("{module}:{name}")
+}
+
+/// Split a qualified unit name into `(module, scope)`. Unit names are
+/// `<module>:<qualname>`, e.g. `mymod:Greeter.hello`.
+fn split_unit_name(name: &str) -> (&str, &str) {
+    match name.split_once(':') {
+        Some(parts) => parts,
+        None => ("__main__", name),
+    }
+}
+
 /// `co_name` out of a code object's repr, e.g. `<code object f at 0x...>` -> `f`.
 /// The bridge stringifies code objects that way (`normalize` in
 /// `python_bridge.rs`), and units are keyed by `co_name`.
 fn code_object_name(repr: &str) -> Option<&str> {
     repr.strip_prefix("<code object ")?.split(' ').next()
+}
+
+/// Import bindings, read off each module body.
+///
+/// Returns `(aliases, module_refs)`: `from m import f` binds `importer:f` to
+/// `m:f`, while `import m` binds `importer:m` to the module `m` so a later
+/// `m.f` can be resolved. Both are compile-time only -- no module object exists
+/// at runtime -- which is why an import of something pyib cannot see (a stdlib
+/// module) leaves no binding and fails at the use site instead.
+fn collect_import_aliases(
+    units: &[CodeUnit],
+    known_modules: &HashSet<String>,
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    let mut aliases = HashMap::new();
+    let mut module_refs = HashMap::new();
+
+    for unit in units {
+        let significant: Vec<&PyInstruction> = unit
+            .instructions
+            .iter()
+            .filter(|i| !matches!(i.opname.as_str(), "CACHE" | "NOP" | "EXTENDED_ARG"))
+            .collect();
+        let mut imported: Option<String> = None;
+        for (index, instruction) in significant.iter().enumerate() {
+            match instruction.opname.as_str() {
+                "IMPORT_NAME" => {
+                    let source = extract_name(instruction).unwrap_or_default();
+                    imported = known_modules.contains(&source).then_some(source);
+                    // `import m` binds the module itself, so a STORE_NAME
+                    // directly after belongs to the module, not to a member.
+                    if let (Some(source), Some(next)) = (&imported, significant.get(index + 1)) {
+                        if next.opname == "STORE_NAME" {
+                            if let Some(local) = extract_name(next) {
+                                module_refs
+                                    .insert(qualify(&unit.module, &local), source.clone());
+                            }
+                        }
+                    }
+                }
+                "IMPORT_FROM" => {
+                    let (Some(source), Some(member)) = (&imported, extract_name(instruction))
+                    else {
+                        continue;
+                    };
+                    // The binding name comes from the STORE_NAME that follows,
+                    // which is what `as` changes.
+                    let Some(local) = significant
+                        .get(index + 1)
+                        .filter(|next| next.opname == "STORE_NAME")
+                        .and_then(|next| extract_name(next))
+                    else {
+                        continue;
+                    };
+                    aliases.insert(qualify(&unit.module, &local), qualify(source, &member));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    (aliases, module_refs)
+}
+
+/// Reject a name that is both imported and bound again in the same module.
+///
+/// Python rebinds such a name at runtime, so which binding is live depends on
+/// where you are in the module body. pyib resolves names statically and has no
+/// notion of that ordering, so either choice would be wrong somewhere. Failing
+/// is the only answer that is never silently wrong.
+fn check_import_shadowing(
+    units: &[CodeUnit],
+    aliases: &HashMap<String, String>,
+    module_refs: &HashMap<String, String>,
+    function_names: &HashSet<String>,
+    classes: &HashMap<String, ClassInfo>,
+) -> Result<(), String> {
+    let imported = |key: &str| aliases.contains_key(key) || module_refs.contains_key(key);
+
+    for unit in units {
+        if !unit.is_module_body {
+            continue;
+        }
+        let significant: Vec<&PyInstruction> = unit
+            .instructions
+            .iter()
+            .filter(|i| !matches!(i.opname.as_str(), "CACHE" | "NOP" | "EXTENDED_ARG"))
+            .collect();
+        for (index, instruction) in significant.iter().enumerate() {
+            if instruction.opname != "STORE_NAME" {
+                continue;
+            }
+            let Some(name) = extract_name(instruction) else {
+                continue;
+            };
+            let key = qualify(&unit.module, &name);
+            if !imported(&key) {
+                continue;
+            }
+            // The import's own binding is the STORE_NAME right after it.
+            let is_the_import = significant
+                .get(index.wrapping_sub(1))
+                .is_some_and(|prev| matches!(prev.opname.as_str(), "IMPORT_FROM" | "IMPORT_NAME"));
+            if is_the_import {
+                continue;
+            }
+            let kind = if function_names.contains(&key) {
+                "a function"
+            } else if classes.contains_key(&key) {
+                "a class"
+            } else {
+                "a variable"
+            };
+            return Err(error_at(
+                instruction,
+                format!(
+                    "'{name}' is imported and also defined as {kind} in module \
+                     '{}'; pyib resolves names without statement order, so it cannot \
+                     tell which binding is live",
+                    unit.module
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Classes defined in the program, by name.
@@ -661,15 +807,20 @@ fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> {
                 JsonValue::String(text) if !text.starts_with("<code object ") => Some(text.clone()),
                 _ => None,
             });
-            let Some(name) = name else { continue };
+            // Classes are keyed by module, matching the class body's unit name.
+            let Some(name) = name.map(|text| qualify(&unit.module, &text)) else {
+                continue;
+            };
             if classes.contains_key(&name) {
                 continue;
             }
-            // Bases are pushed after the name constant.
+            // Bases are pushed after the name constant. A base named in another
+            // module is resolved later, once import aliases are known.
             let bases: Vec<String> = tail
                 .iter()
                 .filter(|later| matches!(later.opname.as_str(), "LOAD_NAME" | "LOAD_GLOBAL"))
                 .filter_map(|later| extract_name(later))
+                .map(|base| qualify(&unit.module, &base))
                 .collect();
             let next_index = classes.len() as u64;
             classes.insert(
@@ -777,12 +928,13 @@ fn collect_function_defaults(units: &[CodeUnit]) -> HashMap<String, Vec<JsonValu
     // nested function is `outer.<locals>.inner`, and a top-level function is
     // just its name.
     let resolve = |enclosing: &str, simple: &str| -> Option<String> {
-        let candidates = if enclosing == "<module>" {
-            vec![simple.to_owned()]
+        let (module, scope) = split_unit_name(enclosing);
+        let candidates = if scope == "<module>" {
+            vec![format!("{module}:{simple}")]
         } else {
             vec![
-                format!("{enclosing}.{simple}"),
-                format!("{enclosing}.<locals>.{simple}"),
+                format!("{module}:{scope}.{simple}"),
+                format!("{module}:{scope}.<locals>.{simple}"),
             ]
         };
         candidates
@@ -1274,6 +1426,8 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "STORE_ATTR"
             | "LOAD_BUILD_CLASS"
             | "STORE_GLOBAL"
+            | "IMPORT_NAME"
+            | "IMPORT_FROM"
             | "CALL"
             | "CALL_FUNCTION"
             | "CALL_METHOD"

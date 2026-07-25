@@ -29,6 +29,10 @@ struct ExtractedCodeUnit {
     name: String,
     #[serde(default)]
     simple_name: String,
+    #[serde(default)]
+    module: String,
+    #[serde(default)]
+    is_module_body: bool,
     arg_count: usize,
     varnames: Vec<String>,
     instructions: Vec<PyInstruction>,
@@ -37,6 +41,7 @@ struct ExtractedCodeUnit {
 }
 
 const EXTRACT_SCRIPT: &str = r#"
+import ast
 import dis
 import json
 import pathlib
@@ -50,10 +55,6 @@ def normalize(value):
         return [normalize(item) for item in value]
     return repr(value)
 
-
-path = pathlib.Path(sys.argv[1])
-source = path.read_text(encoding='utf-8')
-code = compile(source, str(path), 'exec')
 
 def convert_instruction(instruction):
     return {
@@ -82,13 +83,16 @@ def exception_table(code_obj):
     ]
 
 
-def convert_code(code_obj):
+def convert_code(code_obj, module):
+    qualname = getattr(code_obj, "co_qualname", code_obj.co_name)
     units = [
         {
-            # Qualified, so two classes' `__init__` methods stay distinct.
-            # Falls back to co_name on interpreters without co_qualname.
-            "name": getattr(code_obj, "co_qualname", code_obj.co_name),
+            # Qualified by module *and* by enclosing scope, so neither two
+            # modules' `greet` nor two classes' `__init__` can collide.
+            "name": module + ":" + qualname,
+            "module": module,
             "simple_name": code_obj.co_name,
+            "is_module_body": qualname == "<module>",
             "arg_count": code_obj.co_argcount,
             "varnames": list(code_obj.co_varnames),
             "instructions": [convert_instruction(i) for i in dis.get_instructions(code_obj)],
@@ -98,14 +102,52 @@ def convert_code(code_obj):
 
     for const in code_obj.co_consts:
         if hasattr(const, "co_code"):
-            units.extend(convert_code(const))
+            units.extend(convert_code(const, module))
 
     return units
 
 
-units = convert_code(code)
-if units and units[0]["name"] == "<module>":
-    pass
+def local_imports(tree):
+    """Module names imported by `tree`, in source order.
+
+    Only plain `import x` and `from x import ...` are reported; relative
+    imports and dotted names are left for the compiler to reject, so that an
+    unsupported form fails loudly rather than being silently skipped here.
+    """
+    names = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.extend(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                names.append(node.module)
+    return names
+
+
+path = pathlib.Path(sys.argv[1]).resolve()
+root = path.parent
+main_module = "__main__"
+
+# Walk the import graph depth-first, emitting a module's units only after
+# everything it imports, so `main` can run the initialisers in list order.
+units = []
+done = set()
+
+
+def load(module, file_path):
+    if module in done:
+        return
+    done.add(module)
+    source = file_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, str(file_path))
+    for name in local_imports(tree):
+        candidate = root / (name.replace(".", "/") + ".py")
+        if candidate.is_file():
+            load(name, candidate)
+    units.extend(convert_code(compile(source, str(file_path), "exec"), module))
+
+
+load(main_module, path)
 print(json.dumps(units, separators=(",", ":")))
 "#;
 
@@ -142,6 +184,8 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
             .map(|unit| CodeUnit {
                 name: unit.name,
                 simple_name: unit.simple_name,
+                module: unit.module,
+                is_module_body: unit.is_module_body,
                 arg_count: unit.arg_count,
                 varnames: unit.varnames,
                 instructions: unit.instructions,
