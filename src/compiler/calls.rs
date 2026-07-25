@@ -6,6 +6,14 @@ fn emit_load<'ctx>(
     let name = extract_name(instruction)
         .ok_or_else(|| error_at(instruction, "unable to resolve symbol name"))?;
 
+    // A class name is a callable that constructs an instance. Like the builtins
+    // below, this means classes are not first-class values -- they resolve at
+    // the load site rather than becoming something you can store or pass.
+    if instruction.opname != "LOAD_FAST" && state.classes.contains_key(&name) {
+        unit.call_targets.push(CallTarget::Class(name));
+        return Ok(());
+    }
+
     if instruction.opname != "LOAD_FAST" && name == "print" {
         unit.call_targets.push(CallTarget::Print);
         return Ok(());
@@ -209,11 +217,17 @@ fn emit_call<'ctx>(
     // builtin arms below reject it rather than silently dropping the names.
     let kw_names = unit.pending_kw_names.take();
     if let Some(names) = &kw_names {
-        if !matches!(unit.call_targets.last(), Some(CallTarget::UserFunction(_))) {
+        if !matches!(
+            unit.call_targets.last(),
+            Some(CallTarget::UserFunction(_))
+                | Some(CallTarget::Method(_))
+                | Some(CallTarget::Class(_))
+        ) {
             return Err(error_at(
                 instruction,
                 format!(
-                    "keyword arguments ({}) are only supported for user-defined functions",
+                    "keyword arguments ({}) are only supported for user-defined functions, \
+                     methods, and constructors",
                     names.join(", ")
                 ),
             ));
@@ -392,6 +406,18 @@ fn emit_call<'ctx>(
         }
         Some(CallTarget::StringMethod(name)) => {
             emit_string_method(state, unit, instruction, &name, args)
+        }
+        Some(CallTarget::Class(name)) => {
+            emit_instantiate(state, unit, instruction, &name, &args, kw_names.as_deref())
+        }
+        Some(CallTarget::Method(name)) => {
+            emit_method_call(state, unit, instruction, &name, &args, kw_names.as_deref())
+        }
+        // `LOAD_BUILD_CLASS(body, name)`: the class was resolved at compile
+        // time, so drop the arguments and leave a placeholder for the
+        // STORE_NAME that follows.
+        Some(CallTarget::BuildClass) => {
+            push_number(state, unit, state.f64_type.const_float(0.0))
         }
         Some(CallTarget::Exit) => {
             let code = if args.is_empty() {
@@ -1375,6 +1401,45 @@ fn emit_load_attr<'ctx>(
             .push(CallTarget::ListMethod(name.to_owned()));
         return push_value(state, unit, receiver);
     }
+    // Instance attribute or method. 3.12 sets the low oparg bit for
+    // method-style loads (`g.hello()` pushes NULL|self), which distinguishes
+    // `self.name` from `self.hello` without guessing from the name.
+    if state.uses_objects() {
+        let is_method_load = instruction.arg.is_some_and(|arg| arg & 1 == 1);
+        let defines_method = state
+            .classes
+            .values()
+            .any(|info| info.methods.contains_key(&name));
+        if is_method_load && defines_method {
+            let receiver = pop_value(state, unit)?;
+            unit.call_targets.push(CallTarget::Method(name.to_owned()));
+            return push_value(state, unit, receiver);
+        }
+        // A data attribute. The receiver's tag is usually *not* known here --
+        // `self` is a parameter, so it arrives tagged only at runtime -- which
+        // is why this cannot require TAG_OBJECT. Names that belong to list or
+        // string methods are left to those paths below; everything else is
+        // treated as an instance attribute.
+        if let Some(class_name) = state
+            .classes
+            .iter()
+            .find(|(_, info)| info.unsupported.contains(&name))
+            .map(|(class_name, _)| class_name.clone())
+        {
+            return Err(error_at(
+                instruction,
+                format!(
+                    "'{class_name}.{name}' is a decorated definition or class variable, \
+                     which is not supported (only plain methods and instance attributes are)"
+                ),
+            ));
+        }
+        if !is_string_method(&name) && !is_list_method(&name) && name != "format" {
+            let receiver = pop_value(state, unit)?;
+            return emit_object_load_attr(state, unit, &name, receiver);
+        }
+    }
+
     if is_string_method(&name) {
         let receiver = pop_value(state, unit)?;
         unit.call_targets

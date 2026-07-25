@@ -13,6 +13,25 @@ const TAG_EXC_CLASS: u64 = 9;
 /// number 0 so it prints as `None`, tests falsy, and only compares equal to
 /// itself.
 const TAG_NONE: u64 = 10;
+/// A class instance. Payload is an object id indexing `pyib_object_class` (the
+/// instance's class) and `pyib_object_attrs` (a dict id holding its attributes).
+const TAG_OBJECT: u64 = 11;
+const INITIAL_OBJECT_TABLE_CAPACITY: u64 = 256;
+
+/// A class found in the bytecode. Classes are resolved entirely at compile time:
+/// `LOAD_BUILD_CLASS` is not executed, its body is scanned instead.
+#[derive(Clone, Debug, Default)]
+struct ClassInfo {
+    /// Runtime class id, stored per instance so method calls can dispatch.
+    index: u64,
+    /// Method name -> the qualname of the code unit implementing it.
+    methods: HashMap<String, String>,
+    /// Names the class body binds that are not plain methods: decorated
+    /// definitions (`@property`, `@staticmethod`) and class-level variables.
+    /// Accessing one must be a compile error -- treating it as an instance
+    /// attribute would miss the attribute dict and read garbage.
+    unsupported: HashSet<String>,
+}
 const INITIAL_LIST_TABLE_CAPACITY: u64 = 256;
 const INITIAL_DICT_TABLE_CAPACITY: u64 = 256;
 const INITIAL_STRING_TABLE_CAPACITY: u64 = 256;
@@ -21,7 +40,16 @@ const INITIAL_DICT_CAPACITY: u64 = 8;
 
 #[derive(Clone, Debug)]
 pub struct CodeUnit {
+    /// `co_qualname`: `f`, `Greeter.hello`, `outer.<locals>.inner`. Unique
+    /// within a module, unlike `co_name`.
     pub name: String,
+    /// `co_name`. Only used where the bare method name matters.
+    // `allow`, not removal: rustc 1.95's dead-code lint ICEs ("slice index
+    // starts at N but ends at M") when it reports an unused field in an
+    // `include!`d file, because the span it computes crosses the file boundary.
+    // See the "convert include! files to real modules" item in TODO.md.
+    #[allow(dead_code)]
+    pub simple_name: String,
     pub arg_count: usize,
     pub varnames: Vec<String>,
     pub instructions: Vec<PyInstruction>,
@@ -98,6 +126,14 @@ struct CompilerState<'ctx> {
     string_values: Vec<String>,
     uses_list: bool,
     uses_dict: bool,
+    /// Classes by name, with their runtime ids and method tables.
+    classes: HashMap<String, ClassInfo>,
+    /// Class id per object id.
+    object_class_ptr: PointerValue<'ctx>,
+    /// Attribute dict id per object id.
+    object_attrs_ptr: PointerValue<'ctx>,
+    next_object_id_ptr: PointerValue<'ctx>,
+    object_table_capacity_ptr: PointerValue<'ctx>,
     uses_exceptions: bool,
     exc_type_ptr: PointerValue<'ctx>,
     exc_current_ptr: PointerValue<'ctx>,
@@ -132,6 +168,10 @@ struct UnitState<'ctx> {
     dict_capacities_ptr: PointerValue<'ctx>,
     next_dict_id_ptr: PointerValue<'ctx>,
     dict_table_capacity_ptr: PointerValue<'ctx>,
+    object_class_ptr: PointerValue<'ctx>,
+    object_attrs_ptr: PointerValue<'ctx>,
+    next_object_id_ptr: PointerValue<'ctx>,
+    object_table_capacity_ptr: PointerValue<'ctx>,
     known_string_locals: HashMap<String, usize>,
     known_tag_locals: HashMap<String, u64>,
     call_targets: Vec<CallTarget>,
@@ -154,6 +194,12 @@ struct UnitState<'ctx> {
     exc_table: Vec<ExceptionEntry>,
     exc_landing_pads: HashMap<usize, BasicBlock<'ctx>>,
     exc_handler_info: HashMap<usize, (usize, bool)>,
+}
+
+impl<'ctx> CompilerState<'ctx> {
+    fn uses_objects(&self) -> bool {
+        !self.classes.is_empty()
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -214,5 +260,12 @@ enum CallTarget {
     Reversed,
     ListMethod(String),
     StringMethod(String),
+    /// Calling a class name constructs an instance.
+    Class(String),
+    /// `obj.m(...)` on an instance; resolved to a concrete function by the
+    /// receiver's class id at runtime.
+    Method(String),
+    /// The `LOAD_BUILD_CLASS` call itself, which is discarded.
+    BuildClass,
     UserFunction(String),
 }

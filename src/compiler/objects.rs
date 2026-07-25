@@ -1,0 +1,455 @@
+// Class instances.
+//
+// An instance is `TAG_OBJECT` whose payload is an object id indexing two
+// module-global tables:
+//   * `pyib_object_class` - i32*, the instance's class id
+//   * `pyib_object_attrs` - i32*, a dict id holding the instance's attributes
+//
+// Attributes reuse the dict machinery wholesale: keys are `TAG_STRING`, and dict
+// lookup already compares string keys by content, so `self.name = x` is a dict
+// store keyed by the interned "name". That is why any program defining a class
+// forces `uses_dict`.
+//
+// Classes themselves are compile-time only. `LOAD_BUILD_CLASS` is never
+// executed; `collect_classes` scans for it and reads the method table off the
+// class body. A class name resolves to `CallTarget::Class` the same way `print`
+// resolves to `CallTarget::Print`, so classes are not first-class values -- they
+// cannot be stored in a variable, passed to a function, or subclassed yet.
+
+/// Method names that belong to `list`. Shared with `str` for `count`/`index`,
+/// which is why those stay on the list path.
+fn is_list_method(name: &str) -> bool {
+    matches!(
+        name,
+        "append"
+            | "pop"
+            | "count"
+            | "index"
+            | "sort"
+            | "reverse"
+            | "insert"
+            | "remove"
+            | "clear"
+            | "extend"
+    )
+}
+
+/// Reserve an object id and give it an empty attribute dict.
+fn allocate_object<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    class_index: u64,
+) -> Result<IntValue<'ctx>, String> {
+    let id = state
+        .builder
+        .build_load(state.i32_type, unit.next_object_id_ptr, "object_id")
+        .map_err(builder_error)?
+        .into_int_value();
+    let next = state
+        .builder
+        .build_int_add(id, state.i32_type.const_int(1, false), "next_object_id")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(unit.next_object_id_ptr, next)
+        .map_err(builder_error)?;
+    emit_grow_id_table(
+        state,
+        id,
+        unit.object_table_capacity_ptr,
+        &[],
+        &[unit.object_class_ptr, unit.object_attrs_ptr],
+        INITIAL_OBJECT_TABLE_CAPACITY,
+        "object",
+    )?;
+
+    let class_slot = emit_object_i32_slot(state, unit.object_class_ptr, id, "object_class_slot")?;
+    state
+        .builder
+        .build_store(class_slot, state.i32_type.const_int(class_index, false))
+        .map_err(builder_error)?;
+
+    let attrs_id = allocate_dict(state, unit)?;
+    let attrs_slot = emit_object_i32_slot(state, unit.object_attrs_ptr, id, "object_attrs_slot")?;
+    state
+        .builder
+        .build_store(attrs_slot, attrs_id)
+        .map_err(builder_error)?;
+    Ok(id)
+}
+
+fn emit_object_i32_slot<'ctx>(
+    state: &CompilerState<'ctx>,
+    base: PointerValue<'ctx>,
+    id: IntValue<'ctx>,
+    name: &str,
+) -> Result<PointerValue<'ctx>, String> {
+    emit_id_table_slot(state, base, state.i32_type.into(), id, name)
+}
+
+/// The attribute dict of `object`, as a `TAG_DICT` value.
+fn emit_object_attrs<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    object: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = float_to_i32(state, object.value, "attrs_object_id")?;
+    let slot = emit_object_i32_slot(state, unit.object_attrs_ptr, id, "attrs_slot")?;
+    let dict_id = state
+        .builder
+        .build_load(state.i32_type, slot, "attrs_dict_id")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(dict_id, state.f64_type, "attrs_dict_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_DICT),
+    })
+}
+
+/// The class id stored in `object`.
+fn emit_object_class<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    object: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let id = float_to_i32(state, object.value, "class_object_id")?;
+    let slot = emit_object_i32_slot(state, unit.object_class_ptr, id, "class_slot")?;
+    Ok(state
+        .builder
+        .build_load(state.i32_type, slot, "object_class_id")
+        .map_err(builder_error)?
+        .into_int_value())
+}
+
+/// A string constant as a `TAG_STRING` value, for use as an attribute key.
+fn emit_attr_key<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    name: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = string_id(state, name)?;
+    runtime_string_value(state, id)
+}
+
+/// `Cls(args...)`: allocate the instance, then run `__init__` if the class has
+/// one. Python returns the instance, not `__init__`'s value.
+fn emit_instantiate<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    class_name: &str,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+) -> Result<(), String> {
+    let info = state
+        .classes
+        .get(class_name)
+        .cloned()
+        .ok_or_else(|| error_at(instruction, format!("class '{class_name}' is undefined")))?;
+    let id = allocate_object(state, unit, info.index)?;
+    let object = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(id, state.f64_type, "object_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_OBJECT),
+    };
+
+    match info.methods.get("__init__") {
+        Some(qualname) => {
+            let mut call_args = vec![StackValueInfo {
+                runtime: object,
+                known_string_id: None,
+                known_tag: Some(TAG_OBJECT),
+            }];
+            call_args.extend_from_slice(args);
+            let qualname = qualname.clone();
+            emit_direct_call(state, instruction, &qualname, &call_args, kw_names)?;
+            emit_propagation_check(state, unit, instruction)?;
+        }
+        None if !args.is_empty() => {
+            return Err(error_at(
+                instruction,
+                format!(
+                    "class '{class_name}' takes no constructor arguments (it defines no __init__)"
+                ),
+            ));
+        }
+        None => {}
+    }
+
+    push_value_info(
+        state,
+        unit,
+        StackValueInfo {
+            runtime: object,
+            known_string_id: None,
+            known_tag: Some(TAG_OBJECT),
+        },
+    )
+}
+
+/// Call a known function unit by qualname, binding arguments the same way a
+/// normal call does. Returns the `{payload, tag}` pair.
+fn emit_direct_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    qualname: &str,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let callee = *state
+        .functions
+        .get(qualname)
+        .ok_or_else(|| error_at(instruction, format!("function '{qualname}' is undefined")))?;
+    let bound = bind_call_arguments(state, instruction, qualname, args, kw_names)?;
+    let mut call_args = Vec::with_capacity(bound.len() * 2);
+    for arg in &bound {
+        call_args.push(arg.value.into());
+        call_args.push(arg.tag.into());
+    }
+    let ret = state
+        .builder
+        .build_call(callee, &call_args, "method_call")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "function returned void"))?
+        .into_struct_value();
+    Ok(RuntimeValue {
+        value: state
+            .builder
+            .build_extract_value(ret, 0, "method_value")
+            .map_err(builder_error)?
+            .into_float_value(),
+        tag: state
+            .builder
+            .build_extract_value(ret, 1, "method_tag")
+            .map_err(builder_error)?
+            .into_int_value(),
+    })
+}
+
+/// `obj.name` where `obj` is an instance: a lookup in its attribute dict.
+fn emit_object_load_attr<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    name: &str,
+    object: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let attrs = emit_object_attrs(state, unit, object)?;
+    let key = emit_attr_key(state, name)?;
+
+    // A miss must not fall through to `emit_dict_load_key`, which indexes with
+    // whatever `emit_dict_find_index` returned and would read past the end of
+    // the attribute arrays. CPython raises AttributeError; there is no
+    // exception to raise from here, so exit non-zero.
+    let dict_id = float_to_i32(state, attrs.value, "attr_dict_id")?;
+    let len = emit_dict_length(state, unit, attrs)?;
+    let index = emit_dict_find_index(state, unit, dict_id, len, key)?;
+    // `emit_dict_find_index` signals a miss with `u32::MAX`. The comparison must
+    // be *unsigned*: as a signed i32 that sentinel is -1, which compares less
+    // than the length and would index one slot before the array.
+    let found = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::ULT, index, len, "attr_found")
+        .map_err(builder_error)?;
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while loading an attribute".to_owned())?;
+    let found_bb = state.context.append_basic_block(function, "attr_found");
+    let missing_bb = state.context.append_basic_block(function, "attr_missing");
+    state
+        .builder
+        .build_conditional_branch(found, found_bb, missing_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(missing_bb);
+    state
+        .builder
+        .build_call(
+            state.exit_fn,
+            &[state.i32_type.const_int(1, false).into()],
+            "attr_missing_exit",
+        )
+        .map_err(builder_error)?;
+    state.builder.build_unreachable().map_err(builder_error)?;
+
+    state.builder.position_at_end(found_bb);
+    let value_ptr = emit_dict_value_ptr(state, unit, dict_id, index)?;
+    let tag_ptr = emit_dict_value_tag_ptr(state, unit, dict_id, index)?;
+    let value = RuntimeValue {
+        value: state
+            .builder
+            .build_load(state.f64_type, value_ptr, "attr_value")
+            .map_err(builder_error)?
+            .into_float_value(),
+        tag: state
+            .builder
+            .build_load(state.i32_type, tag_ptr, "attr_tag")
+            .map_err(builder_error)?
+            .into_int_value(),
+    };
+    push_value(state, unit, value)
+}
+
+/// `obj.name = value`. Stack order is [value, obj] with the object on top.
+fn emit_store_attr<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let name = extract_name(instruction)
+        .ok_or_else(|| error_at(instruction, "unable to resolve attribute name"))?;
+    let object = pop_value_info(state, unit)?;
+    let value = pop_value(state, unit)?;
+    if !state.uses_objects() {
+        return Err(error_at(
+            instruction,
+            "attribute assignment requires a class instance",
+        ));
+    }
+    if let Some(tag) = object
+        .known_tag
+        .or_else(|| object.runtime.tag.get_zero_extended_constant())
+    {
+        if tag != TAG_OBJECT {
+            return Err(error_at(
+                instruction,
+                format!("cannot set attribute '{name}' on a value with tag {tag}"),
+            ));
+        }
+    }
+    let attrs = emit_object_attrs(state, unit, object.runtime)?;
+    let key = emit_attr_key(state, &name)?;
+    emit_dict_store_key(state, unit, attrs, key, value)
+}
+
+/// `obj.m(args...)`. The receiver's class is only known at runtime, so this
+/// emits a chain of class-id comparisons over exactly those classes that define
+/// `m`. A receiver whose class defines no such method falls through to a trap.
+fn emit_method_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+) -> Result<(), String> {
+    let receiver = pop_value(state, unit)?;
+    let mut candidates: Vec<(u64, String)> = state
+        .classes
+        .values()
+        .filter_map(|info| {
+            info.methods
+                .get(name)
+                .map(|qualname| (info.index, qualname.clone()))
+        })
+        .collect();
+    candidates.sort_by_key(|(index, _)| *index);
+    if candidates.is_empty() {
+        return Err(error_at(
+            instruction,
+            format!("no class defines a method named '{name}'"),
+        ));
+    }
+
+    let mut call_args = vec![StackValueInfo {
+        runtime: receiver,
+        known_string_id: None,
+        known_tag: Some(TAG_OBJECT),
+    }];
+    call_args.extend_from_slice(args);
+
+    // Exactly one implementation: no dispatch needed.
+    if candidates.len() == 1 {
+        let result = emit_direct_call(state, instruction, &candidates[0].1, &call_args, kw_names)?;
+        emit_propagation_check(state, unit, instruction)?;
+        return push_value(state, unit, result);
+    }
+
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "missing function while dispatching a method"))?;
+    let class_id = emit_object_class(state, unit, receiver)?;
+    let result_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "dispatch_value")
+        .map_err(builder_error)?;
+    let result_tag_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "dispatch_tag")
+        .map_err(builder_error)?;
+    let after_bb = state.context.append_basic_block(function, "dispatch_after");
+
+    for (index, qualname) in &candidates {
+        let hit_bb = state.context.append_basic_block(function, "dispatch_hit");
+        let next_bb = state.context.append_basic_block(function, "dispatch_next");
+        let matches = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                class_id,
+                state.i32_type.const_int(*index, false),
+                "dispatch_class_eq",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_conditional_branch(matches, hit_bb, next_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(hit_bb);
+        let result = emit_direct_call(state, instruction, qualname, &call_args, kw_names)?;
+        state
+            .builder
+            .build_store(result_ptr, result.value)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(result_tag_ptr, result.tag)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(next_bb);
+    }
+
+    // Receiver's class has no such method. CPython raises AttributeError; there
+    // is no exception to raise from here, so exit non-zero rather than call a
+    // wrong function.
+    state
+        .builder
+        .build_call(
+            state.exit_fn,
+            &[state.i32_type.const_int(1, false).into()],
+            "dispatch_miss_exit",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unreachable()
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(after_bb);
+    let value = state
+        .builder
+        .build_load(state.f64_type, result_ptr, "dispatch_value_load")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, result_tag_ptr, "dispatch_tag_load")
+        .map_err(builder_error)?
+        .into_int_value();
+    emit_propagation_check(state, unit, instruction)?;
+    push_value(state, unit, RuntimeValue { value, tag })
+}

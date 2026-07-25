@@ -435,6 +435,15 @@ fn infer_unit_return_tag(
                             _ => None,
                         }
                     }
+                    // Constructing an instance yields TAG_OBJECT. A method's
+                    // return tag is not resolved here, since the receiver's
+                    // class is a runtime property.
+                    Some(CallTarget::Class(_)) => Some(TAG_OBJECT),
+                    Some(CallTarget::Method(_)) => {
+                        let _ = stack.pop();
+                        None
+                    }
+                    Some(CallTarget::BuildClass) => Some(TAG_NUMBER),
                     Some(CallTarget::StringMethod(name)) => {
                         // Pops the receiver the LOAD_ATTR pushed back.
                         let _ = stack.pop();
@@ -560,6 +569,98 @@ fn code_object_name(repr: &str) -> Option<&str> {
     repr.strip_prefix("<code object ")?.split(' ').next()
 }
 
+/// Classes defined in the program, by name.
+///
+/// A class definition compiles to `LOAD_BUILD_CLASS` / `LOAD_CONST <class body
+/// code object>` / `MAKE_FUNCTION` / `LOAD_CONST '<name>'` / `CALL 2`. The class
+/// body is never executed here: it is a code unit whose qualname is the class
+/// name, and its `STORE_NAME` instructions name the methods. Since unit
+/// qualnames are `Class.method`, that is enough to build the method table.
+fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> {
+    let unit_names: HashSet<&str> = units.iter().map(|unit| unit.name.as_str()).collect();
+    let mut classes: HashMap<String, ClassInfo> = HashMap::new();
+
+    for unit in units {
+        let significant: Vec<&PyInstruction> = unit
+            .instructions
+            .iter()
+            .filter(|i| !matches!(i.opname.as_str(), "CACHE" | "NOP" | "EXTENDED_ARG"))
+            .collect();
+        for (index, instruction) in significant.iter().enumerate() {
+            if instruction.opname != "LOAD_BUILD_CLASS" {
+                continue;
+            }
+            // The class name is the constant just before the CALL.
+            let name = significant
+                .iter()
+                .skip(index + 1)
+                .take(4)
+                .find_map(|later| match &later.argval {
+                    JsonValue::String(text) if !text.starts_with("<code object ") => {
+                        Some(text.clone())
+                    }
+                    _ => None,
+                });
+            let Some(name) = name else { continue };
+            if classes.contains_key(&name) {
+                continue;
+            }
+            let next_index = classes.len() as u64;
+            classes.insert(
+                name,
+                ClassInfo {
+                    index: next_index,
+                    methods: HashMap::new(),
+                    unsupported: HashSet::new(),
+                },
+            );
+        }
+    }
+
+    // Methods: every `STORE_NAME m` in the class body whose value came from a
+    // MAKE_FUNCTION, paired with the `Class.m` unit.
+    let bodies: HashMap<&str, &CodeUnit> = units
+        .iter()
+        .map(|unit| (unit.name.as_str(), unit))
+        .collect();
+    for (class_name, info) in classes.iter_mut() {
+        let Some(body) = bodies.get(class_name.as_str()) else {
+            continue;
+        };
+        let significant: Vec<&PyInstruction> = body
+            .instructions
+            .iter()
+            .filter(|i| !matches!(i.opname.as_str(), "CACHE" | "NOP" | "EXTENDED_ARG"))
+            .collect();
+        for (index, instruction) in significant.iter().enumerate() {
+            if instruction.opname != "STORE_NAME" {
+                continue;
+            }
+            let Some(member) = extract_name(instruction) else {
+                continue;
+            };
+            // Emitted by the compiler for every class body, not user members.
+            if matches!(member.as_str(), "__module__" | "__qualname__" | "__doc__") {
+                continue;
+            }
+            let defines_function = significant
+                .get(index.wrapping_sub(1))
+                .is_some_and(|previous| previous.opname == "MAKE_FUNCTION");
+            let qualname = format!("{class_name}.{member}");
+            if defines_function && unit_names.contains(qualname.as_str()) {
+                info.methods.insert(member, qualname);
+            } else {
+                // A decorated definition stores the decorator's *return value*
+                // (STORE_NAME preceded by CALL, not MAKE_FUNCTION), and a class
+                // variable stores a constant. Neither is a plain method.
+                info.unsupported.insert(member);
+            }
+        }
+    }
+
+    classes
+}
+
 /// Default argument values per function, read off the `MAKE_FUNCTION` that
 /// builds it.
 ///
@@ -569,6 +670,25 @@ fn code_object_name(repr: &str) -> Option<&str> {
 /// `MAKE_FUNCTION` as a constant and is rejected at the call site instead, where
 /// the parameter shows up as unfilled.
 fn collect_function_defaults(units: &[CodeUnit]) -> HashMap<String, Vec<JsonValue>> {
+    let unit_names: HashSet<&str> = units.iter().map(|unit| unit.name.as_str()).collect();
+    // A code object's repr only carries `co_name`, but everything is keyed by
+    // qualname. Rebuild it from the enclosing unit: a method is `Class.m`, a
+    // nested function is `outer.<locals>.inner`, and a top-level function is
+    // just its name.
+    let resolve = |enclosing: &str, simple: &str| -> Option<String> {
+        let candidates = if enclosing == "<module>" {
+            vec![simple.to_owned()]
+        } else {
+            vec![
+                format!("{enclosing}.{simple}"),
+                format!("{enclosing}.<locals>.{simple}"),
+            ]
+        };
+        candidates
+            .into_iter()
+            .find(|name| unit_names.contains(name.as_str()))
+    };
+
     let mut defaults = HashMap::new();
     for unit in units {
         let loads: Vec<&PyInstruction> = unit
@@ -591,7 +711,7 @@ fn collect_function_defaults(units: &[CodeUnit]) -> HashMap<String, Vec<JsonValu
                 .argval
                 .as_str()
                 .and_then(code_object_name)
-                .map(str::to_owned)
+                .and_then(|simple| resolve(&unit.name, simple))
             else {
                 continue;
             };
@@ -648,6 +768,15 @@ fn collect_unit_string_constants(
                         stack.push(None);
                     }
                     _ => stack.push(None),
+                }
+            }
+            // Attribute names become dict keys in the instance's attribute
+            // map, so they have to be interned like any other string constant.
+            // Deliberately no stack effect: these opcodes were already unmodeled
+            // by this best-effort constant tracker.
+            "STORE_ATTR" => {
+                if let Some(name) = extract_name(instruction) {
+                    intern_string(ids, values, &name);
                 }
             }
             // `return "text"` compiles to RETURN_CONST, not LOAD_CONST, so its
@@ -729,7 +858,13 @@ fn collect_unit_string_constants(
                     stack.push(None);
                 }
             }
-            "LOAD_ATTR" | "LOAD_METHOD" => {}
+            // Attribute names become dict keys in an instance's attribute map,
+            // so they need interning like any other string constant.
+            "LOAD_ATTR" | "LOAD_METHOD" => {
+                if let Some(name) = extract_name(instruction) {
+                    intern_string(ids, values, &name);
+                }
+            }
             "CALL" | "CALL_FUNCTION" | "CALL_METHOD" => {
                 let argc = instruction
                     .arg
@@ -1035,6 +1170,8 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "PRECALL"
             | "MAKE_FUNCTION"
             | "KW_NAMES"
+            | "STORE_ATTR"
+            | "LOAD_BUILD_CLASS"
             | "CALL"
             | "CALL_FUNCTION"
             | "CALL_METHOD"

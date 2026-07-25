@@ -482,6 +482,14 @@ fn transfer_instruction(
         }
         // Sets pending keyword names for the next CALL; no stack effect.
         "KW_NAMES" => {}
+        // `obj.name = value` consumes both.
+        "STORE_ATTR" => {
+            pop_stack(state);
+            pop_stack(state);
+        }
+        // Pushes a callable in CPython; pyib resolves classes at compile time
+        // and the matching CALL discards its operands, so nothing is pushed.
+        "LOAD_BUILD_CLASS" => {}
         "RETURN_VALUE" | "RETURN_CONST" => {
             pop_stack(state);
         }

@@ -27,6 +27,8 @@ pub struct ExceptionEntry {
 #[derive(Debug, Deserialize)]
 struct ExtractedCodeUnit {
     name: String,
+    #[serde(default)]
+    simple_name: String,
     arg_count: usize,
     varnames: Vec<String>,
     instructions: Vec<PyInstruction>,
@@ -83,7 +85,10 @@ def exception_table(code_obj):
 def convert_code(code_obj):
     units = [
         {
-            "name": code_obj.co_name,
+            # Qualified, so two classes' `__init__` methods stay distinct.
+            # Falls back to co_name on interpreters without co_qualname.
+            "name": getattr(code_obj, "co_qualname", code_obj.co_name),
+            "simple_name": code_obj.co_name,
             "arg_count": code_obj.co_argcount,
             "varnames": list(code_obj.co_varnames),
             "instructions": [convert_instruction(i) for i in dis.get_instructions(code_obj)],
@@ -136,6 +141,7 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
             .into_iter()
             .map(|unit| CodeUnit {
                 name: unit.name,
+                simple_name: unit.simple_name,
                 arg_count: unit.arg_count,
                 varnames: unit.varnames,
                 instructions: unit.instructions,

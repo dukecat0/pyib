@@ -28,3 +28,4 @@ include!("compiler/specialize.rs");
 include!("compiler/exceptions.rs");
 include!("compiler/heap_strings.rs");
 include!("compiler/string_methods.rs");
+include!("compiler/objects.rs");

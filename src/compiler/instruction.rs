@@ -72,6 +72,14 @@ fn emit_instruction<'ctx>(
         "COMPARE_OP" => emit_compare_op(state, unit, instruction.argrepr.as_str()),
         "CONTAINS_OP" => emit_contains_op(state, unit, instruction),
         "IS_OP" => emit_is_op(state, unit, instruction),
+        "STORE_ATTR" => emit_store_attr(state, unit, instruction),
+        // The class object itself is never materialised: `collect_classes` has
+        // already read everything needed off the bytecode. Push a marker so the
+        // matching CALL knows to discard its arguments.
+        "LOAD_BUILD_CLASS" => {
+            unit.call_targets.push(CallTarget::BuildClass);
+            Ok(())
+        }
         "FORMAT_VALUE" => emit_format_value(state, unit, instruction),
         "BUILD_STRING" => emit_build_string(state, unit, instruction),
         "BUILD_LIST" => emit_build_sequence(state, unit, instruction, TAG_LIST),

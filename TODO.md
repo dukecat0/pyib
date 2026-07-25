@@ -212,7 +212,38 @@ iteration, printing).
   (a bare `1 // 0` with no surrounding `try` anywhere still yields `inf`); an
   uncaught exception writes a one-line `<TypeName>` to stderr and exits 1 rather
   than a CPython traceback.
-- [ ] Longer-term: classes, generators, star-unpacking (`UNPACK_EX`), and richer
+- [x] **Classes (first cut).** Instances are `TAG_OBJECT`, a payload id indexing
+  `pyib_object_class` (class id) and `pyib_object_attrs` (a dict id holding the
+  attributes). Attributes reuse the dict machinery wholesale -- keys are
+  `TAG_STRING` and dict lookup already compares strings by content -- so any
+  class forces `uses_dict` on. Classes themselves are compile-time only:
+  `collect_classes` (`src/compiler/analysis.rs`) scans for `LOAD_BUILD_CLASS` and
+  reads the method table off the class body, which is then never emitted; a
+  class name resolves to `CallTarget::Class` the way `print` resolves to
+  `CallTarget::Print`. Working: `__init__`, instance attributes (`self.x = ...`,
+  `obj.x`, `obj.x = ...`), methods with `self`, methods calling other methods,
+  keyword/default arguments on both, instances in containers, and methods with
+  mixed return types. Two classes may define the same method name: the call
+  dispatches on the receiver's class id at runtime. Covered by
+  `tests/classes.py`. See `src/compiler/objects.rs`.
+
+  Not supported, each a named compile error rather than a wrong answer:
+  inheritance and `super()`, `@property` and any other decorated definition,
+  class-level variables, `@staticmethod`/`@classmethod`, and classes as values
+  (a class cannot be stored in a variable, passed to a function, or returned).
+  A missing attribute exits non-zero instead of raising `AttributeError`, and
+  printing an instance does not go through `__str__`/`__repr__`.
+
+  Required keying code units by `co_qualname` rather than `co_name`, or two
+  classes' `__init__` methods would collide in the function map;
+  `python_bridge.rs` now emits both.
+- [ ] **Inheritance and `@property`.** The two things platformdirs needs most
+  after the basic object model: `PlatformDirsABC` is an ABC with four
+  subclasses and 101 `@property` methods. Inheritance needs base classes read
+  off the `LOAD_BUILD_CLASS` call (they are extra `CALL` arguments) and a method
+  table that walks the MRO; `@property` needs the decorated definition to be
+  recognised and its `LOAD_ATTR` lowered to a call.
+- [ ] Longer-term: generators, star-unpacking (`UNPACK_EX`), and richer
   exceptions (messages/args, `raise ... from`, custom exception classes, more
   builtin operations wired to raise: index-out-of-range, `KeyError`, etc.).
 
@@ -233,7 +264,13 @@ iteration, printing).
   global msys64 `CFLAGS` leaks in; the build is WSL-only in practice.
 - [ ] **Convert `include!` files to real modules** with unit tests for the
   analysis passes (`infer_unit_return_tag` and the specializer are pure
-  functions — easy to test without LLVM).
+  functions — easy to test without LLVM). This is now a correctness issue, not
+  just tidiness: rustc 1.95 ICEs (`slice index starts at N but ends at M`, in
+  `check_mod_deathness`) whenever that pass wants to report an unused item or an
+  unreachable match arm inside an `include!`d file, because the span it builds
+  crosses the file boundary. Hit twice while adding classes — once for an unused
+  struct field, once for a duplicate `"LOAD_ATTR"` match arm. The failure names
+  no source location, so it costs a bisect every time.
 - [ ] **Differential fuzzing.** Generate small random programs in the supported
   subset and diff against CPython; `tests/run_compare.py` is already most of
   the harness.

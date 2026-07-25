@@ -46,7 +46,13 @@ macro_rules! internal_global {
 }
 
 pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Result<String, String> {
-    let (uses_list, uses_dict) = scan_list_dict_usage(units);
+    let classes = collect_classes(units);
+    let (uses_list, mut uses_dict) = scan_list_dict_usage(units);
+    // Instance attributes are stored in a dict, so any class forces the dict
+    // tables on even if the program never writes a dict literal.
+    if !classes.is_empty() {
+        uses_dict = true;
+    }
 
     let context = Context::create();
     let module = context.create_module("pyib");
@@ -80,6 +86,26 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         list_capacities_ptr = dummy;
         next_list_id_ptr = dummy;
         list_table_capacity_ptr = dummy;
+    }
+
+    let (
+        object_class_ptr,
+        object_attrs_ptr,
+        next_object_id_ptr,
+        object_table_capacity_ptr,
+    );
+    if !classes.is_empty() {
+        object_class_ptr = internal_global!(&module, ptr_type, "pyib_object_class");
+        object_attrs_ptr = internal_global!(&module, ptr_type, "pyib_object_attrs");
+        next_object_id_ptr = internal_global!(&module, i32_type, "pyib_next_object_id");
+        object_table_capacity_ptr =
+            internal_global!(&module, i32_type, "pyib_object_table_capacity");
+    } else {
+        let dummy = internal_global!(&module, ptr_type, "_");
+        object_class_ptr = dummy;
+        object_attrs_ptr = dummy;
+        next_object_id_ptr = dummy;
+        object_table_capacity_ptr = dummy;
     }
 
     let (
@@ -214,6 +240,12 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
 
     let mut functions = HashMap::new();
     for unit in units {
+        // Class bodies are never emitted (see the compile loop below), so
+        // declaring them would leave an internal function with no body, which
+        // fails module verification.
+        if classes.contains_key(&unit.name) {
+            continue;
+        }
         let function_name = if unit.name == "<module>" {
             "py_main".to_owned()
         } else {
@@ -307,6 +339,11 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         string_values,
         uses_list,
         uses_dict,
+        classes,
+        object_class_ptr,
+        object_attrs_ptr,
+        next_object_id_ptr,
+        object_table_capacity_ptr,
         uses_exceptions,
         exc_type_ptr,
         exc_current_ptr,
@@ -317,6 +354,13 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     emit_string_cmp_function(&mut state)?;
 
     for unit in units {
+        // A class body is only a recipe for building the class -- it assigns
+        // __module__/__qualname__ and the methods. `collect_classes` already
+        // read what matters, and its instructions (`LOAD_NAME __name__`) have no
+        // native meaning, so it is never emitted.
+        if state.classes.contains_key(&unit.name) {
+            continue;
+        }
         let spec = unit_specializations
             .get(&unit.name)
             .cloned()
@@ -421,6 +465,10 @@ fn emit_code_unit<'ctx>(
     let dict_capacities_ptr = state.dict_capacities_ptr;
     let next_dict_id_ptr = state.next_dict_id_ptr;
     let dict_table_capacity_ptr = state.dict_table_capacity_ptr;
+    let object_class_ptr = state.object_class_ptr;
+    let object_attrs_ptr = state.object_attrs_ptr;
+    let next_object_id_ptr = state.next_object_id_ptr;
+    let object_table_capacity_ptr = state.object_table_capacity_ptr;
     state
         .builder
         .build_store(sp_ptr, state.i32_type.const_zero())
@@ -524,6 +572,10 @@ fn emit_code_unit<'ctx>(
             dict_capacities_ptr,
             next_dict_id_ptr,
             dict_table_capacity_ptr,
+            object_class_ptr,
+            object_attrs_ptr,
+            next_object_id_ptr,
+            object_table_capacity_ptr,
             known_string_locals: HashMap::new(),
             known_tag_locals: HashMap::new(),
             call_targets: Vec::new(),
@@ -597,6 +649,10 @@ fn emit_code_unit<'ctx>(
         dict_capacities_ptr,
         next_dict_id_ptr,
         dict_table_capacity_ptr,
+        object_class_ptr: state.object_class_ptr,
+        object_attrs_ptr: state.object_attrs_ptr,
+        next_object_id_ptr: state.next_object_id_ptr,
+        object_table_capacity_ptr: state.object_table_capacity_ptr,
         known_string_locals: HashMap::new(),
         known_tag_locals: HashMap::new(),
         call_targets: Vec::new(),
