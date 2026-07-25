@@ -232,7 +232,7 @@ fn transfer_instruction(
                 state.stack.push(AbstractType::Top);
             }
         }
-        "STORE_NAME" | "STORE_FAST" => {
+        "STORE_NAME" | "STORE_FAST" | "STORE_GLOBAL" => {
             if let Some(name) = extract_name(instruction) {
                 let value = pop_stack(state);
                 state.locals.insert(name, value);

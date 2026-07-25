@@ -48,6 +48,10 @@ in a dict. `super()`, `@staticmethod`/`@classmethod`, parameterised decorators,
 class-level variables, property setters, and classes as first-class values are
 rejected with a named error.
 
+Module-level variables live in LLVM globals, so functions and methods see them;
+`global x` rebinds one. A function-local of the same name still shadows rather
+than writes, following CPython's own `LOAD_FAST`/`LOAD_GLOBAL` split.
+
 User functions accept keyword arguments and constant defaults. Closures,
 keyword-only defaults, non-constant defaults, and keyword arguments to builtins
 are rejected with a named error.

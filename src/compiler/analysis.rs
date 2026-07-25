@@ -210,7 +210,7 @@ fn infer_unit_return_tag(
                     extract_name(instruction).and_then(|name| locals.get(&name).copied().flatten());
                 stack.push(tag);
             }
-            "STORE_NAME" | "STORE_FAST" => {
+            "STORE_NAME" | "STORE_FAST" | "STORE_GLOBAL" => {
                 let value = stack.pop().flatten();
                 if let Some(name) = extract_name(instruction) {
                     locals.insert(name, value);
@@ -519,12 +519,72 @@ fn infer_binary_result_tag(symbol: &str, lhs: Option<u64>, rhs: Option<u64>) -> 
     }
 }
 
+/// Names bound at module level that need to live in LLVM globals.
+///
+/// Module-level variables used to be allocas in `py_main`, so a function
+/// reading one got a fresh zeroed local instead: `LIMIT = 5` followed by `def
+/// f(): return LIMIT` evaluated `LIMIT` as 0. Functions and classes are excluded
+/// because they are already resolved by name at their load site, so their
+/// `STORE_NAME` only ever writes a placeholder.
+fn collect_module_globals(
+    units: &[CodeUnit],
+    function_names: &HashSet<String>,
+    classes: &HashMap<String, ClassInfo>,
+) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for unit in units {
+        for instruction in &unit.instructions {
+            // A module body binds with STORE_NAME; a function that declares
+            // `global x` binds the same variable with STORE_GLOBAL, and may be
+            // the only place it is ever assigned.
+            let binds = match instruction.opname.as_str() {
+                "STORE_NAME" => unit.name == "<module>",
+                "STORE_GLOBAL" => true,
+                _ => false,
+            };
+            if !binds {
+                continue;
+            }
+            let Some(name) = extract_name(instruction) else {
+                continue;
+            };
+            if function_names.contains(&name) || classes.contains_key(&name) {
+                continue;
+            }
+            names.insert(name);
+        }
+    }
+    names
+}
+
+/// Names this unit reaches as module-level globals rather than as its own
+/// locals. CPython has already made the decision: inside a function a global
+/// read is `LOAD_GLOBAL` and a local is `LOAD_FAST`, so the opcode is exact.
+fn collect_unit_global_names(unit: &CodeUnit) -> BTreeSet<String> {
+    let module_level = unit.name == "<module>";
+    let mut names = BTreeSet::new();
+    for instruction in &unit.instructions {
+        let is_global_access = match instruction.opname.as_str() {
+            "LOAD_GLOBAL" | "STORE_GLOBAL" => true,
+            "LOAD_NAME" | "STORE_NAME" => module_level,
+            _ => false,
+        };
+        if is_global_access {
+            if let Some(name) = extract_name(instruction) {
+                names.insert(name);
+            }
+        }
+    }
+    names
+}
+
 fn collect_variable_names(unit: &CodeUnit) -> BTreeSet<String> {
     let mut vars = BTreeSet::new();
     for instruction in &unit.instructions {
         if matches!(
             instruction.opname.as_str(),
             "LOAD_NAME" | "STORE_NAME" | "LOAD_FAST" | "STORE_FAST" | "LOAD_GLOBAL"
+                | "STORE_GLOBAL"
         ) {
             if let Some(name) = extract_name(instruction) {
                 if !matches!(
@@ -925,7 +985,7 @@ fn collect_unit_string_constants(
                     stack.push(None);
                 }
             }
-            "STORE_NAME" | "STORE_FAST" => {
+            "STORE_NAME" | "STORE_FAST" | "STORE_GLOBAL" => {
                 let value = stack.pop().flatten();
                 if let Some(name) = extract_name(instruction) {
                     locals.insert(name, value);
@@ -1213,6 +1273,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "KW_NAMES"
             | "STORE_ATTR"
             | "LOAD_BUILD_CLASS"
+            | "STORE_GLOBAL"
             | "CALL"
             | "CALL_FUNCTION"
             | "CALL_METHOD"

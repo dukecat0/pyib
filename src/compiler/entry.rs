@@ -283,6 +283,19 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         .collect();
     let function_defaults = collect_function_defaults(units);
 
+    // Module-level variables live in globals so functions can read them; see
+    // `collect_module_globals`.
+    let module_globals: HashMap<String, (PointerValue, PointerValue)> =
+        collect_module_globals(units, &function_names, &classes)
+            .into_iter()
+            .map(|name| {
+                let ident = sanitize_ident(&name);
+                let value = internal_global!(&module, f64_type, &format!("pyib_g_{ident}"));
+                let tag = internal_global!(&module, i32_type, &format!("pyib_g_{ident}_tag"));
+                (name, (value, tag))
+            })
+            .collect();
+
     let function_return_tags = infer_function_return_tags(units);
     let unit_specializations = analyze_units(units, &function_names, &function_return_tags);
 
@@ -340,6 +353,7 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         uses_list,
         uses_dict,
         classes,
+        module_globals,
         object_class_ptr,
         object_attrs_ptr,
         next_object_id_ptr,
@@ -474,9 +488,20 @@ fn emit_code_unit<'ctx>(
         .build_store(sp_ptr, state.i32_type.const_zero())
         .map_err(builder_error)?;
 
+    // Names this unit reaches as module globals bind to the shared globals
+    // rather than to fresh allocas. Always tagged: a global is visible to every
+    // function, so no single unit's view of its type can justify unboxing it.
+    let unit_global_names = collect_unit_global_names(unit);
+
     let mut local_reprs = HashMap::new();
     for name in collect_variable_names(unit) {
         let ident = sanitize_ident(&name);
+        if unit_global_names.contains(&name) {
+            if let Some((value, tag)) = state.module_globals.get(&name).copied() {
+                local_reprs.insert(name, LocalRepr::Tagged { value, tag });
+                continue;
+            }
+        }
         if spec.number_locals.contains(&name) {
             let value = state
                 .builder

@@ -26,7 +26,7 @@ fn emit_instruction<'ctx>(
             push_number(state, unit, state.f64_type.const_float(value as f64))
         }
         "LOAD_NAME" | "LOAD_FAST" | "LOAD_GLOBAL" => emit_load(state, unit, instruction),
-        "STORE_NAME" | "STORE_FAST" => {
+        "STORE_NAME" | "STORE_FAST" | "STORE_GLOBAL" => {
             let name = extract_name(instruction)
                 .ok_or_else(|| error_at(instruction, "unable to resolve store target"))?;
             let value_info = pop_value_info(state, unit)?;

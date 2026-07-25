@@ -30,6 +30,21 @@ iteration, printing).
   has to happen at runtime, not during emission), reusing `emit_runtime_equal`
   for the element compare. `is` is already correct -- identity is exactly what
   it should test. Noted while adding `tests/identity_ops.py`.
+- [x] **Module-level variables in globals.** Every unit allocated its own
+  alloca for each name it mentioned, so a module-level variable read inside a
+  function was a *different* zeroed slot: `LIMIT = 5` followed by `def f():
+  return LIMIT + 1` returned 1. Only string constants escaped, because
+  `known_string_locals` folded them at compile time — which is why the bug
+  survived so long. `collect_module_globals` now finds names bound at module
+  level and gives each an LLVM global `(value, tag)` pair, and
+  `collect_unit_global_names` decides per unit which names bind to those globals
+  rather than to allocas. CPython has already made that decision for us: inside
+  a function a global read is `LOAD_GLOBAL` and a local is `LOAD_FAST`, so a
+  function-local shadowing a global still works. Globals are always tagged,
+  never unboxed, since no single unit's view of a shared variable can justify
+  it. `STORE_GLOBAL` (`global x`) is lowered too. Covered by
+  `tests/module_globals.py`. Functions and classes are excluded: they resolve by
+  name at their load site, so their `STORE_NAME` only writes a placeholder.
 - [ ] **Runtime error messages.** Type guards and unsupported paths call
   `exit(1)` with no output. Print a one-line diagnostic ("TypeError at offset
   N") before exiting, and add checks for index out of range, pop from empty
@@ -263,6 +278,20 @@ iteration, printing).
   Inheriting from a class pyib does not know (`ABC`) contributes no members
   rather than failing, which is why an ABC subclass works once its methods are
   all concrete.
+- [ ] **Imports (`IMPORT_NAME` / `IMPORT_FROM`).** The last structural blocker
+  for compiling platformdirs, which is 58 `IMPORT_NAME` and 47 `IMPORT_FROM`
+  across seven modules. Two separable halves:
+  * *Local modules*: compile an import graph into one binary. Needs the bridge
+    to discover and extract imported `.py` files, unit names namespaced per
+    module (`mymod:f`, since `f` may exist in several), each module body emitted
+    as its own init function called in dependency order before `py_main`, and
+    module globals qualified per module. The globals work above is the
+    prerequisite — imported names are module-level names, so this was
+    unimplementable until they lived somewhere shared.
+  * *Stdlib modules*: `os`, `sys`, `pathlib`, `ctypes` have no Python source to
+    compile and need native implementations behind the same import machinery.
+    platformdirs is mostly a wrapper over these, so this is where the real
+    surface area is (see the analysis in the README of what it touches).
 - [ ] Longer-term: generators, star-unpacking (`UNPACK_EX`), and richer
   exceptions (messages/args, `raise ... from`, custom exception classes, more
   builtin operations wired to raise: index-out-of-range, `KeyError`, etc.).

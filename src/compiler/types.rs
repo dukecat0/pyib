@@ -134,6 +134,9 @@ struct CompilerState<'ctx> {
     uses_dict: bool,
     /// Classes by name, with their runtime ids and method tables.
     classes: HashMap<String, ClassInfo>,
+    /// Module-level variables, as `(value, tag)` global pointers. Shared by the
+    /// module body and every function that reads them.
+    module_globals: HashMap<String, (PointerValue<'ctx>, PointerValue<'ctx>)>,
     /// Class id per object id.
     object_class_ptr: PointerValue<'ctx>,
     /// Attribute dict id per object id.
