@@ -23,6 +23,8 @@ fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
                         "append" | "pop" | "count" | "index" | "sort" | "reverse" => {
                             uses_list = true
                         }
+                        // `split` builds a list; `join` consumes one.
+                        "split" | "join" => uses_list = true,
                         _ => {}
                     }
                 }
@@ -204,6 +206,12 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         .map(|unit| unit.name.clone())
         .collect();
 
+    // User functions return `{payload, tag}`. A bare double forced the caller to
+    // guess the tag from static inference, which collapses to a single tag and
+    // therefore miscompiles any function returning different types on different
+    // paths (`return "yes"` on one branch, `return None` on another).
+    let tagged_type = context.struct_type(&[f64_type.into(), i32_type.into()], false);
+
     let mut functions = HashMap::new();
     for unit in units {
         let function_name = if unit.name == "<module>" {
@@ -216,16 +224,32 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
             params.push(f64_type.into());
             params.push(i32_type.into());
         }
-        let function = module.add_function(&function_name, f64_type.fn_type(&params, false), None);
+        let function =
+            module.add_function(&function_name, tagged_type.fn_type(&params, false), None);
         function.set_linkage(Linkage::Internal);
         functions.insert(unit.name.clone(), function);
     }
 
     if !functions.contains_key("<module>") {
-        let function = module.add_function("py_main", f64_type.fn_type(&[], false), None);
+        let function = module.add_function("py_main", tagged_type.fn_type(&[], false), None);
         function.set_linkage(Linkage::Internal);
         functions.insert("<module>".to_owned(), function);
     }
+
+    let function_params: HashMap<String, Vec<String>> = units
+        .iter()
+        .map(|unit| {
+            (
+                unit.name.clone(),
+                unit.varnames
+                    .iter()
+                    .take(unit.arg_count)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let function_defaults = collect_function_defaults(units);
 
     let function_return_tags = infer_function_return_tags(units);
     let unit_specializations = analyze_units(units, &function_names, &function_return_tags);
@@ -238,6 +262,7 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         i32_type,
         stack_type,
         tag_stack_type,
+        tagged_type,
         ptr_type,
         list_value_ptrs_ptr,
         list_tag_ptrs_ptr,
@@ -275,6 +300,8 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         none_string_id,
         functions,
         function_names,
+        function_params,
+        function_defaults,
         function_return_tags,
         string_ids,
         string_values,
@@ -500,6 +527,7 @@ fn emit_code_unit<'ctx>(
             known_string_locals: HashMap::new(),
             known_tag_locals: HashMap::new(),
             call_targets: Vec::new(),
+            pending_kw_names: None,
             blocks: Vec::new(),
             offset_to_block: HashMap::new(),
             get_iter_to_for_iter: HashMap::new(),
@@ -517,7 +545,7 @@ fn emit_code_unit<'ctx>(
             exc_landing_pads: HashMap::new(),
             exc_handler_info: HashMap::new(),
         };
-        emit_unit_return(state, &empty_unit, state.f64_type.const_float(0.0))?;
+        emit_unit_return(state, &empty_unit, none_value(state))?;
         return Ok(());
     }
 
@@ -572,6 +600,7 @@ fn emit_code_unit<'ctx>(
         known_string_locals: HashMap::new(),
         known_tag_locals: HashMap::new(),
         call_targets: Vec::new(),
+        pending_kw_names: None,
         blocks: llvm_blocks,
         offset_to_block,
         get_iter_to_for_iter: collect_get_iter_successors(&unit.instructions),
@@ -627,7 +656,8 @@ fn emit_code_unit<'ctx>(
                     .build_unconditional_branch(next_bb)
                     .map_err(builder_error)?;
             } else {
-                emit_unit_return(state, &unit_state, state.f64_type.const_float(0.0))?;
+                // Falling off the end of a function yields None, as in CPython.
+                emit_unit_return(state, &unit_state, none_value(state))?;
             }
         }
     }

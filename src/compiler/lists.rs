@@ -56,15 +56,24 @@ fn allocate_list<'ctx>(
 fn emit_unit_return<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
-    value: FloatValue<'ctx>,
+    value: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
+    // Spill through allocas so the cleanup below cannot clobber the value.
     let ret_ptr = state
         .builder
         .build_alloca(state.f64_type, "return_value")
         .map_err(builder_error)?;
+    let ret_tag_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "return_tag")
+        .map_err(builder_error)?;
     state
         .builder
-        .build_store(ret_ptr, value)
+        .build_store(ret_ptr, value.value)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(ret_tag_ptr, value.tag)
         .map_err(builder_error)?;
     if unit.cleanup_runtime_on_return {
         if state.uses_list {
@@ -79,11 +88,34 @@ fn emit_unit_return<'ctx>(
         .build_load(state.f64_type, ret_ptr, "return_value_load")
         .map_err(builder_error)?
         .into_float_value();
+    let ret_tag = state
+        .builder
+        .build_load(state.i32_type, ret_tag_ptr, "return_tag_load")
+        .map_err(builder_error)?
+        .into_int_value();
+    let packed = emit_pack_tagged(state, ret, ret_tag)?;
     state
         .builder
-        .build_return(Some(&ret))
+        .build_return(Some(&packed))
         .map_err(builder_error)?;
     Ok(())
+}
+
+/// Build the `{payload, tag}` struct a user function returns.
+fn emit_pack_tagged<'ctx>(
+    state: &CompilerState<'ctx>,
+    value: FloatValue<'ctx>,
+    tag: IntValue<'ctx>,
+) -> Result<StructValue<'ctx>, String> {
+    let packed = state
+        .builder
+        .build_insert_value(state.tagged_type.get_undef(), value, 0, "ret_pack_value")
+        .map_err(builder_error)?;
+    Ok(state
+        .builder
+        .build_insert_value(packed, tag, 1, "ret_pack_tag")
+        .map_err(builder_error)?
+        .into_struct_value())
 }
 
 fn emit_free_lists<'ctx>(

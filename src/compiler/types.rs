@@ -36,6 +36,10 @@ struct CompilerState<'ctx> {
     i32_type: IntType<'ctx>,
     stack_type: ArrayType<'ctx>,
     tag_stack_type: ArrayType<'ctx>,
+    /// `{ double, i32 }` -- the payload/tag pair every user function returns.
+    /// Returning the tag rather than inferring it statically is what lets a
+    /// function return different types on different paths.
+    tagged_type: StructType<'ctx>,
     ptr_type: PointerType<'ctx>,
     list_value_ptrs_ptr: PointerValue<'ctx>,
     list_tag_ptrs_ptr: PointerValue<'ctx>,
@@ -79,7 +83,17 @@ struct CompilerState<'ctx> {
     none_string_id: usize,
     functions: HashMap<String, FunctionValue<'ctx>>,
     function_names: HashSet<String>,
-    function_return_tags: HashMap<String, u64>,
+    /// Positional parameter names per function, in declaration order. Needed to
+    /// bind keyword arguments, which arrive by name rather than by position.
+    function_params: HashMap<String, Vec<String>>,
+    /// Constant default values per function, aligned to the *last* parameters
+    /// (Python fills defaults right to left). Collected from the `MAKE_FUNCTION`
+    /// defaults tuple.
+    function_defaults: HashMap<String, Vec<JsonValue>>,
+    /// Per-function return tag when *every* return agrees on one, `None` when
+    /// they disagree. Only a hint now that the tag travels at runtime: it lets
+    /// call sites keep compile-time dispatch where the type is unambiguous.
+    function_return_tags: HashMap<String, Option<u64>>,
     string_ids: HashMap<String, usize>,
     string_values: Vec<String>,
     uses_list: bool,
@@ -121,6 +135,9 @@ struct UnitState<'ctx> {
     known_string_locals: HashMap<String, usize>,
     known_tag_locals: HashMap<String, u64>,
     call_targets: Vec<CallTarget>,
+    /// Names set by `KW_NAMES`, naming the trailing arguments of the next
+    /// `CALL`. Taken (and cleared) when that `CALL` is lowered.
+    pending_kw_names: Option<Vec<String>>,
     blocks: Vec<BasicBlock<'ctx>>,
     offset_to_block: HashMap<usize, BasicBlock<'ctx>>,
     get_iter_to_for_iter: HashMap<usize, usize>,
@@ -196,5 +213,6 @@ enum CallTarget {
     Tuple,
     Reversed,
     ListMethod(String),
+    StringMethod(String),
     UserFunction(String),
 }

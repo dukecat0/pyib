@@ -41,6 +41,7 @@ enum AbstractCallTarget {
     Exit,
     Format,
     ListMethod(String),
+    StringMethod(String),
     UserFunction(String),
 }
 
@@ -190,7 +191,7 @@ fn transfer_instruction(
     state: &mut TypeState,
     instruction: &PyInstruction,
     function_names: &HashSet<String>,
-    function_return_tags: &HashMap<String, u64>,
+    function_return_tags: &HashMap<String, Option<u64>>,
     range_for_iters: &mut HashSet<usize>,
 ) {
     let pop_stack =
@@ -385,6 +386,10 @@ fn transfer_instruction(
                     state
                         .call_targets
                         .push(AbstractCallTarget::ListMethod(name.to_owned()));
+                } else if is_string_method(&name) {
+                    state
+                        .call_targets
+                        .push(AbstractCallTarget::StringMethod(name.to_owned()));
                 } else if name == "format" {
                     state.call_targets.push(AbstractCallTarget::Format);
                 }
@@ -425,9 +430,22 @@ fn transfer_instruction(
                         _ => AbstractType::Number,
                     }
                 }
+                Some(AbstractCallTarget::StringMethod(method)) => {
+                    if !state.stack.is_empty() {
+                        pop_stack(state);
+                    }
+                    match method.as_str() {
+                        "startswith" | "endswith" => AbstractType::Bool,
+                        "split" => AbstractType::List,
+                        _ => AbstractType::String,
+                    }
+                }
+                // A function whose returns disagree has no single tag, so the
+                // result must stay boxed.
                 Some(AbstractCallTarget::UserFunction(name)) => function_return_tags
                     .get(&name)
                     .copied()
+                    .flatten()
                     .map(return_tag_to_abstract)
                     .unwrap_or(AbstractType::Top),
                 Some(AbstractCallTarget::Str) => AbstractType::Top,
@@ -451,9 +469,19 @@ fn transfer_instruction(
         "POP_TOP" | "MAKE_FUNCTION" => {
             pop_stack(state);
             if instruction.opname == "MAKE_FUNCTION" {
+                // Each set flag bit pushed one more operand below the code
+                // object (defaults, kwdefaults, annotations, closure).
+                let flags = instruction.arg.unwrap_or(0);
+                for mask in [0x01, 0x02, 0x04, 0x08] {
+                    if flags & mask != 0 {
+                        pop_stack(state);
+                    }
+                }
                 state.stack.push(AbstractType::Number);
             }
         }
+        // Sets pending keyword names for the next CALL; no stack effect.
+        "KW_NAMES" => {}
         "RETURN_VALUE" | "RETURN_CONST" => {
             pop_stack(state);
         }
@@ -462,8 +490,15 @@ fn transfer_instruction(
         | "POP_JUMP_BACKWARD_IF_FALSE"
         | "POP_JUMP_IF_TRUE"
         | "POP_JUMP_FORWARD_IF_TRUE"
-        | "POP_JUMP_BACKWARD_IF_TRUE" => {
+        | "POP_JUMP_BACKWARD_IF_TRUE"
+        | "POP_JUMP_IF_NONE"
+        | "POP_JUMP_IF_NOT_NONE" => {
             pop_stack(state);
+        }
+        "IS_OP" => {
+            pop_stack(state);
+            pop_stack(state);
+            state.stack.push(AbstractType::Bool);
         }
         _ => {}
     }
@@ -473,7 +508,7 @@ fn transfer_block(
     instructions: &[PyInstruction],
     mut state: TypeState,
     function_names: &HashSet<String>,
-    function_return_tags: &HashMap<String, u64>,
+    function_return_tags: &HashMap<String, Option<u64>>,
     range_for_iters: &mut HashSet<usize>,
 ) -> TypeState {
     for instruction in instructions {
@@ -552,7 +587,7 @@ fn collect_param_names(unit: &CodeUnit) -> HashSet<String> {
 fn analyze_unit(
     unit: &CodeUnit,
     function_names: &HashSet<String>,
-    function_return_tags: &HashMap<String, u64>,
+    function_return_tags: &HashMap<String, Option<u64>>,
 ) -> SpecializationInfo {
     if unit.instructions.is_empty() {
         return SpecializationInfo::default();
@@ -644,7 +679,7 @@ fn analyze_unit(
 fn analyze_units(
     units: &[CodeUnit],
     function_names: &HashSet<String>,
-    function_return_tags: &HashMap<String, u64>,
+    function_return_tags: &HashMap<String, Option<u64>>,
 ) -> HashMap<String, SpecializationInfo> {
     units
         .iter()
