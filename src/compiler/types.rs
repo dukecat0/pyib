@@ -16,6 +16,9 @@ const TAG_NONE: u64 = 10;
 /// A class instance. Payload is an object id indexing `pyib_object_class` (the
 /// instance's class) and `pyib_object_attrs` (a dict id holding its attributes).
 const TAG_OBJECT: u64 = 11;
+/// `pathlib.Path`. The payload is a string id, like TAG_STRING; the tag is what
+/// makes `Path("/a") == "/a"` false and prints it as a path.
+const TAG_PATH: u64 = 12;
 /// Unit name of the compiled script's own module body.
 const MAIN_MODULE_BODY: &str = "__main__:<module>";
 const INITIAL_OBJECT_TABLE_CAPACITY: u64 = 256;

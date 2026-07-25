@@ -359,6 +359,45 @@ fn emit_object_load_attr<'ctx>(
     name: &str,
     object: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
+    // The receiver's tag is usually unknown here, so this path can be reached
+    // with something that is not an instance at all -- a Path returned from a
+    // function, say. Indexing the object tables with that payload reads far out
+    // of bounds and segfaults, so check the tag first and trap instead.
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while loading an attribute".to_owned())?;
+    let is_object = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            object.tag,
+            tag_const(state, TAG_OBJECT),
+            "attr_receiver_is_object",
+        )
+        .map_err(builder_error)?;
+    let object_bb = state.context.append_basic_block(function, "attr_on_object");
+    let not_object_bb = state
+        .context
+        .append_basic_block(function, "attr_not_object");
+    state
+        .builder
+        .build_conditional_branch(is_object, object_bb, not_object_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(not_object_bb);
+    state
+        .builder
+        .build_call(
+            state.exit_fn,
+            &[state.i32_type.const_int(1, false).into()],
+            "attr_not_object_exit",
+        )
+        .map_err(builder_error)?;
+    state.builder.build_unreachable().map_err(builder_error)?;
+
+    state.builder.position_at_end(object_bb);
     let attrs = emit_object_attrs(state, unit, object)?;
     let key = emit_attr_key(state, name)?;
 
@@ -376,11 +415,6 @@ fn emit_object_load_attr<'ctx>(
         .builder
         .build_int_compare(inkwell::IntPredicate::ULT, index, len, "attr_found")
         .map_err(builder_error)?;
-    let function = state
-        .builder
-        .get_insert_block()
-        .and_then(|block| block.get_parent())
-        .ok_or_else(|| "missing function while loading an attribute".to_owned())?;
     let found_bb = state.context.append_basic_block(function, "attr_found");
     let missing_bb = state.context.append_basic_block(function, "attr_missing");
     state

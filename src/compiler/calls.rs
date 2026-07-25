@@ -1537,6 +1537,10 @@ fn emit_load_attr<'ctx>(
                 .push(CallTarget::StringMethod(name.to_owned()));
             return push_value(state, unit, receiver);
         }
+        Some(TAG_PATH) => {
+            let receiver = pop_value(state, unit)?;
+            return emit_path_attribute(state, unit, instruction, &name, receiver);
+        }
         Some(TAG_DICT) if is_dict_method(&name) => {
             let receiver = pop_value(state, unit)?;
             unit.call_targets

@@ -711,6 +711,7 @@ fn emit_builtin_call<'ctx>(
 
     match name {
         "os.getenv" => emit_getenv(state, unit, instruction, args),
+        "pathlib.Path" => emit_pathlib_new(state, unit, instruction, args),
         "os.path.expanduser" => {
             expect_one(args)?;
             emit_path_expanduser(state, unit, args)

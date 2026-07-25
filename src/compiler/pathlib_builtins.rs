@@ -1,0 +1,413 @@
+// `pathlib.Path`.
+//
+// A `Path` is a string with a different set of operations, so rather than build
+// machinery for native classes it gets its own tag: `TAG_PATH`, whose payload is
+// a string id like `TAG_STRING`. Everything that already works on string ids --
+// content equality, the `os.path` helpers, printing -- applies directly, and the
+// tag is what makes `Path("/a") == "/a"` false and `print` render it as a path.
+//
+// Only the pure parts are here. Anything touching the filesystem (`mkdir`,
+// `exists`, `is_dir`, `open`) is rejected by name: those need syscalls whose
+// error reporting pyib has no way to surface, and `is_dir`/`is_file` would mean
+// depending on `struct stat`'s layout.
+
+/// `Path(...)` normalisation, which is *not* `normpath`: empty and `.`
+/// components are dropped and repeated separators collapse, but `..` is kept.
+/// CPython gives `Path("a/./b") == PosixPath("a/b")` and
+/// `Path("a/../b") == PosixPath("a/../b")`.
+fn emit_pathlib_normalize<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    text: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while building a Path".to_owned())?;
+    let idx = emit_string_index(state, text, "pathnew_idx")?;
+    let length = emit_string_len(state, idx)?;
+    let zero = state.i32_type.const_zero();
+    let one = state.i32_type.const_int(1, false);
+    let two = state.i32_type.const_int(2, false);
+
+    // Leading separators, with the same POSIX rule `normpath` uses: exactly two
+    // are preserved, one or three-or-more collapse to one.
+    let has_first = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SGT, length, zero, "pn_has_first")
+        .map_err(builder_error)?;
+    let first_raw = emit_is_separator_at(state, text, zero)?;
+    let first_sep = state
+        .builder
+        .build_and(has_first, first_raw, "pn_first")
+        .map_err(builder_error)?;
+    let has_second = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SGT, length, one, "pn_has_second")
+        .map_err(builder_error)?;
+    let second_raw = emit_is_separator_at(state, text, one)?;
+    let second_sep = state
+        .builder
+        .build_and(has_second, second_raw, "pn_second")
+        .map_err(builder_error)?;
+    let has_third = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SGT, length, two, "pn_has_third")
+        .map_err(builder_error)?;
+    let third_raw = emit_is_separator_at(state, text, two)?;
+    let third_sep = state
+        .builder
+        .build_and(has_third, third_raw, "pn_third")
+        .map_err(builder_error)?;
+    let not_third = state
+        .builder
+        .build_not(third_sep, "pn_not_third")
+        .map_err(builder_error)?;
+    let exactly_two = state
+        .builder
+        .build_and(second_sep, not_third, "pn_exactly_two")
+        .map_err(builder_error)?;
+    let when_absolute = state
+        .builder
+        .build_select(exactly_two, two, one, "pn_lead_abs")
+        .map_err(builder_error)?
+        .into_int_value();
+    let leading = state
+        .builder
+        .build_select(first_sep, when_absolute, zero, "pn_leading")
+        .map_err(builder_error)?
+        .into_int_value();
+
+    let separator = emit_path_separator(state)?;
+    let parts = emit_string_split(state, unit, text, separator)?;
+    let kept_id = allocate_list(state, unit)?;
+    let kept = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(kept_id, state.f64_type, "pn_kept_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_LIST),
+    };
+    let dot = runtime_string_value(state, string_id(state, ".")?)?;
+    let empty = runtime_string_value(state, string_id(state, "")?)?;
+
+    let count = emit_list_length(state, unit, parts)?;
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "pn_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, zero)
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "pn", index_ptr, count, |state| {
+        let index = state
+            .builder
+            .build_load(state.i32_type, index_ptr, "pn_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let part = emit_list_load_index(state, unit, parts, index)?;
+        let is_empty = emit_string_eq_call(state, part.value, empty.value)?;
+        let is_dot = emit_string_eq_call(state, part.value, dot.value)?;
+        let skip = state
+            .builder
+            .build_or(is_empty, is_dot, "pn_skip")
+            .map_err(builder_error)?;
+        let body = state.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let keep_bb = state.context.append_basic_block(body, "pn_keep");
+        let next_bb = state.context.append_basic_block(body, "pn_next");
+        state
+            .builder
+            .build_conditional_branch(skip, next_bb, keep_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(keep_bb);
+        emit_list_append_value(state, unit, kept, part)?;
+        state
+            .builder
+            .build_unconditional_branch(next_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(next_bb);
+        Ok(())
+    })?;
+
+    let body = emit_string_join(state, unit, separator, kept)?;
+
+    // Re-attach the leading separators.
+    let prefix_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "pn_prefix")
+        .map_err(builder_error)?;
+    let single = runtime_string_value(state, string_id(state, "/")?)?;
+    let double = runtime_string_value(state, string_id(state, "//")?)?;
+    let two_bb = state.context.append_basic_block(function, "pn_lead_two");
+    let check_one_bb = state.context.append_basic_block(function, "pn_check_one");
+    let one_bb = state.context.append_basic_block(function, "pn_lead_one");
+    let none_bb = state.context.append_basic_block(function, "pn_lead_none");
+    let joined_bb = state.context.append_basic_block(function, "pn_joined");
+
+    let lead_two = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::EQ, leading, two, "pn_lead_is_two")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(lead_two, two_bb, check_one_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(two_bb);
+    let two_result = emit_runtime_concat(state, double, body)?;
+    state
+        .builder
+        .build_store(prefix_ptr, two_result.value)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(joined_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(check_one_bb);
+    let is_absolute = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SGT, leading, zero, "pn_absolute")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_absolute, one_bb, none_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(one_bb);
+    let one_result = emit_runtime_concat(state, single, body)?;
+    state
+        .builder
+        .build_store(prefix_ptr, one_result.value)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(joined_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(none_bb);
+    state
+        .builder
+        .build_store(prefix_ptr, body.value)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(joined_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(joined_bb);
+    let combined = RuntimeValue {
+        value: state
+            .builder
+            .build_load(state.f64_type, prefix_ptr, "pn_prefix_load")
+            .map_err(builder_error)?
+            .into_float_value(),
+        tag: tag_const(state, TAG_STRING),
+    };
+    // An empty result is `.`, as CPython reports for `Path("")`.
+    let combined_idx = emit_string_index(state, combined, "pn_combined_idx")?;
+    let combined_len = emit_string_len(state, combined_idx)?;
+    let blank = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SLE, combined_len, zero, "pn_blank")
+        .map_err(builder_error)?;
+    let final_value = state
+        .builder
+        .build_select(blank, dot.value, combined.value, "pn_final")
+        .map_err(builder_error)?
+        .into_float_value();
+    Ok(RuntimeValue {
+        value: final_value,
+        tag: tag_const(state, TAG_STRING),
+    })
+}
+
+/// Wrap a string value as a `Path` without re-normalising it.
+fn as_path_value<'ctx>(state: &CompilerState<'ctx>, text: RuntimeValue<'ctx>) -> RuntimeValue<'ctx> {
+    RuntimeValue {
+        value: text.value,
+        tag: tag_const(state, TAG_PATH),
+    }
+}
+
+/// The string behind a `Path`, for operations that work on the text.
+fn path_as_string<'ctx>(
+    state: &CompilerState<'ctx>,
+    path: RuntimeValue<'ctx>,
+) -> RuntimeValue<'ctx> {
+    RuntimeValue {
+        value: path.value,
+        tag: tag_const(state, TAG_STRING),
+    }
+}
+
+/// `Path(a, b, ...)`: join the arguments, then normalise.
+fn emit_pathlib_new<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    if args.is_empty() {
+        return Err(error_at(
+            instruction,
+            "Path() with no arguments is not supported",
+        ));
+    }
+    // Arguments may themselves be Paths; the payload is a string id either way.
+    let mut joined = path_as_string(state, args[0].runtime);
+    for arg in &args[1..] {
+        let text = path_as_string(state, arg.runtime);
+        joined = emit_path_join_step(state, joined, text)?;
+    }
+    let normalised = emit_pathlib_normalize(state, unit, joined)?;
+    Ok(as_path_value(state, normalised))
+}
+
+/// `path / other`, which joins and re-normalises.
+fn emit_path_truediv<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    left: RuntimeValue<'ctx>,
+    right: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let head = path_as_string(state, left);
+    let tail = path_as_string(state, right);
+    let joined = emit_path_join_step(state, head, tail)?;
+    let normalised = emit_pathlib_normalize(state, unit, joined)?;
+    Ok(as_path_value(state, normalised))
+}
+
+/// `/` when the left tag is only known at runtime: join if it turns out to be a
+/// Path, divide otherwise.
+///
+/// Without this, a Path reaching `/` with an unknown tag -- read back from an
+/// instance attribute, a container, or a mixed-return function -- took the
+/// numeric path and divided the two string *ids*, producing a plausible-looking
+/// number instead of a path.
+fn emit_dynamic_truediv<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while dividing".to_owned())?;
+    let result_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "div_result")
+        .map_err(builder_error)?;
+    let tag_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "div_result_tag")
+        .map_err(builder_error)?;
+    let path_bb = state.context.append_basic_block(function, "div_path");
+    let numeric_bb = state.context.append_basic_block(function, "div_numeric");
+    let after_bb = state.context.append_basic_block(function, "div_after");
+
+    let is_path = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            lhs.tag,
+            tag_const(state, TAG_PATH),
+            "div_lhs_is_path",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_path, path_bb, numeric_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(path_bb);
+    let joined = emit_path_truediv(state, unit, lhs, rhs)?;
+    state
+        .builder
+        .build_store(result_ptr, joined.value)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(tag_ptr, joined.tag)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(numeric_bb);
+    let quotient = state
+        .builder
+        .build_float_div(lhs.value, rhs.value, "div_numeric_result")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(result_ptr, quotient)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(tag_ptr, tag_const(state, TAG_NUMBER))
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(after_bb);
+    Ok(RuntimeValue {
+        value: state
+            .builder
+            .build_load(state.f64_type, result_ptr, "div_result_load")
+            .map_err(builder_error)?
+            .into_float_value(),
+        tag: state
+            .builder
+            .build_load(state.i32_type, tag_ptr, "div_tag_load")
+            .map_err(builder_error)?
+            .into_int_value(),
+    })
+}
+
+/// `path.name` (a plain string) and `path.parent` (another `Path`). Reached
+/// only when the receiver's tag is known at compile time; a Path arriving with
+/// a runtime tag -- from a function or method return -- is not routed here.
+fn emit_path_attribute<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    path: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let text = path_as_string(state, path);
+    let arg = [StackValueInfo {
+        runtime: text,
+        known_string_id: None,
+        known_tag: Some(TAG_STRING),
+    }];
+    match name {
+        "name" => {
+            let value = emit_path_basename(state, &arg)?;
+            push_value(state, unit, value)
+        }
+        "parent" => {
+            let head = emit_path_dirname(state, &arg)?;
+            // dirname("a") is "", which as a Path is ".".
+            let normalised = emit_pathlib_normalize(state, unit, head)?;
+            let value = as_path_value(state, normalised);
+            push_value(state, unit, value)
+        }
+        _ => Err(error_at(
+            instruction,
+            format!(
+                "'Path.{name}' is not supported; only .name and .parent are, and \
+                 filesystem operations are not implemented at all"
+            ),
+        )),
+    }
+}

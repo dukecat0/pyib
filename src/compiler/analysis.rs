@@ -520,9 +520,13 @@ fn infer_binary_result_tag(symbol: &str, lhs: Option<u64>, rhs: Option<u64>) -> 
     match symbol {
         "+" | "+=" if lhs == Some(TAG_STRING) || rhs == Some(TAG_STRING) => Some(TAG_STRING),
         "%" | "%=" if lhs == Some(TAG_STRING) => Some(TAG_STRING),
-        "+" | "+=" | "-" | "-=" | "*" | "*=" | "/" | "/=" | "//" | "//=" | "%" | "%=" => {
-            Some(TAG_NUMBER)
-        }
+        // `/` joins when the left side is a Path, so it only yields a number
+        // when the left side is known to be one. Claiming TAG_NUMBER regardless
+        // made a function returning `Path(a) / b` report a number, and the
+        // caller then rendered the path's string id as a float.
+        "/" | "/=" if lhs == Some(TAG_PATH) => Some(TAG_PATH),
+        "/" | "/=" => (lhs == Some(TAG_NUMBER)).then_some(TAG_NUMBER),
+        "+" | "+=" | "-" | "-=" | "*" | "*=" | "//" | "//=" | "%" | "%=" => Some(TAG_NUMBER),
         _ => None,
     }
 }

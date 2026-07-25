@@ -461,7 +461,11 @@ fn emit_to_string<'ctx>(
         .known_tag
         .or_else(|| value.runtime.tag.get_zero_extended_constant());
     match known {
-        Some(TAG_STRING) => Ok(value.runtime),
+        // A Path's payload is a string id, so its text is the value itself.
+        Some(TAG_STRING) | Some(TAG_PATH) => Ok(RuntimeValue {
+            value: value.runtime.value,
+            tag: tag_const(state, TAG_STRING),
+        }),
         Some(TAG_BOOL) => Ok(RuntimeValue {
             value: emit_bool_string_id(state, value.runtime.value)?,
             tag: tag_const(state, TAG_STRING),
@@ -521,9 +525,18 @@ fn emit_to_string_runtime<'ctx>(
     let check_bool_bb = state.context.append_basic_block(function, "str_check_bool");
     let check_none_bb = state.context.append_basic_block(function, "str_check_none");
 
-    let is_string = state
+    let is_string_tag = state
         .builder
         .build_int_compare(inkwell::IntPredicate::EQ, value.tag, tag_const(state, TAG_STRING), "str_tag_is_string")
+        .map_err(builder_error)?;
+    // A Path carries a string id too, so it renders the same way.
+    let is_path_tag = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::EQ, value.tag, tag_const(state, TAG_PATH), "str_tag_is_path")
+        .map_err(builder_error)?;
+    let is_string = state
+        .builder
+        .build_or(is_string_tag, is_path_tag, "str_tag_texty")
         .map_err(builder_error)?;
     state
         .builder

@@ -32,7 +32,7 @@ fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
                         }
                         // `split` builds a list; `join` consumes one;
                         // `os.path.normpath` splits into components.
-                        "split" | "join" | "normpath" => uses_list = true,
+                        "split" | "join" | "normpath" | "Path" => uses_list = true,
                         // `os.environ` is materialised as a dict, which
                         // `getenv` and `expanduser` read too.
                         "environ" | "getenv" | "expanduser" => uses_dict = true,

@@ -32,3 +32,4 @@ include!("compiler/objects.rs");
 include!("compiler/builtins.rs");
 include!("compiler/path_builtins.rs");
 include!("compiler/env_builtins.rs");
+include!("compiler/pathlib_builtins.rs");

@@ -65,6 +65,13 @@ rather than approximating); and `os.environ` with `os.getenv`. All are reachable
 as `os.sep` / `os.path.join` or via `from os import sep` /
 `from os.path import join`.
 
+`pathlib.Path` is a tagged value rather than a class: construction (with
+Path's own normalisation, which keeps `..`), `str()`, printing, `/`, `.name`,
+`.parent`, and equality by text all work. Filesystem operations (`mkdir`,
+`exists`, `is_dir`, `open`) are not implemented. `.name`/`.parent` need the
+receiver's tag to be known at compile time, so they cannot be read directly off
+a function's return value.
+
 `os.environ` is a real dict, built from the process environment at startup, so
 `[]`, `in`, `.get()`, `len()`, and assignment all work on it. `os.getenv` and
 `expanduser` read that same mapping, so assigning to `os.environ` is visible to

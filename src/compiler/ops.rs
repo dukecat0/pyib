@@ -175,6 +175,18 @@ fn emit_binary_op<'ctx>(
         return push_number(state, unit, out);
     }
 
+    if matches!(symbol, "/" | "/=") && known_or_const_tag(lhs, TAG_PATH) {
+        let value = emit_path_truediv(state, unit, lhs.runtime, rhs.runtime)?;
+        return push_value(state, unit, value);
+    }
+
+    // The left tag is not known here, so `/` could be a path join or a numeric
+    // division; decide at runtime rather than assuming numbers.
+    if matches!(symbol, "/" | "/=") && known_tag_of(lhs).is_none() {
+        let value = emit_dynamic_truediv(state, unit, lhs.runtime, rhs.runtime)?;
+        return push_value(state, unit, value);
+    }
+
     if matches!(symbol, "+" | "+=")
         && (known_or_const_tag(lhs, TAG_STRING) || known_or_const_tag(rhs, TAG_STRING))
     {
@@ -802,7 +814,7 @@ fn emit_runtime_equal<'ctx>(
         if left != right {
             return Ok(state.context.bool_type().const_zero());
         }
-        if left == TAG_STRING {
+        if left == TAG_STRING || left == TAG_PATH {
             return emit_string_eq_call(state, lhs.value, rhs.value);
         }
         return value_eq();
@@ -859,7 +871,9 @@ fn emit_runtime_equal<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(tag_match_bb);
-    let is_string = state
+    // Both tags are equal here, so testing one is enough. Paths compare by
+    // text like strings; their payload is a string id.
+    let eq_is_string = state
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
@@ -867,6 +881,19 @@ fn emit_runtime_equal<'ctx>(
             tag_const(state, TAG_STRING),
             "eq_is_string",
         )
+        .map_err(builder_error)?;
+    let eq_is_path = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            lhs.tag,
+            tag_const(state, TAG_PATH),
+            "eq_is_path",
+        )
+        .map_err(builder_error)?;
+    let is_string = state
+        .builder
+        .build_or(eq_is_string, eq_is_path, "eq_texty")
         .map_err(builder_error)?;
     state
         .builder

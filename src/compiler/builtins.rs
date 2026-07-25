@@ -69,6 +69,7 @@ fn builtin_string_constants() -> &'static [(&'static str, &'static str, &'static
 /// would produce quietly wrong paths, so a Windows build rejects these instead.
 static BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
     ("os", "getenv"),
+    ("pathlib", "Path"),
     ("os.path", "expanduser"),
     ("os.path", "join"),
     ("os.path", "basename"),

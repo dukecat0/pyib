@@ -381,9 +381,31 @@ iteration, printing).
   was 0 -- it now checks for a string first. And iterating a dict read the *list*
   tables at the dict's id, silently looping zero times; that is now rejected,
   since implementing it belongs with the dict improvements item below.
-- [ ] **Stdlib stage 4: `pathlib.Path`.** A native class whose methods are
-  backed by builtins; needs machinery for native methods on a native class,
-  which nothing else currently requires.
+- [x] **Stdlib stage 4: `pathlib.Path` (pure parts).** No native-class
+  machinery was needed after all: a `Path` is a string with different
+  operations, so it gets its own tag. `TAG_PATH` carries a string id like
+  `TAG_STRING`, and the tag is what makes `Path("/a") == "/a"` false and prints
+  it as a path. `src/compiler/pathlib_builtins.rs`.
+
+  Working: `Path(a, b, ...)` with its own normalisation (empty and `.`
+  components dropped, repeated separators collapsed, `..` *kept* -- Path is not
+  normpath), `str()`, printing (bare at top level, `PosixPath('...')` inside a
+  container, matching CPython's str/repr split), the `/` operator, `.name`,
+  `.parent`, and equality by text. Covered by `tests/pathlib_path.py`.
+
+  Not implemented: everything touching the filesystem -- `mkdir`, `exists`,
+  `is_dir`, `open`, `iterdir`. Those need syscalls whose errors pyib cannot
+  surface, and `is_dir`/`is_file` would mean depending on `struct stat`'s
+  layout. platformdirs needs `Path.mkdir(parents=True, exist_ok=True)`, so that
+  is the next piece if this is taken further.
+- [ ] **Runtime attribute dispatch.** `.name` and `.parent` only work when the
+  receiver's tag is known at compile time. Read off a function or method return
+  -- `under("/base", "leaf").name` -- the tag is only known at runtime, and
+  `LOAD_ATTR` falls through to the instance-attribute path. That used to index
+  the object tables with a string id and segfault; it now traps cleanly, but the
+  real fix is to dispatch on the tag at runtime and route `TAG_PATH` to the path
+  attributes and `TAG_OBJECT` to the attribute dict. The same gap applies to any
+  future tag with attributes.
 - [ ] Longer-term: generators, star-unpacking (`UNPACK_EX`), and richer
   exceptions (messages/args, `raise ... from`, custom exception classes, more
   builtin operations wired to raise: index-out-of-range, `KeyError`, etc.).

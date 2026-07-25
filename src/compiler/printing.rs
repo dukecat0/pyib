@@ -164,6 +164,7 @@ fn emit_print_dispatch<'ctx>(
     let string_bb = state.context.append_basic_block(function, "print_string");
     let number_bb = state.context.append_basic_block(function, "print_number");
     let none_bb = state.context.append_basic_block(function, "print_none");
+    let path_bb = state.context.append_basic_block(function, "print_path");
     // Lists and tuples share the list id tables, and dicts the dict tables. When
     // the program never builds them the tables are dummy globals, so route those
     // tags at number (they can never occur) rather than emitting loads of a dummy.
@@ -197,6 +198,7 @@ fn emit_print_dispatch<'ctx>(
     state.builder.position_at_end(dispatch_non_bool);
     for (tag, target, label) in [
         (TAG_NONE, Some(none_bb), "none"),
+        (TAG_PATH, Some(path_bb), "path"),
         (TAG_LIST, list_bb, "list"),
         (TAG_TUPLE, tuple_bb, "tuple"),
         (TAG_DICT, dict_bb, "dict"),
@@ -299,6 +301,73 @@ fn emit_print_dispatch<'ctx>(
             state.printf_fn,
             &[none_text.as_pointer_value().into()],
             "print_none_call",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    // `print(Path("/a"))` shows `/a`, but inside a container CPython uses repr:
+    // `[PosixPath('/a')]`. The wrapper is emitted around the ordinary string
+    // printer, which already handles the quoting.
+    state.builder.position_at_end(path_bb);
+    let wants_repr = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            repr,
+            state.i32_type.const_zero(),
+            "path_wants_repr",
+        )
+        .map_err(builder_error)?;
+    let path_open_bb = state.context.append_basic_block(function, "print_path_open");
+    let path_text_bb = state.context.append_basic_block(function, "print_path_text");
+    let path_tail_bb = state.context.append_basic_block(function, "print_path_tail");
+    let path_close_bb = state.context.append_basic_block(function, "print_path_close");
+    state
+        .builder
+        .build_conditional_branch(wants_repr, path_open_bb, path_text_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(path_open_bb);
+    let open_text = state
+        .builder
+        .build_global_string_ptr("PosixPath(", "path_open")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_call(
+            state.printf_fn,
+            &[open_text.as_pointer_value().into()],
+            "print_path_open_call",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(path_text_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(path_text_bb);
+    emit_print_string_value(state, function, value.value, repr, path_tail_bb)?;
+
+    state.builder.position_at_end(path_tail_bb);
+    state
+        .builder
+        .build_conditional_branch(wants_repr, path_close_bb, after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(path_close_bb);
+    let close_text = state
+        .builder
+        .build_global_string_ptr(")", "path_close")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_call(
+            state.printf_fn,
+            &[close_text.as_pointer_value().into()],
+            "print_path_close_call",
         )
         .map_err(builder_error)?;
     state
