@@ -149,6 +149,17 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into()], false),
         None,
     );
+    // Declared up front so its own body (emitted later) can call itself for
+    // nested container elements.
+    let print_value_fn = module.add_function(
+        "pyib_print_value",
+        context.void_type().fn_type(
+            &[f64_type.into(), i32_type.into(), i32_type.into()],
+            false,
+        ),
+        None,
+    );
+    print_value_fn.set_linkage(Linkage::Internal);
     let string_ptrs_ptr = internal_global!(&module, ptr_type, "pyib_string_ptrs");
     let string_lengths_ptr = internal_global!(&module, ptr_type, "pyib_string_lengths");
     let next_string_id_ptr = internal_global!(&module, i32_type, "pyib_next_string_id");
@@ -225,6 +236,7 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         exit_fn,
         snprintf_fn,
         memcpy_fn,
+        print_value_fn,
         string_ptrs_ptr,
         string_lengths_ptr,
         next_string_id_ptr,
@@ -243,6 +255,8 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         exc_type_ptr,
         exc_current_ptr,
     };
+
+    emit_print_value_function(&mut state)?;
 
     for unit in units {
         let spec = unit_specializations

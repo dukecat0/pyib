@@ -539,15 +539,28 @@ fn collect_unit_string_constants(
     for instruction in &unit.instructions {
         match instruction.opname.as_str() {
             "LOAD_CONST" => {
-                if let JsonValue::String(value) = &instruction.argval {
-                    if value.starts_with("<code object ") {
-                        stack.push(None);
-                    } else {
-                        intern_string(ids, values, value);
-                        stack.push(Some(value.clone()));
+                match &instruction.argval {
+                    JsonValue::String(value) => {
+                        if value.starts_with("<code object ") {
+                            stack.push(None);
+                        } else {
+                            intern_string(ids, values, value);
+                            stack.push(Some(value.clone()));
+                        }
                     }
-                } else {
-                    stack.push(None);
+                    // Constant-folded tuple/list literals carry their elements
+                    // inline, so any string element needs interning too --
+                    // otherwise `["a", 1]` (folded to a const tuple plus
+                    // LIST_EXTEND) fails to resolve its string ids.
+                    JsonValue::Array(elements) => {
+                        for element in elements {
+                            if let JsonValue::String(value) = element {
+                                intern_string(ids, values, value);
+                            }
+                        }
+                        stack.push(None);
+                    }
+                    _ => stack.push(None),
                 }
             }
             "LOAD_NAME" | "LOAD_FAST" | "LOAD_GLOBAL" => {

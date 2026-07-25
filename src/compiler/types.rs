@@ -55,6 +55,10 @@ struct CompilerState<'ctx> {
     exit_fn: FunctionValue<'ctx>,
     snprintf_fn: FunctionValue<'ctx>,
     memcpy_fn: FunctionValue<'ctx>,
+    /// Recursive runtime printer: `(value, tag, repr) -> void`. Containers can
+    /// nest to arbitrary depth and the element tag is only known at runtime, so
+    /// element rendering has to recurse at *runtime* rather than during emission.
+    print_value_fn: FunctionValue<'ctx>,
     string_ptrs_ptr: PointerValue<'ctx>,
     string_lengths_ptr: PointerValue<'ctx>,
     next_string_id_ptr: PointerValue<'ctx>,

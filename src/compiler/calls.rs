@@ -119,9 +119,7 @@ fn emit_call<'ctx>(
 
     match unit.call_targets.pop() {
         Some(CallTarget::Print) => {
-            for arg in args {
-                emit_print_value(state, unit, arg.runtime)?;
-            }
+            emit_print_call(state, &args)?;
             push_number(state, unit, state.f64_type.const_float(0.0))
         }
         Some(CallTarget::Range) => {

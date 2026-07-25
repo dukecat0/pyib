@@ -27,10 +27,26 @@ iteration, printing).
   `exit(1)` with no output. Print a one-line diagnostic ("TypeError at offset
   N") before exiting, and add checks for index out of range, pop from empty
   list, divide by zero, and `min`/`max` of an empty sequence.
-- [ ] **Multi-arg `print`.** `print(a, b)` prints each value on its own line;
-  CPython separates with spaces on one line. Also, nested containers print
-  elements with `%.15g` only, so `[[1, 2]]`, and strings or bools inside lists,
-  render incorrectly.
+- [x] **Multi-arg `print`.** `print(a, b)` now separates values with a single
+  space and ends with one newline (CPython's default `sep=' '`/`end='\n'`).
+  Container elements previously printed via `%.15g` on the raw value, so a
+  nested list showed its id (`[[1, 2]]` printed `[0]`) and strings/bools inside
+  lists printed as ids/numbers. Rendering now goes through a recursive runtime
+  helper `pyib_print_value(value, tag, repr)` (`src/compiler/printing.rs`):
+  containers nest arbitrarily deep and the element tag is only known at
+  runtime, so recursion has to happen at *runtime* rather than during emission
+  (emitting nested dispatch inline would not terminate). The `repr` flag
+  selects CPython's container semantics, so strings are quoted inside
+  containers (`['hi']`) but bare at top level (`hi`). Also fixed a related gap
+  in `collect_unit_string_constants`: string elements of constant-folded
+  tuple/list literals were never interned, so `["a", 1]` failed to compile.
+  Covered by `tests/print_formatting.py`. Remaining gaps: `None` prints as `0`
+  because there is no `TAG_NONE` (a real fix needs a distinct tag, not just a
+  print change); string repr does not escape embedded quotes/backslashes, so
+  `["it's"]` renders `['it's']` instead of CPython's `["it's"]`; and `sep=`/
+  `end=` keyword arguments and nested constant tuples like `(1, ("x", False))`
+  are still rejected, falling back to the Python launcher (so output stays
+  correct, just not native).
 - [ ] **Audit `known_tag_locals` across control flow.** The compile-time tag map
   persists linearly across basic blocks, so a variable assigned different types
   on two branches can be miscompiled after the merge point. The specializer

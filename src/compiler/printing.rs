@@ -1,22 +1,174 @@
-fn emit_print_value<'ctx>(
+/// Emit a `print(...)` call: values separated by a single space, one trailing
+/// newline, matching CPython's default `sep=' '` / `end='\n'`.
+fn emit_print_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<(), String> {
+    for (index, arg) in args.iter().enumerate() {
+        if index > 0 {
+            let space = state
+                .builder
+                .build_global_string_ptr(" ", "print_sep")
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_call(
+                    state.printf_fn,
+                    &[space.as_pointer_value().into()],
+                    "print_sep_call",
+                )
+                .map_err(builder_error)?;
+        }
+        // Top level uses str() semantics, so strings print unquoted (repr = 0).
+        emit_print_value_call(state, arg.runtime, false)?;
+    }
+    let newline = state
+        .builder
+        .build_global_string_ptr("\n", "print_end")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_call(
+            state.printf_fn,
+            &[newline.as_pointer_value().into()],
+            "print_end_call",
+        )
+        .map_err(builder_error)?;
+    Ok(())
+}
+
+/// Call the recursive runtime printer for one value. `repr` selects repr()
+/// semantics (quoted strings), which CPython uses for container elements.
+fn emit_print_value_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+    repr: bool,
+) -> Result<(), String> {
+    state
+        .builder
+        .build_call(
+            state.print_value_fn,
+            &[
+                value.value.into(),
+                value.tag.into(),
+                state.i32_type.const_int(repr as u64, false).into(),
+            ],
+            "print_value_call",
+        )
+        .map_err(builder_error)?;
+    Ok(())
+}
+
+/// Build a `UnitState` for use inside `pyib_print_value`. The printer only
+/// touches the list/dict/string id tables (module globals); the operand stack
+/// and local slots are never used, so those get fresh throwaway allocas.
+fn print_unit_state<'ctx>(state: &CompilerState<'ctx>) -> Result<UnitState<'ctx>, String> {
+    Ok(UnitState {
+        stack_ptr: state
+            .builder
+            .build_alloca(state.stack_type, "print_stack")
+            .map_err(builder_error)?,
+        tag_stack_ptr: state
+            .builder
+            .build_alloca(state.tag_stack_type, "print_stack_tags")
+            .map_err(builder_error)?,
+        sp_ptr: state
+            .builder
+            .build_alloca(state.i32_type, "print_sp")
+            .map_err(builder_error)?,
+        local_reprs: HashMap::new(),
+        list_value_ptrs_ptr: state.list_value_ptrs_ptr,
+        list_tag_ptrs_ptr: state.list_tag_ptrs_ptr,
+        list_lengths_ptr: state.list_lengths_ptr,
+        list_capacities_ptr: state.list_capacities_ptr,
+        next_list_id_ptr: state.next_list_id_ptr,
+        list_table_capacity_ptr: state.list_table_capacity_ptr,
+        dict_key_values_ptr: state.dict_key_values_ptr,
+        dict_key_tags_ptr: state.dict_key_tags_ptr,
+        dict_values_ptr: state.dict_values_ptr,
+        dict_value_tags_ptr: state.dict_value_tags_ptr,
+        dict_lengths_ptr: state.dict_lengths_ptr,
+        dict_capacities_ptr: state.dict_capacities_ptr,
+        next_dict_id_ptr: state.next_dict_id_ptr,
+        dict_table_capacity_ptr: state.dict_table_capacity_ptr,
+        known_string_locals: HashMap::new(),
+        known_tag_locals: HashMap::new(),
+        call_targets: Vec::new(),
+        blocks: Vec::new(),
+        offset_to_block: HashMap::new(),
+        get_iter_to_for_iter: HashMap::new(),
+        iterators: HashMap::new(),
+        known_string_stack: Vec::new(),
+        known_tag_stack: Vec::new(),
+        range_for_iters: HashSet::new(),
+        slice_slots: HashMap::new(),
+        next_slice_id: 0,
+        none_stack: Vec::new(),
+        known_slice_stack: Vec::new(),
+        range_args: None,
+        cleanup_runtime_on_return: false,
+        exc_table: Vec::new(),
+        exc_landing_pads: HashMap::new(),
+        exc_handler_info: HashMap::new(),
+    })
+}
+
+/// Emit the body of `pyib_print_value(value, tag, repr)`. Prints one value with
+/// no trailing newline, recursing into container elements at runtime.
+fn emit_print_value_function<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
+    let function = state.print_value_fn;
+    let entry = state.context.append_basic_block(function, "entry");
+    state.builder.position_at_end(entry);
+
+    let value = RuntimeValue {
+        value: function
+            .get_nth_param(0)
+            .ok_or_else(|| "print helper is missing its value parameter".to_owned())?
+            .into_float_value(),
+        tag: function
+            .get_nth_param(1)
+            .ok_or_else(|| "print helper is missing its tag parameter".to_owned())?
+            .into_int_value(),
+    };
+    let repr = function
+        .get_nth_param(2)
+        .ok_or_else(|| "print helper is missing its repr parameter".to_owned())?
+        .into_int_value();
+
+    let unit = print_unit_state(state)?;
+    // Every branch below terminates by jumping here, which returns.
+    let after_bb = state.context.append_basic_block(function, "print_ret");
+
+    emit_print_dispatch(state, &unit, function, value, repr, after_bb)?;
+
+    state.builder.position_at_end(after_bb);
+    state.builder.build_return(None).map_err(builder_error)?;
+    Ok(())
+}
+
+fn emit_print_dispatch<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
+    function: FunctionValue<'ctx>,
     value: RuntimeValue<'ctx>,
+    repr: IntValue<'ctx>,
+    after_bb: BasicBlock<'ctx>,
 ) -> Result<(), String> {
-    let current_block = state
-        .builder
-        .get_insert_block()
-        .ok_or_else(|| "missing current basic block while printing".to_owned())?;
-    let function = current_block
-        .get_parent()
-        .ok_or_else(|| "missing current function while printing".to_owned())?;
     let bool_bb = state.context.append_basic_block(function, "print_bool");
     let string_bb = state.context.append_basic_block(function, "print_string");
-    let list_bb = state.context.append_basic_block(function, "print_list");
-    let tuple_bb = state.context.append_basic_block(function, "print_tuple");
-    let dict_bb = state.context.append_basic_block(function, "print_dict");
     let number_bb = state.context.append_basic_block(function, "print_number");
-    let after_bb = state.context.append_basic_block(function, "print_after");
+    // Lists and tuples share the list id tables, and dicts the dict tables. When
+    // the program never builds them the tables are dummy globals, so route those
+    // tags at number (they can never occur) rather than emitting loads of a dummy.
+    let list_bb = state
+        .uses_list
+        .then(|| state.context.append_basic_block(function, "print_list"));
+    let tuple_bb = state
+        .uses_list
+        .then(|| state.context.append_basic_block(function, "print_tuple"));
+    let dict_bb = state
+        .uses_dict
+        .then(|| state.context.append_basic_block(function, "print_dict"));
 
     let is_bool = state
         .builder
@@ -36,60 +188,31 @@ fn emit_print_value<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(dispatch_non_bool);
-    let is_list = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            value.tag,
-            tag_const(state, TAG_LIST),
-            "is_list",
-        )
-        .map_err(builder_error)?;
-    let dispatch_non_list = state
-        .context
-        .append_basic_block(function, "print_dispatch_non_list");
-    state
-        .builder
-        .build_conditional_branch(is_list, list_bb, dispatch_non_list)
-        .map_err(builder_error)?;
+    for (tag, target, label) in [
+        (TAG_LIST, list_bb, "list"),
+        (TAG_TUPLE, tuple_bb, "tuple"),
+        (TAG_DICT, dict_bb, "dict"),
+    ] {
+        let Some(target) = target else { continue };
+        let matches = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                value.tag,
+                tag_const(state, tag),
+                &format!("is_{label}"),
+            )
+            .map_err(builder_error)?;
+        let next = state
+            .context
+            .append_basic_block(function, &format!("print_dispatch_non_{label}"));
+        state
+            .builder
+            .build_conditional_branch(matches, target, next)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(next);
+    }
 
-    state.builder.position_at_end(dispatch_non_list);
-    let is_tuple = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            value.tag,
-            tag_const(state, TAG_TUPLE),
-            "is_tuple",
-        )
-        .map_err(builder_error)?;
-    let dispatch_non_tuple = state
-        .context
-        .append_basic_block(function, "print_dispatch_non_tuple");
-    state
-        .builder
-        .build_conditional_branch(is_tuple, tuple_bb, dispatch_non_tuple)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(dispatch_non_tuple);
-    let is_dict = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            value.tag,
-            tag_const(state, TAG_DICT),
-            "is_dict",
-        )
-        .map_err(builder_error)?;
-    let dispatch_non_dict = state
-        .context
-        .append_basic_block(function, "print_dispatch_non_dict");
-    state
-        .builder
-        .build_conditional_branch(is_dict, dict_bb, dispatch_non_dict)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(dispatch_non_dict);
     let is_string = state
         .builder
         .build_int_compare(
@@ -124,7 +247,7 @@ fn emit_print_value<'ctx>(
     state.builder.position_at_end(true_bb);
     let true_text = state
         .builder
-        .build_global_string_ptr("True\n", "true_text")
+        .build_global_string_ptr("True", "true_text")
         .map_err(builder_error)?;
     state
         .builder
@@ -142,7 +265,7 @@ fn emit_print_value<'ctx>(
     state.builder.position_at_end(false_bb);
     let false_text = state
         .builder
-        .build_global_string_ptr("False\n", "false_text")
+        .build_global_string_ptr("False", "false_text")
         .map_err(builder_error)?;
     state
         .builder
@@ -158,21 +281,27 @@ fn emit_print_value<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(string_bb);
-    emit_print_string_value(state, value.value, after_bb)?;
+    emit_print_string_value(state, function, value.value, repr, after_bb)?;
 
-    state.builder.position_at_end(list_bb);
-    emit_print_sequence_value(state, unit, value, after_bb, false)?;
+    if let Some(list_bb) = list_bb {
+        state.builder.position_at_end(list_bb);
+        emit_print_sequence_value(state, unit, value, after_bb, false)?;
+    }
 
-    state.builder.position_at_end(tuple_bb);
-    emit_print_sequence_value(state, unit, value, after_bb, true)?;
+    if let Some(tuple_bb) = tuple_bb {
+        state.builder.position_at_end(tuple_bb);
+        emit_print_sequence_value(state, unit, value, after_bb, true)?;
+    }
 
-    state.builder.position_at_end(dict_bb);
-    emit_print_dict_value(state, unit, value, after_bb)?;
+    if let Some(dict_bb) = dict_bb {
+        state.builder.position_at_end(dict_bb);
+        emit_print_dict_value(state, unit, value, after_bb)?;
+    }
 
     state.builder.position_at_end(number_bb);
     let fmt = state
         .builder
-        .build_global_string_ptr("%.15g\n", "fmt_print")
+        .build_global_string_ptr("%.15g", "fmt_print")
         .map_err(builder_error)?;
     state
         .builder
@@ -187,8 +316,6 @@ fn emit_print_value<'ctx>(
         .build_unconditional_branch(after_bb)
         .map_err(builder_error)?;
 
-    state.builder.position_at_end(after_bb);
-    let _ = unit;
     Ok(())
 }
 
@@ -304,7 +431,7 @@ fn emit_print_dict_value<'ctx>(
                 .map_err(builder_error)?
                 .into_int_value(),
         };
-        emit_print_inline_value(state, unit, key)?;
+        emit_print_element_value(state, key)?;
         let colon = state
             .builder
             .build_global_string_ptr(": ", "dict_colon")
@@ -313,11 +440,11 @@ fn emit_print_dict_value<'ctx>(
             .builder
             .build_call(state.printf_fn, &[colon.as_pointer_value().into()], "print_dict_colon")
             .map_err(builder_error)?;
-        emit_print_inline_value(state, unit, value)
+        emit_print_element_value(state, value)
     })?;
     let close = state
         .builder
-        .build_global_string_ptr("}\n", "dict_close")
+        .build_global_string_ptr("}", "dict_close")
         .map_err(builder_error)?;
     state
         .builder
@@ -407,7 +534,7 @@ fn emit_print_sequence_value<'ctx>(
 
         state.builder.position_at_end(value_bb);
         let item = emit_list_load_index(state, unit, list, index)?;
-        emit_print_inline_value(state, unit, item)
+        emit_print_element_value(state, item)
     })?;
     if as_tuple {
         // CPython renders single-element tuples with a trailing comma: (1,)
@@ -458,7 +585,7 @@ fn emit_print_sequence_value<'ctx>(
     }
     let close = state
         .builder
-        .build_global_string_ptr(if as_tuple { ")\n" } else { "]\n" }, "seq_close")
+        .build_global_string_ptr(if as_tuple { ")" } else { "]" }, "seq_close")
         .map_err(builder_error)?;
     state
         .builder
@@ -475,55 +602,75 @@ fn emit_print_sequence_value<'ctx>(
     Ok(())
 }
 
-fn emit_print_inline_value<'ctx>(
+/// Print one container element. CPython renders elements with `repr()`, so this
+/// recurses into the runtime printer with `repr = 1` — which is also what lets
+/// containers nest arbitrarily deep (`[[1, 2]]`) with a finite amount of IR.
+fn emit_print_element_value<'ctx>(
     state: &mut CompilerState<'ctx>,
-    _unit: &UnitState<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let fmt = state
-        .builder
-        .build_global_string_ptr("%.15g", "fmt_print_inline")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_call(
-            state.printf_fn,
-            &[fmt.as_pointer_value().into(), value.value.into()],
-            "print_inline_number_call",
-        )
-        .map_err(builder_error)?;
-    Ok(())
+    emit_print_value_call(state, value, true)
 }
 
 fn emit_print_string_value<'ctx>(
     state: &mut CompilerState<'ctx>,
+    function: FunctionValue<'ctx>,
     value: FloatValue<'ctx>,
+    repr: IntValue<'ctx>,
     after_bb: BasicBlock<'ctx>,
 ) -> Result<(), String> {
-    // Look the string's buffer up in the heap table and print it followed by a
-    // newline. Using "%s\n" (rather than the buffer as the format string) is
-    // also safe for text that contains '%'.
+    // Look the string's buffer up in the heap table. Passing the buffer as a
+    // "%s" argument (rather than as the format string) keeps text containing
+    // '%' safe. Under repr() semantics the text is single-quoted, matching how
+    // CPython renders strings inside containers.
     let id = state
         .builder
         .build_float_to_unsigned_int(value, state.i32_type, "string_id")
         .map_err(builder_error)?;
     let ptr = emit_string_ptr(state, id)?;
-    let fmt = state
+
+    let quoted_bb = state
+        .context
+        .append_basic_block(function, "print_string_quoted");
+    let plain_bb = state
+        .context
+        .append_basic_block(function, "print_string_plain");
+    let use_repr = state
         .builder
-        .build_global_string_ptr("%s\n", "print_string_fmt")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_call(
-            state.printf_fn,
-            &[fmt.as_pointer_value().into(), ptr.into()],
-            "print_string_call",
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            repr,
+            state.i32_type.const_zero(),
+            "print_string_use_repr",
         )
         .map_err(builder_error)?;
     state
         .builder
-        .build_unconditional_branch(after_bb)
+        .build_conditional_branch(use_repr, quoted_bb, plain_bb)
         .map_err(builder_error)?;
+
+    for (bb, template, name) in [
+        (quoted_bb, "'%s'", "print_string_quoted_fmt"),
+        (plain_bb, "%s", "print_string_plain_fmt"),
+    ] {
+        state.builder.position_at_end(bb);
+        let fmt = state
+            .builder
+            .build_global_string_ptr(template, name)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_call(
+                state.printf_fn,
+                &[fmt.as_pointer_value().into(), ptr.into()],
+                "print_string_call",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+    }
     Ok(())
 }
 
