@@ -590,27 +590,35 @@ fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> {
             if instruction.opname != "LOAD_BUILD_CLASS" {
                 continue;
             }
-            // The class name is the constant just before the CALL.
-            let name = significant
+            // Everything up to the matching CALL belongs to this class: the
+            // body code object, the name constant, then one LOAD per base.
+            let tail: Vec<&&PyInstruction> = significant
                 .iter()
                 .skip(index + 1)
-                .take(4)
-                .find_map(|later| match &later.argval {
-                    JsonValue::String(text) if !text.starts_with("<code object ") => {
-                        Some(text.clone())
-                    }
-                    _ => None,
-                });
+                .take_while(|later| !later.opname.starts_with("CALL"))
+                .collect();
+            let name = tail.iter().find_map(|later| match &later.argval {
+                JsonValue::String(text) if !text.starts_with("<code object ") => Some(text.clone()),
+                _ => None,
+            });
             let Some(name) = name else { continue };
             if classes.contains_key(&name) {
                 continue;
             }
+            // Bases are pushed after the name constant.
+            let bases: Vec<String> = tail
+                .iter()
+                .filter(|later| matches!(later.opname.as_str(), "LOAD_NAME" | "LOAD_GLOBAL"))
+                .filter_map(|later| extract_name(later))
+                .collect();
             let next_index = classes.len() as u64;
             classes.insert(
                 name,
                 ClassInfo {
                     index: next_index,
                     methods: HashMap::new(),
+                    properties: HashMap::new(),
+                    bases,
                     unsupported: HashSet::new(),
                 },
             );
@@ -647,18 +655,51 @@ fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> {
                 .get(index.wrapping_sub(1))
                 .is_some_and(|previous| previous.opname == "MAKE_FUNCTION");
             let qualname = format!("{class_name}.{member}");
-            if defines_function && unit_names.contains(qualname.as_str()) {
+            let has_unit = unit_names.contains(qualname.as_str());
+            if defines_function && has_unit {
                 info.methods.insert(member, qualname);
+            } else if has_unit && decorator_before(&significant, index) == Some("property") {
+                // `@property` stores the decorator's return value, so the
+                // STORE_NAME follows a CALL rather than a MAKE_FUNCTION. The
+                // underlying function is still a normal unit; it is just read as
+                // an attribute instead of called.
+                info.properties.insert(member, qualname);
             } else {
-                // A decorated definition stores the decorator's *return value*
-                // (STORE_NAME preceded by CALL, not MAKE_FUNCTION), and a class
-                // variable stores a constant. Neither is a plain method.
+                // Any other decorated definition, or a class variable.
                 info.unsupported.insert(member);
             }
         }
     }
 
     classes
+}
+
+/// The decorator applied to the definition stored at `store_index`, if the
+/// shape is a single undecorated-call decorator.
+///
+/// A decorated method compiles to `LOAD_NAME <decorator>` / `LOAD_CONST <code>`
+/// / `MAKE_FUNCTION` / `CALL` / `STORE_NAME`, so walking back from the store
+/// past the call and the function build lands on the decorator's load. Stacked
+/// or parameterised decorators (`@lru_cache(maxsize=1)`) do not match this shape
+/// and fall through to `unsupported`.
+fn decorator_before<'a>(significant: &[&'a PyInstruction], store_index: usize) -> Option<&'a str> {
+    let call = significant.get(store_index.wrapping_sub(1))?;
+    if !call.opname.starts_with("CALL") {
+        return None;
+    }
+    let make = significant.get(store_index.wrapping_sub(2))?;
+    if make.opname != "MAKE_FUNCTION" {
+        return None;
+    }
+    let code = significant.get(store_index.wrapping_sub(3))?;
+    if code.opname != "LOAD_CONST" {
+        return None;
+    }
+    let load = significant.get(store_index.wrapping_sub(4))?;
+    if !matches!(load.opname.as_str(), "LOAD_NAME" | "LOAD_GLOBAL") {
+        return None;
+    }
+    load.argval.as_str()
 }
 
 /// Default argument values per function, read off the `MAKE_FUNCTION` that

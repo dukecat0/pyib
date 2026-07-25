@@ -157,7 +157,9 @@ fn emit_instantiate<'ctx>(
         tag: tag_const(state, TAG_OBJECT),
     };
 
-    match info.methods.get("__init__") {
+    // `__init__` may be inherited, so resolve it through the MRO rather than
+    // reading this class's own table.
+    match state.resolve_member(class_name, "__init__", false) {
         Some(qualname) => {
             let mut call_args = vec![StackValueInfo {
                 runtime: object,
@@ -230,6 +232,104 @@ fn emit_direct_call<'ctx>(
             .map_err(builder_error)?
             .into_int_value(),
     })
+}
+
+/// Dispatch `obj.<member>` over the classes that implement it, calling each
+/// implementation with `receiver` as its only argument. Used for `@property`
+/// reads, which look like attribute loads but run a method body.
+fn emit_property_load<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    receiver: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let candidates = state.member_implementations(name, true);
+    let call_args = [StackValueInfo {
+        runtime: receiver,
+        known_string_id: None,
+        known_tag: Some(TAG_OBJECT),
+    }];
+
+    if candidates.len() == 1 {
+        let result = emit_direct_call(state, instruction, &candidates[0].1, &call_args, None)?;
+        emit_propagation_check(state, unit, instruction)?;
+        return push_value(state, unit, result);
+    }
+
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "missing function while reading a property"))?;
+    let class_id = emit_object_class(state, unit, receiver)?;
+    let result_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "property_value")
+        .map_err(builder_error)?;
+    let result_tag_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "property_tag")
+        .map_err(builder_error)?;
+    let after_bb = state.context.append_basic_block(function, "property_after");
+
+    for (index, qualname) in &candidates {
+        let hit_bb = state.context.append_basic_block(function, "property_hit");
+        let next_bb = state.context.append_basic_block(function, "property_next");
+        let matches = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                class_id,
+                state.i32_type.const_int(*index, false),
+                "property_class_eq",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_conditional_branch(matches, hit_bb, next_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(hit_bb);
+        let result = emit_direct_call(state, instruction, qualname, &call_args, None)?;
+        state
+            .builder
+            .build_store(result_ptr, result.value)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(result_tag_ptr, result.tag)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(next_bb);
+    }
+
+    state
+        .builder
+        .build_call(
+            state.exit_fn,
+            &[state.i32_type.const_int(1, false).into()],
+            "property_miss_exit",
+        )
+        .map_err(builder_error)?;
+    state.builder.build_unreachable().map_err(builder_error)?;
+
+    state.builder.position_at_end(after_bb);
+    let value = state
+        .builder
+        .build_load(state.f64_type, result_ptr, "property_value_load")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, result_tag_ptr, "property_tag_load")
+        .map_err(builder_error)?
+        .into_int_value();
+    emit_propagation_check(state, unit, instruction)?;
+    push_value(state, unit, RuntimeValue { value, tag })
 }
 
 /// `obj.name` where `obj` is an instance: a lookup in its attribute dict.
@@ -305,6 +405,15 @@ fn emit_store_attr<'ctx>(
 ) -> Result<(), String> {
     let name = extract_name(instruction)
         .ok_or_else(|| error_at(instruction, "unable to resolve attribute name"))?;
+    // Only `@property` getters are modelled, so there is never a setter to run.
+    // Writing the attribute dict instead would shadow the property on reads,
+    // where CPython raises AttributeError.
+    if state.is_property_name(&name) {
+        return Err(error_at(
+            instruction,
+            format!("'{name}' is a read-only property; assigning to it is not supported"),
+        ));
+    }
     let object = pop_value_info(state, unit)?;
     let value = pop_value(state, unit)?;
     if !state.uses_objects() {
@@ -341,16 +450,7 @@ fn emit_method_call<'ctx>(
     kw_names: Option<&[String]>,
 ) -> Result<(), String> {
     let receiver = pop_value(state, unit)?;
-    let mut candidates: Vec<(u64, String)> = state
-        .classes
-        .values()
-        .filter_map(|info| {
-            info.methods
-                .get(name)
-                .map(|qualname| (info.index, qualname.clone()))
-        })
-        .collect();
-    candidates.sort_by_key(|(index, _)| *index);
+    let candidates = state.member_implementations(name, false);
     if candidates.is_empty() {
         return Err(error_at(
             instruction,

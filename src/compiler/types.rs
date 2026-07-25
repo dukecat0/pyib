@@ -24,8 +24,14 @@ const INITIAL_OBJECT_TABLE_CAPACITY: u64 = 256;
 struct ClassInfo {
     /// Runtime class id, stored per instance so method calls can dispatch.
     index: u64,
-    /// Method name -> the qualname of the code unit implementing it.
+    /// Method name -> the qualname of the code unit implementing it. Own
+    /// methods only; inherited ones are found by walking `bases`.
     methods: HashMap<String, String>,
+    /// `@property` methods, keyed the same way. Read as attributes rather than
+    /// called, so they are tracked separately from `methods`.
+    properties: HashMap<String, String>,
+    /// Base class names, in declaration order.
+    bases: Vec<String>,
     /// Names the class body binds that are not plain methods: decorated
     /// definitions (`@property`, `@staticmethod`) and class-level variables.
     /// Accessing one must be a compile error -- treating it as an instance
@@ -199,6 +205,84 @@ struct UnitState<'ctx> {
 impl<'ctx> CompilerState<'ctx> {
     fn uses_objects(&self) -> bool {
         !self.classes.is_empty()
+    }
+
+    /// Class names from `class` up through its bases, depth-first and
+    /// left-to-right -- the order Python resolves attributes in for the simple
+    /// hierarchies pyib supports. Cycles and repeats are skipped, so a diamond
+    /// visits each class once.
+    fn mro(&self, class: &str) -> Vec<String> {
+        let mut order = Vec::new();
+        let mut pending = vec![class.to_owned()];
+        while let Some(name) = pending.pop() {
+            if order.contains(&name) {
+                continue;
+            }
+            let Some(info) = self.classes.get(&name) else {
+                continue;
+            };
+            order.push(name);
+            for base in info.bases.iter().rev() {
+                pending.push(base.clone());
+            }
+        }
+        order
+    }
+
+    /// The qualname implementing `member` for `class`, searching its MRO.
+    /// `properties` selects `@property` members instead of plain methods.
+    fn resolve_member(&self, class: &str, member: &str, properties: bool) -> Option<String> {
+        self.mro(class).into_iter().find_map(|name| {
+            let info = self.classes.get(&name)?;
+            let table = if properties {
+                &info.properties
+            } else {
+                &info.methods
+            };
+            table.get(member).cloned()
+        })
+    }
+
+    /// Every (class id, implementation) pair for `member`, one per class that
+    /// resolves it. This is what a call site dispatches over, so a subclass
+    /// inheriting a method still finds it.
+    fn member_implementations(&self, member: &str, properties: bool) -> Vec<(u64, String)> {
+        let mut found: Vec<(u64, String)> = self
+            .classes
+            .iter()
+            .filter_map(|(class_name, info)| {
+                self.resolve_member(class_name, member, properties)
+                    .map(|qualname| (info.index, qualname))
+            })
+            .collect();
+        found.sort_by_key(|(index, _)| *index);
+        found
+    }
+
+    /// Whether any class resolves `member` as a `@property`.
+    fn is_property_name(&self, member: &str) -> bool {
+        self.classes
+            .keys()
+            .any(|class_name| self.resolve_member(class_name, member, true).is_some())
+    }
+
+    /// Whether any class resolves `member` as a plain method.
+    fn is_method_name(&self, member: &str) -> bool {
+        self.classes
+            .keys()
+            .any(|class_name| self.resolve_member(class_name, member, false).is_some())
+    }
+
+    /// Whether `member` is bound by some class body in a way pyib cannot model,
+    /// and is not resolvable as a method or property anywhere.
+    fn unsupported_member(&self, member: &str) -> Option<String> {
+        if self.is_method_name(member) || self.is_property_name(member) {
+            return None;
+        }
+        self.classes
+            .iter()
+            .find(|(_, info)| info.unsupported.contains(member))
+            .map(|(class_name, _)| class_name.clone())
     }
 }
 

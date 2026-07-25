@@ -10,6 +10,12 @@ fn emit_load<'ctx>(
     // below, this means classes are not first-class values -- they resolve at
     // the load site rather than becoming something you can store or pass.
     if instruction.opname != "LOAD_FAST" && state.classes.contains_key(&name) {
+        // ...except while building a class, where a class name is a *base*, not
+        // something being called. `collect_classes` already recorded the bases,
+        // so the load only has to leave a value for the CALL to discard.
+        if matches!(unit.call_targets.last(), Some(CallTarget::BuildClass)) {
+            return push_number(state, unit, state.f64_type.const_float(0.0));
+        }
         unit.call_targets.push(CallTarget::Class(name));
         return Ok(());
     }
@@ -1391,41 +1397,24 @@ fn emit_load_attr<'ctx>(
 ) -> Result<(), String> {
     let name = extract_name(instruction)
         .ok_or_else(|| error_at(instruction, "unable to resolve attribute name"))?;
-    if matches!(
-        name.as_str(),
-        "append" | "pop" | "count" | "index" | "sort" | "reverse"
-            | "insert" | "remove" | "clear" | "extend"
-    ) {
-        let receiver = pop_value(state, unit)?;
-        unit.call_targets
-            .push(CallTarget::ListMethod(name.to_owned()));
-        return push_value(state, unit, receiver);
-    }
-    // Instance attribute or method. 3.12 sets the low oparg bit for
-    // method-style loads (`g.hello()` pushes NULL|self), which distinguishes
-    // `self.name` from `self.hello` without guessing from the name.
-    if state.uses_objects() {
-        let is_method_load = instruction.arg.is_some_and(|arg| arg & 1 == 1);
-        let defines_method = state
-            .classes
-            .values()
-            .any(|info| info.methods.contains_key(&name));
-        if is_method_load && defines_method {
+
+    // 3.12 sets the low oparg bit for a method-style load (`xs.count(3)` and
+    // `obj.m()` push NULL|self); a plain read (`self.count`) does not. That bit
+    // is the only reliable way to tell an instance attribute from a builtin
+    // method call, since the receiver's tag is usually unknown here -- `self` is
+    // a parameter, so it only carries a tag at runtime. Without this split, an
+    // attribute named `count`, `index`, or `split` was silently dispatched to
+    // the list/string method path and evaluated to 0.
+    let method_style =
+        instruction.opname == "LOAD_METHOD" || instruction.arg.is_some_and(|arg| arg & 1 == 1);
+
+    if state.uses_objects() && !method_style {
+        // A `@property` read looks exactly like a data load but runs a body.
+        if state.is_property_name(&name) {
             let receiver = pop_value(state, unit)?;
-            unit.call_targets.push(CallTarget::Method(name.to_owned()));
-            return push_value(state, unit, receiver);
+            return emit_property_load(state, unit, instruction, &name, receiver);
         }
-        // A data attribute. The receiver's tag is usually *not* known here --
-        // `self` is a parameter, so it arrives tagged only at runtime -- which
-        // is why this cannot require TAG_OBJECT. Names that belong to list or
-        // string methods are left to those paths below; everything else is
-        // treated as an instance attribute.
-        if let Some(class_name) = state
-            .classes
-            .iter()
-            .find(|(_, info)| info.unsupported.contains(&name))
-            .map(|(class_name, _)| class_name.clone())
-        {
+        if let Some(class_name) = state.unsupported_member(&name) {
             return Err(error_at(
                 instruction,
                 format!(
@@ -1434,12 +1423,33 @@ fn emit_load_attr<'ctx>(
                 ),
             ));
         }
-        if !is_string_method(&name) && !is_list_method(&name) && name != "format" {
-            let receiver = pop_value(state, unit)?;
-            return emit_object_load_attr(state, unit, &name, receiver);
-        }
+        let receiver = pop_value(state, unit)?;
+        return emit_object_load_attr(state, unit, &name, receiver);
     }
 
+    // A method call. Name-based dispatch cannot tell a list from an instance
+    // when both define the name, so refuse rather than guess.
+    if state.uses_objects() && state.is_method_name(&name) {
+        if is_list_method(&name) || is_string_method(&name) {
+            return Err(error_at(
+                instruction,
+                format!(
+                    "'{name}' is both a class method and a builtin list/str method; \
+                     pyib dispatches methods by name and cannot tell which is meant"
+                ),
+            ));
+        }
+        let receiver = pop_value(state, unit)?;
+        unit.call_targets.push(CallTarget::Method(name.to_owned()));
+        return push_value(state, unit, receiver);
+    }
+
+    if is_list_method(&name) {
+        let receiver = pop_value(state, unit)?;
+        unit.call_targets
+            .push(CallTarget::ListMethod(name.to_owned()));
+        return push_value(state, unit, receiver);
+    }
     if is_string_method(&name) {
         let receiver = pop_value(state, unit)?;
         unit.call_targets

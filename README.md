@@ -42,10 +42,11 @@ operate on bytes, so they are ASCII-only; `split` needs an explicit separator
 and `strip` takes no character argument.
 
 Classes (`src/compiler/objects.rs`): `__init__`, instance attributes, methods
-with `self`, and runtime dispatch when two classes share a method name.
-Instances are `TAG_OBJECT` and store their attributes in a dict. Inheritance,
-`@property` and other decorators, class-level variables, and classes as
-first-class values are rejected with a named error.
+with `self`, single and multiple inheritance, `@property`, and runtime dispatch
+on the receiver's class. Instances are `TAG_OBJECT` and store their attributes
+in a dict. `super()`, `@staticmethod`/`@classmethod`, parameterised decorators,
+class-level variables, property setters, and classes as first-class values are
+rejected with a named error.
 
 User functions accept keyword arguments and constant defaults. Closures,
 keyword-only defaults, non-constant defaults, and keyword arguments to builtins

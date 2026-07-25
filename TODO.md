@@ -237,12 +237,32 @@ iteration, printing).
   Required keying code units by `co_qualname` rather than `co_name`, or two
   classes' `__init__` methods would collide in the function map;
   `python_bridge.rs` now emits both.
-- [ ] **Inheritance and `@property`.** The two things platformdirs needs most
-  after the basic object model: `PlatformDirsABC` is an ABC with four
-  subclasses and 101 `@property` methods. Inheritance needs base classes read
-  off the `LOAD_BUILD_CLASS` call (they are extra `CALL` arguments) and a method
-  table that walks the MRO; `@property` needs the decorated definition to be
-  recognised and its `LOAD_ATTR` lowered to a call.
+- [x] **Inheritance and `@property`.** Base classes are read off the
+  `LOAD_BUILD_CLASS` call, where they are the operands after the name constant.
+  `CompilerState::mro` walks them depth-first left-to-right, and
+  `resolve_member` searches that order, so a subclass inherits `__init__`,
+  methods, and properties. Dispatch enumerates one implementation per class via
+  `member_implementations`, so an inherited method still resolves and an
+  override still wins. `@property` is recognised by `decorator_before`, which
+  matches the `LOAD_NAME property` / `MAKE_FUNCTION` / `CALL` / `STORE_NAME`
+  shape; reading one lowers to a no-argument call on the receiver rather than an
+  attribute-dict probe. Covered by `tests/inheritance.py`.
+
+  This exposed a silent miscompile in the previous commit's attribute handling:
+  `LOAD_ATTR` matched builtin method names *before* considering instance
+  attributes, so `self.count`, `self.index`, and `self.split` were dispatched to
+  the list/string method paths and evaluated to 0. Attribute loads now key off
+  3.12's method bit (set for `xs.count(3)`, clear for `self.count`), which
+  separates the two exactly. A name that is both a class method and a builtin
+  method is refused rather than guessed at. Assigning to a `@property` is also
+  refused; it used to write the attribute dict and shadow the getter.
+
+  Not supported, each a named error: `super()` (needs `COPY_FREE_VARS` and cell
+  variables), `@staticmethod`/`@classmethod`, parameterised decorators
+  (`@lru_cache(maxsize=1)`), class-level variables, and property setters.
+  Inheriting from a class pyib does not know (`ABC`) contributes no members
+  rather than failing, which is why an ABC subclass works once its methods are
+  all concrete.
 - [ ] Longer-term: generators, star-unpacking (`UNPACK_EX`), and richer
   exceptions (messages/args, `raise ... from`, custom exception classes, more
   builtin operations wired to raise: index-out-of-range, `KeyError`, etc.).
