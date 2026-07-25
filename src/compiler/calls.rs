@@ -101,6 +101,94 @@ fn emit_load<'ctx>(
     emit_load_local(state, unit, instruction, &name)
 }
 
+/// Resolve a call's arguments into one value per parameter, in declaration
+/// order.
+///
+/// Positional arguments fill left to right; keyword arguments (named by the
+/// preceding `KW_NAMES`) fill by name; anything still empty falls back to the
+/// function's default, which Python aligns to the *last* parameters. Every
+/// failure mode -- too many arguments, an unknown or duplicated keyword, a
+/// parameter with neither an argument nor a default -- is an error here rather
+/// than a silently wrong call.
+fn bind_call_arguments<'ctx>(
+    state: &CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+) -> Result<Vec<RuntimeValue<'ctx>>, String> {
+    let params = state
+        .function_params
+        .get(name)
+        .ok_or_else(|| error_at(instruction, format!("function '{name}' has no parameter list")))?;
+    let kw_names = kw_names.unwrap_or(&[]);
+    let positional_count = args.len() - kw_names.len();
+
+    if positional_count > params.len() {
+        return Err(error_at(
+            instruction,
+            format!(
+                "function '{name}' expects at most {} arguments, got {positional_count} positional",
+                params.len()
+            ),
+        ));
+    }
+
+    let mut slots: Vec<Option<RuntimeValue<'ctx>>> = vec![None; params.len()];
+    for (index, arg) in args.iter().take(positional_count).enumerate() {
+        slots[index] = Some(arg.runtime);
+    }
+
+    for (keyword, arg) in kw_names.iter().zip(args.iter().skip(positional_count)) {
+        let index = params.iter().position(|param| param == keyword).ok_or_else(|| {
+            error_at(
+                instruction,
+                format!("function '{name}' has no parameter named '{keyword}'"),
+            )
+        })?;
+        if slots[index].is_some() {
+            return Err(error_at(
+                instruction,
+                format!("function '{name}' got multiple values for parameter '{keyword}'"),
+            ));
+        }
+        slots[index] = Some(arg.runtime);
+    }
+
+    // Defaults cover the trailing parameters: with `def f(a, b=1, c=2)`, the
+    // two defaults belong to `b` and `c`.
+    let defaults = state
+        .function_defaults
+        .get(name)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let first_defaulted = params.len() - defaults.len();
+
+    let mut bound = Vec::with_capacity(params.len());
+    for (index, slot) in slots.into_iter().enumerate() {
+        match slot {
+            Some(value) => bound.push(value),
+            None if index >= first_defaulted => {
+                bound.push(const_json_runtime_value(
+                    state,
+                    instruction,
+                    &defaults[index - first_defaulted],
+                )?);
+            }
+            None => {
+                return Err(error_at(
+                    instruction,
+                    format!(
+                        "function '{name}' is missing a value for parameter '{}'",
+                        params[index]
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(bound)
+}
+
 fn emit_call<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -116,6 +204,21 @@ fn emit_call<'ctx>(
         args.push(pop_value_info(state, unit)?);
     }
     args.reverse();
+
+    // Taken unconditionally so a stale entry cannot leak into a later call; the
+    // builtin arms below reject it rather than silently dropping the names.
+    let kw_names = unit.pending_kw_names.take();
+    if let Some(names) = &kw_names {
+        if !matches!(unit.call_targets.last(), Some(CallTarget::UserFunction(_))) {
+            return Err(error_at(
+                instruction,
+                format!(
+                    "keyword arguments ({}) are only supported for user-defined functions",
+                    names.join(", ")
+                ),
+            ));
+        }
+    }
 
     match unit.call_targets.pop() {
         Some(CallTarget::Print) => {
@@ -287,6 +390,9 @@ fn emit_call<'ctx>(
         Some(CallTarget::ListMethod(name)) => {
             emit_list_method(state, unit, instruction, &name, args)
         }
+        Some(CallTarget::StringMethod(name)) => {
+            emit_string_method(state, unit, instruction, &name, args)
+        }
         Some(CallTarget::Exit) => {
             let code = if args.is_empty() {
                 state.i32_type.const_zero()
@@ -324,19 +430,11 @@ fn emit_call<'ctx>(
                 .functions
                 .get(&name)
                 .ok_or_else(|| error_at(instruction, format!("function '{name}' is undefined")))?;
-            if callee.count_params() as usize != argc * 2 {
-                return Err(error_at(
-                    instruction,
-                    format!(
-                        "function '{name}' expects {} arguments, got {argc}",
-                        callee.count_params() / 2
-                    ),
-                ));
-            }
-            let mut call_args = Vec::with_capacity(argc * 2);
-            for arg in &args {
-                call_args.push(arg.runtime.value.into());
-                call_args.push(arg.runtime.tag.into());
+            let bound = bind_call_arguments(state, instruction, &name, &args, kw_names.as_deref())?;
+            let mut call_args = Vec::with_capacity(bound.len() * 2);
+            for arg in &bound {
+                call_args.push(arg.value.into());
+                call_args.push(arg.tag.into());
             }
             let ret = state
                 .builder
@@ -345,14 +443,29 @@ fn emit_call<'ctx>(
                 .try_as_basic_value()
                 .basic()
                 .ok_or_else(|| error_at(instruction, "function returned void"))?
+                .into_struct_value();
+            let value = state
+                .builder
+                .build_extract_value(ret, 0, "call_value")
+                .map_err(builder_error)?
                 .into_float_value();
-            let tag = *state.function_return_tags.get(&name).unwrap_or(&TAG_NUMBER);
-            push_value(
+            let tag = state
+                .builder
+                .build_extract_value(ret, 1, "call_tag")
+                .map_err(builder_error)?
+                .into_int_value();
+            // The tag now comes back from the callee, so a function returning
+            // different types on different paths is handled correctly. The
+            // static inference survives only as a `known_tag` hint: when every
+            // return agrees, downstream compile-time dispatch still applies.
+            let known_tag = state.function_return_tags.get(&name).copied().flatten();
+            push_value_info(
                 state,
                 unit,
-                RuntimeValue {
-                    value: ret,
-                    tag: tag_const(state, tag),
+                StackValueInfo {
+                    runtime: RuntimeValue { value, tag },
+                    known_string_id: None,
+                    known_tag,
                 },
             )?;
             // The callee may have propagated an exception; redirect if so.
@@ -1260,6 +1373,12 @@ fn emit_load_attr<'ctx>(
         let receiver = pop_value(state, unit)?;
         unit.call_targets
             .push(CallTarget::ListMethod(name.to_owned()));
+        return push_value(state, unit, receiver);
+    }
+    if is_string_method(&name) {
+        let receiver = pop_value(state, unit)?;
+        unit.call_targets
+            .push(CallTarget::StringMethod(name.to_owned()));
         return push_value(state, unit, receiver);
     }
     if name == "format" {

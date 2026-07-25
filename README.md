@@ -17,7 +17,9 @@ Python script, but in binary
 - Stack/control: `RESUME`, `CACHE`, `EXTENDED_ARG`, `NOP`, `PUSH_NULL`, `POP_TOP`, `RETURN_VALUE`, `RETURN_CONST`
 - Constants and names: `LOAD_CONST`, `LOAD_SMALL_INT`, `LOAD_NAME`, `LOAD_GLOBAL`, `LOAD_FAST`, `STORE_NAME`, `STORE_FAST`
 - Arithmetic: `UNARY_NEGATIVE`, `BINARY_OP` for `+ - * // % & | ^ << >>`
-- Calls: `PRECALL`, `CALL`, `CALL_FUNCTION` (builtin `print` only)
+- Calls: `PRECALL`, `CALL`, `CALL_FUNCTION`, `KW_NAMES`, `MAKE_FUNCTION` (with a
+  defaults tuple)
+- Identity: `IS_OP`, `POP_JUMP_IF_NONE`, `POP_JUMP_IF_NOT_NONE`
 - Exceptions: `PUSH_EXC_INFO`, `CHECK_EXC_MATCH`, `POP_EXCEPT`, `RERAISE`, `RAISE_VARARGS`, `COPY`, `LOAD_ASSERTION_ERROR` (driven by the code object's exception table)
 - Strings: `BUILD_STRING`, `FORMAT_VALUE` (f-strings), `str()`, `+` concatenation, single-substitution `%s`/`{}` formatting
 
@@ -34,10 +36,23 @@ interned and rebuilt at runtime), so `==`/`!=` go through `pyib_string_eq`
 Numbers render with `%.15g`; f-string format specs and multi-argument
 formatting are not yet supported.
 
+String methods (`src/compiler/string_methods.rs`): `startswith`, `endswith`,
+`lower`, `upper`, `strip`/`lstrip`/`rstrip`, `split`, `join`, `replace`. All
+operate on bytes, so they are ASCII-only; `split` needs an explicit separator
+and `strip` takes no character argument.
+
+User functions accept keyword arguments and constant defaults. Closures,
+keyword-only defaults, non-constant defaults, and keyword arguments to builtins
+are rejected with a named error.
+
 `None` is its own tag (`TAG_NONE`), so it prints as `None`, is falsy, converts
-to `"None"` via `str()`, and is unequal to `0` and `False`. A function whose
-returns are *all* `None` infers that tag correctly; a function returning `None`
-on one path and another type on another does not (see below).
+to `"None"` via `str()`, and is unequal to `0` and `False`.
+
+User functions return a `{payload, tag}` struct rather than a bare double, so a
+function may return a different type on each path (`return "yes"` on one branch,
+`return None` on another) and the caller sees the right one. Static return-tag
+inference is kept only as a hint: when every return agrees, the call site still
+gets a compile-time tag and the specializer can still unbox the result.
 
 `try`/`except` is lowered from CPython 3.12's exception table. Bare, typed, and
 tuple `except` clauses, `except ... as e`, `else`, `finally`, `raise`, bare

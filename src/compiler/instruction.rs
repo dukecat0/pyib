@@ -71,6 +71,7 @@ fn emit_instruction<'ctx>(
         "BINARY_MODULO" => emit_binary_op_checked(state, unit, instruction, "%".to_owned()),
         "COMPARE_OP" => emit_compare_op(state, unit, instruction.argrepr.as_str()),
         "CONTAINS_OP" => emit_contains_op(state, unit, instruction),
+        "IS_OP" => emit_is_op(state, unit, instruction),
         "FORMAT_VALUE" => emit_format_value(state, unit, instruction),
         "BUILD_STRING" => emit_build_string(state, unit, instruction),
         "BUILD_LIST" => emit_build_sequence(state, unit, instruction, TAG_LIST),
@@ -105,6 +106,9 @@ fn emit_instruction<'ctx>(
         | "POP_JUMP_IF_TRUE"
         | "POP_JUMP_FORWARD_IF_TRUE"
         | "POP_JUMP_BACKWARD_IF_TRUE" => emit_conditional_jump(state, unit, instruction, next_bb),
+        "POP_JUMP_IF_NONE" | "POP_JUMP_IF_NOT_NONE" => {
+            emit_none_jump(state, unit, instruction, next_bb)
+        }
         "JUMP_FORWARD" | "JUMP_BACKWARD" | "JUMP_ABSOLUTE" => {
             let target = jump_target(instruction)?;
             let target_bb = *unit
@@ -117,23 +121,61 @@ fn emit_instruction<'ctx>(
                 .map_err(builder_error)?;
             Ok(())
         }
+        // Names the trailing arguments of the next CALL. No stack effect.
+        "KW_NAMES" => {
+            let names = instruction
+                .argval
+                .as_array()
+                .ok_or_else(|| error_at(instruction, "KW_NAMES operand is not a tuple"))?
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| error_at(instruction, "KW_NAMES entry is not a string"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            unit.pending_kw_names = Some(names);
+            Ok(())
+        }
         "MAKE_FUNCTION" => {
-            let _ = pop_value(state, unit)?;
+            // The oparg is a flag set, each bit meaning one more operand was
+            // pushed below the code object. Defaults are read separately by
+            // `collect_function_defaults`; here they just need popping.
+            let flags = instruction.arg.unwrap_or(0);
+            if flags & 0x02 != 0 {
+                return Err(error_at(
+                    instruction,
+                    "keyword-only default arguments are not supported",
+                ));
+            }
+            if flags & 0x08 != 0 {
+                return Err(error_at(
+                    instruction,
+                    "closures are not supported by native lowering",
+                ));
+            }
+            let _code_object = pop_value(state, unit)?;
+            // 0x01 defaults, 0x04 annotations. Annotations are erased.
+            for mask in [0x01, 0x04] {
+                if flags & mask != 0 {
+                    let _ = pop_value(state, unit)?;
+                }
+            }
             push_number(state, unit, state.f64_type.const_float(0.0))
         }
         "RETURN_VALUE" => {
             let ret = pop_value(state, unit)?;
-            emit_unit_return(state, unit, ret.value)?;
+            emit_unit_return(state, unit, ret)?;
             Ok(())
         }
         "BUILD_SLICE" => emit_build_slice(state, unit, instruction),
         "BINARY_SLICE" => emit_binary_slice(state, unit, instruction),
         "RETURN_CONST" => {
-            let ret = const_runtime_value(state, instruction).unwrap_or_else(|_| RuntimeValue {
-                value: state.f64_type.const_float(0.0),
-                tag: tag_const(state, TAG_NUMBER),
-            });
-            emit_unit_return(state, unit, ret.value)?;
+            // Not `unwrap_or(0.0)`: swallowing the error here turned an
+            // un-interned constant into a silent `return 0`.
+            let ret = const_runtime_value(state, instruction)?;
+            emit_unit_return(state, unit, ret)?;
             Ok(())
         }
         _ => Err(error_at(

@@ -23,6 +23,13 @@ iteration, printing).
   Slices already handled negative bounds. Covered by `tests/negative_index.py`.
   Out-of-range negatives still read/write garbage rather than raising
   `IndexError` (see the runtime error messages item below).
+- [ ] **Deep container equality.** `==` on two lists/tuples/dicts compares their
+  table *ids*, so it means identity: `[1, 2] == [1, 2]` is false where CPython
+  says true. Needs a recursive runtime helper like `pyib_print_value` (elements
+  nest arbitrarily and their tags are only known at runtime, so the recursion
+  has to happen at runtime, not during emission), reusing `emit_runtime_equal`
+  for the element compare. `is` is already correct -- identity is exactly what
+  it should test. Noted while adding `tests/identity_ops.py`.
 - [ ] **Runtime error messages.** Type guards and unsupported paths call
   `exit(1)` with no output. Print a one-line diagnostic ("TypeError at offset
   N") before exiting, and add checks for index out of range, pop from empty
@@ -104,14 +111,22 @@ iteration, printing).
   `interned_fold_id`). Covered by `tests/none_values.py`. Limitation: a function
   returning `None` on one path and another type on another still miscompiles --
   see the return-tag item below.
-- [ ] **Return the tag from user functions.** Functions return a bare `f64` and
-  the caller takes the tag from *static* inference (`function_return_tags`,
-  used at `src/compiler/calls.rs`). `infer_unit_return_tag` collapses mixed
-  returns to `TAG_NUMBER`, so a `str | None` function -- the single most common
-  shape in real library code -- silently returns the raw payload: `def f(x):
-  return "yes" if x else None` prints `0` for both branches. Fix by returning
-  `{double, i32}` (or an out-parameter for the tag) instead of a bare double,
-  which also removes the need for `function_return_tags` at call sites.
+- [x] **Return the tag from user functions.** Functions returned a bare `f64`
+  and the caller took the tag from *static* inference, which collapsed mixed
+  returns to `TAG_NUMBER` -- so a `str | None` function, the most common shape
+  in real library code, silently returned the raw payload. Functions now return
+  a `{double, i32}` struct (`tagged_type`, built in `src/compiler/entry.rs`);
+  `emit_unit_return` packs the pair and the call site extracts both. Falling off
+  the end returns `None` rather than `0.0`, and the exception-propagation return
+  packs a placeholder to match the signature. `infer_unit_return_tag` now
+  returns `Option<u64>` -- `Some(tag)` when every return agrees, `None` when
+  they disagree -- and survives only as a `known_tag` hint so unambiguous
+  functions keep compile-time dispatch and the specializer keeps unboxing them.
+  Covered by `tests/function_returns.py`. Fixing this exposed a separate latent
+  bug: `collect_unit_string_constants` interned strings from `LOAD_CONST` but
+  not `RETURN_CONST`, so `def f(): return "yes"` never interned "yes", and the
+  `unwrap_or_else` in the `RETURN_CONST` arm turned the failed lookup into a
+  silent `return 0`. Both are fixed -- the arm now propagates the error.
 - [x] **`range(start, stop[, step])`.** `range` accepts exactly one argument
   today.
 - [ ] **Comprehensions.** List comps need `LIST_APPEND` (dict comps `MAP_ADD`);
@@ -131,6 +146,39 @@ iteration, printing).
   lookup with hashing once dicts grow.
 - [ ] **More list methods.** `insert`, `remove`, `clear`, `extend`,
   `pop(index)`.
+- [x] **`is` / `is not`.** `IS_OP`, `POP_JUMP_IF_NONE`, and
+  `POP_JUMP_IF_NOT_NONE` are lowered (`src/compiler/ops.rs`). Identity is tag
+  equality plus payload equality -- deliberately *not* `==`, so a runtime-built
+  string is not identical to the equal constant, matching CPython's
+  literals-only interning. The None jumps branch on the tag, since `None` and
+  `0` share a payload. Covered by `tests/identity_ops.py`. Divergence: `1 is
+  1.0` is true here (both are TAG_NUMBER 1.0) where CPython says false.
+- [x] **Keyword and default arguments.** `KW_NAMES` records the names of a
+  call's trailing arguments; `bind_call_arguments` (`src/compiler/calls.rs`)
+  resolves positional args, then keyword args by name, then defaults, into one
+  value per parameter. Defaults come from the `MAKE_FUNCTION` defaults tuple,
+  read by `collect_function_defaults` (`src/compiler/analysis.rs`), which walks
+  back from each `MAKE_FUNCTION` to the constant two slots earlier. Every
+  failure -- too many arguments, unknown or duplicated keyword, a parameter with
+  no value -- is a compile error rather than a wrong call. Covered by
+  `tests/call_arguments.py`. Not supported: keyword-only defaults (`MAKE_FUNCTION`
+  flag 0x02), closures (0x08), non-constant defaults, and keyword arguments to
+  builtins (`print(x, sep='')`), all rejected with a named error. Annotations
+  (0x04) are popped and erased. This also exposed that `+` only took the string
+  path when a tag was known at compile time, so `a + b` on two parameters added
+  string *ids*; `emit_dynamic_add` now dispatches on the tag at runtime.
+- [x] **String methods.** `startswith`, `endswith`, `lower`, `upper`, `strip`,
+  `lstrip`, `rstrip`, `split`, `join`, and `replace` are lowered over the heap
+  string table (`src/compiler/string_methods.rs`), emitted inline since the
+  tables are module globals. `join` and `replace` size the output buffer in a
+  counting pass before allocating, so each result is one `malloc`. Dispatch is
+  by method name at `LOAD_ATTR`: `count` and `index` are shared with `list` and
+  stay on the list path. Covered by `tests/string_methods.py`. Limitations: byte
+  comparisons throughout, so ASCII-only; `strip` takes no character argument;
+  `split` requires an explicit separator (no whitespace-splitting `split()`) and
+  yields `[s]` for an empty separator where CPython raises `ValueError`;
+  `replace` treats an empty `old` as a no-op; `join` reads non-string elements as
+  string ids instead of raising `TypeError`.
 - [x] **`and`/`or`/`not`, chained comparisons, `COPY` opcode.** `and`/`or` and
   chained comparisons (`a < b < c`) already lower through the existing
   `COPY`/`SWAP`/`POP_JUMP_IF_*`/`COMPARE_OP` opcodes and short-circuit

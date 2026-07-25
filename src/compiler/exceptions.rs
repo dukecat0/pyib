@@ -289,9 +289,16 @@ fn emit_landing_pads<'ctx>(
 /// caller (or `main`) can observe it. No runtime cleanup runs: any lists/dicts
 /// must stay alive for a caller that catches the exception.
 fn emit_exc_return<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
+    // The value is never read -- the caller checks `pyib_exc_type` first -- but
+    // it still has to match the function's `{payload, tag}` return type.
+    let packed = emit_pack_tagged(
+        state,
+        state.f64_type.const_float(0.0),
+        tag_const(state, TAG_NONE),
+    )?;
     state
         .builder
-        .build_return(Some(&state.f64_type.const_float(0.0)))
+        .build_return(Some(&packed))
         .map_err(builder_error)?;
     Ok(())
 }

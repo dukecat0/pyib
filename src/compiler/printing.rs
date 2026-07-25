@@ -94,6 +94,7 @@ fn print_unit_state<'ctx>(state: &CompilerState<'ctx>) -> Result<UnitState<'ctx>
         known_string_locals: HashMap::new(),
         known_tag_locals: HashMap::new(),
         call_targets: Vec::new(),
+        pending_kw_names: None,
         blocks: Vec::new(),
         offset_to_block: HashMap::new(),
         get_iter_to_for_iter: HashMap::new(),

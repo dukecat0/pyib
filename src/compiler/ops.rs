@@ -1,3 +1,108 @@
+fn known_tag_of(info: StackValueInfo<'_>) -> Option<u64> {
+    info.known_tag
+        .or_else(|| info.runtime.tag.get_zero_extended_constant())
+}
+
+/// `+` when neither operand's tag is known until runtime: concatenate if either
+/// side is a string, otherwise add. Mirrors the compile-time split above.
+fn emit_dynamic_add<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while adding values".to_owned())?;
+    let result_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "add_result")
+        .map_err(builder_error)?;
+    let result_tag_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "add_result_tag")
+        .map_err(builder_error)?;
+    let concat_bb = state.context.append_basic_block(function, "add_concat");
+    let numeric_bb = state.context.append_basic_block(function, "add_numeric");
+    let after_bb = state.context.append_basic_block(function, "add_after");
+
+    let string_tag = tag_const(state, TAG_STRING);
+    let lhs_is_string = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            lhs.tag,
+            string_tag,
+            "add_lhs_is_string",
+        )
+        .map_err(builder_error)?;
+    let rhs_is_string = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            rhs.tag,
+            string_tag,
+            "add_rhs_is_string",
+        )
+        .map_err(builder_error)?;
+    let either = state
+        .builder
+        .build_or(lhs_is_string, rhs_is_string, "add_either_string")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(either, concat_bb, numeric_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(concat_bb);
+    let concatenated = emit_runtime_concat(state, lhs, rhs)?;
+    state
+        .builder
+        .build_store(result_ptr, concatenated.value)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(result_tag_ptr, concatenated.tag)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(numeric_bb);
+    let sum = state
+        .builder
+        .build_float_add(lhs.value, rhs.value, "add_numeric_sum")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(result_ptr, sum)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(result_tag_ptr, tag_const(state, TAG_NUMBER))
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(after_bb);
+    Ok(RuntimeValue {
+        value: state
+            .builder
+            .build_load(state.f64_type, result_ptr, "add_result_load")
+            .map_err(builder_error)?
+            .into_float_value(),
+        tag: state
+            .builder
+            .build_load(state.i32_type, result_tag_ptr, "add_result_tag_load")
+            .map_err(builder_error)?
+            .into_int_value(),
+    })
+}
+
 fn emit_binary_op<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -82,6 +187,18 @@ fn emit_binary_op<'ctx>(
             Some(id) => runtime_string_value(state, id)?,
             None => emit_runtime_concat(state, lhs.runtime, rhs.runtime)?,
         };
+        return push_value(state, unit, value);
+    }
+
+    // Neither tag is known at compile time, so `+` could be either numeric
+    // addition or concatenation -- decide at runtime. Without this, `a + b` on
+    // two function parameters always took the numeric path and silently added
+    // string *ids* together.
+    if matches!(symbol, "+" | "+=")
+        && known_tag_of(lhs).is_none()
+        && known_tag_of(rhs).is_none()
+    {
+        let value = emit_dynamic_add(state, lhs.runtime, rhs.runtime)?;
         return push_value(state, unit, value);
     }
     if matches!(symbol, "%" | "%=")
@@ -211,6 +328,88 @@ fn emit_compare_op<'ctx>(
         .build_unsigned_int_to_float(cmp, state.f64_type, "cmp_f64")
         .map_err(builder_error)?;
     push_bool(state, unit, out)
+}
+
+/// `is` / `is not`. Identity here is "same tag and same payload", which is not
+/// the same test as `==`: strings compare by *id* rather than content, so a
+/// runtime-built `"ab" + "c"` is not `"abc"` -- matching CPython, which only
+/// interns literals. `None is None`, `True is True`, and container identity all
+/// come out right. It diverges from CPython for `1 is 1.0` (CPython: false,
+/// distinct objects; here: true, since both are TAG_NUMBER 1.0), which only
+/// affects programs using `is` on numbers -- something CPython itself warns
+/// about.
+fn emit_is_op<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    // IS_OP arg is 0 for `is` and 1 for `is not`.
+    let negate = instruction.arg == Some(1);
+    let rhs = pop_value(state, unit)?;
+    let lhs = pop_value(state, unit)?;
+    let tag_eq = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::EQ, lhs.tag, rhs.tag, "is_tag_eq")
+        .map_err(builder_error)?;
+    let value_eq = state
+        .builder
+        .build_float_compare(FloatPredicate::OEQ, lhs.value, rhs.value, "is_value_eq")
+        .map_err(builder_error)?;
+    let identical = state
+        .builder
+        .build_and(tag_eq, value_eq, "is_identical")
+        .map_err(builder_error)?;
+    let bit = if negate {
+        state
+            .builder
+            .build_not(identical, "is_not")
+            .map_err(builder_error)?
+    } else {
+        identical
+    };
+    let out = state
+        .builder
+        .build_unsigned_int_to_float(bit, state.f64_type, "is_f64")
+        .map_err(builder_error)?;
+    push_bool(state, unit, out)
+}
+
+/// `POP_JUMP_IF_NONE` / `POP_JUMP_IF_NOT_NONE`. Branches on the *tag*, not the
+/// payload -- `None` and the number 0 share a payload of 0.0 and are only told
+/// apart by TAG_NONE.
+fn emit_none_jump<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    next_bb: Option<BasicBlock<'ctx>>,
+) -> Result<(), String> {
+    let value = pop_value(state, unit)?;
+    let is_none = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            value.tag,
+            tag_const(state, TAG_NONE),
+            "jump_is_none",
+        )
+        .map_err(builder_error)?;
+    let target = jump_target(instruction)?;
+    let target_bb = *unit
+        .offset_to_block
+        .get(&target)
+        .ok_or_else(|| error_at(instruction, format!("jump target {target} not found")))?;
+    let fallthrough =
+        next_bb.ok_or_else(|| error_at(instruction, "conditional jump has no fallthrough"))?;
+    let (then_bb, else_bb) = if instruction.opname == "POP_JUMP_IF_NONE" {
+        (target_bb, fallthrough)
+    } else {
+        (fallthrough, target_bb)
+    };
+    state
+        .builder
+        .build_conditional_branch(is_none, then_bb, else_bb)
+        .map_err(builder_error)?;
+    Ok(())
 }
 
 fn string_order_predicate(symbol: &str) -> inkwell::IntPredicate {

@@ -135,11 +135,25 @@ fn tag_const<'ctx>(state: &CompilerState<'ctx>, tag: u64) -> IntValue<'ctx> {
     state.i32_type.const_int(tag, false)
 }
 
-fn infer_function_return_tags(units: &[CodeUnit]) -> HashMap<String, u64> {
+fn none_value<'ctx>(state: &CompilerState<'ctx>) -> RuntimeValue<'ctx> {
+    RuntimeValue {
+        value: state.f64_type.const_float(0.0),
+        tag: tag_const(state, TAG_NONE),
+    }
+}
+
+/// Return tag per function, or `None` where the returns disagree.
+///
+/// This is only a hint: the tag itself travels at runtime in the `{payload,
+/// tag}` return struct. Call sites use the hint to keep compile-time dispatch
+/// when a function's type is unambiguous, and fall back to the runtime tag when
+/// it isn't. Seeding with `None` (rather than a concrete tag) keeps the fixpoint
+/// conservative for mutually recursive functions.
+fn infer_function_return_tags(units: &[CodeUnit]) -> HashMap<String, Option<u64>> {
     let mut tags = units
         .iter()
         .filter(|unit| unit.name != "<module>")
-        .map(|unit| (unit.name.clone(), TAG_NUMBER))
+        .map(|unit| (unit.name.clone(), None))
         .collect::<HashMap<_, _>>();
 
     loop {
@@ -160,7 +174,10 @@ fn infer_function_return_tags(units: &[CodeUnit]) -> HashMap<String, u64> {
     tags
 }
 
-fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String, u64>) -> u64 {
+fn infer_unit_return_tag(
+    unit: &CodeUnit,
+    function_return_tags: &HashMap<String, Option<u64>>,
+) -> Option<u64> {
     let mut stack: Vec<Option<u64>> = Vec::new();
     let mut locals: HashMap<String, Option<u64>> = HashMap::new();
     let mut call_targets: Vec<CallTarget> = Vec::new();
@@ -246,7 +263,7 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                 let _ = stack.pop();
                 stack.push(Some(TAG_NUMBER));
             }
-            "COMPARE_OP" | "CONTAINS_OP" => {
+            "COMPARE_OP" | "CONTAINS_OP" | "IS_OP" => {
                 let _ = stack.pop();
                 let _ = stack.pop();
                 stack.push(Some(TAG_BOOL));
@@ -363,6 +380,10 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                             stack.push(receiver_tag);
                             call_targets.push(CallTarget::ListMethod(name));
                         }
+                        _ if is_string_method(&name) => {
+                            stack.push(receiver_tag);
+                            call_targets.push(CallTarget::StringMethod(name));
+                        }
                         "format" => {
                             stack.push(receiver_tag);
                             call_targets.push(CallTarget::Format);
@@ -404,7 +425,7 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                         Some(TAG_STRING)
                     }
                     Some(CallTarget::UserFunction(name)) => {
-                        function_return_tags.get(&name).copied()
+                        function_return_tags.get(&name).copied().flatten()
                     }
                     Some(CallTarget::ListMethod(name)) => {
                         let _ = stack.pop();
@@ -412,6 +433,15 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                             "append" | "count" | "index" | "sort" | "reverse" => Some(TAG_NUMBER),
                             "pop" => None,
                             _ => None,
+                        }
+                    }
+                    Some(CallTarget::StringMethod(name)) => {
+                        // Pops the receiver the LOAD_ATTR pushed back.
+                        let _ = stack.pop();
+                        match name.as_str() {
+                            "startswith" | "endswith" => Some(TAG_BOOL),
+                            "split" => Some(TAG_LIST),
+                            _ => Some(TAG_STRING),
                         }
                     }
                     None => None,
@@ -432,19 +462,20 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
         }
     }
 
-    let Some(first_tag) = return_tags.first().copied() else {
-        return TAG_NUMBER;
-    };
-    if return_tags.iter().all(|tag| *tag == first_tag) {
-        first_tag
-    } else {
-        TAG_NUMBER
-    }
+    // `None` here means "unknown", and the call site reads the tag the callee
+    // actually returned. Disagreeing returns land there; so does a unit with no
+    // return opcode at all, which 3.12 does not emit (falling off the end
+    // compiles to `RETURN_CONST None`) but which costs nothing to be safe about.
+    let first_tag = return_tags.first().copied()?;
+    return_tags
+        .iter()
+        .all(|tag| *tag == first_tag)
+        .then_some(first_tag)
 }
 
 fn infer_call_target(
     name: &str,
-    function_return_tags: &HashMap<String, u64>,
+    function_return_tags: &HashMap<String, Option<u64>>,
 ) -> Option<CallTarget> {
     match name {
         "print" => Some(CallTarget::Print),
@@ -522,6 +553,60 @@ fn collect_fast_index_names(unit: &CodeUnit) -> BTreeMap<usize, String> {
         .collect()
 }
 
+/// `co_name` out of a code object's repr, e.g. `<code object f at 0x...>` -> `f`.
+/// The bridge stringifies code objects that way (`normalize` in
+/// `python_bridge.rs`), and units are keyed by `co_name`.
+fn code_object_name(repr: &str) -> Option<&str> {
+    repr.strip_prefix("<code object ")?.split(' ').next()
+}
+
+/// Default argument values per function, read off the `MAKE_FUNCTION` that
+/// builds it.
+///
+/// 3.12 emits `LOAD_CONST <defaults tuple>` / `LOAD_CONST <code object>` /
+/// `MAKE_FUNCTION 0x01`, so the tuple sits two constants back. Only constant
+/// defaults are recorded; a computed default (`def f(x=g())`) never reaches
+/// `MAKE_FUNCTION` as a constant and is rejected at the call site instead, where
+/// the parameter shows up as unfilled.
+fn collect_function_defaults(units: &[CodeUnit]) -> HashMap<String, Vec<JsonValue>> {
+    let mut defaults = HashMap::new();
+    for unit in units {
+        let loads: Vec<&PyInstruction> = unit
+            .instructions
+            .iter()
+            .filter(|i| !matches!(i.opname.as_str(), "CACHE" | "NOP" | "EXTENDED_ARG"))
+            .collect();
+        for (index, instruction) in loads.iter().enumerate() {
+            if instruction.opname != "MAKE_FUNCTION" {
+                continue;
+            }
+            let flags = instruction.arg.unwrap_or(0);
+            if flags & 0x01 == 0 {
+                continue;
+            }
+            let Some(code_const) = loads.get(index.wrapping_sub(1)) else {
+                continue;
+            };
+            let Some(name) = code_const
+                .argval
+                .as_str()
+                .and_then(code_object_name)
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            let Some(values) = loads
+                .get(index.wrapping_sub(2))
+                .and_then(|i| i.argval.as_array())
+            else {
+                continue;
+            };
+            defaults.insert(name, values.clone());
+        }
+    }
+    defaults
+}
+
 fn collect_string_constants(units: &[CodeUnit]) -> (HashMap<String, usize>, Vec<String>) {
     let mut ids = HashMap::new();
     let mut values = Vec::new();
@@ -563,6 +648,16 @@ fn collect_unit_string_constants(
                         stack.push(None);
                     }
                     _ => stack.push(None),
+                }
+            }
+            // `return "text"` compiles to RETURN_CONST, not LOAD_CONST, so its
+            // operand needs interning here too or the constant is missing from
+            // the table when the return is lowered.
+            "RETURN_CONST" => {
+                if let JsonValue::String(value) = &instruction.argval {
+                    if !value.starts_with("<code object ") {
+                        intern_string(ids, values, value);
+                    }
                 }
             }
             "LOAD_NAME" | "LOAD_FAST" | "LOAD_GLOBAL" => {
@@ -883,6 +978,8 @@ fn is_conditional_jump(opname: &str) -> bool {
             | "POP_JUMP_IF_TRUE"
             | "POP_JUMP_FORWARD_IF_TRUE"
             | "POP_JUMP_BACKWARD_IF_TRUE"
+            | "POP_JUMP_IF_NONE"
+            | "POP_JUMP_IF_NOT_NONE"
     )
 }
 
@@ -937,6 +1034,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "END_FOR"
             | "PRECALL"
             | "MAKE_FUNCTION"
+            | "KW_NAMES"
             | "CALL"
             | "CALL_FUNCTION"
             | "CALL_METHOD"
@@ -947,6 +1045,9 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "POP_JUMP_IF_TRUE"
             | "POP_JUMP_FORWARD_IF_TRUE"
             | "POP_JUMP_BACKWARD_IF_TRUE"
+            | "POP_JUMP_IF_NONE"
+            | "POP_JUMP_IF_NOT_NONE"
+            | "IS_OP"
             | "JUMP_FORWARD"
             | "JUMP_BACKWARD"
             | "JUMP_ABSOLUTE"
