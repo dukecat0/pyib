@@ -618,21 +618,40 @@ pub(crate) fn analyze_unit(
 
     let mut in_states = vec![TypeState::bottom(); blocks.len()];
     let mut out_states = vec![TypeState::bottom(); blocks.len()];
+    // A block's out-state only means anything once the block has been
+    // transferred at least once; until then it is still the `bottom` seed.
+    let mut transferred = vec![false; blocks.len()];
     let mut range_for_iters = HashSet::new();
 
     for _ in 0..64 {
         let mut changed = false;
+        // Rebuilt from scratch each pass so the set that survives is the one
+        // the *converged* states imply. Accumulating across passes would let a
+        // marker inferred from an early, incomplete merge outlive the state
+        // that justified it, and a stale marker here is a miscompile: the
+        // emitter takes `range_for_iters` as proof that the iterable is a
+        // range and reads it as one.
+        range_for_iters.clear();
         for (index, block) in blocks.iter().enumerate() {
+            // Predecessors that have not been transferred yet contribute
+            // nothing, and meeting against their `bottom` is a loss rather
+            // than a widening: a bottom stack is empty, and `meet_state`
+            // clears the stack whenever the two depths disagree. A loop header
+            // merged with its not-yet-visited back edge would therefore drop
+            // the iterator the entry edge just pushed, and `Top` never narrows
+            // back to `Range` on a later pass.
+            let ready: Vec<TypeState> = predecessors[index]
+                .iter()
+                .filter(|&&pred| transferred[pred])
+                .map(|&pred| out_states[pred].clone())
+                .collect();
+
             let merged = if index == 0 {
                 entry_state.clone()
-            } else if predecessors[index].is_empty() {
+            } else if ready.is_empty() {
                 TypeState::bottom()
             } else {
-                TypeState::merge(
-                    predecessors[index]
-                        .iter()
-                        .map(|&pred| out_states[pred].clone()),
-                )
+                TypeState::merge(ready.into_iter())
             };
 
             if merged != in_states[index] {
@@ -640,19 +659,18 @@ pub(crate) fn analyze_unit(
             }
             in_states[index] = merged.clone();
 
-            let mut block_ranges = range_for_iters.clone();
             let new_out = transfer_block(
                 block,
                 merged,
                 function_names,
                 function_return_tags,
-                &mut block_ranges,
+                &mut range_for_iters,
             );
-            range_for_iters.extend(block_ranges);
             if new_out != out_states[index] {
                 changed = true;
             }
             out_states[index] = new_out;
+            transferred[index] = true;
         }
         if !changed {
             break;
@@ -995,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn a_range_loop_currently_loses_its_iterator_across_the_back_edge() {
+    fn a_range_loop_keeps_its_iterator_across_the_back_edge() {
         // for i in range(3): pass
         let unit = function(
             "f",
@@ -1011,28 +1029,22 @@ mod tests {
             ],
         );
 
-        // Characterizes a known limitation, not the intended result.
-        //
-        // On the first pass the loop body's out-state is still bottom, so
-        // merging it into the FOR_ITER block hits the differing-stack-depth
-        // rule in `meet_state` and clears the stack. The iterator is Top from
-        // then on, and Top never narrows back to Range, so the loop is never
-        // recognised and `i` is never unboxed. See the "specializer loses the
-        // iterator across the loop back edge" item in TODO.md.
-        //
-        // Nothing miscompiles: both readers of `range_for_iters`
-        // (`emit_get_iter` and the FOR_ITER lowering) fall back to the tag the
-        // emitter tracks itself, which does see the range.
+        // The back edge is what makes this the interesting case: on the first
+        // pass the loop body has no out-state yet, and merging its `bottom`
+        // into the FOR_ITER block would trip the differing-stack-depth rule in
+        // `meet_state` and clear the stack, losing the iterator for good --
+        // `Top` never narrows back to `Range`. Skipping not-yet-transferred
+        // predecessors is what keeps the marker alive here.
         let info = analyze(&unit);
-        assert!(info.range_for_iters.is_empty());
-        assert!(!info.number_locals.contains("i"));
+        assert!(info.range_for_iters.contains(&offset_of(4)));
+        assert!(info.number_locals.contains("i"));
     }
 
     #[test]
     fn straight_line_code_still_sees_a_range() {
-        // The same `range(3)` without the loop back edge: the marker survives,
-        // which is what pins the failure above on the merge and not on the
-        // handling of `range` itself.
+        // The same `range(3)` without the loop back edge, so the marker never
+        // passes through a merge: it isolates the handling of `range` itself
+        // from the merge the test above exercises.
         let unit = function(
             "f",
             vec![

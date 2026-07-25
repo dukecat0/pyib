@@ -451,19 +451,6 @@ iteration, printing).
   It reproduces identically before and after this refactor, and disappears
   under any explicit `--diagnostic-width`, which `.cargo/config.toml` now pins
   to 120. That, not the module split, is what stops the bisects.
-- [ ] **Specializer loses the iterator across the loop back edge.** For the
-  standard `for i in range(n)` shape, `analyze_unit` never marks the `FOR_ITER`
-  and never unboxes `i`. On the first pass the body block's out-state is still
-  `bottom`, so merging it into the `FOR_ITER` block trips the
-  differing-stack-depth rule in `meet_state`, which clears the stack; the
-  iterator reads as `Top` from there on and `Top` never narrows back to
-  `Range`. Nothing miscompiles — both readers of `range_for_iters`
-  (`emit_get_iter` and the `FOR_ITER` lowering) fall back to the tag the
-  emitter tracks itself — so the cost is a missed unboxing in every loop.
-  Skipping predecessors whose out-state is still `bottom` should fix it; it
-  changes codegen for every loop, so land it against the differential suite.
-  Characterized by `a_range_loop_currently_loses_its_iterator_across_the_back_edge`
-  in `src/compiler/specialize.rs`, which will fail once this is fixed.
 - [ ] **Differential fuzzing.** Generate small random programs in the supported
   subset and diff against CPython; `tests/run_compare.py` is already most of
   the harness.
