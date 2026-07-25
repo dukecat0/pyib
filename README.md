@@ -53,8 +53,17 @@ Imports of modules that sit next to the compiled script work: the whole import
 graph is compiled into one binary, each module body running as an initialiser in
 dependency order. `from m import f`, `import m` with `m.f`, `as` aliases, and
 transitive imports are all resolved at compile time, so symbols are keyed
-`module:name` and two modules may reuse the same names. Standard-library and
-installed modules are not compiled, and `import os` says so.
+`module:name` and two modules may reuse the same names. Installed modules are not
+compiled, and importing one says so by name.
+
+A small set of standard-library members is provided natively
+(`src/compiler/builtins.rs`): `os.sep`, `os.altsep`, `os.pathsep`, `os.linesep`,
+`os.curdir`, `os.pardir`, `os.extsep`, `os.devnull`, `os.name`, and
+`sys.platform`. They are compile-time string constants, reachable as `os.sep` or
+`from os import sep`. Anything else in those modules is a named error rather
+than a fabricated value — `sys.prefix` and `sys.path` in particular describe a
+Python installation the compiled binary does not have. The values are those of
+the machine pyib was built for, which is also the machine it targets.
 
 Module-level variables live in LLVM globals, so functions and methods see them;
 `global x` rebinds one. A function-local of the same name still shadows rather

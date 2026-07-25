@@ -302,12 +302,52 @@ iteration, printing).
   without any notion of order, so either choice is silently wrong somewhere.
   `from m import *` is unsupported (`CALL_INTRINSIC_1`), as are relative and
   dotted imports.
-- [ ] **Stdlib modules.** `os`, `sys`, `pathlib`, `ctypes`, `re`, `configparser`
-  have no Python source to compile, so they need native implementations behind
-  the import machinery that now exists. This is the bulk of what platformdirs
-  actually touches: `os.environ`/`os.path.join`/`os.path.expanduser`,
-  `sys.platform`, `pathlib.Path`, and `ctypes.windll` on Windows. Worth doing as
-  a builtin-module table that `IMPORT_NAME` consults before failing.
+- [x] **Stdlib stage 1: builtin module registry, `os` and `sys` constants.**
+  `src/compiler/builtins.rs` holds a table of `(module, member, value)` string
+  constants, consulted by the three places a name can reach a module: the
+  `IMPORT_NAME` check, the `ModuleRef` attribute load (`os.sep`), and alias
+  resolution (`from os import sep`). Values are interned alongside
+  `"True"`/`"False"`/`"None"`, so a builtin constant is an ordinary string with
+  no runtime initialisation. Provided: `os.sep`, `os.altsep` (Windows),
+  `os.pathsep`, `os.linesep`, `os.curdir`, `os.pardir`, `os.extsep`,
+  `os.devnull`, `os.name`, and `sys.platform`. Covered by
+  `tests/stdlib_constants.py`.
+
+  Deliberately absent: `sys.prefix` and `sys.path` describe a Python
+  installation, which a compiled binary does not have, so any value would be
+  invented -- naming them is a compile error instead. Values are baked in for
+  the machine pyib is built for, which is also the machine it targets, so a
+  Linux-built compiler reports `sys.platform == "linux"` and a `win32` branch is
+  unreachable in that binary.
+
+  Fixing the alias path caught a silent zero: `from sys import prefix` fell
+  through to an uninitialised local and printed `0`. An alias into a builtin
+  module is now resolved eagerly and errors when the member is not provided.
+
+  This also corrected a wrong assumption from the classes work: 3.12 sets the
+  `LOAD_ATTR` method bit for `xs.count(1)` but *not* for `sep.join(parts)`, so
+  dispatching on that bit alone sent builtin method calls down the
+  instance-attribute path in any program containing a class. The receiver's
+  known tag is checked first now, and settles it whenever it is known.
+- [ ] **Stdlib stage 2: `os.path`.** `join`, `expanduser`, `normpath`,
+  `basename`, `dirname` -- the bulk of what platformdirs computes. Needs the
+  `ModuleRef` marker to chain (`os.path.join` is two `LOAD_ATTR`s, so resolving
+  `os.path` should push a fresh marker), a `CallTarget::Builtin` dispatched like
+  `CallTarget::Print`, and dotted `import os.path` in the bridge. These are pure
+  string functions, so `string_methods.rs` already has the primitives.
+
+  Test them by differential fuzzing over generated path inputs rather than
+  hand-written cases: the edge cases that matter (`join("a", "/b")` returns
+  `/b`; `normpath` collapsing `..` and repeated separators; `expanduser("~x")`
+  naming a different user) all return plausible wrong strings when they are
+  wrong, which is the hardest kind of bug to notice.
+- [ ] **Stdlib stage 3: `os.environ`, `os.getenv`, `os.makedirs`.** Build
+  `os.environ` as a real pyib dict populated at startup from libc's `environ`,
+  so `[]`, `.get`, `in`, and iteration all come from the existing dict
+  machinery rather than a new mapping protocol.
+- [ ] **Stdlib stage 4: `pathlib.Path`.** A native class whose methods are
+  backed by builtins; needs machinery for native methods on a native class,
+  which nothing else currently requires.
 - [ ] Longer-term: generators, star-unpacking (`UNPACK_EX`), and richer
   exceptions (messages/args, `raise ... from`, custom exception classes, more
   builtin operations wired to raise: index-out-of-range, `KeyError`, etc.).

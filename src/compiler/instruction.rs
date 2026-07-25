@@ -92,7 +92,7 @@ fn emit_instruction<'ctx>(
                     instruction,
                     format!(
                         "cannot import '{source}': only modules compiled alongside this script \
-                         are supported, not installed or standard-library modules"
+                         and pyib's builtin modules are supported"
                     ),
                 ));
             }

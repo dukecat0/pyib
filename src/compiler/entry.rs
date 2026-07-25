@@ -46,8 +46,15 @@ macro_rules! internal_global {
 }
 
 pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Result<String, String> {
-    let known_modules: HashSet<String> =
+    // Compiled modules plus the natively provided ones, so both kinds resolve
+    // through the same import machinery.
+    let mut known_modules: HashSet<String> =
         units.iter().map(|unit| unit.module.clone()).collect();
+    known_modules.extend(
+        builtin_string_constants()
+            .iter()
+            .map(|(module, _, _)| (*module).to_owned()),
+    );
     let (aliases, module_refs) = collect_import_aliases(units, &known_modules);
     let imported_names: HashSet<String> = aliases
         .keys()
@@ -232,6 +239,11 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     let true_string_id = intern_string(&mut string_ids, &mut string_values, "True");
     let false_string_id = intern_string(&mut string_ids, &mut string_values, "False");
     let none_string_id = intern_string(&mut string_ids, &mut string_values, "None");
+    // Builtin constants are ordinary interned strings; the table is frozen once
+    // unit compilation starts, so they have to be reserved here.
+    for text in builtin_constant_texts() {
+        intern_string(&mut string_ids, &mut string_values, text);
+    }
     let num_string_constants = string_values.len();
 
     let function_names: HashSet<String> = units

@@ -126,6 +126,22 @@ fn emit_load<'ctx>(
         }
     }
 
+    // `from os import sep`: the alias points at a builtin member, which has no
+    // unit and no global. This must not fall through to the local slot, which
+    // would push an uninitialised 0 -- so an alias into a builtin module is
+    // resolved here, and one naming a member pyib does not provide is an error
+    // rather than a silent zero.
+    if instruction.opname != "LOAD_FAST" {
+        if let Some(target) = state.aliases.get(&qualify(&unit.module, &name)).cloned() {
+            let (source, member) = split_unit_name(&target);
+            if is_builtin_module(source) {
+                let source = source.to_owned();
+                let member = member.to_owned();
+                return emit_builtin_constant(state, unit, instruction, &source, &member);
+            }
+        }
+    }
+
     if let Some(id) = unit.known_string_locals.get(&name).copied() {
         return push_string_id(state, unit, id);
     }
@@ -1438,6 +1454,9 @@ fn emit_load_attr<'ctx>(
         if let Some((value, tag)) = state.module_globals.get(&qualified).copied() {
             return emit_load_global_slot(state, unit, value, tag);
         }
+        if is_builtin_module(&source) {
+            return emit_builtin_constant(state, unit, instruction, &source, &name);
+        }
         return Err(error_at(
             instruction,
             format!("module '{source}' has no member '{name}' that pyib can resolve"),
@@ -1453,6 +1472,27 @@ fn emit_load_attr<'ctx>(
     // the list/string method path and evaluated to 0.
     let method_style =
         instruction.opname == "LOAD_METHOD" || instruction.arg.is_some_and(|arg| arg & 1 == 1);
+
+    // The method bit alone is not enough: 3.12 sets it for `xs.count(1)` but
+    // *not* for `sep.join(parts)`, so a program containing any class would send
+    // the latter down the instance-attribute path. When the receiver's tag is
+    // known it settles the question outright, so check it first.
+    let receiver_tag = unit.known_tag_stack.last().copied().flatten();
+    match receiver_tag {
+        Some(TAG_STRING) if is_string_method(&name) => {
+            let receiver = pop_value(state, unit)?;
+            unit.call_targets
+                .push(CallTarget::StringMethod(name.to_owned()));
+            return push_value(state, unit, receiver);
+        }
+        Some(TAG_LIST) | Some(TAG_TUPLE) if is_list_method(&name) => {
+            let receiver = pop_value(state, unit)?;
+            unit.call_targets
+                .push(CallTarget::ListMethod(name.to_owned()));
+            return push_value(state, unit, receiver);
+        }
+        _ => {}
+    }
 
     if state.uses_objects() && !method_style {
         // A `@property` read looks exactly like a data load but runs a body.
