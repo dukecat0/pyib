@@ -18,13 +18,21 @@ fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
                     }
                 }
                 "LOAD_ATTR" | "LOAD_METHOD" => {
-                    let name = instr.argrepr.trim();
+                    // A method-style load renders as `NULL|self + name`, so take
+                    // the last token rather than the whole argrepr.
+                    let name = instr
+                        .argrepr
+                        .rsplit(' ')
+                        .next()
+                        .unwrap_or(&instr.argrepr)
+                        .trim();
                     match name {
                         "append" | "pop" | "count" | "index" | "sort" | "reverse" => {
                             uses_list = true
                         }
-                        // `split` builds a list; `join` consumes one.
-                        "split" | "join" => uses_list = true,
+                        // `split` builds a list; `join` consumes one;
+                        // `os.path.normpath` splits into components.
+                        "split" | "join" | "normpath" => uses_list = true,
                         _ => {}
                     }
                 }
@@ -50,11 +58,7 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     // through the same import machinery.
     let mut known_modules: HashSet<String> =
         units.iter().map(|unit| unit.module.clone()).collect();
-    known_modules.extend(
-        builtin_string_constants()
-            .iter()
-            .map(|(module, _, _)| (*module).to_owned()),
-    );
+    known_modules.extend(builtin_module_names().into_iter().map(str::to_owned));
     let (aliases, module_refs) = collect_import_aliases(units, &known_modules);
     let imported_names: HashSet<String> = aliases
         .keys()

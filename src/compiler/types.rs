@@ -391,5 +391,7 @@ enum CallTarget {
     /// An imported module named in `mymod.thing`; the following `LOAD_ATTR`
     /// resolves the qualified symbol.
     ModuleRef(String),
+    /// A natively provided function, keyed `module.member` (`os.path.join`).
+    Builtin(String),
     UserFunction(String),
 }

@@ -445,6 +445,8 @@ fn infer_unit_return_tag(
                     }
                     Some(CallTarget::BuildClass) => Some(TAG_NUMBER),
                     Some(CallTarget::ModuleRef(_)) => None,
+                    // Every `os.path` function returns a string.
+                    Some(CallTarget::Builtin(_)) => Some(TAG_STRING),
                     Some(CallTarget::StringMethod(name)) => {
                         // Pops the receiver the LOAD_ATTR pushed back.
                         let _ = stack.pop();
@@ -679,11 +681,16 @@ fn collect_import_aliases(
                     imported = known_modules.contains(&source).then_some(source);
                     // `import m` binds the module itself, so a STORE_NAME
                     // directly after belongs to the module, not to a member.
+                    // `import os.path` binds only `os`, and the submodule is
+                    // then reached by attribute access, so the binding names the
+                    // root package rather than the dotted module.
                     if let (Some(source), Some(next)) = (&imported, significant.get(index + 1)) {
                         if next.opname == "STORE_NAME" {
                             if let Some(local) = extract_name(next) {
+                                let root = source.split('.').next().unwrap_or(source);
+                                let bound = if local == root { root } else { source };
                                 module_refs
-                                    .insert(qualify(&unit.module, &local), source.clone());
+                                    .insert(qualify(&unit.module, &local), bound.to_owned());
                             }
                         }
                     }

@@ -137,7 +137,7 @@ fn emit_load<'ctx>(
             if is_builtin_module(source) {
                 let source = source.to_owned();
                 let member = member.to_owned();
-                return emit_builtin_constant(state, unit, instruction, &source, &member);
+                return emit_builtin_member(state, unit, instruction, &source, &member);
             }
         }
     }
@@ -464,6 +464,10 @@ fn emit_call<'ctx>(
             instruction,
             format!("module '{source}' is not callable"),
         )),
+        Some(CallTarget::Builtin(name)) => {
+            let result = emit_builtin_call(state, unit, instruction, &name, &args)?;
+            push_value(state, unit, result)
+        }
         Some(CallTarget::Exit) => {
             let code = if args.is_empty() {
                 state.i32_type.const_zero()
@@ -1455,7 +1459,7 @@ fn emit_load_attr<'ctx>(
             return emit_load_global_slot(state, unit, value, tag);
         }
         if is_builtin_module(&source) {
-            return emit_builtin_constant(state, unit, instruction, &source, &name);
+            return emit_builtin_member(state, unit, instruction, &source, &name);
         }
         return Err(error_at(
             instruction,

@@ -62,11 +62,48 @@ fn builtin_string_constants() -> &'static [(&'static str, &'static str, &'static
     BUILTIN_STRING_CONSTANTS
 }
 
+/// Functions provided natively, as `(module, member)`.
+///
+/// POSIX semantics only. `ntpath` differs enough -- drive letters, both
+/// separators, `\\?\` prefixes -- that pretending one implementation serves both
+/// would produce quietly wrong paths, so a Windows build rejects these instead.
+static BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
+    ("os.path", "join"),
+    ("os.path", "basename"),
+    ("os.path", "dirname"),
+    ("os.path", "normpath"),
+];
+
+fn builtin_functions() -> &'static [(&'static str, &'static str)] {
+    if cfg!(target_os = "windows") {
+        &[]
+    } else {
+        BUILTIN_FUNCTIONS
+    }
+}
+
+fn is_builtin_function(module: &str, member: &str) -> bool {
+    builtin_functions()
+        .iter()
+        .any(|(candidate, name)| *candidate == module && *name == member)
+}
+
+/// Modules that exist only to hold builtin members, including submodules like
+/// `os.path` that are reached by attribute access rather than by import alone.
+fn builtin_module_names() -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = builtin_string_constants()
+        .iter()
+        .map(|(module, _, _)| *module)
+        .chain(builtin_functions().iter().map(|(module, _)| *module))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
 /// Modules provided natively rather than compiled from source.
 fn is_builtin_module(name: &str) -> bool {
-    builtin_string_constants()
-        .iter()
-        .any(|(module, _, _)| *module == name)
+    builtin_module_names().contains(&name)
 }
 
 /// The value of `module.member`, when it is a builtin string constant.
@@ -87,25 +124,45 @@ fn builtin_constant_texts() -> Vec<&'static str> {
         .collect()
 }
 
-/// Push the value of a builtin constant, or report that the module has no such
-/// member that pyib can provide.
-fn emit_builtin_constant<'ctx>(
+/// Bind `module.member`: a nested module, a constant, or a callable.
+///
+/// Anything not in the tables is an error rather than a fabricated value -- for
+/// `os` and `sys` that includes members describing a Python installation, which
+/// a compiled binary does not have.
+fn emit_builtin_member<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     module: &str,
     member: &str,
 ) -> Result<(), String> {
-    let Some(text) = builtin_string_constant(module, member) else {
-        return Err(error_at(
-            instruction,
+    // `os.path` is itself a module, so leave a fresh marker for the attribute
+    // load that follows rather than resolving anything yet.
+    let nested = format!("{module}.{member}");
+    if is_builtin_module(&nested) {
+        unit.call_targets.push(CallTarget::ModuleRef(nested));
+        return Ok(());
+    }
+    if let Some(text) = builtin_string_constant(module, member) {
+        let id = string_id(state, text)?;
+        return push_string_id(state, unit, id);
+    }
+    if is_builtin_function(module, member) {
+        unit.call_targets
+            .push(CallTarget::Builtin(nested));
+        return Ok(());
+    }
+    let posix_only = cfg!(target_os = "windows") && module.starts_with("os.path");
+    Err(error_at(
+        instruction,
+        if posix_only {
             format!(
-                "'{module}.{member}' is not provided by pyib's builtin '{module}' \
-                 (only a fixed set of constants is, and members describing a Python \
-                 installation are deliberately omitted)"
-            ),
-        ));
-    };
-    let id = string_id(state, text)?;
-    push_string_id(state, unit, id)
+                "'{module}.{member}' is only implemented for POSIX targets; \
+                 Windows path semantics differ enough that sharing one \
+                 implementation would give wrong paths"
+            )
+        } else {
+            format!("'{module}.{member}' is not provided by pyib's builtin '{module}'")
+        },
+    ))
 }

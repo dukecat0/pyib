@@ -59,8 +59,14 @@ def main() -> int:
 
     # Single-file tests sit directly in tests/. A multi-module test is a
     # subdirectory with a main.py; its siblings are imported, not compiled on
-    # their own, so they must not be picked up as tests themselves.
-    tests = sorted(p for p in tests_dir.glob("*.py") if p.name != script_path.name)
+    # their own, so they must not be picked up as tests themselves. `fuzz_*.py`
+    # are harnesses that generate and check their own programs, run separately
+    # below rather than compiled as tests.
+    tests = sorted(
+        p
+        for p in tests_dir.glob("*.py")
+        if p.name != script_path.name and not p.name.startswith("fuzz_")
+    )
     tests += sorted(tests_dir.glob("*/main.py"))
 
     if not tests:
@@ -136,7 +142,18 @@ def main() -> int:
         return 1
 
     print("\nAll tests matched CPython output.")
-    return 0
+
+    # Differential harnesses generate their own corpus, so they report
+    # themselves rather than producing a fixed expected output.
+    status = 0
+    for harness in sorted(tests_dir.glob("fuzz_*.py")):
+        print(f"\n==> {harness.name}")
+        result = run_command([python_exe, str(harness)], project_root)
+        print(result.stdout.rstrip())
+        if result.returncode != 0:
+            print(result.stderr.rstrip(), file=sys.stderr)
+            status = 1
+    return status
 
 
 if __name__ == "__main__":

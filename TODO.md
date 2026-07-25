@@ -329,19 +329,32 @@ iteration, printing).
   dispatching on that bit alone sent builtin method calls down the
   instance-attribute path in any program containing a class. The receiver's
   known tag is checked first now, and settles it whenever it is known.
-- [ ] **Stdlib stage 2: `os.path`.** `join`, `expanduser`, `normpath`,
-  `basename`, `dirname` -- the bulk of what platformdirs computes. Needs the
-  `ModuleRef` marker to chain (`os.path.join` is two `LOAD_ATTR`s, so resolving
-  `os.path` should push a fresh marker), a `CallTarget::Builtin` dispatched like
-  `CallTarget::Print`, and dotted `import os.path` in the bridge. These are pure
-  string functions, so `string_methods.rs` already has the primitives.
+- [x] **Stdlib stage 2: `os.path`.** `join`, `basename`, `dirname`, `normpath`
+  in `src/compiler/path_builtins.rs`, POSIX semantics. The `ModuleRef` marker
+  now chains, so resolving `os.path` pushes a fresh marker for the `LOAD_ATTR`
+  that follows; functions bind to `CallTarget::Builtin` and dispatch like
+  `CallTarget::Print`. `import os.path` binds only `os` in Python, so the dotted
+  form records the root package rather than the submodule. `join` unrolls its
+  fold at the call site, since the argument count is known there; the others are
+  byte-level scans built on `string_methods.rs`, except `normpath`, which needs
+  a component stack for `..` and so reuses `split`/`join` and the list tables.
 
-  Test them by differential fuzzing over generated path inputs rather than
-  hand-written cases: the edge cases that matter (`join("a", "/b")` returns
-  `/b`; `normpath` collapsing `..` and repeated separators; `expanduser("~x")`
-  naming a different user) all return plausible wrong strings when they are
-  wrong, which is the hardest kind of bug to notice.
-- [ ] **Stdlib stage 3: `os.environ`, `os.getenv`, `os.makedirs`.** Build
+  Verified by `tests/fuzz_os_path.py`, a differential harness that generates 163
+  path-shaped cases and diffs every result against CPython -- `run_compare.py`
+  runs it after the fixed tests. Hand-written cases would not have been enough:
+  the corner cases that matter all return a plausible wrong string rather than
+  failing. Confirmed the harness has teeth by inverting the absolute-component
+  check in `join`, which it caught as 44 of 163 cases differing. `tests/os_path.py`
+  pins the same behaviour as a fixed test.
+
+  Windows is rejected rather than approximated: `ntpath` differs enough -- drive
+  letters, both separators, `\\?\` prefixes -- that one implementation would
+  give quietly wrong paths on one of the two platforms.
+
+  `expanduser` is deliberately left to stage 3: it reads `HOME`, so it belongs
+  with environment access rather than with the pure string functions.
+- [ ] **Stdlib stage 3: `os.environ`, `os.getenv`, `os.path.expanduser`,
+  `os.makedirs`.** Build
   `os.environ` as a real pyib dict populated at startup from libc's `environ`,
   so `[]`, `.get`, `in`, and iteration all come from the existing dict
   machinery rather than a new mapping protocol.
