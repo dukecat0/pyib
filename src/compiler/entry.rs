@@ -79,6 +79,12 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
                 )
         })
     });
+    let uses_paths = units.iter().any(|unit| {
+        unit.instructions.iter().any(|instr| {
+            matches!(instr.opname.as_str(), "LOAD_ATTR" | "LOAD_METHOD" | "LOAD_NAME" | "LOAD_GLOBAL")
+                && instr.argrepr.rsplit(' ').next().unwrap_or("").trim() == "Path"
+        })
+    });
     let (uses_list, mut uses_dict) = scan_list_dict_usage(units);
     // Instance attributes are stored in a dict, so any class forces the dict
     // tables on even if the program never writes a dict literal.
@@ -416,6 +422,7 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         string_values,
         uses_list,
         uses_dict,
+        uses_paths,
         classes,
         module_globals,
         aliases,

@@ -1539,7 +1539,8 @@ fn emit_load_attr<'ctx>(
         }
         Some(TAG_PATH) => {
             let receiver = pop_value(state, unit)?;
-            return emit_path_attribute(state, unit, instruction, &name, receiver);
+            let value = emit_path_attribute(state, unit, instruction, &name, receiver)?;
+            return push_value(state, unit, value);
         }
         Some(TAG_DICT) if is_dict_method(&name) => {
             let receiver = pop_value(state, unit)?;
@@ -1572,7 +1573,23 @@ fn emit_load_attr<'ctx>(
             ));
         }
         let receiver = pop_value(state, unit)?;
-        return emit_object_load_attr(state, unit, &name, receiver);
+        // A Path answering this name has to be considered before assuming an
+        // instance; see the note on the class-free case below.
+        if state.uses_paths && is_path_attribute(&name) {
+            return emit_dynamic_load_attr(state, unit, instruction, &name, receiver);
+        }
+        let value = emit_object_load_attr(state, unit, &name, receiver)?;
+        return push_value(state, unit, value);
+    }
+
+    // A `Path` can arrive with no compile-time tag -- returned from a function
+    // or method, or read out of a container -- and its attributes live nowhere
+    // near an attribute dict. When the name is one a Path answers, decide at
+    // runtime rather than assuming. Gated on the program actually building
+    // Paths, so a class-free program keeps its clearer compile error.
+    if state.uses_paths && !method_style && is_path_attribute(&name) {
+        let receiver = pop_value(state, unit)?;
+        return emit_dynamic_load_attr(state, unit, instruction, &name, receiver);
     }
 
     // A method call. Name-based dispatch cannot tell a list from an instance

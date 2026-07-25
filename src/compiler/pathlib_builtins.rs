@@ -374,16 +374,21 @@ fn emit_dynamic_truediv<'ctx>(
     })
 }
 
-/// `path.name` (a plain string) and `path.parent` (another `Path`). Reached
-/// only when the receiver's tag is known at compile time; a Path arriving with
-/// a runtime tag -- from a function or method return -- is not routed here.
+/// Attribute names a `Path` answers.
+fn is_path_attribute(name: &str) -> bool {
+    matches!(name, "name" | "parent")
+}
+
+/// `path.name` (a plain string) and `path.parent` (another `Path`). Returns the
+/// value rather than pushing it, so the caller can merge it with the instance
+/// path when the receiver's tag is only known at runtime.
 fn emit_path_attribute<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     name: &str,
     path: RuntimeValue<'ctx>,
-) -> Result<(), String> {
+) -> Result<RuntimeValue<'ctx>, String> {
     let text = path_as_string(state, path);
     let arg = [StackValueInfo {
         runtime: text,
@@ -391,16 +396,12 @@ fn emit_path_attribute<'ctx>(
         known_tag: Some(TAG_STRING),
     }];
     match name {
-        "name" => {
-            let value = emit_path_basename(state, &arg)?;
-            push_value(state, unit, value)
-        }
+        "name" => emit_path_basename(state, &arg),
         "parent" => {
             let head = emit_path_dirname(state, &arg)?;
             // dirname("a") is "", which as a Path is ".".
             let normalised = emit_pathlib_normalize(state, unit, head)?;
-            let value = as_path_value(state, normalised);
-            push_value(state, unit, value)
+            Ok(as_path_value(state, normalised))
         }
         _ => Err(error_at(
             instruction,

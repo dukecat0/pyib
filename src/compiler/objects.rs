@@ -358,7 +358,7 @@ fn emit_object_load_attr<'ctx>(
     unit: &mut UnitState<'ctx>,
     name: &str,
     object: RuntimeValue<'ctx>,
-) -> Result<(), String> {
+) -> Result<RuntimeValue<'ctx>, String> {
     // The receiver's tag is usually unknown here, so this path can be reached
     // with something that is not an instance at all -- a Path returned from a
     // function, say. Indexing the object tables with that payload reads far out
@@ -436,7 +436,7 @@ fn emit_object_load_attr<'ctx>(
     state.builder.position_at_end(found_bb);
     let value_ptr = emit_dict_value_ptr(state, unit, dict_id, index)?;
     let tag_ptr = emit_dict_value_tag_ptr(state, unit, dict_id, index)?;
-    let value = RuntimeValue {
+    Ok(RuntimeValue {
         value: state
             .builder
             .build_load(state.f64_type, value_ptr, "attr_value")
@@ -445,6 +445,111 @@ fn emit_object_load_attr<'ctx>(
         tag: state
             .builder
             .build_load(state.i32_type, tag_ptr, "attr_tag")
+            .map_err(builder_error)?
+            .into_int_value(),
+    })
+}
+
+/// `obj.<name>` where the receiver's tag is only known at runtime.
+///
+/// The compile-time tag decides which path an attribute load takes, and when it
+/// is unknown the load used to assume an instance -- so a `Path` read back from
+/// a function or method return went to the attribute dict, which indexed the
+/// object tables with a string id. Branch on the tag instead and merge the two
+/// results, so each kind of receiver reaches its own attributes.
+fn emit_dynamic_load_attr<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    receiver: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while loading an attribute".to_owned())?;
+    let value_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "dynattr_value")
+        .map_err(builder_error)?;
+    let tag_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "dynattr_tag")
+        .map_err(builder_error)?;
+    let path_bb = state.context.append_basic_block(function, "dynattr_path");
+    let object_bb = state.context.append_basic_block(function, "dynattr_object");
+    let after_bb = state.context.append_basic_block(function, "dynattr_after");
+
+    let is_path = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            receiver.tag,
+            tag_const(state, TAG_PATH),
+            "dynattr_is_path",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_path, path_bb, object_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(path_bb);
+    let path_value = emit_path_attribute(state, unit, instruction, name, receiver)?;
+    state
+        .builder
+        .build_store(value_ptr, path_value.value)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(tag_ptr, path_value.tag)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(object_bb);
+    if state.uses_objects() {
+        // `emit_object_load_attr` traps if this is not an instance either.
+        let object_value = emit_object_load_attr(state, unit, name, receiver)?;
+        state
+            .builder
+            .build_store(value_ptr, object_value.value)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(tag_ptr, object_value.tag)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+    } else {
+        // No classes in this program, so the receiver cannot be an instance and
+        // the object tables are dummies. Trap rather than read them.
+        state
+            .builder
+            .build_call(
+                state.exit_fn,
+                &[state.i32_type.const_int(1, false).into()],
+                "dynattr_not_path_exit",
+            )
+            .map_err(builder_error)?;
+        state.builder.build_unreachable().map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(after_bb);
+    let value = RuntimeValue {
+        value: state
+            .builder
+            .build_load(state.f64_type, value_ptr, "dynattr_value_load")
+            .map_err(builder_error)?
+            .into_float_value(),
+        tag: state
+            .builder
+            .build_load(state.i32_type, tag_ptr, "dynattr_tag_load")
             .map_err(builder_error)?
             .into_int_value(),
     };

@@ -148,6 +148,9 @@ struct CompilerState<'ctx> {
     string_values: Vec<String>,
     uses_list: bool,
     uses_dict: bool,
+    /// Whether the program can produce a `Path`, so an attribute load with an
+    /// unknown tag has to consider one.
+    uses_paths: bool,
     /// Classes by name, with their runtime ids and method tables.
     classes: HashMap<String, ClassInfo>,
     /// Module-level variables, as `(value, tag)` global pointers. Shared by the

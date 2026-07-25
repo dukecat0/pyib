@@ -72,9 +72,10 @@ def under(root, name):
 
 
 print(under("/base", "leaf"))
-# `.name` / `.parent` need the receiver's tag to be known at compile time, so
-# they are not read off a function's return value here; see TODO.md.
-print(str(under("/base", "leaf")))
+# .name / .parent read off a *function's* return value: the tag is only known
+# at runtime there, so the attribute load has to dispatch on it.
+print(under("/base", "leaf").name)
+print(under("/base", "leaf").parent)
 
 
 class Layout:
@@ -87,12 +88,54 @@ class Layout:
 
 layout = Layout("/base/dir")
 print(layout.child("file"))
-print(str(layout.child("file")))
+print(layout.child("file").parent)
+print(layout.child("file").name)
 print(layout.root == Path("/base/dir"))
+
+# `.name` reaching an instance attribute and a Path in the same program, each
+# through a value whose tag is only known at runtime. Picking either path
+# statically gets one of them wrong.
+class Person:
+    def __init__(self, name):
+        self.name = name
+
+    def itself(self):
+        return self
+
+
+def a_path():
+    return Path("/x/y")
+
+
+person = Person("ann")
+print(person.name)
+print(person.itself().name)
+print(a_path().name)
+print(a_path().parent)
+
+# Paths read out of a container also arrive untagged.
+stored = [Path("/a/b"), Path("c/d")]
+for item in stored:
+    print(item.name)
+    print(item.parent)
+
+
+# A function returning a Path on one path and None on another.
+def maybe_path(flag):
+    if flag:
+        return Path("/m/n")
+    return None
+
+
+print(maybe_path(True))
+print(maybe_path(True).name)
+print(maybe_path(False))
+print(maybe_path(False) is None)
 
 # Accumulated in a loop.
 acc = Path(".")
 for part in ["a", "b", "c"]:
     acc = acc / part
 print(acc)
-print(str(acc))
+print(acc.name)
+print(acc.parent)

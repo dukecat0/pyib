@@ -68,9 +68,10 @@ as `os.sep` / `os.path.join` or via `from os import sep` /
 `pathlib.Path` is a tagged value rather than a class: construction (with
 Path's own normalisation, which keeps `..`), `str()`, printing, `/`, `.name`,
 `.parent`, and equality by text all work. Filesystem operations (`mkdir`,
-`exists`, `is_dir`, `open`) are not implemented. `.name`/`.parent` need the
-receiver's tag to be known at compile time, so they cannot be read directly off
-a function's return value.
+`exists`, `is_dir`, `open`) are not implemented. Attribute loads dispatch on the
+tag at runtime when it is not known at compile time, so `.name`/`.parent` work
+on a Path returned from a function or read out of a container, in the same
+program as an instance attribute of the same name.
 
 `os.environ` is a real dict, built from the process environment at startup, so
 `[]`, `in`, `.get()`, `len()`, and assignment all work on it. `os.getenv` and

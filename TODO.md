@@ -398,14 +398,24 @@ iteration, printing).
   surface, and `is_dir`/`is_file` would mean depending on `struct stat`'s
   layout. platformdirs needs `Path.mkdir(parents=True, exist_ok=True)`, so that
   is the next piece if this is taken further.
-- [ ] **Runtime attribute dispatch.** `.name` and `.parent` only work when the
-  receiver's tag is known at compile time. Read off a function or method return
-  -- `under("/base", "leaf").name` -- the tag is only known at runtime, and
-  `LOAD_ATTR` falls through to the instance-attribute path. That used to index
-  the object tables with a string id and segfault; it now traps cleanly, but the
-  real fix is to dispatch on the tag at runtime and route `TAG_PATH` to the path
-  attributes and `TAG_OBJECT` to the attribute dict. The same gap applies to any
-  future tag with attributes.
+- [x] **Runtime attribute dispatch.** `LOAD_ATTR` chose its path from the
+  *compile-time* tag, so a value whose tag is only known at runtime -- returned
+  from a function or method, or read out of a container -- was assumed to be an
+  instance. A `Path` taking that path indexed the object tables with a string
+  id. `emit_dynamic_load_attr` (`src/compiler/objects.rs`) now branches on the
+  tag and merges the two results, so `TAG_PATH` reaches the path attributes and
+  `TAG_OBJECT` the attribute dict; anything else still traps. Gated on the
+  program actually building Paths (`uses_paths`), so a class-free program keeps
+  the clearer compile error, and on a class-free program the object branch is
+  replaced by the trap rather than reading dummy tables.
+
+  This completes a pattern the other operators reached one at a time: `+`, `/`,
+  `len`, `==`, ordering, and method dispatch all learned runtime tag dispatch
+  after a silent bug. Attribute access was the last one guessing.
+
+  `tests/pathlib_path.py` pins the case that makes it necessary -- `.name`
+  reaching an instance attribute *and* a Path in the same program, both through
+  runtime-tagged values, where picking either statically gets one wrong.
 - [ ] Longer-term: generators, star-unpacking (`UNPACK_EX`), and richer
   exceptions (messages/args, `raise ... from`, custom exception classes, more
   builtin operations wired to raise: index-out-of-range, `KeyError`, etc.).
