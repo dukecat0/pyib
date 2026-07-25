@@ -1,4 +1,6 @@
-fn emit_instruction<'ctx>(
+use super::*;
+
+pub(crate) fn emit_instruction<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -221,7 +223,7 @@ fn emit_instruction<'ctx>(
     }
 }
 
-fn emit_build_slice<'ctx>(
+pub(crate) fn emit_build_slice<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,

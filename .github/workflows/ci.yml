@@ -57,5 +57,8 @@ jobs:
       - name: Build pyib (release)
         run: cargo build --release
 
+      - name: Run unit tests
+        run: cargo test
+
       - name: Run differential tests against CPython
         run: python3 tests/run_compare.py

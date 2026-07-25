@@ -1,3 +1,5 @@
+use super::*;
+
 // String methods over the heap string table (`heap_strings.rs`).
 //
 // Every method here is emitted inline rather than as a shared LLVM function:
@@ -10,7 +12,7 @@
 /// A `while` loop with a caller-supplied condition and body. `emit_counted_loop`
 /// only handles a fixed trip count with a step of one; scanning for a separator
 /// advances by the separator's length instead.
-fn emit_while_loop<'ctx, C, B>(
+pub(crate) fn emit_while_loop<'ctx, C, B>(
     state: &mut CompilerState<'ctx>,
     name: &str,
     mut condition: C,
@@ -59,7 +61,7 @@ where
 }
 
 /// Byte at `ptr[index]`.
-fn emit_byte_at<'ctx>(
+pub(crate) fn emit_byte_at<'ctx>(
     state: &CompilerState<'ctx>,
     ptr: PointerValue<'ctx>,
     index: IntValue<'ctx>,
@@ -78,7 +80,7 @@ fn emit_byte_at<'ctx>(
         .into_int_value())
 }
 
-fn emit_byte_ptr<'ctx>(
+pub(crate) fn emit_byte_ptr<'ctx>(
     state: &CompilerState<'ctx>,
     ptr: PointerValue<'ctx>,
     offset: IntValue<'ctx>,
@@ -94,7 +96,7 @@ fn emit_byte_ptr<'ctx>(
 
 /// Allocate `length + 1` bytes, NUL-terminate at `length`, and register the
 /// buffer as a new string. Callers fill the buffer before calling.
-fn emit_finish_string<'ctx>(
+pub(crate) fn emit_finish_string<'ctx>(
     state: &mut CompilerState<'ctx>,
     buffer: PointerValue<'ctx>,
     length: IntValue<'ctx>,
@@ -112,7 +114,7 @@ fn emit_finish_string<'ctx>(
 }
 
 /// `s[start:start + length]` as a fresh heap string.
-fn emit_substring<'ctx>(
+pub(crate) fn emit_substring<'ctx>(
     state: &mut CompilerState<'ctx>,
     source: PointerValue<'ctx>,
     start: IntValue<'ctx>,
@@ -136,7 +138,7 @@ fn emit_substring<'ctx>(
 }
 
 /// The string id of a value, as an `i32` index into the table.
-fn emit_string_index<'ctx>(
+pub(crate) fn emit_string_index<'ctx>(
     state: &mut CompilerState<'ctx>,
     value: RuntimeValue<'ctx>,
     name: &str,
@@ -146,7 +148,7 @@ fn emit_string_index<'ctx>(
 
 /// `haystack[at .. at + needle_len] == needle`, assuming the caller has already
 /// bounds-checked `at`.
-fn emit_bytes_match<'ctx>(
+pub(crate) fn emit_bytes_match<'ctx>(
     state: &CompilerState<'ctx>,
     haystack: PointerValue<'ctx>,
     at: IntValue<'ctx>,
@@ -180,7 +182,7 @@ fn emit_bytes_match<'ctx>(
 
 /// `startswith` / `endswith`. A needle longer than the string is never a match,
 /// which also keeps the offset arithmetic below from going negative.
-fn emit_string_affix<'ctx>(
+pub(crate) fn emit_string_affix<'ctx>(
     state: &mut CompilerState<'ctx>,
     subject: RuntimeValue<'ctx>,
     affix: RuntimeValue<'ctx>,
@@ -244,7 +246,7 @@ fn emit_string_affix<'ctx>(
 }
 
 /// `lower()` / `upper()`, ASCII only.
-fn emit_string_case<'ctx>(
+pub(crate) fn emit_string_case<'ctx>(
     state: &mut CompilerState<'ctx>,
     subject: RuntimeValue<'ctx>,
     to_upper: bool,
@@ -325,7 +327,7 @@ fn emit_string_case<'ctx>(
 
 /// True when `byte` is one of the ASCII whitespace characters `str.strip()`
 /// removes: space, tab, newline, carriage return, vertical tab, form feed.
-fn emit_is_space<'ctx>(
+pub(crate) fn emit_is_space<'ctx>(
     state: &CompilerState<'ctx>,
     byte: IntValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
@@ -353,7 +355,7 @@ fn emit_is_space<'ctx>(
 }
 
 /// `strip()` / `lstrip()` / `rstrip()`, with no argument (ASCII whitespace).
-fn emit_string_strip<'ctx>(
+pub(crate) fn emit_string_strip<'ctx>(
     state: &mut CompilerState<'ctx>,
     subject: RuntimeValue<'ctx>,
     trim_left: bool,
@@ -502,7 +504,7 @@ fn emit_string_strip<'ctx>(
 ///
 /// An empty separator is `ValueError` in CPython. pyib has no exception to raise
 /// from a builtin here, so it yields `[s]` rather than looping forever.
-fn emit_string_split<'ctx>(
+pub(crate) fn emit_string_split<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     subject: RuntimeValue<'ctx>,
@@ -665,7 +667,7 @@ fn emit_string_split<'ctx>(
 
 /// `sep.join(items)`. Elements are assumed to be strings; a non-string element
 /// is `TypeError` in CPython but is read as a string id here.
-fn emit_string_join<'ctx>(
+pub(crate) fn emit_string_join<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     separator: RuntimeValue<'ctx>,
@@ -840,7 +842,7 @@ fn emit_string_join<'ctx>(
 ///
 /// Two passes, like `join`: count the hits to size the buffer, then rebuild. An
 /// empty `old` is a no-op here rather than CPython's insert-between-every-char.
-fn emit_string_replace<'ctx>(
+pub(crate) fn emit_string_replace<'ctx>(
     state: &mut CompilerState<'ctx>,
     subject: RuntimeValue<'ctx>,
     old: RuntimeValue<'ctx>,
@@ -1137,7 +1139,7 @@ fn emit_string_replace<'ctx>(
 
 /// Method names that only ever belong to `str`. `count` and `index` are shared
 /// with `list` and stay on the list path.
-fn is_string_method(name: &str) -> bool {
+pub(crate) fn is_string_method(name: &str) -> bool {
     matches!(
         name,
         "startswith"
@@ -1153,7 +1155,7 @@ fn is_string_method(name: &str) -> bool {
     )
 }
 
-fn emit_string_method<'ctx>(
+pub(crate) fn emit_string_method<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,

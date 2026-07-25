@@ -1,53 +1,55 @@
-const STACK_DEPTH: u32 = 1024;
-const TAG_NUMBER: u64 = 0;
-const TAG_BOOL: u64 = 1;
-const TAG_RANGE: u64 = 2;
-const TAG_SLICE: u64 = 3;
-const TAG_STRING: u64 = 4;
-const TAG_LIST: u64 = 5;
-const TAG_DICT: u64 = 6;
-const TAG_TUPLE: u64 = 7;
-const TAG_EXCEPTION: u64 = 8;
-const TAG_EXC_CLASS: u64 = 9;
+use super::*;
+
+pub(crate) const STACK_DEPTH: u32 = 1024;
+pub(crate) const TAG_NUMBER: u64 = 0;
+pub(crate) const TAG_BOOL: u64 = 1;
+pub(crate) const TAG_RANGE: u64 = 2;
+pub(crate) const TAG_SLICE: u64 = 3;
+pub(crate) const TAG_STRING: u64 = 4;
+pub(crate) const TAG_LIST: u64 = 5;
+pub(crate) const TAG_DICT: u64 = 6;
+pub(crate) const TAG_TUPLE: u64 = 7;
+pub(crate) const TAG_EXCEPTION: u64 = 8;
+pub(crate) const TAG_EXC_CLASS: u64 = 9;
 /// `None`. Carries a payload of 0.0, but the tag keeps it distinct from the
 /// number 0 so it prints as `None`, tests falsy, and only compares equal to
 /// itself.
-const TAG_NONE: u64 = 10;
+pub(crate) const TAG_NONE: u64 = 10;
 /// A class instance. Payload is an object id indexing `pyib_object_class` (the
 /// instance's class) and `pyib_object_attrs` (a dict id holding its attributes).
-const TAG_OBJECT: u64 = 11;
+pub(crate) const TAG_OBJECT: u64 = 11;
 /// `pathlib.Path`. The payload is a string id, like TAG_STRING; the tag is what
 /// makes `Path("/a") == "/a"` false and prints it as a path.
-const TAG_PATH: u64 = 12;
+pub(crate) const TAG_PATH: u64 = 12;
 /// Unit name of the compiled script's own module body.
-const MAIN_MODULE_BODY: &str = "__main__:<module>";
-const INITIAL_OBJECT_TABLE_CAPACITY: u64 = 256;
+pub(crate) const MAIN_MODULE_BODY: &str = "__main__:<module>";
+pub(crate) const INITIAL_OBJECT_TABLE_CAPACITY: u64 = 256;
 
 /// A class found in the bytecode. Classes are resolved entirely at compile time:
 /// `LOAD_BUILD_CLASS` is not executed, its body is scanned instead.
 #[derive(Clone, Debug, Default)]
-struct ClassInfo {
+pub(crate) struct ClassInfo {
     /// Runtime class id, stored per instance so method calls can dispatch.
-    index: u64,
+    pub(crate) index: u64,
     /// Method name -> the qualname of the code unit implementing it. Own
     /// methods only; inherited ones are found by walking `bases`.
-    methods: HashMap<String, String>,
+    pub(crate) methods: HashMap<String, String>,
     /// `@property` methods, keyed the same way. Read as attributes rather than
     /// called, so they are tracked separately from `methods`.
-    properties: HashMap<String, String>,
+    pub(crate) properties: HashMap<String, String>,
     /// Base class names, in declaration order.
-    bases: Vec<String>,
+    pub(crate) bases: Vec<String>,
     /// Names the class body binds that are not plain methods: decorated
     /// definitions (`@property`, `@staticmethod`) and class-level variables.
     /// Accessing one must be a compile error -- treating it as an instance
     /// attribute would miss the attribute dict and read garbage.
-    unsupported: HashSet<String>,
+    pub(crate) unsupported: HashSet<String>,
 }
-const INITIAL_LIST_TABLE_CAPACITY: u64 = 256;
-const INITIAL_DICT_TABLE_CAPACITY: u64 = 256;
-const INITIAL_STRING_TABLE_CAPACITY: u64 = 256;
-const INITIAL_LIST_CAPACITY: u64 = 8;
-const INITIAL_DICT_CAPACITY: u64 = 8;
+pub(crate) const INITIAL_LIST_TABLE_CAPACITY: u64 = 256;
+pub(crate) const INITIAL_DICT_TABLE_CAPACITY: u64 = 256;
+pub(crate) const INITIAL_STRING_TABLE_CAPACITY: u64 = 256;
+pub(crate) const INITIAL_LIST_CAPACITY: u64 = 8;
+pub(crate) const INITIAL_DICT_CAPACITY: u64 = 8;
 
 #[derive(Clone, Debug)]
 pub struct CodeUnit {
@@ -60,11 +62,9 @@ pub struct CodeUnit {
     /// Whether this unit is a module body (its `<module>` code object) rather
     /// than a function, method, or class body.
     pub is_module_body: bool,
-    /// `co_name`. Only used where the bare method name matters.
-    // `allow`, not removal: rustc 1.95's dead-code lint ICEs ("slice index
-    // starts at N but ends at M") when it reports an unused field in an
-    // `include!`d file, because the span it computes crosses the file boundary.
-    // See the "convert include! files to real modules" item in TODO.md.
+    /// `co_name`: the bare name, without the enclosing class or function.
+    /// Carried through from the bridge but not read yet -- every lookup so far
+    /// keys off the qualname in `name`.
     #[allow(dead_code)]
     pub simple_name: String,
     pub arg_count: usize,
@@ -73,107 +73,107 @@ pub struct CodeUnit {
     pub exception_table: Vec<ExceptionEntry>,
 }
 
-struct CompilerState<'ctx> {
-    context: &'ctx Context,
-    module: Module<'ctx>,
-    builder: Builder<'ctx>,
-    f64_type: FloatType<'ctx>,
-    i32_type: IntType<'ctx>,
-    stack_type: ArrayType<'ctx>,
-    tag_stack_type: ArrayType<'ctx>,
+pub(crate) struct CompilerState<'ctx> {
+    pub(crate) context: &'ctx Context,
+    pub(crate) module: Module<'ctx>,
+    pub(crate) builder: Builder<'ctx>,
+    pub(crate) f64_type: FloatType<'ctx>,
+    pub(crate) i32_type: IntType<'ctx>,
+    pub(crate) stack_type: ArrayType<'ctx>,
+    pub(crate) tag_stack_type: ArrayType<'ctx>,
     /// `{ double, i32 }` -- the payload/tag pair every user function returns.
     /// Returning the tag rather than inferring it statically is what lets a
     /// function return different types on different paths.
-    tagged_type: StructType<'ctx>,
-    ptr_type: PointerType<'ctx>,
-    list_value_ptrs_ptr: PointerValue<'ctx>,
-    list_tag_ptrs_ptr: PointerValue<'ctx>,
-    list_lengths_ptr: PointerValue<'ctx>,
-    list_capacities_ptr: PointerValue<'ctx>,
-    next_list_id_ptr: PointerValue<'ctx>,
-    list_table_capacity_ptr: PointerValue<'ctx>,
-    dict_key_values_ptr: PointerValue<'ctx>,
-    dict_key_tags_ptr: PointerValue<'ctx>,
-    dict_values_ptr: PointerValue<'ctx>,
-    dict_value_tags_ptr: PointerValue<'ctx>,
-    dict_lengths_ptr: PointerValue<'ctx>,
-    dict_capacities_ptr: PointerValue<'ctx>,
-    next_dict_id_ptr: PointerValue<'ctx>,
-    dict_table_capacity_ptr: PointerValue<'ctx>,
-    floor_fn: FunctionValue<'ctx>,
-    printf_fn: FunctionValue<'ctx>,
-    malloc_fn: FunctionValue<'ctx>,
-    realloc_fn: FunctionValue<'ctx>,
-    free_fn: FunctionValue<'ctx>,
-    exit_fn: FunctionValue<'ctx>,
-    snprintf_fn: FunctionValue<'ctx>,
-    memcpy_fn: FunctionValue<'ctx>,
-    memcmp_fn: FunctionValue<'ctx>,
-    strlen_fn: FunctionValue<'ctx>,
+    pub(crate) tagged_type: StructType<'ctx>,
+    pub(crate) ptr_type: PointerType<'ctx>,
+    pub(crate) list_value_ptrs_ptr: PointerValue<'ctx>,
+    pub(crate) list_tag_ptrs_ptr: PointerValue<'ctx>,
+    pub(crate) list_lengths_ptr: PointerValue<'ctx>,
+    pub(crate) list_capacities_ptr: PointerValue<'ctx>,
+    pub(crate) next_list_id_ptr: PointerValue<'ctx>,
+    pub(crate) list_table_capacity_ptr: PointerValue<'ctx>,
+    pub(crate) dict_key_values_ptr: PointerValue<'ctx>,
+    pub(crate) dict_key_tags_ptr: PointerValue<'ctx>,
+    pub(crate) dict_values_ptr: PointerValue<'ctx>,
+    pub(crate) dict_value_tags_ptr: PointerValue<'ctx>,
+    pub(crate) dict_lengths_ptr: PointerValue<'ctx>,
+    pub(crate) dict_capacities_ptr: PointerValue<'ctx>,
+    pub(crate) next_dict_id_ptr: PointerValue<'ctx>,
+    pub(crate) dict_table_capacity_ptr: PointerValue<'ctx>,
+    pub(crate) floor_fn: FunctionValue<'ctx>,
+    pub(crate) printf_fn: FunctionValue<'ctx>,
+    pub(crate) malloc_fn: FunctionValue<'ctx>,
+    pub(crate) realloc_fn: FunctionValue<'ctx>,
+    pub(crate) free_fn: FunctionValue<'ctx>,
+    pub(crate) exit_fn: FunctionValue<'ctx>,
+    pub(crate) snprintf_fn: FunctionValue<'ctx>,
+    pub(crate) memcpy_fn: FunctionValue<'ctx>,
+    pub(crate) memcmp_fn: FunctionValue<'ctx>,
+    pub(crate) strlen_fn: FunctionValue<'ctx>,
     /// libc's `char **environ`.
-    environ_ptr: PointerValue<'ctx>,
+    pub(crate) environ_ptr: PointerValue<'ctx>,
     /// Dict id backing `os.environ`.
-    env_dict_ptr: PointerValue<'ctx>,
+    pub(crate) env_dict_ptr: PointerValue<'ctx>,
     /// `(lhs_id, rhs_id) -> i1`: content equality for two heap string ids.
-    string_eq_fn: FunctionValue<'ctx>,
+    pub(crate) string_eq_fn: FunctionValue<'ctx>,
     /// `(lhs_id, rhs_id) -> i32`: three-way lexicographic ordering, negative /
     /// zero / positive as `lhs` sorts before / equal to / after `rhs`.
-    string_cmp_fn: FunctionValue<'ctx>,
+    pub(crate) string_cmp_fn: FunctionValue<'ctx>,
     /// Recursive runtime printer: `(value, tag, repr) -> void`. Containers can
     /// nest to arbitrary depth and the element tag is only known at runtime, so
     /// element rendering has to recurse at *runtime* rather than during emission.
-    print_value_fn: FunctionValue<'ctx>,
-    string_ptrs_ptr: PointerValue<'ctx>,
-    string_lengths_ptr: PointerValue<'ctx>,
-    next_string_id_ptr: PointerValue<'ctx>,
-    string_table_capacity_ptr: PointerValue<'ctx>,
-    num_string_constants: usize,
-    true_string_id: usize,
-    false_string_id: usize,
-    none_string_id: usize,
-    functions: HashMap<String, FunctionValue<'ctx>>,
-    function_names: HashSet<String>,
+    pub(crate) print_value_fn: FunctionValue<'ctx>,
+    pub(crate) string_ptrs_ptr: PointerValue<'ctx>,
+    pub(crate) string_lengths_ptr: PointerValue<'ctx>,
+    pub(crate) next_string_id_ptr: PointerValue<'ctx>,
+    pub(crate) string_table_capacity_ptr: PointerValue<'ctx>,
+    pub(crate) num_string_constants: usize,
+    pub(crate) true_string_id: usize,
+    pub(crate) false_string_id: usize,
+    pub(crate) none_string_id: usize,
+    pub(crate) functions: HashMap<String, FunctionValue<'ctx>>,
+    pub(crate) function_names: HashSet<String>,
     /// Positional parameter names per function, in declaration order. Needed to
     /// bind keyword arguments, which arrive by name rather than by position.
-    function_params: HashMap<String, Vec<String>>,
+    pub(crate) function_params: HashMap<String, Vec<String>>,
     /// Constant default values per function, aligned to the *last* parameters
     /// (Python fills defaults right to left). Collected from the `MAKE_FUNCTION`
     /// defaults tuple.
-    function_defaults: HashMap<String, Vec<JsonValue>>,
+    pub(crate) function_defaults: HashMap<String, Vec<JsonValue>>,
     /// Per-function return tag when *every* return agrees on one, `None` when
     /// they disagree. Only a hint now that the tag travels at runtime: it lets
     /// call sites keep compile-time dispatch where the type is unambiguous.
-    function_return_tags: HashMap<String, Option<u64>>,
-    string_ids: HashMap<String, usize>,
-    string_values: Vec<String>,
-    uses_list: bool,
-    uses_dict: bool,
+    pub(crate) function_return_tags: HashMap<String, Option<u64>>,
+    pub(crate) string_ids: HashMap<String, usize>,
+    pub(crate) string_values: Vec<String>,
+    pub(crate) uses_list: bool,
+    pub(crate) uses_dict: bool,
     /// Whether the program can produce a `Path`, so an attribute load with an
     /// unknown tag has to consider one.
-    uses_paths: bool,
+    pub(crate) uses_paths: bool,
     /// Classes by name, with their runtime ids and method tables.
-    classes: HashMap<String, ClassInfo>,
+    pub(crate) classes: HashMap<String, ClassInfo>,
     /// Module-level variables, as `(value, tag)` global pointers. Shared by the
     /// module body and every function that reads them.
-    module_globals: HashMap<String, (PointerValue<'ctx>, PointerValue<'ctx>)>,
+    pub(crate) module_globals: HashMap<String, (PointerValue<'ctx>, PointerValue<'ctx>)>,
     /// `from m import f` bindings: `importer:f` -> `m:f`.
-    aliases: HashMap<String, String>,
+    pub(crate) aliases: HashMap<String, String>,
     /// `import m` bindings: `importer:m` -> the module name `m`.
-    module_refs: HashMap<String, String>,
+    pub(crate) module_refs: HashMap<String, String>,
     /// Every module compiled into this binary.
-    known_modules: HashSet<String>,
+    pub(crate) known_modules: HashSet<String>,
     /// Class id per object id.
-    object_class_ptr: PointerValue<'ctx>,
+    pub(crate) object_class_ptr: PointerValue<'ctx>,
     /// Attribute dict id per object id.
-    object_attrs_ptr: PointerValue<'ctx>,
-    next_object_id_ptr: PointerValue<'ctx>,
-    object_table_capacity_ptr: PointerValue<'ctx>,
-    uses_exceptions: bool,
-    exc_type_ptr: PointerValue<'ctx>,
-    exc_current_ptr: PointerValue<'ctx>,
+    pub(crate) object_attrs_ptr: PointerValue<'ctx>,
+    pub(crate) next_object_id_ptr: PointerValue<'ctx>,
+    pub(crate) object_table_capacity_ptr: PointerValue<'ctx>,
+    pub(crate) uses_exceptions: bool,
+    pub(crate) exc_type_ptr: PointerValue<'ctx>,
+    pub(crate) exc_current_ptr: PointerValue<'ctx>,
 }
 
-enum LocalRepr<'ctx> {
+pub(crate) enum LocalRepr<'ctx> {
     Number {
         value: PointerValue<'ctx>,
     },
@@ -183,54 +183,54 @@ enum LocalRepr<'ctx> {
     },
 }
 
-struct UnitState<'ctx> {
-    stack_ptr: PointerValue<'ctx>,
-    tag_stack_ptr: PointerValue<'ctx>,
-    sp_ptr: PointerValue<'ctx>,
-    local_reprs: HashMap<String, LocalRepr<'ctx>>,
-    list_value_ptrs_ptr: PointerValue<'ctx>,
-    list_tag_ptrs_ptr: PointerValue<'ctx>,
-    list_lengths_ptr: PointerValue<'ctx>,
-    list_capacities_ptr: PointerValue<'ctx>,
-    next_list_id_ptr: PointerValue<'ctx>,
-    list_table_capacity_ptr: PointerValue<'ctx>,
-    dict_key_values_ptr: PointerValue<'ctx>,
-    dict_key_tags_ptr: PointerValue<'ctx>,
-    dict_values_ptr: PointerValue<'ctx>,
-    dict_value_tags_ptr: PointerValue<'ctx>,
-    dict_lengths_ptr: PointerValue<'ctx>,
-    dict_capacities_ptr: PointerValue<'ctx>,
-    next_dict_id_ptr: PointerValue<'ctx>,
-    dict_table_capacity_ptr: PointerValue<'ctx>,
-    object_class_ptr: PointerValue<'ctx>,
-    object_attrs_ptr: PointerValue<'ctx>,
-    next_object_id_ptr: PointerValue<'ctx>,
-    object_table_capacity_ptr: PointerValue<'ctx>,
-    known_string_locals: HashMap<String, usize>,
-    known_tag_locals: HashMap<String, u64>,
-    call_targets: Vec<CallTarget>,
+pub(crate) struct UnitState<'ctx> {
+    pub(crate) stack_ptr: PointerValue<'ctx>,
+    pub(crate) tag_stack_ptr: PointerValue<'ctx>,
+    pub(crate) sp_ptr: PointerValue<'ctx>,
+    pub(crate) local_reprs: HashMap<String, LocalRepr<'ctx>>,
+    pub(crate) list_value_ptrs_ptr: PointerValue<'ctx>,
+    pub(crate) list_tag_ptrs_ptr: PointerValue<'ctx>,
+    pub(crate) list_lengths_ptr: PointerValue<'ctx>,
+    pub(crate) list_capacities_ptr: PointerValue<'ctx>,
+    pub(crate) next_list_id_ptr: PointerValue<'ctx>,
+    pub(crate) list_table_capacity_ptr: PointerValue<'ctx>,
+    pub(crate) dict_key_values_ptr: PointerValue<'ctx>,
+    pub(crate) dict_key_tags_ptr: PointerValue<'ctx>,
+    pub(crate) dict_values_ptr: PointerValue<'ctx>,
+    pub(crate) dict_value_tags_ptr: PointerValue<'ctx>,
+    pub(crate) dict_lengths_ptr: PointerValue<'ctx>,
+    pub(crate) dict_capacities_ptr: PointerValue<'ctx>,
+    pub(crate) next_dict_id_ptr: PointerValue<'ctx>,
+    pub(crate) dict_table_capacity_ptr: PointerValue<'ctx>,
+    pub(crate) object_class_ptr: PointerValue<'ctx>,
+    pub(crate) object_attrs_ptr: PointerValue<'ctx>,
+    pub(crate) next_object_id_ptr: PointerValue<'ctx>,
+    pub(crate) object_table_capacity_ptr: PointerValue<'ctx>,
+    pub(crate) known_string_locals: HashMap<String, usize>,
+    pub(crate) known_tag_locals: HashMap<String, u64>,
+    pub(crate) call_targets: Vec<CallTarget>,
     /// The module this unit belongs to. Bare names in the bytecode resolve
     /// against it, since every symbol is keyed `module:name`.
-    module: String,
+    pub(crate) module: String,
     /// Names set by `KW_NAMES`, naming the trailing arguments of the next
     /// `CALL`. Taken (and cleared) when that `CALL` is lowered.
-    pending_kw_names: Option<Vec<String>>,
-    blocks: Vec<BasicBlock<'ctx>>,
-    offset_to_block: HashMap<usize, BasicBlock<'ctx>>,
-    get_iter_to_for_iter: HashMap<usize, usize>,
-    iterators: HashMap<usize, IteratorSlots<'ctx>>,
-    known_string_stack: Vec<Option<usize>>,
-    known_tag_stack: Vec<Option<u64>>,
-    range_for_iters: HashSet<usize>,
-    slice_slots: HashMap<u32, SliceSlots<'ctx>>,
-    next_slice_id: u32,
-    none_stack: Vec<bool>,
-    known_slice_stack: Vec<Option<u32>>,
-    range_args: Option<(FloatValue<'ctx>, FloatValue<'ctx>, FloatValue<'ctx>)>,
-    cleanup_runtime_on_return: bool,
-    exc_table: Vec<ExceptionEntry>,
-    exc_landing_pads: HashMap<usize, BasicBlock<'ctx>>,
-    exc_handler_info: HashMap<usize, (usize, bool)>,
+    pub(crate) pending_kw_names: Option<Vec<String>>,
+    pub(crate) blocks: Vec<BasicBlock<'ctx>>,
+    pub(crate) offset_to_block: HashMap<usize, BasicBlock<'ctx>>,
+    pub(crate) get_iter_to_for_iter: HashMap<usize, usize>,
+    pub(crate) iterators: HashMap<usize, IteratorSlots<'ctx>>,
+    pub(crate) known_string_stack: Vec<Option<usize>>,
+    pub(crate) known_tag_stack: Vec<Option<u64>>,
+    pub(crate) range_for_iters: HashSet<usize>,
+    pub(crate) slice_slots: HashMap<u32, SliceSlots<'ctx>>,
+    pub(crate) next_slice_id: u32,
+    pub(crate) none_stack: Vec<bool>,
+    pub(crate) known_slice_stack: Vec<Option<u32>>,
+    pub(crate) range_args: Option<(FloatValue<'ctx>, FloatValue<'ctx>, FloatValue<'ctx>)>,
+    pub(crate) cleanup_runtime_on_return: bool,
+    pub(crate) exc_table: Vec<ExceptionEntry>,
+    pub(crate) exc_landing_pads: HashMap<usize, BasicBlock<'ctx>>,
+    pub(crate) exc_handler_info: HashMap<usize, (usize, bool)>,
 }
 
 impl<'ctx> CompilerState<'ctx> {
@@ -240,7 +240,7 @@ impl<'ctx> CompilerState<'ctx> {
     /// matching the common case where a `def` follows the import and rebinds it.
     /// pyib resolves names without tracking statement order, so the reverse
     /// ordering -- importing over an earlier local definition -- is not modelled.
-    fn resolve_symbol(&self, module: &str, name: &str) -> String {
+    pub(crate) fn resolve_symbol(&self, module: &str, name: &str) -> String {
         let key = qualify(module, name);
         if self.function_names.contains(&key)
             || self.classes.contains_key(&key)
@@ -251,7 +251,7 @@ impl<'ctx> CompilerState<'ctx> {
         self.aliases.get(&key).cloned().unwrap_or(key)
     }
 
-    fn uses_objects(&self) -> bool {
+    pub(crate) fn uses_objects(&self) -> bool {
         !self.classes.is_empty()
     }
 
@@ -259,7 +259,7 @@ impl<'ctx> CompilerState<'ctx> {
     /// left-to-right -- the order Python resolves attributes in for the simple
     /// hierarchies pyib supports. Cycles and repeats are skipped, so a diamond
     /// visits each class once.
-    fn mro(&self, class: &str) -> Vec<String> {
+    pub(crate) fn mro(&self, class: &str) -> Vec<String> {
         let mut order = Vec::new();
         let mut pending = vec![class.to_owned()];
         while let Some(name) = pending.pop() {
@@ -279,7 +279,7 @@ impl<'ctx> CompilerState<'ctx> {
 
     /// The qualname implementing `member` for `class`, searching its MRO.
     /// `properties` selects `@property` members instead of plain methods.
-    fn resolve_member(&self, class: &str, member: &str, properties: bool) -> Option<String> {
+    pub(crate) fn resolve_member(&self, class: &str, member: &str, properties: bool) -> Option<String> {
         self.mro(class).into_iter().find_map(|name| {
             let info = self.classes.get(&name)?;
             let table = if properties {
@@ -294,7 +294,7 @@ impl<'ctx> CompilerState<'ctx> {
     /// Every (class id, implementation) pair for `member`, one per class that
     /// resolves it. This is what a call site dispatches over, so a subclass
     /// inheriting a method still finds it.
-    fn member_implementations(&self, member: &str, properties: bool) -> Vec<(u64, String)> {
+    pub(crate) fn member_implementations(&self, member: &str, properties: bool) -> Vec<(u64, String)> {
         let mut found: Vec<(u64, String)> = self
             .classes
             .iter()
@@ -308,14 +308,14 @@ impl<'ctx> CompilerState<'ctx> {
     }
 
     /// Whether any class resolves `member` as a `@property`.
-    fn is_property_name(&self, member: &str) -> bool {
+    pub(crate) fn is_property_name(&self, member: &str) -> bool {
         self.classes
             .keys()
             .any(|class_name| self.resolve_member(class_name, member, true).is_some())
     }
 
     /// Whether any class resolves `member` as a plain method.
-    fn is_method_name(&self, member: &str) -> bool {
+    pub(crate) fn is_method_name(&self, member: &str) -> bool {
         self.classes
             .keys()
             .any(|class_name| self.resolve_member(class_name, member, false).is_some())
@@ -323,7 +323,7 @@ impl<'ctx> CompilerState<'ctx> {
 
     /// Whether `member` is bound by some class body in a way pyib cannot model,
     /// and is not resolvable as a method or property anywhere.
-    fn unsupported_member(&self, member: &str) -> Option<String> {
+    pub(crate) fn unsupported_member(&self, member: &str) -> Option<String> {
         if self.is_method_name(member) || self.is_property_name(member) {
             return None;
         }
@@ -335,46 +335,46 @@ impl<'ctx> CompilerState<'ctx> {
 }
 
 #[derive(Copy, Clone)]
-struct RuntimeValue<'ctx> {
-    value: FloatValue<'ctx>,
-    tag: IntValue<'ctx>,
+pub(crate) struct RuntimeValue<'ctx> {
+    pub(crate) value: FloatValue<'ctx>,
+    pub(crate) tag: IntValue<'ctx>,
 }
 
 #[derive(Copy, Clone)]
-struct StackValueInfo<'ctx> {
-    runtime: RuntimeValue<'ctx>,
-    known_string_id: Option<usize>,
-    known_tag: Option<u64>,
+pub(crate) struct StackValueInfo<'ctx> {
+    pub(crate) runtime: RuntimeValue<'ctx>,
+    pub(crate) known_string_id: Option<usize>,
+    pub(crate) known_tag: Option<u64>,
 }
 
 #[derive(Copy, Clone)]
-struct IteratorSlots<'ctx> {
-    current_ptr: PointerValue<'ctx>,
-    end_ptr: PointerValue<'ctx>,
-    step_ptr: PointerValue<'ctx>,
+pub(crate) struct IteratorSlots<'ctx> {
+    pub(crate) current_ptr: PointerValue<'ctx>,
+    pub(crate) end_ptr: PointerValue<'ctx>,
+    pub(crate) step_ptr: PointerValue<'ctx>,
 }
 
 #[derive(Copy, Clone)]
-struct SliceSlots<'ctx> {
-    start_val: PointerValue<'ctx>,
-    start_tag: PointerValue<'ctx>,
-    end_val: PointerValue<'ctx>,
-    end_tag: PointerValue<'ctx>,
-    step_val: PointerValue<'ctx>,
-    step_tag: PointerValue<'ctx>,
-    start_none: PointerValue<'ctx>,
-    end_none: PointerValue<'ctx>,
-    step_none: PointerValue<'ctx>,
+pub(crate) struct SliceSlots<'ctx> {
+    pub(crate) start_val: PointerValue<'ctx>,
+    pub(crate) start_tag: PointerValue<'ctx>,
+    pub(crate) end_val: PointerValue<'ctx>,
+    pub(crate) end_tag: PointerValue<'ctx>,
+    pub(crate) step_val: PointerValue<'ctx>,
+    pub(crate) step_tag: PointerValue<'ctx>,
+    pub(crate) start_none: PointerValue<'ctx>,
+    pub(crate) end_none: PointerValue<'ctx>,
+    pub(crate) step_none: PointerValue<'ctx>,
 }
 
 #[derive(Clone, Debug, Default)]
-struct SpecializationInfo {
-    number_locals: HashSet<String>,
-    range_for_iters: HashSet<usize>,
+pub(crate) struct SpecializationInfo {
+    pub(crate) number_locals: HashSet<String>,
+    pub(crate) range_for_iters: HashSet<usize>,
 }
 
 #[derive(Clone, Debug)]
-enum CallTarget {
+pub(crate) enum CallTarget {
     Print,
     Range,
     Len,

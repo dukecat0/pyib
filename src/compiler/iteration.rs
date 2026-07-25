@@ -1,4 +1,6 @@
-fn emit_get_iter<'ctx>(
+use super::*;
+
+pub(crate) fn emit_get_iter<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -128,7 +130,7 @@ fn emit_get_iter<'ctx>(
     )
 }
 
-fn emit_for_iter<'ctx>(
+pub(crate) fn emit_for_iter<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,

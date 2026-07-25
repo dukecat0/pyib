@@ -435,15 +435,35 @@ iteration, printing).
   `tests/*.py` against CPython on push/PR. Fails the build on any mismatch.
 - [ ] **Fix or document the Windows build.** `llvm-sys` fails under MSVC when a
   global msys64 `CFLAGS` leaks in; the build is WSL-only in practice.
-- [ ] **Convert `include!` files to real modules** with unit tests for the
-  analysis passes (`infer_unit_return_tag` and the specializer are pure
-  functions — easy to test without LLVM). This is now a correctness issue, not
-  just tidiness: rustc 1.95 ICEs (`slice index starts at N but ends at M`, in
-  `check_mod_deathness`) whenever that pass wants to report an unused item or an
-  unreachable match arm inside an `include!`d file, because the span it builds
-  crosses the file boundary. Hit twice while adding classes — once for an unused
-  struct field, once for a duplicate `"LOAD_ATTR"` match arm. The failure names
-  no source location, so it costs a bisect every time.
+- [x] **Convert `include!` files to real modules** with unit tests for the
+  analysis passes. Each `src/compiler/*.rs` is now a `mod` that opens with `use
+  super::*`, with its items at `pub(crate)`; `src/compiler.rs` re-exports them
+  all so the flat namespace they were written against is unchanged. 25 unit
+  tests cover `infer_unit_return_tag`, `infer_binary_result_tag`, and the
+  specializer, built on the `cfg(test)` bytecode builders in
+  `src/compiler/testing.rs`, and `cargo test` runs in CI.
+
+  The `include!` diagnosis of the ICE was wrong, though. Bisected it: rustc
+  1.95 ICEs (`slice index starts at N but ends at M`, in
+  `check_mod_deathness`) on the *rendering* of a multi-span dead-code lint,
+  inside `annotate_snippets`, whenever diagnostic-width auto-detection returns
+  a degenerate value — which it does whenever cargo's output is not a terminal.
+  It reproduces identically before and after this refactor, and disappears
+  under any explicit `--diagnostic-width`, which `.cargo/config.toml` now pins
+  to 120. That, not the module split, is what stops the bisects.
+- [ ] **Specializer loses the iterator across the loop back edge.** For the
+  standard `for i in range(n)` shape, `analyze_unit` never marks the `FOR_ITER`
+  and never unboxes `i`. On the first pass the body block's out-state is still
+  `bottom`, so merging it into the `FOR_ITER` block trips the
+  differing-stack-depth rule in `meet_state`, which clears the stack; the
+  iterator reads as `Top` from there on and `Top` never narrows back to
+  `Range`. Nothing miscompiles — both readers of `range_for_iters`
+  (`emit_get_iter` and the `FOR_ITER` lowering) fall back to the tag the
+  emitter tracks itself — so the cost is a missed unboxing in every loop.
+  Skipping predecessors whose out-state is still `bottom` should fix it; it
+  changes codegen for every loop, so land it against the differential suite.
+  Characterized by `a_range_loop_currently_loses_its_iterator_across_the_back_edge`
+  in `src/compiler/specialize.rs`, which will fail once this is fixed.
 - [ ] **Differential fuzzing.** Generate small random programs in the supported
   subset and diff against CPython; `tests/run_compare.py` is already most of
   the harness.

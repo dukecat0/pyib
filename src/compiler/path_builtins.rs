@@ -1,3 +1,5 @@
+use super::*;
+
 // `os.path`, POSIX semantics.
 //
 // These are pure byte-level string functions, so they build on the helpers in
@@ -11,7 +13,7 @@
 // `tests/os_path.py` and the differential fuzzer cover these.
 
 /// The `/` separator as a string value. Interned as `os.sep`.
-fn emit_path_separator<'ctx>(
+pub(crate) fn emit_path_separator<'ctx>(
     state: &mut CompilerState<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     let id = string_id(state, "/")?;
@@ -21,7 +23,7 @@ fn emit_path_separator<'ctx>(
 /// Whether `value[index]` is `/`, given the string's length. Out-of-range
 /// indices read within the buffer (every string is NUL-terminated) but the
 /// caller must gate on the length.
-fn emit_is_separator_at<'ctx>(
+pub(crate) fn emit_is_separator_at<'ctx>(
     state: &mut CompilerState<'ctx>,
     text: RuntimeValue<'ctx>,
     index: IntValue<'ctx>,
@@ -44,7 +46,7 @@ fn emit_is_separator_at<'ctx>(
 ///
 /// An absolute `tail` discards everything before it, which is the case most
 /// often got wrong -- `join("a", "/b")` is `/b`, not `a//b`.
-fn emit_path_join_step<'ctx>(
+pub(crate) fn emit_path_join_step<'ctx>(
     state: &mut CompilerState<'ctx>,
     head: RuntimeValue<'ctx>,
     tail: RuntimeValue<'ctx>,
@@ -170,7 +172,7 @@ fn emit_path_join_step<'ctx>(
 
 /// `os.path.join(a, b, ...)`. The argument count is known at the call site, so
 /// the fold is unrolled rather than looped.
-fn emit_path_join<'ctx>(
+pub(crate) fn emit_path_join<'ctx>(
     state: &mut CompilerState<'ctx>,
     args: &[StackValueInfo<'ctx>],
 ) -> Result<RuntimeValue<'ctx>, String> {
@@ -182,7 +184,7 @@ fn emit_path_join<'ctx>(
 }
 
 /// Index just past the last `/` in `text`, or 0 when it has none.
-fn emit_after_last_separator<'ctx>(
+pub(crate) fn emit_after_last_separator<'ctx>(
     state: &mut CompilerState<'ctx>,
     text: RuntimeValue<'ctx>,
     length: IntValue<'ctx>,
@@ -258,7 +260,7 @@ fn emit_after_last_separator<'ctx>(
 }
 
 /// `os.path.basename(p)`: everything after the last `/`.
-fn emit_path_basename<'ctx>(
+pub(crate) fn emit_path_basename<'ctx>(
     state: &mut CompilerState<'ctx>,
     args: &[StackValueInfo<'ctx>],
 ) -> Result<RuntimeValue<'ctx>, String> {
@@ -277,7 +279,7 @@ fn emit_path_basename<'ctx>(
 /// `os.path.dirname(p)`: everything up to the last `/`, with trailing
 /// separators stripped -- unless the head is *all* separators, where `/` and
 /// `//` are returned as they are.
-fn emit_path_dirname<'ctx>(
+pub(crate) fn emit_path_dirname<'ctx>(
     state: &mut CompilerState<'ctx>,
     args: &[StackValueInfo<'ctx>],
 ) -> Result<RuntimeValue<'ctx>, String> {
@@ -376,7 +378,7 @@ fn emit_path_dirname<'ctx>(
 /// component. Leading separators are preserved: exactly two stay two (POSIX
 /// leaves `//` implementation-defined and CPython keeps it), one or three or
 /// more collapse to one. An empty result is `.`.
-fn emit_path_normpath<'ctx>(
+pub(crate) fn emit_path_normpath<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     args: &[StackValueInfo<'ctx>],
@@ -691,7 +693,7 @@ fn emit_path_normpath<'ctx>(
 }
 
 /// Dispatch a natively provided function call.
-fn emit_builtin_call<'ctx>(
+pub(crate) fn emit_builtin_call<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,

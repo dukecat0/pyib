@@ -1,4 +1,6 @@
-fn push_bool<'ctx>(
+use super::*;
+
+pub(crate) fn push_bool<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     value: FloatValue<'ctx>,
@@ -13,7 +15,7 @@ fn push_bool<'ctx>(
     )
 }
 
-fn push_value<'ctx>(
+pub(crate) fn push_value<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     value: RuntimeValue<'ctx>,
@@ -35,7 +37,7 @@ fn push_value<'ctx>(
     )
 }
 
-fn push_value_info<'ctx>(
+pub(crate) fn push_value_info<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     value_info: StackValueInfo<'ctx>,
@@ -87,7 +89,7 @@ fn push_value_info<'ctx>(
     Ok(())
 }
 
-fn emit_swap<'ctx>(
+pub(crate) fn emit_swap<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -108,14 +110,14 @@ fn emit_swap<'ctx>(
     Ok(())
 }
 
-fn pop_value<'ctx>(
+pub(crate) fn pop_value<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     Ok(pop_value_info(state, unit)?.runtime)
 }
 
-fn pop_value_info<'ctx>(
+pub(crate) fn pop_value_info<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
 ) -> Result<StackValueInfo<'ctx>, String> {

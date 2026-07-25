@@ -1,3 +1,5 @@
+use super::*;
+
 // Process environment: `os.environ`, `os.getenv`, and `os.path.expanduser`.
 //
 // `os.environ` is built as an ordinary pyib dict at startup, walking libc's
@@ -9,7 +11,7 @@
 
 /// Populate `os.environ`. Emitted into `main` before any module body runs, so a
 /// module-level `os.environ[...]` already sees it.
-fn emit_environ_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
+pub(crate) fn emit_environ_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
     let unit = print_unit_state(state)?;
     let dict_id = allocate_dict(state, &unit)?;
     state
@@ -203,7 +205,7 @@ fn emit_environ_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String
 }
 
 /// `os.environ` as a dict value.
-fn emit_environ_value<'ctx>(
+pub(crate) fn emit_environ_value<'ctx>(
     state: &CompilerState<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     let id = state
@@ -227,7 +229,7 @@ fn emit_environ_value<'ctx>(
 /// and `expanduser` too -- as it would in CPython, where the assignment calls
 /// `setenv`. Going to libc for the read instead would make the two disagree
 /// with nothing to indicate it.
-fn emit_getenv_raw<'ctx>(
+pub(crate) fn emit_getenv_raw<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     name: RuntimeValue<'ctx>,
@@ -262,7 +264,7 @@ fn emit_getenv_raw<'ctx>(
 }
 
 /// `os.getenv(name[, default])`, returning the default (or `None`) when unset.
-fn emit_getenv<'ctx>(
+pub(crate) fn emit_getenv<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -302,7 +304,7 @@ fn emit_getenv<'ctx>(
 /// reading `struct passwd` means depending on its layout, so instead of
 /// guessing a wrong home directory those two cases exit non-zero. Everything
 /// not starting with `~` is returned unchanged, as in CPython.
-fn emit_path_expanduser<'ctx>(
+pub(crate) fn emit_path_expanduser<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     args: &[StackValueInfo<'ctx>],
@@ -558,12 +560,12 @@ fn emit_path_expanduser<'ctx>(
 }
 
 /// Dict methods reachable by name.
-fn is_dict_method(name: &str) -> bool {
+pub(crate) fn is_dict_method(name: &str) -> bool {
     matches!(name, "get")
 }
 
 /// `d.get(key[, default])`: the value, or the default (`None` when omitted).
-fn emit_dict_method<'ctx>(
+pub(crate) fn emit_dict_method<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,

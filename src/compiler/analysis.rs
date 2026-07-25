@@ -1,4 +1,6 @@
-fn validate_supported_unit(unit: &CodeUnit) -> Result<(), String> {
+use super::*;
+
+pub(crate) fn validate_supported_unit(unit: &CodeUnit) -> Result<(), String> {
     for instruction in &unit.instructions {
         if !is_supported_opcode(&instruction.opname) {
             return Err(error_at(
@@ -13,7 +15,7 @@ fn validate_supported_unit(unit: &CodeUnit) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_const(instruction: &PyInstruction) -> Result<(), String> {
+pub(crate) fn validate_const(instruction: &PyInstruction) -> Result<(), String> {
     match &instruction.argval {
         JsonValue::String(_) => Ok(()),
         JsonValue::Array(values) => values
@@ -23,7 +25,7 @@ fn validate_const(instruction: &PyInstruction) -> Result<(), String> {
     }
 }
 
-fn validate_json_const(instruction: &PyInstruction, value: &JsonValue) -> Result<(), String> {
+pub(crate) fn validate_json_const(instruction: &PyInstruction, value: &JsonValue) -> Result<(), String> {
     match value {
         JsonValue::String(_) | JsonValue::Number(_) | JsonValue::Bool(_) | JsonValue::Null => {
             Ok(())
@@ -32,7 +34,7 @@ fn validate_json_const(instruction: &PyInstruction, value: &JsonValue) -> Result
     }
 }
 
-fn const_number(instruction: &PyInstruction) -> Result<f64, String> {
+pub(crate) fn const_number(instruction: &PyInstruction) -> Result<f64, String> {
     match &instruction.argval {
         JsonValue::Number(number) => number
             .as_f64()
@@ -45,7 +47,7 @@ fn const_number(instruction: &PyInstruction) -> Result<f64, String> {
     }
 }
 
-fn const_runtime_value<'ctx>(
+pub(crate) fn const_runtime_value<'ctx>(
     state: &CompilerState<'ctx>,
     instruction: &PyInstruction,
 ) -> Result<RuntimeValue<'ctx>, String> {
@@ -67,7 +69,7 @@ fn const_runtime_value<'ctx>(
     })
 }
 
-fn const_array_values<'ctx>(
+pub(crate) fn const_array_values<'ctx>(
     state: &CompilerState<'ctx>,
     instruction: &PyInstruction,
 ) -> Result<Vec<RuntimeValue<'ctx>>, String> {
@@ -81,7 +83,7 @@ fn const_array_values<'ctx>(
         .collect()
 }
 
-fn const_json_runtime_value<'ctx>(
+pub(crate) fn const_json_runtime_value<'ctx>(
     state: &CompilerState<'ctx>,
     instruction: &PyInstruction,
     value: &JsonValue,
@@ -122,7 +124,7 @@ fn const_json_runtime_value<'ctx>(
     }
 }
 
-fn const_tag(instruction: &PyInstruction) -> u64 {
+pub(crate) fn const_tag(instruction: &PyInstruction) -> u64 {
     match instruction.argval {
         JsonValue::Bool(_) => TAG_BOOL,
         JsonValue::Null => TAG_NONE,
@@ -131,11 +133,11 @@ fn const_tag(instruction: &PyInstruction) -> u64 {
     }
 }
 
-fn tag_const<'ctx>(state: &CompilerState<'ctx>, tag: u64) -> IntValue<'ctx> {
+pub(crate) fn tag_const<'ctx>(state: &CompilerState<'ctx>, tag: u64) -> IntValue<'ctx> {
     state.i32_type.const_int(tag, false)
 }
 
-fn none_value<'ctx>(state: &CompilerState<'ctx>) -> RuntimeValue<'ctx> {
+pub(crate) fn none_value<'ctx>(state: &CompilerState<'ctx>) -> RuntimeValue<'ctx> {
     RuntimeValue {
         value: state.f64_type.const_float(0.0),
         tag: tag_const(state, TAG_NONE),
@@ -149,7 +151,7 @@ fn none_value<'ctx>(state: &CompilerState<'ctx>) -> RuntimeValue<'ctx> {
 /// when a function's type is unambiguous, and fall back to the runtime tag when
 /// it isn't. Seeding with `None` (rather than a concrete tag) keeps the fixpoint
 /// conservative for mutually recursive functions.
-fn infer_function_return_tags(units: &[CodeUnit]) -> HashMap<String, Option<u64>> {
+pub(crate) fn infer_function_return_tags(units: &[CodeUnit]) -> HashMap<String, Option<u64>> {
     let mut tags = units
         .iter()
         .filter(|unit| !unit.is_module_body)
@@ -174,7 +176,7 @@ fn infer_function_return_tags(units: &[CodeUnit]) -> HashMap<String, Option<u64>
     tags
 }
 
-fn infer_unit_return_tag(
+pub(crate) fn infer_unit_return_tag(
     unit: &CodeUnit,
     function_return_tags: &HashMap<String, Option<u64>>,
 ) -> Option<u64> {
@@ -490,7 +492,7 @@ fn infer_unit_return_tag(
         .then_some(first_tag)
 }
 
-fn infer_call_target(
+pub(crate) fn infer_call_target(
     name: &str,
     function_return_tags: &HashMap<String, Option<u64>>,
 ) -> Option<CallTarget> {
@@ -516,7 +518,7 @@ fn infer_call_target(
     }
 }
 
-fn infer_binary_result_tag(symbol: &str, lhs: Option<u64>, rhs: Option<u64>) -> Option<u64> {
+pub(crate) fn infer_binary_result_tag(symbol: &str, lhs: Option<u64>, rhs: Option<u64>) -> Option<u64> {
     match symbol {
         "+" | "+=" if lhs == Some(TAG_STRING) || rhs == Some(TAG_STRING) => Some(TAG_STRING),
         "%" | "%=" if lhs == Some(TAG_STRING) => Some(TAG_STRING),
@@ -538,7 +540,7 @@ fn infer_binary_result_tag(symbol: &str, lhs: Option<u64>, rhs: Option<u64>) -> 
 /// f(): return LIMIT` evaluated `LIMIT` as 0. Functions and classes are excluded
 /// because they are already resolved by name at their load site, so their
 /// `STORE_NAME` only ever writes a placeholder.
-fn collect_module_globals(
+pub(crate) fn collect_module_globals(
     units: &[CodeUnit],
     function_names: &HashSet<String>,
     classes: &HashMap<String, ClassInfo>,
@@ -578,7 +580,7 @@ fn collect_module_globals(
 /// Names this unit reaches as module-level globals rather than as its own
 /// locals. CPython has already made the decision: inside a function a global
 /// read is `LOAD_GLOBAL` and a local is `LOAD_FAST`, so the opcode is exact.
-fn collect_unit_global_names(unit: &CodeUnit) -> BTreeSet<String> {
+pub(crate) fn collect_unit_global_names(unit: &CodeUnit) -> BTreeSet<String> {
     let module_level = unit.is_module_body;
     let mut names = BTreeSet::new();
     for instruction in &unit.instructions {
@@ -596,7 +598,7 @@ fn collect_unit_global_names(unit: &CodeUnit) -> BTreeSet<String> {
     names
 }
 
-fn collect_variable_names(unit: &CodeUnit) -> BTreeSet<String> {
+pub(crate) fn collect_variable_names(unit: &CodeUnit) -> BTreeSet<String> {
     let mut vars = BTreeSet::new();
     for instruction in &unit.instructions {
         if matches!(
@@ -632,7 +634,7 @@ fn collect_variable_names(unit: &CodeUnit) -> BTreeSet<String> {
     vars
 }
 
-fn collect_fast_index_names(unit: &CodeUnit) -> BTreeMap<usize, String> {
+pub(crate) fn collect_fast_index_names(unit: &CodeUnit) -> BTreeMap<usize, String> {
     unit.varnames
         .iter()
         .enumerate()
@@ -642,13 +644,13 @@ fn collect_fast_index_names(unit: &CodeUnit) -> BTreeMap<usize, String> {
 
 /// A symbol's key: every function, class, and module global is stored under
 /// `module:name` so two modules can define the same name.
-fn qualify(module: &str, name: &str) -> String {
+pub(crate) fn qualify(module: &str, name: &str) -> String {
     format!("{module}:{name}")
 }
 
 /// Split a qualified unit name into `(module, scope)`. Unit names are
 /// `<module>:<qualname>`, e.g. `mymod:Greeter.hello`.
-fn split_unit_name(name: &str) -> (&str, &str) {
+pub(crate) fn split_unit_name(name: &str) -> (&str, &str) {
     match name.split_once(':') {
         Some(parts) => parts,
         None => ("__main__", name),
@@ -658,7 +660,7 @@ fn split_unit_name(name: &str) -> (&str, &str) {
 /// `co_name` out of a code object's repr, e.g. `<code object f at 0x...>` -> `f`.
 /// The bridge stringifies code objects that way (`normalize` in
 /// `python_bridge.rs`), and units are keyed by `co_name`.
-fn code_object_name(repr: &str) -> Option<&str> {
+pub(crate) fn code_object_name(repr: &str) -> Option<&str> {
     repr.strip_prefix("<code object ")?.split(' ').next()
 }
 
@@ -669,7 +671,7 @@ fn code_object_name(repr: &str) -> Option<&str> {
 /// `m.f` can be resolved. Both are compile-time only -- no module object exists
 /// at runtime -- which is why an import of something pyib cannot see (a stdlib
 /// module) leaves no binding and fails at the use site instead.
-fn collect_import_aliases(
+pub(crate) fn collect_import_aliases(
     units: &[CodeUnit],
     known_modules: &HashSet<String>,
 ) -> (HashMap<String, String>, HashMap<String, String>) {
@@ -734,7 +736,7 @@ fn collect_import_aliases(
 /// where you are in the module body. pyib resolves names statically and has no
 /// notion of that ordering, so either choice would be wrong somewhere. Failing
 /// is the only answer that is never silently wrong.
-fn check_import_shadowing(
+pub(crate) fn check_import_shadowing(
     units: &[CodeUnit],
     aliases: &HashMap<String, String>,
     module_refs: &HashMap<String, String>,
@@ -798,7 +800,7 @@ fn check_import_shadowing(
 /// body is never executed here: it is a code unit whose qualname is the class
 /// name, and its `STORE_NAME` instructions name the methods. Since unit
 /// qualnames are `Class.method`, that is enough to build the method table.
-fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> {
+pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> {
     let unit_names: HashSet<&str> = units.iter().map(|unit| unit.name.as_str()).collect();
     let mut classes: HashMap<String, ClassInfo> = HashMap::new();
 
@@ -909,7 +911,7 @@ fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> {
 /// past the call and the function build lands on the decorator's load. Stacked
 /// or parameterised decorators (`@lru_cache(maxsize=1)`) do not match this shape
 /// and fall through to `unsupported`.
-fn decorator_before<'a>(significant: &[&'a PyInstruction], store_index: usize) -> Option<&'a str> {
+pub(crate) fn decorator_before<'a>(significant: &[&'a PyInstruction], store_index: usize) -> Option<&'a str> {
     let call = significant.get(store_index.wrapping_sub(1))?;
     if !call.opname.starts_with("CALL") {
         return None;
@@ -937,7 +939,7 @@ fn decorator_before<'a>(significant: &[&'a PyInstruction], store_index: usize) -
 /// defaults are recorded; a computed default (`def f(x=g())`) never reaches
 /// `MAKE_FUNCTION` as a constant and is rejected at the call site instead, where
 /// the parameter shows up as unfilled.
-fn collect_function_defaults(units: &[CodeUnit]) -> HashMap<String, Vec<JsonValue>> {
+pub(crate) fn collect_function_defaults(units: &[CodeUnit]) -> HashMap<String, Vec<JsonValue>> {
     let unit_names: HashSet<&str> = units.iter().map(|unit| unit.name.as_str()).collect();
     // A code object's repr only carries `co_name`, but everything is keyed by
     // qualname. Rebuild it from the enclosing unit: a method is `Class.m`, a
@@ -996,7 +998,7 @@ fn collect_function_defaults(units: &[CodeUnit]) -> HashMap<String, Vec<JsonValu
     defaults
 }
 
-fn collect_string_constants(units: &[CodeUnit]) -> (HashMap<String, usize>, Vec<String>) {
+pub(crate) fn collect_string_constants(units: &[CodeUnit]) -> (HashMap<String, usize>, Vec<String>) {
     let mut ids = HashMap::new();
     let mut values = Vec::new();
     for unit in units {
@@ -1005,7 +1007,7 @@ fn collect_string_constants(units: &[CodeUnit]) -> (HashMap<String, usize>, Vec<
     (ids, values)
 }
 
-fn collect_unit_string_constants(
+pub(crate) fn collect_unit_string_constants(
     unit: &CodeUnit,
     ids: &mut HashMap<String, usize>,
     values: &mut Vec<String>,
@@ -1197,7 +1199,7 @@ fn collect_unit_string_constants(
     }
 }
 
-fn intern_string(ids: &mut HashMap<String, usize>, values: &mut Vec<String>, value: &str) -> usize {
+pub(crate) fn intern_string(ids: &mut HashMap<String, usize>, values: &mut Vec<String>, value: &str) -> usize {
     if let Some(id) = ids.get(value) {
         return *id;
     }
@@ -1207,7 +1209,7 @@ fn intern_string(ids: &mut HashMap<String, usize>, values: &mut Vec<String>, val
     id
 }
 
-fn build_cfg_leaders(
+pub(crate) fn build_cfg_leaders(
     instructions: &[PyInstruction],
     exc_table: &[ExceptionEntry],
 ) -> BTreeSet<usize> {
@@ -1251,7 +1253,7 @@ fn build_cfg_leaders(
 /// merges, handler entries). Compile-time constant tracking for locals is only
 /// sound within straight-line code, so it must be reset when entering one of
 /// these blocks.
-fn collect_jump_targets(
+pub(crate) fn collect_jump_targets(
     instructions: &[PyInstruction],
     exc_table: &[ExceptionEntry],
 ) -> HashSet<usize> {
@@ -1273,7 +1275,7 @@ fn collect_jump_targets(
     targets
 }
 
-fn collect_get_iter_successors(instructions: &[PyInstruction]) -> HashMap<usize, usize> {
+pub(crate) fn collect_get_iter_successors(instructions: &[PyInstruction]) -> HashMap<usize, usize> {
     let mut out = HashMap::new();
     for (index, instruction) in instructions.iter().enumerate() {
         if instruction.opname == "GET_ITER" {
@@ -1288,7 +1290,7 @@ fn collect_get_iter_successors(instructions: &[PyInstruction]) -> HashMap<usize,
     out
 }
 
-fn split_blocks(
+pub(crate) fn split_blocks(
     instructions: &[PyInstruction],
     leaders: &BTreeSet<usize>,
 ) -> Vec<Vec<PyInstruction>> {
@@ -1307,7 +1309,7 @@ fn split_blocks(
     blocks
 }
 
-fn extract_name(instruction: &PyInstruction) -> Option<String> {
+pub(crate) fn extract_name(instruction: &PyInstruction) -> Option<String> {
     if let Some(name) = instruction.argval.as_str() {
         if let Some(name) = parse_code_object_name(name) {
             return Some(name);
@@ -1322,7 +1324,7 @@ fn extract_name(instruction: &PyInstruction) -> Option<String> {
     None
 }
 
-fn parse_code_object_name(code_repr: &str) -> Option<String> {
+pub(crate) fn parse_code_object_name(code_repr: &str) -> Option<String> {
     let trimmed = code_repr.trim();
     let prefix = "<code object ";
     let rest = trimmed.strip_prefix(prefix)?;
@@ -1331,7 +1333,7 @@ fn parse_code_object_name(code_repr: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_owned())
 }
 
-fn normalize_symbol_name(name: &str) -> String {
+pub(crate) fn normalize_symbol_name(name: &str) -> String {
     let mut out = name.trim().to_owned();
     if let Some(name) = out.strip_prefix("NULL + ") {
         out = name.trim().to_owned();
@@ -1342,7 +1344,7 @@ fn normalize_symbol_name(name: &str) -> String {
     out
 }
 
-fn sanitize_ident(name: &str) -> String {
+pub(crate) fn sanitize_ident(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for ch in name.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
@@ -1360,7 +1362,7 @@ fn sanitize_ident(name: &str) -> String {
     }
 }
 
-fn jump_target(instruction: &PyInstruction) -> Result<usize, String> {
+pub(crate) fn jump_target(instruction: &PyInstruction) -> Result<usize, String> {
     if let Some(target) = instruction.argval.as_u64() {
         return usize::try_from(target)
             .map_err(|_| error_at(instruction, "jump target is out of range"));
@@ -1373,7 +1375,7 @@ fn jump_target(instruction: &PyInstruction) -> Result<usize, String> {
         .ok_or_else(|| error_at(instruction, "unable to resolve jump target"))
 }
 
-fn is_conditional_jump(opname: &str) -> bool {
+pub(crate) fn is_conditional_jump(opname: &str) -> bool {
     matches!(
         opname,
         "POP_JUMP_IF_FALSE"
@@ -1387,11 +1389,11 @@ fn is_conditional_jump(opname: &str) -> bool {
     )
 }
 
-fn is_unconditional_jump(opname: &str) -> bool {
+pub(crate) fn is_unconditional_jump(opname: &str) -> bool {
     matches!(opname, "JUMP_FORWARD" | "JUMP_BACKWARD" | "JUMP_ABSOLUTE")
 }
 
-fn is_supported_opcode(opname: &str) -> bool {
+pub(crate) fn is_supported_opcode(opname: &str) -> bool {
     matches!(
         opname,
         "CACHE"
@@ -1474,11 +1476,11 @@ fn is_supported_opcode(opname: &str) -> bool {
     )
 }
 
-fn is_raise_terminator(opname: &str) -> bool {
+pub(crate) fn is_raise_terminator(opname: &str) -> bool {
     matches!(opname, "RAISE_VARARGS" | "RERAISE")
 }
 
-fn block_has_terminator(state: &CompilerState<'_>) -> bool {
+pub(crate) fn block_has_terminator(state: &CompilerState<'_>) -> bool {
     state
         .builder
         .get_insert_block()
@@ -1486,7 +1488,7 @@ fn block_has_terminator(state: &CompilerState<'_>) -> bool {
         .is_some()
 }
 
-fn error_at(instruction: &PyInstruction, message: impl AsRef<str>) -> String {
+pub(crate) fn error_at(instruction: &PyInstruction, message: impl AsRef<str>) -> String {
     format!(
         "offset {} ({}): {}",
         instruction.offset,
@@ -1495,6 +1497,205 @@ fn error_at(instruction: &PyInstruction, message: impl AsRef<str>) -> String {
     )
 }
 
-fn builder_error(err: BuilderError) -> String {
+pub(crate) fn builder_error(err: BuilderError) -> String {
     format!("LLVM builder error: {err}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::testing::{function, instruction};
+    use serde_json::json;
+
+    fn return_tag(unit: &CodeUnit) -> Option<u64> {
+        infer_unit_return_tag(unit, &HashMap::new())
+    }
+
+    #[test]
+    fn return_const_takes_the_tag_of_the_constant() {
+        let unit = function("f", vec![instruction("RETURN_CONST").val(json!("hi"))]);
+        assert_eq!(return_tag(&unit), Some(TAG_STRING));
+    }
+
+    #[test]
+    fn agreeing_returns_collapse_to_one_tag() {
+        let unit = function(
+            "f",
+            vec![
+                instruction("RETURN_CONST").val(json!(1)),
+                instruction("RETURN_CONST").val(json!(2)),
+            ],
+        );
+        assert_eq!(return_tag(&unit), Some(TAG_NUMBER));
+    }
+
+    #[test]
+    fn disagreeing_returns_have_no_static_tag() {
+        let unit = function(
+            "f",
+            vec![
+                instruction("RETURN_CONST").val(json!(1)),
+                instruction("RETURN_CONST").val(json!("two")),
+            ],
+        );
+        assert_eq!(return_tag(&unit), None);
+    }
+
+    #[test]
+    fn a_unit_with_no_return_opcode_has_no_tag() {
+        let unit = function("f", vec![instruction("NOP")]);
+        assert_eq!(return_tag(&unit), None);
+    }
+
+    #[test]
+    fn a_tag_survives_a_round_trip_through_a_local() {
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_CONST").val(json!("hi")),
+                instruction("STORE_FAST").val(json!("x")),
+                instruction("LOAD_FAST").val(json!("x")),
+                instruction("RETURN_VALUE"),
+            ],
+        );
+        assert_eq!(return_tag(&unit), Some(TAG_STRING));
+    }
+
+    #[test]
+    fn concatenating_onto_a_string_stays_a_string() {
+        // `return "a" + n`: the right operand is unknown, but `+` with a known
+        // string on either side can only produce a string.
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_CONST").val(json!("a")),
+                instruction("LOAD_FAST").val(json!("n")),
+                instruction("BINARY_OP").repr("+"),
+                instruction("RETURN_VALUE"),
+            ],
+        );
+        assert_eq!(return_tag(&unit), Some(TAG_STRING));
+    }
+
+    #[test]
+    fn a_comparison_returns_a_bool() {
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_CONST").val(json!(1)),
+                instruction("LOAD_CONST").val(json!(2)),
+                instruction("COMPARE_OP").repr("<"),
+                instruction("RETURN_VALUE"),
+            ],
+        );
+        assert_eq!(return_tag(&unit), Some(TAG_BOOL));
+    }
+
+    #[test]
+    fn len_returns_a_number() {
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_GLOBAL").val(json!("len")),
+                instruction("LOAD_FAST").val(json!("xs")),
+                instruction("CALL").count(1),
+                instruction("RETURN_VALUE"),
+            ],
+        );
+        assert_eq!(return_tag(&unit), Some(TAG_NUMBER));
+    }
+
+    #[test]
+    fn min_returns_an_element_so_it_has_no_static_tag() {
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_GLOBAL").val(json!("min")),
+                instruction("LOAD_FAST").val(json!("xs")),
+                instruction("CALL").count(1),
+                instruction("RETURN_VALUE"),
+            ],
+        );
+        assert_eq!(return_tag(&unit), None);
+    }
+
+    #[test]
+    fn the_fixpoint_propagates_a_callee_tag_to_its_caller() {
+        // `f` is listed before `g`, so the first pass sees `g` as still
+        // unknown; only the second pass can settle `f`.
+        let units = vec![
+            function(
+                "f",
+                vec![
+                    instruction("LOAD_GLOBAL").val(json!("g")),
+                    instruction("CALL").count(0),
+                    instruction("RETURN_VALUE"),
+                ],
+            ),
+            function("g", vec![instruction("RETURN_CONST").val(json!(1))]),
+        ];
+
+        let tags = infer_function_return_tags(&units);
+        assert_eq!(tags.get("f"), Some(&Some(TAG_NUMBER)));
+        assert_eq!(tags.get("g"), Some(&Some(TAG_NUMBER)));
+    }
+
+    #[test]
+    fn a_self_recursive_function_stays_unknown_rather_than_guessing() {
+        // Seeding the fixpoint with `None` is what keeps this conservative: a
+        // seed of "number" would settle on a tag no return actually justifies.
+        let units = vec![function(
+            "f",
+            vec![
+                instruction("LOAD_GLOBAL").val(json!("f")),
+                instruction("CALL").count(0),
+                instruction("RETURN_VALUE"),
+            ],
+        )];
+
+        assert_eq!(infer_function_return_tags(&units).get("f"), Some(&None));
+    }
+
+    #[test]
+    fn addition_is_a_string_when_either_side_is() {
+        assert_eq!(
+            infer_binary_result_tag("+", Some(TAG_STRING), None),
+            Some(TAG_STRING)
+        );
+        assert_eq!(
+            infer_binary_result_tag("+", None, Some(TAG_STRING)),
+            Some(TAG_STRING)
+        );
+        assert_eq!(
+            infer_binary_result_tag("+", Some(TAG_NUMBER), Some(TAG_NUMBER)),
+            Some(TAG_NUMBER)
+        );
+    }
+
+    #[test]
+    fn percent_formats_only_when_the_left_side_is_a_string() {
+        assert_eq!(
+            infer_binary_result_tag("%", Some(TAG_STRING), Some(TAG_NUMBER)),
+            Some(TAG_STRING)
+        );
+        assert_eq!(
+            infer_binary_result_tag("%", Some(TAG_NUMBER), Some(TAG_STRING)),
+            Some(TAG_NUMBER)
+        );
+    }
+
+    #[test]
+    fn division_joins_paths_and_only_divides_known_numbers() {
+        // `Path(a) / b` is a join, not a division. Reporting TAG_NUMBER here
+        // made callers render the path's string id as a float.
+        assert_eq!(
+            infer_binary_result_tag("/", Some(TAG_PATH), Some(TAG_STRING)),
+            Some(TAG_PATH)
+        );
+        assert_eq!(
+            infer_binary_result_tag("/", Some(TAG_NUMBER), Some(TAG_NUMBER)),
+            Some(TAG_NUMBER)
+        );
+        assert_eq!(infer_binary_result_tag("/", None, Some(TAG_NUMBER)), None);
+    }
 }

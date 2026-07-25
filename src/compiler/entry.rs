@@ -1,4 +1,6 @@
-fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
+use super::*;
+
+pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
     let mut uses_list = false;
     let mut uses_dict = false;
     for unit in units {
@@ -498,7 +500,7 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     Ok(state.module.print_to_string().to_string())
 }
 
-fn optimize_module_for_output(module: &Module<'_>) -> Result<(), String> {
+pub(crate) fn optimize_module_for_output(module: &Module<'_>) -> Result<(), String> {
     Target::initialize_all(&InitializationConfig::default());
 
     let target_triple = TargetMachine::get_default_triple();
@@ -520,7 +522,7 @@ fn optimize_module_for_output(module: &Module<'_>) -> Result<(), String> {
         .map_err(|msg| format!("LLVM optimization failed: {msg}"))
 }
 
-fn emit_code_unit<'ctx>(
+pub(crate) fn emit_code_unit<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &CodeUnit,
     spec: SpecializationInfo,

@@ -1,3 +1,5 @@
+use super::*;
+
 // `pathlib.Path`.
 //
 // A `Path` is a string with a different set of operations, so rather than build
@@ -15,7 +17,7 @@
 /// components are dropped and repeated separators collapse, but `..` is kept.
 /// CPython gives `Path("a/./b") == PosixPath("a/b")` and
 /// `Path("a/../b") == PosixPath("a/../b")`.
-fn emit_pathlib_normalize<'ctx>(
+pub(crate) fn emit_pathlib_normalize<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     text: RuntimeValue<'ctx>,
@@ -227,7 +229,7 @@ fn emit_pathlib_normalize<'ctx>(
 }
 
 /// Wrap a string value as a `Path` without re-normalising it.
-fn as_path_value<'ctx>(state: &CompilerState<'ctx>, text: RuntimeValue<'ctx>) -> RuntimeValue<'ctx> {
+pub(crate) fn as_path_value<'ctx>(state: &CompilerState<'ctx>, text: RuntimeValue<'ctx>) -> RuntimeValue<'ctx> {
     RuntimeValue {
         value: text.value,
         tag: tag_const(state, TAG_PATH),
@@ -235,7 +237,7 @@ fn as_path_value<'ctx>(state: &CompilerState<'ctx>, text: RuntimeValue<'ctx>) ->
 }
 
 /// The string behind a `Path`, for operations that work on the text.
-fn path_as_string<'ctx>(
+pub(crate) fn path_as_string<'ctx>(
     state: &CompilerState<'ctx>,
     path: RuntimeValue<'ctx>,
 ) -> RuntimeValue<'ctx> {
@@ -246,7 +248,7 @@ fn path_as_string<'ctx>(
 }
 
 /// `Path(a, b, ...)`: join the arguments, then normalise.
-fn emit_pathlib_new<'ctx>(
+pub(crate) fn emit_pathlib_new<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -269,7 +271,7 @@ fn emit_pathlib_new<'ctx>(
 }
 
 /// `path / other`, which joins and re-normalises.
-fn emit_path_truediv<'ctx>(
+pub(crate) fn emit_path_truediv<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     left: RuntimeValue<'ctx>,
@@ -289,7 +291,7 @@ fn emit_path_truediv<'ctx>(
 /// instance attribute, a container, or a mixed-return function -- took the
 /// numeric path and divided the two string *ids*, producing a plausible-looking
 /// number instead of a path.
-fn emit_dynamic_truediv<'ctx>(
+pub(crate) fn emit_dynamic_truediv<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     lhs: RuntimeValue<'ctx>,
@@ -375,14 +377,14 @@ fn emit_dynamic_truediv<'ctx>(
 }
 
 /// Attribute names a `Path` answers.
-fn is_path_attribute(name: &str) -> bool {
+pub(crate) fn is_path_attribute(name: &str) -> bool {
     matches!(name, "name" | "parent")
 }
 
 /// `path.name` (a plain string) and `path.parent` (another `Path`). Returns the
 /// value rather than pushing it, so the caller can merge it with the instance
 /// path when the receiver's tag is only known at runtime.
-fn emit_path_attribute<'ctx>(
+pub(crate) fn emit_path_attribute<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,

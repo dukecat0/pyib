@@ -1,3 +1,5 @@
+use super::*;
+
 // Exception handling for the Python 3.12 "zero-cost" model.
 //
 // CPython 3.12 has no SETUP_FINALLY/POP_BLOCK opcodes; instead each code object
@@ -17,14 +19,14 @@
 // the caller. The landing pad unwinds the stack, pushes the exception value,
 // clears `pyib_exc_type`, and branches to the handler block.
 
-const EXC_CODE_EXCEPTION: u64 = 1;
-const EXC_CODE_ZERO_DIVISION: u64 = 2;
-const EXC_CODE_ARITHMETIC: u64 = 12;
-const EXC_CODE_LOOKUP: u64 = 13;
+pub(crate) const EXC_CODE_EXCEPTION: u64 = 1;
+pub(crate) const EXC_CODE_ZERO_DIVISION: u64 = 2;
+pub(crate) const EXC_CODE_ARITHMETIC: u64 = 12;
+pub(crate) const EXC_CODE_LOOKUP: u64 = 13;
 
 /// Map an exception class name to its type code. Returns `None` for names that
 /// are not modelled as exception classes.
-fn exception_code_for_name(name: &str) -> Option<u64> {
+pub(crate) fn exception_code_for_name(name: &str) -> Option<u64> {
     Some(match name {
         "BaseException" | "Exception" => EXC_CODE_EXCEPTION,
         "ZeroDivisionError" => EXC_CODE_ZERO_DIVISION,
@@ -43,7 +45,7 @@ fn exception_code_for_name(name: &str) -> Option<u64> {
     })
 }
 
-fn exception_name_for_code(code: u64) -> &'static str {
+pub(crate) fn exception_name_for_code(code: u64) -> &'static str {
     match code {
         EXC_CODE_EXCEPTION => "Exception",
         EXC_CODE_ZERO_DIVISION => "ZeroDivisionError",
@@ -62,7 +64,7 @@ fn exception_name_for_code(code: u64) -> &'static str {
     }
 }
 
-fn uses_exceptions(units: &[CodeUnit]) -> bool {
+pub(crate) fn uses_exceptions(units: &[CodeUnit]) -> bool {
     units.iter().any(|unit| {
         !unit.exception_table.is_empty()
             || unit.instructions.iter().any(|instruction| {
@@ -79,7 +81,7 @@ fn uses_exceptions(units: &[CodeUnit]) -> bool {
 }
 
 /// Innermost exception-table entry whose range contains `offset`.
-fn covering_entry(unit: &UnitState<'_>, offset: usize) -> Option<ExceptionEntry> {
+pub(crate) fn covering_entry(unit: &UnitState<'_>, offset: usize) -> Option<ExceptionEntry> {
     unit.exc_table
         .iter()
         .filter(|entry| offset >= entry.start && offset < entry.end)
@@ -87,7 +89,7 @@ fn covering_entry(unit: &UnitState<'_>, offset: usize) -> Option<ExceptionEntry>
         .cloned()
 }
 
-fn store_exc_type<'ctx>(
+pub(crate) fn store_exc_type<'ctx>(
     state: &CompilerState<'ctx>,
     value: IntValue<'ctx>,
 ) -> Result<(), String> {
@@ -98,13 +100,13 @@ fn store_exc_type<'ctx>(
     Ok(())
 }
 
-fn is_division_symbol(symbol: &str) -> bool {
+pub(crate) fn is_division_symbol(symbol: &str) -> bool {
     matches!(symbol, "/" | "/=" | "//" | "//=" | "%" | "%=")
 }
 
 /// Emit a binary op and, when it is a division that could raise
 /// ZeroDivisionError, follow it with a propagation check.
-fn emit_binary_op_checked<'ctx>(
+pub(crate) fn emit_binary_op_checked<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -120,7 +122,7 @@ fn emit_binary_op_checked<'ctx>(
 /// Set `pyib_exc_type` to ZeroDivisionError when `divisor` is zero. The caller
 /// still computes (and later discards) the arithmetic result; the following
 /// propagation check redirects control when the flag was set.
-fn emit_zero_division_check<'ctx>(
+pub(crate) fn emit_zero_division_check<'ctx>(
     state: &CompilerState<'ctx>,
     divisor: FloatValue<'ctx>,
 ) -> Result<(), String> {
@@ -149,7 +151,7 @@ fn emit_zero_division_check<'ctx>(
 /// Reset the compile-time shadow stacks to match the runtime stack the landing
 /// pad establishes when entering a handler: `depth` unwound slots plus the
 /// pushed exception (and a lasti placeholder when the entry records `lasti`).
-fn reset_shadow_for_handler(unit: &mut UnitState<'_>, depth: usize, lasti: bool) {
+pub(crate) fn reset_shadow_for_handler(unit: &mut UnitState<'_>, depth: usize, lasti: bool) {
     let len = depth + if lasti { 2 } else { 1 };
     unit.known_string_stack.clear();
     unit.known_tag_stack.clear();
@@ -165,7 +167,7 @@ fn reset_shadow_for_handler(unit: &mut UnitState<'_>, depth: usize, lasti: bool)
 
 /// Raw runtime push that writes value+tag at the current stack pointer and
 /// increments it, without touching the compile-time shadow stacks.
-fn emit_runtime_push_raw<'ctx>(
+pub(crate) fn emit_runtime_push_raw<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     value: FloatValue<'ctx>,
@@ -209,7 +211,7 @@ fn emit_runtime_push_raw<'ctx>(
 
 /// Create a landing-pad block and record handler metadata for every distinct
 /// exception-table target in the unit.
-fn build_exc_handler_maps<'ctx>(
+pub(crate) fn build_exc_handler_maps<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     function: FunctionValue<'ctx>,
@@ -227,7 +229,7 @@ fn build_exc_handler_maps<'ctx>(
 }
 
 /// Emit the body of each landing pad after the main blocks exist.
-fn emit_landing_pads<'ctx>(
+pub(crate) fn emit_landing_pads<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
 ) -> Result<(), String> {
@@ -288,7 +290,7 @@ fn emit_landing_pads<'ctx>(
 /// Return from the current function with the exception still in flight so the
 /// caller (or `main`) can observe it. No runtime cleanup runs: any lists/dicts
 /// must stay alive for a caller that catches the exception.
-fn emit_exc_return<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
+pub(crate) fn emit_exc_return<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
     // The value is never read -- the caller checks `pyib_exc_type` first -- but
     // it still has to match the function's `{payload, tag}` return type.
     let packed = emit_pack_tagged(
@@ -306,7 +308,7 @@ fn emit_exc_return<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> 
 /// After a possibly-raising instruction, branch to the enclosing handler (or
 /// propagate out of the function) when `pyib_exc_type` is set, then continue in a
 /// fresh block for the non-raising path.
-fn emit_propagation_check<'ctx>(
+pub(crate) fn emit_propagation_check<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -358,7 +360,7 @@ fn emit_propagation_check<'ctx>(
 
 /// Unconditionally transfer to the enclosing handler (or propagate). Used by
 /// RAISE_VARARGS and RERAISE, which always raise. Terminates the current block.
-fn emit_raise_transfer<'ctx>(
+pub(crate) fn emit_raise_transfer<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -376,7 +378,7 @@ fn emit_raise_transfer<'ctx>(
     Ok(())
 }
 
-fn emit_raise_varargs<'ctx>(
+pub(crate) fn emit_raise_varargs<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -402,7 +404,7 @@ fn emit_raise_varargs<'ctx>(
     emit_raise_transfer(state, unit, instruction)
 }
 
-fn emit_reraise<'ctx>(
+pub(crate) fn emit_reraise<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -417,7 +419,7 @@ fn emit_reraise<'ctx>(
 }
 
 /// PUSH_EXC_INFO: stack `[.., exc]` becomes `[.., prev, exc]`.
-fn emit_push_exc_info<'ctx>(
+pub(crate) fn emit_push_exc_info<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
 ) -> Result<(), String> {
@@ -432,7 +434,7 @@ fn emit_push_exc_info<'ctx>(
 
 /// Compute, at runtime, whether an exception with code `exc` is caught by a
 /// handler for class code `cls`, honoring the modelled subclass relationships.
-fn emit_exc_match_value<'ctx>(
+pub(crate) fn emit_exc_match_value<'ctx>(
     state: &CompilerState<'ctx>,
     exc: FloatValue<'ctx>,
     cls: FloatValue<'ctx>,
@@ -470,7 +472,7 @@ fn emit_exc_match_value<'ctx>(
 }
 
 /// CHECK_EXC_MATCH: stack `[.., exc, cls]` becomes `[.., exc, matched]`.
-fn emit_check_exc_match<'ctx>(
+pub(crate) fn emit_check_exc_match<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
 ) -> Result<(), String> {
@@ -537,7 +539,7 @@ fn emit_check_exc_match<'ctx>(
 
 /// POP_EXCEPT: the handler finished normally; discard the saved exception info
 /// and mark the exception as fully handled.
-fn emit_pop_except<'ctx>(
+pub(crate) fn emit_pop_except<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
 ) -> Result<(), String> {
@@ -546,7 +548,7 @@ fn emit_pop_except<'ctx>(
 }
 
 /// COPY n: push a copy of the n-th value from the top of the stack (1-based).
-fn emit_copy<'ctx>(
+pub(crate) fn emit_copy<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -567,7 +569,7 @@ fn emit_copy<'ctx>(
     push_value_info(state, unit, copied)
 }
 
-fn emit_load_assertion_error<'ctx>(
+pub(crate) fn emit_load_assertion_error<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
 ) -> Result<(), String> {
@@ -584,7 +586,7 @@ fn emit_load_assertion_error<'ctx>(
 /// In `main`, report an exception that propagated out of `py_main` and exit(1).
 /// CPython prints a full traceback to stderr; we emit a single diagnostic line
 /// to stderr (fd 2) via `write` so the executable still exits non-zero.
-fn emit_uncaught_report<'ctx>(
+pub(crate) fn emit_uncaught_report<'ctx>(
     state: &mut CompilerState<'ctx>,
     main_fn: FunctionValue<'ctx>,
 ) -> Result<(), String> {
@@ -683,7 +685,7 @@ fn emit_uncaught_report<'ctx>(
 
 /// Create (or reuse) a private global holding `text` as raw bytes and return a
 /// pointer to its first byte plus its length.
-fn intern_cstr_global<'ctx>(
+pub(crate) fn intern_cstr_global<'ctx>(
     state: &CompilerState<'ctx>,
     text: &str,
 ) -> (PointerValue<'ctx>, usize) {

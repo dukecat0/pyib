@@ -1,6 +1,8 @@
+use super::*;
+
 /// Emit a `print(...)` call: values separated by a single space, one trailing
 /// newline, matching CPython's default `sep=' '` / `end='\n'`.
-fn emit_print_call<'ctx>(
+pub(crate) fn emit_print_call<'ctx>(
     state: &mut CompilerState<'ctx>,
     args: &[StackValueInfo<'ctx>],
 ) -> Result<(), String> {
@@ -39,7 +41,7 @@ fn emit_print_call<'ctx>(
 
 /// Call the recursive runtime printer for one value. `repr` selects repr()
 /// semantics (quoted strings), which CPython uses for container elements.
-fn emit_print_value_call<'ctx>(
+pub(crate) fn emit_print_value_call<'ctx>(
     state: &mut CompilerState<'ctx>,
     value: RuntimeValue<'ctx>,
     repr: bool,
@@ -62,7 +64,7 @@ fn emit_print_value_call<'ctx>(
 /// Build a `UnitState` for use inside `pyib_print_value`. The printer only
 /// touches the list/dict/string id tables (module globals); the operand stack
 /// and local slots are never used, so those get fresh throwaway allocas.
-fn print_unit_state<'ctx>(state: &CompilerState<'ctx>) -> Result<UnitState<'ctx>, String> {
+pub(crate) fn print_unit_state<'ctx>(state: &CompilerState<'ctx>) -> Result<UnitState<'ctx>, String> {
     Ok(UnitState {
         stack_ptr: state
             .builder
@@ -121,7 +123,7 @@ fn print_unit_state<'ctx>(state: &CompilerState<'ctx>) -> Result<UnitState<'ctx>
 
 /// Emit the body of `pyib_print_value(value, tag, repr)`. Prints one value with
 /// no trailing newline, recursing into container elements at runtime.
-fn emit_print_value_function<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
+pub(crate) fn emit_print_value_function<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
     let function = state.print_value_fn;
     let entry = state.context.append_basic_block(function, "entry");
     state.builder.position_at_end(entry);
@@ -152,7 +154,7 @@ fn emit_print_value_function<'ctx>(state: &mut CompilerState<'ctx>) -> Result<()
     Ok(())
 }
 
-fn emit_print_dispatch<'ctx>(
+pub(crate) fn emit_print_dispatch<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     function: FunctionValue<'ctx>,
@@ -414,7 +416,7 @@ fn emit_print_dispatch<'ctx>(
     Ok(())
 }
 
-fn emit_print_dict_value<'ctx>(
+pub(crate) fn emit_print_dict_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     dict: RuntimeValue<'ctx>,
@@ -556,7 +558,7 @@ fn emit_print_dict_value<'ctx>(
     Ok(())
 }
 
-fn emit_print_sequence_value<'ctx>(
+pub(crate) fn emit_print_sequence_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -700,14 +702,14 @@ fn emit_print_sequence_value<'ctx>(
 /// Print one container element. CPython renders elements with `repr()`, so this
 /// recurses into the runtime printer with `repr = 1` — which is also what lets
 /// containers nest arbitrarily deep (`[[1, 2]]`) with a finite amount of IR.
-fn emit_print_element_value<'ctx>(
+pub(crate) fn emit_print_element_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
     emit_print_value_call(state, value, true)
 }
 
-fn emit_print_string_value<'ctx>(
+pub(crate) fn emit_print_string_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     function: FunctionValue<'ctx>,
     value: FloatValue<'ctx>,
@@ -778,13 +780,13 @@ fn emit_print_string_value<'ctx>(
 /// string a fold can produce -- a `None` substitution, for instance, renders via
 /// the reserved "None" constant and yields a combination that appears nowhere in
 /// the pool. Callers must fall back to building the string on the heap.
-fn interned_fold_id(state: &CompilerState<'_>, combined: &str) -> Option<usize> {
+pub(crate) fn interned_fold_id(state: &CompilerState<'_>, combined: &str) -> Option<usize> {
     state.string_ids.get(combined).copied()
 }
 
 /// The constant string a `lhs + rhs` fold would produce, when both sides are
 /// compile-time constants.
-fn const_concat_text(
+pub(crate) fn const_concat_text(
     state: &CompilerState<'_>,
     lhs: StackValueInfo<'_>,
     rhs: StackValueInfo<'_>,
@@ -801,7 +803,7 @@ fn const_concat_text(
     ))
 }
 
-fn emit_percent_string_format<'ctx>(
+pub(crate) fn emit_percent_string_format<'ctx>(
     state: &mut CompilerState<'ctx>,
     template: StackValueInfo<'ctx>,
     arg: StackValueInfo<'ctx>,
@@ -824,7 +826,7 @@ fn emit_percent_string_format<'ctx>(
     emit_format_substitute(state, &template_text, "%s", arg)
 }
 
-fn emit_string_format<'ctx>(
+pub(crate) fn emit_string_format<'ctx>(
     state: &mut CompilerState<'ctx>,
     instruction: &PyInstruction,
     template: StackValueInfo<'ctx>,
@@ -852,7 +854,7 @@ fn emit_string_format<'ctx>(
     emit_format_substitute(state, &template_text, "{}", arg)
 }
 
-fn push_string_id<'ctx>(
+pub(crate) fn push_string_id<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     id: usize,
@@ -860,7 +862,7 @@ fn push_string_id<'ctx>(
     push_value(state, unit, runtime_string_value(state, id)?)
 }
 
-fn runtime_string_value<'ctx>(
+pub(crate) fn runtime_string_value<'ctx>(
     state: &CompilerState<'ctx>,
     id: usize,
 ) -> Result<RuntimeValue<'ctx>, String> {
@@ -870,7 +872,7 @@ fn runtime_string_value<'ctx>(
     })
 }
 
-fn string_id(state: &CompilerState<'_>, value: &str) -> Result<usize, String> {
+pub(crate) fn string_id(state: &CompilerState<'_>, value: &str) -> Result<usize, String> {
     state
         .string_ids
         .get(value)
@@ -878,7 +880,7 @@ fn string_id(state: &CompilerState<'_>, value: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("string value '{value}' is missing from string table"))
 }
 
-fn const_string_id(state: &CompilerState<'_>, value: FloatValue<'_>) -> Option<usize> {
+pub(crate) fn const_string_id(state: &CompilerState<'_>, value: FloatValue<'_>) -> Option<usize> {
     let (raw, _) = value.get_constant()?;
     if raw < 0.0 || raw.fract() != 0.0 {
         return None;
@@ -887,6 +889,6 @@ fn const_string_id(state: &CompilerState<'_>, value: FloatValue<'_>) -> Option<u
     (id < state.string_values.len()).then_some(id)
 }
 
-fn is_const_string_tag(_state: &CompilerState<'_>, tag: IntValue<'_>) -> bool {
+pub(crate) fn is_const_string_tag(_state: &CompilerState<'_>, tag: IntValue<'_>) -> bool {
     tag.get_zero_extended_constant() == Some(TAG_STRING)
 }

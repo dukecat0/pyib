@@ -1,4 +1,6 @@
-fn emit_build_string<'ctx>(
+use super::*;
+
+pub(crate) fn emit_build_string<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -53,7 +55,7 @@ fn emit_build_string<'ctx>(
 /// FORMAT_VALUE converts the top of stack to its string form (the `{...}`
 /// substitution in an f-string). Format specs (`{x:.2f}`) and explicit
 /// conversions (`{x!r}`) are not applied; the value is rendered with `str()`.
-fn emit_format_value<'ctx>(
+pub(crate) fn emit_format_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,

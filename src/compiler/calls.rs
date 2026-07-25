@@ -1,4 +1,6 @@
-fn emit_load<'ctx>(
+use super::*;
+
+pub(crate) fn emit_load<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -158,7 +160,7 @@ fn emit_load<'ctx>(
 /// failure mode -- too many arguments, an unknown or duplicated keyword, a
 /// parameter with neither an argument nor a default -- is an error here rather
 /// than a silently wrong call.
-fn bind_call_arguments<'ctx>(
+pub(crate) fn bind_call_arguments<'ctx>(
     state: &CompilerState<'ctx>,
     instruction: &PyInstruction,
     name: &str,
@@ -237,7 +239,7 @@ fn bind_call_arguments<'ctx>(
     Ok(bound)
 }
 
-fn emit_call<'ctx>(
+pub(crate) fn emit_call<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -568,7 +570,7 @@ fn emit_call<'ctx>(
     }
 }
 
-fn emit_build_sequence<'ctx>(
+pub(crate) fn emit_build_sequence<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -598,7 +600,7 @@ fn emit_build_sequence<'ctx>(
     push_value(state, unit, sequence)
 }
 
-fn emit_const_array_tuple<'ctx>(
+pub(crate) fn emit_const_array_tuple<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -618,7 +620,7 @@ fn emit_const_array_tuple<'ctx>(
     push_value(state, unit, tuple)
 }
 
-fn emit_list_extend<'ctx>(
+pub(crate) fn emit_list_extend<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -664,7 +666,7 @@ fn emit_list_extend<'ctx>(
     push_value_info(state, unit, target_info)
 }
 
-fn emit_binary_subscr<'ctx>(
+pub(crate) fn emit_binary_subscr<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -900,7 +902,7 @@ fn emit_binary_subscr<'ctx>(
     }
 }
 
-fn emit_store_subscr<'ctx>(
+pub(crate) fn emit_store_subscr<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -1064,7 +1066,7 @@ fn emit_store_subscr<'ctx>(
     }
 }
 
-fn emit_list_method<'ctx>(
+pub(crate) fn emit_list_method<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -1160,7 +1162,7 @@ fn emit_list_method<'ctx>(
     }
 }
 
-fn emit_len_value<'ctx>(
+pub(crate) fn emit_len_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     value: StackValueInfo<'ctx>,
@@ -1333,7 +1335,7 @@ fn emit_len_value<'ctx>(
         .map_err(builder_error)
 }
 
-fn emit_list_sum<'ctx>(
+pub(crate) fn emit_list_sum<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -1384,7 +1386,7 @@ fn emit_list_sum<'ctx>(
         .into_float_value())
 }
 
-fn emit_list_min_max<'ctx>(
+pub(crate) fn emit_list_min_max<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -1481,7 +1483,7 @@ fn emit_list_min_max<'ctx>(
     })
 }
 
-fn emit_load_attr<'ctx>(
+pub(crate) fn emit_load_attr<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,

@@ -1,4 +1,6 @@
-fn allocate_list<'ctx>(
+use super::*;
+
+pub(crate) fn allocate_list<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
@@ -53,7 +55,7 @@ fn allocate_list<'ctx>(
     Ok(id)
 }
 
-fn emit_unit_return<'ctx>(
+pub(crate) fn emit_unit_return<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     value: RuntimeValue<'ctx>,
@@ -102,7 +104,7 @@ fn emit_unit_return<'ctx>(
 }
 
 /// Build the `{payload, tag}` struct a user function returns.
-fn emit_pack_tagged<'ctx>(
+pub(crate) fn emit_pack_tagged<'ctx>(
     state: &CompilerState<'ctx>,
     value: FloatValue<'ctx>,
     tag: IntValue<'ctx>,
@@ -118,7 +120,7 @@ fn emit_pack_tagged<'ctx>(
         .into_struct_value())
 }
 
-fn emit_free_lists<'ctx>(
+pub(crate) fn emit_free_lists<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
 ) -> Result<(), String> {
@@ -167,7 +169,7 @@ fn emit_free_lists<'ctx>(
     )
 }
 
-fn emit_free_id_tables<'ctx>(
+pub(crate) fn emit_free_id_tables<'ctx>(
     state: &mut CompilerState<'ctx>,
     table_capacity_ptr: PointerValue<'ctx>,
     next_id_ptr: PointerValue<'ctx>,
@@ -200,7 +202,7 @@ fn emit_free_id_tables<'ctx>(
     Ok(())
 }
 
-fn emit_list_copy<'ctx>(
+pub(crate) fn emit_list_copy<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     source: RuntimeValue<'ctx>,
@@ -248,7 +250,7 @@ fn emit_list_copy<'ctx>(
     push_value(state, unit, target)
 }
 
-fn emit_push_iter_item<'ctx>(
+pub(crate) fn emit_push_iter_item<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     iter_marker: RuntimeValue<'ctx>,
@@ -348,7 +350,7 @@ fn emit_push_iter_item<'ctx>(
     }
 }
 
-fn emit_list_append_value<'ctx>(
+pub(crate) fn emit_list_append_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -374,7 +376,7 @@ fn emit_list_append_value<'ctx>(
     Ok(())
 }
 
-fn emit_list_pop_value<'ctx>(
+pub(crate) fn emit_list_pop_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -398,7 +400,7 @@ fn emit_list_pop_value<'ctx>(
     Ok(value)
 }
 
-fn emit_list_insert<'ctx>(
+pub(crate) fn emit_list_insert<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -484,7 +486,7 @@ fn emit_list_insert<'ctx>(
     Ok(())
 }
 
-fn emit_list_remove<'ctx>(
+pub(crate) fn emit_list_remove<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -646,7 +648,7 @@ fn emit_list_remove<'ctx>(
     Ok(())
 }
 
-fn emit_list_clear<'ctx>(
+pub(crate) fn emit_list_clear<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -660,7 +662,7 @@ fn emit_list_clear<'ctx>(
     Ok(())
 }
 
-fn emit_list_extend_method<'ctx>(
+pub(crate) fn emit_list_extend_method<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -686,7 +688,7 @@ fn emit_list_extend_method<'ctx>(
     })
 }
 
-fn emit_list_pop_at_index<'ctx>(
+pub(crate) fn emit_list_pop_at_index<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -734,7 +736,7 @@ fn emit_list_pop_at_index<'ctx>(
     Ok(value)
 }
 
-fn emit_unpack_sequence<'ctx>(
+pub(crate) fn emit_unpack_sequence<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -763,7 +765,7 @@ fn emit_unpack_sequence<'ctx>(
     Ok(())
 }
 
-fn emit_list_count_value<'ctx>(
+pub(crate) fn emit_list_count_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -820,7 +822,7 @@ fn emit_list_count_value<'ctx>(
         .into_float_value())
 }
 
-fn emit_list_index_value<'ctx>(
+pub(crate) fn emit_list_index_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -891,7 +893,7 @@ fn emit_list_index_value<'ctx>(
         .map_err(builder_error)
 }
 
-fn emit_list_sort<'ctx>(
+pub(crate) fn emit_list_sort<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -975,7 +977,7 @@ fn emit_list_sort<'ctx>(
     })
 }
 
-fn emit_list_reverse_in_place<'ctx>(
+pub(crate) fn emit_list_reverse_in_place<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -1022,7 +1024,7 @@ fn emit_list_reverse_in_place<'ctx>(
     })
 }
 
-fn emit_list_length<'ctx>(
+pub(crate) fn emit_list_length<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -1041,7 +1043,7 @@ fn emit_list_length<'ctx>(
 /// Uses a signed float->int conversion so negatives survive, then adds the
 /// list length when the index is below zero. Non-negative indices are returned
 /// unchanged, matching the previous `float_to_i32` behaviour.
-fn emit_normalize_list_index<'ctx>(
+pub(crate) fn emit_normalize_list_index<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -1073,7 +1075,7 @@ fn emit_normalize_list_index<'ctx>(
         .into_int_value())
 }
 
-fn emit_list_load_index<'ctx>(
+pub(crate) fn emit_list_load_index<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -1095,7 +1097,7 @@ fn emit_list_load_index<'ctx>(
     Ok(RuntimeValue { value, tag })
 }
 
-fn emit_list_store_index<'ctx>(
+pub(crate) fn emit_list_store_index<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -1116,7 +1118,7 @@ fn emit_list_store_index<'ctx>(
     Ok(())
 }
 
-fn emit_id_table_slot<'ctx>(
+pub(crate) fn emit_id_table_slot<'ctx>(
     state: &CompilerState<'ctx>,
     table_ptr: PointerValue<'ctx>,
     element_type: BasicTypeEnum<'ctx>,
@@ -1136,7 +1138,7 @@ fn emit_id_table_slot<'ctx>(
     }
 }
 
-fn emit_list_length_ptr<'ctx>(
+pub(crate) fn emit_list_length_ptr<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -1150,7 +1152,7 @@ fn emit_list_length_ptr<'ctx>(
     )
 }
 
-fn emit_list_capacity_ptr<'ctx>(
+pub(crate) fn emit_list_capacity_ptr<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -1164,7 +1166,7 @@ fn emit_list_capacity_ptr<'ctx>(
     )
 }
 
-fn emit_list_value_base_slot<'ctx>(
+pub(crate) fn emit_list_value_base_slot<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -1178,7 +1180,7 @@ fn emit_list_value_base_slot<'ctx>(
     )
 }
 
-fn emit_list_tag_base_slot<'ctx>(
+pub(crate) fn emit_list_tag_base_slot<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -1192,7 +1194,7 @@ fn emit_list_tag_base_slot<'ctx>(
     )
 }
 
-fn emit_list_value_base<'ctx>(
+pub(crate) fn emit_list_value_base<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -1205,7 +1207,7 @@ fn emit_list_value_base<'ctx>(
         .into_pointer_value())
 }
 
-fn emit_list_tag_base<'ctx>(
+pub(crate) fn emit_list_tag_base<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -1218,7 +1220,7 @@ fn emit_list_tag_base<'ctx>(
         .into_pointer_value())
 }
 
-fn emit_list_value_ptr<'ctx>(
+pub(crate) fn emit_list_value_ptr<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -1233,7 +1235,7 @@ fn emit_list_value_ptr<'ctx>(
     }
 }
 
-fn emit_list_tag_ptr<'ctx>(
+pub(crate) fn emit_list_tag_ptr<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -1248,7 +1250,7 @@ fn emit_list_tag_ptr<'ctx>(
     }
 }
 
-fn emit_ensure_list_capacity<'ctx>(
+pub(crate) fn emit_ensure_list_capacity<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
@@ -1368,16 +1370,16 @@ fn emit_ensure_list_capacity<'ctx>(
     Ok(())
 }
 
-struct SliceOperands<'ctx> {
-    start_val: FloatValue<'ctx>,
-    start_none: IntValue<'ctx>,
-    end_val: FloatValue<'ctx>,
-    end_none: IntValue<'ctx>,
-    step_val: FloatValue<'ctx>,
-    step_none: IntValue<'ctx>,
+pub(crate) struct SliceOperands<'ctx> {
+    pub(crate) start_val: FloatValue<'ctx>,
+    pub(crate) start_none: IntValue<'ctx>,
+    pub(crate) end_val: FloatValue<'ctx>,
+    pub(crate) end_none: IntValue<'ctx>,
+    pub(crate) step_val: FloatValue<'ctx>,
+    pub(crate) step_none: IntValue<'ctx>,
 }
 
-fn resolve_slice_slots<'ctx>(
+pub(crate) fn resolve_slice_slots<'ctx>(
     unit: &UnitState<'ctx>,
     slice_marker: RuntimeValue<'ctx>,
     known_slice_id: Option<u32>,
@@ -1390,7 +1392,7 @@ fn resolve_slice_slots<'ctx>(
         .and_then(|id| unit.slice_slots.get(&id).copied())
 }
 
-fn emit_load_slice_operands<'ctx>(
+pub(crate) fn emit_load_slice_operands<'ctx>(
     state: &CompilerState<'ctx>,
     slots: SliceSlots<'ctx>,
 ) -> Result<SliceOperands<'ctx>, String> {
@@ -1434,7 +1436,7 @@ fn emit_load_slice_operands<'ctx>(
     })
 }
 
-fn emit_binary_slice<'ctx>(
+pub(crate) fn emit_binary_slice<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -1457,7 +1459,7 @@ fn emit_binary_slice<'ctx>(
     push_value(state, unit, value)
 }
 
-fn emit_list_slice<'ctx>(
+pub(crate) fn emit_list_slice<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -1471,7 +1473,7 @@ fn emit_list_slice<'ctx>(
     emit_list_slice_operands(state, unit, instruction, list, operands)
 }
 
-fn emit_list_slice_operands<'ctx>(
+pub(crate) fn emit_list_slice_operands<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -1807,7 +1809,7 @@ fn emit_list_slice_operands<'ctx>(
     Ok(target)
 }
 
-fn emit_malloc<'ctx>(
+pub(crate) fn emit_malloc<'ctx>(
     state: &mut CompilerState<'ctx>,
     bytes: IntValue<'ctx>,
     name: &str,
@@ -1822,7 +1824,7 @@ fn emit_malloc<'ctx>(
         .into_pointer_value())
 }
 
-fn emit_realloc<'ctx>(
+pub(crate) fn emit_realloc<'ctx>(
     state: &mut CompilerState<'ctx>,
     ptr: PointerValue<'ctx>,
     bytes: IntValue<'ctx>,
@@ -1842,7 +1844,7 @@ fn emit_realloc<'ctx>(
 // malloc, so the first allocation also takes this path. Freshly grown slots
 // need no zeroing because allocate_list/allocate_dict initialize every field
 // of a new id before it is read.
-fn emit_grow_id_table<'ctx>(
+pub(crate) fn emit_grow_id_table<'ctx>(
     state: &mut CompilerState<'ctx>,
     id: IntValue<'ctx>,
     table_capacity_ptr: PointerValue<'ctx>,

@@ -1,3 +1,5 @@
+use super::*;
+
 // Standard-library modules that have no Python source to compile.
 //
 // `os` and `sys` are not files pyib can read and lower like a local module, so
@@ -16,7 +18,7 @@
 // compiling something that switches on the platform.
 
 /// `sys.platform` for the target, matching CPython's spelling.
-const fn target_platform() -> &'static str {
+pub(crate) const fn target_platform() -> &'static str {
     if cfg!(target_os = "windows") {
         "win32"
     } else if cfg!(target_os = "macos") {
@@ -32,7 +34,7 @@ const fn target_platform() -> &'static str {
 /// "is this a builtin module", "does it have this member", and "what is the
 /// value" -- are answered by scanning it, and it stays small.
 #[cfg(target_os = "windows")]
-static BUILTIN_STRING_CONSTANTS: &[(&str, &str, &str)] = &[
+pub(crate) static BUILTIN_STRING_CONSTANTS: &[(&str, &str, &str)] = &[
     ("os", "sep", "\\"),
     ("os", "altsep", "/"),
     ("os", "pathsep", ";"),
@@ -46,7 +48,7 @@ static BUILTIN_STRING_CONSTANTS: &[(&str, &str, &str)] = &[
 ];
 
 #[cfg(not(target_os = "windows"))]
-static BUILTIN_STRING_CONSTANTS: &[(&str, &str, &str)] = &[
+pub(crate) static BUILTIN_STRING_CONSTANTS: &[(&str, &str, &str)] = &[
     ("os", "sep", "/"),
     ("os", "pathsep", ":"),
     ("os", "linesep", "\n"),
@@ -58,7 +60,7 @@ static BUILTIN_STRING_CONSTANTS: &[(&str, &str, &str)] = &[
     ("sys", "platform", target_platform()),
 ];
 
-fn builtin_string_constants() -> &'static [(&'static str, &'static str, &'static str)] {
+pub(crate) fn builtin_string_constants() -> &'static [(&'static str, &'static str, &'static str)] {
     BUILTIN_STRING_CONSTANTS
 }
 
@@ -67,7 +69,7 @@ fn builtin_string_constants() -> &'static [(&'static str, &'static str, &'static
 /// POSIX semantics only. `ntpath` differs enough -- drive letters, both
 /// separators, `\\?\` prefixes -- that pretending one implementation serves both
 /// would produce quietly wrong paths, so a Windows build rejects these instead.
-static BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
+pub(crate) static BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
     ("os", "getenv"),
     ("pathlib", "Path"),
     ("os.path", "expanduser"),
@@ -77,7 +79,7 @@ static BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
     ("os.path", "normpath"),
 ];
 
-fn builtin_functions() -> &'static [(&'static str, &'static str)] {
+pub(crate) fn builtin_functions() -> &'static [(&'static str, &'static str)] {
     if cfg!(target_os = "windows") {
         &[]
     } else {
@@ -85,7 +87,7 @@ fn builtin_functions() -> &'static [(&'static str, &'static str)] {
     }
 }
 
-fn is_builtin_function(module: &str, member: &str) -> bool {
+pub(crate) fn is_builtin_function(module: &str, member: &str) -> bool {
     builtin_functions()
         .iter()
         .any(|(candidate, name)| *candidate == module && *name == member)
@@ -93,7 +95,7 @@ fn is_builtin_function(module: &str, member: &str) -> bool {
 
 /// Modules that exist only to hold builtin members, including submodules like
 /// `os.path` that are reached by attribute access rather than by import alone.
-fn builtin_module_names() -> Vec<&'static str> {
+pub(crate) fn builtin_module_names() -> Vec<&'static str> {
     let mut names: Vec<&'static str> = builtin_string_constants()
         .iter()
         .map(|(module, _, _)| *module)
@@ -105,12 +107,12 @@ fn builtin_module_names() -> Vec<&'static str> {
 }
 
 /// Modules provided natively rather than compiled from source.
-fn is_builtin_module(name: &str) -> bool {
+pub(crate) fn is_builtin_module(name: &str) -> bool {
     builtin_module_names().contains(&name)
 }
 
 /// The value of `module.member`, when it is a builtin string constant.
-fn builtin_string_constant(module: &str, member: &str) -> Option<&'static str> {
+pub(crate) fn builtin_string_constant(module: &str, member: &str) -> Option<&'static str> {
     builtin_string_constants()
         .iter()
         .find(|(candidate, name, _)| *candidate == module && *name == member)
@@ -124,7 +126,7 @@ fn builtin_string_constant(module: &str, member: &str) -> Option<&'static str> {
 /// *implementations* construct internally. The latter are easy to forget --
 /// `normpath` builds `"//"`, which only worked while a test happened to contain
 /// that literal itself.
-fn builtin_constant_texts() -> Vec<&'static str> {
+pub(crate) fn builtin_constant_texts() -> Vec<&'static str> {
     let mut texts: Vec<&'static str> = builtin_string_constants()
         .iter()
         .map(|(_, _, value)| *value)
@@ -140,7 +142,7 @@ fn builtin_constant_texts() -> Vec<&'static str> {
 /// Anything not in the tables is an error rather than a fabricated value -- for
 /// `os` and `sys` that includes members describing a Python installation, which
 /// a compiled binary does not have.
-fn emit_builtin_member<'ctx>(
+pub(crate) fn emit_builtin_member<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,

@@ -1,11 +1,13 @@
-fn known_tag_of(info: StackValueInfo<'_>) -> Option<u64> {
+use super::*;
+
+pub(crate) fn known_tag_of(info: StackValueInfo<'_>) -> Option<u64> {
     info.known_tag
         .or_else(|| info.runtime.tag.get_zero_extended_constant())
 }
 
 /// `+` when neither operand's tag is known until runtime: concatenate if either
 /// side is a string, otherwise add. Mirrors the compile-time split above.
-fn emit_dynamic_add<'ctx>(
+pub(crate) fn emit_dynamic_add<'ctx>(
     state: &mut CompilerState<'ctx>,
     lhs: RuntimeValue<'ctx>,
     rhs: RuntimeValue<'ctx>,
@@ -103,7 +105,7 @@ fn emit_dynamic_add<'ctx>(
     })
 }
 
-fn emit_binary_op<'ctx>(
+pub(crate) fn emit_binary_op<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     symbol: &str,
@@ -278,7 +280,7 @@ fn emit_binary_op<'ctx>(
     push_number(state, unit, out)
 }
 
-fn emit_compare_op<'ctx>(
+pub(crate) fn emit_compare_op<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     symbol: &str,
@@ -350,7 +352,7 @@ fn emit_compare_op<'ctx>(
 /// distinct objects; here: true, since both are TAG_NUMBER 1.0), which only
 /// affects programs using `is` on numbers -- something CPython itself warns
 /// about.
-fn emit_is_op<'ctx>(
+pub(crate) fn emit_is_op<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -389,7 +391,7 @@ fn emit_is_op<'ctx>(
 /// `POP_JUMP_IF_NONE` / `POP_JUMP_IF_NOT_NONE`. Branches on the *tag*, not the
 /// payload -- `None` and the number 0 share a payload of 0.0 and are only told
 /// apart by TAG_NONE.
-fn emit_none_jump<'ctx>(
+pub(crate) fn emit_none_jump<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -424,7 +426,7 @@ fn emit_none_jump<'ctx>(
     Ok(())
 }
 
-fn string_order_predicate(symbol: &str) -> inkwell::IntPredicate {
+pub(crate) fn string_order_predicate(symbol: &str) -> inkwell::IntPredicate {
     match symbol {
         "<" => inkwell::IntPredicate::SLT,
         "<=" => inkwell::IntPredicate::SLE,
@@ -434,7 +436,7 @@ fn string_order_predicate(symbol: &str) -> inkwell::IntPredicate {
 }
 
 /// `i1` for `lhs <op> rhs` where both are known to be strings.
-fn emit_string_order_bit<'ctx>(
+pub(crate) fn emit_string_order_bit<'ctx>(
     state: &CompilerState<'ctx>,
     symbol: &str,
     lhs: RuntimeValue<'ctx>,
@@ -463,7 +465,7 @@ fn emit_string_order_bit<'ctx>(
         .map_err(builder_error)
 }
 
-fn emit_string_ordering<'ctx>(
+pub(crate) fn emit_string_ordering<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     symbol: &str,
@@ -480,7 +482,7 @@ fn emit_string_ordering<'ctx>(
 
 /// Ordering when at least one tag is only known at runtime: take the string
 /// path when both turn out to be strings, otherwise compare payloads.
-fn emit_dynamic_ordering<'ctx>(
+pub(crate) fn emit_dynamic_ordering<'ctx>(
     state: &CompilerState<'ctx>,
     symbol: &str,
     pred: FloatPredicate,
@@ -561,7 +563,7 @@ fn emit_dynamic_ordering<'ctx>(
         .into_int_value())
 }
 
-fn emit_contains_op<'ctx>(
+pub(crate) fn emit_contains_op<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -614,7 +616,7 @@ fn emit_contains_op<'ctx>(
 
 /// Membership test for lists and tuples. Returns an `i1` that is set when the
 /// needle equals at least one element of the sequence.
-fn emit_sequence_contains<'ctx>(
+pub(crate) fn emit_sequence_contains<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     sequence: RuntimeValue<'ctx>,
@@ -634,7 +636,7 @@ fn emit_sequence_contains<'ctx>(
 
 /// Membership test for dicts (key lookup). Returns an `i1` that is set when the
 /// needle matches a key in the dict.
-fn emit_dict_contains<'ctx>(
+pub(crate) fn emit_dict_contains<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     dict: RuntimeValue<'ctx>,
@@ -656,7 +658,7 @@ fn emit_dict_contains<'ctx>(
 
 /// Membership test when the container tag is not known at compile time. Emits a
 /// runtime dispatch on the tag, mirroring the fallback in `emit_binary_subscr`.
-fn emit_contains_dynamic<'ctx>(
+pub(crate) fn emit_contains_dynamic<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -753,7 +755,7 @@ fn emit_contains_dynamic<'ctx>(
 
 /// Numbers and bools compare across tags (`True == 1` is true in Python), so
 /// they are folded into one class before tags are compared.
-fn emit_is_numeric_tag<'ctx>(
+pub(crate) fn emit_is_numeric_tag<'ctx>(
     state: &CompilerState<'ctx>,
     tag: IntValue<'ctx>,
     name: &str,
@@ -791,7 +793,7 @@ fn emit_is_numeric_tag<'ctx>(
 ///   for containers is an id and therefore means identity, not deep equality
 /// * mismatched tags are unequal, so `None == 0` is false even though `None`
 ///   carries a payload of 0.0
-fn emit_runtime_equal<'ctx>(
+pub(crate) fn emit_runtime_equal<'ctx>(
     state: &mut CompilerState<'ctx>,
     lhs: RuntimeValue<'ctx>,
     rhs: RuntimeValue<'ctx>,
@@ -940,7 +942,7 @@ fn emit_runtime_equal<'ctx>(
         .into_int_value())
 }
 
-fn emit_string_eq_call<'ctx>(
+pub(crate) fn emit_string_eq_call<'ctx>(
     state: &CompilerState<'ctx>,
     lhs: FloatValue<'ctx>,
     rhs: FloatValue<'ctx>,
@@ -955,7 +957,7 @@ fn emit_string_eq_call<'ctx>(
         .into_int_value())
 }
 
-fn emit_counted_loop<'ctx, F>(
+pub(crate) fn emit_counted_loop<'ctx, F>(
     state: &mut CompilerState<'ctx>,
     name: &str,
     index_ptr: PointerValue<'ctx>,
@@ -1021,7 +1023,7 @@ where
     Ok(())
 }
 
-fn emit_counted_loop_reverse<'ctx, F>(
+pub(crate) fn emit_counted_loop_reverse<'ctx, F>(
     state: &mut CompilerState<'ctx>,
     name: &str,
     index_ptr: PointerValue<'ctx>,
@@ -1087,7 +1089,7 @@ where
     Ok(())
 }
 
-fn float_to_i32<'ctx>(
+pub(crate) fn float_to_i32<'ctx>(
     state: &CompilerState<'ctx>,
     value: FloatValue<'ctx>,
     name: &str,
@@ -1098,14 +1100,14 @@ fn float_to_i32<'ctx>(
         .map_err(builder_error)
 }
 
-fn known_or_const_tag(value: StackValueInfo<'_>, expected: u64) -> bool {
+pub(crate) fn known_or_const_tag(value: StackValueInfo<'_>, expected: u64) -> bool {
     value
         .known_tag
         .or_else(|| value.runtime.tag.get_zero_extended_constant())
         == Some(expected)
 }
 
-fn emit_conditional_jump<'ctx>(
+pub(crate) fn emit_conditional_jump<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -1141,7 +1143,7 @@ fn emit_conditional_jump<'ctx>(
     Ok(())
 }
 
-fn push_number<'ctx>(
+pub(crate) fn push_number<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     value: FloatValue<'ctx>,

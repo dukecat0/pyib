@@ -1,3 +1,5 @@
+use super::*;
+
 // Heap-backed runtime strings.
 //
 // Every string value is `TAG_STRING` with its `value` slot holding an integer id
@@ -20,7 +22,7 @@
 /// built again on the heap -- so identical ids imply equality but differing ids
 /// do not imply inequality. Compare lengths first (cheap, and rules out most
 /// pairs), then the bytes.
-fn emit_string_eq_function<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
+pub(crate) fn emit_string_eq_function<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
     let function = state.string_eq_fn;
     let entry_bb = state.context.append_basic_block(function, "entry");
     let check_len_bb = state.context.append_basic_block(function, "check_len");
@@ -134,7 +136,7 @@ fn emit_string_eq_function<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), 
 /// Compare the shared prefix with `memcmp`; if it is identical, the shorter
 /// string sorts first (`"ab" < "abc"`). Bytes are compared unsigned, so this is
 /// only correct for ASCII -- consistent with the byte-based `len()`.
-fn emit_string_cmp_function<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
+pub(crate) fn emit_string_cmp_function<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
     let function = state.string_cmp_fn;
     let entry_bb = state.context.append_basic_block(function, "entry");
     let by_length_bb = state.context.append_basic_block(function, "by_length");
@@ -238,7 +240,7 @@ fn emit_string_cmp_function<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(),
 
 /// Populate the string table with the compile-time constants. Emitted once at
 /// the start of `main`, before `py_main` runs.
-fn emit_string_table_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
+pub(crate) fn emit_string_table_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
     let count = state.num_string_constants;
     if count == 0 {
         // No constants: the tables stay null with capacity 0 and grow lazily.
@@ -308,7 +310,7 @@ fn emit_string_table_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), S
 }
 
 /// Load the byte-buffer pointer for string `id`.
-fn emit_string_ptr<'ctx>(
+pub(crate) fn emit_string_ptr<'ctx>(
     state: &CompilerState<'ctx>,
     id: IntValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
@@ -331,7 +333,7 @@ fn emit_string_ptr<'ctx>(
 }
 
 /// Load the character length of string `id`.
-fn emit_string_len<'ctx>(
+pub(crate) fn emit_string_len<'ctx>(
     state: &CompilerState<'ctx>,
     id: IntValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
@@ -355,7 +357,7 @@ fn emit_string_len<'ctx>(
 
 /// Append a freshly built buffer to the string table, returning the new id as a
 /// float (ready to store in a `TAG_STRING` value slot).
-fn emit_register_string<'ctx>(
+pub(crate) fn emit_register_string<'ctx>(
     state: &mut CompilerState<'ctx>,
     buffer: PointerValue<'ctx>,
     length: IntValue<'ctx>,
@@ -419,7 +421,7 @@ fn emit_register_string<'ctx>(
 }
 
 /// Format a numeric value as a decimal string (matching `print`'s `%.15g`).
-fn emit_number_to_string<'ctx>(
+pub(crate) fn emit_number_to_string<'ctx>(
     state: &mut CompilerState<'ctx>,
     value: FloatValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
@@ -453,7 +455,7 @@ fn emit_number_to_string<'ctx>(
 }
 
 /// Convert any value to its `str()` representation.
-fn emit_to_string<'ctx>(
+pub(crate) fn emit_to_string<'ctx>(
     state: &mut CompilerState<'ctx>,
     value: StackValueInfo<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
@@ -482,7 +484,7 @@ fn emit_to_string<'ctx>(
     }
 }
 
-fn emit_bool_string_id<'ctx>(
+pub(crate) fn emit_bool_string_id<'ctx>(
     state: &CompilerState<'ctx>,
     value: FloatValue<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
@@ -503,7 +505,7 @@ fn emit_bool_string_id<'ctx>(
 }
 
 /// Runtime `str()` dispatch when the value's tag is not known at compile time.
-fn emit_to_string_runtime<'ctx>(
+pub(crate) fn emit_to_string_runtime<'ctx>(
     state: &mut CompilerState<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
@@ -603,7 +605,7 @@ fn emit_to_string_runtime<'ctx>(
 /// compile-time-constant `template` at its first `placeholder` occurrence.
 /// Used for `"..%s.." % x` and `"..{}..".format(x)` when the argument is only
 /// known at runtime.
-fn emit_format_substitute<'ctx>(
+pub(crate) fn emit_format_substitute<'ctx>(
     state: &mut CompilerState<'ctx>,
     template: &str,
     placeholder: &str,
@@ -713,7 +715,7 @@ fn emit_format_substitute<'ctx>(
 }
 
 /// Concatenate two runtime strings into a freshly allocated buffer.
-fn emit_runtime_concat<'ctx>(
+pub(crate) fn emit_runtime_concat<'ctx>(
     state: &mut CompilerState<'ctx>,
     lhs: RuntimeValue<'ctx>,
     rhs: RuntimeValue<'ctx>,

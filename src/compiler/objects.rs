@@ -1,3 +1,5 @@
+use super::*;
+
 // Class instances.
 //
 // An instance is `TAG_OBJECT` whose payload is an object id indexing two
@@ -17,7 +19,7 @@
 // cannot be stored in a variable, passed to a function, or subclassed yet.
 
 /// Push the value held in a module global.
-fn emit_load_global_slot<'ctx>(
+pub(crate) fn emit_load_global_slot<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     value_ptr: PointerValue<'ctx>,
@@ -38,7 +40,7 @@ fn emit_load_global_slot<'ctx>(
 
 /// Method names that belong to `list`. Shared with `str` for `count`/`index`,
 /// which is why those stay on the list path.
-fn is_list_method(name: &str) -> bool {
+pub(crate) fn is_list_method(name: &str) -> bool {
     matches!(
         name,
         "append"
@@ -55,7 +57,7 @@ fn is_list_method(name: &str) -> bool {
 }
 
 /// Reserve an object id and give it an empty attribute dict.
-fn allocate_object<'ctx>(
+pub(crate) fn allocate_object<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     class_index: u64,
@@ -98,7 +100,7 @@ fn allocate_object<'ctx>(
     Ok(id)
 }
 
-fn emit_object_i32_slot<'ctx>(
+pub(crate) fn emit_object_i32_slot<'ctx>(
     state: &CompilerState<'ctx>,
     base: PointerValue<'ctx>,
     id: IntValue<'ctx>,
@@ -108,7 +110,7 @@ fn emit_object_i32_slot<'ctx>(
 }
 
 /// The attribute dict of `object`, as a `TAG_DICT` value.
-fn emit_object_attrs<'ctx>(
+pub(crate) fn emit_object_attrs<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     object: RuntimeValue<'ctx>,
@@ -130,7 +132,7 @@ fn emit_object_attrs<'ctx>(
 }
 
 /// The class id stored in `object`.
-fn emit_object_class<'ctx>(
+pub(crate) fn emit_object_class<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     object: RuntimeValue<'ctx>,
@@ -145,7 +147,7 @@ fn emit_object_class<'ctx>(
 }
 
 /// A string constant as a `TAG_STRING` value, for use as an attribute key.
-fn emit_attr_key<'ctx>(
+pub(crate) fn emit_attr_key<'ctx>(
     state: &mut CompilerState<'ctx>,
     name: &str,
 ) -> Result<RuntimeValue<'ctx>, String> {
@@ -155,7 +157,7 @@ fn emit_attr_key<'ctx>(
 
 /// `Cls(args...)`: allocate the instance, then run `__init__` if the class has
 /// one. Python returns the instance, not `__init__`'s value.
-fn emit_instantiate<'ctx>(
+pub(crate) fn emit_instantiate<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -215,7 +217,7 @@ fn emit_instantiate<'ctx>(
 
 /// Call a known function unit by qualname, binding arguments the same way a
 /// normal call does. Returns the `{payload, tag}` pair.
-fn emit_direct_call<'ctx>(
+pub(crate) fn emit_direct_call<'ctx>(
     state: &mut CompilerState<'ctx>,
     instruction: &PyInstruction,
     qualname: &str,
@@ -257,7 +259,7 @@ fn emit_direct_call<'ctx>(
 /// Dispatch `obj.<member>` over the classes that implement it, calling each
 /// implementation with `receiver` as its only argument. Used for `@property`
 /// reads, which look like attribute loads but run a method body.
-fn emit_property_load<'ctx>(
+pub(crate) fn emit_property_load<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -353,7 +355,7 @@ fn emit_property_load<'ctx>(
 }
 
 /// `obj.name` where `obj` is an instance: a lookup in its attribute dict.
-fn emit_object_load_attr<'ctx>(
+pub(crate) fn emit_object_load_attr<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     name: &str,
@@ -457,7 +459,7 @@ fn emit_object_load_attr<'ctx>(
 /// a function or method return went to the attribute dict, which indexed the
 /// object tables with a string id. Branch on the tag instead and merge the two
 /// results, so each kind of receiver reaches its own attributes.
-fn emit_dynamic_load_attr<'ctx>(
+pub(crate) fn emit_dynamic_load_attr<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -557,7 +559,7 @@ fn emit_dynamic_load_attr<'ctx>(
 }
 
 /// `obj.name = value`. Stack order is [value, obj] with the object on top.
-fn emit_store_attr<'ctx>(
+pub(crate) fn emit_store_attr<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -600,7 +602,7 @@ fn emit_store_attr<'ctx>(
 /// `obj.m(args...)`. The receiver's class is only known at runtime, so this
 /// emits a chain of class-id comparisons over exactly those classes that define
 /// `m`. A receiver whose class defines no such method falls through to a trap.
-fn emit_method_call<'ctx>(
+pub(crate) fn emit_method_call<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,

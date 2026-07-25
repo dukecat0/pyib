@@ -1,0 +1,12 @@
+# Pin the diagnostic width instead of letting rustc auto-detect it.
+#
+# rustc 1.95's annotate-snippets renderer panics ("slice index starts at N but
+# ends at M", in `StyledBuffer::replace`) while laying out a multi-span lint --
+# a dead-code warning naming several struct fields is the usual trigger --
+# whenever width auto-detection returns a degenerate value, which it does when
+# cargo's output is not a terminal (CI, a pipe, an editor's build task). It
+# surfaces as an ICE in `check_mod_deathness` that names no source location, so
+# it costs a bisect to attribute. Any explicit width takes the renderer down a
+# different path and avoids it.
+[build]
+rustflags = ["--diagnostic-width=120"]

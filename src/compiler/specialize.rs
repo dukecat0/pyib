@@ -1,5 +1,7 @@
+use super::*;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum AbstractType {
+pub(crate) enum AbstractType {
     Bottom,
     Number,
     Bool,
@@ -12,7 +14,7 @@ enum AbstractType {
 }
 
 impl AbstractType {
-    fn meet(self, other: Self) -> Self {
+    pub(crate) fn meet(self, other: Self) -> Self {
         use AbstractType::*;
         match (self, other) {
             (Bottom, value) | (value, Bottom) => value,
@@ -24,7 +26,7 @@ impl AbstractType {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum AbstractCallTarget {
+pub(crate) enum AbstractCallTarget {
     Print,
     Range,
     Len,
@@ -46,14 +48,14 @@ enum AbstractCallTarget {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct TypeState {
-    locals: HashMap<String, AbstractType>,
-    stack: Vec<AbstractType>,
-    call_targets: Vec<AbstractCallTarget>,
+pub(crate) struct TypeState {
+    pub(crate) locals: HashMap<String, AbstractType>,
+    pub(crate) stack: Vec<AbstractType>,
+    pub(crate) call_targets: Vec<AbstractCallTarget>,
 }
 
 impl TypeState {
-    fn bottom() -> Self {
+    pub(crate) fn bottom() -> Self {
         Self {
             locals: HashMap::new(),
             stack: Vec::new(),
@@ -61,7 +63,7 @@ impl TypeState {
         }
     }
 
-    fn entry(unit: &CodeUnit, param_names: &HashSet<String>) -> Self {
+    pub(crate) fn entry(unit: &CodeUnit, param_names: &HashSet<String>) -> Self {
         let mut locals = HashMap::new();
         for name in collect_variable_names(unit) {
             let ty = if param_names.contains(&name) {
@@ -78,7 +80,7 @@ impl TypeState {
         }
     }
 
-    fn merge(predecessors: impl Iterator<Item = Self>) -> Self {
+    pub(crate) fn merge(predecessors: impl Iterator<Item = Self>) -> Self {
         let mut merged = Self::bottom();
         let mut first = true;
         for state in predecessors {
@@ -92,7 +94,7 @@ impl TypeState {
         merged
     }
 
-    fn meet_state(&self, other: &Self) -> Self {
+    pub(crate) fn meet_state(&self, other: &Self) -> Self {
         let mut locals = HashMap::new();
         let names: HashSet<String> = self
             .locals
@@ -132,7 +134,7 @@ impl TypeState {
     }
 }
 
-fn return_tag_to_abstract(tag: u64) -> AbstractType {
+pub(crate) fn return_tag_to_abstract(tag: u64) -> AbstractType {
     match tag {
         TAG_NUMBER => AbstractType::Number,
         TAG_BOOL => AbstractType::Bool,
@@ -145,7 +147,7 @@ fn return_tag_to_abstract(tag: u64) -> AbstractType {
     }
 }
 
-fn abstract_const_type(instruction: &PyInstruction) -> AbstractType {
+pub(crate) fn abstract_const_type(instruction: &PyInstruction) -> AbstractType {
     match &instruction.argval {
         JsonValue::String(value) if !value.starts_with("<code object ") => AbstractType::String,
         JsonValue::Bool(_) => AbstractType::Bool,
@@ -157,7 +159,7 @@ fn abstract_const_type(instruction: &PyInstruction) -> AbstractType {
     }
 }
 
-fn resolve_call_target(
+pub(crate) fn resolve_call_target(
     name: &str,
     opname: &str,
     function_names: &HashSet<String>,
@@ -187,7 +189,7 @@ fn resolve_call_target(
     }
 }
 
-fn transfer_instruction(
+pub(crate) fn transfer_instruction(
     state: &mut TypeState,
     instruction: &PyInstruction,
     function_names: &HashSet<String>,
@@ -520,7 +522,7 @@ fn transfer_instruction(
     }
 }
 
-fn transfer_block(
+pub(crate) fn transfer_block(
     instructions: &[PyInstruction],
     mut state: TypeState,
     function_names: &HashSet<String>,
@@ -539,7 +541,7 @@ fn transfer_block(
     state
 }
 
-fn collect_block_predecessors(blocks: &[Vec<PyInstruction>]) -> Vec<Vec<usize>> {
+pub(crate) fn collect_block_predecessors(blocks: &[Vec<PyInstruction>]) -> Vec<Vec<usize>> {
     let mut offset_to_index = HashMap::new();
     for (index, block) in blocks.iter().enumerate() {
         if let Some(first) = block.first() {
@@ -596,11 +598,11 @@ fn collect_block_predecessors(blocks: &[Vec<PyInstruction>]) -> Vec<Vec<usize>> 
     predecessors
 }
 
-fn collect_param_names(unit: &CodeUnit) -> HashSet<String> {
+pub(crate) fn collect_param_names(unit: &CodeUnit) -> HashSet<String> {
     unit.varnames.iter().take(unit.arg_count).cloned().collect()
 }
 
-fn analyze_unit(
+pub(crate) fn analyze_unit(
     unit: &CodeUnit,
     function_names: &HashSet<String>,
     function_return_tags: &HashMap<String, Option<u64>>,
@@ -692,7 +694,7 @@ fn analyze_unit(
     }
 }
 
-fn analyze_units(
+pub(crate) fn analyze_units(
     units: &[CodeUnit],
     function_names: &HashSet<String>,
     function_return_tags: &HashMap<String, Option<u64>>,
@@ -708,7 +710,7 @@ fn analyze_units(
         .collect()
 }
 
-fn emit_load_local<'ctx>(
+pub(crate) fn emit_load_local<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -775,7 +777,7 @@ fn emit_load_local<'ctx>(
     }
 }
 
-fn emit_store_local<'ctx>(
+pub(crate) fn emit_store_local<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -833,7 +835,7 @@ fn emit_store_local<'ctx>(
     Ok(())
 }
 
-fn emit_guard_number<'ctx>(
+pub(crate) fn emit_guard_number<'ctx>(
     state: &mut CompilerState<'ctx>,
     value_info: StackValueInfo<'ctx>,
 ) -> Result<(), String> {
@@ -881,4 +883,211 @@ fn emit_guard_number<'ctx>(
 
     state.builder.position_at_end(ok_bb);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compiler::testing::{function, instruction, offset_of};
+    use serde_json::json;
+
+    fn analyze(unit: &CodeUnit) -> SpecializationInfo {
+        analyze_unit(unit, &HashSet::new(), &HashMap::new())
+    }
+
+    fn number_locals(unit: &CodeUnit) -> HashSet<String> {
+        analyze(unit).number_locals
+    }
+
+    #[test]
+    fn a_local_only_ever_holding_numbers_is_unboxed() {
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_CONST").val(json!(1)),
+                instruction("STORE_FAST").val(json!("x")),
+                instruction("LOAD_FAST").val(json!("x")),
+                instruction("RETURN_VALUE"),
+            ],
+        );
+        assert!(number_locals(&unit).contains("x"));
+    }
+
+    #[test]
+    fn a_local_assigned_a_string_stays_boxed() {
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_CONST").val(json!("hi")),
+                instruction("STORE_FAST").val(json!("s")),
+                instruction("LOAD_FAST").val(json!("s")),
+                instruction("RETURN_VALUE"),
+            ],
+        );
+        assert!(!number_locals(&unit).contains("s"));
+    }
+
+    #[test]
+    fn a_local_assigned_none_stays_boxed() {
+        // `None`'s payload is 0.0, so unboxing it would silently turn it into
+        // the number 0 and lose the tag that makes it print as `None`.
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_CONST").val(JsonValue::Null),
+                instruction("STORE_FAST").val(json!("n")),
+                instruction("LOAD_FAST").val(json!("n")),
+                instruction("RETURN_VALUE"),
+            ],
+        );
+        assert!(!number_locals(&unit).contains("n"));
+    }
+
+    #[test]
+    fn a_parameter_is_unknown_on_entry_so_it_stays_boxed() {
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_FAST").val(json!("n")),
+                instruction("RETURN_VALUE"),
+            ],
+        )
+        .with_params(&["n"]);
+        assert!(!number_locals(&unit).contains("n"));
+    }
+
+    #[test]
+    fn a_deleted_local_stays_boxed_even_when_it_looks_numeric() {
+        // `except E as e` compiles to a store followed by a delete. The binding
+        // holds a tagged exception, which the (exception-unaware) type analysis
+        // does not see, so the delete is what keeps it boxed.
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_CONST").val(json!(1)),
+                instruction("STORE_FAST").val(json!("e")),
+                instruction("DELETE_FAST").val(json!("e")),
+                instruction("RETURN_CONST").val(JsonValue::Null),
+            ],
+        );
+        assert!(!number_locals(&unit).contains("e"));
+    }
+
+    #[test]
+    fn a_local_that_disagrees_across_a_branch_stays_boxed() {
+        // if c: x = 1 else: x = "s"
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_FAST").val(json!("c")),
+                instruction("POP_JUMP_IF_FALSE").val(json!(offset_of(6))),
+                instruction("LOAD_CONST").val(json!(1)),
+                instruction("STORE_FAST").val(json!("x")),
+                instruction("JUMP_FORWARD").val(json!(offset_of(8))),
+                instruction("NOP"),
+                instruction("LOAD_CONST").val(json!("s")),
+                instruction("STORE_FAST").val(json!("x")),
+                instruction("RETURN_CONST").val(JsonValue::Null),
+            ],
+        )
+        .with_params(&["c"]);
+        assert!(!number_locals(&unit).contains("x"));
+    }
+
+    #[test]
+    fn a_range_loop_currently_loses_its_iterator_across_the_back_edge() {
+        // for i in range(3): pass
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_GLOBAL").val(json!("range")),
+                instruction("LOAD_CONST").val(json!(3)),
+                instruction("CALL").count(1),
+                instruction("GET_ITER"),
+                instruction("FOR_ITER").val(json!(offset_of(7))),
+                instruction("STORE_FAST").val(json!("i")),
+                instruction("JUMP_BACKWARD").val(json!(offset_of(4))),
+                instruction("RETURN_CONST").val(JsonValue::Null),
+            ],
+        );
+
+        // Characterizes a known limitation, not the intended result.
+        //
+        // On the first pass the loop body's out-state is still bottom, so
+        // merging it into the FOR_ITER block hits the differing-stack-depth
+        // rule in `meet_state` and clears the stack. The iterator is Top from
+        // then on, and Top never narrows back to Range, so the loop is never
+        // recognised and `i` is never unboxed. See the "specializer loses the
+        // iterator across the loop back edge" item in TODO.md.
+        //
+        // Nothing miscompiles: both readers of `range_for_iters`
+        // (`emit_get_iter` and the FOR_ITER lowering) fall back to the tag the
+        // emitter tracks itself, which does see the range.
+        let info = analyze(&unit);
+        assert!(info.range_for_iters.is_empty());
+        assert!(!info.number_locals.contains("i"));
+    }
+
+    #[test]
+    fn straight_line_code_still_sees_a_range() {
+        // The same `range(3)` without the loop back edge: the marker survives,
+        // which is what pins the failure above on the merge and not on the
+        // handling of `range` itself.
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_GLOBAL").val(json!("range")),
+                instruction("LOAD_CONST").val(json!(3)),
+                instruction("CALL").count(1),
+                instruction("GET_ITER"),
+                instruction("FOR_ITER").val(json!(offset_of(6))),
+                instruction("STORE_FAST").val(json!("i")),
+                instruction("RETURN_CONST").val(JsonValue::Null),
+            ],
+        );
+
+        let info = analyze(&unit);
+        assert!(info.range_for_iters.contains(&offset_of(4)));
+        assert!(info.number_locals.contains("i"));
+    }
+
+    #[test]
+    fn meet_keeps_agreeing_types_and_widens_the_rest() {
+        use AbstractType::*;
+        assert_eq!(Number.meet(Number), Number);
+        assert_eq!(Number.meet(Bottom), Number);
+        assert_eq!(Bottom.meet(String), String);
+        assert_eq!(Number.meet(String), Top);
+        assert_eq!(Number.meet(Top), Top);
+    }
+
+    #[test]
+    fn meeting_stacks_of_different_depths_gives_up_on_the_stack() {
+        let mut left = TypeState::bottom();
+        left.stack = vec![AbstractType::Number];
+        let mut right = TypeState::bottom();
+        right.stack = vec![AbstractType::Number, AbstractType::Number];
+
+        assert!(left.meet_state(&right).stack.is_empty());
+    }
+
+    #[test]
+    fn a_callees_return_tag_becomes_the_callers_abstract_type() {
+        let function_names: HashSet<String> = ["g".to_owned()].into_iter().collect();
+        let return_tags: HashMap<String, Option<u64>> =
+            [("g".to_owned(), Some(TAG_STRING))].into_iter().collect();
+
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_GLOBAL").val(json!("g")),
+                instruction("CALL").count(0),
+                instruction("STORE_FAST").val(json!("x")),
+                instruction("RETURN_CONST").val(JsonValue::Null),
+            ],
+        );
+
+        let info = analyze_unit(&unit, &function_names, &return_tags);
+        assert!(!info.number_locals.contains("x"));
+    }
 }

@@ -1,4 +1,6 @@
-fn emit_build_map<'ctx>(
+use super::*;
+
+pub(crate) fn emit_build_map<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -29,7 +31,7 @@ fn emit_build_map<'ctx>(
     push_value(state, unit, dict)
 }
 
-fn emit_build_const_key_map<'ctx>(
+pub(crate) fn emit_build_const_key_map<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -66,7 +68,7 @@ fn emit_build_const_key_map<'ctx>(
     push_value(state, unit, dict)
 }
 
-fn allocate_dict<'ctx>(
+pub(crate) fn allocate_dict<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
@@ -140,7 +142,7 @@ fn allocate_dict<'ctx>(
     Ok(id)
 }
 
-fn emit_dict_length<'ctx>(
+pub(crate) fn emit_dict_length<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     dict: RuntimeValue<'ctx>,
@@ -154,7 +156,7 @@ fn emit_dict_length<'ctx>(
         .into_int_value())
 }
 
-fn emit_dict_load_key<'ctx>(
+pub(crate) fn emit_dict_load_key<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     dict: RuntimeValue<'ctx>,
@@ -178,7 +180,7 @@ fn emit_dict_load_key<'ctx>(
     Ok(RuntimeValue { value, tag })
 }
 
-fn emit_dict_store_key<'ctx>(
+pub(crate) fn emit_dict_store_key<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     dict: RuntimeValue<'ctx>,
@@ -240,7 +242,7 @@ fn emit_dict_store_key<'ctx>(
     Ok(())
 }
 
-fn emit_dict_find_index<'ctx>(
+pub(crate) fn emit_dict_find_index<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -326,7 +328,7 @@ fn emit_dict_find_index<'ctx>(
         .into_int_value())
 }
 
-fn emit_free_dicts<'ctx>(
+pub(crate) fn emit_free_dicts<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
 ) -> Result<(), String> {
@@ -378,7 +380,7 @@ fn emit_free_dicts<'ctx>(
     )
 }
 
-fn emit_ensure_dict_capacity<'ctx>(
+pub(crate) fn emit_ensure_dict_capacity<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -450,7 +452,7 @@ fn emit_ensure_dict_capacity<'ctx>(
     Ok(())
 }
 
-fn emit_dict_length_ptr<'ctx>(
+pub(crate) fn emit_dict_length_ptr<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -458,7 +460,7 @@ fn emit_dict_length_ptr<'ctx>(
     emit_dict_i32_slot(state, unit.dict_lengths_ptr, id, "dict_length_ptr")
 }
 
-fn emit_dict_capacity_ptr<'ctx>(
+pub(crate) fn emit_dict_capacity_ptr<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -466,7 +468,7 @@ fn emit_dict_capacity_ptr<'ctx>(
     emit_dict_i32_slot(state, unit.dict_capacities_ptr, id, "dict_capacity_ptr")
 }
 
-fn emit_dict_i32_slot<'ctx>(
+pub(crate) fn emit_dict_i32_slot<'ctx>(
     state: &CompilerState<'ctx>,
     base: PointerValue<'ctx>,
     id: IntValue<'ctx>,
@@ -475,7 +477,7 @@ fn emit_dict_i32_slot<'ctx>(
     emit_id_table_slot(state, base, state.i32_type.into(), id, name)
 }
 
-fn emit_dict_key_values_slot<'ctx>(
+pub(crate) fn emit_dict_key_values_slot<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -483,7 +485,7 @@ fn emit_dict_key_values_slot<'ctx>(
     emit_dict_ptr_slot(state, unit.dict_key_values_ptr, id, "dict_key_values_slot")
 }
 
-fn emit_dict_key_tags_slot<'ctx>(
+pub(crate) fn emit_dict_key_tags_slot<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -491,7 +493,7 @@ fn emit_dict_key_tags_slot<'ctx>(
     emit_dict_ptr_slot(state, unit.dict_key_tags_ptr, id, "dict_key_tags_slot")
 }
 
-fn emit_dict_values_slot<'ctx>(
+pub(crate) fn emit_dict_values_slot<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -499,7 +501,7 @@ fn emit_dict_values_slot<'ctx>(
     emit_dict_ptr_slot(state, unit.dict_values_ptr, id, "dict_values_slot")
 }
 
-fn emit_dict_value_tags_slot<'ctx>(
+pub(crate) fn emit_dict_value_tags_slot<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -507,7 +509,7 @@ fn emit_dict_value_tags_slot<'ctx>(
     emit_dict_ptr_slot(state, unit.dict_value_tags_ptr, id, "dict_value_tags_slot")
 }
 
-fn emit_dict_ptr_slot<'ctx>(
+pub(crate) fn emit_dict_ptr_slot<'ctx>(
     state: &CompilerState<'ctx>,
     base: PointerValue<'ctx>,
     id: IntValue<'ctx>,
@@ -516,7 +518,7 @@ fn emit_dict_ptr_slot<'ctx>(
     emit_id_table_slot(state, base, state.ptr_type.into(), id, name)
 }
 
-fn emit_dict_key_values_base<'ctx>(
+pub(crate) fn emit_dict_key_values_base<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -524,7 +526,7 @@ fn emit_dict_key_values_base<'ctx>(
     emit_dict_base(state, emit_dict_key_values_slot(state, unit, id)?, "dict_key_values_base")
 }
 
-fn emit_dict_key_tags_base<'ctx>(
+pub(crate) fn emit_dict_key_tags_base<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -532,7 +534,7 @@ fn emit_dict_key_tags_base<'ctx>(
     emit_dict_base(state, emit_dict_key_tags_slot(state, unit, id)?, "dict_key_tags_base")
 }
 
-fn emit_dict_values_base<'ctx>(
+pub(crate) fn emit_dict_values_base<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -540,7 +542,7 @@ fn emit_dict_values_base<'ctx>(
     emit_dict_base(state, emit_dict_values_slot(state, unit, id)?, "dict_values_base")
 }
 
-fn emit_dict_value_tags_base<'ctx>(
+pub(crate) fn emit_dict_value_tags_base<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -548,7 +550,7 @@ fn emit_dict_value_tags_base<'ctx>(
     emit_dict_base(state, emit_dict_value_tags_slot(state, unit, id)?, "dict_value_tags_base")
 }
 
-fn emit_dict_base<'ctx>(
+pub(crate) fn emit_dict_base<'ctx>(
     state: &CompilerState<'ctx>,
     slot: PointerValue<'ctx>,
     name: &str,
@@ -560,7 +562,7 @@ fn emit_dict_base<'ctx>(
         .into_pointer_value())
 }
 
-fn emit_dict_key_value_ptr<'ctx>(
+pub(crate) fn emit_dict_key_value_ptr<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -569,7 +571,7 @@ fn emit_dict_key_value_ptr<'ctx>(
     emit_dict_value_gep(state, emit_dict_key_values_base(state, unit, id)?, index, "dict_key_value_ptr")
 }
 
-fn emit_dict_key_tag_ptr<'ctx>(
+pub(crate) fn emit_dict_key_tag_ptr<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -578,7 +580,7 @@ fn emit_dict_key_tag_ptr<'ctx>(
     emit_dict_tag_gep(state, emit_dict_key_tags_base(state, unit, id)?, index, "dict_key_tag_ptr")
 }
 
-fn emit_dict_value_ptr<'ctx>(
+pub(crate) fn emit_dict_value_ptr<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -587,7 +589,7 @@ fn emit_dict_value_ptr<'ctx>(
     emit_dict_value_gep(state, emit_dict_values_base(state, unit, id)?, index, "dict_value_ptr")
 }
 
-fn emit_dict_value_tag_ptr<'ctx>(
+pub(crate) fn emit_dict_value_tag_ptr<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
@@ -596,7 +598,7 @@ fn emit_dict_value_tag_ptr<'ctx>(
     emit_dict_tag_gep(state, emit_dict_value_tags_base(state, unit, id)?, index, "dict_value_tag_ptr")
 }
 
-fn emit_dict_value_gep<'ctx>(
+pub(crate) fn emit_dict_value_gep<'ctx>(
     state: &CompilerState<'ctx>,
     base: PointerValue<'ctx>,
     index: IntValue<'ctx>,
@@ -610,7 +612,7 @@ fn emit_dict_value_gep<'ctx>(
     }
 }
 
-fn emit_dict_tag_gep<'ctx>(
+pub(crate) fn emit_dict_tag_gep<'ctx>(
     state: &CompilerState<'ctx>,
     base: PointerValue<'ctx>,
     index: IntValue<'ctx>,

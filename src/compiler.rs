@@ -12,24 +12,60 @@ use serde_json::Value as JsonValue;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-include!("compiler/types.rs");
-include!("compiler/entry.rs");
-include!("compiler/instruction.rs");
-include!("compiler/calls.rs");
-include!("compiler/strings.rs");
-include!("compiler/iteration.rs");
-include!("compiler/lists.rs");
-include!("compiler/dicts.rs");
-include!("compiler/printing.rs");
-include!("compiler/ops.rs");
-include!("compiler/stack.rs");
-include!("compiler/analysis.rs");
-include!("compiler/specialize.rs");
-include!("compiler/exceptions.rs");
-include!("compiler/heap_strings.rs");
-include!("compiler/string_methods.rs");
-include!("compiler/objects.rs");
-include!("compiler/builtins.rs");
-include!("compiler/path_builtins.rs");
-include!("compiler/env_builtins.rs");
-include!("compiler/pathlib_builtins.rs");
+// The submodules form one namespace, not a layered API: each is a slice of the
+// same emitter and calls freely across the others. So every module re-exports
+// into `compiler` here, and each module pulls the whole namespace back in with
+// `use super::*`. That keeps the flat namespace these files were written
+// against, which is why almost everything is `pub(crate)` -- read it as "the
+// rest of the emitter", not as an interface offered outward.
+//
+// These were `include!`d fragments until they became real modules. The point of
+// the change is that a fragment cannot hold a `cfg(test)` module, so the pure
+// analysis passes had nowhere to put unit tests.
+mod analysis;
+mod builtins;
+mod calls;
+mod dicts;
+mod entry;
+mod env_builtins;
+mod exceptions;
+mod heap_strings;
+mod instruction;
+mod iteration;
+mod lists;
+mod objects;
+mod ops;
+mod path_builtins;
+mod pathlib_builtins;
+mod printing;
+mod specialize;
+mod stack;
+mod string_methods;
+mod strings;
+#[cfg(test)]
+pub(crate) mod testing;
+mod types;
+
+pub use entry::compile_units_to_llvm_ir;
+pub use types::CodeUnit;
+
+use analysis::*;
+use builtins::*;
+use calls::*;
+use dicts::*;
+use env_builtins::*;
+use exceptions::*;
+use heap_strings::*;
+use instruction::*;
+use iteration::*;
+use lists::*;
+use objects::*;
+use ops::*;
+use path_builtins::*;
+use pathlib_builtins::*;
+use printing::*;
+use specialize::*;
+use stack::*;
+use string_methods::*;
+use strings::*;
+use types::*;
