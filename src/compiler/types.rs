@@ -9,6 +9,10 @@ const TAG_DICT: u64 = 6;
 const TAG_TUPLE: u64 = 7;
 const TAG_EXCEPTION: u64 = 8;
 const TAG_EXC_CLASS: u64 = 9;
+/// `None`. Carries a payload of 0.0, but the tag keeps it distinct from the
+/// number 0 so it prints as `None`, tests falsy, and only compares equal to
+/// itself.
+const TAG_NONE: u64 = 10;
 const INITIAL_LIST_TABLE_CAPACITY: u64 = 256;
 const INITIAL_DICT_TABLE_CAPACITY: u64 = 256;
 const INITIAL_STRING_TABLE_CAPACITY: u64 = 256;
@@ -55,6 +59,12 @@ struct CompilerState<'ctx> {
     exit_fn: FunctionValue<'ctx>,
     snprintf_fn: FunctionValue<'ctx>,
     memcpy_fn: FunctionValue<'ctx>,
+    memcmp_fn: FunctionValue<'ctx>,
+    /// `(lhs_id, rhs_id) -> i1`: content equality for two heap string ids.
+    string_eq_fn: FunctionValue<'ctx>,
+    /// `(lhs_id, rhs_id) -> i32`: three-way lexicographic ordering, negative /
+    /// zero / positive as `lhs` sorts before / equal to / after `rhs`.
+    string_cmp_fn: FunctionValue<'ctx>,
     /// Recursive runtime printer: `(value, tag, repr) -> void`. Containers can
     /// nest to arbitrary depth and the element tag is only known at runtime, so
     /// element rendering has to recurse at *runtime* rather than during emission.
@@ -66,6 +76,7 @@ struct CompilerState<'ctx> {
     num_string_constants: usize,
     true_string_id: usize,
     false_string_id: usize,
+    none_string_id: usize,
     functions: HashMap<String, FunctionValue<'ctx>>,
     function_names: HashSet<String>,
     function_return_tags: HashMap<String, u64>,

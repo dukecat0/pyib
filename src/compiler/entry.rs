@@ -149,6 +149,30 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into()], false),
         None,
     );
+    let memcmp_fn = module.add_function(
+        "memcmp",
+        i32_type.fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into()], false),
+        None,
+    );
+    // String equality compares content, not table ids, so it needs a length
+    // check plus a memcmp. Factored into a function rather than emitted inline
+    // because every `==`, `in`, `.count`, `.index`, and dict key probe needs it,
+    // and the sequence scans call it from inside a loop.
+    let string_eq_fn = module.add_function(
+        "pyib_string_eq",
+        context
+            .bool_type()
+            .fn_type(&[f64_type.into(), f64_type.into()], false),
+        None,
+    );
+    string_eq_fn.set_linkage(Linkage::Internal);
+    // Three-way lexicographic ordering, for `<`/`<=`/`>`/`>=` on strings.
+    let string_cmp_fn = module.add_function(
+        "pyib_string_cmp",
+        i32_type.fn_type(&[f64_type.into(), f64_type.into()], false),
+        None,
+    );
+    string_cmp_fn.set_linkage(Linkage::Internal);
     // Declared up front so its own body (emitted later) can call itself for
     // nested container elements.
     let print_value_fn = module.add_function(
@@ -171,6 +195,7 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     // need for booleans and None.
     let true_string_id = intern_string(&mut string_ids, &mut string_values, "True");
     let false_string_id = intern_string(&mut string_ids, &mut string_values, "False");
+    let none_string_id = intern_string(&mut string_ids, &mut string_values, "None");
     let num_string_constants = string_values.len();
 
     let function_names: HashSet<String> = units
@@ -236,7 +261,10 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         exit_fn,
         snprintf_fn,
         memcpy_fn,
+        memcmp_fn,
         print_value_fn,
+        string_eq_fn,
+        string_cmp_fn,
         string_ptrs_ptr,
         string_lengths_ptr,
         next_string_id_ptr,
@@ -244,6 +272,7 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         num_string_constants,
         true_string_id,
         false_string_id,
+        none_string_id,
         functions,
         function_names,
         function_return_tags,
@@ -257,6 +286,8 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     };
 
     emit_print_value_function(&mut state)?;
+    emit_string_eq_function(&mut state)?;
+    emit_string_cmp_function(&mut state)?;
 
     for unit in units {
         let spec = unit_specializations

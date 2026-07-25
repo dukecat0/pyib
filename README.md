@@ -26,8 +26,18 @@ Current native value support is focused on integer arithmetic and single-argumen
 Strings are heap-backed (`src/compiler/heap_strings.rs`): every value is an id
 into module-global tables, with compile-time constants preloaded and runtime
 values (`str(n)`, concatenation, computed f-strings) allocated on the heap.
-Numbers render with `%.15g`; f-string format specs, multi-argument formatting,
-and content-based string comparison are not yet supported.
+Comparison is content-based: ids are not canonical (the same text can be both
+interned and rebuilt at runtime), so `==`/`!=` go through `pyib_string_eq`
+(length check plus `memcmp`) and `<`/`<=`/`>`/`>=` through `pyib_string_cmp`
+(lexicographic, ASCII-only). `in`, `.count()`, `.index()`, `.sort()`, `min()`,
+`max()`, and dict key lookup all share that equality and ordering.
+Numbers render with `%.15g`; f-string format specs and multi-argument
+formatting are not yet supported.
+
+`None` is its own tag (`TAG_NONE`), so it prints as `None`, is falsy, converts
+to `"None"` via `str()`, and is unequal to `0` and `False`. A function whose
+returns are *all* `None` infers that tag correctly; a function returning `None`
+on one path and another type on another does not (see below).
 
 `try`/`except` is lowered from CPython 3.12's exception table. Bare, typed, and
 tuple `except` clauses, `except ... as e`, `else`, `finally`, `raise`, bare
@@ -37,7 +47,9 @@ carry no message or traceback; `ZeroDivisionError` is currently the only builtin
 operation wired to raise (and only inside programs that use exception
 constructs). See `src/compiler/exceptions.rs`.
 
-For broader compatibility, unsupported scripts (for example ones with imports like `import os`) are compiled into a launcher binary that executes the original script with `py/python/python3` at runtime.
+Unsupported scripts (for example ones with imports like `import os`) are
+rejected with an error naming the construct; there is no launcher fallback, so
+`tests/run_compare.py` only ever compares genuinely native output.
 
 ## Build
 

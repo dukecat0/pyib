@@ -72,8 +72,46 @@ iteration, printing).
   `tests/strings_format.py`. Limitations: strings are immutable and never freed
   (leaked at exit); numbers render with `%.15g` (matching `print`, not always
   CPython's `repr`); f-string format specs (`{x:.2f}`) and `!r`/`!s` conversions
-  are ignored; multi-argument/tuple `%`/`.format` and content-based string `==`
-  are still unsupported; and length is counted in bytes (ASCII-correct only).
+  are ignored; multi-argument/tuple `%`/`.format` is still unsupported; and
+  length is counted in bytes (ASCII-correct only).
+- [x] **Content-based string comparison.** String ids are not canonical -- the
+  same text can be interned as a constant *and* rebuilt on the heap -- so
+  comparing payloads compared ids, and `("hel" + "lo") == "hello"` was false.
+  `==`/`!=` now route through `emit_runtime_equal` (`src/compiler/ops.rs`),
+  which calls the `pyib_string_eq` runtime helper (id fast path, then length
+  check, then `memcmp`). Ordering was wrong in the same way and worse, because
+  ids follow interning order: `"zebra" < "apple"` was true. `<`/`<=`/`>`/`>=`
+  now call `pyib_string_cmp` (`memcmp` over the shared prefix, shorter string
+  first on a tie). Both dispatch on the tag at runtime when it isn't known at
+  compile time, so `.sort()`, `min()`, `max()`, `in`, `.count()`, `.index()`,
+  and dict key lookup agree. `min`/`max` also had to start carrying the winning
+  element's *tag* -- they pushed `TAG_NUMBER`, so `min(names)` printed a table
+  id. Covered by `tests/string_equality.py`. Limitations: comparison is on raw
+  bytes, so it is ASCII-only; `'a' in 'abc'` (substring membership) is still
+  unimplemented; and comparing a string against a number does not raise
+  `TypeError`, it just reports unequal / falls back to a payload compare.
+- [x] **`None` as a distinct value (`TAG_NONE`).** `None` used to be the number
+  `0.0` with `TAG_NUMBER`, so it printed as `0` and `None == 0` was true. It now
+  has its own tag: it prints as `None` (top level and nested in containers),
+  `str(None)` and f-string interpolation give `"None"`, it is falsy, and it is
+  equal only to itself. `abstract_const_type` had to stop classifying it as a
+  number, or the specializer would unbox it and drop the tag. Interning `"None"`
+  also exposed a latent constant-folding bug: `collect_string_constants` scans
+  the constant pool, but a fold can produce text that appears nowhere in it
+  (`f"value={x}"` with `x is None`), and the string table is emitted before any
+  unit is compiled, so late interning is impossible. Folds now check that the
+  combination was already interned and otherwise build on the heap (see
+  `interned_fold_id`). Covered by `tests/none_values.py`. Limitation: a function
+  returning `None` on one path and another type on another still miscompiles --
+  see the return-tag item below.
+- [ ] **Return the tag from user functions.** Functions return a bare `f64` and
+  the caller takes the tag from *static* inference (`function_return_tags`,
+  used at `src/compiler/calls.rs`). `infer_unit_return_tag` collapses mixed
+  returns to `TAG_NUMBER`, so a `str | None` function -- the single most common
+  shape in real library code -- silently returns the raw payload: `def f(x):
+  return "yes" if x else None` prints `0` for both branches. Fix by returning
+  `{double, i32}` (or an out-parameter for the tag) instead of a bare double,
+  which also removes the need for `function_return_tags` at call sites.
 - [x] **`range(start, stop[, step])`.** `range` accepts exactly one argument
   today.
 - [ ] **Comprehensions.** List comps need `LIST_APPEND` (dict comps `MAP_ADD`);

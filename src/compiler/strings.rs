@@ -18,25 +18,26 @@ fn emit_build_string<'ctx>(
     }
     parts.reverse();
 
-    let all_const = parts.iter().all(|part| {
-        part.known_string_id
-            .or_else(|| const_string_id(state, part.runtime.value))
-            .is_some()
-    });
+    let const_ids = parts
+        .iter()
+        .map(|part| {
+            part.known_string_id
+                .or_else(|| const_string_id(state, part.runtime.value))
+        })
+        .collect::<Option<Vec<_>>>();
 
-    if all_const {
-        // Every part is a compile-time constant: fold to a single interned
-        // string constant, matching the pre-runtime-string behavior.
-        let mut result = parts[0];
-        for part in parts.into_iter().skip(1) {
-            let runtime = emit_string_concat(state, result, part)?;
-            result = StackValueInfo {
-                known_string_id: const_string_id(state, runtime.value),
-                runtime,
-                known_tag: runtime.tag.get_zero_extended_constant(),
-            };
+    if let Some(ids) = const_ids {
+        // Every part is a compile-time constant, so the result can be folded to
+        // a single constant -- but only if that exact combination was interned
+        // up front (see `interned_fold_id`). Otherwise fall through to the heap
+        // path, which needs no new compile-time constant.
+        let combined = ids
+            .iter()
+            .map(|id| state.string_values[*id].as_str())
+            .collect::<String>();
+        if let Some(id) = interned_fold_id(state, &combined) {
+            return push_string_id(state, unit, id);
         }
-        return push_value(state, unit, result.runtime);
     }
 
     // At least one part is only known at runtime: build the string on the heap.

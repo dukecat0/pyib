@@ -101,7 +101,7 @@ fn const_json_runtime_value<'ctx>(
         }),
         JsonValue::Null => Ok(RuntimeValue {
             value: state.f64_type.const_float(0.0),
-            tag: tag_const(state, TAG_NUMBER),
+            tag: tag_const(state, TAG_NONE),
         }),
         JsonValue::String(text) => {
             let id = *state.string_ids.get(text).ok_or_else(|| {
@@ -125,6 +125,7 @@ fn const_json_runtime_value<'ctx>(
 fn const_tag(instruction: &PyInstruction) -> u64 {
     match instruction.argval {
         JsonValue::Bool(_) => TAG_BOOL,
+        JsonValue::Null => TAG_NONE,
         JsonValue::String(ref value) if !value.starts_with("<code object ") => TAG_STRING,
         _ => TAG_NUMBER,
     }
@@ -387,11 +388,12 @@ fn infer_unit_return_tag(unit: &CodeUnit, function_return_tags: &HashMap<String,
                     Some(CallTarget::Print)
                     | Some(CallTarget::Len)
                     | Some(CallTarget::Sum)
-                    | Some(CallTarget::Min)
-                    | Some(CallTarget::Max)
                     | Some(CallTarget::Abs)
                     | Some(CallTarget::Int)
                     | Some(CallTarget::Float) => Some(TAG_NUMBER),
+                    // min/max return an *element*, so the result tag is
+                    // whatever the sequence holds, not necessarily a number.
+                    Some(CallTarget::Min) | Some(CallTarget::Max) => None,
                     Some(CallTarget::Range) => Some(TAG_RANGE),
                     Some(CallTarget::List) | Some(CallTarget::Reversed) => Some(TAG_LIST),
                     Some(CallTarget::Tuple) => Some(TAG_TUPLE),

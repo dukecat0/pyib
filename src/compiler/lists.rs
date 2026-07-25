@@ -921,10 +921,10 @@ fn emit_list_sort<'ctx>(
             state.builder.position_at_end(compare_bb);
             let lhs = emit_list_load_index(state, unit, list, j)?;
             let rhs = emit_list_load_index(state, unit, list, next)?;
-            let swap = state
-                .builder
-                .build_float_compare(FloatPredicate::OGT, lhs.value, rhs.value, "list_sort_swap")
-                .map_err(builder_error)?;
+            // Element tags are only known at runtime, so route through the
+            // dynamic ordering: string elements have to be ordered by content,
+            // not by their table id.
+            let swap = emit_dynamic_ordering(state, ">", FloatPredicate::OGT, lhs, rhs)?;
             let swap_bb = state.context.append_basic_block(function, "list_sort_swap");
             state
                 .builder

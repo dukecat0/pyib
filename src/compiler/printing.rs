@@ -157,6 +157,7 @@ fn emit_print_dispatch<'ctx>(
     let bool_bb = state.context.append_basic_block(function, "print_bool");
     let string_bb = state.context.append_basic_block(function, "print_string");
     let number_bb = state.context.append_basic_block(function, "print_number");
+    let none_bb = state.context.append_basic_block(function, "print_none");
     // Lists and tuples share the list id tables, and dicts the dict tables. When
     // the program never builds them the tables are dummy globals, so route those
     // tags at number (they can never occur) rather than emitting loads of a dummy.
@@ -189,6 +190,7 @@ fn emit_print_dispatch<'ctx>(
 
     state.builder.position_at_end(dispatch_non_bool);
     for (tag, target, label) in [
+        (TAG_NONE, Some(none_bb), "none"),
         (TAG_LIST, list_bb, "list"),
         (TAG_TUPLE, tuple_bb, "tuple"),
         (TAG_DICT, dict_bb, "dict"),
@@ -273,6 +275,24 @@ fn emit_print_dispatch<'ctx>(
             state.printf_fn,
             &[false_text.as_pointer_value().into()],
             "print_false_call",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(none_bb);
+    let none_text = state
+        .builder
+        .build_global_string_ptr("None", "none_text")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_call(
+            state.printf_fn,
+            &[none_text.as_pointer_value().into()],
+            "print_none_call",
         )
         .map_err(builder_error)?;
     state
@@ -674,28 +694,36 @@ fn emit_print_string_value<'ctx>(
     Ok(())
 }
 
-fn emit_string_concat<'ctx>(
-    state: &CompilerState<'ctx>,
-    lhs: StackValueInfo<'ctx>,
-    rhs: StackValueInfo<'ctx>,
-) -> Result<RuntimeValue<'ctx>, String> {
-    let Some(lhs_id) = lhs
+/// Id of the interned constant for an already-computed fold result, or `None`
+/// when that exact string was never collected into the table.
+///
+/// `collect_string_constants` scans the constant pool before any unit is
+/// compiled, and `emit_string_table_init` freezes the table at that size, so a
+/// fold is only legal for combinations it already reserved. It cannot see every
+/// string a fold can produce -- a `None` substitution, for instance, renders via
+/// the reserved "None" constant and yields a combination that appears nowhere in
+/// the pool. Callers must fall back to building the string on the heap.
+fn interned_fold_id(state: &CompilerState<'_>, combined: &str) -> Option<usize> {
+    state.string_ids.get(combined).copied()
+}
+
+/// The constant string a `lhs + rhs` fold would produce, when both sides are
+/// compile-time constants.
+fn const_concat_text(
+    state: &CompilerState<'_>,
+    lhs: StackValueInfo<'_>,
+    rhs: StackValueInfo<'_>,
+) -> Option<String> {
+    let lhs_id = lhs
         .known_string_id
-        .or_else(|| const_string_id(state, lhs.runtime.value))
-    else {
-        return Err("left string operand must be a known string constant".to_owned());
-    };
-    let Some(rhs_id) = rhs
+        .or_else(|| const_string_id(state, lhs.runtime.value))?;
+    let rhs_id = rhs
         .known_string_id
-        .or_else(|| const_string_id(state, rhs.runtime.value))
-    else {
-        return Err("right string operand must be a known string constant".to_owned());
-    };
-    let combined = format!(
+        .or_else(|| const_string_id(state, rhs.runtime.value))?;
+    Some(format!(
         "{}{}",
         state.string_values[lhs_id], state.string_values[rhs_id]
-    );
-    runtime_string_value(state, string_id(state, &combined)?)
+    ))
 }
 
 fn emit_percent_string_format<'ctx>(

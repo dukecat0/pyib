@@ -73,18 +73,14 @@ fn emit_binary_op<'ctx>(
     if matches!(symbol, "+" | "+=")
         && (known_or_const_tag(lhs, TAG_STRING) || known_or_const_tag(rhs, TAG_STRING))
     {
-        let lhs_const = lhs
-            .known_string_id
-            .or_else(|| const_string_id(state, lhs.runtime.value));
-        let rhs_const = rhs
-            .known_string_id
-            .or_else(|| const_string_id(state, rhs.runtime.value));
-        // Fold when both operands are compile-time constants; otherwise build
-        // the concatenation on the heap.
-        let value = if lhs_const.is_some() && rhs_const.is_some() {
-            emit_string_concat(state, lhs, rhs)?
-        } else {
-            emit_runtime_concat(state, lhs.runtime, rhs.runtime)?
+        // Fold when both operands are compile-time constants *and* the folded
+        // result is already interned; otherwise build the concatenation on the
+        // heap (see `interned_fold_id`).
+        let folded = const_concat_text(state, lhs, rhs)
+            .and_then(|combined| interned_fold_id(state, &combined));
+        let value = match folded {
+            Some(id) => runtime_string_value(state, id)?,
+            None => emit_runtime_concat(state, lhs.runtime, rhs.runtime)?,
         };
         return push_value(state, unit, value);
     }
@@ -158,26 +154,200 @@ fn emit_compare_op<'ctx>(
     unit: &mut UnitState<'ctx>,
     symbol: &str,
 ) -> Result<(), String> {
-    let rhs = pop_value(state, unit)?;
-    let lhs = pop_value(state, unit)?;
+    let rhs_info = pop_value_info(state, unit)?;
+    let lhs_info = pop_value_info(state, unit)?;
+    let rhs = rhs_info.runtime;
+    let lhs = lhs_info.runtime;
+
+    // `==`/`!=` go through the shared tag-aware path so strings compare by
+    // content and mismatched tags (`None == 0`) are unequal.
+    if matches!(symbol, "==" | "!=") {
+        let equal = emit_runtime_equal(state, lhs, rhs)?;
+        let bit = if symbol == "!=" {
+            state
+                .builder
+                .build_not(equal, "cmp_ne")
+                .map_err(builder_error)?
+        } else {
+            equal
+        };
+        let out = state
+            .builder
+            .build_unsigned_int_to_float(bit, state.f64_type, "cmp_f64")
+            .map_err(builder_error)?;
+        return push_bool(state, unit, out);
+    }
+
     let pred = match symbol {
         "<" => FloatPredicate::OLT,
         "<=" => FloatPredicate::OLE,
         ">" => FloatPredicate::OGT,
         ">=" => FloatPredicate::OGE,
-        "==" => FloatPredicate::OEQ,
-        "!=" => FloatPredicate::ONE,
         _ => return Err(format!("compare operator '{symbol}' is not supported")),
     };
-    let cmp = state
-        .builder
-        .build_float_compare(pred, lhs.value, rhs.value, "cmp")
-        .map_err(builder_error)?;
+
+    // Ordering two strings compares text, not table ids. Ids follow interning
+    // order, which has nothing to do with sort order, so a payload compare
+    // silently produces the wrong answer (`"zebra" < "apple"` would be true
+    // whenever "zebra" happens to be interned first).
+    let known = |info: StackValueInfo<'ctx>| {
+        info.known_tag
+            .or_else(|| info.runtime.tag.get_zero_extended_constant())
+    };
+    let cmp = match (known(lhs_info), known(rhs_info)) {
+        (Some(TAG_STRING), Some(TAG_STRING)) => {
+            return emit_string_ordering(state, unit, symbol, lhs, rhs);
+        }
+        // Neither side can be a string: the payload compare is exact.
+        (Some(left), Some(right)) if left != TAG_STRING && right != TAG_STRING => state
+            .builder
+            .build_float_compare(pred, lhs.value, rhs.value, "cmp")
+            .map_err(builder_error)?,
+        // A tag is only known at runtime, so decide there.
+        _ => emit_dynamic_ordering(state, symbol, pred, lhs, rhs)?,
+    };
     let out = state
         .builder
         .build_unsigned_int_to_float(cmp, state.f64_type, "cmp_f64")
         .map_err(builder_error)?;
     push_bool(state, unit, out)
+}
+
+fn string_order_predicate(symbol: &str) -> inkwell::IntPredicate {
+    match symbol {
+        "<" => inkwell::IntPredicate::SLT,
+        "<=" => inkwell::IntPredicate::SLE,
+        ">" => inkwell::IntPredicate::SGT,
+        _ => inkwell::IntPredicate::SGE,
+    }
+}
+
+/// `i1` for `lhs <op> rhs` where both are known to be strings.
+fn emit_string_order_bit<'ctx>(
+    state: &CompilerState<'ctx>,
+    symbol: &str,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let ordering = state
+        .builder
+        .build_call(
+            state.string_cmp_fn,
+            &[lhs.value.into(), rhs.value.into()],
+            "string_cmp",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_string_cmp returned void".to_owned())?
+        .into_int_value();
+    state
+        .builder
+        .build_int_compare(
+            string_order_predicate(symbol),
+            ordering,
+            state.i32_type.const_zero(),
+            "string_order",
+        )
+        .map_err(builder_error)
+}
+
+fn emit_string_ordering<'ctx>(
+    state: &CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    symbol: &str,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let bit = emit_string_order_bit(state, symbol, lhs, rhs)?;
+    let out = state
+        .builder
+        .build_unsigned_int_to_float(bit, state.f64_type, "string_order_f64")
+        .map_err(builder_error)?;
+    push_bool(state, unit, out)
+}
+
+/// Ordering when at least one tag is only known at runtime: take the string
+/// path when both turn out to be strings, otherwise compare payloads.
+fn emit_dynamic_ordering<'ctx>(
+    state: &CompilerState<'ctx>,
+    symbol: &str,
+    pred: FloatPredicate,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while ordering values".to_owned())?;
+    let result_ptr = state
+        .builder
+        .build_alloca(state.context.bool_type(), "order_result")
+        .map_err(builder_error)?;
+    let string_bb = state.context.append_basic_block(function, "order_string");
+    let payload_bb = state.context.append_basic_block(function, "order_payload");
+    let after_bb = state.context.append_basic_block(function, "order_after");
+
+    let string_tag = tag_const(state, TAG_STRING);
+    let lhs_is_string = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            lhs.tag,
+            string_tag,
+            "order_lhs_is_string",
+        )
+        .map_err(builder_error)?;
+    let rhs_is_string = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            rhs.tag,
+            string_tag,
+            "order_rhs_is_string",
+        )
+        .map_err(builder_error)?;
+    let both = state
+        .builder
+        .build_and(lhs_is_string, rhs_is_string, "order_both_strings")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(both, string_bb, payload_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(string_bb);
+    let string_bit = emit_string_order_bit(state, symbol, lhs, rhs)?;
+    state
+        .builder
+        .build_store(result_ptr, string_bit)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(payload_bb);
+    let payload_bit = state
+        .builder
+        .build_float_compare(pred, lhs.value, rhs.value, "order_payload_cmp")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(result_ptr, payload_bit)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(after_bb);
+    Ok(state
+        .builder
+        .build_load(state.context.bool_type(), result_ptr, "order_result_load")
+        .map_err(builder_error)?
+        .into_int_value())
 }
 
 fn emit_contains_op<'ctx>(
@@ -370,23 +540,193 @@ fn emit_contains_dynamic<'ctx>(
         .map_err(builder_error)
 }
 
+/// Numbers and bools compare across tags (`True == 1` is true in Python), so
+/// they are folded into one class before tags are compared.
+fn emit_is_numeric_tag<'ctx>(
+    state: &CompilerState<'ctx>,
+    tag: IntValue<'ctx>,
+    name: &str,
+) -> Result<IntValue<'ctx>, String> {
+    let is_number = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            tag,
+            tag_const(state, TAG_NUMBER),
+            &format!("{name}_is_number"),
+        )
+        .map_err(builder_error)?;
+    let is_bool = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            tag,
+            tag_const(state, TAG_BOOL),
+            &format!("{name}_is_bool"),
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_or(is_number, is_bool, &format!("{name}_is_numeric"))
+        .map_err(builder_error)
+}
+
+/// Value equality with Python's tag rules. Shared by `==`/`!=`, `in`,
+/// `.count()`, `.index()`, and dict key lookup so they all agree.
+///
+/// * numbers and bools compare by value, across tags
+/// * strings compare by *content* (ids are not canonical -- see `pyib_string_eq`)
+/// * everything else requires matching tags, then compares the payload, which
+///   for containers is an id and therefore means identity, not deep equality
+/// * mismatched tags are unequal, so `None == 0` is false even though `None`
+///   carries a payload of 0.0
 fn emit_runtime_equal<'ctx>(
     state: &mut CompilerState<'ctx>,
     lhs: RuntimeValue<'ctx>,
     rhs: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let tag_eq = state
+    let lhs_tag = lhs.tag.get_zero_extended_constant();
+    let rhs_tag = rhs.tag.get_zero_extended_constant();
+    let value_eq = || {
+        state
+            .builder
+            .build_float_compare(FloatPredicate::OEQ, lhs.value, rhs.value, "value_eq")
+            .map_err(builder_error)
+    };
+
+    // Both tags known at compile time: pick the one rule that applies.
+    if let (Some(left), Some(right)) = (lhs_tag, rhs_tag) {
+        let numeric = |tag| tag == TAG_NUMBER || tag == TAG_BOOL;
+        if numeric(left) && numeric(right) {
+            return value_eq();
+        }
+        if left != right {
+            return Ok(state.context.bool_type().const_zero());
+        }
+        if left == TAG_STRING {
+            return emit_string_eq_call(state, lhs.value, rhs.value);
+        }
+        return value_eq();
+    }
+
+    // At least one tag is only known at runtime: dispatch.
+    let function = state
         .builder
-        .build_int_compare(inkwell::IntPredicate::EQ, lhs.tag, rhs.tag, "value_tag_eq")
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while comparing values".to_owned())?;
+    let result_ptr = state
+        .builder
+        .build_alloca(state.context.bool_type(), "eq_result")
         .map_err(builder_error)?;
-    let value_eq = state
+    let numeric_bb = state.context.append_basic_block(function, "eq_numeric");
+    let tagged_bb = state.context.append_basic_block(function, "eq_same_tag");
+    let string_bb = state.context.append_basic_block(function, "eq_string");
+    let payload_bb = state.context.append_basic_block(function, "eq_payload");
+    let false_bb = state.context.append_basic_block(function, "eq_false");
+    let after_bb = state.context.append_basic_block(function, "eq_after");
+
+    let lhs_numeric = emit_is_numeric_tag(state, lhs.tag, "eq_lhs")?;
+    let rhs_numeric = emit_is_numeric_tag(state, rhs.tag, "eq_rhs")?;
+    let both_numeric = state
         .builder
-        .build_float_compare(FloatPredicate::OEQ, lhs.value, rhs.value, "value_eq")
+        .build_and(lhs_numeric, rhs_numeric, "eq_both_numeric")
         .map_err(builder_error)?;
     state
         .builder
-        .build_and(tag_eq, value_eq, "runtime_eq")
-        .map_err(builder_error)
+        .build_conditional_branch(both_numeric, numeric_bb, tagged_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(numeric_bb);
+    let numeric_eq = value_eq()?;
+    state
+        .builder
+        .build_store(result_ptr, numeric_eq)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(tagged_bb);
+    let tag_eq = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::EQ, lhs.tag, rhs.tag, "eq_tag_eq")
+        .map_err(builder_error)?;
+    let tag_match_bb = state.context.append_basic_block(function, "eq_tag_match");
+    state
+        .builder
+        .build_conditional_branch(tag_eq, tag_match_bb, false_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(tag_match_bb);
+    let is_string = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            lhs.tag,
+            tag_const(state, TAG_STRING),
+            "eq_is_string",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_string, string_bb, payload_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(string_bb);
+    let content_eq = emit_string_eq_call(state, lhs.value, rhs.value)?;
+    state
+        .builder
+        .build_store(result_ptr, content_eq)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(payload_bb);
+    let payload_eq = value_eq()?;
+    state
+        .builder
+        .build_store(result_ptr, payload_eq)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(false_bb);
+    state
+        .builder
+        .build_store(result_ptr, state.context.bool_type().const_zero())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(after_bb);
+    Ok(state
+        .builder
+        .build_load(state.context.bool_type(), result_ptr, "eq_result_load")
+        .map_err(builder_error)?
+        .into_int_value())
+}
+
+fn emit_string_eq_call<'ctx>(
+    state: &CompilerState<'ctx>,
+    lhs: FloatValue<'ctx>,
+    rhs: FloatValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    Ok(state
+        .builder
+        .build_call(state.string_eq_fn, &[lhs.into(), rhs.into()], "string_eq")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_string_eq returned void".to_owned())?
+        .into_int_value())
 }
 
 fn emit_counted_loop<'ctx, F>(

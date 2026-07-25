@@ -149,6 +149,9 @@ fn abstract_const_type(instruction: &PyInstruction) -> AbstractType {
         JsonValue::String(value) if !value.starts_with("<code object ") => AbstractType::String,
         JsonValue::Bool(_) => AbstractType::Bool,
         JsonValue::Array(_) => AbstractType::Tuple,
+        // `None` must not be unboxed as a number: its payload is 0.0 but the
+        // TAG_NONE tag is what makes it print as `None`, and unboxing drops it.
+        JsonValue::Null => AbstractType::Top,
         _ => AbstractType::Number,
     }
 }
@@ -434,12 +437,13 @@ fn transfer_instruction(
                 Some(AbstractCallTarget::Print)
                 | Some(AbstractCallTarget::Len)
                 | Some(AbstractCallTarget::Sum)
-                | Some(AbstractCallTarget::Min)
-                | Some(AbstractCallTarget::Max)
                 | Some(AbstractCallTarget::Abs)
                 | Some(AbstractCallTarget::Int)
                 | Some(AbstractCallTarget::Float)
                 | Some(AbstractCallTarget::Exit) => AbstractType::Number,
+                // min/max return an element of the sequence, which may be a
+                // string; unboxing the result as a number would drop its tag.
+                Some(AbstractCallTarget::Min) | Some(AbstractCallTarget::Max) => AbstractType::Top,
                 None => AbstractType::Top,
             };
             state.stack.push(result);
