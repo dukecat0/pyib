@@ -33,6 +33,9 @@ fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
                         // `split` builds a list; `join` consumes one;
                         // `os.path.normpath` splits into components.
                         "split" | "join" | "normpath" => uses_list = true,
+                        // `os.environ` is materialised as a dict, which
+                        // `getenv` and `expanduser` read too.
+                        "environ" | "getenv" | "expanduser" => uses_dict = true,
                         _ => {}
                     }
                 }
@@ -66,6 +69,16 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         .cloned()
         .collect();
     let classes = collect_classes(units);
+    let uses_environ = units.iter().any(|unit| {
+        unit.instructions.iter().any(|instr| {
+            matches!(instr.opname.as_str(), "LOAD_ATTR" | "LOAD_METHOD")
+                && matches!(
+                    instr.argrepr.rsplit(' ').next().unwrap_or("").trim(),
+                    // All three read the dict, so all three need it built.
+                    "environ" | "getenv" | "expanduser"
+                )
+        })
+    });
     let (uses_list, mut uses_dict) = scan_list_dict_usage(units);
     // Instance attributes are stored in a dict, so any class forces the dict
     // tables on even if the program never writes a dict literal.
@@ -201,6 +214,19 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         i32_type.fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into()], false),
         None,
     );
+    let strlen_fn = module.add_function(
+        "strlen",
+        i32_type.fn_type(&[ptr_type.into()], false),
+        None,
+    );
+    // libc's `char **environ`, the process environment. External, so it links
+    // against the real one rather than getting an internal copy.
+    let environ_ptr = module
+        .add_global(ptr_type, None, "environ")
+        .as_pointer_value();
+    // Dict id of `os.environ`, filled in by `emit_environ_init` before any
+    // module body runs.
+    let env_dict_ptr = internal_global!(&module, i32_type, "pyib_env_dict");
     // String equality compares content, not table ids, so it needs a length
     // check plus a memcmp. Factored into a function rather than emitted inline
     // because every `==`, `in`, `.count`, `.index`, and dict key probe needs it,
@@ -367,6 +393,9 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         snprintf_fn,
         memcpy_fn,
         memcmp_fn,
+        strlen_fn,
+        environ_ptr,
+        env_dict_ptr,
         print_value_fn,
         string_eq_fn,
         string_cmp_fn,
@@ -426,6 +455,9 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     let entry = state.context.append_basic_block(main_fn, "entry");
     state.builder.position_at_end(entry);
     emit_string_table_init(&mut state)?;
+    if uses_environ {
+        emit_environ_init(&mut state)?;
+    }
     // Run every module body, imports before the module that imports them, so a
     // name is initialised before any importer can read it.
     for body in &module_bodies {

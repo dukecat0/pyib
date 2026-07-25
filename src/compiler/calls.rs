@@ -447,6 +447,9 @@ fn emit_call<'ctx>(
         Some(CallTarget::StringMethod(name)) => {
             emit_string_method(state, unit, instruction, &name, args)
         }
+        Some(CallTarget::DictMethod(name)) => {
+            emit_dict_method(state, unit, instruction, &name, args)
+        }
         Some(CallTarget::Class(name)) => {
             emit_instantiate(state, unit, instruction, &name, &args, kw_names.as_deref())
         }
@@ -1209,6 +1212,42 @@ fn emit_len_value<'ctx>(
                 .build_alloca(state.i32_type, "len_result")
                 .map_err(builder_error)?;
 
+            // A string's length lives in the string table, not in the list or
+            // dict tables. Without this branch `len(x)` on a value whose tag is
+            // only known at runtime -- an environment lookup, or a function
+            // returning a string on some paths -- took the list path and
+            // evaluated to 0.
+            let string_bb = state.context.append_basic_block(function, "len_string_dyn");
+            let non_string_bb = state
+                .context
+                .append_basic_block(function, "len_non_string");
+            let is_string = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    value.runtime.tag,
+                    tag_const(state, TAG_STRING),
+                    "len_is_string",
+                )
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_conditional_branch(is_string, string_bb, non_string_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(string_bb);
+            let dyn_id = float_to_i32(state, value.runtime.value, "len_dyn_string_id")?;
+            let dyn_len = emit_string_len(state, dyn_id)?;
+            state
+                .builder
+                .build_store(len_ptr, dyn_len)
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(non_string_bb);
             if state.uses_dict && state.uses_list {
                 let dict_bb = state.context.append_basic_block(function, "len_dict");
                 let list_bb = state.context.append_basic_block(function, "len_list");
@@ -1268,7 +1307,16 @@ fn emit_len_value<'ctx>(
                     .build_unconditional_branch(after_bb)
                     .map_err(builder_error)?;
             } else {
-                return Err("len requires list or dict support for dynamic values".to_owned());
+                // Only strings are possible here, and the string branch above
+                // already handled them; this path is unreachable at runtime.
+                state
+                    .builder
+                    .build_store(len_ptr, state.i32_type.const_zero())
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_unconditional_branch(after_bb)
+                    .map_err(builder_error)?;
             }
 
             state.builder.position_at_end(after_bb);
@@ -1487,6 +1535,12 @@ fn emit_load_attr<'ctx>(
             let receiver = pop_value(state, unit)?;
             unit.call_targets
                 .push(CallTarget::StringMethod(name.to_owned()));
+            return push_value(state, unit, receiver);
+        }
+        Some(TAG_DICT) if is_dict_method(&name) => {
+            let receiver = pop_value(state, unit)?;
+            unit.call_targets
+                .push(CallTarget::DictMethod(name.to_owned()));
             return push_value(state, unit, receiver);
         }
         Some(TAG_LIST) | Some(TAG_TUPLE) if is_list_method(&name) => {

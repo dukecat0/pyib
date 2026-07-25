@@ -31,3 +31,4 @@ include!("compiler/string_methods.rs");
 include!("compiler/objects.rs");
 include!("compiler/builtins.rs");
 include!("compiler/path_builtins.rs");
+include!("compiler/env_builtins.rs");

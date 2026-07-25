@@ -11,6 +11,17 @@ fn emit_get_iter<'ctx>(
     let is_known_range = unit.range_for_iters.contains(&for_iter_offset)
         || known_or_const_tag(iterable, TAG_RANGE);
 
+    // Iterating anything that is not a range goes through the *list* tables
+    // below, so a dict would be read at its own id in the wrong table and yield
+    // nothing at all. Refuse rather than silently loop zero times; see the dict
+    // improvements item in TODO.md.
+    if known_or_const_tag(iterable, TAG_DICT) {
+        return Err(error_at(
+            instruction,
+            "iterating a dict is not supported (use its keys explicitly)",
+        ));
+    }
+
     let current_ptr = state
         .builder
         .build_alloca(state.f64_type, &format!("iter{for_iter_offset}_current"))

@@ -447,6 +447,11 @@ fn infer_unit_return_tag(
                     Some(CallTarget::ModuleRef(_)) => None,
                     // Every `os.path` function returns a string.
                     Some(CallTarget::Builtin(_)) => Some(TAG_STRING),
+                    // `.get()` may return the default, of any type.
+                    Some(CallTarget::DictMethod(_)) => {
+                        let _ = stack.pop();
+                        None
+                    }
                     Some(CallTarget::StringMethod(name)) => {
                         // Pops the receiver the LOAD_ATTR pushed back.
                         let _ = stack.pop();

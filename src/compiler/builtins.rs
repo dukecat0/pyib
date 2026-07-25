@@ -68,6 +68,8 @@ fn builtin_string_constants() -> &'static [(&'static str, &'static str, &'static
 /// separators, `\\?\` prefixes -- that pretending one implementation serves both
 /// would produce quietly wrong paths, so a Windows build rejects these instead.
 static BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
+    ("os", "getenv"),
+    ("os.path", "expanduser"),
     ("os.path", "join"),
     ("os.path", "basename"),
     ("os.path", "dirname"),
@@ -114,14 +116,22 @@ fn builtin_string_constant(module: &str, member: &str) -> Option<&'static str> {
         .map(|(_, _, value)| *value)
 }
 
-/// Every builtin constant's text, so the string table can reserve ids for them
-/// before any unit is compiled (it is frozen at that point -- see
-/// `interned_fold_id`).
+/// Every string the builtins need interned before any unit is compiled, since
+/// the table is frozen at that point (see `interned_fold_id`).
+///
+/// Two kinds: the constants a program can name, and the literals the builtin
+/// *implementations* construct internally. The latter are easy to forget --
+/// `normpath` builds `"//"`, which only worked while a test happened to contain
+/// that literal itself.
 fn builtin_constant_texts() -> Vec<&'static str> {
-    builtin_string_constants()
+    let mut texts: Vec<&'static str> = builtin_string_constants()
         .iter()
         .map(|(_, _, value)| *value)
-        .collect()
+        .collect();
+    texts.extend_from_slice(&["", "/", "//", ".", "..", "HOME"]);
+    texts.sort_unstable();
+    texts.dedup();
+    texts
 }
 
 /// Bind `module.member`: a nested module, a constant, or a callable.
@@ -146,6 +156,10 @@ fn emit_builtin_member<'ctx>(
     if let Some(text) = builtin_string_constant(module, member) {
         let id = string_id(state, text)?;
         return push_string_id(state, unit, id);
+    }
+    if module == "os" && member == "environ" {
+        let value = emit_environ_value(state)?;
+        return push_value(state, unit, value);
     }
     if is_builtin_function(module, member) {
         unit.call_targets

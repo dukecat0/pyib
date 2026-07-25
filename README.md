@@ -59,10 +59,16 @@ compiled, and importing one says so by name.
 A small set of standard-library members is provided natively
 (`src/compiler/builtins.rs`): `os.sep`, `os.altsep`, `os.pathsep`, `os.linesep`,
 `os.curdir`, `os.pardir`, `os.extsep`, `os.devnull`, `os.name`, and
-`sys.platform`, plus the `os.path` functions `join`, `basename`, `dirname`, and
-`normpath` (POSIX semantics; a Windows target rejects them rather than
-approximating). All are reachable as `os.sep` / `os.path.join` or via
-`from os import sep` / `from os.path import join`. Anything else in those modules is a named error rather
+`sys.platform`; the `os.path` functions `join`, `basename`, `dirname`,
+`normpath`, and `expanduser` (POSIX semantics; a Windows target rejects them
+rather than approximating); and `os.environ` with `os.getenv`. All are reachable
+as `os.sep` / `os.path.join` or via `from os import sep` /
+`from os.path import join`.
+
+`os.environ` is a real dict, built from the process environment at startup, so
+`[]`, `in`, `.get()`, `len()`, and assignment all work on it. `os.getenv` and
+`expanduser` read that same mapping, so assigning to `os.environ` is visible to
+both — as it is in CPython, where the assignment calls `setenv`. Anything else in those modules is a named error rather
 than a fabricated value — `sys.prefix` and `sys.path` in particular describe a
 Python installation the compiled binary does not have. The values are those of
 the machine pyib was built for, which is also the machine it targets.

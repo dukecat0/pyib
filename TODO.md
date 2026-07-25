@@ -156,9 +156,10 @@ iteration, printing).
   dispatch (dict vs. list/tuple) mirroring `emit_binary_subscr` when it isn't.
   Covered by `tests/in_operator.py`. Limitation: substring membership
   (`'a' in 'abc'`) is not implemented.
-- [ ] **Dict improvements.** Iteration (`for k in d`),
-  `.keys()`/`.values()`/`.items()`/`.get()`, and replacing the linear-scan
-  lookup with hashing once dicts grow.
+- [ ] **Dict improvements.** Iteration (`for k in d`, currently rejected rather
+  than silently looping zero times), `.keys()`/`.values()`/`.items()`, and
+  replacing the linear-scan lookup with hashing once dicts grow. `.get()` is
+  done (`emit_dict_method`), added for `os.environ.get`.
 - [ ] **More list methods.** `insert`, `remove`, `clear`, `extend`,
   `pop(index)`.
 - [x] **`is` / `is not`.** `IS_OP`, `POP_JUMP_IF_NONE`, and
@@ -353,11 +354,33 @@ iteration, printing).
 
   `expanduser` is deliberately left to stage 3: it reads `HOME`, so it belongs
   with environment access rather than with the pure string functions.
-- [ ] **Stdlib stage 3: `os.environ`, `os.getenv`, `os.path.expanduser`,
-  `os.makedirs`.** Build
-  `os.environ` as a real pyib dict populated at startup from libc's `environ`,
-  so `[]`, `.get`, `in`, and iteration all come from the existing dict
-  machinery rather than a new mapping protocol.
+- [x] **Stdlib stage 3: `os.environ`, `os.getenv`, `os.path.expanduser`.**
+  `src/compiler/env_builtins.rs`. `os.environ` is a real pyib dict, built in
+  `main` from libc's `environ` before any module body runs, so `[]`, `in`,
+  `.get`, `len`, and assignment all come from the dict machinery already in
+  place. `dict.get(key[, default])` was added for it. Covered by
+  `tests/os_environ.py`.
+
+  `os.getenv` and `expanduser` read that dict rather than calling libc `getenv`.
+  That matters: assigning `os.environ["X"]` calls `setenv` in CPython, so a
+  later `getenv` sees it. Reading libc directly would have made the two disagree
+  with nothing to indicate it -- the write would land in pyib's copy and the read
+  would miss it.
+
+  `expanduser` handles `~` and `~/...` via `HOME`. CPython falls back to the
+  password database when `HOME` is unset and resolves `~user` through it too;
+  reading `struct passwd` means depending on its layout, so rather than guess a
+  wrong home directory those two cases exit non-zero.
+
+  `os.makedirs` was dropped from this stage: platformdirs uses
+  `Path.mkdir(parents=True)` instead, and filesystem side effects are awkward to
+  test deterministically. It belongs with stage 4 if it is wanted at all.
+
+  Two pre-existing silent bugs surfaced. `len()` of a value whose tag was only
+  known at runtime took the list path and evaluated to 0, so `len(os.environ[k])`
+  was 0 -- it now checks for a string first. And iterating a dict read the *list*
+  tables at the dict's id, silently looping zero times; that is now rejected,
+  since implementing it belongs with the dict improvements item below.
 - [ ] **Stdlib stage 4: `pathlib.Path`.** A native class whose methods are
   backed by builtins; needs machinery for native methods on a native class,
   which nothing else currently requires.

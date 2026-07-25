@@ -106,6 +106,11 @@ struct CompilerState<'ctx> {
     snprintf_fn: FunctionValue<'ctx>,
     memcpy_fn: FunctionValue<'ctx>,
     memcmp_fn: FunctionValue<'ctx>,
+    strlen_fn: FunctionValue<'ctx>,
+    /// libc's `char **environ`.
+    environ_ptr: PointerValue<'ctx>,
+    /// Dict id backing `os.environ`.
+    env_dict_ptr: PointerValue<'ctx>,
     /// `(lhs_id, rhs_id) -> i1`: content equality for two heap string ids.
     string_eq_fn: FunctionValue<'ctx>,
     /// `(lhs_id, rhs_id) -> i32`: three-way lexicographic ordering, negative /
@@ -393,5 +398,6 @@ enum CallTarget {
     ModuleRef(String),
     /// A natively provided function, keyed `module.member` (`os.path.join`).
     Builtin(String),
+    DictMethod(String),
     UserFunction(String),
 }
