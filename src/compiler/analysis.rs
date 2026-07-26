@@ -427,6 +427,11 @@ pub(crate) fn infer_unit_return_tag(
                     // anything else traps, so TAG_OBJECT is the only tag that
                     // can reach the next instruction.
                     Some(CallTarget::Value) => Some(TAG_OBJECT),
+                    Some(CallTarget::ContextExit) => Some(TAG_BOOL),
+                    Some(CallTarget::FileMethod(name)) => match name.as_str() {
+                        "read" => Some(TAG_STRING),
+                        _ => Some(TAG_NONE),
+                    },
                     // `mkdir` returns None, `exists` a bool.
                     Some(CallTarget::PathMethod(name)) => match name.as_str() {
                         "exists" => Some(TAG_BOOL),
@@ -1718,6 +1723,8 @@ pub(crate) fn is_supported_opcode(opname: &str) -> bool {
             | "IMPORT_FROM"
             | "CALL"
             | "CALL_FUNCTION_EX"
+            | "BEFORE_WITH"
+            | "WITH_EXCEPT_START"
             | "CALL_INTRINSIC_1"
             | "CALL_FUNCTION"
             | "CALL_METHOD"

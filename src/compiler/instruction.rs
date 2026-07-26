@@ -194,6 +194,27 @@ pub(crate) fn emit_instruction<'ctx>(
             )
         }
         "CALL_FUNCTION_EX" => emit_call_function_ex(state, unit, instruction),
+        // `with cm as name:`. CPython pops the manager and pushes its bound
+        // `__exit__` followed by `__enter__()`'s result. pyib has no objects
+        // with those methods -- only builtin managers, and a file is its own
+        // `__enter__` -- so both slots get the manager itself, and the marker
+        // tells the eventual `CALL 3` that it is the exit call.
+        "BEFORE_WITH" => {
+            let manager = pop_value_info(state, unit)?;
+            if !matches!(manager.known_tag, Some(TAG_FILE)) {
+                return Err(error_at(
+                    instruction,
+                    "`with` is only supported for a file from Path.open(); user-defined \
+                     context managers need __enter__/__exit__, which pyib does not model",
+                ));
+            }
+            unit.call_targets.push(CallTarget::ContextExit);
+            push_value_info(state, unit, manager)?;
+            push_value_info(state, unit, manager)
+        }
+        // The exception path's `__exit__` call. Same answer as the normal one:
+        // nothing to release, and falsy so the exception is re-raised.
+        "WITH_EXCEPT_START" => push_bool(state, unit, state.f64_type.const_float(0.0)),
         "FORMAT_VALUE" => emit_format_value(state, unit, instruction),
         "BUILD_STRING" => emit_build_string(state, unit, instruction),
         "BUILD_LIST" => emit_build_sequence(state, unit, instruction, TAG_LIST),

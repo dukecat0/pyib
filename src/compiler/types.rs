@@ -28,6 +28,13 @@ pub(crate) const TAG_PATH: u64 = 12;
 /// named directly; this tag exists for the case where the class travels --
 /// returned from a function, stored in a variable, and only then called.
 pub(crate) const TAG_CLASS: u64 = 13;
+/// An open file. The payload is the string id of its *contents*, read in full
+/// by `Path.open()`, so `.read()` is a retag and `.close()` has nothing to do.
+/// That makes a file a snapshot rather than a stream: incremental reads and
+/// writing are not modelled, and a file changed between open and read is not
+/// observed. It covers `with p.open() as f: f.read()`, which is the shape
+/// config-reading code uses.
+pub(crate) const TAG_FILE: u64 = 14;
 /// Unit name of the compiled script's own module body.
 pub(crate) const MAIN_MODULE_BODY: &str = "__main__:<module>";
 pub(crate) const INITIAL_OBJECT_TABLE_CAPACITY: u64 = 256;
@@ -132,6 +139,14 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) mkdir_fn: FunctionValue<'ctx>,
     pub(crate) access_fn: FunctionValue<'ctx>,
     pub(crate) getuid_fn: FunctionValue<'ctx>,
+    /// Whole-file reads. `Path.open()` slurps the file at open time and the
+    /// resulting value *is* its contents, so these are the only stdio calls
+    /// needed and no file handle outlives the call.
+    pub(crate) fopen_fn: FunctionValue<'ctx>,
+    pub(crate) fseek_fn: FunctionValue<'ctx>,
+    pub(crate) ftell_fn: FunctionValue<'ctx>,
+    pub(crate) fread_fn: FunctionValue<'ctx>,
+    pub(crate) fclose_fn: FunctionValue<'ctx>,
     /// libc's `char **environ`.
     pub(crate) environ_ptr: PointerValue<'ctx>,
     /// Dict id backing `os.environ`.
@@ -460,6 +475,12 @@ pub(crate) enum CallTarget {
     /// A filesystem method on a `Path`. Unlike `.name`/`.parent`, which are
     /// attribute reads, these are calls and can take keyword arguments.
     PathMethod(String),
+    /// `.read()` or `.close()` on an open file.
+    FileMethod(String),
+    /// The `__exit__` call a `with` block makes on the way out. `BEFORE_WITH`
+    /// leaves it, and the call site is a bare `CALL 3` with nothing to resolve
+    /// -- so the marker is what tells that call what it is.
+    ContextExit,
     /// Calling a class name constructs an instance.
     Class(String),
     /// `obj.m(...)` on an instance; resolved to a concrete function by the

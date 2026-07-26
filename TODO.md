@@ -235,11 +235,32 @@ iteration, printing).
   counting pass before allocating, so each result is one `malloc`. Dispatch is
   by method name at `LOAD_ATTR`: `count` and `index` are shared with `list` and
   stay on the list path. Covered by `tests/string_methods.py`. Limitations: byte
-  comparisons throughout, so ASCII-only; `strip` takes no character argument;
+  comparisons throughout, so ASCII-only;
   `split` requires an explicit separator (no whitespace-splitting `split()`) and
   yields `[s]` for an empty separator where CPython raises `ValueError`;
   `replace` treats an empty `old` as a no-op; `join` reads non-string elements as
   string ids instead of raising `TypeError`.
+
+  `strip`/`lstrip`/`rstrip` now take the character-set argument too, scanned
+  linearly per byte examined — the argument is a handful of characters in every
+  real use, so a lookup table would cost more to build than the scan saves.
+  Config files need it for unquoting (`value.strip('"')`).
+- [x] **`with` blocks and reading a file.** `BEFORE_WITH` pops the context
+  manager and pushes its bound `__exit__` followed by `__enter__()`'s result.
+  pyib has no objects carrying those methods, so the only managers it accepts
+  are builtin ones: a file is its own `__enter__`, both slots get the manager,
+  and a `ContextExit` marker tells the eventual bare `CALL 3` what it is —
+  there is nothing at that call site to resolve otherwise.
+  `WITH_EXCEPT_START` answers the same way and returns falsy, so an exception
+  passing through a `with` is re-raised rather than suppressed.
+
+  `Path.open()` reads the whole file at open time and the value it returns *is*
+  the contents (`TAG_FILE`, payload a string id), so `.read()` is a retag and
+  `.close()` has nothing to release. Sized with `ftell` rather than `stat`,
+  which keeps this to stdio — but that also means a procfs or sysfs file, which
+  reports size 0, reads as empty. A file that will not open traps. Not
+  modelled: writing, incremental reads, modes, encodings, a global `open()`,
+  and any user-defined context manager. Covered by `tests/file_reading.py`.
 - [x] **`and`/`or`/`not`, chained comparisons, `COPY` opcode.** `and`/`or` and
   chained comparisons (`a < b < c`) already lower through the existing
   `COPY`/`SWAP`/`POP_JUMP_IF_*`/`COMPARE_OP` opcodes and short-circuit
@@ -517,8 +538,40 @@ What is left of M2 is one thing: `site_config_dir`, `site_data_dir`, and
 `site_cache_dir` go through `_site_config_dirs`, which is a **list
 comprehension** (`LOAD_FAST_AND_CLEAR` — 3.12 inlines comprehensions into the
 enclosing frame). That is the comprehensions item in the language list above,
-and until it lands those three properties are trap stubs. M3 (the media dirs)
-still needs generators, `with`, and `configparser`.
+and until it lands those three properties are trap stubs.
+
+**M3 is half done, and the half that is missing is a `configparser`.** The
+media dirs (`user_documents_dir` and friends) now compile and are correct:
+
+```text
+/home/jason/Documents   /home/jason/Downloads   /home/jason/Pictures ...
+```
+
+That took `with`, `Path.open()`/`.read()`, and `strip(chars)` — all landed, see
+the items below. But the answer is only correct on a machine with **no**
+`~/.config/user-dirs.dirs`. Where that file exists, `_get_user_dirs_folder`
+reaches `ConfigParser` and traps:
+
+```text
+pyib: 'ConfigParser' needs module 'configparser', which pyib cannot build
+```
+
+Loud rather than wrong, and confined to one function — but it does make the
+media dirs machine-dependent, which is worth knowing before relying on them.
+Note that the earlier framing of M3 as needing *generators* was wrong: the
+generators in `platformdirs` are the `iter_*` methods, a separate API surface,
+not part of the media dirs.
+
+Closing that gap means a native `configparser`, which is a project rather than
+a step. The shape is clear enough — a parser is a dict of section name to a
+dict of options, so `parser["top"]`, `key in section`, and `section[key]` all
+fall out of the existing dict machinery, and the parsing loop is `split`,
+`strip`, and `startswith` over the lines. What makes it a project is the
+semantics: CPython lowercases option names via `optionxform`, and has
+interpolation, comment prefixes, duplicate-key errors, and `DEFAULTSECT`.
+Getting a subset of that subtly wrong is exactly the failure mode
+`tests/fuzz_os_path.py` exists to catch, so it wants a differential harness of
+its own rather than hand-written cases.
 
 The ordering below is a dependency order, not a wish list. Items 1-2 are
 independent of `platformdirs` and worth doing regardless; 3-5 are what make a

@@ -78,10 +78,17 @@ as `os.sep` / `os.path.join` or via `from os import sep` /
 Path's own normalisation, which keeps `..`), `str()`, printing, `/`, `.name`,
 `.parent`, and equality by text all work. `Path.mkdir(parents=..., exist_ok=...)`
 and `Path.exists()` are the filesystem operations provided, built on `mkdir(2)`
-and `access(2)` — calls whose whole interface is a path and an int. `is_dir`,
-`is_file`, and `open` are not: they would mean depending on the layout of
-`struct stat`. A `mkdir` failure that `exist_ok` does not forgive writes a line
-to stderr and exits, since there is no `OSError` to raise. Attribute loads dispatch on the
+and `access(2)` — calls whose whole interface is a path and an int. `is_dir` and
+`is_file` are not: they would mean depending on the layout of `struct stat`. A
+`mkdir` failure that `exist_ok` does not forgive writes a line to stderr and
+exits, since there is no `OSError` to raise.
+
+`Path.open()` reads the whole file at open time, so the value it returns *is*
+the contents: `.read()` is a retag and `.close()` has nothing to release. A file
+is therefore a snapshot, not a stream — no incremental reads, no writing, and no
+global `open()`. `with` blocks work over one (`with p.open() as f:`); user
+defined context managers do not, since pyib does not model `__enter__`/`__exit__`.
+Sizing uses `ftell`, so a procfs file, which reports size 0, reads as empty. Attribute loads dispatch on the
 tag at runtime when it is not known at compile time, so `.name`/`.parent` work
 on a Path returned from a function or read out of a container, in the same
 program as an instance attribute of the same name.
@@ -133,9 +140,11 @@ print(platformdirs.PlatformDirs("app", version="2.0", ensure_exists=True).user_c
 
 Getting there needed packages and relative imports, dead-branch pruning on
 `sys.platform`, stub modules for `__future__`/`typing`/`abc`, classes as values,
-`*args`, star-unpacked calls, and `Path.mkdir`. The `site_*` directories still
-need list comprehensions, and the media directories need generators, `with`, and
-`configparser`.
+`*args`, star-unpacked calls, and `Path.mkdir`. The media directories
+(`user_documents_dir` and friends) work too, on top of `with`, `Path.open()`,
+and `strip(chars)` — but only where `~/.config/user-dirs.dirs` is absent; where
+it exists they need a `configparser` and trap instead. The `site_*` directories
+need list comprehensions.
 
 What makes a library of this size compile at all is that a function pyib cannot
 lower no longer fails the build: its body becomes a stub that writes one line to

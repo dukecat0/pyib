@@ -354,16 +354,93 @@ pub(crate) fn emit_is_space<'ctx>(
     result.ok_or_else(|| "no whitespace candidates".to_owned())
 }
 
-/// `strip()` / `lstrip()` / `rstrip()`, with no argument (ASCII whitespace).
+/// Whether `byte` is one of the characters in `chars`, for `strip(chars)`.
+///
+/// A linear scan: the argument is a handful of characters in every real use,
+/// and a lookup table would cost more to build than the scan saves.
+fn emit_byte_in_chars<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    chars_ptr: PointerValue<'ctx>,
+    chars_len: IntValue<'ctx>,
+    byte: IntValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let bool_type = state.context.bool_type();
+    let found_ptr = state
+        .builder
+        .build_alloca(bool_type, "strip_found")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(found_ptr, bool_type.const_zero())
+        .map_err(builder_error)?;
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "strip_set_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "strip_set", index_ptr, chars_len, |state| {
+        let index = state
+            .builder
+            .build_load(state.i32_type, index_ptr, "strip_set_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let candidate = emit_byte_at(state, chars_ptr, index, "strip_set_byte")?;
+        let matches = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                byte,
+                candidate,
+                "strip_set_eq",
+            )
+            .map_err(builder_error)?;
+        let previous = state
+            .builder
+            .build_load(bool_type, found_ptr, "strip_set_prev")
+            .map_err(builder_error)?
+            .into_int_value();
+        let next = state
+            .builder
+            .build_or(previous, matches, "strip_set_any")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(found_ptr, next)
+            .map_err(builder_error)?;
+        Ok(())
+    })?;
+    Ok(state
+        .builder
+        .build_load(bool_type, found_ptr, "strip_set_found")
+        .map_err(builder_error)?
+        .into_int_value())
+}
+
+/// `strip()` / `lstrip()` / `rstrip()`. With no argument this trims ASCII
+/// whitespace; with one it trims any character in that string, as CPython does.
 pub(crate) fn emit_string_strip<'ctx>(
     state: &mut CompilerState<'ctx>,
     subject: RuntimeValue<'ctx>,
     trim_left: bool,
     trim_right: bool,
+    chars: Option<RuntimeValue<'ctx>>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     let subject_idx = emit_string_index(state, subject, "strip_idx")?;
     let length = emit_string_len(state, subject_idx)?;
     let source = emit_string_ptr(state, subject_idx)?;
+
+    // Resolved once, outside the loops, so the character set is not re-read per
+    // byte examined.
+    let char_set = match chars {
+        Some(chars) => {
+            let idx = emit_string_index(state, chars, "strip_chars_idx")?;
+            Some((emit_string_ptr(state, idx)?, emit_string_len(state, idx)?))
+        }
+        None => None,
+    };
 
     let start_ptr = state
         .builder
@@ -402,10 +479,13 @@ pub(crate) fn emit_string_strip<'ctx>(
                     .build_int_compare(inkwell::IntPredicate::SLT, start, end, "strip_l_in_range")
                     .map_err(builder_error)?;
                 let byte = emit_byte_at(state, source, start, "strip_l_byte")?;
-                let is_space = emit_is_space(state, byte)?;
+                let trimmed = match char_set {
+                    Some((ptr, len)) => emit_byte_in_chars(state, ptr, len, byte)?,
+                    None => emit_is_space(state, byte)?,
+                };
                 state
                     .builder
-                    .build_and(in_range, is_space, "strip_l_continue")
+                    .build_and(in_range, trimmed, "strip_l_continue")
                     .map_err(builder_error)
             },
             |state| {
@@ -458,10 +538,13 @@ pub(crate) fn emit_string_strip<'ctx>(
                     .map_err(builder_error)?
                     .into_int_value();
                 let byte = emit_byte_at(state, source, safe_probe, "strip_r_byte")?;
-                let is_space = emit_is_space(state, byte)?;
+                let trimmed = match char_set {
+                    Some((ptr, len)) => emit_byte_in_chars(state, ptr, len, byte)?,
+                    None => emit_is_space(state, byte)?,
+                };
                 state
                     .builder
-                    .build_and(in_range, is_space, "strip_r_continue")
+                    .build_and(in_range, trimmed, "strip_r_continue")
                     .map_err(builder_error)
             },
             |state| {
@@ -1195,13 +1278,14 @@ pub(crate) fn emit_string_method<'ctx>(
             emit_string_case(state, receiver, true)?
         }
         "strip" | "lstrip" | "rstrip" => {
-            if !args.is_empty() {
+            if args.len() > 1 {
                 return Err(error_at(
                     instruction,
-                    format!("str.{name}() with an argument is not supported"),
+                    format!("str.{name}() takes at most one argument, got {}", args.len()),
                 ));
             }
-            emit_string_strip(state, receiver, name != "rstrip", name != "lstrip")?
+            let chars = args.first().map(|arg| arg.runtime);
+            emit_string_strip(state, receiver, name != "rstrip", name != "lstrip", chars)?
         }
         "split" => {
             if args.len() != 1 {

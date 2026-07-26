@@ -417,7 +417,154 @@ pub(crate) fn emit_path_attribute<'ctx>(
 
 /// Methods on a `Path` that touch the filesystem.
 pub(crate) fn is_path_method(name: &str) -> bool {
-    matches!(name, "mkdir" | "exists")
+    matches!(name, "mkdir" | "exists" | "open")
+}
+
+/// `Path.open()`: read the whole file and return it as a `TAG_FILE`.
+///
+/// The file is slurped here rather than kept as a handle, so no descriptor
+/// outlives this call and `.read()` becomes a retag. `ftell` gives the size,
+/// which keeps this to stdio and away from `struct stat`. A file that cannot be
+/// opened traps: there is no `OSError` to raise.
+pub(crate) fn emit_path_open<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    path: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "missing function for open"))?;
+    let i64_type = state.context.i64_type();
+
+    let text = path_as_string(state, path);
+    let (name_buffer, _) = emit_c_string(state, text)?;
+    let (mode, _) = intern_cstr_global(state, "rb\0");
+    let handle = state
+        .builder
+        .build_call(state.fopen_fn, &[name_buffer.into(), mode.into()], "fopen")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "fopen returned void"))?
+        .into_pointer_value();
+    state
+        .builder
+        .build_call(state.free_fn, &[name_buffer.into()], "open_free_name")
+        .map_err(builder_error)?;
+
+    let opened = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            state
+                .builder
+                .build_ptr_to_int(handle, i64_type, "fopen_as_int")
+                .map_err(builder_error)?,
+            i64_type.const_zero(),
+            "fopen_ok",
+        )
+        .map_err(builder_error)?;
+    let read_bb = state.context.append_basic_block(function, "open_read");
+    let fail_bb = state.context.append_basic_block(function, "open_failed");
+    state
+        .builder
+        .build_conditional_branch(opened, read_bb, fail_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(fail_bb);
+    emit_trap(state, "pyib: cannot open file")?;
+
+    state.builder.position_at_end(read_bb);
+    // SEEK_END is 2, SEEK_SET is 0.
+    state
+        .builder
+        .build_call(
+            state.fseek_fn,
+            &[
+                handle.into(),
+                i64_type.const_zero().into(),
+                state.i32_type.const_int(2, false).into(),
+            ],
+            "fseek_end",
+        )
+        .map_err(builder_error)?;
+    let size = state
+        .builder
+        .build_call(state.ftell_fn, &[handle.into()], "ftell")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "ftell returned void"))?
+        .into_int_value();
+    state
+        .builder
+        .build_call(
+            state.fseek_fn,
+            &[
+                handle.into(),
+                i64_type.const_zero().into(),
+                state.i32_type.const_zero().into(),
+            ],
+            "fseek_set",
+        )
+        .map_err(builder_error)?;
+
+    // String lengths are i32 throughout, so a file larger than 2GB would not
+    // be representable anyway.
+    let size_i32 = state
+        .builder
+        .build_int_truncate(size, state.i32_type, "file_size")
+        .map_err(builder_error)?;
+    let buffer = state
+        .builder
+        .build_call(
+            state.malloc_fn,
+            &[state
+                .builder
+                .build_int_add(size_i32, state.i32_type.const_int(1, false), "file_alloc")
+                .map_err(builder_error)?
+                .into()],
+            "file_buf",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "malloc returned void"))?
+        .into_pointer_value();
+    let got = state
+        .builder
+        .build_call(
+            state.fread_fn,
+            &[
+                buffer.into(),
+                i64_type.const_int(1, false).into(),
+                size.into(),
+                handle.into(),
+            ],
+            "fread",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "fread returned void"))?
+        .into_int_value();
+    state
+        .builder
+        .build_call(state.fclose_fn, &[handle.into()], "fclose")
+        .map_err(builder_error)?;
+
+    // The count read, not the size asked for: a short read must not leave
+    // uninitialised bytes inside the string.
+    let got_i32 = state
+        .builder
+        .build_int_truncate(got, state.i32_type, "file_read")
+        .map_err(builder_error)?;
+    let id = emit_register_string(state, buffer, got_i32)?;
+    Ok(RuntimeValue {
+        value: id,
+        tag: tag_const(state, TAG_FILE),
+    })
 }
 
 /// A NUL-terminated copy of a heap string, for handing to libc.

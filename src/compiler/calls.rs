@@ -617,6 +617,36 @@ pub(crate) fn emit_call<'ctx>(
         Some(CallTarget::DictMethod(name)) => {
             emit_dict_method(state, unit, instruction, &name, args)
         }
+        Some(CallTarget::FileMethod(name)) => {
+            let receiver = pop_value(state, unit)?;
+            if !args.is_empty() {
+                return Err(error_at(
+                    instruction,
+                    format!("file.{name}() takes no arguments, got {}", args.len()),
+                ));
+            }
+            if name == "close" {
+                // The file was fully read at open, so there is no handle left
+                // to release.
+                return push_value(state, unit, none_value(state));
+            }
+            push_value(
+                state,
+                unit,
+                RuntimeValue {
+                    value: receiver.value,
+                    tag: tag_const(state, TAG_STRING),
+                },
+            )
+        }
+        // `__exit__(None, None, None)` on the way out of a `with`. The three
+        // Nones are already popped as arguments; the context manager is what
+        // `BEFORE_WITH` left below them. Returning a falsy value is what tells
+        // the exception path that nothing was suppressed.
+        Some(CallTarget::ContextExit) => {
+            let _manager = pop_value(state, unit)?;
+            push_bool(state, unit, state.f64_type.const_float(0.0))
+        }
         Some(CallTarget::PathMethod(name)) => {
             // The receiver sits below the explicit arguments, the same way it
             // does for a list or string method.
@@ -631,6 +661,15 @@ pub(crate) fn emit_call<'ctx>(
                         ));
                     }
                     emit_path_exists(state, receiver)?
+                }
+                "open" => {
+                    if !args.is_empty() {
+                        return Err(error_at(
+                            instruction,
+                            "Path.open() takes no arguments; mode and encoding are not modelled",
+                        ));
+                    }
+                    emit_path_open(state, instruction, receiver)?
                 }
                 "mkdir" => {
                     if let Some(unknown) = names
@@ -1880,6 +1919,13 @@ pub(crate) fn emit_load_attr<'ctx>(
         Some(TAG_STRING) if is_string_method(&name) => {
             let receiver = pop_value(state, unit)?;
             push_call_target(unit, CallTarget::StringMethod(name.to_owned()));
+            return push_value(state, unit, receiver);
+        }
+        // A file's contents are its payload, so `.read()` is a retag and
+        // `.close()` has nothing to do.
+        Some(TAG_FILE) if matches!(name.as_str(), "read" | "close") => {
+            let receiver = pop_value(state, unit)?;
+            push_call_target(unit, CallTarget::FileMethod(name.to_owned()));
             return push_value(state, unit, receiver);
         }
         Some(TAG_PATH) if is_path_method(&name) => {

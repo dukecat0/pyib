@@ -326,6 +326,34 @@ fn compile_units_inner(
         None,
     );
     let getuid_fn = module.add_function("getuid", i32_type.fn_type(&[], false), None);
+    // Whole-file reads, via stdio so the size comes from `ftell` rather than
+    // `struct stat`. Offsets are `long`, hence i64.
+    let i64_type = context.i64_type();
+    let fopen_fn = module.add_function(
+        "fopen",
+        ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false),
+        None,
+    );
+    let fseek_fn = module.add_function(
+        "fseek",
+        i32_type.fn_type(&[ptr_type.into(), i64_type.into(), i32_type.into()], false),
+        None,
+    );
+    let ftell_fn = module.add_function("ftell", i64_type.fn_type(&[ptr_type.into()], false), None);
+    let fread_fn = module.add_function(
+        "fread",
+        i64_type.fn_type(
+            &[
+                ptr_type.into(),
+                i64_type.into(),
+                i64_type.into(),
+                ptr_type.into(),
+            ],
+            false,
+        ),
+        None,
+    );
+    let fclose_fn = module.add_function("fclose", i32_type.fn_type(&[ptr_type.into()], false), None);
     // libc's `char **environ`, the process environment. External, so it links
     // against the real one rather than getting an internal copy.
     let environ_ptr = module
@@ -515,6 +543,11 @@ fn compile_units_inner(
         mkdir_fn,
         access_fn,
         getuid_fn,
+        fopen_fn,
+        fseek_fn,
+        ftell_fn,
+        fread_fn,
+        fclose_fn,
         environ_ptr,
         env_dict_ptr,
         print_value_fn,
