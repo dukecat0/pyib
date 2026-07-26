@@ -227,6 +227,44 @@ pub(crate) fn emit_instruction<'ctx>(
         "BINARY_SUBSCR" => emit_binary_subscr(state, unit, instruction),
         "STORE_SUBSCR" => emit_store_subscr(state, unit, instruction),
         "LOAD_ATTR" | "LOAD_METHOD" => emit_load_attr(state, unit, instruction),
+        // 3.12 inlines a comprehension into the enclosing frame, so it borrows
+        // the loop variable's slot: this saves the old value, and the
+        // `STORE_FAST` after `END_FOR` puts it back. pyib has no unbound
+        // locals -- every slot always holds something -- so there is nothing
+        // to clear, and the saved value is only ever stored back, never read.
+        "LOAD_FAST_AND_CLEAR" => {
+            let name = extract_name(instruction)
+                .ok_or_else(|| error_at(instruction, "LOAD_FAST_AND_CLEAR is missing a name"))?;
+            if unit.local_reprs.contains_key(&name) {
+                emit_load_local(state, unit, instruction, &name)
+            } else {
+                let none = none_value(state);
+                push_value(state, unit, none)
+            }
+        }
+        // `LIST_APPEND(n)` pops the element and appends it to the list `n`
+        // slots down -- the list stays put while the loop fills it. Popping
+        // down to it and pushing back mirrors `emit_swap`, which keeps the
+        // compile-time shadow stacks in step for free.
+        "LIST_APPEND" => {
+            let depth = instruction
+                .arg
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|value| *value >= 1)
+                .ok_or_else(|| error_at(instruction, "LIST_APPEND has an invalid depth"))?;
+            let value = pop_value_info(state, unit)?;
+            let mut held = Vec::with_capacity(depth - 1);
+            for _ in 0..depth - 1 {
+                held.push(pop_value_info(state, unit)?);
+            }
+            let list = pop_value_info(state, unit)?;
+            emit_list_append_value(state, unit, list.runtime, value.runtime)?;
+            push_value_info(state, unit, list)?;
+            for item in held.into_iter().rev() {
+                push_value_info(state, unit, item)?;
+            }
+            Ok(())
+        }
         "GET_ITER" => emit_get_iter(state, unit, instruction),
         "FOR_ITER" => emit_for_iter(state, unit, instruction, next_bb),
         "END_FOR" => Ok(()),

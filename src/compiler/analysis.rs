@@ -284,6 +284,12 @@ pub(crate) fn infer_unit_return_tag(
                 }
                 stack.push(Some(TAG_STRING));
             }
+            // The comprehension pair: one saves a local, the other consumes an
+            // element and leaves the list it was appended to in place.
+            "LOAD_FAST_AND_CLEAR" => stack.push(None),
+            "LIST_APPEND" => {
+                let _ = stack.pop();
+            }
             "BUILD_LIST" | "BUILD_TUPLE" => {
                 let count = instruction
                     .arg
@@ -1725,6 +1731,8 @@ pub(crate) fn is_supported_opcode(opname: &str) -> bool {
             | "CALL_FUNCTION_EX"
             | "BEFORE_WITH"
             | "WITH_EXCEPT_START"
+            | "LOAD_FAST_AND_CLEAR"
+            | "LIST_APPEND"
             | "CALL_INTRINSIC_1"
             | "CALL_FUNCTION"
             | "CALL_METHOD"

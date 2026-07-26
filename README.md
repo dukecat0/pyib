@@ -19,7 +19,12 @@ Python script, but in binary
 - Arithmetic: `UNARY_NEGATIVE`, `BINARY_OP` for `+ - * // % & | ^ << >>`
 - Calls: `PRECALL`, `CALL`, `CALL_FUNCTION`, `KW_NAMES`, `MAKE_FUNCTION` (with a
   defaults tuple)
-- Imports: `IMPORT_NAME`, `IMPORT_FROM` (local modules only)
+- Imports: `IMPORT_NAME`, `IMPORT_FROM` (local modules and packages)
+- Comprehensions: `LOAD_FAST_AND_CLEAR`, `LIST_APPEND` (list comprehensions;
+  dict and set comprehensions and generator expressions are not supported)
+- Context managers: `BEFORE_WITH`, `WITH_EXCEPT_START` (a file from
+  `Path.open()`; user-defined managers are not supported)
+- Star arguments: `CALL_FUNCTION_EX`, `CALL_INTRINSIC_1` (`LIST_TO_TUPLE`)
 - Identity: `IS_OP`, `POP_JUMP_IF_NONE`, `POP_JUMP_IF_NOT_NONE`
 - Exceptions: `PUSH_EXC_INFO`, `CHECK_EXC_MATCH`, `POP_EXCEPT`, `RERAISE`, `RAISE_VARARGS`, `COPY`, `LOAD_ASSERTION_ERROR` (driven by the code object's exception table)
 - Strings: `BUILD_STRING`, `FORMAT_VALUE` (f-strings), `str()`, `+` concatenation, single-substitution `%s`/`{}` formatting
@@ -138,13 +143,16 @@ print(platformdirs.user_config_dir("myapp"))
 print(platformdirs.PlatformDirs("app", version="2.0", ensure_exists=True).user_cache_dir)
 ```
 
+The whole directory API matches: the `user_*` and `site_*` directories, the
+media directories, `PlatformDirs` objects, `appauthor`/`version`, `XDG_*`
+overrides, and `ensure_exists` genuinely creating the tree.
+
 Getting there needed packages and relative imports, dead-branch pruning on
 `sys.platform`, stub modules for `__future__`/`typing`/`abc`, classes as values,
-`*args`, star-unpacked calls, and `Path.mkdir`. The media directories
-(`user_documents_dir` and friends) work too, on top of `with`, `Path.open()`,
-and `strip(chars)` — but only where `~/.config/user-dirs.dirs` is absent; where
-it exists they need a `configparser` and trap instead. The `site_*` directories
-need list comprehensions.
+`*args`, star-unpacked calls, `Path.mkdir`, `with` blocks, `Path.open()`,
+`strip(chars)`, and list comprehensions. Two gaps remain: the `iter_*` methods
+are generators, and the media directories fall back to a `configparser` on a
+machine that has `~/.config/user-dirs.dirs`, where they trap rather than answer.
 
 What makes a library of this size compile at all is that a function pyib cannot
 lower no longer fails the build: its body becomes a stub that writes one line to

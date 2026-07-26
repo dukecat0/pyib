@@ -174,8 +174,31 @@ iteration, printing).
   silent `return 0`. Both are fixed -- the arm now propagates the error.
 - [x] **`range(start, stop[, step])`.** `range` accepts exactly one argument
   today.
-- [ ] **Comprehensions.** List comps need `LIST_APPEND` (dict comps `MAP_ADD`);
-  mostly reuses existing machinery.
+- [x] **List comprehensions.** "Mostly reuses existing machinery" turned out to
+  be right, for a reason worth recording. 3.12 *inlines* a comprehension into
+  the enclosing frame rather than giving it its own code object, so everything
+  around it — `SWAP`, `GET_ITER`, `FOR_ITER`, `END_FOR`, `JUMP_BACKWARD` — is
+  the ordinary `for` loop machinery. Two opcodes were new:
+
+  * `LOAD_FAST_AND_CLEAR` saves the loop variable, because the inlined
+    comprehension borrows that slot and the `STORE_FAST` after `END_FOR` puts
+    it back. pyib has no unbound locals, so there is nothing to clear, and the
+    saved value is only ever stored back, never read.
+  * `LIST_APPEND(n)` pops the element and appends it to the list `n` slots
+    down. Popping down to it and pushing back mirrors `emit_swap`, which keeps
+    the compile-time shadow stacks in step for free.
+
+  What made the depths in `SWAP 2` and `LIST_APPEND 2` line up is that pyib's
+  iterator already follows CPython's stack discipline: `GET_ITER` leaves a
+  marker, `FOR_ITER` pushes it back only on the yielding path, and `END_FOR` is
+  a no-op because exhaustion already dropped it. Had the iterator been kept
+  off-stack, every depth in a comprehension would have been one out.
+
+  Both abstract-stack passes model the pair too, or their depths drift and the
+  specializer unboxes on bad information. Covered by `tests/comprehensions.py`,
+  which pins the loop-variable restore, nested loops, comprehensions over
+  dicts/ranges/tuples, and one inside a method. Dict and set comprehensions
+  (`MAP_ADD`, `SET_ADD`) are still unsupported, as are generator expressions.
 - [x] **`in` operator** (`CONTAINS_OP`) for lists, tuples, and dicts. `x in c`
   and `x not in c` lower to `emit_contains_op` (`src/compiler/ops.rs`). Lists and
   tuples reuse the linear `emit_list_count_value` scan (membership is `count != 0`)
@@ -534,11 +557,16 @@ Verified for `user_data_dir`, `user_config_dir`, `user_cache_dir`,
 API, `appauthor`/`version` arguments, `XDG_*` overrides, and `ensure_exists`
 actually creating the tree.
 
-What is left of M2 is one thing: `site_config_dir`, `site_data_dir`, and
-`site_cache_dir` go through `_site_config_dirs`, which is a **list
-comprehension** (`LOAD_FAST_AND_CLEAR` — 3.12 inlines comprehensions into the
-enclosing frame). That is the comprehensions item in the language list above,
-and until it lands those three properties are trap stubs.
+**M2 is complete.** `site_config_dir`, `site_data_dir`, and `site_cache_dir`
+went through `_site_config_dirs`, a list comprehension — that landed (see the
+comprehensions item above), and the whole directory API now matches CPython.
+Everything still stubbed in a `platformdirs` build is a generator:
+
+```text
+note: 10 function(s) could not be lowered and will exit(1) if called:
+  platformdirs.api:PlatformDirsABC.iter_config_dirs: RETURN_GENERATOR
+  ... and the other nine iter_* methods
+```
 
 **M3 is half done, and the half that is missing is a `configparser`.** The
 media dirs (`user_documents_dir` and friends) now compile and are correct:

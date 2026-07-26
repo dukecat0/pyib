@@ -344,6 +344,14 @@ pub(crate) fn transfer_instruction(
                 _ => AbstractType::Top,
             });
         }
+        // The comprehension pair. `LOAD_FAST_AND_CLEAR` reads a local without
+        // committing to its type -- the value is stored straight back after
+        // the loop and never used -- and `LIST_APPEND` consumes the element,
+        // leaving the list where it was.
+        "LOAD_FAST_AND_CLEAR" => state.stack.push(AbstractType::Top),
+        "LIST_APPEND" => {
+            pop_stack(state);
+        }
         "BUILD_LIST" | "LIST_EXTEND" => {
             if instruction.opname == "BUILD_LIST" {
                 let count = instruction.arg.unwrap_or(0).max(0) as usize;
