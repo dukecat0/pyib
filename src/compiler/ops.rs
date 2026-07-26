@@ -1107,22 +1107,251 @@ pub(crate) fn known_or_const_tag(value: StackValueInfo<'_>, expected: u64) -> bo
         == Some(expected)
 }
 
+/// `i1` for the payload being a nonzero number -- truthiness for TAG_NUMBER and
+/// TAG_BOOL, and the test every type used to get.
+fn emit_payload_nonzero<'ctx>(
+    state: &CompilerState<'ctx>,
+    value: FloatValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    state
+        .builder
+        .build_float_compare(
+            FloatPredicate::ONE,
+            value,
+            state.f64_type.const_float(0.0),
+            "truthy_payload",
+        )
+        .map_err(builder_error)
+}
+
+/// Python truthiness as an `i1`, dispatching on the tag.
+///
+/// `if`/`while`/`not` used to test the payload against 0.0, which is only right
+/// for numbers: every other type carries an *id* there, so a string or a dict
+/// was truthy exactly when its id happened to be nonzero. `""` is the case that
+/// matters in practice -- `if not path.strip():` is how a library asks whether
+/// an environment variable was set -- and it read as true, so the fallback never
+/// ran. `[]` looked correct only because the first list allocated gets id 0.
+///
+/// Emptiness is what Python actually tests, so this follows the same dispatch
+/// `emit_len_value` already uses: `None` is false, a number is false at 0.0, a
+/// string/path/list/tuple/dict is false when its length is 0, and everything
+/// else -- instances, exceptions, slices -- is true. Defaulting to *true* rather
+/// than to the payload test is what keeps an instance with object id 0 truthy.
+///
+/// A compile-time tag collapses the whole thing to one comparison, so unboxed
+/// numeric loops emit exactly what they did before.
+pub(crate) fn emit_truthy<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    value: StackValueInfo<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let bool_type = state.context.bool_type();
+    let known = value
+        .known_tag
+        .or_else(|| value.runtime.tag.get_zero_extended_constant());
+
+    if let Some(tag) = known {
+        return match tag {
+            TAG_NONE => Ok(bool_type.const_zero()),
+            TAG_NUMBER | TAG_BOOL => emit_payload_nonzero(state, value.runtime.value),
+            TAG_STRING | TAG_PATH => {
+                // A constant string's emptiness is known here, so `if "":` folds
+                // away rather than reaching the heap table.
+                if let Some(id) = value
+                    .known_string_id
+                    .or_else(|| const_string_id(state, value.runtime.value))
+                {
+                    let empty = state.string_values[id].is_empty();
+                    return Ok(bool_type.const_int(u64::from(!empty), false));
+                }
+                let id = float_to_i32(state, value.runtime.value, "truthy_string_id")?;
+                let len = emit_string_len(state, id)?;
+                state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::NE,
+                        len,
+                        state.i32_type.const_zero(),
+                        "truthy_string",
+                    )
+                    .map_err(builder_error)
+            }
+            TAG_LIST | TAG_TUPLE if state.uses_list => {
+                let len = emit_list_length(state, unit, value.runtime)?;
+                state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::NE,
+                        len,
+                        state.i32_type.const_zero(),
+                        "truthy_list",
+                    )
+                    .map_err(builder_error)
+            }
+            TAG_DICT if state.uses_dict => {
+                let len = emit_dict_length(state, unit, value.runtime)?;
+                state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::NE,
+                        len,
+                        state.i32_type.const_zero(),
+                        "truthy_dict",
+                    )
+                    .map_err(builder_error)
+            }
+            _ => Ok(bool_type.const_int(1, false)),
+        };
+    }
+
+    let current_block = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| "missing current block for truthiness".to_owned())?;
+    let function = current_block
+        .get_parent()
+        .ok_or_else(|| "missing current function for truthiness".to_owned())?;
+    let after_bb = state.context.append_basic_block(function, "truthy_after");
+    let result_ptr = state
+        .builder
+        .build_alloca(bool_type, "truthy_result")
+        .map_err(builder_error)?;
+
+    // Each arm stores its answer and jumps to `after_bb`; `store_and_join` is
+    // the tail every one of them shares.
+    macro_rules! store_and_join {
+        ($state:expr, $bit:expr) => {{
+            $state
+                .builder
+                .build_store(result_ptr, $bit)
+                .map_err(builder_error)?;
+            $state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+        }};
+    }
+
+    let tag = value.runtime.tag;
+    let next_check = |state: &mut CompilerState<'ctx>,
+                          tags: &[u64],
+                          name: &str|
+     -> Result<(BasicBlock<'ctx>, BasicBlock<'ctx>), String> {
+        let hit_bb = state
+            .context
+            .append_basic_block(function, &format!("truthy_{name}"));
+        let miss_bb = state
+            .context
+            .append_basic_block(function, &format!("truthy_not_{name}"));
+        let mut matches = state.context.bool_type().const_zero();
+        for (index, candidate) in tags.iter().enumerate() {
+            let eq = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    tag,
+                    tag_const(state, *candidate),
+                    &format!("truthy_is_{name}_{index}"),
+                )
+                .map_err(builder_error)?;
+            matches = state
+                .builder
+                .build_or(matches, eq, &format!("truthy_any_{name}_{index}"))
+                .map_err(builder_error)?;
+        }
+        state
+            .builder
+            .build_conditional_branch(matches, hit_bb, miss_bb)
+            .map_err(builder_error)?;
+        Ok((hit_bb, miss_bb))
+    };
+
+    let (none_bb, rest_bb) = next_check(state, &[TAG_NONE], "none")?;
+    state.builder.position_at_end(none_bb);
+    store_and_join!(state, bool_type.const_zero());
+
+    state.builder.position_at_end(rest_bb);
+    let (number_bb, rest_bb) = next_check(state, &[TAG_NUMBER, TAG_BOOL], "number")?;
+    state.builder.position_at_end(number_bb);
+    let payload = emit_payload_nonzero(state, value.runtime.value)?;
+    store_and_join!(state, payload);
+
+    state.builder.position_at_end(rest_bb);
+    let (string_bb, mut rest_bb) = next_check(state, &[TAG_STRING, TAG_PATH], "string")?;
+    state.builder.position_at_end(string_bb);
+    let id = float_to_i32(state, value.runtime.value, "truthy_dyn_string_id")?;
+    let len = emit_string_len(state, id)?;
+    let non_empty = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            len,
+            state.i32_type.const_zero(),
+            "truthy_dyn_string",
+        )
+        .map_err(builder_error)?;
+    store_and_join!(state, non_empty);
+
+    // A tag that cannot occur needs no arm: with no lists in the program
+    // nothing is ever TAG_LIST, so emitting the check would only read tables
+    // that were never allocated.
+    if state.uses_dict {
+        state.builder.position_at_end(rest_bb);
+        let (dict_bb, miss_bb) = next_check(state, &[TAG_DICT], "dict")?;
+        state.builder.position_at_end(dict_bb);
+        let len = emit_dict_length(state, unit, value.runtime)?;
+        let non_empty = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::NE,
+                len,
+                state.i32_type.const_zero(),
+                "truthy_dyn_dict",
+            )
+            .map_err(builder_error)?;
+        store_and_join!(state, non_empty);
+        rest_bb = miss_bb;
+    }
+
+    if state.uses_list {
+        state.builder.position_at_end(rest_bb);
+        let (list_bb, miss_bb) = next_check(state, &[TAG_LIST, TAG_TUPLE], "list")?;
+        state.builder.position_at_end(list_bb);
+        let len = emit_list_length(state, unit, value.runtime)?;
+        let non_empty = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::NE,
+                len,
+                state.i32_type.const_zero(),
+                "truthy_dyn_list",
+            )
+            .map_err(builder_error)?;
+        store_and_join!(state, non_empty);
+        rest_bb = miss_bb;
+    }
+
+    // Instances, exceptions, slices: no emptiness to test, always true.
+    state.builder.position_at_end(rest_bb);
+    store_and_join!(state, bool_type.const_int(1, false));
+
+    state.builder.position_at_end(after_bb);
+    Ok(state
+        .builder
+        .build_load(bool_type, result_ptr, "truthy_result_load")
+        .map_err(builder_error)?
+        .into_int_value())
+}
+
 pub(crate) fn emit_conditional_jump<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     next_bb: Option<BasicBlock<'ctx>>,
 ) -> Result<(), String> {
-    let cond = pop_value(state, unit)?;
-    let cmp = state
-        .builder
-        .build_float_compare(
-            FloatPredicate::ONE,
-            cond.value,
-            state.f64_type.const_float(0.0),
-            "if_cmp",
-        )
-        .map_err(builder_error)?;
+    let cond = pop_value_info(state, unit)?;
+    let cmp = emit_truthy(state, unit, cond)?;
     let target = jump_target(instruction)?;
     let target_bb = *unit
         .offset_to_block

@@ -62,6 +62,10 @@ pub struct CodeUnit {
     /// Whether this unit is a module body (its `<module>` code object) rather
     /// than a function, method, or class body.
     pub is_module_body: bool,
+    /// Whether this unit's module is a package (it came from an `__init__.py`).
+    /// A relative import counts the first dot as "the package I am in", which
+    /// is the module itself for a package and its parent for a submodule.
+    pub is_package: bool,
     /// `co_name`: the bare name, without the enclosing class or function.
     /// Carried through from the bridge but not read yet -- every lookup so far
     /// keys off the qualname in `name`.
@@ -131,6 +135,12 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) true_string_id: usize,
     pub(crate) false_string_id: usize,
     pub(crate) none_string_id: usize,
+    /// Modules pyib cannot build at all, so importing one traps at runtime
+    /// rather than failing the compile. See `resolve_unavailable_modules`.
+    pub(crate) unavailable_modules: HashSet<String>,
+    /// Absolute module name per `IMPORT_NAME`, keyed by `(unit name, offset)`.
+    /// See `collect_import_names`.
+    pub(crate) import_names: HashMap<(String, usize), String>,
     pub(crate) functions: HashMap<String, FunctionValue<'ctx>>,
     pub(crate) function_names: HashSet<String>,
     /// Positional parameter names per function, in declaration order. Needed to
@@ -212,6 +222,10 @@ pub(crate) struct UnitState<'ctx> {
     /// The module this unit belongs to. Bare names in the bytecode resolve
     /// against it, since every symbol is keyed `module:name`.
     pub(crate) module: String,
+    /// This unit's qualified name, matching `CodeUnit::name`. Used to look up
+    /// per-instruction facts the analysis passes worked out ahead of lowering,
+    /// which offsets alone cannot key -- offsets restart in every code object.
+    pub(crate) unit_name: String,
     /// Names set by `KW_NAMES`, naming the trailing arguments of the next
     /// `CALL`. Taken (and cleared) when that `CALL` is lowered.
     pub(crate) pending_kw_names: Option<Vec<String>>,
@@ -241,14 +255,24 @@ impl<'ctx> CompilerState<'ctx> {
     /// pyib resolves names without tracking statement order, so the reverse
     /// ordering -- importing over an earlier local definition -- is not modelled.
     pub(crate) fn resolve_symbol(&self, module: &str, name: &str) -> String {
-        let key = qualify(module, name);
-        if self.function_names.contains(&key)
-            || self.classes.contains_key(&key)
-            || self.module_globals.contains_key(&key)
-        {
-            return key;
+        let mut key = qualify(module, name);
+        // Aliases chain whenever a package re-exports: the script's `from pkg
+        // import f` reaches `pkg:f`, and the package's own `from .api import f`
+        // carries it the rest of the way to `pkg.api:f`. Bounded by the number
+        // of aliases so a cycle cannot spin.
+        for _ in 0..=self.aliases.len() {
+            if self.function_names.contains(&key)
+                || self.classes.contains_key(&key)
+                || self.module_globals.contains_key(&key)
+            {
+                return key;
+            }
+            match self.aliases.get(&key) {
+                Some(next) => key = next.clone(),
+                None => return key,
+            }
         }
-        self.aliases.get(&key).cloned().unwrap_or(key)
+        key
     }
 
     pub(crate) fn uses_objects(&self) -> bool {
@@ -382,6 +406,7 @@ pub(crate) enum CallTarget {
     Print,
     Range,
     Len,
+    Bool,
     Sum,
     Min,
     Max,

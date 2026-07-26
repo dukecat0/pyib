@@ -93,6 +93,36 @@ pub(crate) fn is_builtin_function(module: &str, member: &str) -> bool {
         .any(|(candidate, name)| *candidate == module && *name == member)
 }
 
+/// Boolean constants a builtin module exposes, as `(module, member, value)`.
+///
+/// `typing.TYPE_CHECKING` is the reason this exists. It is `False` at runtime
+/// and `True` only to a type checker, so an `if TYPE_CHECKING:` block never
+/// executes -- but its body still has to *compile*, and what it holds is
+/// imports that exist purely for annotations. Baking in `False` is what makes
+/// that block dead rather than a fabrication.
+pub(crate) static BUILTIN_BOOL_CONSTANTS: &[(&str, &str, bool)] =
+    &[("typing", "TYPE_CHECKING", false)];
+
+/// The value of `module.member`, when it is a builtin boolean constant.
+pub(crate) fn builtin_bool_constant(module: &str, member: &str) -> Option<bool> {
+    BUILTIN_BOOL_CONSTANTS
+        .iter()
+        .find(|(candidate, name, _)| *candidate == module && *name == member)
+        .map(|(_, _, value)| *value)
+}
+
+/// Modules that exist so an import of them succeeds, but that provide no values.
+///
+/// Real libraries import these for reasons that vanish at runtime: `__future__`
+/// is a compiler directive, and `typing` and `abc` are named mostly in
+/// annotations, which `from __future__ import annotations` turns into strings
+/// that are never evaluated. Importing one binds the name; *reading* it is
+/// still an error, since pyib has no value to give -- except for the members
+/// listed in the constant tables above, and for a class base, which is
+/// discarded rather than used (see `collect_classes`, which lets a class
+/// inherit from something it cannot model and takes no members from it).
+pub(crate) static STUB_MODULES: &[&str] = &["__future__", "typing", "abc"];
+
 /// Modules that exist only to hold builtin members, including submodules like
 /// `os.path` that are reached by attribute access rather than by import alone.
 pub(crate) fn builtin_module_names() -> Vec<&'static str> {
@@ -100,6 +130,8 @@ pub(crate) fn builtin_module_names() -> Vec<&'static str> {
         .iter()
         .map(|(module, _, _)| *module)
         .chain(builtin_functions().iter().map(|(module, _)| *module))
+        .chain(BUILTIN_BOOL_CONSTANTS.iter().map(|(module, _, _)| *module))
+        .chain(STUB_MODULES.iter().copied())
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -159,6 +191,13 @@ pub(crate) fn emit_builtin_member<'ctx>(
     if let Some(text) = builtin_string_constant(module, member) {
         let id = string_id(state, text)?;
         return push_string_id(state, unit, id);
+    }
+    if let Some(value) = builtin_bool_constant(module, member) {
+        return push_bool(
+            state,
+            unit,
+            state.f64_type.const_float(if value { 1.0 } else { 0.0 }),
+        );
     }
     if module == "os" && member == "environ" {
         let value = emit_environ_value(state)?;

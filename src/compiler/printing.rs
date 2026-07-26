@@ -97,6 +97,7 @@ pub(crate) fn print_unit_state<'ctx>(state: &CompilerState<'ctx>) -> Result<Unit
         object_attrs_ptr: state.object_attrs_ptr,
         next_object_id_ptr: state.next_object_id_ptr,
         object_table_capacity_ptr: state.object_table_capacity_ptr,
+        unit_name: String::new(),
         module: "__main__".to_owned(),
         known_string_locals: HashMap::new(),
         known_tag_locals: HashMap::new(),

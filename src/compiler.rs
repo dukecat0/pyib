@@ -38,6 +38,7 @@ mod ops;
 mod path_builtins;
 mod pathlib_builtins;
 mod printing;
+mod pruning;
 mod specialize;
 mod stack;
 mod string_methods;
@@ -47,6 +48,7 @@ pub(crate) mod testing;
 mod types;
 
 pub use entry::compile_units_to_llvm_ir;
+use entry::*;
 pub use types::CodeUnit;
 
 use analysis::*;
@@ -64,6 +66,7 @@ use ops::*;
 use path_builtins::*;
 use pathlib_builtins::*;
 use printing::*;
+use pruning::*;
 use specialize::*;
 use stack::*;
 use string_methods::*;

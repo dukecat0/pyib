@@ -51,19 +51,13 @@ pub(crate) fn emit_instruction<'ctx>(
             push_number(state, unit, out)
         }
         "UNARY_NOT" => {
-            // `not x` is truthiness-inverted: falsy (0.0) becomes True, anything
-            // else becomes False. This mirrors the `value != 0` truthiness test
-            // in `emit_conditional_jump`, so containers/strings follow the same
-            // (id-based, not emptiness-based) notion of truthiness as branches.
-            let value = pop_value(state, unit)?;
+            // `not x` inverts truthiness, and shares `emit_truthy` with
+            // `emit_conditional_jump` so `not x` and `if x:` can never disagree.
+            let value = pop_value_info(state, unit)?;
+            let is_truthy = emit_truthy(state, unit, value)?;
             let is_falsy = state
                 .builder
-                .build_float_compare(
-                    FloatPredicate::OEQ,
-                    value.value,
-                    state.f64_type.const_float(0.0),
-                    "not_is_falsy",
-                )
+                .build_not(is_truthy, "not_is_falsy")
                 .map_err(builder_error)?;
             let out = state
                 .builder
@@ -88,7 +82,28 @@ pub(crate) fn emit_instruction<'ctx>(
         // consumes the level and fromlist constants and leaves the module,
         // IMPORT_FROM leaves a member without consuming the module.
         "IMPORT_NAME" => {
-            let source = extract_name(instruction).unwrap_or_default();
+            // Resolved by `collect_import_names`, which is the only place that
+            // knows how to put the package back on a relative import.
+            let source = state
+                .import_names
+                .get(&(unit.unit_name.clone(), instruction.offset))
+                .cloned()
+                .unwrap_or_else(|| extract_name(instruction).unwrap_or_default());
+            // A module pyib cannot build binds nothing rather than failing the
+            // compile or trapping here. Trapping at the import would kill the
+            // program at startup for a name it may never use --
+            // `platformdirs/unix.py` imports `configparser` at module level and
+            // touches it in one method. What the names bind to is poison:
+            // reading one traps (see `emit_load`), so the failure lands where
+            // the missing module is actually needed.
+            //
+            // `resolve_unavailable_modules` has already refused outright if the
+            // script's own imports are the problem.
+            if state.unavailable_modules.contains(&source) {
+                let _fromlist = pop_value(state, unit)?;
+                let _level = pop_value(state, unit)?;
+                return push_number(state, unit, state.f64_type.const_float(0.0));
+            }
             if !state.known_modules.contains(&source) {
                 return Err(error_at(
                     instruction,

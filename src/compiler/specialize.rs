@@ -30,6 +30,7 @@ pub(crate) enum AbstractCallTarget {
     Print,
     Range,
     Len,
+    Bool,
     Sum,
     Min,
     Max,
@@ -179,6 +180,10 @@ pub(crate) fn resolve_call_target(
         "print" => Some(AbstractCallTarget::Print),
         "range" => Some(AbstractCallTarget::Range),
         "len" => Some(AbstractCallTarget::Len),
+        // A user `def bool()` shadows the builtin, which `tests/boolean.py`
+        // relies on. The other builtins here do not yield that way; they
+        // predate any test that shadows them.
+        "bool" if !function_names.contains(name) => Some(AbstractCallTarget::Bool),
         "sum" => Some(AbstractCallTarget::Sum),
         "min" => Some(AbstractCallTarget::Min),
         "max" => Some(AbstractCallTarget::Max),
@@ -463,6 +468,7 @@ pub(crate) fn transfer_instruction(
                 Some(AbstractCallTarget::Tuple) => AbstractType::Tuple,
                 Some(AbstractCallTarget::Reversed) => AbstractType::List,
                 Some(AbstractCallTarget::Print)
+                | Some(AbstractCallTarget::Bool)
                 | Some(AbstractCallTarget::Len)
                 | Some(AbstractCallTarget::Sum)
                 | Some(AbstractCallTarget::Abs)

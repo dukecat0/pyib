@@ -414,6 +414,7 @@ pub(crate) fn infer_unit_return_tag(
                     | Some(CallTarget::Abs)
                     | Some(CallTarget::Int)
                     | Some(CallTarget::Float) => Some(TAG_NUMBER),
+                    Some(CallTarget::Bool) => Some(TAG_BOOL),
                     // min/max return an *element*, so the result tag is
                     // whatever the sequence holds, not necessarily a number.
                     Some(CallTarget::Min) | Some(CallTarget::Max) => None,
@@ -500,6 +501,7 @@ pub(crate) fn infer_call_target(
         "print" => Some(CallTarget::Print),
         "range" => Some(CallTarget::Range),
         "len" => Some(CallTarget::Len),
+        "bool" => Some(CallTarget::Bool),
         "sum" => Some(CallTarget::Sum),
         "min" => Some(CallTarget::Min),
         "max" => Some(CallTarget::Max),
@@ -671,6 +673,35 @@ pub(crate) fn code_object_name(repr: &str) -> Option<&str> {
 /// `m.f` can be resolved. Both are compile-time only -- no module object exists
 /// at runtime -- which is why an import of something pyib cannot see (a stdlib
 /// module) leaves no binding and fails at the use site instead.
+/// The absolute module name behind every `IMPORT_NAME`, keyed by
+/// `(unit name, offset)`.
+///
+/// `IMPORT_NAME` carries the name as *written*, so `from .api import X` says
+/// only `api`. Resolving that once, here, is what keeps the alias pass and the
+/// lowering from disagreeing about which module an import names.
+pub(crate) fn collect_import_names(units: &[CodeUnit]) -> HashMap<(String, usize), String> {
+    let mut names = HashMap::new();
+    for unit in units {
+        let significant: Vec<&PyInstruction> = unit
+            .instructions
+            .iter()
+            .filter(|i| !matches!(i.opname.as_str(), "CACHE" | "NOP" | "EXTENDED_ARG"))
+            .collect();
+        for (index, instruction) in significant.iter().enumerate() {
+            if instruction.opname != "IMPORT_NAME" {
+                continue;
+            }
+            let raw = extract_name(instruction).unwrap_or_default();
+            let level = import_level(&significant, index);
+            names.insert(
+                (unit.name.clone(), instruction.offset),
+                resolve_import_name(unit, level, &raw),
+            );
+        }
+    }
+    names
+}
+
 pub(crate) fn collect_import_aliases(
     units: &[CodeUnit],
     known_modules: &HashSet<String>,
@@ -688,8 +719,16 @@ pub(crate) fn collect_import_aliases(
         for (index, instruction) in significant.iter().enumerate() {
             match instruction.opname.as_str() {
                 "IMPORT_NAME" => {
-                    let source = extract_name(instruction).unwrap_or_default();
-                    imported = known_modules.contains(&source).then_some(source);
+                    let raw = extract_name(instruction).unwrap_or_default();
+                    let level = import_level(&significant, index);
+                    let source = resolve_import_name(unit, level, &raw);
+                    // Recorded even when the module is one pyib cannot build.
+                    // The binding has to exist and has to say where it came
+                    // from, or a read of the name falls through to an
+                    // uninitialised local and evaluates to 0 -- see the
+                    // unavailable-module check in `emit_load`, which turns it
+                    // into a trap naming the module instead.
+                    imported = Some(source);
                     // `import m` binds the module itself, so a STORE_NAME
                     // directly after belongs to the module, not to a member.
                     // `import os.path` binds only `os`, and the submodule is
@@ -720,6 +759,19 @@ pub(crate) fn collect_import_aliases(
                     else {
                         continue;
                     };
+                    // `from pkg import sub` names a *submodule*, not a member of
+                    // `pkg`, whenever `pkg.sub` is itself compiled. It has to
+                    // bind like `import pkg.sub` or the following `sub.f` would
+                    // look for a member `f` of the package.
+                    let submodule = if source.is_empty() {
+                        member.clone()
+                    } else {
+                        format!("{source}.{member}")
+                    };
+                    if known_modules.contains(&submodule) {
+                        module_refs.insert(qualify(&unit.module, &local), submodule);
+                        continue;
+                    }
                     aliases.insert(qualify(&unit.module, &local), qualify(source, &member));
                 }
                 _ => {}
@@ -728,6 +780,46 @@ pub(crate) fn collect_import_aliases(
     }
 
     (aliases, module_refs)
+}
+
+/// The `level` operand of an `IMPORT_NAME`: the number of leading dots on a
+/// relative import, 0 for an absolute one. The compiler pushes it as a constant
+/// two instructions before the import (`level`, then the fromlist tuple).
+fn import_level(significant: &[&PyInstruction], import_index: usize) -> usize {
+    significant
+        .get(import_index.wrapping_sub(2))
+        .filter(|instruction| instruction.opname == "LOAD_CONST")
+        .and_then(|instruction| instruction.argval.as_u64())
+        .and_then(|level| usize::try_from(level).ok())
+        .unwrap_or(0)
+}
+
+/// The absolute module name an `IMPORT_NAME` refers to.
+///
+/// `IMPORT_NAME` carries the name as *written*, so `from .api import X` gives
+/// `api` and the package has to be put back. `from . import x` gives an empty
+/// name, which resolves to the package itself.
+fn resolve_import_name(unit: &CodeUnit, level: usize, raw: &str) -> String {
+    if level == 0 {
+        return raw.to_owned();
+    }
+    let mut parts: Vec<&str> = if unit.module == "__main__" {
+        Vec::new()
+    } else {
+        unit.module.split('.').collect()
+    };
+    // The first dot means "the package I am in": for a submodule that is its
+    // parent, for a package's own `__init__` it is the package itself.
+    if !unit.is_package {
+        parts.pop();
+    }
+    for _ in 1..level {
+        parts.pop();
+    }
+    if !raw.is_empty() {
+        parts.push(raw);
+    }
+    parts.join(".")
 }
 
 /// Reject a name that is both imported and bound again in the same module.
@@ -887,15 +979,32 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
             let has_unit = unit_names.contains(qualname.as_str());
             if defines_function && has_unit {
                 info.methods.insert(member, qualname);
-            } else if has_unit && decorator_before(&significant, index) == Some("property") {
+                continue;
+            }
+            // Decorators that change nothing pyib models drop out, so
+            // `@property @abstractmethod` is read as a plain `@property` and a
+            // bare `@abstractmethod` as a plain method.
+            let effective = decorators_before(&significant, index).map(|names| {
+                names
+                    .into_iter()
+                    .filter(|name| !is_identity_decorator(name))
+                    .collect::<Vec<_>>()
+            });
+            match effective.as_deref() {
                 // `@property` stores the decorator's return value, so the
                 // STORE_NAME follows a CALL rather than a MAKE_FUNCTION. The
-                // underlying function is still a normal unit; it is just read as
-                // an attribute instead of called.
-                info.properties.insert(member, qualname);
-            } else {
+                // underlying function is still a normal unit; it is just read
+                // as an attribute instead of called.
+                Some(["property"]) if has_unit => {
+                    info.properties.insert(member, qualname);
+                }
+                Some([]) if has_unit => {
+                    info.methods.insert(member, qualname);
+                }
                 // Any other decorated definition, or a class variable.
-                info.unsupported.insert(member);
+                _ => {
+                    info.unsupported.insert(member);
+                }
             }
         }
     }
@@ -903,32 +1012,115 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
     classes
 }
 
-/// The decorator applied to the definition stored at `store_index`, if the
-/// shape is a single undecorated-call decorator.
+/// Rewrite each class's bases to the key its base is actually stored under.
 ///
-/// A decorated method compiles to `LOAD_NAME <decorator>` / `LOAD_CONST <code>`
-/// / `MAKE_FUNCTION` / `CALL` / `STORE_NAME`, so walking back from the store
-/// past the call and the function build lands on the decorator's load. Stacked
-/// or parameterised decorators (`@lru_cache(maxsize=1)`) do not match this shape
-/// and fall through to `unsupported`.
-pub(crate) fn decorator_before<'a>(significant: &[&'a PyInstruction], store_index: usize) -> Option<&'a str> {
-    let call = significant.get(store_index.wrapping_sub(1))?;
-    if !call.opname.starts_with("CALL") {
+/// `collect_classes` can only qualify a base with the module that *names* it,
+/// which is wrong the moment the base was imported: `class Unix(PlatformDirsABC)`
+/// in `platformdirs/unix.py` records `platformdirs.unix:PlatformDirsABC`, but
+/// the class lives at `platformdirs.api:PlatformDirsABC`. The MRO then stops at
+/// the subclass and every inherited member -- `__init__` included -- looks like
+/// it does not exist.
+///
+/// Follows alias chains for the same reason `resolve_symbol` does: a package
+/// that re-exports its base takes two hops to get there.
+pub(crate) fn resolve_class_bases(
+    classes: &mut HashMap<String, ClassInfo>,
+    aliases: &HashMap<String, String>,
+) {
+    let defined: HashSet<String> = classes.keys().cloned().collect();
+    let resolve = |start: &String| -> String {
+        let mut key = start.clone();
+        for _ in 0..=aliases.len() {
+            if defined.contains(&key) {
+                return key;
+            }
+            match aliases.get(&key) {
+                Some(next) => key = next.clone(),
+                None => return key,
+            }
+        }
+        key
+    };
+    for info in classes.values_mut() {
+        info.bases = info.bases.iter().map(&resolve).collect();
+    }
+}
+
+/// Decorators that do nothing pyib needs to model, so a definition wearing one
+/// is treated as if it were bare.
+///
+/// `abstractmethod` only marks a member as needing an override; the body it
+/// decorates is a stub, and the concrete subclass is what any call resolves to
+/// through the MRO. Divergence: CPython refuses to instantiate a class with an
+/// unimplemented abstract member, and pyib will happily call the stub instead.
+pub(crate) fn is_identity_decorator(name: &str) -> bool {
+    name == "abstractmethod"
+}
+
+/// The decorators applied to the definition stored at `store_index`, outermost
+/// first, or `None` when the shape is not a decorated definition at all.
+///
+/// A decorated method compiles to one `LOAD_NAME` per decorator, then the
+/// function build, then one `CALL` per decorator:
+///
+/// ```text
+/// LOAD_NAME property        # outermost decorator, applied last
+/// LOAD_NAME abstractmethod
+/// LOAD_CONST ('return', 'str')   # only when the definition is annotated
+/// LOAD_CONST <code object>
+/// MAKE_FUNCTION 4
+/// CALL                      # abstractmethod(f)
+/// CALL                      # property(...)
+/// STORE_NAME
+/// ```
+///
+/// The annotations constant is what made this worth generalising: a library
+/// that annotates its return types (`-> str`) pushes an extra `LOAD_CONST`, and
+/// matching a fixed offset back from the store missed every one of them --
+/// reporting an ordinary `@property` as an unsupported member.
+///
+/// A parameterised decorator (`@lru_cache(maxsize=1)`) has its own `CALL`
+/// *before* `MAKE_FUNCTION`, so the walk lands on that call rather than on a
+/// name load and reports `None`, which is what leaves it unsupported.
+pub(crate) fn decorators_before<'a>(
+    significant: &[&'a PyInstruction],
+    store_index: usize,
+) -> Option<Vec<&'a str>> {
+    // One trailing CALL per decorator applied.
+    let mut count = 0usize;
+    while significant
+        .get(store_index.wrapping_sub(count + 1))
+        .is_some_and(|instruction| instruction.opname.starts_with("CALL"))
+    {
+        count += 1;
+    }
+    if count == 0 {
         return None;
     }
-    let make = significant.get(store_index.wrapping_sub(2))?;
+
+    let make = significant.get(store_index.wrapping_sub(count + 1))?;
     if make.opname != "MAKE_FUNCTION" {
         return None;
     }
-    let code = significant.get(store_index.wrapping_sub(3))?;
+    let code = significant.get(store_index.wrapping_sub(count + 2))?;
     if code.opname != "LOAD_CONST" {
         return None;
     }
-    let load = significant.get(store_index.wrapping_sub(4))?;
-    if !matches!(load.opname.as_str(), "LOAD_NAME" | "LOAD_GLOBAL") {
-        return None;
+    // MAKE_FUNCTION flag 0x04 means an annotations tuple was pushed before the
+    // code object, which shifts everything before it by one.
+    let annotated = make.arg.is_some_and(|flags| flags & 0x04 != 0);
+    let loads_end = store_index - count - 2 - usize::from(annotated);
+    let loads_start = loads_end.checked_sub(count)?;
+
+    let mut names = Vec::with_capacity(count);
+    for slot in loads_start..loads_end {
+        let load = significant.get(slot)?;
+        if !matches!(load.opname.as_str(), "LOAD_NAME" | "LOAD_GLOBAL") {
+            return None;
+        }
+        names.push(load.argval.as_str()?);
     }
-    load.argval.as_str()
+    Some(names)
 }
 
 /// Default argument values per function, read off the `MAKE_FUNCTION` that
@@ -1509,6 +1701,153 @@ mod tests {
 
     fn return_tag(unit: &CodeUnit) -> Option<u64> {
         infer_unit_return_tag(unit, &HashMap::new())
+    }
+
+    fn in_module(module: &str, is_package: bool) -> CodeUnit {
+        let mut unit = function("<module>", Vec::new());
+        unit.module = module.to_owned();
+        unit.is_package = is_package;
+        unit
+    }
+
+    #[test]
+    fn relative_imports_resolve_against_the_importing_package() {
+        // A package's own `__init__` *is* the package, so one dot stays put;
+        // a submodule's one dot means its parent. Getting these the same way
+        // round would send `from .api import X` to the wrong module.
+        let package = in_module("platformdirs", true);
+        assert_eq!(resolve_import_name(&package, 1, "api"), "platformdirs.api");
+
+        let submodule = in_module("platformdirs.unix", false);
+        assert_eq!(
+            resolve_import_name(&submodule, 1, "api"),
+            "platformdirs.api"
+        );
+
+        // Two dots climb one further, from either starting point.
+        let nested_package = in_module("shapes.plane", true);
+        assert_eq!(resolve_import_name(&nested_package, 2, "base"), "shapes.base");
+        let nested_module = in_module("shapes.plane.square", false);
+        assert_eq!(
+            resolve_import_name(&nested_module, 2, "base"),
+            "shapes.base"
+        );
+    }
+
+    #[test]
+    fn bare_relative_import_names_the_package_itself() {
+        // `from . import sub` carries an empty name, so the result is the
+        // package, and the member that follows is the submodule.
+        let package = in_module("shapes", true);
+        assert_eq!(resolve_import_name(&package, 1, ""), "shapes");
+    }
+
+    #[test]
+    fn absolute_imports_are_left_alone() {
+        let submodule = in_module("shapes.plane", false);
+        assert_eq!(
+            resolve_import_name(&submodule, 0, "os.path"),
+            "os.path"
+        );
+    }
+
+    /// The class-body shape for `@d1 @d2 def m(...)`, optionally annotated.
+    fn decorated(names: &[&str], annotated: bool) -> Vec<PyInstruction> {
+        let mut instructions: Vec<PyInstruction> = names
+            .iter()
+            .map(|name| instruction("LOAD_NAME").val(json!(name)))
+            .collect();
+        if annotated {
+            instructions.push(instruction("LOAD_CONST").val(json!(["return", "str"])));
+        }
+        instructions.push(instruction("LOAD_CONST").val(json!("<code object m at 0x1>")));
+        instructions.push(instruction("MAKE_FUNCTION").count(if annotated { 4 } else { 0 }));
+        for _ in names {
+            instructions.push(instruction("CALL").count(0));
+        }
+        instructions.push(instruction("STORE_NAME").val(json!("m")));
+        instructions
+    }
+
+    fn decorators_of(names: &[&str], annotated: bool) -> Option<Vec<String>> {
+        let unit = function("C", decorated(names, annotated));
+        let significant: Vec<&PyInstruction> = unit.instructions.iter().collect();
+        let store_index = significant.len() - 1;
+        decorators_before(&significant, store_index)
+            .map(|found| found.into_iter().map(str::to_owned).collect())
+    }
+
+    #[test]
+    fn decorators_are_read_through_an_annotations_constant() {
+        // An annotated definition pushes an extra LOAD_CONST before the code
+        // object, which a fixed offset back from the store walked straight
+        // past -- reporting an ordinary `@property` as unsupported.
+        assert_eq!(
+            decorators_of(&["property"], false).as_deref(),
+            Some(["property".to_owned()].as_slice())
+        );
+        assert_eq!(
+            decorators_of(&["property"], true).as_deref(),
+            Some(["property".to_owned()].as_slice())
+        );
+    }
+
+    #[test]
+    fn stacked_decorators_are_reported_outermost_first() {
+        assert_eq!(
+            decorators_of(&["property", "abstractmethod"], true),
+            Some(vec!["property".to_owned(), "abstractmethod".to_owned()])
+        );
+    }
+
+    #[test]
+    fn an_undecorated_definition_has_no_decorators() {
+        let unit = function(
+            "C",
+            vec![
+                instruction("LOAD_CONST").val(json!("<code object m at 0x1>")),
+                instruction("MAKE_FUNCTION").count(0),
+                instruction("STORE_NAME").val(json!("m")),
+            ],
+        );
+        let significant: Vec<&PyInstruction> = unit.instructions.iter().collect();
+        assert_eq!(decorators_before(&significant, 2), None);
+    }
+
+    #[test]
+    fn a_parameterised_decorator_is_not_matched() {
+        // `@lru_cache(maxsize=1)` calls the decorator *before* MAKE_FUNCTION,
+        // so the walk back lands on that call and refuses, which is what keeps
+        // it in `unsupported` rather than being read as a bare decorator.
+        let unit = function(
+            "C",
+            vec![
+                instruction("LOAD_NAME").val(json!("lru_cache")),
+                instruction("LOAD_CONST").val(json!(1)),
+                instruction("CALL").count(1),
+                instruction("LOAD_CONST").val(json!("<code object m at 0x1>")),
+                instruction("MAKE_FUNCTION").count(0),
+                instruction("CALL").count(0),
+                instruction("STORE_NAME").val(json!("m")),
+            ],
+        );
+        let significant: Vec<&PyInstruction> = unit.instructions.iter().collect();
+        assert_eq!(decorators_before(&significant, 6), None);
+    }
+
+    #[test]
+    fn import_level_comes_from_the_constant_two_back() {
+        // `LOAD_CONST level`, `LOAD_CONST fromlist`, `IMPORT_NAME`.
+        let instructions = vec![
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("LOAD_CONST").val(json!(["Base"])),
+            instruction("IMPORT_NAME").val(json!("api")),
+        ];
+        let unit = function("<module>", instructions);
+        let significant: Vec<&PyInstruction> = unit.instructions.iter().collect();
+        assert_eq!(import_level(&significant, 2), 1);
+        // An absolute import pushes 0, and anything unrecognised means 0 too.
+        assert_eq!(import_level(&significant, 0), 0);
     }
 
     #[test]

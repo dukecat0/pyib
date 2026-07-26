@@ -37,6 +37,18 @@ pub(crate) fn emit_load<'ctx>(
         }
     }
 
+    // A base pyib cannot model -- `ABC`, or anything else imported from a stub
+    // module. `collect_classes` already decided to take no members from such a
+    // base, so this load only has to leave a value for the class build to
+    // discard, exactly like a known class in the same position. Nothing else
+    // is loaded between `LOAD_BUILD_CLASS` and its `CALL`: the class body is a
+    // separate code object, so only the name constant and the bases appear.
+    if instruction.opname != "LOAD_FAST"
+        && matches!(unit.call_targets.last(), Some(CallTarget::BuildClass))
+    {
+        return push_number(state, unit, state.f64_type.const_float(0.0));
+    }
+
     if instruction.opname != "LOAD_FAST" && name == "print" {
         unit.call_targets.push(CallTarget::Print);
         return Ok(());
@@ -49,6 +61,19 @@ pub(crate) fn emit_load<'ctx>(
 
     if instruction.opname != "LOAD_FAST" && name == "len" {
         unit.call_targets.push(CallTarget::Len);
+        return Ok(());
+    }
+
+    // Unlike the builtins around it, `bool` yields to a user function of the
+    // same name -- `tests/boolean.py` defines one. The others resolve to the
+    // builtin regardless, which is a pre-existing gap rather than a decision.
+    if instruction.opname != "LOAD_FAST"
+        && name == "bool"
+        && !state
+            .function_names
+            .contains(&state.resolve_symbol(&unit.module, &name))
+    {
+        unit.call_targets.push(CallTarget::Bool);
         return Ok(());
     }
 
@@ -136,6 +161,14 @@ pub(crate) fn emit_load<'ctx>(
     if instruction.opname != "LOAD_FAST" {
         if let Some(target) = state.aliases.get(&qualify(&unit.module, &name)).cloned() {
             let (source, member) = split_unit_name(&target);
+            // A name imported from a module pyib could not build. The import
+            // itself bound nothing; this is where that has to be admitted,
+            // which is the point of deferring it -- the name is often never
+            // read on any path the program takes.
+            if state.unavailable_modules.contains(source) {
+                let message = format!("pyib: '{member}' needs module '{source}', which pyib cannot build");
+                return emit_trap(state, &message);
+            }
             if is_builtin_module(source) {
                 let source = source.to_owned();
                 let member = member.to_owned();
@@ -325,6 +358,20 @@ pub(crate) fn emit_call<'ctx>(
             }
             let len = emit_len_value(state, unit, args[0])?;
             push_number(state, unit, len)
+        }
+        Some(CallTarget::Bool) => {
+            if args.len() != 1 {
+                return Err(error_at(
+                    instruction,
+                    format!("bool expects one argument, got {argc}"),
+                ));
+            }
+            let bit = emit_truthy(state, unit, args[0])?;
+            let out = state
+                .builder
+                .build_unsigned_int_to_float(bit, state.f64_type, "bool_f64")
+                .map_err(builder_error)?;
+            push_bool(state, unit, out)
         }
         Some(CallTarget::Sum) => {
             if args.len() != 1 {
@@ -1496,7 +1543,19 @@ pub(crate) fn emit_load_attr<'ctx>(
     // named directly.
     if let Some(CallTarget::ModuleRef(source)) = unit.call_targets.last().cloned() {
         unit.call_targets.pop();
-        let qualified = qualify(&source, &name);
+        // `pkg.sub.thing`: `import pkg.sub` binds only `pkg`, so the submodule
+        // is reached by attribute access. Push a fresh marker and let the next
+        // LOAD_ATTR resolve the member, the same way `os.path.join` chains.
+        let nested = format!("{source}.{name}");
+        if state.known_modules.contains(&nested) {
+            unit.call_targets.push(CallTarget::ModuleRef(nested));
+            return Ok(());
+        }
+        // Through `resolve_symbol` rather than a bare `qualify`, because the
+        // member may be one the module imported rather than defined: reading
+        // `pkg.f` where `pkg` did `from .impl import f` has to follow that
+        // alias the same way a bare `f` inside `pkg` would.
+        let qualified = state.resolve_symbol(&source, &name);
         if state.function_names.contains(&qualified) {
             unit.call_targets.push(CallTarget::UserFunction(qualified));
             return Ok(());

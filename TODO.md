@@ -465,6 +465,267 @@ iteration, printing).
   exceptions (messages/args, `raise ... from`, custom exception classes, more
   builtin operations wired to raise: index-out-of-range, `KeyError`, etc.).
 
+## Running a real library: `platformdirs`
+
+The four stdlib stages above were each chosen by what `platformdirs` needs. This
+section is the rest of the distance, measured against the actual 4.2.0 source
+(`api.py`, `unix.py`, `__init__.py`) rather than guessed at: every claim below
+was probed against the compiler as it stands.
+
+Three milestones, smallest first:
+
+- **M1** — `from platformdirs.unix import Unix`, then
+  `Unix(appname="myapp").user_config_dir`. Goes straight at the platform class,
+  so it never needs a class as a value.
+- **M2** — `import platformdirs`, then `platformdirs.user_config_dir("myapp")`.
+  The front door adds exactly one thing: `PlatformDirs` is a *class held in a
+  variable*, picked at import time by `_set_platform_dir_class()`.
+- **M3** — the media dirs (`user_documents_dir` and friends). These are the only
+  part of the library that reads a config file, and so the only part that needs
+  `with`, `configparser`, and generators.
+
+**The M1/M2 split turned out to be wrong, and Python is why.** Importing
+`platformdirs.unix` runs `platformdirs/__init__.py` first — that is what
+importing a submodule *means* — and the package body is where
+`PlatformDirs = _set_platform_dir_class()` lives. There is no way to reach the
+platform class without executing the line that returns a class as a value, so
+classes-as-values moved from M2 into M1. The vendored library now compiles and
+runs up to exactly that point, where it stops with
+
+```text
+pyib: platformdirs:_set_platform_dir_class is not supported
+      (offset 320 (CALL): CALL has no callable target)
+```
+
+which is the trap-stub mechanism below doing its job: a named, loud failure at
+the one construct still missing, rather than a wrong path.
+
+The ordering below is a dependency order, not a wish list. Items 1-2 are
+independent of `platformdirs` and worth doing regardless; 3-5 are what make a
+real package compile at all; 6-9 are the specific constructs the library uses.
+
+- [x] **Tag-aware truthiness.** *Blocker, and a silent wrong answer today.*
+  `if`/`while`/`not` test `value != 0.0` on the payload, so a string or dict is
+  truthy whenever its *id* is nonzero. `unix.py` uses `if not path.strip():` six
+  times to decide whether an XDG variable was set; with an unset variable that
+  reads `""`, whose id is nonzero, so the fallback never runs. Probed directly:
+
+  ```python
+  path = os.environ.get('XDG_CONFIG_HOME', '')
+  if not path.strip():
+      path = 'fallback'
+  print(path)          # CPython: fallback     pyib: (empty line)
+  ```
+
+  Truthiness has to dispatch on the tag the way `len`, `==`, `+`, and attribute
+  loads already learned to: `TAG_NONE` false, `TAG_NUMBER` false at 0.0,
+  `TAG_STRING`/`TAG_PATH` false at length 0, `TAG_LIST`/`TAG_TUPLE`/`TAG_DICT`
+  false at length 0, `TAG_OBJECT` always true. That is `emit_truthy` in
+  `ops.rs`, called from `emit_conditional_jump` and `UNARY_NOT`, with the
+  compile-time tag short-circuiting the dispatch where it is known — so
+  `number_locals` keeps its cheap test and loop conditions do not regress.
+  `bool()` is also unsupported today (`CALL has no callable target`) and falls
+  out of the same helper. `[]` is *accidentally* falsy right now because the
+  first list gets id 0; a test has to pin a non-first empty container, or it
+  will pass for the wrong reason.
+
+  Landed as designed. Defaulting an *unrecognised* tag to true rather than to
+  the payload test is the detail that matters: an instance holding object id 0
+  has no emptiness to test and must stay truthy. `bool` yields to a user
+  function of the same name, which `tests/boolean.py` turned out to rely on;
+  the older builtins around it do not, which is a pre-existing gap rather than
+  a decision. Covered by `tests/truthiness.py`.
+
+- [x] **Prune provably-dead branches.** `sys.platform` and `os.name` are baked
+  in at compile time (stage 1 decided that deliberately), so
+  `if sys.platform == "win32":` has a known answer while pyib still lowers both
+  arms. That one fact is behind three separate failures:
+
+  - `unix.py` defines `getuid` in the `win32` arm and imports it from `os` in the
+    other, which trips the "imported and also defined as a function" rejection.
+  - `__init__.py` imports `windows`/`macos` in arms that cannot run on Linux.
+  - `if TYPE_CHECKING:` blocks import from `typing` purely for annotations.
+    Interning `TYPE_CHECKING` as a compile-time `False` makes these dead too, and
+    then no `typing` stub is needed for them at all.
+
+  Don't delete instructions — jump targets and the exception table are indexed by
+  offset. Compute the unreachable offsets from a constant-folded conditional
+  jump, emit `unreachable` for those blocks, and skip them in the analysis passes
+  (`collect_import_aliases`, `collect_classes`, `collect_module_globals`, the
+  rebind check, and the specializer). Skipping the analyses is the point: it is
+  what lets the win32 `def getuid` stop conflicting with the real import.
+
+  Landed in `src/compiler/pruning.rs`, and simpler than planned: unreachable
+  instructions are rewritten to `NOP` *in place*. Offsets stay put, so jump
+  targets and the exception table keep meaning what they meant, and every
+  analysis pass already filters `NOP` out — so not one of them needed touching.
+  Blanking the store was not enough on its own: the dead `def getuid` still had
+  a code object, and `resolve_symbol` prefers a defined function over an import
+  alias, so units that only dead code defines are dropped too. Two extensions
+  the real source forced — a module-level name bound exactly once to a boolean
+  literal counts as constant (`platformdirs/version.py` writes
+  `TYPE_CHECKING = False` longhand instead of importing it), and modules
+  nothing reachable imports any more are dropped outright, which is what spares
+  a Linux build from having to make sense of `windows.py` and its `ctypes`.
+
+- [x] **Packages and relative imports.** `from .api import PlatformDirsABC` and
+  `from platformdirs.windows import Windows` are both rejected today, and
+  `local_imports` in `python_bridge.rs` filters out exactly these
+  (`node.level == 0` only). Needs: resolving `pkg/__init__.py` and
+  `pkg/sub.py`, dotted module keys, and `level > 0` resolved against the
+  importing module's package. The `module:name` symbol key already tolerates
+  dots in the module part, so most of the compiler is unaffected — this is
+  mostly bridge work plus `IMPORT_NAME`/`IMPORT_FROM` in `analysis.rs`.
+
+  Landed. `IMPORT_NAME` carries the name as *written* (`from .api import X`
+  says only `api`), so `collect_import_names` resolves each one against its
+  module once and everything else reads that map — the alias pass and the
+  lowering cannot disagree about which module an import names. Three things the
+  design missed: aliases have to *chain*, since a package re-export means
+  `__main__:f` reaches `pkg:f` and only then `pkg.api:f`; `from pkg import sub`
+  binds a submodule, not a member, whenever `pkg.sub` is itself compiled; and
+  reading `pkg.f` has to go through `resolve_symbol` rather than a bare
+  `qualify`, because `f` may be a name the package imported rather than defined.
+  Covered by `tests/imports_package/`, which nests two packages, re-exports
+  through both, and reaches back up with `..`.
+
+- [x] **Compile-time-only module stubs.** `__future__` (a directive, not a
+  module — the import should lower to nothing) and `abc` (`ABC` contributes no
+  members, which the inheritance work already handles; `abstractmethod` is
+  identity). `typing` needs a stub only for its *unconditional* uses —
+  `unix.py` has a bare `from typing import Iterator` at module level, used only
+  in annotations, which `from __future__ import annotations` turns into strings
+  that are never evaluated. So the binding needs to exist and never be read;
+  binding it to a poison value that errors on use is honest and keeps the
+  "named error rather than a guess" rule.
+
+  Landed as `STUB_MODULES` in `src/compiler/builtins.rs`, plus a boolean
+  constant table so `typing.TYPE_CHECKING` is a real `False`. A base class pyib
+  cannot model now resolves in the one position where the value is provably
+  discarded — between `LOAD_BUILD_CLASS` and its `CALL`, where the only loads
+  are the name constant and the bases. Covered by `tests/stdlib_stubs.py`.
+
+  The bridge also erases annotations outright now (`EraseAnnotations` in
+  `python_bridge.rs`), which was not in the plan and turned out to be load
+  bearing. A bare `x: int` exists only to write `__annotations__`, so compiling
+  it means evaluating an arbitrary typing expression for a dict nothing can
+  read — and worse, a function annotation sets `MAKE_FUNCTION`'s 0x04 flag and
+  pushes its own operands, which shifted the defaults tuple away from where
+  `collect_function_defaults` looks for it. `def f(a, b: int = 7)` was reading
+  its defaults off the annotations. That is a latent bug this uncovered, not one
+  `platformdirs` introduced.
+
+- [x] **Trap stubs for units pyib cannot lower.** *The leverage item.* Today one
+  unsupported opcode anywhere aborts the whole compile. In `unix.py`,
+  `_get_user_dirs_folder` uses `with` (`BEFORE_WITH`) and `ConfigParser`, and
+  `iter_config_dirs` uses `yield` (`RETURN_GENERATOR`) — neither is reachable
+  from `user_config_dir`, but both stop the build. That is the general shape of
+  every real library: branches for platforms and features the caller never
+  touches.
+
+  When lowering a unit fails, emit its body as a call to a
+  `pyib_unsupported(name, reason)` runtime helper — one line to stderr, exit 1 —
+  keeping the `{double, i32}` signature so call sites are unchanged, and print a
+  compile-time summary of everything stubbed. The program then compiles and is
+  correct as long as it never calls those functions, and fails loudly rather
+  than wrongly if it does. Keep the current behaviour behind `--strict`, and
+  never stub a module body or `__main__`: a stubbed initialiser would skip
+  module setup with nothing to show for it.
+
+  This turns generators, `with`, and `configparser` from M1 blockers into M3
+  work. Note the granularity, though — a stub fires per *unit*, so a
+  rarely-taken branch inside a function that *is* called still needs real
+  support. That is exactly why `Path.mkdir` below is on the critical path even
+  though `ensure_exists` defaults to `False`.
+
+  Landed as `emit_unsupported_stub` / `emit_trap` in `entry.rs`; strictness is
+  `PYIB_STRICT=1` rather than a flag, since the compiler takes positional
+  arguments only. The emit loop already stops at a terminated block, which is
+  what lets a trap stand in for a single *instruction* as well as for a whole
+  body. Covered by `tests/imports_stubbed/`, where the imported module has a
+  generator, a `with` block, and an import of a module pyib has no answer for,
+  and the caller compiles and runs because it touches none of them.
+
+  Two things the real library forced beyond the plan. An import of a module
+  pyib cannot build binds nothing rather than trapping at the import —
+  `platformdirs/unix.py` imports `configparser` at module level and touches it
+  in one method, so trapping at the import would kill the program at startup
+  over a name it never uses; reading such a name is what traps. And a *module
+  body* that will not lower is no longer fatal either: the module is dropped
+  and the compile retried without it, so `platformdirs/android.py` (decorated
+  `@lru_cache(maxsize=1)`, reachable only when `$ANDROID_DATA` says the machine
+  is a phone) costs an import-site trap instead of the whole build. `__main__`
+  is still exempt from both: the script in front of the user gets the compile
+  error, because its imports are not optional.
+
+- [ ] **Classes as first-class values (`TAG_CLASS`).** *Now M1 — see above.*
+  `_set_platform_dir_class()` returns a class, `PlatformDirs` holds it, and
+  `PlatformDirs(appname=...)` constructs from it. Classes are compile-time only
+  today and storing one is a named error. A `TAG_CLASS` carrying the class id
+  that `ClassInfo.index` already assigns is the natural fit, with `CALL` on a
+  runtime class value dispatching over the known class ids to the right
+  `__init__` — the same shape `member_implementations` already emits for method
+  dispatch, so it needs no new machinery, just a third caller.
+
+  **This is where the vendored library stops today**, as a trap on
+  `_set_platform_dir_class` rather than as anything silent.
+
+  Fixed along the way, and needed before this one can be reached: a class
+  inheriting from a class in *another module* never resolved. `collect_classes`
+  can only qualify a base with the module that names it, so
+  `class Unix(PlatformDirsABC)` recorded `platformdirs.unix:PlatformDirsABC`
+  while the class lives at `platformdirs.api:PlatformDirsABC` — the MRO stopped
+  at the subclass and every inherited member, `__init__` included, looked like
+  it did not exist. `resolve_class_bases` follows the import aliases.
+
+- [x] **Decorator stacking and `abstractmethod`.** `decorator_before` matches a
+  single `LOAD_NAME`/`MAKE_FUNCTION`/`CALL`/`STORE_NAME` shape; `api.py` stacks
+  `@property` over `@abstractmethod` on sixteen members. Generalise it to a
+  chain, treat `abstractmethod` as identity (the subclass override is what
+  resolves anyway), and decide `staticmethod`/`classmethod` while there.
+  Class-level variables belong here too: they are currently a named error, and
+  while the `user_*_dir` path does not need them, `__all__` and the version
+  constants make them the next thing anyone hits.
+
+  Landed as `decorators_before`, returning the whole chain outermost-first,
+  with `abstractmethod` filtered out as an identity decorator so
+  `@property @abstractmethod` reads as a plain `@property`.
+  `@staticmethod`/`@classmethod` and class-level variables are still named
+  errors. Divergence worth knowing: CPython refuses to instantiate a class with
+  an unimplemented abstract member, and pyib will call the stub body instead.
+
+  This also fixed a second, bigger miss: an *annotated* `@property` pushes an
+  extra `LOAD_CONST` before the code object, so matching a fixed offset back
+  from the store walked straight past it and reported every annotated property
+  as an unsupported member. `platformdirs` annotates all of them.
+
+- [ ] **Varargs and star-unpacked arguments.** `_append_app_name_and_version(self,
+  *base)` needs a varargs parameter (bound as a tuple), and its body calls
+  `os.path.join(base[0], *params)`, which needs `CALL_FUNCTION_EX` /
+  `LIST_EXTEND` / `CALL_INTRINSIC_1`. `bind_call_arguments` resolves everything
+  at compile time from a known argument count; a star-unpacked list is only
+  known at runtime, so `os.path.join` in particular has to grow a runtime loop
+  over a list rather than the unrolled fold it uses now. Keyword-only defaults
+  (`MAKE_FUNCTION` flag 0x02) are rejected today and are cheap to add alongside.
+
+- [ ] **`Path.mkdir(parents=True, exist_ok=True)`, `Path.exists()`,
+  `os.getuid()`.** The first filesystem syscalls. `_optionally_create_directory`
+  is called on every `user_*_dir` access, so `mkdir` must really exist even
+  when `ensure_exists` is `False` (see the granularity note above). `parents=True`
+  is a scan for separators plus one `mkdir(2)` per prefix, treating `EEXIST` as
+  success, which is also what `exist_ok=True` means. `exists()` should use
+  `access(path, F_OK)` rather than `stat`, which sidesteps the `struct stat`
+  layout dependency that kept `is_dir`/`is_file` out of stage 4 — those two still
+  need `stat` and can stay out. `getuid()` is a bare libc call feeding
+  `f"/run/user/{getuid()}"`.
+
+Found while probing, unrelated to `platformdirs` but hit by the same shapes:
+two `def`s of the same name in one module (the `if sys.platform` idiom) collide
+in the function map and fail *LLVM verification* — `Global is external, but
+doesn't have external or weak linkage` — rather than producing an error naming
+the construct. Dead-branch pruning fixes the `platformdirs` case, but the
+general collision should be a named error.
+
 ## Toolchain & infra
 
 - [ ] **Pin the Python bytecode version.** `python_bridge` takes the first

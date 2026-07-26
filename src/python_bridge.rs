@@ -33,6 +33,8 @@ struct ExtractedCodeUnit {
     module: String,
     #[serde(default)]
     is_module_body: bool,
+    #[serde(default)]
+    is_package: bool,
     arg_count: usize,
     varnames: Vec<String>,
     instructions: Vec<PyInstruction>,
@@ -83,7 +85,7 @@ def exception_table(code_obj):
     ]
 
 
-def convert_code(code_obj, module):
+def convert_code(code_obj, module, is_package):
     qualname = getattr(code_obj, "co_qualname", code_obj.co_name)
     units = [
         {
@@ -93,6 +95,10 @@ def convert_code(code_obj, module):
             "module": module,
             "simple_name": code_obj.co_name,
             "is_module_body": qualname == "<module>",
+            # Relative imports resolve against the importing module's package,
+            # which is the module itself for a package's __init__ and its
+            # parent otherwise -- so the compiler needs to know which this is.
+            "is_package": is_package,
             "arg_count": code_obj.co_argcount,
             "varnames": list(code_obj.co_varnames),
             "instructions": [convert_instruction(i) for i in dis.get_instructions(code_obj)],
@@ -102,25 +108,98 @@ def convert_code(code_obj, module):
 
     for const in code_obj.co_consts:
         if hasattr(const, "co_code"):
-            units.extend(convert_code(const, module))
+            units.extend(convert_code(const, module, is_package))
 
     return units
 
 
-def local_imports(tree):
-    """Module names imported by `tree`, in source order.
+class EraseAnnotations(ast.NodeTransformer):
+    """Remove annotations, which pyib has no way to read.
 
-    Only plain `import x` and `from x import ...` are reported; relative
-    imports and dotted names are left for the compiler to reject, so that an
-    unsupported form fails loudly rather than being silently skipped here.
+    Not just tidying -- each of these was a wrong answer:
+
+    * A bare `x: int` exists only to write `__annotations__`, so compiling it
+      means evaluating an arbitrary typing expression (`Tuple[Union[int, str],
+      ...]`) to fill a dict nothing can read, and emitting SETUP_ANNOTATIONS
+      to hold it.
+    * A function annotation sets MAKE_FUNCTION's 0x04 flag and pushes its own
+      operands, which shifts the defaults tuple away from where the compiler
+      looks for it -- so `def f(a, b: int = 7)` read its defaults off the
+      annotations instead.
+
+    `from __future__ import annotations` already turns annotations into strings
+    that are never evaluated, so erasing them is what the common case does
+    anyway.
     """
+
+    def visit_AnnAssign(self, node):
+        self.generic_visit(node)
+        if node.value is None:
+            return None
+        return ast.copy_location(
+            ast.Assign(targets=[node.target], value=node.value), node
+        )
+
+    def visit_FunctionDef(self, node):
+        self.generic_visit(node)
+        node.returns = None
+        args = node.args
+        for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs]:
+            arg.annotation = None
+        for arg in (args.vararg, args.kwarg):
+            if arg is not None:
+                arg.annotation = None
+        return node
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def generic_visit(self, node):
+        filled = {
+            field: bool(getattr(node, field))
+            for field in ("body", "orelse", "finalbody")
+            if isinstance(getattr(node, field, None), list)
+        }
+        node = super().generic_visit(node)
+        for field, had_statements in filled.items():
+            # Removing the only statement in a block leaves it empty, which the
+            # compiler rejects. Only a block that *had* statements can end up
+            # illegally empty: a `try`/`finally` has an empty `orelse` to begin
+            # with, and giving it one would mean an `else` with no `except`.
+            if had_statements and not getattr(node, field):
+                setattr(node, field, [ast.copy_location(ast.Pass(), node)])
+        return node
+
+
+def package_prefix(module, is_package, level):
+    """The dotted prefix a `level`-dot relative import resolves against.
+
+    Python counts the first dot as "the package I am in": for a submodule that
+    is its parent, for a package's own __init__ it is the package itself.
+    """
+    if level == 0:
+        return ""
+    parts = [] if module == main_module else module.split(".")
+    if not is_package:
+        parts = parts[:-1]
+    drop = level - 1
+    if drop:
+        parts = parts[:-drop] if drop <= len(parts) else []
+    return "".join(part + "." for part in parts)
+
+
+def import_targets(tree, module, is_package):
+    """Absolute module names imported by `tree`, in source order."""
     names = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):
-            if node.level == 0 and node.module:
-                names.append(node.module)
+            prefix = package_prefix(module, is_package, node.level)
+            if node.module:
+                names.append(prefix + node.module)
+            elif prefix:
+                # `from . import sub`: each name may itself be a submodule.
+                names.extend(prefix + alias.name for alias in node.names)
     return names
 
 
@@ -134,20 +213,43 @@ units = []
 done = set()
 
 
-def load(module, file_path):
+def find_module(name):
+    """`(path, is_package)` for a module sitting next to the script."""
+    relative = name.replace(".", "/")
+    candidate = root / (relative + ".py")
+    if candidate.is_file():
+        return candidate, False
+    candidate = root / relative / "__init__.py"
+    if candidate.is_file():
+        return candidate, True
+    return None
+
+
+def load(module, file_path, is_package):
     if module in done:
         return
     done.add(module)
     source = file_path.read_text(encoding="utf-8")
     tree = ast.parse(source, str(file_path))
-    for name in local_imports(tree):
-        candidate = root / (name.replace(".", "/") + ".py")
-        if candidate.is_file():
-            load(name, candidate)
-    units.extend(convert_code(compile(source, str(file_path), "exec"), module))
+    for name in import_targets(tree, module, is_package):
+        # Importing `a.b.c` runs `a` and `a.b` first, so the ancestors are
+        # loaded ahead of it -- the order Python itself uses, which matters
+        # because a package's __init__ can have side effects the submodule
+        # depends on.
+        parts = name.split(".")
+        for depth in range(1, len(parts) + 1):
+            ancestor = ".".join(parts[:depth])
+            found = find_module(ancestor)
+            if found:
+                load(ancestor, found[0], found[1])
 
 
-load(main_module, path)
+    tree = EraseAnnotations().visit(tree)
+    ast.fix_missing_locations(tree)
+    units.extend(convert_code(compile(tree, str(file_path), "exec"), module, is_package))
+
+
+load(main_module, path, False)
 print(json.dumps(units, separators=(",", ":")))
 "#;
 
@@ -186,6 +288,7 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
                 simple_name: unit.simple_name,
                 module: unit.module,
                 is_module_body: unit.is_module_body,
+                is_package: unit.is_package,
                 arg_count: unit.arg_count,
                 varnames: unit.varnames,
                 instructions: unit.instructions,

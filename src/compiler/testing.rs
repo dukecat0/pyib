@@ -54,6 +54,7 @@ pub(crate) fn function(name: &str, instructions: Vec<PyInstruction>) -> CodeUnit
         name: name.to_owned(),
         module: "__main__".to_owned(),
         is_module_body: false,
+        is_package: false,
         simple_name: name.to_owned(),
         arg_count: 0,
         varnames: Vec::new(),

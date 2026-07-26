@@ -62,19 +62,92 @@ macro_rules! internal_global {
     }};
 }
 
-pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Result<String, String> {
+/// Why a compile attempt stopped.
+enum CompileFailure {
+    /// A module body would not lower. The module cannot exist, but the program
+    /// may still work without it, so the caller retries with it removed.
+    ModuleBody(String, String),
+    Fatal(String),
+}
+
+pub fn compile_units_to_llvm_ir(units: &[CodeUnit], script_path: &Path) -> Result<String, String> {
+    // A module body that will not lower is not necessarily fatal: the module
+    // may only be imported from a branch the program never takes.
+    // `platformdirs/android.py` is the case in point -- it decorates with
+    // `@lru_cache(maxsize=1)`, which pyib does not model, and it is reached
+    // only when `$ANDROID_DATA` says the machine is a phone. Dropping it and
+    // trying again turns "cannot compile this program" into "cannot compile
+    // this module", and every import of it into a trap.
+    //
+    // Each retry removes at least one module, so this terminates.
+    let mut failed: HashSet<String> = HashSet::new();
+    loop {
+        match compile_once(units, script_path, &failed) {
+            Ok(ir) => return Ok(ir),
+            Err(CompileFailure::Fatal(message)) => return Err(message),
+            Err(CompileFailure::ModuleBody(module, reason)) => {
+                eprintln!("note: module '{module}' cannot be built ({reason}); importing it will exit(1)");
+                failed.insert(module);
+            }
+        }
+    }
+}
+
+fn compile_once(
+    units: &[CodeUnit],
+    _script_path: &Path,
+    already_failed: &HashSet<String>,
+) -> Result<String, CompileFailure> {
+    // Reported out of band so the body below can keep using `?` throughout.
+    let mut module_failure = None;
+    match compile_units_inner(units, already_failed, &mut module_failure) {
+        Ok(ir) => Ok(ir),
+        Err(message) => Err(match module_failure {
+            Some((module, reason)) => CompileFailure::ModuleBody(module, reason),
+            None => CompileFailure::Fatal(message),
+        }),
+    }
+}
+
+fn compile_units_inner(
+    units: &[CodeUnit],
+    already_failed: &HashSet<String>,
+    module_failure: &mut Option<(String, String)>,
+) -> Result<String, String> {
     // Compiled modules plus the natively provided ones, so both kinds resolve
     // through the same import machinery.
     let mut known_modules: HashSet<String> =
         units.iter().map(|unit| unit.module.clone()).collect();
     known_modules.extend(builtin_module_names().into_iter().map(str::to_owned));
+
+    // The import bindings are needed twice: once to work out what
+    // `sys.platform` and `TYPE_CHECKING` are, so the dead arms can go, and
+    // again afterwards because the bindings a dead arm made must not survive
+    // it. Everything downstream sees only the pruned units.
+    let mut units = units.to_vec();
+    let (branch_aliases, branch_module_refs) = collect_import_aliases(&units, &known_modules);
+    prune_dead_code(&mut units, &branch_aliases, &branch_module_refs);
+    prune_unused_modules(&mut units);
+    // A module that is gone must stop being importable, or an import left in
+    // reachable code would silently resolve to nothing.
+    let known_modules: HashSet<String> = units
+        .iter()
+        .map(|unit| unit.module.clone())
+        .chain(builtin_module_names().into_iter().map(str::to_owned))
+        .collect();
+    let unavailable_modules =
+        resolve_unavailable_modules(&mut units, &known_modules, already_failed)?;
+    let units = &units[..];
+
+    let import_names = collect_import_names(units);
     let (aliases, module_refs) = collect_import_aliases(units, &known_modules);
     let imported_names: HashSet<String> = aliases
         .keys()
         .chain(module_refs.keys())
         .cloned()
         .collect();
-    let classes = collect_classes(units);
+    let mut classes = collect_classes(units);
+    resolve_class_bases(&mut classes, &aliases);
     let uses_environ = units.iter().any(|unit| {
         unit.instructions.iter().any(|instr| {
             matches!(instr.opname.as_str(), "LOAD_ATTR" | "LOAD_METHOD")
@@ -434,6 +507,8 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
         aliases,
         module_refs,
         known_modules,
+        unavailable_modules,
+        import_names,
         object_class_ptr,
         object_attrs_ptr,
         next_object_id_ptr,
@@ -447,6 +522,11 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
     emit_string_eq_function(&mut state)?;
     emit_string_cmp_function(&mut state)?;
 
+    // `PYIB_STRICT=1` restores the old behaviour, where any unit pyib cannot
+    // lower fails the whole build.
+    let strict_units = std::env::var_os("PYIB_STRICT").is_some();
+    let mut stubbed: Vec<(String, String)> = Vec::new();
+
     for unit in units {
         // A class body is only a recipe for building the class -- it assigns
         // __module__/__qualname__ and the methods. `collect_classes` already
@@ -459,7 +539,36 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], _script_path: &Path) -> Resu
             .get(&unit.name)
             .cloned()
             .unwrap_or_default();
-        emit_code_unit(&mut state, unit, spec)?;
+        if let Err(reason) = emit_code_unit(&mut state, unit, spec) {
+            // A module body is the program's setup, so a failure there is
+            // fatal: stubbing it would skip the initialisation silently. Any
+            // other unit becomes a stub that reports and exits if it is ever
+            // called, which is what lets a real library compile -- they all
+            // carry code for platforms and features the caller never reaches.
+            if unit.is_module_body || strict_units {
+                // The script's own body is the program; there is nothing to
+                // fall back to. Any other module body can be dropped and the
+                // compile retried without it.
+                if unit.is_module_body && !strict_units && unit.module != "__main__" {
+                    *module_failure = Some((unit.module.clone(), reason.clone()));
+                }
+                return Err(reason);
+            }
+            emit_unsupported_stub(&mut state, unit, &reason)?;
+            stubbed.push((unit.name.clone(), reason));
+        }
+    }
+
+    if !stubbed.is_empty() {
+        // Worth saying out loud: the binary is only correct for as long as
+        // nothing calls one of these.
+        eprintln!(
+            "note: {} function(s) could not be lowered and will exit(1) if called:",
+            stubbed.len()
+        );
+        for (name, reason) in &stubbed {
+            eprintln!("  {name}: {reason}");
+        }
     }
 
     let main_fn = state
@@ -524,6 +633,94 @@ pub(crate) fn optimize_module_for_output(module: &Module<'_>) -> Result<(), Stri
     module
         .run_passes("default<O1>", &target_machine, PassBuilderOptions::create())
         .map_err(|msg| format!("LLVM optimization failed: {msg}"))
+}
+
+/// Replace a unit pyib could not lower with a body that reports and exits.
+///
+/// One unsupported opcode used to fail the whole build, which is untenable for
+/// a real library: every one of them carries branches for platforms and
+/// features the caller never touches. `platformdirs` is typical -- eight
+/// generator methods and a `with` block that `user_config_dir` never reaches.
+///
+/// The stub keeps the `{double, i32}` signature, so call sites are unchanged
+/// and nothing else has to know. It is a loud failure, not a wrong answer: the
+/// program is correct for as long as it does not call one, and says so on
+/// stderr the moment it does.
+///
+/// Granularity is the whole unit, so this does *not* excuse an unsupported
+/// construct sitting in a rarely-taken branch of a function that does get
+/// called -- that still has to be implemented for real.
+pub(crate) fn emit_unsupported_stub<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &CodeUnit,
+    reason: &str,
+) -> Result<(), String> {
+    let function = *state
+        .functions
+        .get(&unit.name)
+        .ok_or_else(|| format!("missing function for code unit {}", unit.name))?;
+
+    // The failed attempt left partial blocks behind; they may reference values
+    // defined in each other, so they come out last-first.
+    for block in function.get_basic_blocks().into_iter().rev() {
+        unsafe {
+            block
+                .delete()
+                .map_err(|_| format!("could not discard partial body for {}", unit.name))?;
+        }
+    }
+
+    let entry = state.context.append_basic_block(function, "unsupported");
+    state.builder.position_at_end(entry);
+    emit_trap(state, &format!("pyib: {} is not supported ({reason})", unit.name))
+}
+
+/// Write one line to stderr and exit(1), terminating the current block.
+///
+/// The emit loop stops at a terminated block, so anything the bytecode had
+/// after this point is simply not lowered -- which is what lets a trap stand in
+/// for an instruction mid-stream, not just for a whole function body.
+pub(crate) fn emit_trap<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    message: &str,
+) -> Result<(), String> {
+    let (msg_ptr, len) = intern_cstr_global(state, &format!("{message}\n"));
+    let write_fn = state.module.get_function("write").unwrap_or_else(|| {
+        state.module.add_function(
+            "write",
+            state.i32_type.fn_type(
+                &[
+                    state.i32_type.into(),
+                    state.ptr_type.into(),
+                    state.i32_type.into(),
+                ],
+                false,
+            ),
+            None,
+        )
+    });
+    state
+        .builder
+        .build_call(
+            write_fn,
+            &[
+                state.i32_type.const_int(2, false).into(),
+                msg_ptr.into(),
+                state.i32_type.const_int(len as u64, false).into(),
+            ],
+            "write_trap",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_call(
+            state.exit_fn,
+            &[state.i32_type.const_int(1, false).into()],
+            "exit_trap",
+        )
+        .map_err(builder_error)?;
+    state.builder.build_unreachable().map_err(builder_error)?;
+    Ok(())
 }
 
 pub(crate) fn emit_code_unit<'ctx>(
@@ -692,6 +889,7 @@ pub(crate) fn emit_code_unit<'ctx>(
             object_attrs_ptr,
             next_object_id_ptr,
             object_table_capacity_ptr,
+            unit_name: unit.name.clone(),
             module: unit.module.clone(),
             known_string_locals: HashMap::new(),
             known_tag_locals: HashMap::new(),
@@ -770,6 +968,7 @@ pub(crate) fn emit_code_unit<'ctx>(
         object_attrs_ptr: state.object_attrs_ptr,
         next_object_id_ptr: state.next_object_id_ptr,
         object_table_capacity_ptr: state.object_table_capacity_ptr,
+        unit_name: unit.name.clone(),
         module: unit.module.clone(),
         known_string_locals: HashMap::new(),
         known_tag_locals: HashMap::new(),
