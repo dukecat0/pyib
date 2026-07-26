@@ -13,18 +13,111 @@ pub(crate) fn emit_get_iter<'ctx>(
     let is_known_range = unit.range_for_iters.contains(&for_iter_offset)
         || known_or_const_tag(iterable, TAG_RANGE);
 
-    let current_ptr = state
-        .builder
-        .build_alloca(state.f64_type, &format!("iter{for_iter_offset}_current"))
-        .map_err(builder_error)?;
-    let end_ptr = state
-        .builder
-        .build_alloca(state.f64_type, &format!("iter{for_iter_offset}_end"))
-        .map_err(builder_error)?;
-    let step_ptr = state
-        .builder
-        .build_alloca(state.f64_type, &format!("iter{for_iter_offset}_step"))
-        .map_err(builder_error)?;
+    // Iterating a generator is not a counted loop: there is no length to reach,
+    // only "call it again and see". The marker carries the generator through to
+    // `FOR_ITER`, which drives it.
+    // Driving a generator is not a counted loop, so which kind of loop to emit
+    // has to be decided here, from the compile-time tag. A generator that
+    // arrives without one -- read from a module global, say, where the tag is
+    // dropped at the block boundary -- would silently be read as a list id, so
+    // it is refused instead. `for v in gen(...)` and a generator held in a
+    // local both keep their tag and are unaffected.
+    if !state.generators.is_empty()
+        && iterable.known_tag.is_none()
+        && iterable.runtime.tag.get_zero_extended_constant().is_none()
+    {
+        // The counted loop below would read the generator id as a list id and
+        // quietly iterate nothing, so check at runtime and stop instead. Only
+        // this one tag is rejected; every other unknown iterable still reaches
+        // the ordinary dispatch.
+        let function = state
+            .builder
+            .get_insert_block()
+            .and_then(|block| block.get_parent())
+            .ok_or_else(|| error_at(instruction, "missing function for GET_ITER"))?;
+        let is_generator = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                iterable.runtime.tag,
+                tag_const(state, TAG_GENERATOR),
+                "iter_is_generator",
+            )
+            .map_err(builder_error)?;
+        let trap_bb = state.context.append_basic_block(function, "iter_gen_untyped");
+        let ok_bb = state.context.append_basic_block(function, "iter_not_generator");
+        state
+            .builder
+            .build_conditional_branch(is_generator, trap_bb, ok_bb)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(trap_bb);
+        emit_trap(
+            state,
+            "pyib: this generator reached a loop without a compile-time tag; \
+             iterate the call directly or hold it in a local",
+        )?;
+        state.builder.position_at_end(ok_bb);
+    }
+    if known_or_const_tag(iterable, TAG_GENERATOR) {
+        unit.iterators.insert(
+            for_iter_offset,
+            IteratorSlots {
+                current_ptr: state
+                    .builder
+                    .build_alloca(state.f64_type, "gen_iter_unused")
+                    .map_err(builder_error)?,
+                end_ptr: state
+                    .builder
+                    .build_alloca(state.f64_type, "gen_iter_unused_end")
+                    .map_err(builder_error)?,
+                step_ptr: state
+                    .builder
+                    .build_alloca(state.f64_type, "gen_iter_unused_step")
+                    .map_err(builder_error)?,
+            },
+        );
+        return push_value_info(state, unit, iterable);
+    }
+
+    // A loop inside a generator keeps its place in the generator's frame: on
+    // resume the allocas would be fresh, so the loop would start over.
+    let frame_slot = |state: &CompilerState<'ctx>, which: usize, name: &str| {
+        let frame = unit.gen_frame.as_ref().unwrap();
+        let nth = frame.iter_index[&for_iter_offset];
+        emit_frame_slot(
+            state,
+            frame.values,
+            state.f64_type.into(),
+            frame.iter_base + nth * GEN_ITER_SLOTS + which,
+            name,
+        )
+    };
+    let in_generator = unit
+        .gen_frame
+        .as_ref()
+        .is_some_and(|frame| frame.iter_index.contains_key(&for_iter_offset));
+    let (current_ptr, end_ptr, step_ptr) = if in_generator {
+        (
+            frame_slot(state, 0, "gen_iter_current")?,
+            frame_slot(state, 1, "gen_iter_end")?,
+            frame_slot(state, 2, "gen_iter_step")?,
+        )
+    } else {
+        (
+            state
+                .builder
+                .build_alloca(state.f64_type, &format!("iter{for_iter_offset}_current"))
+                .map_err(builder_error)?,
+            state
+                .builder
+                .build_alloca(state.f64_type, &format!("iter{for_iter_offset}_end"))
+                .map_err(builder_error)?,
+            state
+                .builder
+                .build_alloca(state.f64_type, &format!("iter{for_iter_offset}_step"))
+                .map_err(builder_error)?,
+        )
+    };
 
     let (start_value, end_value, step_value) = if is_known_range {
         if let Some((start, stop, step)) = unit.range_args.take() {
@@ -159,10 +252,42 @@ pub(crate) fn emit_for_iter<'ctx>(
 ) -> Result<(), String> {
     let iter_marker_info = pop_value_info(state, unit)?;
     let iter_marker = iter_marker_info.runtime;
-    let slots = *unit
+    let mut slots = *unit
         .iterators
         .get(&instruction.offset)
         .ok_or_else(|| error_at(instruction, "FOR_ITER missing iterator state"))?;
+    // In a generator these point into the heap frame, and the pointers were
+    // computed back in the `GET_ITER` block. A resume can enter this loop
+    // directly from the entry switch, which does not pass through that block,
+    // so those pointers would not dominate their uses here -- recompute them.
+    if let Some(frame) = unit.gen_frame.as_ref() {
+        if let Some(nth) = frame.iter_index.get(&instruction.offset).copied() {
+            let base = frame.iter_base + nth * GEN_ITER_SLOTS;
+            slots = IteratorSlots {
+                current_ptr: emit_frame_slot(
+                    state,
+                    frame.values,
+                    state.f64_type.into(),
+                    base,
+                    "gen_iter_current",
+                )?,
+                end_ptr: emit_frame_slot(
+                    state,
+                    frame.values,
+                    state.f64_type.into(),
+                    base + 1,
+                    "gen_iter_end",
+                )?,
+                step_ptr: emit_frame_slot(
+                    state,
+                    frame.values,
+                    state.f64_type.into(),
+                    base + 2,
+                    "gen_iter_step",
+                )?,
+            };
+        }
+    }
     let body_bb = next_bb.ok_or_else(|| error_at(instruction, "FOR_ITER has no body block"))?;
     let end_offset = jump_target(instruction)?;
     let end_bb = *unit.offset_to_block.get(&end_offset).ok_or_else(|| {
@@ -171,6 +296,35 @@ pub(crate) fn emit_for_iter<'ctx>(
             format!("FOR_ITER target offset {end_offset} not found"),
         )
     })?;
+
+    // Driving a generator: step it, and let the `done` flag decide whether the
+    // value it returned is an item or the end.
+    if known_or_const_tag(iter_marker_info, TAG_GENERATOR) {
+        let item = emit_generator_step(state, iter_marker)?;
+        let finished = emit_generator_done(state)?;
+        let yield_bb = state
+            .context
+            .append_basic_block(
+                state
+                    .builder
+                    .get_insert_block()
+                    .and_then(|block| block.get_parent())
+                    .ok_or_else(|| error_at(instruction, "missing function for FOR_ITER"))?,
+                &format!("for{}_gen_yield", instruction.offset),
+            );
+        state
+            .builder
+            .build_conditional_branch(finished, end_bb, yield_bb)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(yield_bb);
+        push_value(state, unit, iter_marker)?;
+        push_value(state, unit, item)?;
+        state
+            .builder
+            .build_unconditional_branch(body_bb)
+            .map_err(builder_error)?;
+        return Ok(());
+    }
 
     let current = state
         .builder

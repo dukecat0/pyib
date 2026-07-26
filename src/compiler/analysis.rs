@@ -1732,6 +1732,8 @@ pub(crate) fn is_supported_opcode(opname: &str) -> bool {
             | "BEFORE_WITH"
             | "WITH_EXCEPT_START"
             | "LOAD_FAST_AND_CLEAR"
+            | "RETURN_GENERATOR"
+            | "YIELD_VALUE"
             | "LIST_APPEND"
             | "CALL_INTRINSIC_1"
             | "CALL_FUNCTION"

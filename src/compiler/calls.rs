@@ -427,6 +427,31 @@ pub(crate) fn emit_call<'ctx>(
         }
     }
 
+    // A generator has to be *driven*, not indexed: these all read a length and
+    // walk it, which on a generator id would quietly read the list tables and
+    // give an empty result. Only iteration drives one, so anything else is
+    // refused rather than answered wrongly.
+    if matches!(
+        unit.call_targets.last(),
+        Some(CallTarget::List)
+            | Some(CallTarget::Tuple)
+            | Some(CallTarget::Reversed)
+            | Some(CallTarget::Sum)
+            | Some(CallTarget::Min)
+            | Some(CallTarget::Max)
+            | Some(CallTarget::Len)
+    ) && args
+        .first()
+        .is_some_and(|arg| known_or_const_tag(*arg, TAG_GENERATOR))
+    {
+        return Err(error_at(
+            instruction,
+            "a generator can only be consumed by a `for` loop; \
+             list(), tuple(), sum(), min(), max(), len(), and reversed() over one \
+             are not supported",
+        ));
+    }
+
     match unit.call_targets.pop() {
         Some(CallTarget::Print) => {
             emit_print_call(state, &args)?;
@@ -765,11 +790,25 @@ pub(crate) fn emit_call<'ctx>(
             push_value(state, unit, result)
         }
         Some(CallTarget::UserFunction(name)) => {
+            let bound = bind_call_arguments(state, unit, instruction, &name, &args, kw_names.as_deref())?;
+            // Calling a generator function does not run it: it builds the
+            // generator and leaves the body for the first `next()`.
+            if state.generators.contains_key(&name) {
+                let generator = emit_make_generator(state, unit, &name, &bound)?;
+                return push_value_info(
+                    state,
+                    unit,
+                    StackValueInfo {
+                        runtime: generator,
+                        known_string_id: None,
+                        known_tag: Some(TAG_GENERATOR),
+                    },
+                );
+            }
             let callee = *state
                 .functions
                 .get(&name)
                 .ok_or_else(|| error_at(instruction, format!("function '{name}' is undefined")))?;
-            let bound = bind_call_arguments(state, unit, instruction, &name, &args, kw_names.as_deref())?;
             let mut call_args = Vec::with_capacity(bound.len() * 2);
             for arg in &bound {
                 call_args.push(arg.value.into());

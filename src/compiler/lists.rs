@@ -60,6 +60,15 @@ pub(crate) fn emit_unit_return<'ctx>(
     unit: &UnitState<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
+    // A generator returning means it is exhausted, not that it produced a
+    // value. The flag is what the driving loop reads to stop.
+    if unit.gen_frame.is_some() {
+        state
+            .builder
+            .build_store(state.gen_done_ptr, state.i32_type.const_int(1, false))
+            .map_err(builder_error)?;
+        return emit_tagged_return(state, none_value(state));
+    }
     // Spill through allocas so the cleanup below cannot clobber the value.
     let ret_ptr = state
         .builder

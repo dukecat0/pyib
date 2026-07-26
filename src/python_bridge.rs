@@ -38,6 +38,10 @@ struct ExtractedCodeUnit {
     arg_count: usize,
     #[serde(default)]
     vararg_name: Option<String>,
+    #[serde(default)]
+    is_generator: bool,
+    #[serde(default)]
+    stack_size: usize,
     varnames: Vec<String>,
     instructions: Vec<PyInstruction>,
     #[serde(default)]
@@ -88,6 +92,7 @@ def exception_table(code_obj):
 
 
 CO_VARARGS = 0x04
+CO_GENERATOR = 0x20
 
 
 def vararg_name(code_obj):
@@ -121,6 +126,10 @@ def convert_code(code_obj, module, is_package):
             "is_package": is_package,
             "arg_count": code_obj.co_argcount,
             "vararg_name": vararg_name(code_obj),
+            # A generator suspends and resumes, so its frame outlives each call
+            # and cannot live in allocas like every other unit's.
+            "is_generator": bool(code_obj.co_flags & CO_GENERATOR),
+            "stack_size": code_obj.co_stacksize,
             "varnames": list(code_obj.co_varnames),
             "instructions": [convert_instruction(i) for i in dis.get_instructions(code_obj)],
             "exception_table": exception_table(code_obj),
@@ -312,6 +321,8 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
                 is_package: unit.is_package,
                 arg_count: unit.arg_count,
                 vararg_name: unit.vararg_name,
+                is_generator: unit.is_generator,
+                stack_size: unit.stack_size,
                 varnames: unit.varnames,
                 instructions: unit.instructions,
                 exception_table: unit.exception_table,

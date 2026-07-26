@@ -214,6 +214,39 @@ fn compile_units_inner(
         list_table_capacity_ptr = dummy;
     }
 
+    // One entry per live generator: which function it belongs to, where to
+    // resume, its stack pointer, and the two heap buffers holding its frame.
+    let generators = collect_generators(units);
+    let uses_generators = !generators.is_empty();
+    let gen_done_ptr = internal_global!(&module, i32_type, "pyib_gen_done");
+    let (
+        gen_kind_ptr,
+        gen_state_ptr,
+        gen_sp_ptr,
+        gen_values_ptr,
+        gen_tags_ptr,
+        next_gen_id_ptr,
+        gen_table_capacity_ptr,
+    );
+    if uses_generators {
+        gen_kind_ptr = internal_global!(&module, ptr_type, "pyib_gen_kind");
+        gen_state_ptr = internal_global!(&module, ptr_type, "pyib_gen_state");
+        gen_sp_ptr = internal_global!(&module, ptr_type, "pyib_gen_sp");
+        gen_values_ptr = internal_global!(&module, ptr_type, "pyib_gen_values");
+        gen_tags_ptr = internal_global!(&module, ptr_type, "pyib_gen_tags");
+        next_gen_id_ptr = internal_global!(&module, i32_type, "pyib_next_gen_id");
+        gen_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_gen_table_capacity");
+    } else {
+        let dummy = internal_global!(&module, ptr_type, "_");
+        gen_kind_ptr = dummy;
+        gen_state_ptr = dummy;
+        gen_sp_ptr = dummy;
+        gen_values_ptr = dummy;
+        gen_tags_ptr = dummy;
+        next_gen_id_ptr = dummy;
+        gen_table_capacity_ptr = dummy;
+    }
+
     let (
         object_class_ptr,
         object_attrs_ptr,
@@ -438,13 +471,20 @@ fn compile_units_inner(
         } else {
             format!("py_fn_{}", sanitize_ident(&unit.name))
         };
-        // One `(value, tag)` pair per positional parameter, plus one more for
-        // the `*args` tuple when the function takes one.
-        let pair_count = unit.arg_count + usize::from(unit.vararg_name.is_some());
-        let mut params = Vec::with_capacity(pair_count * 2);
-        for _ in 0..pair_count {
-            params.push(f64_type.into());
+        // A generator step takes only the generator id: its arguments were
+        // stored into the frame when the generator was built, and each call
+        // resumes rather than starts.
+        let mut params: Vec<inkwell::types::BasicMetadataTypeEnum> = Vec::new();
+        if generators.contains_key(&unit.name) {
             params.push(i32_type.into());
+        } else {
+            // One `(value, tag)` pair per positional parameter, plus one more
+            // for the `*args` tuple when the function takes one.
+            let pair_count = unit.arg_count + usize::from(unit.vararg_name.is_some());
+            for _ in 0..pair_count {
+                params.push(f64_type.into());
+                params.push(i32_type.into());
+            }
         }
         let function =
             module.add_function(&function_name, tagged_type.fn_type(&params, false), None);
@@ -503,7 +543,15 @@ fn compile_units_inner(
 
     check_import_shadowing(units, &aliases, &module_refs, &function_names, &classes)?;
 
-    let function_return_tags = infer_function_return_tags(units);
+    let mut function_return_tags = infer_function_return_tags(units);
+    // Calling a generator function yields a generator, whatever the `return`s
+    // inside its body say. Recording that here is what keeps the tag on a
+    // generator stored in a variable: the specializer reads these tags, and
+    // without one the tag is lost at the first block boundary and the loop
+    // driving it would read the generator id as a list.
+    for name in generators.keys() {
+        function_return_tags.insert(name.clone(), Some(TAG_GENERATOR));
+    }
     let unit_specializations = analyze_units(units, &function_names, &function_return_tags);
 
     let mut state = CompilerState {
@@ -577,6 +625,15 @@ fn compile_units_inner(
         aliases,
         module_refs,
         known_modules,
+        gen_kind_ptr,
+        gen_state_ptr,
+        gen_sp_ptr,
+        gen_values_ptr,
+        gen_tags_ptr,
+        next_gen_id_ptr,
+        gen_table_capacity_ptr,
+        gen_done_ptr,
+        generators,
         call_position_loads,
         unavailable_modules,
         import_names,
@@ -810,18 +867,57 @@ pub(crate) fn emit_code_unit<'ctx>(
     let entry = state.context.append_basic_block(function, "entry");
     state.builder.position_at_end(entry);
 
-    let stack_ptr = state
-        .builder
-        .build_alloca(state.stack_type, "stack")
-        .map_err(builder_error)?;
-    let tag_stack_ptr = state
-        .builder
-        .build_alloca(state.tag_stack_type, "stack_tags")
-        .map_err(builder_error)?;
-    let sp_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "sp")
-        .map_err(builder_error)?;
+    // A generator's frame has to survive between calls, so it lives on the
+    // heap and is reached through the generator id this step was called with.
+    // Everything downstream refers to the frame through these pointers and so
+    // needs no changes; `push_value` GEPs an array type off `stack_ptr` either
+    // way, and neither knows nor cares where the memory came from.
+    let generator = state.generators.get(&unit.name).cloned();
+    let (stack_ptr, tag_stack_ptr, sp_ptr, gen_frame) = match &generator {
+        Some(info) => {
+            let id = function
+                .get_nth_param(0)
+                .ok_or_else(|| format!("generator {} has no id parameter", unit.name))?
+                .into_int_value();
+            let frame = emit_generator_frame(state, id)?;
+            let stack_ptr = emit_frame_slot(
+                state,
+                frame.values,
+                state.f64_type.into(),
+                info.stack_base(),
+                "gen_stack",
+            )?;
+            let tag_stack_ptr = emit_frame_slot(
+                state,
+                frame.tags,
+                state.i32_type.into(),
+                info.local_count,
+                "gen_stack_tags",
+            )?;
+            let slots = GeneratorFrameSlots {
+                values: frame.values,
+                state_ptr: frame.state_ptr,
+                iter_base: info.iter_base(),
+                iter_index: info.iter_index.clone(),
+            };
+            (stack_ptr, tag_stack_ptr, frame.sp_ptr, Some(slots))
+        }
+        None => {
+            let stack_ptr = state
+                .builder
+                .build_alloca(state.stack_type, "stack")
+                .map_err(builder_error)?;
+            let tag_stack_ptr = state
+                .builder
+                .build_alloca(state.tag_stack_type, "stack_tags")
+                .map_err(builder_error)?;
+            let sp_ptr = state
+                .builder
+                .build_alloca(state.i32_type, "sp")
+                .map_err(builder_error)?;
+            (stack_ptr, tag_stack_ptr, sp_ptr, None)
+        }
+    };
     let list_value_ptrs_ptr = state.list_value_ptrs_ptr;
     let list_tag_ptrs_ptr = state.list_tag_ptrs_ptr;
     let list_lengths_ptr = state.list_lengths_ptr;
@@ -851,7 +947,43 @@ pub(crate) fn emit_code_unit<'ctx>(
     let unit_global_names = collect_unit_global_names(unit);
 
     let mut local_reprs = HashMap::new();
+    // A generator's locals live in its frame, at the `co_varnames` index, and
+    // are always tagged: unboxing one would lose its type across a suspension.
+    if let Some(info) = &generator {
+        let frame = gen_frame
+            .as_ref()
+            .ok_or_else(|| format!("generator {} has no frame", unit.name))?;
+        let tags = emit_generator_frame(
+            state,
+            function
+                .get_nth_param(0)
+                .ok_or_else(|| format!("generator {} has no id parameter", unit.name))?
+                .into_int_value(),
+        )?
+        .tags;
+        for (index, name) in unit.varnames.iter().enumerate() {
+            let value = emit_frame_slot(
+                state,
+                frame.values,
+                state.f64_type.into(),
+                index,
+                &format!("{}_slot", sanitize_ident(name)),
+            )?;
+            let tag = emit_frame_slot(
+                state,
+                tags,
+                state.i32_type.into(),
+                index,
+                &format!("{}_tag_slot", sanitize_ident(name)),
+            )?;
+            local_reprs.insert(name.clone(), LocalRepr::Tagged { value, tag });
+        }
+        let _ = info;
+    }
     for name in collect_variable_names(unit) {
+        if local_reprs.contains_key(&name) {
+            continue;
+        }
         let ident = sanitize_ident(&name);
         if unit_global_names.contains(&name) {
             // Through the alias map, so `from m import LIMIT` binds the local
@@ -893,7 +1025,14 @@ pub(crate) fn emit_code_unit<'ctx>(
         }
     }
 
-    let fast_names = collect_fast_index_names(unit);
+    // A generator's arguments were stored into its frame when it was built, so
+    // there is nothing to copy out of the parameter list -- there is no
+    // parameter list, only the id.
+    let fast_names = if generator.is_some() {
+        BTreeMap::new()
+    } else {
+        collect_fast_index_names(unit)
+    };
     // The `*args` tuple is the pair just past the positional ones. It is named
     // rather than indexed because its `co_varnames` slot sits after any
     // keyword-only parameters, which is not `arg_count`.
@@ -901,7 +1040,9 @@ pub(crate) fn emit_code_unit<'ctx>(
         .filter_map(|index| fast_names.get(&index).map(|name| (index, name)))
         .collect();
     if let Some(name) = &unit.vararg_name {
-        bound_params.push((unit.arg_count, name));
+        if generator.is_none() {
+            bound_params.push((unit.arg_count, name));
+        }
     }
     for (index, name) in bound_params {
         {
@@ -970,6 +1111,7 @@ pub(crate) fn emit_code_unit<'ctx>(
             object_attrs_ptr,
             next_object_id_ptr,
             object_table_capacity_ptr,
+            gen_frame: None,
             unit_name: unit.name.clone(),
             is_module_body: unit.is_module_body,
             module: unit.module.clone(),
@@ -998,7 +1140,11 @@ pub(crate) fn emit_code_unit<'ctx>(
         return Ok(());
     }
 
-    let leaders = build_cfg_leaders(&unit.instructions, &unit.exception_table);
+    let mut leaders = build_cfg_leaders(&unit.instructions, &unit.exception_table);
+    // Every offset the entry switch can jump to has to start a block, or it
+    // would land mid-block and the values defined above it in that block would
+    // not dominate their uses.
+    leaders.extend(generator_resume_targets(unit, &state.generators));
     let blocks = split_blocks(&unit.instructions, &leaders);
     let mut llvm_blocks = Vec::with_capacity(blocks.len());
     let mut offset_to_block = HashMap::new();
@@ -1022,12 +1168,40 @@ pub(crate) fn emit_code_unit<'ctx>(
     let first_bb = *offset_to_block
         .get(&first_offset)
         .ok_or_else(|| format!("missing first basic block for offset {first_offset}"))?;
-    state
-        .builder
-        .build_unconditional_branch(first_bb)
-        .map_err(builder_error)?;
+    // A generator re-enters where it left off. Every resume offset is a block
+    // leader (see `generator_resume_targets`), so the switch lands at the top
+    // of a block and no value defined earlier in one has to dominate it --
+    // which is exactly why the frame had to leave the allocas.
+    if let (Some(info), Some(frame)) = (&generator, &gen_frame) {
+        let resume = state
+            .builder
+            .build_load(state.i32_type, frame.state_ptr, "gen_resume")
+            .map_err(builder_error)?
+            .into_int_value();
+        let mut cases = Vec::with_capacity(info.resume_offsets.len());
+        for (index, offset) in info.resume_offsets.iter().enumerate() {
+            let block = *offset_to_block.get(offset).ok_or_else(|| {
+                format!("generator {} has no block at resume offset {offset}", unit.name)
+            })?;
+            cases.push((state.i32_type.const_int(index as u64, false), block));
+        }
+        let default = cases
+            .first()
+            .map(|(_, block)| *block)
+            .unwrap_or(first_bb);
+        state
+            .builder
+            .build_switch(resume, default, &cases)
+            .map_err(builder_error)?;
+    } else {
+        state
+            .builder
+            .build_unconditional_branch(first_bb)
+            .map_err(builder_error)?;
+    }
 
     let mut unit_state = UnitState {
+        gen_frame,
         stack_ptr,
         tag_stack_ptr,
         sp_ptr,

@@ -35,6 +35,74 @@ pub(crate) const TAG_CLASS: u64 = 13;
 /// observed. It covers `with p.open() as f: f.read()`, which is the shape
 /// config-reading code uses.
 pub(crate) const TAG_FILE: u64 = 14;
+/// A suspended generator. The payload is an id indexing the `pyib_gen_*`
+/// tables: which generator function it belongs to, where in that function to
+/// resume, and the heap frame holding its locals, operand stack, and loop
+/// iterators.
+pub(crate) const TAG_GENERATOR: u64 = 15;
+/// Frame slots reserved per `FOR_ITER` in a generator body, for the iterator's
+/// current/end/step. A loop spanning a `yield` has to find its place again on
+/// resume, so these cannot be allocas either.
+pub(crate) const GEN_ITER_SLOTS: usize = 3;
+pub(crate) const INITIAL_GEN_TABLE_CAPACITY: u64 = 64;
+
+/// The parts of a generator's frame the emitters need while lowering its body.
+#[derive(Clone)]
+pub(crate) struct GeneratorFrameSlots<'ctx> {
+    pub(crate) values: PointerValue<'ctx>,
+    /// Where to record the resume index before returning from a `yield`.
+    pub(crate) state_ptr: PointerValue<'ctx>,
+    pub(crate) iter_base: usize,
+    pub(crate) iter_index: HashMap<usize, usize>,
+}
+
+/// What a generator unit needs to build and re-enter its frame.
+///
+/// The frame is two heap buffers rather than allocas, because it has to
+/// survive between calls. Laying it out here rather than at each use keeps the
+/// offsets in one place:
+///
+/// ```text
+/// values (f64):  [locals][iterator current/end/step, 3 per FOR_ITER][operand stack]
+/// tags   (i32):  [locals]                                           [operand stack]
+/// ```
+#[derive(Clone, Debug)]
+pub(crate) struct GeneratorInfo {
+    /// Dense index used as the runtime `kind`, so a step call can dispatch to
+    /// the right function.
+    pub(crate) index: u64,
+    pub(crate) local_count: usize,
+    pub(crate) iter_count: usize,
+    pub(crate) stack_size: usize,
+    /// Bytecode offsets that a resume can land on, in the order the entry
+    /// switch numbers them. Index 0 is the body start; the rest follow each
+    /// `YIELD_VALUE`.
+    pub(crate) resume_offsets: Vec<usize>,
+    /// `YIELD_VALUE` offset -> the resume index to record before returning.
+    pub(crate) yield_resume: HashMap<usize, usize>,
+    /// `FOR_ITER` offset -> which set of iterator slots in the frame it uses.
+    pub(crate) iter_index: HashMap<usize, usize>,
+}
+
+impl GeneratorInfo {
+    /// Where the iterator slots start in the values buffer.
+    pub(crate) fn iter_base(&self) -> usize {
+        self.local_count
+    }
+
+    /// Where the operand stack starts in the values buffer.
+    pub(crate) fn stack_base(&self) -> usize {
+        self.local_count + self.iter_count * GEN_ITER_SLOTS
+    }
+
+    pub(crate) fn value_slots(&self) -> usize {
+        self.stack_base() + self.stack_size
+    }
+
+    pub(crate) fn tag_slots(&self) -> usize {
+        self.local_count + self.stack_size
+    }
+}
 /// Unit name of the compiled script's own module body.
 pub(crate) const MAIN_MODULE_BODY: &str = "__main__:<module>";
 pub(crate) const INITIAL_OBJECT_TABLE_CAPACITY: u64 = 256;
@@ -91,6 +159,12 @@ pub struct CodeUnit {
     /// site packs whatever positional arguments are left over into a tuple and
     /// passes it as one extra parameter pair.
     pub vararg_name: Option<String>,
+    /// Whether this unit is a generator. Calling it builds a generator instead
+    /// of running the body.
+    pub is_generator: bool,
+    /// `co_stacksize`: how deep this unit's operand stack can get. Only a
+    /// generator needs it, to size the stack inside its heap frame.
+    pub stack_size: usize,
     pub varnames: Vec<String>,
     pub instructions: Vec<PyInstruction>,
     pub exception_table: Vec<ExceptionEntry>,
@@ -147,6 +221,22 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) ftell_fn: FunctionValue<'ctx>,
     pub(crate) fread_fn: FunctionValue<'ctx>,
     pub(crate) fclose_fn: FunctionValue<'ctx>,
+    /// Generator tables, indexed by generator id. `kind` says which generator
+    /// function the id belongs to, which is what lets a `for` loop over a
+    /// generator whose origin is only known at runtime call the right one.
+    pub(crate) gen_kind_ptr: PointerValue<'ctx>,
+    pub(crate) gen_state_ptr: PointerValue<'ctx>,
+    pub(crate) gen_sp_ptr: PointerValue<'ctx>,
+    pub(crate) gen_values_ptr: PointerValue<'ctx>,
+    pub(crate) gen_tags_ptr: PointerValue<'ctx>,
+    pub(crate) next_gen_id_ptr: PointerValue<'ctx>,
+    pub(crate) gen_table_capacity_ptr: PointerValue<'ctx>,
+    /// Set by a generator step before returning: 1 when the generator is
+    /// finished, so the value it returned is not an item. A global rather than
+    /// a wider return type, matching how exceptions are signalled.
+    pub(crate) gen_done_ptr: PointerValue<'ctx>,
+    /// Generator units by name, with the frame layout each one needs.
+    pub(crate) generators: HashMap<String, GeneratorInfo>,
     /// libc's `char **environ`.
     pub(crate) environ_ptr: PointerValue<'ctx>,
     /// Dict id backing `os.environ`.
@@ -272,6 +362,9 @@ pub(crate) struct UnitState<'ctx> {
     /// failure inside one cannot be deferred to a runtime trap the way a
     /// function's can.
     pub(crate) is_module_body: bool,
+    /// Present while lowering a generator body: its heap frame, and where the
+    /// loop iterators live inside it.
+    pub(crate) gen_frame: Option<GeneratorFrameSlots<'ctx>>,
     /// Names set by `KW_NAMES`, naming the trailing arguments of the next
     /// `CALL`. Taken (and cleared) when that `CALL` is lowered.
     pub(crate) pending_kw_names: Option<Vec<String>>,

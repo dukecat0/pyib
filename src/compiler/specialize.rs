@@ -10,6 +10,10 @@ pub(crate) enum AbstractType {
     Tuple,
     Dict,
     Range,
+    /// A generator. Tracked so a generator stored in a variable still carries
+    /// TAG_GENERATOR at the loop that drives it -- without it the tag is lost
+    /// at the block boundary and the loop reads the generator id as a list.
+    Generator,
     Top,
 }
 
@@ -152,6 +156,7 @@ pub(crate) fn return_tag_to_abstract(tag: u64) -> AbstractType {
         TAG_TUPLE => AbstractType::Tuple,
         TAG_DICT => AbstractType::Dict,
         TAG_RANGE => AbstractType::Range,
+        TAG_GENERATOR => AbstractType::Generator,
         _ => AbstractType::Top,
     }
 }
@@ -786,6 +791,7 @@ pub(crate) fn stable_tag_for(
         AbstractType::Tuple => Some(TAG_TUPLE),
         AbstractType::Dict => Some(TAG_DICT),
         AbstractType::Range => Some(TAG_RANGE),
+        AbstractType::Generator => Some(TAG_GENERATOR),
         // `Top` is "could be anything", and the tags with no abstract type of
         // their own (None, Path, object instances) all land there.
         AbstractType::Bottom | AbstractType::Top => None,

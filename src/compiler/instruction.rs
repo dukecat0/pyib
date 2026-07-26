@@ -7,7 +7,32 @@ pub(crate) fn emit_instruction<'ctx>(
     next_bb: Option<BasicBlock<'ctx>>,
 ) -> Result<(), String> {
     match instruction.opname.as_str() {
-        "CACHE" | "EXTENDED_ARG" | "NOP" | "RESUME" | "PRECALL" => Ok(()),
+        "CACHE" | "EXTENDED_ARG" | "NOP" | "PRECALL" => Ok(()),
+        // Resuming a generator: CPython leaves the value passed to `send()` on
+        // the stack, and the `POP_TOP` that follows discards it. Iteration
+        // always sends `None`. Pushing it is not cosmetic -- without it that
+        // `POP_TOP` underflows the operand stack, and since a generator's stack
+        // lives in its heap frame the next push writes *below* the buffer, into
+        // whatever was allocated before it. That showed up as one generator
+        // corrupting another's locals.
+        "RESUME" => {
+            let resumes_here = unit
+                .gen_frame
+                .is_some()
+                .then(|| state.generators.get(&unit.unit_name))
+                .flatten()
+                .is_some_and(|info| {
+                    info.resume_offsets
+                        .iter()
+                        .skip(1)
+                        .any(|offset| *offset == instruction.offset)
+                });
+            if resumes_here {
+                let none = none_value(state);
+                return push_value(state, unit, none);
+            }
+            Ok(())
+        }
         // CPython emits PUSH_NULL exactly where a callable is about to be
         // loaded, so it is the marker for "a call is coming". Pushing it here
         // keeps `call_targets` one entry per CALL even when the callee is a
@@ -173,6 +198,13 @@ pub(crate) fn emit_instruction<'ctx>(
         // so retagging it is the whole conversion -- nothing else can be
         // holding it.
         "CALL_INTRINSIC_1" => {
+            // CPython's generator epilogue: reached only when a `StopIteration`
+            // escapes the body, which it turns into a `RuntimeError`. pyib has
+            // no such exception to convert, and normal completion never gets
+            // here, so it is a trap rather than a translation.
+            if instruction.argrepr.trim() == "INTRINSIC_STOPITERATION_ERROR" {
+                return emit_trap(state, "pyib: StopIteration escaped a generator");
+            }
             if instruction.argrepr.trim() != "INTRINSIC_LIST_TO_TUPLE" {
                 return Err(error_at(
                     instruction,
@@ -264,6 +296,37 @@ pub(crate) fn emit_instruction<'ctx>(
                 push_value_info(state, unit, item)?;
             }
             Ok(())
+        }
+        // The generator was built at the call site, so by the time the body
+        // runs there is nothing left to do -- and the entry switch skipped
+        // past this and its POP_TOP anyway.
+        "RETURN_GENERATOR" => push_number(state, unit, state.f64_type.const_float(0.0)),
+        // Suspend: record where to come back to, then return the value with
+        // `done` clear. The frame keeps the locals and the operand stack, so
+        // resuming needs nothing but the switch at the top of the function.
+        "YIELD_VALUE" => {
+            let frame = unit
+                .gen_frame
+                .clone()
+                .ok_or_else(|| error_at(instruction, "yield outside a generator"))?;
+            let resume = state
+                .generators
+                .get(&unit.unit_name)
+                .and_then(|info| info.yield_resume.get(&instruction.offset).copied())
+                .ok_or_else(|| error_at(instruction, "yield has no resume point"))?;
+            let value = pop_value(state, unit)?;
+            state
+                .builder
+                .build_store(
+                    frame.state_ptr,
+                    state.i32_type.const_int(resume as u64, false),
+                )
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(state.gen_done_ptr, state.i32_type.const_zero())
+                .map_err(builder_error)?;
+            emit_tagged_return(state, value)
         }
         "GET_ITER" => emit_get_iter(state, unit, instruction),
         "FOR_ITER" => emit_for_iter(state, unit, instruction, next_bb),

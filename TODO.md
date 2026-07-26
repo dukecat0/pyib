@@ -509,7 +509,59 @@ iteration, printing).
   `tests/pathlib_path.py` pins the case that makes it necessary -- `.name`
   reaching an instance attribute *and* a Path in the same program, both through
   runtime-tagged values, where picking either statically gets one wrong.
-- [ ] Longer-term: generators, star-unpacking (`UNPACK_EX`), and richer
+- [~] **Generators (partial).** Every other unit keeps its frame in allocas,
+  which is fine because the frame dies when the function returns. A generator's
+  does not: it suspends at each `yield` and the next step resumes, so the
+  locals, the operand stack, *and* any loop's iterator state have to outlive
+  the call. So a generator gets a **heap frame** and its body becomes a state
+  machine — the entry block switches on a resume index, `YIELD_VALUE` records
+  the next one and returns, falling off the end reports done. Calling a
+  generator function builds one without running the body;
+  `src/compiler/generators.rs`.
+
+  What kept this tractable is that `UnitState` already reaches its frame through
+  pointers (`local_reprs`, `stack_ptr`, `tag_stack_ptr`, `sp_ptr`), so aiming
+  them at heap memory left every other emitter untouched.
+
+  Three things that were not obvious:
+
+  * **Resume points must be block leaders**, or the entry switch jumps into the
+    middle of a block and the values defined above it do not dominate their
+    uses. That is the whole reason the frame had to leave the allocas.
+  * **Frame pointers must be recomputed at each use, not cached.** The iterator
+    slot GEPs were computed in the `GET_ITER` block and used from `FOR_ITER`,
+    which a resume can enter directly — LLVM rejected it for exactly the same
+    dominance reason.
+  * **The resume must push the sent value.** CPython leaves what `send()`
+    passed on the stack for the following `POP_TOP` to discard; iteration sends
+    `None`. Omitting it underflowed the operand stack, and since that stack
+    lives in the heap frame the next push wrote *below* the buffer — one
+    generator silently corrupting another's locals.
+
+  Working and covered by `tests/generators.py`: yields with and without
+  arguments, state carried across a suspension, a `for` loop spanning a yield,
+  a generator held in a local and driven in the same block, an empty generator,
+  and two generators of the same function driven independently. In
+  `platformdirs` this takes the stub count from ten to two.
+
+  Not done, each loud rather than silently wrong:
+
+  * `yield from` (`SEND`, `GET_YIELD_FROM_ITER`), which is what the last two
+    `platformdirs` stubs are. Also `send()`, `throw()`, `close()`, and
+    generator expressions.
+  * A generator must reach its loop with a **compile-time tag**. Held across a
+    block boundary or returned from a *method* the tag is dropped, and the loop
+    traps rather than reading the generator id as a list id. That is why
+    `dirs.iter_cache_dirs()` still fails: method dispatch merges its branches
+    and pushes an unknown tag. The fix is to mark the result TAG_GENERATOR when
+    every candidate implementation is a generator.
+  * A generator driving *another* generator inside its own body drops a value.
+    Diagnosed only as far as "the inner generator's marker does not survive the
+    outer one's suspension"; untested and unfixed.
+  * `list()`, `tuple()`, `sum()`, `min()`, `max()`, `len()`, `reversed()` over a
+    generator are refused — they read a length, which on a generator id would
+    quietly give an empty result. Only a `for` loop drives one.
+- [ ] Longer-term: star-unpacking (`UNPACK_EX`), and richer
   exceptions (messages/args, `raise ... from`, custom exception classes, more
   builtin operations wired to raise: index-out-of-range, `KeyError`, etc.).
 

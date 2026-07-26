@@ -382,11 +382,17 @@ pub(crate) fn emit_direct_call<'ctx>(
     args: &[StackValueInfo<'ctx>],
     kw_names: Option<&[String]>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    let bound = bind_call_arguments(state, unit, instruction, qualname, args, kw_names)?;
+    // A generator *method* is built rather than called, exactly like a
+    // generator function -- and it has to be caught here too, or the call
+    // would pass a pair per parameter to a step function that takes only an id.
+    if state.generators.contains_key(qualname) {
+        return emit_make_generator(state, unit, qualname, &bound);
+    }
     let callee = *state
         .functions
         .get(qualname)
         .ok_or_else(|| error_at(instruction, format!("function '{qualname}' is undefined")))?;
-    let bound = bind_call_arguments(state, unit, instruction, qualname, args, kw_names)?;
     let mut call_args = Vec::with_capacity(bound.len() * 2);
     for arg in &bound {
         call_args.push(arg.value.into());
