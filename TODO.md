@@ -69,13 +69,28 @@ iteration, printing).
   `end=` keyword arguments and nested constant tuples like `(1, ("x", False))`
   are still rejected, falling back to the Python launcher (so output stays
   correct, just not native).
-- [ ] **Audit `known_tag_locals` across control flow.** The compile-time tag map
-  persists linearly across basic blocks, so a variable assigned different types
-  on two branches can be miscompiled after the merge point. The specializer
-  already computes per-block states; the emitter should consume those instead.
-  Note: the sibling `known_string_locals` (constant-*value* tracking) is already
-  cleared at jump/branch/loop entries via `collect_jump_targets`; `known_tag_locals`
-  still needs the same treatment.
+- [x] **Audit `known_tag_locals` across control flow.** The compile-time tag map
+  persisted linearly across basic blocks, so whichever branch happened to be
+  emitted last decided the tag for everything after the merge. `if flag: s =
+  "ab"` / `else: s = 5` left TAG_NUMBER behind, so `s + s` added the string
+  *ids* and printed `0` where CPython printed `abab`; the same shape around
+  `len` picked the list path over a string and segfaulted reading the wrong
+  table. It is now cleared at jump/branch/loop/handler entries alongside its
+  sibling `known_string_locals`, which `collect_jump_targets` already covered --
+  those offsets are exactly the blocks with more than one predecessor. Unboxed
+  locals are unaffected: `LocalRepr::Number` reports TAG_NUMBER from the
+  representation, not from the map. Covered by `tests/branch_tag_merge.py`,
+  which pins the branch merge, the fall-through merge, a loop back edge
+  alternating string and list, and the merge after an `except`.
+
+  Still worth doing, as an optimisation rather than a correctness fix: clearing
+  is blunt, and a local whose predecessors *agree* on a tag now falls back to
+  runtime dispatch inside every loop and after every branch. The specializer
+  computes exactly that agreement per block (`in_states`), so seeding the map
+  from it at each block entry would keep the knowledge where it is sound. That
+  wants the specializer's exception edges first -- `collect_block_predecessors`
+  does not model them, so a merge after a handler would claim a tag the handler
+  path disproves.
 
 ## Language features (by likely impact)
 

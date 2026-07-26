@@ -804,11 +804,21 @@ pub(crate) fn emit_code_unit<'ctx>(
                 reset_shadow_for_handler(&mut unit_state, depth, lasti);
             }
             // Blocks reachable by a jump may be entered with a local holding a
-            // different value than the straight-line predecessor left it (loop
-            // back-edges, branch merges). Drop stale constant-value tracking;
-            // the value is reloaded from the local's slot instead.
+            // different value -- and a different *type* -- than the
+            // straight-line predecessor left it (loop back-edges, branch
+            // merges). Drop both kinds of stale tracking; the value and its tag
+            // are reloaded from the local's slot instead.
+            //
+            // The tag map is the one that miscompiles rather than merely
+            // deoptimising: `if flag: s = "ab"` / `else: s = 5` leaves the
+            // else-branch's TAG_NUMBER in the map, so `s + s` after the merge
+            // adds the string *ids* on the branch where `s` really is a string,
+            // and `len(x)` picks the list path over a string and reads the
+            // wrong table. Unboxed locals are unaffected: `LocalRepr::Number`
+            // reports TAG_NUMBER from the representation itself, not from here.
             if jump_targets.contains(&offset) {
                 unit_state.known_string_locals.clear();
+                unit_state.known_tag_locals.clear();
             }
         }
 
