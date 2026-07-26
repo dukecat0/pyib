@@ -7,7 +7,17 @@ pub(crate) fn emit_instruction<'ctx>(
     next_bb: Option<BasicBlock<'ctx>>,
 ) -> Result<(), String> {
     match instruction.opname.as_str() {
-        "CACHE" | "EXTENDED_ARG" | "NOP" | "RESUME" | "PUSH_NULL" | "PRECALL" => Ok(()),
+        "CACHE" | "EXTENDED_ARG" | "NOP" | "RESUME" | "PRECALL" => Ok(()),
+        // CPython emits PUSH_NULL exactly where a callable is about to be
+        // loaded, so it is the marker for "a call is coming". Pushing it here
+        // keeps `call_targets` one entry per CALL even when the callee is a
+        // value rather than a resolvable name -- a load that *does* resolve
+        // replaces this marker (see `push_call_target`). Without it, the inner
+        // call in `print(pick("dog")("Rex"))` popped print's target.
+        "PUSH_NULL" => {
+            unit.call_targets.push(CallTarget::Value);
+            Ok(())
+        }
         "LOAD_CONST" => {
             if instruction.argval.as_array().is_some() {
                 return emit_const_array_tuple(state, unit, instruction);
@@ -122,7 +132,10 @@ pub(crate) fn emit_instruction<'ctx>(
         // already read everything needed off the bytecode. Push a marker so the
         // matching CALL knows to discard its arguments.
         "LOAD_BUILD_CLASS" => {
-            unit.call_targets.push(CallTarget::BuildClass);
+            // Through the helper, so the `PUSH_NULL` that precedes every class
+            // definition does not leave its marker stranded below this one --
+            // the matching CALL removes only one entry.
+            push_call_target(unit, CallTarget::BuildClass);
             Ok(())
         }
         "FORMAT_VALUE" => emit_format_value(state, unit, instruction),

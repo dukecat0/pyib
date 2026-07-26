@@ -215,6 +215,163 @@ pub(crate) fn emit_instantiate<'ctx>(
     )
 }
 
+/// `cls(args...)` where `cls` is a class *value* rather than a name.
+///
+/// The class is only known at runtime -- `PlatformDirs = _set_platform_dir_class()`
+/// picks one and every later construction goes through the variable -- so this
+/// switches on the class id the value carries and instantiates in each arm,
+/// mirroring how a method call dispatches on its receiver's class.
+///
+/// Only classes whose `__init__` accepts these arguments get an arm. A class
+/// that does not is not a compile error, because the value may never hold that
+/// class: it gets an arm that reports and exits, the same trade the rest of the
+/// compiler makes for code it cannot prove is reachable. If *no* class can
+/// accept them, that is a genuine error and is reported as one.
+pub(crate) fn emit_instantiate_dynamic<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    callee: StackValueInfo<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+) -> Result<(), String> {
+    let current_block = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| error_at(instruction, "missing block for class call"))?;
+    let function = current_block
+        .get_parent()
+        .ok_or_else(|| error_at(instruction, "missing function for class call"))?;
+
+    // Classes in id order, so the switch cases are stable.
+    let mut candidates: Vec<(u64, String)> = state
+        .classes
+        .iter()
+        .map(|(name, info)| (info.index, name.clone()))
+        .collect();
+    candidates.sort_by_key(|(index, _)| *index);
+
+    let after_bb = state.context.append_basic_block(function, "class_call_after");
+    let result_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "class_call_result")
+        .map_err(builder_error)?;
+
+    // A value that is not a class at all reaches the default arm too.
+    let trap_bb = state
+        .context
+        .append_basic_block(function, "class_call_not_callable");
+
+    let mut cases = Vec::new();
+    let mut errors = Vec::new();
+    for (index, class_name) in &candidates {
+        // Ask first whether this class could take the call, so a class that
+        // cannot does not abort the whole compile.
+        if let Some(qualname) = state.resolve_member(class_name, "__init__", false) {
+            let params = state.function_params.get(&qualname).cloned();
+            let arity_ok = params.is_some_and(|params| {
+                let keywords = kw_names.map_or(0, <[String]>::len);
+                // `self` is bound by the constructor, hence the +1.
+                args.len() + 1 - keywords <= params.len()
+                    && kw_names.is_none_or(|names| {
+                        names.iter().all(|name| params.contains(name))
+                    })
+            });
+            if !arity_ok {
+                errors.push(format!("{class_name} cannot take these arguments"));
+                continue;
+            }
+        } else if !args.is_empty() {
+            errors.push(format!("{class_name} defines no __init__"));
+            continue;
+        }
+        let case_bb = state
+            .context
+            .append_basic_block(function, "class_call_case");
+        cases.push((*index, class_name.clone(), case_bb));
+    }
+
+    if cases.is_empty() {
+        return Err(error_at(
+            instruction,
+            format!(
+                "no class in this program can be constructed with these arguments ({})",
+                errors.join("; ")
+            ),
+        ));
+    }
+
+    let class_id = float_to_i32(state, callee.runtime.value, "class_call_id")?;
+    // A non-class value shares the switch's default arm: its payload is not a
+    // class id, so it either misses every case or is caught by the tag check.
+    let is_class = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            callee.runtime.tag,
+            tag_const(state, TAG_CLASS),
+            "class_call_is_class",
+        )
+        .map_err(builder_error)?;
+    let switch_bb = state
+        .context
+        .append_basic_block(function, "class_call_switch");
+    state
+        .builder
+        .build_conditional_branch(is_class, switch_bb, trap_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(switch_bb);
+    let switch_cases: Vec<_> = cases
+        .iter()
+        .map(|(index, _, bb)| (state.i32_type.const_int(*index, false), *bb))
+        .collect();
+    state
+        .builder
+        .build_switch(class_id, trap_bb, &switch_cases)
+        .map_err(builder_error)?;
+
+    for (_, class_name, case_bb) in &cases {
+        state.builder.position_at_end(*case_bb);
+        emit_instantiate(state, unit, instruction, class_name, args, kw_names)?;
+        let object = pop_value(state, unit)?;
+        state
+            .builder
+            .build_store(result_ptr, object.value)
+            .map_err(builder_error)?;
+        if !block_has_terminator(state) {
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+        }
+    }
+
+    state.builder.position_at_end(trap_bb);
+    emit_trap(state, "pyib: value is not a class this program can construct")?;
+
+    state.builder.position_at_end(after_bb);
+    let value = state
+        .builder
+        .build_load(state.f64_type, result_ptr, "class_call_object")
+        .map_err(builder_error)?
+        .into_float_value();
+    // Every arm produced an instance, so the tag is known even though the
+    // class was not.
+    push_value_info(
+        state,
+        unit,
+        StackValueInfo {
+            runtime: RuntimeValue {
+                value,
+                tag: tag_const(state, TAG_OBJECT),
+            },
+            known_string_id: None,
+            known_tag: Some(TAG_OBJECT),
+        },
+    )
+}
+
 /// Call a known function unit by qualname, binding arguments the same way a
 /// normal call does. Returns the `{payload, tag}` pair.
 pub(crate) fn emit_direct_call<'ctx>(

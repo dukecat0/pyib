@@ -185,7 +185,7 @@ pub(crate) fn emit_builtin_member<'ctx>(
     // load that follows rather than resolving anything yet.
     let nested = format!("{module}.{member}");
     if is_builtin_module(&nested) {
-        unit.call_targets.push(CallTarget::ModuleRef(nested));
+        push_call_target(unit, CallTarget::ModuleRef(nested));
         return Ok(());
     }
     if let Some(text) = builtin_string_constant(module, member) {
@@ -204,8 +204,7 @@ pub(crate) fn emit_builtin_member<'ctx>(
         return push_value(state, unit, value);
     }
     if is_builtin_function(module, member) {
-        unit.call_targets
-            .push(CallTarget::Builtin(nested));
+        push_call_target(unit, CallTarget::Builtin(nested));
         return Ok(());
     }
     let posix_only = cfg!(target_os = "windows") && module.starts_with("os.path");

@@ -1,5 +1,35 @@
 use super::*;
 
+/// Record a resolved call target, replacing the `Value` marker `PUSH_NULL` left
+/// behind if there is one.
+///
+/// `PUSH_NULL` cannot know whether the callable that follows will resolve at
+/// compile time, so it assumes not; a load that does resolve corrects it here.
+/// The two must not both push, or `call_targets` would gain an entry the
+/// matching CALL never removes.
+pub(crate) fn push_call_target(unit: &mut UnitState<'_>, target: CallTarget) {
+    if matches!(unit.call_targets.last(), Some(CallTarget::Value)) {
+        unit.call_targets.pop();
+    }
+    unit.call_targets.push(target);
+}
+
+/// Whether the value this load produces is about to be called.
+///
+/// Two spellings, because CPython has two: the `Value` marker a `PUSH_NULL`
+/// left on the target stack, or a `LOAD_GLOBAL` that carries its own NULL in
+/// bit 0 of its operand and so had no `PUSH_NULL` to leave one.
+fn in_call_position(
+    state: &CompilerState<'_>,
+    unit: &UnitState<'_>,
+    instruction: &PyInstruction,
+) -> bool {
+    matches!(unit.call_targets.last(), Some(CallTarget::Value))
+        || state
+            .call_position_loads
+            .contains(&(unit.unit_name.clone(), instruction.offset))
+}
+
 pub(crate) fn emit_load<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -15,9 +45,8 @@ pub(crate) fn emit_load<'ctx>(
     // LOAD_ATTR consumes the marker and resolves the qualified symbol, the same
     // way builtin names resolve at their load site.
     if instruction.opname != "LOAD_FAST" {
-        if let Some(target) = state.module_refs.get(&qualify(&unit.module, &name)) {
-            unit.call_targets
-                .push(CallTarget::ModuleRef(target.clone()));
+        if let Some(target) = state.module_refs.get(&qualify(&unit.module, &name)).cloned() {
+            push_call_target(unit, CallTarget::ModuleRef(target));
             return Ok(());
         }
     }
@@ -32,8 +61,24 @@ pub(crate) fn emit_load<'ctx>(
             if matches!(unit.call_targets.last(), Some(CallTarget::BuildClass)) {
                 return push_number(state, unit, state.f64_type.const_float(0.0));
             }
-            unit.call_targets.push(CallTarget::Class(resolved));
-            return Ok(());
+            // `A()` resolves the constructor here and pushes no value, which is
+            // what makes classes compile-time only. `held = A` cannot do that:
+            // the class has to become something the stack can carry, so it
+            // travels as its class id under TAG_CLASS and the eventual CALL
+            // dispatches on that id.
+            if in_call_position(state, unit, instruction) {
+                push_call_target(unit, CallTarget::Class(resolved));
+                return Ok(());
+            }
+            let index = state.classes[&resolved].index;
+            return push_value(
+                state,
+                unit,
+                RuntimeValue {
+                    value: state.f64_type.const_float(index as f64),
+                    tag: tag_const(state, TAG_CLASS),
+                },
+            );
         }
     }
 
@@ -50,17 +95,17 @@ pub(crate) fn emit_load<'ctx>(
     }
 
     if instruction.opname != "LOAD_FAST" && name == "print" {
-        unit.call_targets.push(CallTarget::Print);
+        push_call_target(unit, CallTarget::Print);
         return Ok(());
     }
 
     if instruction.opname != "LOAD_FAST" && name == "range" {
-        unit.call_targets.push(CallTarget::Range);
+        push_call_target(unit, CallTarget::Range);
         return Ok(());
     }
 
     if instruction.opname != "LOAD_FAST" && name == "len" {
-        unit.call_targets.push(CallTarget::Len);
+        push_call_target(unit, CallTarget::Len);
         return Ok(());
     }
 
@@ -73,69 +118,69 @@ pub(crate) fn emit_load<'ctx>(
             .function_names
             .contains(&state.resolve_symbol(&unit.module, &name))
     {
-        unit.call_targets.push(CallTarget::Bool);
+        push_call_target(unit, CallTarget::Bool);
         return Ok(());
     }
 
     if instruction.opname != "LOAD_FAST" && name == "sum" {
-        unit.call_targets.push(CallTarget::Sum);
+        push_call_target(unit, CallTarget::Sum);
         return Ok(());
     }
 
     if instruction.opname != "LOAD_FAST" && name == "min" {
-        unit.call_targets.push(CallTarget::Min);
+        push_call_target(unit, CallTarget::Min);
         return Ok(());
     }
 
     if instruction.opname != "LOAD_FAST" && name == "max" {
-        unit.call_targets.push(CallTarget::Max);
+        push_call_target(unit, CallTarget::Max);
         return Ok(());
     }
 
     if instruction.opname != "LOAD_FAST" && name == "abs" {
-        unit.call_targets.push(CallTarget::Abs);
+        push_call_target(unit, CallTarget::Abs);
         return Ok(());
     }
 
     if instruction.opname != "LOAD_FAST" && name == "int" {
-        unit.call_targets.push(CallTarget::Int);
+        push_call_target(unit, CallTarget::Int);
         return Ok(());
     }
 
     if instruction.opname != "LOAD_FAST" && name == "float" {
-        unit.call_targets.push(CallTarget::Float);
+        push_call_target(unit, CallTarget::Float);
         return Ok(());
     }
 
     if instruction.opname != "LOAD_FAST" && name == "str" {
-        unit.call_targets.push(CallTarget::Str);
+        push_call_target(unit, CallTarget::Str);
         return Ok(());
     }
 
     if instruction.opname != "LOAD_FAST" && name == "list" {
-        unit.call_targets.push(CallTarget::List);
+        push_call_target(unit, CallTarget::List);
         return Ok(());
     }
 
     if instruction.opname != "LOAD_FAST" && name == "tuple" {
-        unit.call_targets.push(CallTarget::Tuple);
+        push_call_target(unit, CallTarget::Tuple);
         return Ok(());
     }
 
     if instruction.opname != "LOAD_FAST" && name == "reversed" {
-        unit.call_targets.push(CallTarget::Reversed);
+        push_call_target(unit, CallTarget::Reversed);
         return Ok(());
     }
 
     if instruction.opname != "LOAD_FAST" && matches!(name.as_str(), "exit" | "quit") {
-        unit.call_targets.push(CallTarget::Exit);
+        push_call_target(unit, CallTarget::Exit);
         return Ok(());
     }
 
     if instruction.opname != "LOAD_FAST" {
         let resolved = state.resolve_symbol(&unit.module, &name);
         if state.function_names.contains(&resolved) {
-            unit.call_targets.push(CallTarget::UserFunction(resolved));
+            push_call_target(unit, CallTarget::UserFunction(resolved));
             return Ok(());
         }
     }
@@ -166,7 +211,23 @@ pub(crate) fn emit_load<'ctx>(
             // which is the point of deferring it -- the name is often never
             // read on any path the program takes.
             if state.unavailable_modules.contains(source) {
-                let message = format!("pyib: '{member}' needs module '{source}', which pyib cannot build");
+                // In a module body the read happens at startup, so deferring it
+                // would only move the failure to every run of the program.
+                // Reporting instead lets the retry drop the whole module, and
+                // its importers get the trap -- which is the same answer one
+                // level up. In a function the deferral is the point: the
+                // function may never be called.
+                if unit.is_module_body {
+                    return Err(error_at(
+                        instruction,
+                        format!(
+                            "'{member}' comes from module '{source}', which pyib cannot build, \
+                             and is read while the module is being initialised"
+                        ),
+                    ));
+                }
+                let message =
+                    format!("pyib: '{member}' needs module '{source}', which pyib cannot build");
                 return emit_trap(state, &message);
             }
             if is_builtin_module(source) {
@@ -175,6 +236,14 @@ pub(crate) fn emit_load<'ctx>(
                 return emit_builtin_member(state, unit, instruction, &source, &member);
             }
         }
+    }
+
+    // Nothing above resolved this name, so the callee will be an ordinary
+    // value. A `LOAD_GLOBAL` carrying its own NULL had no `PUSH_NULL` to leave
+    // the marker, so it is added here instead; for every other spelling this
+    // replaces the marker with itself and changes nothing.
+    if in_call_position(state, unit, instruction) {
+        push_call_target(unit, CallTarget::Value);
     }
 
     if let Some(id) = unit.known_string_locals.get(&name).copied() {
@@ -598,23 +667,57 @@ pub(crate) fn emit_call<'ctx>(
             // The callee may have propagated an exception; redirect if so.
             emit_propagation_check(state, unit, instruction)
         }
-        None => {
-            // Calling an exception class (e.g. `ValueError("msg")`) constructs an
-            // exception instance carrying the class's type code.
-            if unit.known_tag_stack.last().copied().flatten() == Some(TAG_EXC_CLASS) {
-                let cls = pop_value(state, unit)?;
-                return push_value(
-                    state,
-                    unit,
-                    RuntimeValue {
-                        value: cls.value,
-                        tag: tag_const(state, TAG_EXCEPTION),
-                    },
-                );
-            }
-            Err(error_at(instruction, "CALL has no callable target"))
+        // Both spellings of "the callee is just a value": `Value` when the load
+        // said so, `None` for the paths that push a value without a marker.
+        Some(CallTarget::Value) | None => {
+            emit_value_call(state, unit, instruction, &args, kw_names.as_deref())
         }
     }
+}
+
+/// A call whose callee is a value on the stack rather than a name resolved at
+/// compile time.
+fn emit_value_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+) -> Result<(), String> {
+    let callee_tag = unit.known_tag_stack.last().copied().flatten();
+
+    // Calling an exception class (e.g. `ValueError("msg")`) constructs an
+    // exception instance carrying the class's type code.
+    if callee_tag == Some(TAG_EXC_CLASS) {
+        let cls = pop_value(state, unit)?;
+        return push_value(
+            state,
+            unit,
+            RuntimeValue {
+                value: cls.value,
+                tag: tag_const(state, TAG_EXCEPTION),
+            },
+        );
+    }
+
+    // A class travelling as a value. When the tag is unknown the value could be
+    // anything, so the dispatch checks it at runtime and traps on whatever is
+    // not a class -- better than refusing here, which would make the construct
+    // impossible rather than merely unproven.
+    if callee_tag == Some(TAG_CLASS) || (callee_tag.is_none() && !state.classes.is_empty()) {
+        let callee = pop_value_info(state, unit)?;
+        return emit_instantiate_dynamic(state, unit, instruction, callee, args, kw_names);
+    }
+
+    // The callee is something pyib cannot call. Inside a function that is
+    // deferred, for the same reason an unbuildable import is: the call may sit
+    // on a path the program never takes. `platformdirs` calls `_android_folder`
+    // -- imported from a module that does not exist here -- behind a test for
+    // `$ANDROID_DATA`. A module body gets the compile error, since it runs.
+    if unit.is_module_body {
+        return Err(error_at(instruction, "CALL has no callable target"));
+    }
+    emit_trap(state, "pyib: value is not callable")
 }
 
 pub(crate) fn emit_build_sequence<'ctx>(
@@ -1548,7 +1651,7 @@ pub(crate) fn emit_load_attr<'ctx>(
         // LOAD_ATTR resolve the member, the same way `os.path.join` chains.
         let nested = format!("{source}.{name}");
         if state.known_modules.contains(&nested) {
-            unit.call_targets.push(CallTarget::ModuleRef(nested));
+            push_call_target(unit, CallTarget::ModuleRef(nested));
             return Ok(());
         }
         // Through `resolve_symbol` rather than a bare `qualify`, because the
@@ -1557,11 +1660,11 @@ pub(crate) fn emit_load_attr<'ctx>(
         // alias the same way a bare `f` inside `pkg` would.
         let qualified = state.resolve_symbol(&source, &name);
         if state.function_names.contains(&qualified) {
-            unit.call_targets.push(CallTarget::UserFunction(qualified));
+            push_call_target(unit, CallTarget::UserFunction(qualified));
             return Ok(());
         }
         if state.classes.contains_key(&qualified) {
-            unit.call_targets.push(CallTarget::Class(qualified));
+            push_call_target(unit, CallTarget::Class(qualified));
             return Ok(());
         }
         if let Some((value, tag)) = state.module_globals.get(&qualified).copied() {
@@ -1594,8 +1697,7 @@ pub(crate) fn emit_load_attr<'ctx>(
     match receiver_tag {
         Some(TAG_STRING) if is_string_method(&name) => {
             let receiver = pop_value(state, unit)?;
-            unit.call_targets
-                .push(CallTarget::StringMethod(name.to_owned()));
+            push_call_target(unit, CallTarget::StringMethod(name.to_owned()));
             return push_value(state, unit, receiver);
         }
         Some(TAG_PATH) => {
@@ -1605,14 +1707,12 @@ pub(crate) fn emit_load_attr<'ctx>(
         }
         Some(TAG_DICT) if is_dict_method(&name) => {
             let receiver = pop_value(state, unit)?;
-            unit.call_targets
-                .push(CallTarget::DictMethod(name.to_owned()));
+            push_call_target(unit, CallTarget::DictMethod(name.to_owned()));
             return push_value(state, unit, receiver);
         }
         Some(TAG_LIST) | Some(TAG_TUPLE) if is_list_method(&name) => {
             let receiver = pop_value(state, unit)?;
-            unit.call_targets
-                .push(CallTarget::ListMethod(name.to_owned()));
+            push_call_target(unit, CallTarget::ListMethod(name.to_owned()));
             return push_value(state, unit, receiver);
         }
         _ => {}
@@ -1666,24 +1766,22 @@ pub(crate) fn emit_load_attr<'ctx>(
             ));
         }
         let receiver = pop_value(state, unit)?;
-        unit.call_targets.push(CallTarget::Method(name.to_owned()));
+        push_call_target(unit, CallTarget::Method(name.to_owned()));
         return push_value(state, unit, receiver);
     }
 
     if is_list_method(&name) {
         let receiver = pop_value(state, unit)?;
-        unit.call_targets
-            .push(CallTarget::ListMethod(name.to_owned()));
+        push_call_target(unit, CallTarget::ListMethod(name.to_owned()));
         return push_value(state, unit, receiver);
     }
     if is_string_method(&name) {
         let receiver = pop_value(state, unit)?;
-        unit.call_targets
-            .push(CallTarget::StringMethod(name.to_owned()));
+        push_call_target(unit, CallTarget::StringMethod(name.to_owned()));
         return push_value(state, unit, receiver);
     }
     if name == "format" {
-        unit.call_targets.push(CallTarget::Format);
+        push_call_target(unit, CallTarget::Format);
         Ok(())
     } else {
         Err(error_at(

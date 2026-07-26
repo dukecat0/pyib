@@ -415,6 +415,10 @@ pub(crate) fn infer_unit_return_tag(
                     | Some(CallTarget::Int)
                     | Some(CallTarget::Float) => Some(TAG_NUMBER),
                     Some(CallTarget::Bool) => Some(TAG_BOOL),
+                    // Calling a value: a class constructs an instance, and
+                    // anything else traps, so TAG_OBJECT is the only tag that
+                    // can reach the next instruction.
+                    Some(CallTarget::Value) => Some(TAG_OBJECT),
                     // min/max return an *element*, so the result tag is
                     // whatever the sequence holds, not necessarily a number.
                     Some(CallTarget::Min) | Some(CallTarget::Max) => None,
@@ -1010,6 +1014,29 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
     }
 
     classes
+}
+
+/// Offsets of `LOAD_GLOBAL`s that carry their own call marker, keyed
+/// `(unit name, offset)`.
+///
+/// A call needs a `NULL` below the callable, and CPython emits it two ways: an
+/// explicit `PUSH_NULL`, or bit 0 of `LOAD_GLOBAL`'s operand. `PUSH_NULL` is an
+/// instruction pyib can act on directly; the `LOAD_GLOBAL` flag is not, so it
+/// is collected here. Between them they mark every call site, which is what
+/// separates `A()` from `held = A` at the load -- and the load is where a class
+/// name decides whether it is a compile-time target or a value with a tag.
+pub(crate) fn collect_call_position_loads(units: &[CodeUnit]) -> HashSet<(String, usize)> {
+    let mut found = HashSet::new();
+    for unit in units {
+        for instruction in &unit.instructions {
+            if instruction.opname == "LOAD_GLOBAL"
+                && instruction.arg.is_some_and(|arg| arg & 1 == 1)
+            {
+                found.insert((unit.name.clone(), instruction.offset));
+            }
+        }
+    }
+    found
 }
 
 /// Rewrite each class's bases to the key its base is actually stored under.

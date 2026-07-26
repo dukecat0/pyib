@@ -489,16 +489,18 @@ Three milestones, smallest first:
 importing a submodule *means* — and the package body is where
 `PlatformDirs = _set_platform_dir_class()` lives. There is no way to reach the
 platform class without executing the line that returns a class as a value, so
-classes-as-values moved from M2 into M1. The vendored library now compiles and
-runs up to exactly that point, where it stops with
+classes-as-values moved from M2 into M1, and is now done. The vendored library
+compiles, runs its package initialiser, picks the platform class through a
+variable, constructs it, and stops at
 
 ```text
-pyib: platformdirs:_set_platform_dir_class is not supported
-      (offset 320 (CALL): CALL has no callable target)
+pyib: platformdirs.unix:Unix.user_config_dir is not supported
+      (offset 184 (CALL): function
+       'platformdirs.api:PlatformDirsABC._append_app_name_and_version'
+       expects at most 1 arguments, got 2 positional)
 ```
 
-which is the trap-stub mechanism below doing its job: a named, loud failure at
-the one construct still missing, rather than a wrong path.
+— the varargs item below, and a loud named failure rather than a wrong path.
 
 The ordering below is a dependency order, not a wish list. Items 1-2 are
 independent of `platformdirs` and worth doing regardless; 3-5 are what make a
@@ -658,7 +660,7 @@ real package compile at all; 6-9 are the specific constructs the library uses.
   is still exempt from both: the script in front of the user gets the compile
   error, because its imports are not optional.
 
-- [ ] **Classes as first-class values (`TAG_CLASS`).** *Now M1 — see above.*
+- [x] **Classes as first-class values (`TAG_CLASS`).** *Now M1 — see above.*
   `_set_platform_dir_class()` returns a class, `PlatformDirs` holds it, and
   `PlatformDirs(appname=...)` constructs from it. Classes are compile-time only
   today and storing one is a named error. A `TAG_CLASS` carrying the class id
@@ -667,8 +669,32 @@ real package compile at all; 6-9 are the specific constructs the library uses.
   `__init__` — the same shape `member_implementations` already emits for method
   dispatch, so it needs no new machinery, just a third caller.
 
-  **This is where the vendored library stops today**, as a trap on
-  `_set_platform_dir_class` rather than as anything silent.
+  Landed. A class name in a *value* position pushes its `ClassInfo.index`
+  under `TAG_CLASS`; a `CALL` on such a value switches on that id and
+  instantiates in each arm. Only classes whose `__init__` accepts the call get
+  an arm — a class that cannot is not a compile error, since the value may
+  never hold it, but a program where *no* class can is. Covered by
+  `tests/class_values.py`.
+
+  What made this more than a tag was the *call-target stack*. Resolving a
+  callable at its load site means `call_targets` gets one entry per call, and a
+  callee that is only a value pushed nothing — so the inner call in
+  `print(pick("dog")("Rex"))` popped `print`'s target and everything after it
+  was off by one. `PUSH_NULL` is the fix: CPython emits it exactly where a
+  callable is about to be loaded, so it pushes a `Value` marker that a load
+  which *does* resolve replaces (`push_call_target`). Every target push has to
+  go through that helper — the two that did not were enough to break
+  `sep.join(...)`, because `LOAD_ATTR` on a builtin constant is one of the
+  places CPython spells the call with `PUSH_NULL` rather than the method bit.
+
+  Two failures are deferred rather than reported, for the same reason the trap
+  stubs are: reading a name from a module pyib cannot build, and calling
+  something that is not callable, both become runtime traps *inside a
+  function*, where the path may never be taken. In a module body they stay
+  compile errors, because a module body always runs — which is what lets the
+  retry drop `platformdirs/android.py` instead of failing the build. The cost
+  is real: `CALL has no callable target` is no longer a compile-time error
+  inside a function.
 
   Fixed along the way, and needed before this one can be reached: a class
   inheriting from a class in *another module* never resolved. `collect_classes`

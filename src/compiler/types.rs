@@ -21,6 +21,13 @@ pub(crate) const TAG_OBJECT: u64 = 11;
 /// `pathlib.Path`. The payload is a string id, like TAG_STRING; the tag is what
 /// makes `Path("/a") == "/a"` false and prints it as a path.
 pub(crate) const TAG_PATH: u64 = 12;
+/// A class held as a value. The payload is the class id `ClassInfo.index`
+/// already assigns, which is the same id an instance stores, so calling one
+/// dispatches to `__init__` exactly the way a method call dispatches on its
+/// receiver. Classes are still resolved at compile time everywhere they are
+/// named directly; this tag exists for the case where the class travels --
+/// returned from a function, stored in a variable, and only then called.
+pub(crate) const TAG_CLASS: u64 = 13;
 /// Unit name of the compiled script's own module body.
 pub(crate) const MAIN_MODULE_BODY: &str = "__main__:<module>";
 pub(crate) const INITIAL_OBJECT_TABLE_CAPACITY: u64 = 256;
@@ -135,6 +142,9 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) true_string_id: usize,
     pub(crate) false_string_id: usize,
     pub(crate) none_string_id: usize,
+    /// Loads whose value is immediately called. See
+    /// `collect_call_position_loads`.
+    pub(crate) call_position_loads: HashSet<(String, usize)>,
     /// Modules pyib cannot build at all, so importing one traps at runtime
     /// rather than failing the compile. See `resolve_unavailable_modules`.
     pub(crate) unavailable_modules: HashSet<String>,
@@ -226,6 +236,10 @@ pub(crate) struct UnitState<'ctx> {
     /// per-instruction facts the analysis passes worked out ahead of lowering,
     /// which offsets alone cannot key -- offsets restart in every code object.
     pub(crate) unit_name: String,
+    /// Whether this unit is a module body. A module body always runs, so a
+    /// failure inside one cannot be deferred to a runtime trap the way a
+    /// function's can.
+    pub(crate) is_module_body: bool,
     /// Names set by `KW_NAMES`, naming the trailing arguments of the next
     /// `CALL`. Taken (and cleared) when that `CALL` is lowered.
     pub(crate) pending_kw_names: Option<Vec<String>>,
@@ -426,6 +440,12 @@ pub(crate) enum CallTarget {
     /// `obj.m(...)` on an instance; resolved to a concrete function by the
     /// receiver's class id at runtime.
     Method(String),
+    /// The callee is an ordinary value on the stack -- a variable holding a
+    /// class, or an exception class -- with nothing resolved at compile time.
+    /// The marker still has to be pushed: `call_targets` is a stack, so a call
+    /// that pushes nothing pops the *enclosing* call's target instead. That is
+    /// what made `print(C("x"))` hand the inner call print's target.
+    Value,
     /// The `LOAD_BUILD_CLASS` call itself, which is discarded.
     BuildClass,
     /// An imported module named in `mymod.thing`; the following `LOAD_ATTR`

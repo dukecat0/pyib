@@ -140,6 +140,7 @@ fn compile_units_inner(
     let units = &units[..];
 
     let import_names = collect_import_names(units);
+    let call_position_loads = collect_call_position_loads(units);
     let (aliases, module_refs) = collect_import_aliases(units, &known_modules);
     let imported_names: HashSet<String> = aliases
         .keys()
@@ -507,6 +508,7 @@ fn compile_units_inner(
         aliases,
         module_refs,
         known_modules,
+        call_position_loads,
         unavailable_modules,
         import_names,
         object_class_ptr,
@@ -890,6 +892,7 @@ pub(crate) fn emit_code_unit<'ctx>(
             next_object_id_ptr,
             object_table_capacity_ptr,
             unit_name: unit.name.clone(),
+            is_module_body: unit.is_module_body,
             module: unit.module.clone(),
             known_string_locals: HashMap::new(),
             known_tag_locals: HashMap::new(),
@@ -969,6 +972,7 @@ pub(crate) fn emit_code_unit<'ctx>(
         next_object_id_ptr: state.next_object_id_ptr,
         object_table_capacity_ptr: state.object_table_capacity_ptr,
         unit_name: unit.name.clone(),
+        is_module_body: unit.is_module_body,
         module: unit.module.clone(),
         known_string_locals: HashMap::new(),
         known_tag_locals: HashMap::new(),
