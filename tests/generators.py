@@ -137,7 +137,51 @@ print(drive_values(Source(3)))
 print(drive_values(Other(10)))
 
 
-# Not covered here: a generator that drives *another* generator inside its own
-# body. That suspends the outer one mid-way through the inner one's loop, and
-# the inner generator's marker does not survive the round trip correctly -- see
-# the generators entry in TODO.md.
+# Yielding from inside a loop over something that is not a range. The operand
+# stack has to survive the suspension: the loop's iterator marker sits on it,
+# and `FOR_ITER` pops that marker on every resume. Zeroing `sp` on entry (right
+# for an ordinary unit, wrong for a generator, whose `sp` lives in the saved
+# frame) threw it away and the element load faulted on a null buffer.
+def each(items):
+    for v in items:
+        yield v
+
+
+for v in each([1, 2, 3]):
+    print(v)
+for v in each(["a", "b"]):
+    print(v)
+
+
+def built():
+    xs = [10, 20]
+    for v in xs:
+        yield v
+
+
+for v in built():
+    print(v)
+
+
+# A generator driving another generator: the outer one suspends mid-way through
+# the inner one's loop, so the inner marker makes the round trip too.
+def nested(n):
+    for i in range(n):
+        for v in with_args(i * 10):
+            yield v
+
+
+for v in nested(2):
+    print(v)
+
+
+# Over a dict, and over a tuple.
+def keys_of(mapping):
+    for k in mapping:
+        yield k
+
+
+for k in keys_of({"x": 1, "y": 2}):
+    print(k)
+for v in each((7, 8)):
+    print(v)

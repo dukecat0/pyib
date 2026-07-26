@@ -539,10 +539,11 @@ iteration, printing).
     generator silently corrupting another's locals.
 
   Working and covered by `tests/generators.py`: yields with and without
-  arguments, state carried across a suspension, a `for` loop spanning a yield,
-  a generator held in a local and driven in the same block, an empty generator,
-  and two generators of the same function driven independently. In
-  `platformdirs` this takes the stub count from ten to two.
+  arguments, state carried across a suspension, a `for` loop spanning a yield
+  over lists, tuples, dicts and ranges, a generator held in a local and driven
+  in the same block, generator methods, a generator driving another generator,
+  an empty generator, and two generators of the same function driven
+  independently. In `platformdirs` this takes the stub count from ten to two.
 
   Not done, each loud rather than silently wrong:
 
@@ -555,9 +556,23 @@ iteration, printing).
     way — dispatch merges its branches into one value — and now do not: the
     result is marked TAG_GENERATOR when every candidate implementation is a
     generator, which is what makes `dirs.iter_cache_dirs()` work.
-  * A generator driving *another* generator inside its own body drops a value.
-    Diagnosed only as far as "the inner generator's marker does not survive the
-    outer one's suspension"; untested and unfixed.
+  Fixed after the first version shipped: a generator that yielded from inside a
+  loop over anything but a `range` **segfaulted**. The entry block zeroed `sp`
+  the way every unit does — correct for a frame that dies with the call, wrong
+  for one that is saved, because it also ran on every *resume* and threw away
+  the operand stack the suspension had preserved. The loop's iterator marker
+  lives on that stack and `FOR_ITER` pops it each time round, so it came back as
+  garbage and the element load faulted on a null buffer.
+
+  Worth recording how it was found, because two days of source-level bisection
+  did not find it: every hypothesis about the source shape had a working *and*
+  a crashing example, which was the clue that the trigger was not semantic. An
+  `lldb` backtrace put the fault on a `double` load from a null base, which
+  identified it as an element read with a garbage list id; `PYIB_NO_OPT=1`
+  (see `optimize_module_for_output`) then made the generator body visible as a
+  function again instead of inlined into `main`, and the offending `store i32 0`
+  was the third instruction of the entry block. Bisecting behaviour was the
+  wrong tool; reading the IR took minutes.
   * `list()`, `tuple()`, `sum()`, `min()`, `max()`, `len()`, `reversed()` over a
     generator are refused — they read a length, which on a generator id would
     quietly give an empty result. Only a `for` loop drives one.
@@ -948,11 +963,21 @@ general collision should be a named error.
 
 ## Toolchain & infra
 
-- [ ] **Pin the Python bytecode version.** `python_bridge` takes the first
+- [x] **Pin the Python bytecode version.** `python_bridge` took the first
   interpreter on PATH; on Windows `python` is 3.14 while the compiler targets
-  3.12 opcodes. Probe `sys.version_info` and reject/warn on mismatch, or add
-  the 3.13/3.14 opcode variants (`POP_ITER`, `LOAD_FAST_BORROW`,
-  `BINARY_OP []`, ...).
+  3.12 opcodes. The extract script now refuses any other version, and a
+  mismatch makes the bridge try the *next* candidate rather than fail — on
+  Windows `python` is often 3.14 while `python3` is the 3.12 this needs, so
+  falling through finds it. Only when every candidate is the wrong version does
+  it stop, naming the versions it found.
+
+  Worth doing before more features, not after: the compiler reads 3.12 bytecode
+  closely — `PUSH_NULL` as the call marker, bit 0 of `LOAD_GLOBAL`, the method
+  bit on `LOAD_ATTR`, the `MAKE_FUNCTION` flag layout, inlined comprehensions,
+  `RETURN_GENERATOR` — and 3.13/3.14 renumber and restructure enough of that to
+  be *misread* rather than rejected. Supporting them means the opcode variants
+  (`POP_ITER`, `LOAD_FAST_BORROW`, `BINARY_OP []`, ...), which is a project;
+  refusing them is fifteen lines.
 - [x] **CI.** A GitHub Actions job (Linux, LLVM 18, Python 3.12) running
   `tests/run_compare.py` would have caught the `STORE_SUBSCR` operand-order bug
   and the 3.12 `BINARY_SLICE` regression. Added in

@@ -56,6 +56,20 @@ import pathlib
 import sys
 
 
+# The compiler reads 3.12 bytecode, and reads it closely: `PUSH_NULL` marking a
+# call, bit 0 of `LOAD_GLOBAL`, the method bit on `LOAD_ATTR`, the
+# `MAKE_FUNCTION` flag layout, inlined comprehensions, `RETURN_GENERATOR`. Other
+# versions renumber and restructure enough of that to be misread rather than
+# rejected, so refusing here is the difference between a clear message and a
+# binary that is quietly wrong.
+REQUIRED_VERSION = (3, 12)
+if sys.version_info[:2] != REQUIRED_VERSION:
+    sys.stderr.write(
+        "PYIB_VERSION_MISMATCH %d.%d\n" % (sys.version_info[0], sys.version_info[1])
+    )
+    raise SystemExit(3)
+
+
 def normalize(value):
     if isinstance(value, (bool, int, float, str)) or value is None:
         return value
@@ -284,6 +298,9 @@ print(json.dumps(units, separators=(",", ":")))
 "#;
 
 pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn Error>> {
+    // Interpreters found but running the wrong version, so the error can name
+    // them rather than saying nothing was on PATH.
+    let mut wrong_version: Vec<String> = Vec::new();
     for candidate in ["python", "py", "python3"] {
         let mut command = Command::new(candidate);
         if candidate == "py" {
@@ -301,8 +318,18 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
             Err(err) => return Err(err.into()),
         };
 
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // The wrong version is not a failure of this interpreter, it is the
+        // wrong interpreter -- so try the next one. On Windows `python` is
+        // often 3.14 while `python3` is the 3.12 this needs.
+        if let Some(found) = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("PYIB_VERSION_MISMATCH "))
+        {
+            wrong_version.push(format!("{candidate} is {}", found.trim()));
+            continue;
+        }
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{candidate} failed to extract bytecode: {}", stderr.trim()),
@@ -330,6 +357,17 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
             .collect());
     }
 
+    if !wrong_version.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "pyib needs CPython 3.12 to read bytecode, but found {}. \
+                 Put a 3.12 interpreter first on PATH.",
+                wrong_version.join(", ")
+            ),
+        )
+        .into());
+    }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
         "No Python interpreter found in PATH (tried python, py, python3)",

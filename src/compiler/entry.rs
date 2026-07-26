@@ -742,7 +742,19 @@ fn compile_units_inner(
     Ok(state.module.print_to_string().to_string())
 }
 
+/// Run LLVM's optimiser over the emitted module.
+///
+/// `PYIB_NO_OPT=1` skips it, which is what makes the `.ll` readable when a
+/// generated program misbehaves: at `O1` every internal function is inlined
+/// into `main` and the blocks are reordered, so the IR no longer resembles the
+/// bytecode it came from and a fault cannot be traced back to the opcode that
+/// emitted it. The binary is slower but behaves the same, which is the point --
+/// a bug that survives the optimiser being turned off is a bug in what pyib
+/// emitted, not in what LLVM did with it.
 pub(crate) fn optimize_module_for_output(module: &Module<'_>) -> Result<(), String> {
+    if std::env::var_os("PYIB_NO_OPT").is_some() {
+        return Ok(());
+    }
     Target::initialize_all(&InitializationConfig::default());
 
     let target_triple = TargetMachine::get_default_triple();
@@ -936,10 +948,17 @@ pub(crate) fn emit_code_unit<'ctx>(
     let object_attrs_ptr = state.object_attrs_ptr;
     let next_object_id_ptr = state.next_object_id_ptr;
     let object_table_capacity_ptr = state.object_table_capacity_ptr;
-    state
-        .builder
-        .build_store(sp_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
+    // Not for a generator: its `sp` lives in the saved frame and is set once,
+    // when the generator is built. Zeroing it here runs on every *resume* too,
+    // which threw away the operand stack the suspension had preserved -- the
+    // iterator marker a `for` loop keeps there came back as garbage, and the
+    // element load faulted on a null buffer.
+    if generator.is_none() {
+        state
+            .builder
+            .build_store(sp_ptr, state.i32_type.const_zero())
+            .map_err(builder_error)?;
+    }
 
     // Names this unit reaches as module globals bind to the shared globals
     // rather than to fresh allocas. Always tagged: a global is visible to every
