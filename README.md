@@ -42,6 +42,15 @@ String methods (`src/compiler/string_methods.rs`): `startswith`, `endswith`,
 operate on bytes, so they are ASCII-only; `split` needs an explicit separator
 and `strip` takes no character argument.
 
+Dicts (`src/compiler/dicts.rs`) keep keys and values in parallel append-only
+arrays, so index order is insertion order: `for k in d` yields keys in that
+order, and `.keys()`/`.values()`/`.items()` build a list in it. `.items()`
+yields real tuples, so `for k, v in d.items()` and `list(d.keys())` reuse the
+existing list machinery. Iteration dispatches on the tag at runtime, so a dict
+and a list can be iterated in the same program and by the same loop. The view
+methods return snapshots rather than CPython's live views, and lookup is a
+linear scan.
+
 Classes (`src/compiler/objects.rs`): `__init__`, instance attributes, methods
 with `self`, single and multiple inheritance, `@property`, and runtime dispatch
 on the receiver's class. Instances are `TAG_OBJECT` and store their attributes

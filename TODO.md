@@ -83,14 +83,29 @@ iteration, printing).
   which pins the branch merge, the fall-through merge, a loop back edge
   alternating string and list, and the merge after an `except`.
 
-  Still worth doing, as an optimisation rather than a correctness fix: clearing
-  is blunt, and a local whose predecessors *agree* on a tag now falls back to
-  runtime dispatch inside every loop and after every branch. The specializer
-  computes exactly that agreement per block (`in_states`), so seeding the map
-  from it at each block entry would keep the knowledge where it is sound. That
-  wants the specializer's exception edges first -- `collect_block_predecessors`
-  does not model them, so a merge after a handler would claim a tag the handler
-  path disproves.
+  Clearing outright turned out to be too blunt to ship on its own: it also
+  dropped the tags of names that never change type, and for those the tag is
+  not an optimisation. Attribute and method dispatch is resolved at compile
+  time, so `d = {...}` followed by any loop made `d.get(...)` a compile error
+  ("attribute 'get' is not supported by native lowering") -- a capability
+  regression no existing test covered, since none called a dict method after a
+  loop. The reset now restores `stable_tag_locals` instead of nothing: the
+  specializer reports the names holding one provable tag in *every* state, and
+  those cannot be wrong at a merge because no path reaches it holding anything
+  else. That is the same all-states-agree argument `number_locals` already
+  makes for unboxing, so it needs nothing new from the CFG -- in particular a
+  handler block still contributes its own out-state, so a name the handler
+  retypes disagrees and is refused, even though the analysis does not model the
+  *edge* into the handler.
+
+  This also required `TypeState::entry` to seed non-parameters with `Bottom`
+  rather than `Number`. The `Number` seed claimed a type the code had not
+  justified, which made every non-numeric name look like it changed type once
+  (Number before its first store, its real type after) and so left nothing
+  stable. `Bottom` is what "no value yet" means and `meet` already treats it as
+  the identity, so a name assigned on only one branch still merges to that
+  branch's type; `number_locals` is unaffected because it already accepted
+  `Bottom` alongside `Number`.
 
 ## Language features (by likely impact)
 
@@ -171,10 +186,25 @@ iteration, printing).
   dispatch (dict vs. list/tuple) mirroring `emit_binary_subscr` when it isn't.
   Covered by `tests/in_operator.py`. Limitation: substring membership
   (`'a' in 'abc'`) is not implemented.
-- [ ] **Dict improvements.** Iteration (`for k in d`, currently rejected rather
-  than silently looping zero times), `.keys()`/`.values()`/`.items()`, and
-  replacing the linear-scan lookup with hashing once dicts grow. `.get()` is
-  done (`emit_dict_method`), added for `os.environ.get`.
+- [x] **Dict improvements: iteration and the view methods.** `for k in d` yields
+  keys in insertion order, and `.keys()`/`.values()`/`.items()` build a fresh
+  list (`emit_dict_keys_or_values` / `emit_dict_items` in
+  `src/compiler/dicts.rs`). The parallel key/value arrays are already append-only
+  with no deletion to reorder them, so index order *is* insertion order and a
+  counted loop over `0..len` is the whole implementation. `.items()` yields real
+  tuples, so `for k, v in d.items()` needs nothing new -- `UNPACK_SEQUENCE` and
+  list iteration already handle them, as do `list()`, `len()`, and `sum()`.
+  Iteration dispatches on the tag at runtime (`emit_get_iter` picks the end
+  bound, `emit_push_iter_item` the element), which is what lets a dict and a
+  list be iterated in the same program, and by the same loop. Covered by
+  `tests/dict_iter.py` and `tests/dict_methods.py`.
+
+  Views are snapshots here, not the live views CPython has: mutating the dict
+  afterwards does not show up in a list already handed out. Nothing in the
+  supported subset can observe the difference except by mutating *during*
+  iteration, which CPython rejects outright (`RuntimeError`) and pyib does not
+  detect. Still open: replacing the linear-scan lookup with hashing once dicts
+  grow, and `.setdefault()`/`.pop()`/`.update()`.
 - [ ] **More list methods.** `insert`, `remove`, `clear`, `extend`,
   `pop(index)`.
 - [x] **`is` / `is not`.** `IS_OP`, `POP_JUMP_IF_NONE`, and

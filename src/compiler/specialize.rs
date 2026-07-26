@@ -66,10 +66,18 @@ impl TypeState {
     pub(crate) fn entry(unit: &CodeUnit, param_names: &HashSet<String>) -> Self {
         let mut locals = HashMap::new();
         for name in collect_variable_names(unit) {
+            // A parameter arrives holding anything; every other name holds
+            // nothing yet. `Bottom` is what "nothing yet" means, and `meet`
+            // already treats it as the identity, so a name assigned on only
+            // one branch still merges to that branch's type. Seeding `Number`
+            // instead would claim a type the code has not justified -- the
+            // name would read as Number before its first store and as its real
+            // type after, which is indistinguishable from a name that genuinely
+            // changes type.
             let ty = if param_names.contains(&name) {
                 AbstractType::Top
             } else {
-                AbstractType::Number
+                AbstractType::Bottom
             };
             locals.insert(name, ty);
         }
@@ -691,6 +699,7 @@ pub(crate) fn analyze_unit(
         .collect();
 
     let mut number_locals = HashSet::new();
+    let mut stable_tag_locals = HashMap::new();
     for name in collect_variable_names(unit) {
         if deleted_names.contains(&name) {
             continue;
@@ -702,13 +711,57 @@ pub(crate) fn analyze_unit(
             )
         });
         if always_number {
-            number_locals.insert(name);
+            number_locals.insert(name.clone());
+        }
+        if let Some(tag) = stable_tag_for(&name, &in_states, &out_states) {
+            stable_tag_locals.insert(name, tag);
         }
     }
 
     SpecializationInfo {
         number_locals,
+        stable_tag_locals,
         range_for_iters,
+    }
+}
+
+/// The tag a name provably holds everywhere in the unit, if there is one.
+///
+/// The emitter tracks tags linearly and has to drop them at merge points,
+/// because the branch it emitted last is not the branch that will run. A name
+/// every state agrees on has no such merge to lose: no path can reach a block
+/// holding a different tag. That is the same all-states-agree argument
+/// `number_locals` already makes for unboxing, so it rests on no new
+/// assumption -- in particular a handler block still contributes its own
+/// out-state, so a name the handler retypes disagrees here and is refused,
+/// even though the analysis does not model the *edge* into that handler.
+pub(crate) fn stable_tag_for(
+    name: &str,
+    in_states: &[TypeState],
+    out_states: &[TypeState],
+) -> Option<u64> {
+    let mut found: Option<AbstractType> = None;
+    for state in in_states.iter().chain(out_states.iter()) {
+        match state.locals.get(name) {
+            None | Some(AbstractType::Bottom) => {}
+            Some(&ty) => match found {
+                None => found = Some(ty),
+                Some(existing) if existing == ty => {}
+                Some(_) => return None,
+            },
+        }
+    }
+    match found? {
+        AbstractType::Number => Some(TAG_NUMBER),
+        AbstractType::Bool => Some(TAG_BOOL),
+        AbstractType::String => Some(TAG_STRING),
+        AbstractType::List => Some(TAG_LIST),
+        AbstractType::Tuple => Some(TAG_TUPLE),
+        AbstractType::Dict => Some(TAG_DICT),
+        AbstractType::Range => Some(TAG_RANGE),
+        // `Top` is "could be anything", and the tags with no abstract type of
+        // their own (None, Path, object instances) all land there.
+        AbstractType::Bottom | AbstractType::Top => None,
     }
 }
 
@@ -1101,5 +1154,66 @@ mod tests {
 
         let info = analyze_unit(&unit, &function_names, &return_tags);
         assert!(!info.number_locals.contains("x"));
+    }
+
+    #[test]
+    fn a_local_with_one_type_everywhere_gets_a_stable_tag() {
+        // s = "hi"; if c: pass; return s
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_CONST").val(json!("hi")),
+                instruction("STORE_FAST").val(json!("s")),
+                instruction("LOAD_FAST").val(json!("c")),
+                instruction("POP_JUMP_IF_FALSE").val(json!(offset_of(4))),
+                instruction("NOP"),
+                instruction("LOAD_FAST").val(json!("s")),
+                instruction("RETURN_VALUE"),
+            ],
+        )
+        .with_params(&["c"]);
+
+        assert_eq!(
+            analyze(&unit).stable_tag_locals.get("s"),
+            Some(&TAG_STRING),
+            "a name every state agrees on keeps its tag across the merge"
+        );
+    }
+
+    #[test]
+    fn a_local_that_changes_type_has_no_stable_tag() {
+        // if c: x = 1 else: x = "s" -- the same shape that miscompiled when the
+        // emitter carried one branch's tag past the merge.
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_FAST").val(json!("c")),
+                instruction("POP_JUMP_IF_FALSE").val(json!(offset_of(6))),
+                instruction("LOAD_CONST").val(json!(1)),
+                instruction("STORE_FAST").val(json!("x")),
+                instruction("JUMP_FORWARD").val(json!(offset_of(8))),
+                instruction("NOP"),
+                instruction("LOAD_CONST").val(json!("s")),
+                instruction("STORE_FAST").val(json!("x")),
+                instruction("RETURN_CONST").val(JsonValue::Null),
+            ],
+        )
+        .with_params(&["c"]);
+
+        assert!(!analyze(&unit).stable_tag_locals.contains_key("x"));
+    }
+
+    #[test]
+    fn a_parameter_has_no_stable_tag() {
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_FAST").val(json!("n")),
+                instruction("RETURN_VALUE"),
+            ],
+        )
+        .with_params(&["n"]);
+
+        assert!(!analyze(&unit).stable_tag_locals.contains_key("n"));
     }
 }

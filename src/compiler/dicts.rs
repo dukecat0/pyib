@@ -328,6 +328,151 @@ pub(crate) fn emit_dict_find_index<'ctx>(
         .into_int_value())
 }
 
+/// Builds a fresh list from a dict's key or value column, in insertion order
+/// (index 0..len in the parallel arrays, which is exactly what
+/// `emit_dict_store_key` appends to -- there is no deletion to reorder it).
+pub(crate) fn emit_dict_keys_or_values<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    dict: RuntimeValue<'ctx>,
+    want_keys: bool,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = float_to_i32(state, dict.value, "dict_keys_values_id")?;
+    let len = emit_dict_length(state, unit, dict)?;
+    let out_id = allocate_list(state, unit)?;
+    let out = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(out_id, state.f64_type, "dict_keys_values_out_id_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_LIST),
+    };
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "dict_keys_values_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "dict_keys_values", index_ptr, len, |state| {
+        let index = state
+            .builder
+            .build_load(state.i32_type, index_ptr, "dict_keys_values_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let (value_ptr, tag_ptr) = if want_keys {
+            (
+                emit_dict_key_value_ptr(state, unit, id, index)?,
+                emit_dict_key_tag_ptr(state, unit, id, index)?,
+            )
+        } else {
+            (
+                emit_dict_value_ptr(state, unit, id, index)?,
+                emit_dict_value_tag_ptr(state, unit, id, index)?,
+            )
+        };
+        let value = state
+            .builder
+            .build_load(state.f64_type, value_ptr, "dict_keys_values_value")
+            .map_err(builder_error)?
+            .into_float_value();
+        let tag = state
+            .builder
+            .build_load(state.i32_type, tag_ptr, "dict_keys_values_tag")
+            .map_err(builder_error)?
+            .into_int_value();
+        emit_list_append_value(state, unit, out, RuntimeValue { value, tag })
+    })?;
+    Ok(out)
+}
+
+/// Builds a fresh list of `(key, value)` tuples, in the same insertion order
+/// as `emit_dict_keys_or_values`.
+pub(crate) fn emit_dict_items<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    dict: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = float_to_i32(state, dict.value, "dict_items_id")?;
+    let len = emit_dict_length(state, unit, dict)?;
+    let out_id = allocate_list(state, unit)?;
+    let out = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(out_id, state.f64_type, "dict_items_out_id_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_LIST),
+    };
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "dict_items_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "dict_items", index_ptr, len, |state| {
+        let index = state
+            .builder
+            .build_load(state.i32_type, index_ptr, "dict_items_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let key = RuntimeValue {
+            value: state
+                .builder
+                .build_load(
+                    state.f64_type,
+                    emit_dict_key_value_ptr(state, unit, id, index)?,
+                    "dict_items_key_value",
+                )
+                .map_err(builder_error)?
+                .into_float_value(),
+            tag: state
+                .builder
+                .build_load(
+                    state.i32_type,
+                    emit_dict_key_tag_ptr(state, unit, id, index)?,
+                    "dict_items_key_tag",
+                )
+                .map_err(builder_error)?
+                .into_int_value(),
+        };
+        let value = RuntimeValue {
+            value: state
+                .builder
+                .build_load(
+                    state.f64_type,
+                    emit_dict_value_ptr(state, unit, id, index)?,
+                    "dict_items_value_value",
+                )
+                .map_err(builder_error)?
+                .into_float_value(),
+            tag: state
+                .builder
+                .build_load(
+                    state.i32_type,
+                    emit_dict_value_tag_ptr(state, unit, id, index)?,
+                    "dict_items_value_tag",
+                )
+                .map_err(builder_error)?
+                .into_int_value(),
+        };
+        let pair_id = allocate_list(state, unit)?;
+        let pair = RuntimeValue {
+            value: state
+                .builder
+                .build_unsigned_int_to_float(pair_id, state.f64_type, "dict_items_pair_id_f64")
+                .map_err(builder_error)?,
+            tag: tag_const(state, TAG_TUPLE),
+        };
+        emit_list_append_value(state, unit, pair, key)?;
+        emit_list_append_value(state, unit, pair, value)?;
+        emit_list_append_value(state, unit, out, pair)
+    })?;
+    Ok(out)
+}
+
 pub(crate) fn emit_free_dicts<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,

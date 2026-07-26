@@ -256,41 +256,144 @@ pub(crate) fn emit_push_iter_item<'ctx>(
     iter_marker: RuntimeValue<'ctx>,
     current: FloatValue<'ctx>,
 ) -> Result<(), String> {
-    if state.uses_list {
-        let current_block = state
+    if !state.uses_list && !state.uses_dict {
+        return push_value(
+            state,
+            unit,
+            RuntimeValue {
+                value: current,
+                tag: tag_const(state, TAG_NUMBER),
+            },
+        );
+    }
+
+    let current_block = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| "missing current block while yielding iterator item".to_owned())?;
+    let function = current_block
+        .get_parent()
+        .ok_or_else(|| "missing function while yielding iterator item".to_owned())?;
+    let range_bb = state
+        .context
+        .append_basic_block(function, "iter_yield_range");
+    let after_bb = state
+        .context
+        .append_basic_block(function, "iter_yield_after");
+    let value_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "iter_item_value")
+        .map_err(builder_error)?;
+    let tag_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "iter_item_tag")
+        .map_err(builder_error)?;
+    // Lists and tuples share the same storage; a dict's keys live in a
+    // separate table entirely, so the wrong one is read at the same index --
+    // hence the explicit tag check rather than falling through. Only ranges
+    // yield the raw counter.
+    let is_range = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            iter_marker.tag,
+            tag_const(state, TAG_RANGE),
+            "iter_marker_is_range",
+        )
+        .map_err(builder_error)?;
+
+    if state.uses_dict {
+        let dict_bb = state
+            .context
+            .append_basic_block(function, "iter_yield_dict");
+        if state.uses_list {
+            let list_bb = state
+                .context
+                .append_basic_block(function, "iter_yield_list");
+            let check_dict_bb = state
+                .context
+                .append_basic_block(function, "iter_yield_check_dict");
+            let is_dict = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    iter_marker.tag,
+                    tag_const(state, TAG_DICT),
+                    "iter_marker_is_dict",
+                )
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_conditional_branch(is_range, range_bb, check_dict_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(check_dict_bb);
+            state
+                .builder
+                .build_conditional_branch(is_dict, dict_bb, list_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(list_bb);
+            let index = float_to_i32(state, current, "list_iter_index")?;
+            let item = emit_list_load_index(state, unit, iter_marker, index)?;
+            state
+                .builder
+                .build_store(value_ptr, item.value)
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(tag_ptr, item.tag)
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+        } else {
+            state
+                .builder
+                .build_conditional_branch(is_range, range_bb, dict_bb)
+                .map_err(builder_error)?;
+        }
+
+        state.builder.position_at_end(dict_bb);
+        let index = float_to_i32(state, current, "dict_iter_index")?;
+        let dict_id = float_to_i32(state, iter_marker.value, "dict_iter_id")?;
+        let key_value = state
             .builder
-            .get_insert_block()
-            .ok_or_else(|| "missing current block while yielding iterator item".to_owned())?;
-        let function = current_block
-            .get_parent()
-            .ok_or_else(|| "missing function while yielding iterator item".to_owned())?;
+            .build_load(
+                state.f64_type,
+                emit_dict_key_value_ptr(state, unit, dict_id, index)?,
+                "dict_iter_key_value",
+            )
+            .map_err(builder_error)?
+            .into_float_value();
+        let key_tag = state
+            .builder
+            .build_load(
+                state.i32_type,
+                emit_dict_key_tag_ptr(state, unit, dict_id, index)?,
+                "dict_iter_key_tag",
+            )
+            .map_err(builder_error)?
+            .into_int_value();
+        state
+            .builder
+            .build_store(value_ptr, key_value)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(tag_ptr, key_tag)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+    } else {
+        // state.uses_dict is false here, so state.uses_list must be true (the
+        // combined early-return above covers the case where neither is set).
         let list_bb = state
             .context
             .append_basic_block(function, "iter_yield_list");
-        let range_bb = state
-            .context
-            .append_basic_block(function, "iter_yield_range");
-        let after_bb = state
-            .context
-            .append_basic_block(function, "iter_yield_after");
-        let value_ptr = state
-            .builder
-            .build_alloca(state.f64_type, "iter_item_value")
-            .map_err(builder_error)?;
-        let tag_ptr = state
-            .builder
-            .build_alloca(state.i32_type, "iter_item_tag")
-            .map_err(builder_error)?;
-        // Lists and tuples share the same storage; only ranges yield the raw counter.
-        let is_range = state
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::EQ,
-                iter_marker.tag,
-                tag_const(state, TAG_RANGE),
-                "iter_marker_is_range",
-            )
-            .map_err(builder_error)?;
         state
             .builder
             .build_conditional_branch(is_range, range_bb, list_bb)
@@ -311,43 +414,34 @@ pub(crate) fn emit_push_iter_item<'ctx>(
             .builder
             .build_unconditional_branch(after_bb)
             .map_err(builder_error)?;
-
-        state.builder.position_at_end(range_bb);
-        state
-            .builder
-            .build_store(value_ptr, current)
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(tag_ptr, tag_const(state, TAG_NUMBER))
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_unconditional_branch(after_bb)
-            .map_err(builder_error)?;
-
-        state.builder.position_at_end(after_bb);
-        let value = state
-            .builder
-            .build_load(state.f64_type, value_ptr, "iter_item_value_load")
-            .map_err(builder_error)?
-            .into_float_value();
-        let tag = state
-            .builder
-            .build_load(state.i32_type, tag_ptr, "iter_item_tag_load")
-            .map_err(builder_error)?
-            .into_int_value();
-        push_value(state, unit, RuntimeValue { value, tag })
-    } else {
-        push_value(
-            state,
-            unit,
-            RuntimeValue {
-                value: current,
-                tag: tag_const(state, TAG_NUMBER),
-            },
-        )
     }
+
+    state.builder.position_at_end(range_bb);
+    state
+        .builder
+        .build_store(value_ptr, current)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(tag_ptr, tag_const(state, TAG_NUMBER))
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(after_bb);
+    let value = state
+        .builder
+        .build_load(state.f64_type, value_ptr, "iter_item_value_load")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_ptr, "iter_item_tag_load")
+        .map_err(builder_error)?
+        .into_int_value();
+    push_value(state, unit, RuntimeValue { value, tag })
 }
 
 pub(crate) fn emit_list_append_value<'ctx>(

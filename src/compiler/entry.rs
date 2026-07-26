@@ -35,6 +35,10 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
                         // `split` builds a list; `join` consumes one;
                         // `os.path.normpath` splits into components.
                         "split" | "join" | "normpath" | "Path" => uses_list = true,
+                        // `.keys()`/`.values()`/`.items()` build a fresh list
+                        // (`.items()` a list of tuples), regardless of whether
+                        // the program otherwise ever builds one.
+                        "keys" | "values" | "items" => uses_list = true,
                         // `os.environ` is materialised as a dict, which
                         // `getenv` and `expanduser` read too.
                         "environ" | "getenv" | "expanduser" => uses_dict = true,
@@ -791,6 +795,7 @@ pub(crate) fn emit_code_unit<'ctx>(
 
     build_exc_handler_maps(state, &mut unit_state, function);
     let jump_targets = collect_jump_targets(&unit.instructions, &unit.exception_table);
+    let stable_tag_locals = spec.stable_tag_locals;
 
     for (block_index, block) in blocks.iter().enumerate() {
         let bb = unit_state.blocks[block_index];
@@ -816,9 +821,15 @@ pub(crate) fn emit_code_unit<'ctx>(
             // and `len(x)` picks the list path over a string and reads the
             // wrong table. Unboxed locals are unaffected: `LocalRepr::Number`
             // reports TAG_NUMBER from the representation itself, not from here.
+            //
+            // It resets to the unit-wide provable tags rather than to nothing.
+            // Clearing outright also loses the names that never change type,
+            // and for those the tag is not an optimisation: attribute and
+            // method dispatch is resolved at compile time, so a dict that had
+            // simply been through a loop stopped answering `.get()` at all.
             if jump_targets.contains(&offset) {
                 unit_state.known_string_locals.clear();
-                unit_state.known_tag_locals.clear();
+                unit_state.known_tag_locals = stable_tag_locals.clone();
             }
         }
 

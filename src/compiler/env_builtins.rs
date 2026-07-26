@@ -561,10 +561,14 @@ pub(crate) fn emit_path_expanduser<'ctx>(
 
 /// Dict methods reachable by name.
 pub(crate) fn is_dict_method(name: &str) -> bool {
-    matches!(name, "get")
+    matches!(name, "get" | "keys" | "values" | "items")
 }
 
 /// `d.get(key[, default])`: the value, or the default (`None` when omitted).
+/// `d.keys()`/`d.values()`/`d.items()`: a fresh list, in insertion order --
+/// `.items()` elements are `(key, value)` tuples, which existing list
+/// iteration and `UNPACK_SEQUENCE` already handle, so `for k, v in d.items()`
+/// and `list(d.keys())` need no special casing beyond building the list.
 pub(crate) fn emit_dict_method<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -629,6 +633,26 @@ pub(crate) fn emit_dict_method<'ctx>(
                     tag: selected_tag,
                 },
             )
+        }
+        "keys" | "values" => {
+            if !args.is_empty() {
+                return Err(error_at(
+                    instruction,
+                    format!("dict.{name}() takes no arguments, got {}", args.len()),
+                ));
+            }
+            let result = emit_dict_keys_or_values(state, unit, receiver, name == "keys")?;
+            push_value(state, unit, result)
+        }
+        "items" => {
+            if !args.is_empty() {
+                return Err(error_at(
+                    instruction,
+                    format!("dict.items() takes no arguments, got {}", args.len()),
+                ));
+            }
+            let result = emit_dict_items(state, unit, receiver)?;
+            push_value(state, unit, result)
         }
         _ => Err(error_at(
             instruction,

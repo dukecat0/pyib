@@ -70,6 +70,28 @@ def after_a_handler(flag):
     return v
 
 
+def stable_tag_survives_control_flow(flag):
+    # `cfg` is a dict in every state, so the emitter may keep dispatching on
+    # that tag after the loop and the branch. Method dispatch is resolved at
+    # compile time, so losing the tag here is a compile error, not a slowdown.
+    cfg = {"a": 1, "b": 2}
+    for _ in range(2):
+        pass
+    if flag:
+        pass
+    return cfg.get("a", 0) + len(cfg)
+
+
+def unstable_tag_is_not_restored(flag):
+    # The mirror image: `box` is a dict on one path and a list on the other,
+    # so no tag may be assumed after the merge.
+    box = {"k": 1}
+    n = len(box)
+    if flag:
+        box = [1, 2, 3]
+    return n + len(box)
+
+
 print_add_either(True)
 print_add_either(False)
 print_size_either(True)
@@ -80,3 +102,5 @@ print(fallthrough(True), fallthrough(False))
 print(compare_either(True), compare_either(False))
 print(across_a_loop(3))
 print(after_a_handler(True), after_a_handler(False))
+print(stable_tag_survives_control_flow(True), stable_tag_survives_control_flow(False))
+print(unstable_tag_is_not_restored(True), unstable_tag_is_not_restored(False))

@@ -370,6 +370,10 @@ pub(crate) struct SliceSlots<'ctx> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SpecializationInfo {
     pub(crate) number_locals: HashSet<String>,
+    /// Names holding one provable tag everywhere in the unit, so the emitter
+    /// can keep dispatching on it across merge points where its own linear
+    /// tracking has to give up.
+    pub(crate) stable_tag_locals: HashMap<String, u64>,
     pub(crate) range_for_iters: HashSet<usize>,
 }
 
