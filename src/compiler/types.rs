@@ -126,6 +126,12 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) memcpy_fn: FunctionValue<'ctx>,
     pub(crate) memcmp_fn: FunctionValue<'ctx>,
     pub(crate) strlen_fn: FunctionValue<'ctx>,
+    /// `mkdir(path, mode)` and `access(path, mode)`. Deliberately not `stat`:
+    /// reading `struct stat` means depending on its layout, which is why
+    /// `is_dir`/`is_file` are still absent while `exists` is not.
+    pub(crate) mkdir_fn: FunctionValue<'ctx>,
+    pub(crate) access_fn: FunctionValue<'ctx>,
+    pub(crate) getuid_fn: FunctionValue<'ctx>,
     /// libc's `char **environ`.
     pub(crate) environ_ptr: PointerValue<'ctx>,
     /// Dict id backing `os.environ`.
@@ -156,6 +162,8 @@ pub(crate) struct CompilerState<'ctx> {
     /// Absolute module name per `IMPORT_NAME`, keyed by `(unit name, offset)`.
     /// See `collect_import_names`.
     pub(crate) import_names: HashMap<(String, usize), String>,
+    /// Qualified symbol per `IMPORT_FROM`. See `collect_import_from_symbols`.
+    pub(crate) import_from_symbols: HashMap<(String, usize), String>,
     pub(crate) functions: HashMap<String, FunctionValue<'ctx>>,
     pub(crate) function_names: HashSet<String>,
     /// Positional parameter names per function, in declaration order. Needed to
@@ -278,7 +286,12 @@ impl<'ctx> CompilerState<'ctx> {
     /// pyib resolves names without tracking statement order, so the reverse
     /// ordering -- importing over an earlier local definition -- is not modelled.
     pub(crate) fn resolve_symbol(&self, module: &str, name: &str) -> String {
-        let mut key = qualify(module, name);
+        self.resolve_symbol_key(&qualify(module, name))
+    }
+
+    /// `resolve_symbol` for a key that is already qualified.
+    pub(crate) fn resolve_symbol_key(&self, start: &str) -> String {
+        let mut key = start.to_owned();
         // Aliases chain whenever a package re-exports: the script's `from pkg
         // import f` reaches `pkg:f`, and the package's own `from .api import f`
         // carries it the rest of the way to `pkg.api:f`. Bounded by the number
@@ -444,6 +457,9 @@ pub(crate) enum CallTarget {
     Reversed,
     ListMethod(String),
     StringMethod(String),
+    /// A filesystem method on a `Path`. Unlike `.name`/`.parent`, which are
+    /// attribute reads, these are calls and can take keyword arguments.
+    PathMethod(String),
     /// Calling a class name constructs an instance.
     Class(String),
     /// `obj.m(...)` on an instance; resolved to a concrete function by the

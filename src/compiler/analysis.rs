@@ -427,6 +427,11 @@ pub(crate) fn infer_unit_return_tag(
                     // anything else traps, so TAG_OBJECT is the only tag that
                     // can reach the next instruction.
                     Some(CallTarget::Value) => Some(TAG_OBJECT),
+                    // `mkdir` returns None, `exists` a bool.
+                    Some(CallTarget::PathMethod(name)) => match name.as_str() {
+                        "exists" => Some(TAG_BOOL),
+                        _ => Some(TAG_NONE),
+                    },
                     // min/max return an *element*, so the result tag is
                     // whatever the sequence holds, not necessarily a number.
                     Some(CallTarget::Min) | Some(CallTarget::Max) => None,
@@ -712,6 +717,44 @@ pub(crate) fn collect_import_names(units: &[CodeUnit]) -> HashMap<(String, usize
         }
     }
     names
+}
+
+/// The qualified symbol each `IMPORT_FROM` names, keyed `(unit name, offset)`.
+///
+/// A module-level import binds through the alias map and never needs a value.
+/// Inside a *function* it is an ordinary local, stored by `STORE_FAST` and read
+/// by `LOAD_FAST`, neither of which consults aliases -- so the value has to be
+/// real. `platformdirs._set_platform_dir_class` is the case that needs it: it
+/// imports a class inside the function and returns it.
+pub(crate) fn collect_import_from_symbols(units: &[CodeUnit]) -> HashMap<(String, usize), String> {
+    let mut symbols = HashMap::new();
+    for unit in units {
+        let significant: Vec<&PyInstruction> = unit
+            .instructions
+            .iter()
+            .filter(|i| !matches!(i.opname.as_str(), "CACHE" | "NOP" | "EXTENDED_ARG"))
+            .collect();
+        let mut source: Option<String> = None;
+        for (index, instruction) in significant.iter().enumerate() {
+            match instruction.opname.as_str() {
+                "IMPORT_NAME" => {
+                    let raw = extract_name(instruction).unwrap_or_default();
+                    let level = import_level(&significant, index);
+                    source = Some(resolve_import_name(unit, level, &raw));
+                }
+                "IMPORT_FROM" => {
+                    if let (Some(source), Some(member)) = (&source, extract_name(instruction)) {
+                        symbols.insert(
+                            (unit.name.clone(), instruction.offset),
+                            qualify(source, &member),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    symbols
 }
 
 pub(crate) fn collect_import_aliases(

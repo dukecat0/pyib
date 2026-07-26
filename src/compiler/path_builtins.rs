@@ -785,6 +785,29 @@ pub(crate) fn emit_builtin_call<'ctx>(
 
     match name {
         "os.getenv" => emit_getenv(state, unit, instruction, args),
+        "os.getuid" => {
+            if !args.is_empty() {
+                return Err(error_at(
+                    instruction,
+                    format!("os.getuid() takes no arguments, got {}", args.len()),
+                ));
+            }
+            let uid = state
+                .builder
+                .build_call(state.getuid_fn, &[], "getuid")
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| error_at(instruction, "getuid returned void"))?
+                .into_int_value();
+            Ok(RuntimeValue {
+                value: state
+                    .builder
+                    .build_unsigned_int_to_float(uid, state.f64_type, "getuid_f64")
+                    .map_err(builder_error)?,
+                tag: tag_const(state, TAG_NUMBER),
+            })
+        }
         "pathlib.Path" => emit_pathlib_new(state, unit, instruction, args),
         "os.path.expanduser" => {
             expect_one(args)?;

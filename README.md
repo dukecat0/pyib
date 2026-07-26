@@ -76,8 +76,12 @@ as `os.sep` / `os.path.join` or via `from os import sep` /
 
 `pathlib.Path` is a tagged value rather than a class: construction (with
 Path's own normalisation, which keeps `..`), `str()`, printing, `/`, `.name`,
-`.parent`, and equality by text all work. Filesystem operations (`mkdir`,
-`exists`, `is_dir`, `open`) are not implemented. Attribute loads dispatch on the
+`.parent`, and equality by text all work. `Path.mkdir(parents=..., exist_ok=...)`
+and `Path.exists()` are the filesystem operations provided, built on `mkdir(2)`
+and `access(2)` — calls whose whole interface is a path and an int. `is_dir`,
+`is_file`, and `open` are not: they would mean depending on the layout of
+`struct stat`. A `mkdir` failure that `exist_ok` does not forgive writes a line
+to stderr and exits, since there is no `OSError` to raise. Attribute loads dispatch on the
 tag at runtime when it is not known at compile time, so `.name`/`.parent` work
 on a Path returned from a function or read out of a container, in the same
 program as an instance attribute of the same name.
@@ -114,6 +118,32 @@ Exceptions are represented as integer type codes rather than objects, so they
 carry no message or traceback; `ZeroDivisionError` is currently the only builtin
 operation wired to raise (and only inside programs that use exception
 constructs). See `src/compiler/exceptions.rs`.
+
+## Compiling a real library
+
+`platformdirs` 4.2.0, unmodified and vendored beside the script, compiles to a
+native binary whose output matches CPython's byte for byte:
+
+```python
+import platformdirs
+
+print(platformdirs.user_config_dir("myapp"))
+print(platformdirs.PlatformDirs("app", version="2.0", ensure_exists=True).user_cache_dir)
+```
+
+Getting there needed packages and relative imports, dead-branch pruning on
+`sys.platform`, stub modules for `__future__`/`typing`/`abc`, classes as values,
+`*args`, star-unpacked calls, and `Path.mkdir`. The `site_*` directories still
+need list comprehensions, and the media directories need generators, `with`, and
+`configparser`.
+
+What makes a library of this size compile at all is that a function pyib cannot
+lower no longer fails the build: its body becomes a stub that writes one line to
+stderr and exits if it is ever called, and the compiler lists what it stubbed.
+The same applies one level up, to a module whose body will not lower — it is
+dropped and every import of it traps. Real libraries always carry code for
+platforms and features a given caller never reaches. `PYIB_STRICT=1` restores
+the old behaviour, where any of that fails the compile.
 
 Unsupported scripts (for example ones with imports like `import os`) are
 rejected with an error naming the construct; there is no launcher fallback, so

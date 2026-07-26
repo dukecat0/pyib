@@ -71,6 +71,7 @@ pub(crate) fn builtin_string_constants() -> &'static [(&'static str, &'static st
 /// would produce quietly wrong paths, so a Windows build rejects these instead.
 pub(crate) static BUILTIN_FUNCTIONS: &[(&str, &str)] = &[
     ("os", "getenv"),
+    ("os", "getuid"),
     ("pathlib", "Path"),
     ("os.path", "expanduser"),
     ("os.path", "join"),

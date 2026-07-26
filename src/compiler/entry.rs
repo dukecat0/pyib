@@ -147,6 +147,7 @@ fn compile_units_inner(
     let units = &units[..];
 
     let import_names = collect_import_names(units);
+    let import_from_symbols = collect_import_from_symbols(units);
     let call_position_loads = collect_call_position_loads(units);
     let (aliases, module_refs) = collect_import_aliases(units, &known_modules);
     let imported_names: HashSet<String> = aliases
@@ -312,6 +313,19 @@ fn compile_units_inner(
         i32_type.fn_type(&[ptr_type.into()], false),
         None,
     );
+    // The filesystem, kept to the two calls whose interface is a path and an
+    // int: no `struct stat`, whose layout pyib would have to assume.
+    let mkdir_fn = module.add_function(
+        "mkdir",
+        i32_type.fn_type(&[ptr_type.into(), i32_type.into()], false),
+        None,
+    );
+    let access_fn = module.add_function(
+        "access",
+        i32_type.fn_type(&[ptr_type.into(), i32_type.into()], false),
+        None,
+    );
+    let getuid_fn = module.add_function("getuid", i32_type.fn_type(&[], false), None);
     // libc's `char **environ`, the process environment. External, so it links
     // against the real one rather than getting an internal copy.
     let environ_ptr = module
@@ -498,6 +512,9 @@ fn compile_units_inner(
         memcpy_fn,
         memcmp_fn,
         strlen_fn,
+        mkdir_fn,
+        access_fn,
+        getuid_fn,
         environ_ptr,
         env_dict_ptr,
         print_value_fn,
@@ -530,6 +547,7 @@ fn compile_units_inner(
         call_position_loads,
         unavailable_modules,
         import_names,
+        import_from_symbols,
         object_class_ptr,
         object_attrs_ptr,
         next_object_id_ptr,

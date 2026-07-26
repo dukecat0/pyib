@@ -46,8 +46,15 @@ pub(crate) fn emit_instruction<'ctx>(
             // is the placeholder IMPORT_FROM left behind. The binding is already
             // resolved at compile time, and storing here would overwrite the
             // exporting module's global with that placeholder.
+            // Only at module level: there the name resolves through the alias
+            // map, and storing would overwrite the exporting module's global
+            // with the placeholder. Inside a function the same name is an
+            // ordinary local that `LOAD_FAST` reads directly, so it has to be
+            // stored or it reads zero.
             let key = qualify(&unit.module, &name);
-            if state.aliases.contains_key(&key) || state.module_refs.contains_key(&key) {
+            if unit.is_module_body
+                && (state.aliases.contains_key(&key) || state.module_refs.contains_key(&key))
+            {
                 return Ok(());
             }
             emit_store_local(state, unit, instruction, &name, value_info)
@@ -127,7 +134,28 @@ pub(crate) fn emit_instruction<'ctx>(
             let _level = pop_value(state, unit)?;
             push_number(state, unit, state.f64_type.const_float(0.0))
         }
-        "IMPORT_FROM" => push_number(state, unit, state.f64_type.const_float(0.0)),
+        // A module-level import binds through the alias map, so the value here
+        // is only a placeholder for the store that follows. Inside a function
+        // the binding *is* a local, and a class is the one imported thing that
+        // has a value pyib can carry -- so give it a real one.
+        "IMPORT_FROM" => {
+            let resolved = state
+                .import_from_symbols
+                .get(&(unit.unit_name.clone(), instruction.offset))
+                .map(|target| state.resolve_symbol_key(target));
+            if let Some(info) = resolved.and_then(|key| state.classes.get(&key)) {
+                let index = info.index;
+                return push_value(
+                    state,
+                    unit,
+                    RuntimeValue {
+                        value: state.f64_type.const_float(index as f64),
+                        tag: tag_const(state, TAG_CLASS),
+                    },
+                );
+            }
+            push_number(state, unit, state.f64_type.const_float(0.0))
+        }
         // The class object itself is never materialised: `collect_classes` has
         // already read everything needed off the bytecode. Push a marker so the
         // matching CALL knows to discard its arguments.

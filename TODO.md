@@ -493,20 +493,32 @@ Three milestones, smallest first:
 importing a submodule *means* — and the package body is where
 `PlatformDirs = _set_platform_dir_class()` lives. There is no way to reach the
 platform class without executing the line that returns a class as a value, so
-classes-as-values moved from M2 into M1, and is now done. The vendored library
-compiles, runs its package initialiser, picks the platform class through a
-variable, constructs it, and stops at
+classes-as-values moved from M2 into M1.
 
-```text
-pyib: platformdirs.api:PlatformDirsABC._optionally_create_directory
-      is not supported (offset 46 (LOAD_ATTR): 'Path.mkdir' is not supported)
+**M1 is reached, and most of M2 with it.** Unmodified `platformdirs` 4.2.0,
+vendored beside the script, compiles to a native binary whose output is
+byte-identical to CPython's:
+
+```python
+import platformdirs
+print(platformdirs.user_config_dir("myapp"))          # /home/you/.config/myapp
+print(platformdirs.user_log_dir("myapp"))             # /home/you/.local/state/myapp/log
+print(platformdirs.user_runtime_dir("myapp"))         # /run/user/1000/myapp
+d = platformdirs.PlatformDirs("app", version="2.0", ensure_exists=True)
+print(d.user_cache_dir)                               # and the directory is created
 ```
 
-— the filesystem item below, the last of the three, and a loud named failure
-rather than a wrong path. Note *which* function it is: `mkdir` sits behind
-`if self.ensure_exists:`, which defaults to `False`, but the method holding it
-is called on every directory access. That is the stub granularity caveat below,
-in the wild.
+Verified for `user_data_dir`, `user_config_dir`, `user_cache_dir`,
+`user_state_dir`, `user_log_dir`, `user_runtime_dir`, the `PlatformDirs` object
+API, `appauthor`/`version` arguments, `XDG_*` overrides, and `ensure_exists`
+actually creating the tree.
+
+What is left of M2 is one thing: `site_config_dir`, `site_data_dir`, and
+`site_cache_dir` go through `_site_config_dirs`, which is a **list
+comprehension** (`LOAD_FAST_AND_CLEAR` — 3.12 inlines comprehensions into the
+enclosing frame). That is the comprehensions item in the language list above,
+and until it lands those three properties are trap stubs. M3 (the media dirs)
+still needs generators, `with`, and `configparser`.
 
 The ordering below is a dependency order, not a wish list. Items 1-2 are
 independent of `platformdirs` and worth doing regardless; 3-5 are what make a
@@ -765,7 +777,7 @@ real package compile at all; 6-9 are the specific constructs the library uses.
   positional list, so adding kwonly names to it would let positionals spill into
   them. `platformdirs` does not use any.
 
-- [ ] **`Path.mkdir(parents=True, exist_ok=True)`, `Path.exists()`,
+- [x] **`Path.mkdir(parents=True, exist_ok=True)`, `Path.exists()`,
   `os.getuid()`.** The first filesystem syscalls. `_optionally_create_directory`
   is called on every `user_*_dir` access, so `mkdir` must really exist even
   when `ensure_exists` is `False` (see the granularity note above). `parents=True`
@@ -775,6 +787,24 @@ real package compile at all; 6-9 are the specific constructs the library uses.
   layout dependency that kept `is_dir`/`is_file` out of stage 4 — those two still
   need `stat` and can stay out. `getuid()` is a bare libc call feeding
   `f"/run/user/{getuid()}"`.
+
+  Landed in `src/compiler/pathlib_builtins.rs`, with `mkdir`/`access`/`getuid`
+  declared alongside the other libc functions. Two things the plan did not
+  anticipate. Both `mkdir` flags are tested at *runtime*, not folded: arguments
+  travel through the operand stack, so by the time a call site sees one it is a
+  load rather than an LLVM constant — and requiring a literal would refuse
+  `mkdir(parents=flag)` for no reason. And EEXIST is detected by asking
+  `access` after a failed `mkdir` rather than by reading `errno`, which keeps
+  this to calls with an int interface and no libc-internal layout. A failure
+  `exist_ok` does not forgive traps: there is no `OSError` to raise, and
+  pretending the directory is there would be worse.
+
+  `Path` methods needed their own call target, since `.name`/`.parent` are
+  attribute *reads* while these are calls that take keyword arguments. A
+  receiver whose tag is only known at runtime dispatches by method name, which
+  is safe because `mkdir` and `exists` belong to no other type here and a class
+  defining one still wins. Covered by `tests/pathlib_fs.py`, written to be
+  idempotent so the native and CPython runs can share one directory.
 
 Found while probing, unrelated to `platformdirs` but hit by the same shapes:
 two `def`s of the same name in one module (the `if sys.platform` idiom) collide

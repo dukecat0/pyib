@@ -408,9 +408,284 @@ pub(crate) fn emit_path_attribute<'ctx>(
         _ => Err(error_at(
             instruction,
             format!(
-                "'Path.{name}' is not supported; only .name and .parent are, and \
-                 filesystem operations are not implemented at all"
+                "'Path.{name}' is not supported; only .name and .parent are read as \
+                 attributes, and .mkdir()/.exists() as methods"
             ),
         )),
     }
+}
+
+/// Methods on a `Path` that touch the filesystem.
+pub(crate) fn is_path_method(name: &str) -> bool {
+    matches!(name, "mkdir" | "exists")
+}
+
+/// A NUL-terminated copy of a heap string, for handing to libc.
+///
+/// pyib's strings are `(pointer, length)` with no terminator, so every one of
+/// them has to be copied before a syscall can see it. The buffer is returned
+/// with room for the terminator already accounted for; the caller frees it.
+fn emit_c_string<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    text: RuntimeValue<'ctx>,
+) -> Result<(PointerValue<'ctx>, IntValue<'ctx>), String> {
+    let id = emit_string_index(state, text, "cstr_id")?;
+    let source = emit_string_ptr(state, id)?;
+    let len = emit_string_len(state, id)?;
+    let size = state
+        .builder
+        .build_int_add(len, state.i32_type.const_int(1, false), "cstr_size")
+        .map_err(builder_error)?;
+    let buffer = state
+        .builder
+        .build_call(state.malloc_fn, &[size.into()], "cstr_buf")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "malloc returned void".to_owned())?
+        .into_pointer_value();
+    state
+        .builder
+        .build_call(
+            state.memcpy_fn,
+            &[buffer.into(), source.into(), len.into()],
+            "cstr_copy",
+        )
+        .map_err(builder_error)?;
+    let terminator = unsafe {
+        state
+            .builder
+            .build_gep(state.context.i8_type(), buffer, &[len], "cstr_end")
+            .map_err(builder_error)?
+    };
+    state
+        .builder
+        .build_store(terminator, state.context.i8_type().const_zero())
+        .map_err(builder_error)?;
+    Ok((buffer, len))
+}
+
+/// `access(path, F_OK) == 0` as an `i1`: whether the path exists.
+///
+/// `access` rather than `stat` on purpose -- it answers this one question with
+/// an int, where `stat` would mean assuming the layout of `struct stat`. That
+/// is also why `is_dir`/`is_file` are still missing: they cannot be answered
+/// this way.
+fn emit_path_exists_bit<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    buffer: PointerValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let result = state
+        .builder
+        .build_call(
+            state.access_fn,
+            &[buffer.into(), state.i32_type.const_zero().into()],
+            "access_f_ok",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "access returned void".to_owned())?
+        .into_int_value();
+    state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            result,
+            state.i32_type.const_zero(),
+            "path_exists",
+        )
+        .map_err(builder_error)
+}
+
+/// `Path.mkdir(parents=..., exist_ok=...)`.
+///
+/// `parents=True` walks the separators and creates each prefix in turn, exactly
+/// as `mkdir -p` does; the intermediate results are not checked, because a real
+/// failure will show up when the final component is created.
+///
+/// Errors are reported through `access` rather than `errno`: after a failed
+/// `mkdir`, a path that exists means the directory was already there, which
+/// `exist_ok=True` forgives. Anything else traps -- pyib has no `OSError` to
+/// raise, and inventing success would be worse than stopping.
+pub(crate) fn emit_path_mkdir<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    path: RuntimeValue<'ctx>,
+    parents: IntValue<'ctx>,
+    exist_ok: IntValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "missing function for mkdir"))?;
+
+    let text = path_as_string(state, path);
+    let (buffer, len) = emit_c_string(state, text)?;
+    // 0o777; the process umask narrows it, as it does for CPython.
+    let mode = state.i32_type.const_int(0o777, false);
+    let separator = state.context.i8_type().const_int(u64::from(b'/'), false);
+    let byte_type = state.context.i8_type();
+
+    // Both flags are tested at runtime rather than folded here. Arguments
+    // travel through the operand stack, so by the time a call site sees one it
+    // is a load rather than an LLVM constant -- and requiring a literal would
+    // refuse `mkdir(parents=flag)` for no good reason.
+    {
+        let parents_bb = state.context.append_basic_block(function, "mkdir_parents");
+        let after_bb = state
+            .context
+            .append_basic_block(function, "mkdir_after_parents");
+        state
+            .builder
+            .build_conditional_branch(parents, parents_bb, after_bb)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(parents_bb);
+
+        // Every prefix ending at a separator, terminated in place so no second
+        // buffer is needed. Starting at 1 keeps a leading "/" from being
+        // created as the empty path.
+        let index_ptr = state
+            .builder
+            .build_alloca(state.i32_type, "mkdir_i")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(index_ptr, state.i32_type.const_int(1, false))
+            .map_err(builder_error)?;
+        emit_counted_loop(state, "mkdir_parents", index_ptr, len, |state| {
+            let index = state
+                .builder
+                .build_load(state.i32_type, index_ptr, "mkdir_index")
+                .map_err(builder_error)?
+                .into_int_value();
+            let slot = unsafe {
+                state
+                    .builder
+                    .build_gep(byte_type, buffer, &[index], "mkdir_slot")
+                    .map_err(builder_error)?
+            };
+            let byte = state
+                .builder
+                .build_load(byte_type, slot, "mkdir_byte")
+                .map_err(builder_error)?
+                .into_int_value();
+            let is_separator = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    byte,
+                    separator,
+                    "mkdir_is_sep",
+                )
+                .map_err(builder_error)?;
+            let make_bb = state.context.append_basic_block(function, "mkdir_prefix");
+            let skip_bb = state.context.append_basic_block(function, "mkdir_skip");
+            state
+                .builder
+                .build_conditional_branch(is_separator, make_bb, skip_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(make_bb);
+            state
+                .builder
+                .build_store(slot, byte_type.const_zero())
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_call(state.mkdir_fn, &[buffer.into(), mode.into()], "mkdir_parent")
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(slot, separator)
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_unconditional_branch(skip_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(skip_bb);
+            Ok(())
+        })?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(after_bb);
+    }
+
+    let result = state
+        .builder
+        .build_call(state.mkdir_fn, &[buffer.into(), mode.into()], "mkdir_final")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "mkdir returned void"))?
+        .into_int_value();
+    let failed = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            result,
+            state.i32_type.const_zero(),
+            "mkdir_failed",
+        )
+        .map_err(builder_error)?;
+
+    let check_bb = state.context.append_basic_block(function, "mkdir_check");
+    let done_bb = state.context.append_basic_block(function, "mkdir_done");
+    state
+        .builder
+        .build_conditional_branch(failed, check_bb, done_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(check_bb);
+    // A failure whose path now exists is the "already there" case, which
+    // `exist_ok` forgives. Asking `access` rather than reading `errno` keeps
+    // this to one more call with an int interface.
+    let exists = emit_path_exists_bit(state, buffer)?;
+    let forgiven = state
+        .builder
+        .build_and(exists, exist_ok, "mkdir_forgiven")
+        .map_err(builder_error)?;
+    let trap_bb = state.context.append_basic_block(function, "mkdir_trap");
+    state
+        .builder
+        .build_conditional_branch(forgiven, done_bb, trap_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(trap_bb);
+    // Without `exist_ok` CPython raises FileExistsError, and with it any other
+    // failure is still real. Neither is expressible as a pyib exception, so the
+    // program stops rather than pretending the directory is there.
+    emit_trap(state, "pyib: mkdir failed")?;
+
+    state.builder.position_at_end(done_bb);
+    state
+        .builder
+        .build_call(state.free_fn, &[buffer.into()], "mkdir_free")
+        .map_err(builder_error)?;
+    Ok(none_value(state))
+}
+
+/// `Path.exists()`.
+pub(crate) fn emit_path_exists<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    path: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let text = path_as_string(state, path);
+    let (buffer, _) = emit_c_string(state, text)?;
+    let bit = emit_path_exists_bit(state, buffer)?;
+    state
+        .builder
+        .build_call(state.free_fn, &[buffer.into()], "exists_free")
+        .map_err(builder_error)?;
+    let value = state
+        .builder
+        .build_unsigned_int_to_float(bit, state.f64_type, "exists_f64")
+        .map_err(builder_error)?;
+    Ok(RuntimeValue {
+        value,
+        tag: tag_const(state, TAG_BOOL),
+    })
 }

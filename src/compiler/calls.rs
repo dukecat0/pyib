@@ -46,7 +46,13 @@ pub(crate) fn emit_load<'ctx>(
     // way builtin names resolve at their load site.
     if instruction.opname != "LOAD_FAST" {
         if let Some(target) = state.module_refs.get(&qualify(&unit.module, &name)).cloned() {
-            push_call_target(unit, CallTarget::ModuleRef(target));
+            // Pushed rather than replacing the call marker: a module reference
+            // is not the callable, it is consumed by the `LOAD_ATTR` that
+            // follows, and whatever *that* resolves to is what the call needs.
+            // `platformdirs.PlatformDirs(...)` is the case that shows it --
+            // the member is a class held in a global, so the attribute load
+            // pushes a value and the marker has to still be there for the CALL.
+            unit.call_targets.push(CallTarget::ModuleRef(target));
             return Ok(());
         }
     }
@@ -402,6 +408,13 @@ pub(crate) fn emit_call<'ctx>(
             Some(CallTarget::UserFunction(_))
                 | Some(CallTarget::Method(_))
                 | Some(CallTarget::Class(_))
+                // A class reached through a variable takes the same keywords a
+                // named one does; the runtime dispatch checks each candidate
+                // class accepts them.
+                | Some(CallTarget::Value)
+                // `Path.mkdir(parents=..., exist_ok=...)` is only ever spelled
+                // with keywords.
+                | Some(CallTarget::PathMethod(_))
         ) {
             return Err(error_at(
                 instruction,
@@ -603,6 +616,61 @@ pub(crate) fn emit_call<'ctx>(
         }
         Some(CallTarget::DictMethod(name)) => {
             emit_dict_method(state, unit, instruction, &name, args)
+        }
+        Some(CallTarget::PathMethod(name)) => {
+            // The receiver sits below the explicit arguments, the same way it
+            // does for a list or string method.
+            let receiver = pop_value(state, unit)?;
+            let names = kw_names.as_deref().unwrap_or(&[]);
+            let value = match name.as_str() {
+                "exists" => {
+                    if !args.is_empty() {
+                        return Err(error_at(
+                            instruction,
+                            format!("Path.exists takes no arguments, got {}", args.len()),
+                        ));
+                    }
+                    emit_path_exists(state, receiver)?
+                }
+                "mkdir" => {
+                    if let Some(unknown) = names
+                        .iter()
+                        .find(|name| !matches!(name.as_str(), "parents" | "exist_ok"))
+                    {
+                        return Err(error_at(
+                            instruction,
+                            format!("Path.mkdir does not support the '{unknown}' argument"),
+                        ));
+                    }
+                    if args.len() != names.len() {
+                        return Err(error_at(
+                            instruction,
+                            "Path.mkdir takes its arguments by keyword",
+                        ));
+                    }
+                    // Absent means false, matching pathlib's defaults; present
+                    // means whatever the value is truthy as, decided at
+                    // runtime.
+                    let mut flag = |state: &mut CompilerState<'ctx>,
+                                    key: &str|
+                     -> Result<IntValue<'ctx>, String> {
+                        match names.iter().position(|name| name == key) {
+                            Some(position) => emit_truthy(state, unit, args[position]),
+                            None => Ok(state.context.bool_type().const_zero()),
+                        }
+                    };
+                    let parents = flag(state, "parents")?;
+                    let exist_ok = flag(state, "exist_ok")?;
+                    emit_path_mkdir(state, instruction, receiver, parents, exist_ok)?
+                }
+                _ => {
+                    return Err(error_at(
+                        instruction,
+                        format!("'Path.{name}' is not supported"),
+                    ))
+                }
+            };
+            push_value(state, unit, value)
         }
         Some(CallTarget::Class(name)) => {
             emit_instantiate(state, unit, instruction, &name, &args, kw_names.as_deref())
@@ -1814,6 +1882,11 @@ pub(crate) fn emit_load_attr<'ctx>(
             push_call_target(unit, CallTarget::StringMethod(name.to_owned()));
             return push_value(state, unit, receiver);
         }
+        Some(TAG_PATH) if is_path_method(&name) => {
+            let receiver = pop_value(state, unit)?;
+            push_call_target(unit, CallTarget::PathMethod(name.to_owned()));
+            return push_value(state, unit, receiver);
+        }
         Some(TAG_PATH) => {
             let receiver = pop_value(state, unit)?;
             let value = emit_path_attribute(state, unit, instruction, &name, receiver)?;
@@ -1830,6 +1903,20 @@ pub(crate) fn emit_load_attr<'ctx>(
             return push_value(state, unit, receiver);
         }
         _ => {}
+    }
+
+    // A path method on a receiver whose tag is only known at runtime -- a Path
+    // returned from a function, or read out of a container. Safe to decide by
+    // name here: `mkdir` and `exists` belong to no other type pyib supports,
+    // and a class defining one of them takes precedence below.
+    if receiver_tag.is_none()
+        && state.uses_paths
+        && is_path_method(&name)
+        && !state.is_method_name(&name)
+    {
+        let receiver = pop_value(state, unit)?;
+        push_call_target(unit, CallTarget::PathMethod(name.to_owned()));
+        return push_value(state, unit, receiver);
     }
 
     if state.uses_objects() && !method_style {
