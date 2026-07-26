@@ -190,7 +190,7 @@ pub(crate) fn emit_instantiate<'ctx>(
             }];
             call_args.extend_from_slice(args);
             let qualname = qualname.clone();
-            emit_direct_call(state, instruction, &qualname, &call_args, kw_names)?;
+            emit_direct_call(state, unit, instruction, &qualname, &call_args, kw_names)?;
             emit_propagation_check(state, unit, instruction)?;
         }
         None if !args.is_empty() => {
@@ -376,6 +376,7 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
 /// normal call does. Returns the `{payload, tag}` pair.
 pub(crate) fn emit_direct_call<'ctx>(
     state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
     instruction: &PyInstruction,
     qualname: &str,
     args: &[StackValueInfo<'ctx>],
@@ -385,7 +386,7 @@ pub(crate) fn emit_direct_call<'ctx>(
         .functions
         .get(qualname)
         .ok_or_else(|| error_at(instruction, format!("function '{qualname}' is undefined")))?;
-    let bound = bind_call_arguments(state, instruction, qualname, args, kw_names)?;
+    let bound = bind_call_arguments(state, unit, instruction, qualname, args, kw_names)?;
     let mut call_args = Vec::with_capacity(bound.len() * 2);
     for arg in &bound {
         call_args.push(arg.value.into());
@@ -431,7 +432,7 @@ pub(crate) fn emit_property_load<'ctx>(
     }];
 
     if candidates.len() == 1 {
-        let result = emit_direct_call(state, instruction, &candidates[0].1, &call_args, None)?;
+        let result = emit_direct_call(state, unit, instruction, &candidates[0].1, &call_args, None)?;
         emit_propagation_check(state, unit, instruction)?;
         return push_value(state, unit, result);
     }
@@ -470,7 +471,7 @@ pub(crate) fn emit_property_load<'ctx>(
             .map_err(builder_error)?;
 
         state.builder.position_at_end(hit_bb);
-        let result = emit_direct_call(state, instruction, qualname, &call_args, None)?;
+        let result = emit_direct_call(state, unit, instruction, qualname, &call_args, None)?;
         state
             .builder
             .build_store(result_ptr, result.value)
@@ -785,7 +786,7 @@ pub(crate) fn emit_method_call<'ctx>(
 
     // Exactly one implementation: no dispatch needed.
     if candidates.len() == 1 {
-        let result = emit_direct_call(state, instruction, &candidates[0].1, &call_args, kw_names)?;
+        let result = emit_direct_call(state, unit, instruction, &candidates[0].1, &call_args, kw_names)?;
         emit_propagation_check(state, unit, instruction)?;
         return push_value(state, unit, result);
     }
@@ -824,7 +825,7 @@ pub(crate) fn emit_method_call<'ctx>(
             .map_err(builder_error)?;
 
         state.builder.position_at_end(hit_bb);
-        let result = emit_direct_call(state, instruction, qualname, &call_args, kw_names)?;
+        let result = emit_direct_call(state, unit, instruction, qualname, &call_args, kw_names)?;
         state
             .builder
             .build_store(result_ptr, result.value)

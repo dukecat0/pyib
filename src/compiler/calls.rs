@@ -263,7 +263,8 @@ pub(crate) fn emit_load<'ctx>(
 /// parameter with neither an argument nor a default -- is an error here rather
 /// than a silently wrong call.
 pub(crate) fn bind_call_arguments<'ctx>(
-    state: &CompilerState<'ctx>,
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
     instruction: &PyInstruction,
     name: &str,
     args: &[StackValueInfo<'ctx>],
@@ -272,11 +273,13 @@ pub(crate) fn bind_call_arguments<'ctx>(
     let params = state
         .function_params
         .get(name)
+        .cloned()
         .ok_or_else(|| error_at(instruction, format!("function '{name}' has no parameter list")))?;
+    let vararg = state.function_varargs.get(name).cloned();
     let kw_names = kw_names.unwrap_or(&[]);
     let positional_count = args.len() - kw_names.len();
 
-    if positional_count > params.len() {
+    if positional_count > params.len() && vararg.is_none() {
         return Err(error_at(
             instruction,
             format!(
@@ -287,7 +290,7 @@ pub(crate) fn bind_call_arguments<'ctx>(
     }
 
     let mut slots: Vec<Option<RuntimeValue<'ctx>>> = vec![None; params.len()];
-    for (index, arg) in args.iter().take(positional_count).enumerate() {
+    for (index, arg) in args.iter().take(positional_count.min(params.len())).enumerate() {
         slots[index] = Some(arg.runtime);
     }
 
@@ -312,11 +315,11 @@ pub(crate) fn bind_call_arguments<'ctx>(
     let defaults = state
         .function_defaults
         .get(name)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
+        .cloned()
+        .unwrap_or_default();
     let first_defaulted = params.len() - defaults.len();
 
-    let mut bound = Vec::with_capacity(params.len());
+    let mut bound = Vec::with_capacity(params.len() + 1);
     for (index, slot) in slots.into_iter().enumerate() {
         match slot {
             Some(value) => bound.push(value),
@@ -338,7 +341,40 @@ pub(crate) fn bind_call_arguments<'ctx>(
             }
         }
     }
+
+    // `*args`: whatever positional arguments the named parameters did not take,
+    // as a tuple. It is always passed, empty when there is nothing left over,
+    // so the signature does not depend on the call site.
+    if vararg.is_some() {
+        let extra = args
+            .iter()
+            .take(positional_count)
+            .skip(params.len().min(positional_count))
+            .map(|arg| arg.runtime)
+            .collect::<Vec<_>>();
+        bound.push(emit_build_tuple_value(state, unit, &extra)?);
+    }
     Ok(bound)
+}
+
+/// A fresh TAG_TUPLE holding `items`, for packing a `*args` parameter.
+pub(crate) fn emit_build_tuple_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    items: &[RuntimeValue<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = allocate_list(state, unit)?;
+    let tuple = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(id, state.f64_type, "vararg_tuple_id")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_TUPLE),
+    };
+    for item in items {
+        emit_list_append_value(state, unit, tuple, *item)?;
+    }
+    Ok(tuple)
 }
 
 pub(crate) fn emit_call<'ctx>(
@@ -626,7 +662,7 @@ pub(crate) fn emit_call<'ctx>(
                 .functions
                 .get(&name)
                 .ok_or_else(|| error_at(instruction, format!("function '{name}' is undefined")))?;
-            let bound = bind_call_arguments(state, instruction, &name, &args, kw_names.as_deref())?;
+            let bound = bind_call_arguments(state, unit, instruction, &name, &args, kw_names.as_deref())?;
             let mut call_args = Vec::with_capacity(bound.len() * 2);
             for arg in &bound {
                 call_args.push(arg.value.into());
@@ -672,6 +708,84 @@ pub(crate) fn emit_call<'ctx>(
         Some(CallTarget::Value) | None => {
             emit_value_call(state, unit, instruction, &args, kw_names.as_deref())
         }
+    }
+}
+
+/// `f(*args)`: the arguments arrive as one tuple whose length is only known at
+/// runtime, so nothing can be bound positionally at compile time.
+///
+/// Two callees can still be served, which is enough for the shape real code
+/// uses. `os.path.join` folds over the sequence -- that is how
+/// `platformdirs` assembles every directory it reports. And a function whose
+/// only parameter is `*args` takes the tuple through unchanged, which is
+/// argument forwarding.
+///
+/// Anything else would mean splitting a runtime-length tuple across fixed
+/// parameters, and the calling convention here is one `(value, tag)` pair per
+/// parameter fixed at compile time, so there is nothing to split it into.
+pub(crate) fn emit_call_function_ex<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    // Bit 0 means a mapping of keyword arguments was pushed as well.
+    if instruction.arg.is_some_and(|flags| flags & 1 != 0) {
+        return Err(error_at(
+            instruction,
+            "**kwargs unpacking is not supported by native lowering",
+        ));
+    }
+    let sequence = pop_value_info(state, unit)?;
+
+    match unit.call_targets.pop() {
+        Some(CallTarget::Builtin(name)) if name == "os.path.join" => {
+            let result = emit_path_join_sequence(state, unit, sequence.runtime)?;
+            push_value(state, unit, result)
+        }
+        Some(CallTarget::UserFunction(name))
+            if state.function_params.get(&name).is_some_and(Vec::is_empty)
+                && state.function_varargs.contains_key(&name) =>
+        {
+            let callee = *state
+                .functions
+                .get(&name)
+                .ok_or_else(|| error_at(instruction, format!("function '{name}' is undefined")))?;
+            let ret = state
+                .builder
+                .build_call(
+                    callee,
+                    &[sequence.runtime.value.into(), sequence.runtime.tag.into()],
+                    "call_ex",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| error_at(instruction, "function returned void"))?
+                .into_struct_value();
+            let value = state
+                .builder
+                .build_extract_value(ret, 0, "call_ex_value")
+                .map_err(builder_error)?
+                .into_float_value();
+            let tag = state
+                .builder
+                .build_extract_value(ret, 1, "call_ex_tag")
+                .map_err(builder_error)?
+                .into_int_value();
+            push_value(state, unit, RuntimeValue { value, tag })?;
+            emit_propagation_check(state, unit, instruction)
+        }
+        other => Err(error_at(
+            instruction,
+            format!(
+                "star-unpacked arguments are only supported for os.path.join and for a \
+                 function whose only parameter is *args, not for {}",
+                match other {
+                    Some(target) => format!("{target:?}"),
+                    None => "this callee".to_owned(),
+                }
+            ),
+        )),
     }
 }
 

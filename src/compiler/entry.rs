@@ -4,6 +4,13 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
     let mut uses_list = false;
     let mut uses_dict = false;
     for unit in units {
+        // A `*args` parameter arrives as a tuple, which lives in the list
+        // tables -- so a program whose only sequence is a vararg still needs
+        // them. Without this the tables stay dummy globals and packing the
+        // tuple writes through them.
+        if unit.vararg_name.is_some() {
+            uses_list = true;
+        }
         for instr in &unit.instructions {
             match instr.opname.as_str() {
                 "BUILD_LIST" | "LIST_EXTEND" | "BUILD_TUPLE" | "UNPACK_SEQUENCE" => {
@@ -389,8 +396,11 @@ fn compile_units_inner(
         } else {
             format!("py_fn_{}", sanitize_ident(&unit.name))
         };
-        let mut params = Vec::with_capacity(unit.arg_count * 2);
-        for _ in 0..unit.arg_count {
+        // One `(value, tag)` pair per positional parameter, plus one more for
+        // the `*args` tuple when the function takes one.
+        let pair_count = unit.arg_count + usize::from(unit.vararg_name.is_some());
+        let mut params = Vec::with_capacity(pair_count * 2);
+        for _ in 0..pair_count {
             params.push(f64_type.into());
             params.push(i32_type.into());
         }
@@ -424,6 +434,14 @@ fn compile_units_inner(
                     .cloned()
                     .collect::<Vec<_>>(),
             )
+        })
+        .collect();
+    let function_varargs: HashMap<String, String> = units
+        .iter()
+        .filter_map(|unit| {
+            unit.vararg_name
+                .clone()
+                .map(|name| (unit.name.clone(), name))
         })
         .collect();
     let function_defaults = collect_function_defaults(units);
@@ -496,6 +514,7 @@ fn compile_units_inner(
         functions,
         function_names,
         function_params,
+        function_varargs,
         function_defaults,
         function_return_tags,
         string_ids,
@@ -824,8 +843,17 @@ pub(crate) fn emit_code_unit<'ctx>(
     }
 
     let fast_names = collect_fast_index_names(unit);
-    for index in 0..unit.arg_count {
-        if let Some(name) = fast_names.get(&index) {
+    // The `*args` tuple is the pair just past the positional ones. It is named
+    // rather than indexed because its `co_varnames` slot sits after any
+    // keyword-only parameters, which is not `arg_count`.
+    let mut bound_params: Vec<(usize, &String)> = (0..unit.arg_count)
+        .filter_map(|index| fast_names.get(&index).map(|name| (index, name)))
+        .collect();
+    if let Some(name) = &unit.vararg_name {
+        bound_params.push((unit.arg_count, name));
+    }
+    for (index, name) in bound_params {
+        {
             if let Some(repr) = local_reprs.get(name) {
                 match repr {
                     LocalRepr::Number { value } => {

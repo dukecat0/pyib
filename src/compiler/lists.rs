@@ -1800,12 +1800,36 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
         .map_err(builder_error)?
         .into_int_value();
     let target_id = allocate_list(state, unit)?;
+    // Slicing a tuple gives a tuple; slicing a list gives a list. The source
+    // tag is only known at runtime in general, so the choice is a select rather
+    // than a constant -- and it is a *choice* rather than a copy of the source
+    // tag, because a source that is neither must not end up labelled as
+    // something holding a list id.
+    let source_is_tuple = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            list.tag,
+            tag_const(state, TAG_TUPLE),
+            "slice_source_is_tuple",
+        )
+        .map_err(builder_error)?;
+    let target_tag = state
+        .builder
+        .build_select(
+            source_is_tuple,
+            tag_const(state, TAG_TUPLE),
+            tag_const(state, TAG_LIST),
+            "slice_result_tag",
+        )
+        .map_err(builder_error)?
+        .into_int_value();
     let target = RuntimeValue {
         value: state
             .builder
             .build_unsigned_int_to_float(target_id, state.f64_type, "slice_list_id_f64")
             .map_err(builder_error)?,
-        tag: tag_const(state, TAG_LIST),
+        tag: target_tag,
     };
 
     let step_i32 = state

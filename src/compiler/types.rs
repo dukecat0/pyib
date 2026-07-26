@@ -79,6 +79,11 @@ pub struct CodeUnit {
     #[allow(dead_code)]
     pub simple_name: String,
     pub arg_count: usize,
+    /// The `*args` parameter's name, when the function has one. It is not among
+    /// the first `arg_count` varnames, so it needs naming separately; the call
+    /// site packs whatever positional arguments are left over into a tuple and
+    /// passes it as one extra parameter pair.
+    pub vararg_name: Option<String>,
     pub varnames: Vec<String>,
     pub instructions: Vec<PyInstruction>,
     pub exception_table: Vec<ExceptionEntry>,
@@ -159,6 +164,10 @@ pub(crate) struct CompilerState<'ctx> {
     /// Constant default values per function, aligned to the *last* parameters
     /// (Python fills defaults right to left). Collected from the `MAKE_FUNCTION`
     /// defaults tuple.
+    /// The `*args` parameter name per function that has one. Its presence is
+    /// what tells a call site to pack leftover positional arguments into a
+    /// tuple instead of rejecting them.
+    pub(crate) function_varargs: HashMap<String, String>,
     pub(crate) function_defaults: HashMap<String, Vec<JsonValue>>,
     /// Per-function return tag when *every* return agrees on one, `None` when
     /// they disagree. Only a hint now that the tag travels at runtime: it lets

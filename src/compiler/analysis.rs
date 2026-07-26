@@ -357,8 +357,16 @@ pub(crate) fn infer_unit_return_tag(
             "BINARY_SLICE" => {
                 let _ = stack.pop();
                 let _ = stack.pop();
-                let _ = stack.pop();
-                stack.push(Some(TAG_LIST));
+                let source = stack.pop().flatten();
+                // A tuple slice is a tuple, so the result tag follows the
+                // source rather than always being TAG_LIST -- claiming
+                // TAG_LIST for a tuple would send it down the wrong path at
+                // any site that dispatches on the compile-time tag.
+                stack.push(match source {
+                    Some(TAG_TUPLE) => Some(TAG_TUPLE),
+                    Some(TAG_LIST) => Some(TAG_LIST),
+                    _ => None,
+                });
             }
             "BINARY_SUBSCR" => {
                 let index_tag = stack.pop().flatten();
@@ -1666,6 +1674,8 @@ pub(crate) fn is_supported_opcode(opname: &str) -> bool {
             | "IMPORT_NAME"
             | "IMPORT_FROM"
             | "CALL"
+            | "CALL_FUNCTION_EX"
+            | "CALL_INTRINSIC_1"
             | "CALL_FUNCTION"
             | "CALL_METHOD"
             | "POP_TOP"

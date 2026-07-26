@@ -336,8 +336,13 @@ pub(crate) fn transfer_instruction(
         "BINARY_SLICE" => {
             pop_stack(state);
             pop_stack(state);
-            pop_stack(state);
-            state.stack.push(AbstractType::List);
+            // A tuple slice stays a tuple, so the result follows the source.
+            let source = pop_stack(state);
+            state.stack.push(match source {
+                AbstractType::Tuple => AbstractType::Tuple,
+                AbstractType::List => AbstractType::List,
+                _ => AbstractType::Top,
+            });
         }
         "BUILD_LIST" | "LIST_EXTEND" => {
             if instruction.opname == "BUILD_LIST" {
@@ -613,7 +618,15 @@ pub(crate) fn collect_block_predecessors(blocks: &[Vec<PyInstruction>]) -> Vec<V
 }
 
 pub(crate) fn collect_param_names(unit: &CodeUnit) -> HashSet<String> {
-    unit.varnames.iter().take(unit.arg_count).cloned().collect()
+    // The `*args` parameter counts too: it arrives as a tuple, and seeding it
+    // like an ordinary local would let the specializer unbox it and drop
+    // TAG_TUPLE.
+    unit.varnames
+        .iter()
+        .take(unit.arg_count)
+        .chain(unit.vararg_name.iter())
+        .cloned()
+        .collect()
 }
 
 pub(crate) fn analyze_unit(

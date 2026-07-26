@@ -254,8 +254,12 @@ iteration, printing).
   truthiness is id-based, so a non-empty container or string can still be
   treated as truthy-by-id rather than by emptiness (e.g. `not []` is unreliable
   when the list's id is nonzero) — shared with the existing branch lowering.
-- [ ] **Slice assignment** (`STORE_SLICE`), and tuple slices keeping
-  `TAG_TUPLE` instead of decaying to lists.
+- [ ] **Slice assignment** (`STORE_SLICE`). Tuple slices now keep `TAG_TUPLE`:
+  `BINARY_SLICE` selects the result tag from the source at runtime rather than
+  always saying `TAG_LIST`, and both abstract-stack passes follow the source
+  too — claiming `TAG_LIST` for a tuple sent it down the wrong path anywhere
+  the compile-time tag decides. Found by `tests/varargs.py`, where `base[1:]`
+  on a `*args` tuple printed `[2, 3]` for CPython's `(2, 3)`.
 - [ ] **Keyword and default arguments** for user functions and builtins.
 - [x] **Exceptions (`try`/`except`).** The 3.12 zero-cost model is now lowered:
   `python_bridge` extracts each code object's exception table, and the compiler
@@ -494,13 +498,15 @@ compiles, runs its package initialiser, picks the platform class through a
 variable, constructs it, and stops at
 
 ```text
-pyib: platformdirs.unix:Unix.user_config_dir is not supported
-      (offset 184 (CALL): function
-       'platformdirs.api:PlatformDirsABC._append_app_name_and_version'
-       expects at most 1 arguments, got 2 positional)
+pyib: platformdirs.api:PlatformDirsABC._optionally_create_directory
+      is not supported (offset 46 (LOAD_ATTR): 'Path.mkdir' is not supported)
 ```
 
-— the varargs item below, and a loud named failure rather than a wrong path.
+— the filesystem item below, the last of the three, and a loud named failure
+rather than a wrong path. Note *which* function it is: `mkdir` sits behind
+`if self.ensure_exists:`, which defaults to `False`, but the method holding it
+is called on every directory access. That is the stub granularity caveat below,
+in the wild.
 
 The ordering below is a dependency order, not a wish list. Items 1-2 are
 independent of `platformdirs` and worth doing regardless; 3-5 are what make a
@@ -725,7 +731,7 @@ real package compile at all; 6-9 are the specific constructs the library uses.
   from the store walked straight past it and reported every annotated property
   as an unsupported member. `platformdirs` annotates all of them.
 
-- [ ] **Varargs and star-unpacked arguments.** `_append_app_name_and_version(self,
+- [x] **Varargs and star-unpacked arguments.** `_append_app_name_and_version(self,
   *base)` needs a varargs parameter (bound as a tuple), and its body calls
   `os.path.join(base[0], *params)`, which needs `CALL_FUNCTION_EX` /
   `LIST_EXTEND` / `CALL_INTRINSIC_1`. `bind_call_arguments` resolves everything
@@ -733,6 +739,31 @@ real package compile at all; 6-9 are the specific constructs the library uses.
   known at runtime, so `os.path.join` in particular has to grow a runtime loop
   over a list rather than the unrolled fold it uses now. Keyword-only defaults
   (`MAKE_FUNCTION` flag 0x02) are rejected today and are cheap to add alongside.
+
+  Landed. `*args` gets **one extra parameter pair**, always passed, holding a
+  tuple the call site packs from whatever positional arguments the named
+  parameters did not take — so the signature does not vary with the call, and
+  the fixed one-pair-per-parameter convention is untouched. The vararg counts as
+  a parameter to the specializer, or it would be seeded like an ordinary local,
+  unboxed, and stripped of `TAG_TUPLE`. `scan_list_dict_usage` also has to know
+  about it: a program whose only sequence is a vararg still needs the list
+  tables, and without that the tuple was packed through dummy globals.
+
+  Star-unpacked *calls* serve two callees, which is what real code uses.
+  `os.path.join` folds over the sequence (`emit_path_join_sequence`, seeded with
+  `""` so one loop covers the first component too), and a function whose only
+  parameter is `*args` takes the tuple through unchanged, which is argument
+  forwarding. Anything else would mean splitting a runtime-length tuple across
+  fixed parameters, which this calling convention cannot express, so it is a
+  named error. `LIST_TO_TUPLE` is a retag rather than a copy: lists and tuples
+  share storage, and the list being converted was built by the compiler for this
+  one purpose. Covered by `tests/varargs.py`.
+
+  The note above about keyword-only defaults was wrong, and they are still
+  rejected. They need a second parameter group that positional arguments cannot
+  fill, not just a defaults source — `function_params` currently *is* the
+  positional list, so adding kwonly names to it would let positionals spill into
+  them. `platformdirs` does not use any.
 
 - [ ] **`Path.mkdir(parents=True, exist_ok=True)`, `Path.exists()`,
   `os.getuid()`.** The first filesystem syscalls. `_optionally_create_directory`

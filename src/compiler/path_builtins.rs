@@ -183,6 +183,78 @@ pub(crate) fn emit_path_join<'ctx>(
     Ok(result)
 }
 
+/// `os.path.join(*seq)`: the same fold, over a sequence whose length is only
+/// known at runtime.
+///
+/// The call site normally knows how many arguments there are and unrolls the
+/// fold. A star-unpacked call does not -- `os.path.join(base[0], *params)` is
+/// how `platformdirs` assembles every one of its directories -- so the fold
+/// becomes a loop over the sequence.
+///
+/// Seeding with the empty string is what makes one loop enough: joining `""`
+/// with the first component yields that component, since `emit_path_join_step`
+/// adds no separator when the head is empty. `os.path.join()` with nothing at
+/// all returns `""` here where CPython raises `TypeError`.
+pub(crate) fn emit_path_join_sequence<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    seq: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let empty = string_id(state, "")?;
+    let seed = runtime_string_value(state, empty)?;
+    let result_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "join_seq_result")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(result_ptr, seed.value)
+        .map_err(builder_error)?;
+
+    let length = emit_list_length(state, unit, seq)?;
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "join_seq_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "join_seq", index_ptr, length, |state| {
+        let index = state
+            .builder
+            .build_load(state.i32_type, index_ptr, "join_seq_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let item = emit_list_load_index(state, unit, seq, index)?;
+        let head_value = state
+            .builder
+            .build_load(state.f64_type, result_ptr, "join_seq_head")
+            .map_err(builder_error)?
+            .into_float_value();
+        let head = RuntimeValue {
+            value: head_value,
+            tag: tag_const(state, TAG_STRING),
+        };
+        let joined = emit_path_join_step(state, head, item)?;
+        state
+            .builder
+            .build_store(result_ptr, joined.value)
+            .map_err(builder_error)?;
+        Ok(())
+    })?;
+
+    let value = state
+        .builder
+        .build_load(state.f64_type, result_ptr, "join_seq_out")
+        .map_err(builder_error)?
+        .into_float_value();
+    Ok(RuntimeValue {
+        value,
+        tag: tag_const(state, TAG_STRING),
+    })
+}
+
 /// Index just past the last `/` in `text`, or 0 when it has none.
 pub(crate) fn emit_after_last_separator<'ctx>(
     state: &mut CompilerState<'ctx>,

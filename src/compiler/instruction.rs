@@ -138,6 +138,34 @@ pub(crate) fn emit_instruction<'ctx>(
             push_call_target(unit, CallTarget::BuildClass);
             Ok(())
         }
+        // `LIST_TO_TUPLE` is how a star-unpacked call finishes assembling its
+        // arguments: the compiler builds a list, extends it with each starred
+        // iterable, then converts. Lists and tuples share storage here, and the
+        // list being converted was just built by the compiler for this purpose,
+        // so retagging it is the whole conversion -- nothing else can be
+        // holding it.
+        "CALL_INTRINSIC_1" => {
+            if instruction.argrepr.trim() != "INTRINSIC_LIST_TO_TUPLE" {
+                return Err(error_at(
+                    instruction,
+                    format!("intrinsic '{}' is not supported", instruction.argrepr.trim()),
+                ));
+            }
+            let list = pop_value_info(state, unit)?;
+            push_value_info(
+                state,
+                unit,
+                StackValueInfo {
+                    runtime: RuntimeValue {
+                        value: list.runtime.value,
+                        tag: tag_const(state, TAG_TUPLE),
+                    },
+                    known_string_id: None,
+                    known_tag: Some(TAG_TUPLE),
+                },
+            )
+        }
+        "CALL_FUNCTION_EX" => emit_call_function_ex(state, unit, instruction),
         "FORMAT_VALUE" => emit_format_value(state, unit, instruction),
         "BUILD_STRING" => emit_build_string(state, unit, instruction),
         "BUILD_LIST" => emit_build_sequence(state, unit, instruction, TAG_LIST),

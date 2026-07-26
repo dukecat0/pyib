@@ -36,6 +36,8 @@ struct ExtractedCodeUnit {
     #[serde(default)]
     is_package: bool,
     arg_count: usize,
+    #[serde(default)]
+    vararg_name: Option<String>,
     varnames: Vec<String>,
     instructions: Vec<PyInstruction>,
     #[serde(default)]
@@ -85,6 +87,24 @@ def exception_table(code_obj):
     ]
 
 
+CO_VARARGS = 0x04
+
+
+def vararg_name(code_obj):
+    """The `*args` parameter's name, or None.
+
+    It sits in `co_varnames` right after the positional and keyword-only
+    parameters, so its index is not `co_argcount` whenever there are
+    keyword-only ones.
+    """
+    if not code_obj.co_flags & CO_VARARGS:
+        return None
+    index = code_obj.co_argcount + code_obj.co_kwonlyargcount
+    if index >= len(code_obj.co_varnames):
+        return None
+    return code_obj.co_varnames[index]
+
+
 def convert_code(code_obj, module, is_package):
     qualname = getattr(code_obj, "co_qualname", code_obj.co_name)
     units = [
@@ -100,6 +120,7 @@ def convert_code(code_obj, module, is_package):
             # parent otherwise -- so the compiler needs to know which this is.
             "is_package": is_package,
             "arg_count": code_obj.co_argcount,
+            "vararg_name": vararg_name(code_obj),
             "varnames": list(code_obj.co_varnames),
             "instructions": [convert_instruction(i) for i in dis.get_instructions(code_obj)],
             "exception_table": exception_table(code_obj),
@@ -290,6 +311,7 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
                 is_module_body: unit.is_module_body,
                 is_package: unit.is_package,
                 arg_count: unit.arg_count,
+                vararg_name: unit.vararg_name,
                 varnames: unit.varnames,
                 instructions: unit.instructions,
                 exception_table: unit.exception_table,
