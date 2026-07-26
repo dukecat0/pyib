@@ -790,11 +790,28 @@ pub(crate) fn emit_method_call<'ctx>(
     }];
     call_args.extend_from_slice(args);
 
+    // When every implementation is a generator, so is the result -- and saying
+    // so matters: a loop needs the tag at compile time to know it is driving a
+    // generator rather than indexing a sequence, and dispatch would otherwise
+    // merge the branches into an untagged value.
+    let all_generators = candidates
+        .iter()
+        .all(|(_, qualname)| state.generators.contains_key(qualname));
+    let known_tag = all_generators.then_some(TAG_GENERATOR);
+
     // Exactly one implementation: no dispatch needed.
     if candidates.len() == 1 {
         let result = emit_direct_call(state, unit, instruction, &candidates[0].1, &call_args, kw_names)?;
         emit_propagation_check(state, unit, instruction)?;
-        return push_value(state, unit, result);
+        return push_value_info(
+            state,
+            unit,
+            StackValueInfo {
+                runtime: result,
+                known_string_id: None,
+                known_tag,
+            },
+        );
     }
 
     let function = state
@@ -876,5 +893,13 @@ pub(crate) fn emit_method_call<'ctx>(
         .map_err(builder_error)?
         .into_int_value();
     emit_propagation_check(state, unit, instruction)?;
-    push_value(state, unit, RuntimeValue { value, tag })
+    push_value_info(
+        state,
+        unit,
+        StackValueInfo {
+            runtime: RuntimeValue { value, tag },
+            known_string_id: None,
+            known_tag,
+        },
+    )
 }

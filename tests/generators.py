@@ -93,6 +93,50 @@ for v in empty():
     count = count + 1
 print(count)
 
+# Generator *methods*. Dispatch merges its branches into one value, so the tag
+# has to be put back when every implementation is a generator -- otherwise the
+# loop cannot tell it is driving a generator rather than indexing a sequence.
+class Source:
+    def __init__(self, limit):
+        self.limit = limit
+
+    def values(self):
+        for i in range(self.limit):
+            yield i * 3
+
+    def labelled(self):
+        yield "first"
+        yield "second"
+
+
+s = Source(3)
+for v in s.values():
+    print(v)
+for v in s.labelled():
+    print(v)
+
+
+# Two classes defining the same generator method, so the call really dispatches.
+class Other:
+    def __init__(self, limit):
+        self.limit = limit
+
+    def values(self):
+        yield self.limit
+        yield self.limit + 1
+
+
+def drive_values(holder):
+    out = 0
+    for v in holder.values():
+        out = out + v
+    return out
+
+
+print(drive_values(Source(3)))
+print(drive_values(Other(10)))
+
+
 # Not covered here: a generator that drives *another* generator inside its own
 # body. That suspends the outer one mid-way through the inner one's loop, and
 # the inner generator's marker does not survive the round trip correctly -- see

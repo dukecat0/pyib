@@ -550,11 +550,11 @@ iteration, printing).
     `platformdirs` stubs are. Also `send()`, `throw()`, `close()`, and
     generator expressions.
   * A generator must reach its loop with a **compile-time tag**. Held across a
-    block boundary or returned from a *method* the tag is dropped, and the loop
-    traps rather than reading the generator id as a list id. That is why
-    `dirs.iter_cache_dirs()` still fails: method dispatch merges its branches
-    and pushes an unknown tag. The fix is to mark the result TAG_GENERATOR when
-    every candidate implementation is a generator.
+    block boundary the tag is dropped, and the loop traps rather than reading
+    the generator id as a list id. Generator *methods* used to fail the same
+    way — dispatch merges its branches into one value — and now do not: the
+    result is marked TAG_GENERATOR when every candidate implementation is a
+    generator, which is what makes `dirs.iter_cache_dirs()` work.
   * A generator driving *another* generator inside its own body drops a value.
     Diagnosed only as far as "the inner generator's marker does not survive the
     outer one's suspension"; untested and unfixed.
