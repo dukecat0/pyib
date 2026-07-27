@@ -328,9 +328,18 @@ pub(crate) fn emit_instruction<'ctx>(
                 .map_err(builder_error)?;
             emit_tagged_return(state, value)
         }
-        "GET_ITER" => emit_get_iter(state, unit, instruction),
+        // `iter(x)`, except that a generator is already its own iterator and
+        // passes through. `emit_get_iter` makes that same distinction from the
+        // compile-time tag, so `yield from` sets its sub-iterator up exactly
+        // the way a `for` loop does.
+        "GET_ITER" | "GET_YIELD_FROM_ITER" => emit_get_iter(state, unit, instruction),
         "FOR_ITER" => emit_for_iter(state, unit, instruction, next_bb),
         "END_FOR" => Ok(()),
+        "SEND" => emit_send(state, unit, instruction, next_bb),
+        "END_SEND" => emit_end_send(state, unit),
+        // Only reached when `throw()` is resumed into a `yield from`, which
+        // pyib does not model. Ordinary iteration never enters this block.
+        "CLEANUP_THROW" => emit_trap(state, "pyib: generator.throw() is not supported"),
         "CALL" | "CALL_FUNCTION" | "CALL_METHOD" => emit_call(state, unit, instruction),
         "PUSH_EXC_INFO" => emit_push_exc_info(state, unit),
         "CHECK_EXC_MATCH" => emit_check_exc_match(state, unit),
@@ -353,7 +362,7 @@ pub(crate) fn emit_instruction<'ctx>(
         "POP_JUMP_IF_NONE" | "POP_JUMP_IF_NOT_NONE" => {
             emit_none_jump(state, unit, instruction, next_bb)
         }
-        "JUMP_FORWARD" | "JUMP_BACKWARD" | "JUMP_ABSOLUTE" => {
+        "JUMP_FORWARD" | "JUMP_BACKWARD" | "JUMP_ABSOLUTE" | "JUMP_BACKWARD_NO_INTERRUPT" => {
             let target = jump_target(instruction)?;
             let target_bb = *unit
                 .offset_to_block

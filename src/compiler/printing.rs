@@ -107,7 +107,7 @@ pub(crate) fn print_unit_state<'ctx>(state: &CompilerState<'ctx>) -> Result<Unit
         pending_kw_names: None,
         blocks: Vec::new(),
         offset_to_block: HashMap::new(),
-        get_iter_to_for_iter: HashMap::new(),
+        iter_successors: HashMap::new(),
         iterators: HashMap::new(),
         known_string_stack: Vec::new(),
         known_tag_stack: Vec::new(),

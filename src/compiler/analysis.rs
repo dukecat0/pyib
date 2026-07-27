@@ -1507,7 +1507,7 @@ pub(crate) fn build_cfg_leaders(
     for (index, instruction) in instructions.iter().enumerate() {
         if (is_conditional_jump(&instruction.opname)
             || is_unconditional_jump(&instruction.opname)
-            || instruction.opname == "FOR_ITER")
+            || is_iteration_step(&instruction.opname))
             && jump_target(instruction).is_ok()
         {
             if let Ok(target) = jump_target(instruction) {
@@ -1517,7 +1517,7 @@ pub(crate) fn build_cfg_leaders(
 
         if is_conditional_jump(&instruction.opname)
             || is_unconditional_jump(&instruction.opname)
-            || instruction.opname == "FOR_ITER"
+            || is_iteration_step(&instruction.opname)
             || instruction.opname == "RETURN_VALUE"
             || instruction.opname == "RETURN_CONST"
             || is_raise_terminator(&instruction.opname)
@@ -1542,7 +1542,7 @@ pub(crate) fn collect_jump_targets(
     for instruction in instructions {
         if (is_conditional_jump(&instruction.opname)
             || is_unconditional_jump(&instruction.opname)
-            || instruction.opname == "FOR_ITER")
+            || is_iteration_step(&instruction.opname))
             && jump_target(instruction).is_ok()
         {
             if let Ok(target) = jump_target(instruction) {
@@ -1556,16 +1556,26 @@ pub(crate) fn collect_jump_targets(
     targets
 }
 
-pub(crate) fn collect_get_iter_successors(instructions: &[PyInstruction]) -> HashMap<usize, usize> {
+/// Where each iterator is set up -> where it is stepped: `GET_ITER` to its
+/// `FOR_ITER`, and `GET_YIELD_FROM_ITER` to the `SEND` that drives it.
+///
+/// The two halves are always in the same unit and the setup always precedes the
+/// step, but they are not adjacent, and the iterator's position is keyed by the
+/// *stepping* offset -- that is the one a generator's frame reserves slots for
+/// and the one a resume can land on.
+pub(crate) fn collect_iter_successors(instructions: &[PyInstruction]) -> HashMap<usize, usize> {
     let mut out = HashMap::new();
     for (index, instruction) in instructions.iter().enumerate() {
-        if instruction.opname == "GET_ITER" {
-            if let Some(next) = instructions[index + 1..]
-                .iter()
-                .find(|candidate| candidate.opname == "FOR_ITER")
-            {
-                out.insert(instruction.offset, next.offset);
-            }
+        let step = match instruction.opname.as_str() {
+            "GET_ITER" => "FOR_ITER",
+            "GET_YIELD_FROM_ITER" => "SEND",
+            _ => continue,
+        };
+        if let Some(next) = instructions[index + 1..]
+            .iter()
+            .find(|candidate| candidate.opname == step)
+        {
+            out.insert(instruction.offset, next.offset);
         }
     }
     out
@@ -1671,7 +1681,18 @@ pub(crate) fn is_conditional_jump(opname: &str) -> bool {
 }
 
 pub(crate) fn is_unconditional_jump(opname: &str) -> bool {
-    matches!(opname, "JUMP_FORWARD" | "JUMP_BACKWARD" | "JUMP_ABSOLUTE")
+    matches!(
+        opname,
+        "JUMP_FORWARD" | "JUMP_BACKWARD" | "JUMP_ABSOLUTE" | "JUMP_BACKWARD_NO_INTERRUPT"
+    )
+}
+
+/// Opcodes that step an iterator and branch on whether it produced anything:
+/// `FOR_ITER` for a `for` loop, `SEND` for `yield from`. Both have two
+/// successors -- the item path falls through, the exhausted path jumps -- so
+/// both need the same block structure a conditional jump does.
+pub(crate) fn is_iteration_step(opname: &str) -> bool {
+    matches!(opname, "FOR_ITER" | "SEND")
 }
 
 pub(crate) fn is_supported_opcode(opname: &str) -> bool {
@@ -1719,6 +1740,11 @@ pub(crate) fn is_supported_opcode(opname: &str) -> bool {
             | "GET_ITER"
             | "FOR_ITER"
             | "END_FOR"
+            | "GET_YIELD_FROM_ITER"
+            | "SEND"
+            | "END_SEND"
+            | "CLEANUP_THROW"
+            | "JUMP_BACKWARD_NO_INTERRUPT"
             | "PRECALL"
             | "MAKE_FUNCTION"
             | "KW_NAMES"

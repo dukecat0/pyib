@@ -370,7 +370,10 @@ pub(crate) struct UnitState<'ctx> {
     pub(crate) pending_kw_names: Option<Vec<String>>,
     pub(crate) blocks: Vec<BasicBlock<'ctx>>,
     pub(crate) offset_to_block: HashMap<usize, BasicBlock<'ctx>>,
-    pub(crate) get_iter_to_for_iter: HashMap<usize, usize>,
+    /// Where an iterator is set up -> where it is stepped. See
+    /// `collect_iter_successors`.
+    pub(crate) iter_successors: HashMap<usize, usize>,
+    /// Iterator position, keyed by the stepping offset (`FOR_ITER` or `SEND`).
     pub(crate) iterators: HashMap<usize, IteratorSlots<'ctx>>,
     pub(crate) known_string_stack: Vec<Option<usize>>,
     pub(crate) known_tag_stack: Vec<Option<u64>>,

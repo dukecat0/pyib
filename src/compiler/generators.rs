@@ -15,8 +15,11 @@
 //! in the compiler unchanged; `push_value` still GEPs `[N x double]` off
 //! `stack_ptr` and neither knows nor cares where that memory came from.
 //!
-//! Not modelled: `send()` and `yield from` (`SEND`), `throw()`, `close()`, and
-//! generator expressions. A generator is only ever driven by iteration.
+//! `yield from` is `SEND` plus `END_SEND` (see `emit_send`), which drives a
+//! sub-iterator through the same two entry points a `for` loop uses.
+//!
+//! Not modelled: `send()` with a value of its own, `throw()`, `close()`, and
+//! generator expressions.
 
 use super::*;
 
@@ -53,10 +56,15 @@ pub(crate) fn collect_generators(units: &[CodeUnit]) -> HashMap<String, Generato
             }
         }
 
+        // `SEND` gets slots alongside `FOR_ITER`: a `yield from` over a plain
+        // sequence keeps its position exactly the way a `for` loop does, and it
+        // spans a suspension by construction, so allocas would restart it from
+        // zero on every resume. (A generator sub-iterator ignores them -- its
+        // own frame is its position.)
         let iter_index: HashMap<usize, usize> = unit
             .instructions
             .iter()
-            .filter(|i| i.opname == "FOR_ITER")
+            .filter(|i| is_iteration_step(&i.opname))
             .enumerate()
             .map(|(index, instruction)| (instruction.offset, index))
             .collect();

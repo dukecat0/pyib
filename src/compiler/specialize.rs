@@ -428,9 +428,24 @@ pub(crate) fn transfer_instruction(
                 }
             }
         }
-        "GET_ITER" => {
+        "GET_ITER" | "GET_YIELD_FROM_ITER" => {
             let iterable = pop_stack(state);
             state.stack.push(iterable);
+        }
+        // `yield from`: the value being sent is replaced by whatever the
+        // sub-iterator produced -- an item on the edge that falls through to
+        // `YIELD_VALUE`, the sub-iterator's result on the edge that jumps to
+        // `END_SEND`. Both leave the same depth with the same unknown type, so
+        // one transfer covers both.
+        "SEND" => {
+            pop_stack(state);
+            state.stack.push(AbstractType::Top);
+        }
+        // `del STACK[-2]`: drops the exhausted sub-iterator from under its result.
+        "END_SEND" => {
+            let result = pop_stack(state);
+            pop_stack(state);
+            state.stack.push(result);
         }
         "FOR_ITER" => {
             let marker = pop_stack(state);
@@ -602,7 +617,7 @@ pub(crate) fn collect_block_predecessors(blocks: &[Vec<PyInstruction>]) -> Vec<V
                     predecessors[index + 1].push(index);
                 }
             }
-            "FOR_ITER" => {
+            "FOR_ITER" | "SEND" => {
                 if let Ok(target) = jump_target(last) {
                     if let Some(&target_index) = offset_to_index.get(&target) {
                         predecessors[target_index].push(index);
@@ -612,7 +627,7 @@ pub(crate) fn collect_block_predecessors(blocks: &[Vec<PyInstruction>]) -> Vec<V
                     predecessors[index + 1].push(index);
                 }
             }
-            "JUMP_FORWARD" | "JUMP_BACKWARD" | "JUMP_ABSOLUTE" => {
+            "JUMP_FORWARD" | "JUMP_BACKWARD" | "JUMP_ABSOLUTE" | "JUMP_BACKWARD_NO_INTERRUPT" => {
                 if let Ok(target) = jump_target(last) {
                     if let Some(&target_index) = offset_to_index.get(&target) {
                         predecessors[target_index].push(index);

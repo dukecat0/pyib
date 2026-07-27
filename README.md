@@ -22,6 +22,9 @@ Python script, but in binary
 - Imports: `IMPORT_NAME`, `IMPORT_FROM` (local modules and packages)
 - Comprehensions: `LOAD_FAST_AND_CLEAR`, `LIST_APPEND` (list comprehensions;
   dict and set comprehensions and generator expressions are not supported)
+- Generators: `RETURN_GENERATOR`, `YIELD_VALUE`, and `yield from` via
+  `GET_YIELD_FROM_ITER`, `SEND`, `END_SEND` (driven by iteration only;
+  `send()`, `throw()` and `close()` are not supported)
 - Context managers: `BEFORE_WITH`, `WITH_EXCEPT_START` (a file from
   `Path.open()`; user-defined managers are not supported)
 - Star arguments: `CALL_FUNCTION_EX`, `CALL_INTRINSIC_1` (`LIST_TO_TUPLE`)
@@ -150,9 +153,10 @@ overrides, and `ensure_exists` genuinely creating the tree.
 Getting there needed packages and relative imports, dead-branch pruning on
 `sys.platform`, stub modules for `__future__`/`typing`/`abc`, classes as values,
 `*args`, star-unpacked calls, `Path.mkdir`, `with` blocks, `Path.open()`,
-`strip(chars)`, and list comprehensions. Two gaps remain: the `iter_*` methods
-are generators, and the media directories fall back to a `configparser` on a
-machine that has `~/.config/user-dirs.dirs`, where they trap rather than answer.
+`strip(chars)`, list comprehensions, and generators -- the `iter_*` methods are
+generators, and `unix.py` delegates from them with `yield from`. One gap
+remains: the media directories fall back to a `configparser` on a machine that
+has `~/.config/user-dirs.dirs`, where they trap rather than answer.
 
 What makes a library of this size compile at all is that a function pyib cannot
 lower no longer fails the build: its body becomes a stub that writes one line to

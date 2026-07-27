@@ -547,9 +547,9 @@ iteration, printing).
 
   Not done, each loud rather than silently wrong:
 
-  * `yield from` (`SEND`, `GET_YIELD_FROM_ITER`), which is what the last two
-    `platformdirs` stubs are. Also `send()`, `throw()`, `close()`, and
-    generator expressions.
+  * `send()` with a value of its own, `throw()`, `close()`, and generator
+    expressions. `CLEANUP_THROW`, the block a resumed `throw()` lands in, is a
+    trap; ordinary iteration never enters it.
   * A generator must reach its loop with a **compile-time tag**. Held across a
     block boundary the tag is dropped, and the loop traps rather than reading
     the generator id as a list id. Generator *methods* used to fail the same
@@ -576,6 +576,67 @@ iteration, printing).
   * `list()`, `tuple()`, `sum()`, `min()`, `max()`, `len()`, `reversed()` over a
     generator are refused — they read a length, which on a generator id would
     quietly give an empty result. Only a `for` loop drives one.
+- [x] **`yield from`.** `SEND` turned out to be `FOR_ITER` with a different
+  stack discipline, and that framing is the whole implementation. 3.12 lowers
+  `yield from x` to `GET_YIELD_FROM_ITER`, `LOAD_CONST None`, then a two-edge
+  loop: `SEND` steps the sub-iterator and either falls through to a
+  `YIELD_VALUE` that re-yields the item, or jumps to `END_SEND` carrying what
+  the sub-iterator *returned*. `GET_YIELD_FROM_ITER` is `iter()` except that a
+  generator passes through unchanged, which is exactly the distinction
+  `emit_get_iter` already makes from the compile-time tag — so it reuses it, and
+  a sub-iterator is set up the way a `for` loop's is. `emit_send` is in
+  `src/compiler/iteration.rs` beside `emit_for_iter`.
+
+  What had to be got right is the **shadow-stack bookkeeping across the two
+  branches**. `SEND` leaves the sub-iterator in place and replaces only the
+  value being sent, so both edges are two deep: `[sub, item]` falling through,
+  `[sub, result]` jumping. The emitter's compile-time stacks are linear — one
+  entry per `push_value`, whichever branch actually runs — so the push has to
+  happen *once*, in a block both edges pass through. The counted path therefore
+  computes the item and the None result into a slot pair, branches both into a
+  single push block, and re-tests `has_next` there to pick the successor
+  (`has_next` is computed in the block that dominates it, so the second branch
+  is free). Pushing separately in each branch would have left the shadow stack
+  one deeper than the runtime one on every path after the split, and every
+  later depth in the unit off by one.
+
+  The other half is `END_SEND`, and it is the subtler one. Blocks are emitted in
+  offset order, so the shadow stacks arrive there from the *yield* path — the
+  `RESUME` that pushes what `send()` passed, which is None. The value that
+  actually reaches that block came off the other edge and is whatever the
+  sub-iterator returned. The depths agree, which is why nothing crashes; the
+  compile-time *tag* does not, so `END_SEND` re-pushes the runtime value with
+  nothing claimed about it. Carrying TAG_NONE through would have sent `x = yield
+  from g()` down the wrong compile-time path at every use.
+
+  A non-generator sub-iterable is counted exactly as a `for` loop counts it, and
+  its position lives in the generator's frame: `yield from` spans a suspension
+  by construction, so an alloca would restart it from zero on every resume.
+  `GeneratorInfo::iter_index` now reserves slots per `SEND` as well as per
+  `FOR_ITER` (`is_iteration_step`), and both opcodes recompute their frame
+  pointers at use through the same `iterator_slots` helper. That path is not a
+  nicety: `platformdirs/unix.py` delegates with `yield from
+  self._site_config_dirs`, a property returning a *list*.
+
+  A generator's `return` value now travels rather than being flattened to None
+  when it finishes, since `yield from` evaluates to it. A `for` loop still
+  discards it, which is what CPython does too.
+
+  Covered by `tests/yield_from.py`: delegation to a generator, to an empty one,
+  two delegations in one body, three-deep chaining, lists/tuples/ranges/dicts/a
+  parameter/an empty list, mixed element types, delegation inside a loop, a
+  `for` loop and a `yield from` sharing a frame, `x = yield from g()` reading
+  the sub-generator's `return`, a generator method delegating to another, and
+  recursive delegation. `platformdirs`' four `iter_*` methods now compile
+  natively and match CPython, which was the last of the ten stubs generators
+  started with.
+
+  Inherited limits, both shared with `for` rather than new here: the
+  sub-iterator must reach `SEND` with a compile-time tag (`yield from make(n)`,
+  where `make` merely *returns* a generator, traps — as `for v in make(n)`
+  already did), and `yield from "ab"` yields nothing, because iterating a
+  string is not modelled at all. That last one is silent rather than loud and
+  wants fixing where `for` handles it.
 - [ ] Longer-term: star-unpacking (`UNPACK_EX`), and richer
   exceptions (messages/args, `raise ... from`, custom exception classes, more
   builtin operations wired to raise: index-out-of-range, `KeyError`, etc.).

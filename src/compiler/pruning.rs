@@ -241,7 +241,7 @@ fn reachable_indices(unit: &CodeUnit, decisions: &HashMap<usize, bool>) -> Optio
                 None => vec![target, fallthrough],
             });
         }
-        if opname == "FOR_ITER" {
+        if is_iteration_step(opname) {
             let target = *index_of.get(&jump_target(instruction).ok()?)?;
             return Some(vec![target, fallthrough]);
         }
