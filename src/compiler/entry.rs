@@ -20,13 +20,20 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
                 | "UNPACK_EX" => uses_list = true,
                 "BUILD_MAP" | "BUILD_CONST_KEY_MAP" => uses_dict = true,
                 "LOAD_CONST" if instr.argval.is_array() => uses_list = true,
-                "LOAD_NAME" | "LOAD_GLOBAL" => {
+                // A stdlib member reached by its bare name: `from os.path
+                // import normpath` then `normpath(p)`. The registry says which
+                // tables it needs, so a name that is also an ordinary local
+                // only ever turns on a table that goes unused.
+                "LOAD_NAME" | "LOAD_GLOBAL" | "IMPORT_FROM" => {
                     let name = instr.argrepr.trim();
                     match name {
                         "list" | "tuple" | "reversed" | "sum" | "min" | "max" => uses_list = true,
                         "dict" => uses_dict = true,
                         _ => {}
                     }
+                    let (lists, dicts) = stdlib_member_needs(name);
+                    uses_list |= lists;
+                    uses_dict |= dicts;
                 }
                 "LOAD_ATTR" | "LOAD_METHOD" => {
                     // A method-style load renders as `NULL|self + name`, so take
@@ -41,18 +48,23 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
                         "append" | "pop" | "count" | "index" | "sort" | "reverse" => {
                             uses_list = true
                         }
-                        // `split` builds a list; `join` consumes one;
-                        // `os.path.normpath` splits into components.
-                        "split" | "join" | "normpath" | "Path" => uses_list = true,
+                        // `split` builds a list and `join` consumes one. Both
+                        // are string methods here; the `os.path` functions of
+                        // the same names are the registry's business below.
+                        "split" | "join" => uses_list = true,
                         // `.keys()`/`.values()`/`.items()` build a fresh list
                         // (`.items()` a list of tuples), regardless of whether
                         // the program otherwise ever builds one.
                         "keys" | "values" | "items" => uses_list = true,
-                        // `os.environ` is materialised as a dict, which
-                        // `getenv` and `expanduser` read too.
-                        "environ" | "getenv" | "expanduser" => uses_dict = true,
                         _ => {}
                     }
+                    // `os.environ` and everything reading it need the dict
+                    // tables; `os.path.normpath`, `os.path.splitext` and
+                    // `pathlib.Path` need the list tables. Each says so in the
+                    // registry rather than here.
+                    let (lists, dicts) = stdlib_member_needs(name);
+                    uses_list |= lists;
+                    uses_dict |= dicts;
                 }
                 "BUILD_SLICE" | "BINARY_SLICE" => uses_list = true,
                 _ => {}
@@ -407,6 +419,12 @@ fn compile_units_inner(
     // Whole-file reads, via stdio so the size comes from `ftell` rather than
     // `struct stat`. Offsets are `long`, hence i64.
     let i64_type = context.i64_type();
+    // `char *getcwd(char *buf, size_t size)`; the size is `size_t`, hence i64.
+    let getcwd_fn = module.add_function(
+        "getcwd",
+        ptr_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
+        None,
+    );
     let fopen_fn = module.add_function(
         "fopen",
         ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false),
@@ -652,6 +670,7 @@ fn compile_units_inner(
         mkdir_fn,
         access_fn,
         getuid_fn,
+        getcwd_fn,
         fopen_fn,
         fseek_fn,
         ftell_fn,

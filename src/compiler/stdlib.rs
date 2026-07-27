@@ -1,0 +1,852 @@
+use super::*;
+use std::sync::OnceLock;
+
+// The registry of standard-library modules pyib provides natively.
+//
+// `os`, `sys`, `pathlib`, `string` and friends are not files pyib can read and
+// lower like a local module, so their members are declared here and resolved at
+// compile time -- the same way `print` resolves to `CallTarget::Print` rather
+// than to a function body.
+//
+// Everything the compiler needs to know about a stdlib member lives in one row
+// of `build_registry`: whether the module exists, whether the member exists,
+// what it evaluates to, how many arguments it takes, what tag it returns, which
+// runtime tables it needs, and which platforms it works on. Adding a function
+// is adding a row and an emitter; nothing else in the compiler has to learn
+// about it.
+//
+// See `STDLIB.md` at the repository root for the step-by-step version of that,
+// written for someone (or something) adding the next function.
+//
+// Only members with a well-defined answer for a *compiled binary* are exposed.
+// `sys.prefix` and `sys.path` are deliberately absent: they describe a Python
+// installation, and the compiled program has none, so any value would be a
+// fabrication. Leaving them out makes the use a named compile error instead.
+//
+// Values are baked in for the machine pyib is built for, since that is also the
+// machine the emitted binary targets. A Linux-built compiler therefore reports
+// `sys.platform == "linux"`, and code branching on `win32` is unreachable in
+// that binary -- correct for a native compiler, but worth knowing when
+// compiling something that switches on the platform.
+
+/// Emits the code for a stdlib *call*. Arguments arrive already evaluated and
+/// already checked against the declared arity, so an emitter may index `args`
+/// up to that arity without re-checking.
+pub(crate) type StdlibCallEmitter = for<'ctx> fn(
+    &mut CompilerState<'ctx>,
+    &mut UnitState<'ctx>,
+    &PyInstruction,
+    &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String>;
+
+/// Emits a member that is a *value* rather than a constant or a callable --
+/// `os.environ`, which is a dict built at startup.
+pub(crate) type StdlibValueEmitter =
+    for<'ctx> fn(&mut CompilerState<'ctx>) -> Result<RuntimeValue<'ctx>, String>;
+
+/// Which targets a member works on.
+///
+/// POSIX-only is the honest answer for everything implemented so far: the path
+/// functions assume `/`, and `ntpath` differs enough -- drive letters, both
+/// separators, `\\?\` prefixes -- that pretending one implementation serves
+/// both would produce quietly wrong paths. A Windows build rejects them by
+/// name rather than approximating.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Availability {
+    Anywhere,
+    Posix,
+    Windows,
+}
+
+impl Availability {
+    fn is_available(self) -> bool {
+        match self {
+            Availability::Anywhere => true,
+            Availability::Posix => !cfg!(target_os = "windows"),
+            Availability::Windows => cfg!(target_os = "windows"),
+        }
+    }
+}
+
+/// How many arguments a stdlib function accepts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Arity {
+    Exactly(usize),
+    Between(usize, usize),
+    AtLeast(usize),
+}
+
+impl Arity {
+    fn accepts(self, count: usize) -> bool {
+        match self {
+            Arity::Exactly(n) => count == n,
+            Arity::Between(low, high) => count >= low && count <= high,
+            Arity::AtLeast(n) => count >= n,
+        }
+    }
+
+    fn describe(self) -> String {
+        match self {
+            Arity::Exactly(0) => "takes no arguments".to_owned(),
+            Arity::Exactly(1) => "takes exactly one argument".to_owned(),
+            Arity::Exactly(n) => format!("takes exactly {n} arguments"),
+            Arity::Between(low, high) => format!("takes between {low} and {high} arguments"),
+            Arity::AtLeast(1) => "needs at least one argument".to_owned(),
+            Arity::AtLeast(n) => format!("needs at least {n} arguments"),
+        }
+    }
+}
+
+/// What a member evaluates to.
+#[derive(Clone, Copy)]
+pub(crate) enum MemberKind {
+    /// A string constant, interned before compilation like any other literal.
+    Text(&'static str),
+    /// A boolean constant. `typing.TYPE_CHECKING` is why this exists.
+    Bool(bool),
+    /// A value built where it is read, rather than a constant.
+    Value(StdlibValueEmitter),
+    /// A callable. `returns` is the tag every call yields, or `None` when it
+    /// depends on the arguments -- `os.getenv` gives back its default, which
+    /// may be anything.
+    Function {
+        arity: Arity,
+        returns: Option<u64>,
+        emit: StdlibCallEmitter,
+    },
+}
+
+/// One member of one stdlib module.
+#[derive(Clone, Copy)]
+pub(crate) struct StdlibMember {
+    pub(crate) name: &'static str,
+    pub(crate) kind: MemberKind,
+    pub(crate) availability: Availability,
+    /// The list tables (also used for tuples) must exist before this member is
+    /// reached. `scan_list_dict_usage` reads this to decide whether to build
+    /// them, and the dispatcher re-checks it rather than writing through dummy
+    /// globals.
+    pub(crate) needs_lists: bool,
+    /// Likewise the dict tables, which `os.environ` and everything reading it
+    /// depend on.
+    pub(crate) needs_dicts: bool,
+}
+
+impl StdlibMember {
+    fn is_available(&self) -> bool {
+        self.availability.is_available()
+    }
+
+    fn posix(mut self) -> Self {
+        self.availability = Availability::Posix;
+        self
+    }
+
+    fn windows(mut self) -> Self {
+        self.availability = Availability::Windows;
+        self
+    }
+
+    fn with_lists(mut self) -> Self {
+        self.needs_lists = true;
+        self
+    }
+
+    fn with_dicts(mut self) -> Self {
+        self.needs_dicts = true;
+        self
+    }
+}
+
+pub(crate) struct StdlibModule {
+    pub(crate) name: &'static str,
+    pub(crate) members: Vec<StdlibMember>,
+}
+
+fn member(name: &'static str, kind: MemberKind) -> StdlibMember {
+    StdlibMember {
+        name,
+        kind,
+        availability: Availability::Anywhere,
+        needs_lists: false,
+        needs_dicts: false,
+    }
+}
+
+/// A string constant: `os.sep`.
+fn text(name: &'static str, value: &'static str) -> StdlibMember {
+    member(name, MemberKind::Text(value))
+}
+
+/// A boolean constant: `typing.TYPE_CHECKING`.
+fn boolean(name: &'static str, value: bool) -> StdlibMember {
+    member(name, MemberKind::Bool(value))
+}
+
+/// A value built where it is read: `os.environ`.
+fn value(name: &'static str, emit: StdlibValueEmitter) -> StdlibMember {
+    member(name, MemberKind::Value(emit))
+}
+
+/// A function whose result tag is the same for every call.
+fn function(
+    name: &'static str,
+    arity: Arity,
+    returns: u64,
+    emit: StdlibCallEmitter,
+) -> StdlibMember {
+    member(
+        name,
+        MemberKind::Function {
+            arity,
+            returns: Some(returns),
+            emit,
+        },
+    )
+}
+
+/// A function whose result tag depends on its arguments, so nothing can be
+/// assumed about it at compile time.
+fn untagged_function(name: &'static str, arity: Arity, emit: StdlibCallEmitter) -> StdlibMember {
+    member(
+        name,
+        MemberKind::Function {
+            arity,
+            returns: None,
+            emit,
+        },
+    )
+}
+
+fn module(name: &'static str, members: Vec<StdlibMember>) -> StdlibModule {
+    StdlibModule { name, members }
+}
+
+/// `sys.platform` for the target, matching CPython's spelling.
+pub(crate) const fn target_platform() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        "linux"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The registry itself. One row per member; see STDLIB.md before adding to it.
+// ---------------------------------------------------------------------------
+
+fn build_registry() -> Vec<StdlibModule> {
+    let windows = cfg!(target_os = "windows");
+    vec![
+        module(
+            "os",
+            vec![
+                text("sep", if windows { "\\" } else { "/" }),
+                // POSIX has no alternative separator (CPython reports `None`),
+                // so the member exists only where it has a value.
+                text("altsep", "/").windows(),
+                text("pathsep", if windows { ";" } else { ":" }),
+                text("linesep", if windows { "\r\n" } else { "\n" }),
+                text("curdir", "."),
+                text("pardir", ".."),
+                text("extsep", "."),
+                text("devnull", if windows { "nul" } else { "/dev/null" }),
+                text("name", if windows { "nt" } else { "posix" }),
+                // A real pyib dict, filled from libc's `environ` in `main`
+                // before any module body runs.
+                value("environ", emit_environ_member).with_dicts(),
+                // Reads that same dict rather than libc, so a program that
+                // assigns to `os.environ` sees its own write -- as it does in
+                // CPython, where the assignment calls `setenv`. Returns the
+                // default when the name is missing, so the result tag is
+                // whatever the caller passed.
+                untagged_function("getenv", Arity::Between(1, 2), call_os_getenv)
+                    .posix()
+                    .with_dicts(),
+                function("getuid", Arity::Exactly(0), TAG_NUMBER, emit_getuid).posix(),
+                function("getcwd", Arity::Exactly(0), TAG_STRING, emit_getcwd).posix(),
+            ],
+        ),
+        module(
+            "os.path",
+            vec![
+                function(
+                    "expanduser",
+                    Arity::Exactly(1),
+                    TAG_STRING,
+                    call_os_path_expanduser,
+                )
+                .posix()
+                .with_dicts(),
+                function("join", Arity::AtLeast(1), TAG_STRING, call_os_path_join)
+                    .posix()
+                    .with_lists(),
+                function(
+                    "basename",
+                    Arity::Exactly(1),
+                    TAG_STRING,
+                    call_os_path_basename,
+                )
+                .posix(),
+                function(
+                    "dirname",
+                    Arity::Exactly(1),
+                    TAG_STRING,
+                    call_os_path_dirname,
+                )
+                .posix(),
+                function(
+                    "normpath",
+                    Arity::Exactly(1),
+                    TAG_STRING,
+                    call_os_path_normpath,
+                )
+                .posix()
+                .with_lists(),
+                function("isabs", Arity::Exactly(1), TAG_BOOL, emit_path_isabs).posix(),
+                function(
+                    "exists",
+                    Arity::Exactly(1),
+                    TAG_BOOL,
+                    emit_path_exists_builtin,
+                )
+                .posix(),
+                function("split", Arity::Exactly(1), TAG_TUPLE, emit_path_split)
+                    .posix()
+                    .with_lists(),
+                function("splitext", Arity::Exactly(1), TAG_TUPLE, emit_path_splitext)
+                    .posix()
+                    .with_lists(),
+                function("abspath", Arity::Exactly(1), TAG_STRING, emit_path_abspath)
+                    .posix()
+                    .with_lists(),
+            ],
+        ),
+        module("sys", vec![text("platform", target_platform())]),
+        module(
+            "pathlib",
+            vec![
+                function("Path", Arity::AtLeast(1), TAG_PATH, call_pathlib_path)
+                    .posix()
+                    .with_lists(),
+            ],
+        ),
+        // Pure data, and the simplest possible module: no emitters at all.
+        // CPython's values, which are fixed by the language rather than by the
+        // machine, so there is nothing to fabricate.
+        module(
+            "string",
+            vec![
+                text("ascii_lowercase", "abcdefghijklmnopqrstuvwxyz"),
+                text("ascii_uppercase", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+                text(
+                    "ascii_letters",
+                    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                ),
+                text("digits", "0123456789"),
+                text("hexdigits", "0123456789abcdefABCDEF"),
+                text("octdigits", "01234567"),
+                text("punctuation", "!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"),
+                text("whitespace", " \t\n\r\x0b\x0c"),
+            ],
+        ),
+        // Modules that exist so an import of them succeeds, but that provide no
+        // values. Real libraries import these for reasons that vanish at
+        // runtime: `__future__` is a compiler directive, and `typing` and `abc`
+        // are named mostly in annotations, which `from __future__ import
+        // annotations` turns into strings that are never evaluated. Importing
+        // one binds the name; *reading* a member is still an error, except for
+        // the ones listed here and for a class base, which is discarded rather
+        // than used (see `collect_classes`).
+        module("__future__", Vec::new()),
+        module("abc", Vec::new()),
+        // `TYPE_CHECKING` is `False` at runtime and `True` only to a type
+        // checker, so an `if TYPE_CHECKING:` block never executes -- but its
+        // body still has to *compile*, and what it holds is imports that exist
+        // purely for annotations. Baking in `False` is what makes that block
+        // dead rather than a fabrication.
+        module("typing", vec![boolean("TYPE_CHECKING", false)]),
+    ]
+}
+
+pub(crate) fn registry() -> &'static [StdlibModule] {
+    static REGISTRY: OnceLock<Vec<StdlibModule>> = OnceLock::new();
+    REGISTRY.get_or_init(build_registry).as_slice()
+}
+
+// ---------------------------------------------------------------------------
+// Emitter adapters.
+//
+// Every row above points at a function with the `StdlibCallEmitter` shape. The
+// implementations that predate the registry take other shapes, so each gets a
+// one-line adapter here rather than a rewrite. A *new* function should be
+// written with this signature directly and referenced without an adapter.
+// ---------------------------------------------------------------------------
+
+fn emit_environ_member<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_environ_value(state)
+}
+
+fn call_os_getenv<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_getenv(state, unit, instruction, args)
+}
+
+fn call_os_path_expanduser<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_path_expanduser(state, unit, args)
+}
+
+fn call_os_path_join<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_path_join(state, args)
+}
+
+fn call_os_path_basename<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_path_basename(state, args)
+}
+
+fn call_os_path_dirname<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_path_dirname(state, args)
+}
+
+fn call_os_path_normpath<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_path_normpath(state, unit, args)
+}
+
+fn call_pathlib_path<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_pathlib_new(state, unit, instruction, args)
+}
+
+// ---------------------------------------------------------------------------
+// Lookups. Everything else in the compiler asks its question here rather than
+// carrying its own list of names.
+// ---------------------------------------------------------------------------
+
+fn lookup_module(name: &str) -> Option<&'static StdlibModule> {
+    registry().iter().find(|module| module.name == name)
+}
+
+/// The member `module.name`, whether or not it is available on this target --
+/// so the caller can tell "no such member" from "not on this platform".
+fn lookup_member(module: &str, name: &str) -> Option<&'static StdlibMember> {
+    lookup_module(module)?
+        .members
+        .iter()
+        .find(|member| member.name == name)
+}
+
+/// The member `module.name`, if this target has it.
+fn available_member(module: &str, name: &str) -> Option<&'static StdlibMember> {
+    lookup_member(module, name).filter(|member| member.is_available())
+}
+
+/// Split `"os.path.join"` into `("os.path", "join")`.
+fn split_qualified(qualified: &str) -> (&str, &str) {
+    match qualified.rsplit_once('.') {
+        Some((module, member)) => (module, member),
+        None => ("", qualified),
+    }
+}
+
+/// Modules provided natively rather than compiled from source, including
+/// submodules like `os.path` that are reached by attribute access.
+pub(crate) fn is_builtin_module(name: &str) -> bool {
+    lookup_module(name).is_some()
+}
+
+pub(crate) fn builtin_module_names() -> Vec<&'static str> {
+    registry().iter().map(|module| module.name).collect()
+}
+
+/// The value of `module.member`, when it is a builtin string constant.
+pub(crate) fn builtin_string_constant(module: &str, member: &str) -> Option<&'static str> {
+    match available_member(module, member)?.kind {
+        MemberKind::Text(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// The value of `module.member`, when it is a builtin boolean constant.
+pub(crate) fn builtin_bool_constant(module: &str, member: &str) -> Option<bool> {
+    match available_member(module, member)?.kind {
+        MemberKind::Bool(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// The tag `module.member(...)` evaluates to, for the return-tag inference in
+/// `analysis.rs`. `None` means "not known at compile time", which is always
+/// safe: it costs a specialisation, not a correct answer.
+pub(crate) fn builtin_return_tag(qualified: &str) -> Option<u64> {
+    let (module, member) = split_qualified(qualified);
+    match available_member(module, member)?.kind {
+        MemberKind::Function { returns, .. } => returns,
+        _ => None,
+    }
+}
+
+/// Which runtime tables a *bare* member name implies, for
+/// `scan_list_dict_usage`, which sees names before imports are resolved and so
+/// cannot qualify them. Answering for any module that has a member of this name
+/// only ever turns tables on that would otherwise be missing; the cost of a
+/// false positive is an unused table, and the cost of a miss is a compile error
+/// at the use site.
+pub(crate) fn stdlib_member_needs(name: &str) -> (bool, bool) {
+    let mut lists = false;
+    let mut dicts = false;
+    for module in registry() {
+        for member in &module.members {
+            if member.name == name && member.is_available() {
+                lists |= member.needs_lists;
+                dicts |= member.needs_dicts;
+            }
+        }
+    }
+    (lists, dicts)
+}
+
+/// Every string the builtins need interned before any unit is compiled, since
+/// the table is frozen at that point (see `interned_fold_id`).
+///
+/// Two kinds: the constants a program can name, and the literals the builtin
+/// *implementations* construct internally. The latter are easy to forget --
+/// `normpath` builds `"//"`, which only worked while a test happened to contain
+/// that literal itself.
+pub(crate) fn builtin_constant_texts() -> Vec<&'static str> {
+    let mut texts: Vec<&'static str> = registry()
+        .iter()
+        .flat_map(|module| module.members.iter())
+        .filter(|member| member.is_available())
+        .filter_map(|member| match member.kind {
+            MemberKind::Text(value) => Some(value),
+            _ => None,
+        })
+        .collect();
+    texts.extend_from_slice(&["", "/", "//", ".", "..", "HOME"]);
+    texts.sort_unstable();
+    texts.dedup();
+    texts
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch.
+// ---------------------------------------------------------------------------
+
+/// Bind `module.member`: a nested module, a constant, a value, or a callable.
+///
+/// Anything not in the registry is an error rather than a fabricated value --
+/// for `os` and `sys` that includes members describing a Python installation,
+/// which a compiled binary does not have.
+pub(crate) fn emit_builtin_member<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    module: &str,
+    member: &str,
+) -> Result<(), String> {
+    // `os.path` is itself a module, so leave a fresh marker for the attribute
+    // load that follows rather than resolving anything yet.
+    let nested = format!("{module}.{member}");
+    if is_builtin_module(&nested) {
+        push_call_target(unit, CallTarget::ModuleRef(nested));
+        return Ok(());
+    }
+
+    let Some(found) = lookup_member(module, member) else {
+        return Err(error_at(
+            instruction,
+            format!("'{module}.{member}' is not provided by pyib's builtin '{module}'"),
+        ));
+    };
+    if !found.is_available() {
+        return Err(unavailable_error(instruction, module, member, found));
+    }
+
+    match found.kind {
+        MemberKind::Text(text) => {
+            let id = string_id(state, text)?;
+            push_string_id(state, unit, id)
+        }
+        MemberKind::Bool(value) => push_bool(
+            state,
+            unit,
+            state.f64_type.const_float(if value { 1.0 } else { 0.0 }),
+        ),
+        MemberKind::Value(emit) => {
+            check_needs(state, instruction, &nested, found)?;
+            let value = emit(state)?;
+            push_value(state, unit, value)
+        }
+        MemberKind::Function { .. } => {
+            push_call_target(unit, CallTarget::Builtin(nested));
+            Ok(())
+        }
+    }
+}
+
+/// Call `module.member(...)`, the target a `CallTarget::Builtin` names.
+///
+/// Arity, availability and table requirements are checked here, from the
+/// registry, so an emitter only has to emit.
+pub(crate) fn emit_builtin_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    qualified: &str,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let (module, name) = split_qualified(qualified);
+    let found = lookup_member(module, name).ok_or_else(|| {
+        error_at(
+            instruction,
+            format!("builtin '{qualified}' is not implemented"),
+        )
+    })?;
+    if !found.is_available() {
+        return Err(unavailable_error(instruction, module, name, found));
+    }
+    let MemberKind::Function { arity, emit, .. } = found.kind else {
+        return Err(error_at(
+            instruction,
+            format!("'{qualified}' is not callable"),
+        ));
+    };
+    if !arity.accepts(args.len()) {
+        return Err(error_at(
+            instruction,
+            format!("{qualified}() {}, got {}", arity.describe(), args.len()),
+        ));
+    }
+    check_needs(state, instruction, qualified, found)?;
+    emit(state, unit, instruction, args)
+}
+
+/// The tables a member needs are switched on by `scan_list_dict_usage`, which
+/// reads the same registry rows. Re-checking here turns a scan that missed the
+/// use into a named error rather than a write through a dummy global.
+fn check_needs<'ctx>(
+    state: &CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    qualified: &str,
+    member: &StdlibMember,
+) -> Result<(), String> {
+    if member.needs_lists && !state.uses_list {
+        return Err(error_at(
+            instruction,
+            format!("{qualified}() needs list support, which this program does not enable"),
+        ));
+    }
+    if member.needs_dicts && !state.uses_dict {
+        return Err(error_at(
+            instruction,
+            format!("{qualified}() needs dict support, which this program does not enable"),
+        ));
+    }
+    Ok(())
+}
+
+fn unavailable_error(
+    instruction: &PyInstruction,
+    module: &str,
+    member: &str,
+    found: &StdlibMember,
+) -> String {
+    match found.availability {
+        Availability::Posix => error_at(
+            instruction,
+            format!(
+                "'{module}.{member}' is only implemented for POSIX targets; \
+                 Windows path semantics differ enough that sharing one \
+                 implementation would give wrong paths"
+            ),
+        ),
+        _ => error_at(
+            instruction,
+            format!("'{module}.{member}' is not provided on this target"),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn module_names_are_unique() {
+        let mut names = builtin_module_names();
+        let count = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), count, "a module is registered twice");
+    }
+
+    #[test]
+    fn member_names_are_unique_within_a_module() {
+        for module in registry() {
+            let mut names: Vec<&str> = module.members.iter().map(|m| m.name).collect();
+            let count = names.len();
+            names.sort_unstable();
+            names.dedup();
+            assert_eq!(
+                names.len(),
+                count,
+                "module '{}' registers a member twice",
+                module.name
+            );
+        }
+    }
+
+    /// A submodule is only reachable when its parent is registered too:
+    /// `os.path` is found by the `LOAD_ATTR` after `os`.
+    #[test]
+    fn submodules_have_a_registered_parent() {
+        for module in registry() {
+            if let Some((parent, _)) = module.name.rsplit_once('.') {
+                assert!(
+                    lookup_module(parent).is_some(),
+                    "submodule '{}' has no parent module '{parent}'",
+                    module.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn constants_are_interned_before_compilation() {
+        let texts = builtin_constant_texts();
+        for module in registry() {
+            for member in &module.members {
+                if let MemberKind::Text(value) = member.kind {
+                    if member.is_available() {
+                        assert!(
+                            texts.contains(&value),
+                            "'{}.{}' is not interned",
+                            module.name,
+                            member.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A function that builds a tuple or a list must say so, or it writes
+    /// through tables that were never allocated.
+    #[test]
+    fn tuple_and_list_returns_need_lists() {
+        for module in registry() {
+            for member in &module.members {
+                if let MemberKind::Function {
+                    returns: Some(tag), ..
+                } = member.kind
+                {
+                    if tag == TAG_TUPLE || tag == TAG_LIST {
+                        assert!(
+                            member.needs_lists,
+                            "'{}.{}' returns a sequence but does not need the list tables",
+                            module.name, member.name
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn qualified_names_split_into_module_and_member() {
+        assert_eq!(split_qualified("os.path.join"), ("os.path", "join"));
+        assert_eq!(split_qualified("os.getenv"), ("os", "getenv"));
+    }
+
+    #[test]
+    fn arity_describes_and_accepts() {
+        assert!(Arity::Exactly(1).accepts(1));
+        assert!(!Arity::Exactly(1).accepts(2));
+        assert!(Arity::Between(1, 2).accepts(2));
+        assert!(!Arity::Between(1, 2).accepts(3));
+        assert!(Arity::AtLeast(1).accepts(9));
+        assert!(!Arity::AtLeast(1).accepts(0));
+        assert_eq!(Arity::Exactly(0).describe(), "takes no arguments");
+    }
+
+    #[test]
+    fn known_members_resolve_and_unknown_ones_do_not() {
+        assert!(is_builtin_module("os"));
+        assert!(is_builtin_module("os.path"));
+        assert!(is_builtin_module("string"));
+        assert!(!is_builtin_module("json"));
+        assert_eq!(builtin_string_constant("os", "curdir"), Some("."));
+        assert_eq!(
+            builtin_string_constant("string", "digits"),
+            Some("0123456789")
+        );
+        // Describes a Python installation the compiled binary does not have.
+        assert_eq!(builtin_string_constant("sys", "prefix"), None);
+        assert_eq!(
+            builtin_bool_constant("typing", "TYPE_CHECKING"),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn function_return_tags_come_from_the_registry() {
+        if cfg!(target_os = "windows") {
+            return;
+        }
+        assert_eq!(builtin_return_tag("os.path.join"), Some(TAG_STRING));
+        assert_eq!(builtin_return_tag("os.path.isabs"), Some(TAG_BOOL));
+        assert_eq!(builtin_return_tag("os.path.splitext"), Some(TAG_TUPLE));
+        assert_eq!(builtin_return_tag("os.getuid"), Some(TAG_NUMBER));
+        // Gives back the caller's default when the name is missing.
+        assert_eq!(builtin_return_tag("os.getenv"), None);
+        assert_eq!(builtin_return_tag("os.path.nope"), None);
+    }
+
+    #[test]
+    fn member_needs_are_reported_for_bare_names() {
+        if cfg!(target_os = "windows") {
+            return;
+        }
+        assert_eq!(stdlib_member_needs("normpath"), (true, false));
+        assert_eq!(stdlib_member_needs("environ"), (false, true));
+        assert_eq!(stdlib_member_needs("basename"), (false, false));
+        assert_eq!(stdlib_member_needs("not_a_member"), (false, false));
+    }
+}

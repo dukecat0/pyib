@@ -83,14 +83,32 @@ transitive imports are all resolved at compile time, so symbols are keyed
 `module:name` and two modules may reuse the same names. Installed modules are not
 compiled, and importing one says so by name.
 
-A small set of standard-library members is provided natively
-(`src/compiler/builtins.rs`): `os.sep`, `os.altsep`, `os.pathsep`, `os.linesep`,
-`os.curdir`, `os.pardir`, `os.extsep`, `os.devnull`, `os.name`, and
-`sys.platform`; the `os.path` functions `join`, `basename`, `dirname`,
-`normpath`, and `expanduser` (POSIX semantics; a Windows target rejects them
-rather than approximating); and `os.environ` with `os.getenv`. All are reachable
-as `os.sep` / `os.path.join` or via `from os import sep` /
-`from os.path import join`.
+Standard-library members provided natively are declared in one registry
+(`src/compiler/stdlib.rs`), a row per member saying what it evaluates to, how
+many arguments it takes, what tag it returns, which runtime tables it needs, and
+which targets it works on. Every part of the compiler that asks a question about
+a stdlib name — the `IMPORT_NAME` check, attribute and alias resolution, the
+call dispatcher, return-tag inference, dead-branch pruning, and the scan that
+decides whether to allocate the list and dict tables — reads that registry, so
+adding a function is a row plus an emitter. [`STDLIB.md`](STDLIB.md) is the
+procedure.
+
+Currently provided: the `os` constants `sep`, `altsep`, `pathsep`, `linesep`,
+`curdir`, `pardir`, `extsep`, `devnull`, and `name`; `sys.platform`; the whole
+`string` module of character-class constants; the `os.path` functions `join`,
+`basename`, `dirname`, `normpath`, `expanduser`, `isabs`, `split`, `splitext`,
+`exists`, and `abspath`; `os.environ` with `os.getenv`; and `os.getcwd` and
+`os.getuid`. POSIX semantics: a Windows target rejects the path functions by
+name rather than approximating them. All are reachable as `os.sep` /
+`os.path.join` or via `from os import sep` / `from os.path import join`.
+
+`os.path.split` and `os.path.splitext` return real tuples, so
+`root, ext = os.path.splitext(name)` unpacks; `isabs` and `exists` return
+booleans (`exists` is `access(2)`, the same call behind `Path.exists`, chosen
+over `isdir`/`isfile` for the same reason — no dependence on `struct stat`'s
+layout); and `abspath` is `normpath(join(getcwd(), p))`, so it needs no
+`isabs` test of its own. All are checked against CPython over the generated
+corpus in `tests/fuzz_os_path.py`.
 
 `pathlib.Path` is a tagged value rather than a class: construction (with
 Path's own normalisation, which keeps `..`), `str()`, printing, `/`, `.name`,

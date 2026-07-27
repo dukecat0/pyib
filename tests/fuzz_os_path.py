@@ -59,10 +59,16 @@ def join_cases() -> list[tuple[str, ...]]:
     return pairs + triples
 
 
+# Every `os.path` function taking one path and returning a value that prints.
+# Adding a row here is how a new one earns its coverage; the corpus above
+# already contains the shapes that break path code.
+SINGLE_ARG_FUNCTIONS = ("basename", "dirname", "normpath", "split", "splitext", "isabs")
+
+
 def build_program() -> str:
     lines = ["import os.path", ""]
     for case in single_arg_cases():
-        for fn in ("basename", "dirname", "normpath"):
+        for fn in SINGLE_ARG_FUNCTIONS:
             lines.append(f"print(os.path.{fn}({case!r}))")
     for args in join_cases():
         rendered = ", ".join(repr(a) for a in args)

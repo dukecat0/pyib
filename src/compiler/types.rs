@@ -213,6 +213,8 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) mkdir_fn: FunctionValue<'ctx>,
     pub(crate) access_fn: FunctionValue<'ctx>,
     pub(crate) getuid_fn: FunctionValue<'ctx>,
+    /// `getcwd(buf, size)`, behind `os.getcwd()` and `os.path.abspath`.
+    pub(crate) getcwd_fn: FunctionValue<'ctx>,
     /// Whole-file reads. `Path.open()` slurps the file at open time and the
     /// resulting value *is* its contents, so these are the only stdio calls
     /// needed and no file handle outlives the call.

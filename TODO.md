@@ -550,6 +550,54 @@ iteration, printing).
   surface, and `is_dir`/`is_file` would mean depending on `struct stat`'s
   layout. platformdirs needs `Path.mkdir(parents=True, exist_ok=True)`, so that
   is the next piece if this is taken further.
+- [x] **Stdlib stage 5: a registry, and the rest of the pure `os.path`.**
+  The four stages above each added their names to a different list: a `(module,
+  member, value)` table for constants, a `(module, member)` table for functions,
+  a `match` in `emit_builtin_call`, a `match` in `scan_list_dict_usage` for the
+  tables a function needs, and a blanket "every builtin returns a string" in the
+  return-tag inference. Five places to edit for one function, and the last one
+  was already wrong -- `os.getuid` returns a number, so a function whose body
+  was `return os.getuid()` was inferred to return a string.
+
+  `src/compiler/stdlib.rs` replaces `builtins.rs` with one row per member,
+  carrying its kind (constant, value, or callable), arity, return tag,
+  availability, and which runtime tables it needs. Everything else asks the
+  registry: the import checks, attribute and alias resolution, the call
+  dispatcher, `analysis.rs` for the return tag, `pruning.rs` for the
+  compile-time value, and `scan_list_dict_usage` for the tables. Arity and
+  availability are checked once, in the dispatcher, so an emitter only emits.
+  `cargo test` covers the invariants that used to be conventions -- unique
+  names, a registered parent for every submodule, every constant interned before
+  the string table freezes, and `.with_lists()` on anything returning a tuple.
+
+  Reading the needs off the registry fixed a real gap: `from os.path import
+  normpath` did not turn the list tables on, because the scan only looked at
+  `LOAD_ATTR`. It now consults the registry for `LOAD_NAME`/`LOAD_GLOBAL`/
+  `IMPORT_FROM` too, so the imported spelling works.
+
+  New members, chosen as the ones with an honest answer rather than by what
+  another library needs: `os.path.isabs`, `split`, `splitext`, `exists`,
+  `abspath`, and `os.getcwd`, plus the whole `string` module (character-class
+  constants -- pure data, and the smallest possible worked example of adding a
+  module). `split` is `(dirname, basename)`, which is how `posixpath` defines
+  it; `abspath` is `normpath(join(getcwd(), p))`, where `join`'s absolute-tail
+  rule does the `isabs` test for free; `splitext` ports CPython's walk over the
+  leading dots of a filename, the rule that makes `.bashrc` all root and no
+  extension. `exists` is `access(2)`, the call `Path.exists` already made;
+  `isdir`/`isfile` stay out, since they mean depending on `struct stat`.
+
+  `tests/fuzz_os_path.py` now runs six functions over its corpus, 235 cases,
+  all matching CPython; `tests/os_path_more.py` and `tests/stdlib_string.py`
+  pin the same behaviour as fixed tests. `STDLIB.md` is the procedure for
+  adding the next one, including the two things that make a test lie: the
+  working directory differs between the interpreter and the compiled binary,
+  and floats print through `%.15g`.
+
+  Left out deliberately: `math`, because pyib has no int/float distinction and
+  prints through `%.15g`, so `math.sqrt(16)` would print `4` where CPython
+  prints `4.0` and `math.pi` would lose a digit -- a float-repr problem to fix
+  before a module leans on it. `sys.maxsize` for the same reason. `time.time`
+  and `os.getpid` because a differential test cannot pin them.
 - [x] **Runtime attribute dispatch.** `LOAD_ATTR` chose its path from the
   *compile-time* tag, so a value whose tag is only known at runtime -- returned
   from a function or method, or read out of a container -- was assumed to be an

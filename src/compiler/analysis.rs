@@ -494,8 +494,10 @@ pub(crate) fn infer_unit_return_tag(
                     }
                     Some(CallTarget::BuildClass) => Some(TAG_NUMBER),
                     Some(CallTarget::ModuleRef(_)) => None,
-                    // Every `os.path` function returns a string.
-                    Some(CallTarget::Builtin(_)) => Some(TAG_STRING),
+                    // Declared per function in the stdlib registry: most return
+                    // a string, `isabs`/`exists` a bool, `splitext` a tuple,
+                    // and `getenv` whatever default it was handed.
+                    Some(CallTarget::Builtin(name)) => builtin_return_tag(&name),
                     // `.get()` may return the default, of any type.
                     Some(CallTarget::DictMethod(_)) => {
                         let _ = stack.pop();

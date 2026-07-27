@@ -23,7 +23,6 @@ use std::path::Path;
 // the change is that a fragment cannot hold a `cfg(test)` module, so the pure
 // analysis passes had nowhere to put unit tests.
 mod analysis;
-mod builtins;
 mod calls;
 mod dicts;
 mod entry;
@@ -37,12 +36,16 @@ mod lists;
 mod generators;
 mod objects;
 mod ops;
+mod os_builtins;
 mod path_builtins;
 mod pathlib_builtins;
 mod printing;
 mod pruning;
 mod specialize;
 mod stack;
+// The registry of natively provided stdlib modules. Adding a function is a row
+// there plus an emitter; see STDLIB.md.
+mod stdlib;
 mod string_methods;
 mod strings;
 #[cfg(test)]
@@ -54,7 +57,6 @@ use entry::*;
 pub use types::CodeUnit;
 
 use analysis::*;
-use builtins::*;
 use calls::*;
 use dicts::*;
 use env_builtins::*;
@@ -67,12 +69,14 @@ use lists::*;
 use generators::*;
 use objects::*;
 use ops::*;
+use os_builtins::*;
 use path_builtins::*;
 use pathlib_builtins::*;
 use printing::*;
 use pruning::*;
 use specialize::*;
 use stack::*;
+use stdlib::*;
 use string_methods::*;
 use strings::*;
 use types::*;

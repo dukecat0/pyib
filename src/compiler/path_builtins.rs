@@ -20,13 +20,15 @@ pub(crate) fn emit_path_separator<'ctx>(
     runtime_string_value(state, id)
 }
 
-/// Whether `value[index]` is `/`, given the string's length. Out-of-range
+/// Whether `value[index]` is `wanted`, given the string's length. Out-of-range
 /// indices read within the buffer (every string is NUL-terminated) but the
 /// caller must gate on the length.
-pub(crate) fn emit_is_separator_at<'ctx>(
+pub(crate) fn emit_is_byte_at<'ctx>(
     state: &mut CompilerState<'ctx>,
     text: RuntimeValue<'ctx>,
     index: IntValue<'ctx>,
+    wanted: u8,
+    name: &str,
 ) -> Result<IntValue<'ctx>, String> {
     let idx = emit_string_index(state, text, "path_idx")?;
     let ptr = emit_string_ptr(state, idx)?;
@@ -36,10 +38,19 @@ pub(crate) fn emit_is_separator_at<'ctx>(
         .build_int_compare(
             inkwell::IntPredicate::EQ,
             byte,
-            state.context.i8_type().const_int(b'/' as u64, false),
-            "path_is_sep",
+            state.context.i8_type().const_int(u64::from(wanted), false),
+            name,
         )
         .map_err(builder_error)
+}
+
+/// Whether `value[index]` is `/`.
+pub(crate) fn emit_is_separator_at<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    text: RuntimeValue<'ctx>,
+    index: IntValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    emit_is_byte_at(state, text, index, b'/', "path_is_sep")
 }
 
 /// One step of `os.path.join`: fold `tail` onto `head`.
@@ -262,6 +273,22 @@ pub(crate) fn emit_after_last_separator<'ctx>(
     length: IntValue<'ctx>,
     name: &str,
 ) -> Result<IntValue<'ctx>, String> {
+    emit_after_last_byte(state, text, length, b'/', name)
+}
+
+/// Index just past the last `wanted` byte in `text`, or 0 when it has none.
+///
+/// The "just past" convention is what `basename`/`dirname` want (the two halves
+/// meet there) and it doubles as the "not found" answer: 0 is both "no such
+/// byte" and "the byte is at index -1", which is the comparison `splitext`
+/// makes between the last `/` and the last `.`.
+pub(crate) fn emit_after_last_byte<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    text: RuntimeValue<'ctx>,
+    length: IntValue<'ctx>,
+    wanted: u8,
+    name: &str,
+) -> Result<IntValue<'ctx>, String> {
     let cursor_ptr = state
         .builder
         .build_alloca(state.i32_type, &format!("{name}_cursor"))
@@ -297,7 +324,7 @@ pub(crate) fn emit_after_last_separator<'ctx>(
                 .build_select(in_range, probe, state.i32_type.const_zero(), "scan_safe")
                 .map_err(builder_error)?
                 .into_int_value();
-            let is_sep = emit_is_separator_at(state, text, safe_probe)?;
+            let is_sep = emit_is_byte_at(state, text, safe_probe, wanted, "scan_is_byte")?;
             let not_sep = state
                 .builder
                 .build_not(is_sep, "scan_not_sep")
@@ -764,85 +791,231 @@ pub(crate) fn emit_path_normpath<'ctx>(
     })
 }
 
-/// Dispatch a natively provided function call.
-pub(crate) fn emit_builtin_call<'ctx>(
+/// `os.path.isabs(p)`: does it start with `/`.
+pub(crate) fn emit_path_isabs<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let text = args[0].runtime;
+    let idx = emit_string_index(state, text, "isabs_idx")?;
+    let length = emit_string_len(state, idx)?;
+    let zero = state.i32_type.const_zero();
+    let nonempty = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SGT, length, zero, "isabs_nonempty")
+        .map_err(builder_error)?;
+    // Reading index 0 of an empty string stays inside the buffer (every string
+    // is NUL-terminated), so the length test only has to gate the result.
+    let starts_with_sep = emit_is_separator_at(state, text, zero)?;
+    let bit = state
+        .builder
+        .build_and(nonempty, starts_with_sep, "isabs_bit")
+        .map_err(builder_error)?;
+    Ok(RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(bit, state.f64_type, "isabs_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_BOOL),
+    })
+}
+
+/// `os.path.exists(p)`, on a string or a `Path`.
+///
+/// `access(2)` with `F_OK`, the same call `Path.exists()` makes -- and the same
+/// limitation: it answers for the *real* user rather than the effective one,
+/// which is what CPython's `os.path.exists` does not do. The two differ only in
+/// a setuid program, which a pyib binary is not.
+pub(crate) fn emit_path_exists_builtin<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_path_exists(state, args[0].runtime)
+}
+
+/// A two-element tuple, which is what the `split*` functions return.
+pub(crate) fn emit_pair<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    first: RuntimeValue<'ctx>,
+    second: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = allocate_list(state, unit)?;
+    let pair = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(id, state.f64_type, "pair_id_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_TUPLE),
+    };
+    emit_list_append_value(state, unit, pair, first)?;
+    emit_list_append_value(state, unit, pair, second)?;
+    Ok(pair)
+}
+
+/// `os.path.split(p)`: `(dirname(p), basename(p))`.
+///
+/// That is not a simplification -- it is how `posixpath.split` is defined, and
+/// the two functions above are the halves of it.
+pub(crate) fn emit_path_split<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let head = emit_path_dirname(state, args)?;
+    let tail = emit_path_basename(state, args)?;
+    emit_pair(state, unit, head, tail)
+}
+
+/// `os.path.splitext(p)`: `(root, ext)`, split at the last `.` of the last
+/// component.
+///
+/// The rule that is easy to miss is that leading dots of the *filename* do not
+/// count: `.bashrc` is all root and no extension, and so is `..x`. CPython
+/// implements that by walking forward from the start of the filename and
+/// splitting only once it has seen a byte that is not a dot; this walks the
+/// same way, and the `while` loop below is that walk.
+pub(crate) fn emit_path_splitext<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let text = args[0].runtime;
+    let idx = emit_string_index(state, text, "splitext_idx")?;
+    let length = emit_string_len(state, idx)?;
+    let source = emit_string_ptr(state, idx)?;
+    let zero = state.i32_type.const_zero();
+    let one = state.i32_type.const_int(1, false);
+
+    // Both are "index + 1", so 0 means "not present" for either.
+    let name_start = emit_after_last_separator(state, text, length, "splitext_sep")?;
+    let after_dot = emit_after_last_byte(state, text, length, b'.', "splitext_dot")?;
+
+    // `dotIndex > sepIndex` in CPython's terms: a dot exists and it is inside
+    // the last component rather than in a directory name.
+    let dot_in_name = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SGT,
+            after_dot,
+            name_start,
+            "splitext_dot_in_name",
+        )
+        .map_err(builder_error)?;
+    let dot_index = state
+        .builder
+        .build_int_sub(after_dot, one, "splitext_dot_index")
+        .map_err(builder_error)?;
+
+    // Walk the leading dots of the filename. If they run all the way to the
+    // last dot, the whole name is dots and there is no extension.
+    let cursor_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "splitext_cursor")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(cursor_ptr, name_start)
+        .map_err(builder_error)?;
+    emit_while_loop(
+        state,
+        "splitext_skip_dots",
+        |state| {
+            let cursor = state
+                .builder
+                .build_load(state.i32_type, cursor_ptr, "splitext_cursor_load")
+                .map_err(builder_error)?
+                .into_int_value();
+            let before_dot = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::SLT,
+                    cursor,
+                    dot_index,
+                    "splitext_before_dot",
+                )
+                .map_err(builder_error)?;
+            let is_dot = emit_is_byte_at(state, text, cursor, b'.', "splitext_is_dot")?;
+            state
+                .builder
+                .build_and(before_dot, is_dot, "splitext_continue")
+                .map_err(builder_error)
+        },
+        |state| {
+            let cursor = state
+                .builder
+                .build_load(state.i32_type, cursor_ptr, "splitext_step_load")
+                .map_err(builder_error)?
+                .into_int_value();
+            let next = state
+                .builder
+                .build_int_add(cursor, one, "splitext_step")
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(cursor_ptr, next)
+                .map_err(builder_error)?;
+            Ok(())
+        },
+    )?;
+    let first_non_dot = state
+        .builder
+        .build_load(state.i32_type, cursor_ptr, "splitext_first_non_dot")
+        .map_err(builder_error)?
+        .into_int_value();
+    let has_stem = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SLT,
+            first_non_dot,
+            dot_index,
+            "splitext_has_stem",
+        )
+        .map_err(builder_error)?;
+    let splits = state
+        .builder
+        .build_and(dot_in_name, has_stem, "splitext_splits")
+        .map_err(builder_error)?;
+
+    // No extension means cutting at the end: the root is the whole path and the
+    // extension is empty, which is exactly what a cut at `length` gives.
+    let cut = state
+        .builder
+        .build_select(splits, dot_index, length, "splitext_cut")
+        .map_err(builder_error)?
+        .into_int_value();
+    let ext_len = state
+        .builder
+        .build_int_sub(length, cut, "splitext_ext_len")
+        .map_err(builder_error)?;
+    let root = emit_substring(state, source, zero, cut)?;
+    let ext = emit_substring(state, source, cut, ext_len)?;
+    emit_pair(state, unit, root, ext)
+}
+
+/// `os.path.abspath(p)`: `normpath(join(getcwd(), p))`.
+///
+/// The `isabs` test CPython makes is already inside `join`, which drops
+/// everything before an absolute component -- so joining unconditionally gives
+/// the same answer, including for `""`, which becomes the working directory.
+pub(crate) fn emit_path_abspath<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
-    name: &str,
     args: &[StackValueInfo<'ctx>],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let expect_one = |args: &[StackValueInfo<'ctx>]| -> Result<(), String> {
-        if args.len() == 1 {
-            Ok(())
-        } else {
-            Err(error_at(
-                instruction,
-                format!("{name}() takes exactly one argument, got {}", args.len()),
-            ))
-        }
-    };
-
-    match name {
-        "os.getenv" => emit_getenv(state, unit, instruction, args),
-        "os.getuid" => {
-            if !args.is_empty() {
-                return Err(error_at(
-                    instruction,
-                    format!("os.getuid() takes no arguments, got {}", args.len()),
-                ));
-            }
-            let uid = state
-                .builder
-                .build_call(state.getuid_fn, &[], "getuid")
-                .map_err(builder_error)?
-                .try_as_basic_value()
-                .basic()
-                .ok_or_else(|| error_at(instruction, "getuid returned void"))?
-                .into_int_value();
-            Ok(RuntimeValue {
-                value: state
-                    .builder
-                    .build_unsigned_int_to_float(uid, state.f64_type, "getuid_f64")
-                    .map_err(builder_error)?,
-                tag: tag_const(state, TAG_NUMBER),
-            })
-        }
-        "pathlib.Path" => emit_pathlib_new(state, unit, instruction, args),
-        "os.path.expanduser" => {
-            expect_one(args)?;
-            emit_path_expanduser(state, unit, args)
-        }
-        "os.path.join" => {
-            if args.is_empty() {
-                return Err(error_at(
-                    instruction,
-                    "os.path.join() needs at least one argument",
-                ));
-            }
-            emit_path_join(state, args)
-        }
-        "os.path.basename" => {
-            expect_one(args)?;
-            emit_path_basename(state, args)
-        }
-        "os.path.dirname" => {
-            expect_one(args)?;
-            emit_path_dirname(state, args)
-        }
-        "os.path.normpath" => {
-            expect_one(args)?;
-            if !state.uses_list {
-                return Err(error_at(
-                    instruction,
-                    "os.path.normpath() needs list support, which this program does not enable",
-                ));
-            }
-            emit_path_normpath(state, unit, args)
-        }
-        _ => Err(error_at(
-            instruction,
-            format!("builtin '{name}' is not implemented"),
-        )),
-    }
+    let cwd = emit_getcwd(state, unit, instruction, &[])?;
+    let joined = emit_path_join_step(state, cwd, args[0].runtime)?;
+    let joined_arg = [StackValueInfo {
+        runtime: joined,
+        known_string_id: None,
+        known_tag: Some(TAG_STRING),
+    }];
+    emit_path_normpath(state, unit, &joined_arg)
 }
