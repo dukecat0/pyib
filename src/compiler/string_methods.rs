@@ -137,6 +137,19 @@ pub(crate) fn emit_substring<'ctx>(
     emit_finish_string(state, buffer, length)
 }
 
+/// `s[index]` as a fresh one-character string -- the element iterating a string
+/// yields. The caller has already established that `index` is in range, which
+/// is what the iterator's end bound is for.
+pub(crate) fn emit_string_char_at<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+    index: IntValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = emit_string_index(state, value, "string_char_id")?;
+    let source = emit_string_ptr(state, id)?;
+    emit_substring(state, source, index, state.i32_type.const_int(1, false))
+}
+
 /// The string id of a value, as an `i32` index into the table.
 pub(crate) fn emit_string_index<'ctx>(
     state: &mut CompilerState<'ctx>,
