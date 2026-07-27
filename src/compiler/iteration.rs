@@ -131,15 +131,33 @@ pub(crate) fn emit_get_iter<'ctx>(
                 state.f64_type.const_float(1.0),
             )
         }
-    } else if state.uses_list || state.uses_dict {
+    } else if known_or_const_tag(iterable, TAG_STRING) {
+        // A string is counted like a sequence and ends at its length. Reading
+        // that from the compile-time tag also keeps a string id away from the
+        // list and dict length tables below, which are indexed by the payload.
+        let id = float_to_i32(state, iterable.runtime.value, "string_iter_id")?;
+        let length = emit_string_len(state, id)?;
+        let length_f64 = state
+            .builder
+            .build_unsigned_int_to_float(length, state.f64_type, "string_iter_len_f64")
+            .map_err(builder_error)?;
+        (
+            state.f64_type.const_float(0.0),
+            length_f64,
+            state.f64_type.const_float(1.0),
+        )
+    } else {
         // Runtime dispatch on the iterable's tag: a sequence ends at its
-        // length, a dict ends at its key count, and anything else falls back
-        // to treating the raw value as a range whose tag wasn't known at
-        // compile time (a range not recognised by the specializer still
-        // stores its stop bound directly, as `is_known_range` does above).
+        // length, a dict ends at its key count, a string at its character
+        // count, and anything else falls back to treating the raw value as a
+        // range whose tag wasn't known at compile time (a range not recognised
+        // by the specializer still stores its stop bound directly, as
+        // `is_known_range` does above).
         // Each length read is only emitted when the corresponding table
         // exists (`uses_list`/`uses_dict`), so a program that never builds
-        // the other kind never touches its dummy globals.
+        // the other kind never touches its dummy globals. The string table
+        // always exists, but its read is a branch rather than a select --
+        // see `emit_string_iter_end`.
         let mut end = iterable.runtime.value;
         if state.uses_list {
             let list_len = emit_list_length(state, unit, iterable.runtime)?;
@@ -196,15 +214,10 @@ pub(crate) fn emit_get_iter<'ctx>(
                 .map_err(builder_error)?
                 .into_float_value();
         }
+        end = emit_string_iter_end(state, iterable.runtime, end)?;
         (
             state.f64_type.const_float(0.0),
             end,
-            state.f64_type.const_float(1.0),
-        )
-    } else {
-        (
-            state.f64_type.const_float(0.0),
-            iterable.runtime.value,
             state.f64_type.const_float(1.0),
         )
     };
@@ -244,6 +257,74 @@ pub(crate) fn emit_get_iter<'ctx>(
             },
         },
     )
+}
+
+/// Replace `end` with the iterable's character count when it turns out to be a
+/// string at runtime.
+///
+/// Unlike the list and dict lengths this is a *branch* rather than a select:
+/// the string table is indexed by the payload, and an unconditional load would
+/// read far outside it for an iterable that is not a string -- a range carries
+/// its stop bound there, so `for i in range(1000000)` would index the table a
+/// million entries in.
+fn emit_string_iter_end<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    iterable: RuntimeValue<'ctx>,
+    end: FloatValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while sizing an iterator".to_owned())?;
+    let end_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "iter_end_value_str")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(end_ptr, end)
+        .map_err(builder_error)?;
+    let is_string = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            iterable.tag,
+            tag_const(state, TAG_STRING),
+            "iterable_is_string",
+        )
+        .map_err(builder_error)?;
+    let string_bb = state.context.append_basic_block(function, "iter_end_string");
+    let after_bb = state
+        .context
+        .append_basic_block(function, "iter_end_after_string");
+    state
+        .builder
+        .build_conditional_branch(is_string, string_bb, after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(string_bb);
+    let id = float_to_i32(state, iterable.value, "string_iter_id")?;
+    let length = emit_string_len(state, id)?;
+    let length_f64 = state
+        .builder
+        .build_unsigned_int_to_float(length, state.f64_type, "string_iter_len_f64")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(end_ptr, length_f64)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(after_bb);
+    Ok(state
+        .builder
+        .build_load(state.f64_type, end_ptr, "iter_end_value_str_load")
+        .map_err(builder_error)?
+        .into_float_value())
 }
 
 /// The position slots of the iterator stepped at `instruction` (a `FOR_ITER` or
@@ -438,7 +519,7 @@ pub(crate) fn emit_for_iter<'ctx>(
             },
         )?;
     } else {
-        emit_push_iter_item(state, unit, iter_marker, current)?;
+        emit_push_iter_item(state, unit, iter_marker_info, current)?;
     }
     state
         .builder
@@ -538,7 +619,7 @@ pub(crate) fn emit_send<'ctx>(
         .builder
         .build_store(slots.current_ptr, step.next)
         .map_err(builder_error)?;
-    let item = emit_iter_item(state, unit, sub, step.current)?;
+    let item = emit_iter_item(state, unit, sub_info, step.current)?;
     state
         .builder
         .build_store(value_ptr, item.value)
