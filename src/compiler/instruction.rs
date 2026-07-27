@@ -252,6 +252,7 @@ pub(crate) fn emit_instruction<'ctx>(
         "BUILD_LIST" => emit_build_sequence(state, unit, instruction, TAG_LIST),
         "BUILD_TUPLE" => emit_build_sequence(state, unit, instruction, TAG_TUPLE),
         "UNPACK_SEQUENCE" => emit_unpack_sequence(state, unit, instruction),
+        "UNPACK_EX" => emit_unpack_ex(state, unit, instruction),
         "SWAP" => emit_swap(state, unit, instruction),
         "BUILD_MAP" => emit_build_map(state, unit, instruction),
         "BUILD_CONST_KEY_MAP" => emit_build_const_key_map(state, unit, instruction),

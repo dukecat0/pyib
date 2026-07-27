@@ -383,6 +383,20 @@ pub(crate) fn transfer_instruction(
                 state.stack.push(AbstractType::Top);
             }
         }
+        // UNPACK_EX packs two counts into its operand: targets before the star
+        // in the low byte, targets after it in the next. It pushes one value per
+        // fixed target plus the star's list.
+        "UNPACK_EX" => {
+            let arg = instruction.arg.unwrap_or(0).max(0) as usize;
+            pop_stack(state);
+            for _ in 0..(arg >> 8) {
+                state.stack.push(AbstractType::Top);
+            }
+            state.stack.push(AbstractType::List);
+            for _ in 0..(arg & 0xFF) {
+                state.stack.push(AbstractType::Top);
+            }
+        }
         "SWAP" => {
             let depth = instruction.arg.unwrap_or(0).max(0) as usize;
             let len = state.stack.len();

@@ -883,6 +883,122 @@ pub(crate) fn emit_unpack_sequence<'ctx>(
     Ok(())
 }
 
+/// UNPACK_EX: `a, *rest, b = seq`. The operand packs the number of targets
+/// before the star in its low byte and the number after it in the next, and the
+/// star target collects everything in between into a fresh list.
+///
+/// The star slice is `seq[before : len - after]`, so its length is only known at
+/// runtime -- which is the whole difference from `UNPACK_SEQUENCE`, where every
+/// index is a constant. A sequence too short to fill the fixed targets leaves
+/// the star list empty and the fixed ones reading past the end, the same way an
+/// out-of-range index does today (CPython raises ValueError).
+pub(crate) fn emit_unpack_ex<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+) -> Result<(), String> {
+    let arg = instruction
+        .arg
+        .and_then(|value| u64::try_from(value).ok())
+        .ok_or_else(|| error_at(instruction, "UNPACK_EX missing element counts"))?;
+    let before = arg & 0xFF;
+    let after = (arg >> 8) & 0xFF;
+    if !state.uses_list {
+        return Err(error_at(instruction, "UNPACK_EX requires list support"));
+    }
+    let sequence = pop_value(state, unit)?;
+    let length = emit_list_length(state, unit, sequence)?;
+
+    let star_id = allocate_list(state, unit)?;
+    let star = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(star_id, state.f64_type, "unpack_star_id_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_LIST),
+    };
+    // `len - before - after`, floored at zero so a short sequence cannot turn
+    // into a huge unsigned loop count.
+    let fixed = state.i32_type.const_int(before + after, false);
+    let raw_count = state
+        .builder
+        .build_int_sub(length, fixed, "unpack_star_raw_count")
+        .map_err(builder_error)?;
+    let has_extra = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SGT,
+            raw_count,
+            state.i32_type.const_zero(),
+            "unpack_star_has_extra",
+        )
+        .map_err(builder_error)?;
+    let count = state
+        .builder
+        .build_select(
+            has_extra,
+            raw_count,
+            state.i32_type.const_zero(),
+            "unpack_star_count",
+        )
+        .map_err(builder_error)?
+        .into_int_value();
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "unpack_star_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    {
+        let unit = &*unit;
+        emit_counted_loop(state, "unpack_star", index_ptr, count, |state| {
+            let index = state
+                .builder
+                .build_load(state.i32_type, index_ptr, "unpack_star_index")
+                .map_err(builder_error)?
+                .into_int_value();
+            let source = state
+                .builder
+                .build_int_add(
+                    index,
+                    state.i32_type.const_int(before, false),
+                    "unpack_star_source",
+                )
+                .map_err(builder_error)?;
+            let item = emit_list_load_index(state, unit, sequence, source)?;
+            emit_list_append_value(state, unit, star, item)
+        })?;
+    }
+
+    // Pushed right-to-left, so the leftmost target ends up on top and the
+    // stores that follow consume them in source order.
+    for offset in 1..=after {
+        let index = state
+            .builder
+            .build_int_sub(
+                length,
+                state.i32_type.const_int(offset, false),
+                "unpack_tail_index",
+            )
+            .map_err(builder_error)?;
+        let item = emit_list_load_index(state, unit, sequence, index)?;
+        push_value(state, unit, item)?;
+    }
+    push_value(state, unit, star)?;
+    for index in (0..before).rev() {
+        let item = emit_list_load_index(
+            state,
+            unit,
+            sequence,
+            state.i32_type.const_int(index, false),
+        )?;
+        push_value(state, unit, item)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn emit_list_count_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,

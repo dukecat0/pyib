@@ -13,9 +13,11 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
         }
         for instr in &unit.instructions {
             match instr.opname.as_str() {
-                "BUILD_LIST" | "LIST_EXTEND" | "BUILD_TUPLE" | "UNPACK_SEQUENCE" => {
-                    uses_list = true
-                }
+                // UNPACK_EX collects the starred targets into a fresh list, so
+                // it needs the tables even when the program builds no other
+                // sequence.
+                "BUILD_LIST" | "LIST_EXTEND" | "BUILD_TUPLE" | "UNPACK_SEQUENCE"
+                | "UNPACK_EX" => uses_list = true,
                 "BUILD_MAP" | "BUILD_CONST_KEY_MAP" => uses_dict = true,
                 "LOAD_CONST" if instr.argval.is_array() => uses_list = true,
                 "LOAD_NAME" | "LOAD_GLOBAL" => {

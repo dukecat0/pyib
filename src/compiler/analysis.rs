@@ -314,6 +314,22 @@ pub(crate) fn infer_unit_return_tag(
                     stack.push(None);
                 }
             }
+            // Targets after the star, then the star's list, then the ones
+            // before it -- the order `emit_unpack_ex` pushes them in.
+            "UNPACK_EX" => {
+                let arg = instruction
+                    .arg
+                    .and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or(0);
+                let _ = stack.pop();
+                for _ in 0..(arg >> 8) {
+                    stack.push(None);
+                }
+                stack.push(Some(TAG_LIST));
+                for _ in 0..(arg & 0xFF) {
+                    stack.push(None);
+                }
+            }
             "SWAP" => {
                 let depth = instruction
                     .arg
@@ -1452,11 +1468,21 @@ pub(crate) fn collect_unit_string_constants(
                 }
                 stack.push(None);
             }
-            "UNPACK_SEQUENCE" => {
-                let count = instruction
-                    .arg
-                    .and_then(|value| usize::try_from(value).ok())
-                    .unwrap_or(0);
+            "UNPACK_SEQUENCE" | "UNPACK_EX" => {
+                let count = match instruction.opname.as_str() {
+                    // Two packed counts, plus the star's list.
+                    "UNPACK_EX" => {
+                        let arg = instruction
+                            .arg
+                            .and_then(|value| usize::try_from(value).ok())
+                            .unwrap_or(0);
+                        (arg & 0xFF) + (arg >> 8) + 1
+                    }
+                    _ => instruction
+                        .arg
+                        .and_then(|value| usize::try_from(value).ok())
+                        .unwrap_or(0),
+                };
                 let _ = stack.pop();
                 for _ in 0..count {
                     stack.push(None);
@@ -1729,6 +1755,7 @@ pub(crate) fn is_supported_opcode(opname: &str) -> bool {
             | "BUILD_LIST"
             | "BUILD_TUPLE"
             | "UNPACK_SEQUENCE"
+            | "UNPACK_EX"
             | "SWAP"
             | "BUILD_MAP"
             | "BUILD_CONST_KEY_MAP"
