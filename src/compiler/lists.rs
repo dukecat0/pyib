@@ -265,7 +265,7 @@ pub(crate) fn emit_list_copy<'ctx>(
 pub(crate) fn emit_push_iter_item<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
-    iter_marker: RuntimeValue<'ctx>,
+    iter_marker: StackValueInfo<'ctx>,
     current: FloatValue<'ctx>,
 ) -> Result<(), String> {
     let item = emit_iter_item(state, unit, iter_marker, current)?;
@@ -273,12 +273,124 @@ pub(crate) fn emit_push_iter_item<'ctx>(
 }
 
 /// The element an iterator at position `current` produces, dispatched on the
-/// marker's tag at runtime.
+/// marker's tag -- at compile time when it is known, at runtime otherwise.
 ///
 /// Kept separate from the push because `SEND` cannot push here: its two edges
 /// leave different values on the stack and the compile-time shadow stacks only
 /// tolerate one push between them.
 pub(crate) fn emit_iter_item<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    iter_marker: StackValueInfo<'ctx>,
+    current: FloatValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    // A string yields one-character strings cut out of its buffer, and its
+    // payload is an id into the *string* table -- so it is dispatched before
+    // the sequence/dict dispatch below, which would read the same id out of the
+    // list or dict tables. A known tag settles it here; otherwise the check has
+    // to be a branch rather than a select, since taking the character means
+    // allocating one.
+    let known_tag = iter_marker
+        .known_tag
+        .or_else(|| iter_marker.runtime.tag.get_zero_extended_constant());
+    if known_tag == Some(TAG_STRING) {
+        let index = float_to_i32(state, current, "string_iter_index")?;
+        return emit_string_char_at(state, iter_marker.runtime, index);
+    }
+    if known_tag.is_none() {
+        return emit_maybe_string_iter_item(state, unit, iter_marker.runtime, current);
+    }
+    emit_sequence_iter_item(state, unit, iter_marker.runtime, current)
+}
+
+/// The element of an iterable whose tag is only known at runtime: a string if
+/// it turns out to be one, and whatever `emit_sequence_iter_item` makes of it
+/// otherwise.
+fn emit_maybe_string_iter_item<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    iter_marker: RuntimeValue<'ctx>,
+    current: FloatValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while yielding iterator item".to_owned())?;
+    let string_bb = state
+        .context
+        .append_basic_block(function, "iter_yield_string");
+    let other_bb = state
+        .context
+        .append_basic_block(function, "iter_yield_not_string");
+    let joined_bb = state
+        .context
+        .append_basic_block(function, "iter_yield_joined");
+    let value_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "iter_string_item_value")
+        .map_err(builder_error)?;
+    let tag_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "iter_string_item_tag")
+        .map_err(builder_error)?;
+    let is_string = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            iter_marker.tag,
+            tag_const(state, TAG_STRING),
+            "iter_marker_is_string",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_string, string_bb, other_bb)
+        .map_err(builder_error)?;
+
+    let store_and_join = |state: &mut CompilerState<'ctx>,
+                          item: RuntimeValue<'ctx>|
+     -> Result<(), String> {
+        state
+            .builder
+            .build_store(value_ptr, item.value)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(tag_ptr, item.tag)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(joined_bb)
+            .map_err(builder_error)?;
+        Ok(())
+    };
+
+    state.builder.position_at_end(string_bb);
+    let index = float_to_i32(state, current, "string_iter_index")?;
+    let character = emit_string_char_at(state, iter_marker, index)?;
+    store_and_join(state, character)?;
+
+    state.builder.position_at_end(other_bb);
+    let item = emit_sequence_iter_item(state, unit, iter_marker, current)?;
+    store_and_join(state, item)?;
+
+    state.builder.position_at_end(joined_bb);
+    let value = state
+        .builder
+        .build_load(state.f64_type, value_ptr, "iter_string_item_value_load")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_ptr, "iter_string_item_tag_load")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue { value, tag })
+}
+
+/// The element of a range, list, tuple, or dict at position `current`.
+fn emit_sequence_iter_item<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     iter_marker: RuntimeValue<'ctx>,

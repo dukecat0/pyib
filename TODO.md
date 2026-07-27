@@ -155,6 +155,54 @@ iteration, printing).
   bytes, so it is ASCII-only; `'a' in 'abc'` (substring membership) is still
   unimplemented; and comparing a string against a number does not raise
   `TypeError`, it just reports unequal / falls back to a payload compare.
+- [x] **Iterating a string.** *A silent wrong answer, not a missing feature:*
+  `for c in "ab"` compiled cleanly and printed nothing where CPython prints two
+  lines. `emit_get_iter` picks the iterator's end bound by dispatching on the
+  iterable's tag, and it knew only lists/tuples (their length), dicts (their key
+  count), and a fallback that treats the raw payload as a range's stop bound. A
+  string fell into the fallback, so the end bound became its *table id* read as
+  a float -- typically a small number, and 0 for the first string interned,
+  which is why the usual answer was an empty loop rather than a wrong-length
+  one. `emit_iter_item` had no string arm either, so even a correct bound would
+  have loaded the id out of the *list* table.
+
+  Both halves now handle `TAG_STRING`: the end bound is the string's length
+  (`emit_string_len`), and the item is a fresh one-character string cut from its
+  buffer (`emit_string_char_at`, next to `emit_substring` in
+  `src/compiler/string_methods.rs`). A compile-time tag settles it while
+  emitting -- `for c in "ab"` and a string in a local emit the string path
+  directly, with no dispatch -- and an unknown tag (a parameter, a value off a
+  container) checks at runtime.
+
+  That runtime check is a *branch* on both sides, not the `select` the list and
+  dict lengths use. The string tables are indexed by the payload, so an
+  unconditional length read would index them by whatever a non-string carries
+  there: `for i in range(1000000)` reaching the dynamic path would read a
+  million entries past the table. The item side has to branch anyway, since
+  producing the character allocates. Because the string tables always exist
+  (unlike the list/dict ones, which are dummy globals in a program that builds
+  neither), the string arm is emitted regardless of `uses_list`/`uses_dict` --
+  a program whose only iterable is a string was previously not even reaching
+  the dispatch.
+
+  `emit_iter_item` and `emit_push_iter_item` now take the `StackValueInfo`
+  rather than the bare `RuntimeValue`, which is what carries the compile-time
+  tag to them; `FOR_ITER` and `SEND` both already had it in hand.
+
+  Covered by `tests/string_iteration.py`: a literal, a local, an empty string
+  (both forms), the items used as strings (concatenation, `==`, `len`),
+  nesting, a parameter, a string built at runtime (`.upper()`), collection into
+  a list and a comprehension, one loop fed a string/list/dict/range in turn so
+  every dispatch arm runs, and `yield from` a string -- which inherited the bug
+  through `emit_get_iter` and is fixed with it, including the empty case.
+
+  Limits, both shared with the rest of the string machinery: indexing is by
+  byte while `emit_string_table_init` records lengths in *characters*, so a
+  non-ASCII string iterates by the wrong count and cuts multi-byte characters
+  apart; and each character is a fresh table entry, so iterating a long string
+  leaks one allocation per character (ids are never reused). `s[i]` and
+  `'a' in 'abc'` remain unimplemented -- iteration is the only way into a
+  string's characters today.
 - [x] **`None` as a distinct value (`TAG_NONE`).** `None` used to be the number
   `0.0` with `TAG_NUMBER`, so it printed as `0` and `None == 0` was true. It now
   has its own tag: it prints as `None` (top level and nested in containers),
@@ -645,9 +693,9 @@ iteration, printing).
   Inherited limits, both shared with `for` rather than new here: the
   sub-iterator must reach `SEND` with a compile-time tag (`yield from make(n)`,
   where `make` merely *returns* a generator, traps — as `for v in make(n)`
-  already did), and `yield from "ab"` yields nothing, because iterating a
-  string is not modelled at all. That last one is silent rather than loud and
-  wants fixing where `for` handles it.
+  already did), and `yield from "ab"` yielded nothing, because iterating a
+  string was not modelled at all. That second one was silent rather than loud,
+  and is now fixed where `for` handles it — see "Iterating a string" above.
 - [x] **Star-unpacking (`UNPACK_EX`).** `a, *rest, b = seq`. The operand packs
   the count of targets before the star in its low byte and the count after it in
   the next; the starred slice is `seq[before : len - after]`, whose length is a
