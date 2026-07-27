@@ -26,6 +26,11 @@ pub(crate) fn push_value<'ctx>(
         None
     };
     let known_tag = value.tag.get_zero_extended_constant();
+    let known_argparser_id = if known_tag == Some(TAG_ARGPARSER) {
+        value.value.get_constant().map(|(raw, _)| raw as usize)
+    } else {
+        None
+    };
     push_value_info(
         state,
         unit,
@@ -33,6 +38,7 @@ pub(crate) fn push_value<'ctx>(
             runtime: value,
             known_string_id,
             known_tag,
+            known_argparser_id,
         },
     )
 }
@@ -84,6 +90,7 @@ pub(crate) fn push_value_info<'ctx>(
         .map_err(builder_error)?;
     unit.known_string_stack.push(value_info.known_string_id);
     unit.known_tag_stack.push(value_info.known_tag);
+    unit.known_argparser_id_stack.push(value_info.known_argparser_id);
     unit.none_stack.push(false);
     unit.known_slice_stack.push(None);
     Ok(())
@@ -123,6 +130,7 @@ pub(crate) fn pop_value_info<'ctx>(
 ) -> Result<StackValueInfo<'ctx>, String> {
     let known_string_id = unit.known_string_stack.pop().flatten();
     let known_tag = unit.known_tag_stack.pop().flatten();
+    let known_argparser_id = unit.known_argparser_id_stack.pop().flatten();
     let _ = unit.none_stack.pop();
     let _ = unit.known_slice_stack.pop();
     let sp = state
@@ -175,5 +183,6 @@ pub(crate) fn pop_value_info<'ctx>(
         runtime: RuntimeValue { value, tag },
         known_string_id,
         known_tag,
+        known_argparser_id,
     })
 }

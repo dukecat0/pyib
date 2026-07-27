@@ -656,6 +656,27 @@ pub(crate) fn emit_call<'ctx>(
         Some(CallTarget::DictMethod(name)) => {
             emit_dict_method(state, unit, instruction, &name, args)
         }
+        Some(CallTarget::ArgparserMethod(name)) => {
+            let receiver_info = pop_value_info(state, unit)?;
+            let parser_id = receiver_info.known_argparser_id.ok_or_else(|| {
+                error_at(instruction, "argparser: cannot determine parser ID")
+            })?;
+            let value = match name.as_str() {
+                "add_argument" => {
+                    emit_argparser_add_argument(state, instruction, parser_id, &args)?
+                }
+                "parse_args" => {
+                    emit_argparser_parse_args(state, unit, instruction, parser_id, &args)?
+                }
+                _ => {
+                    return Err(error_at(
+                        instruction,
+                        format!("'ArgumentParser.{name}' is not supported"),
+                    ));
+                }
+            };
+            push_value(state, unit, value)
+        }
         Some(CallTarget::FileMethod(name)) => {
             let receiver = pop_value(state, unit)?;
             if !args.is_empty() {
@@ -729,7 +750,7 @@ pub(crate) fn emit_call<'ctx>(
                     // Absent means false, matching pathlib's defaults; present
                     // means whatever the value is truthy as, decided at
                     // runtime.
-                    let mut flag = |state: &mut CompilerState<'ctx>,
+                    let flag = |state: &mut CompilerState<'ctx>,
                                     key: &str|
                      -> Result<IntValue<'ctx>, String> {
                         match names.iter().position(|name| name == key) {
@@ -829,6 +850,7 @@ pub(crate) fn emit_call<'ctx>(
                         runtime: generator,
                         known_string_id: None,
                         known_tag: Some(TAG_GENERATOR),
+                        known_argparser_id: None,
                     },
                 );
             }
@@ -871,6 +893,7 @@ pub(crate) fn emit_call<'ctx>(
                     runtime: RuntimeValue { value, tag },
                     known_string_id: None,
                     known_tag,
+                    known_argparser_id: None,
                 },
             )?;
             // The callee may have propagated an exception; redirect if so.
@@ -2017,6 +2040,11 @@ pub(crate) fn emit_load_attr<'ctx>(
             let receiver = pop_value(state, unit)?;
             push_call_target(unit, CallTarget::DictMethod(name.to_owned()));
             return push_value(state, unit, receiver);
+        }
+        Some(TAG_ARGPARSER) => {
+            let receiver_info = pop_value_info(state, unit)?;
+            push_call_target(unit, CallTarget::ArgparserMethod(name.to_owned()));
+            return push_value_info(state, unit, receiver_info);
         }
         Some(TAG_LIST) | Some(TAG_TUPLE) if is_list_method(&name) => {
             let receiver = pop_value(state, unit)?;

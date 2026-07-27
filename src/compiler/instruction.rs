@@ -222,6 +222,7 @@ pub(crate) fn emit_instruction<'ctx>(
                     },
                     known_string_id: None,
                     known_tag: Some(TAG_TUPLE),
+                    known_argparser_id: None,
                 },
             )
         }
@@ -469,6 +470,7 @@ pub(crate) fn emit_build_slice<'ctx>(
                 runtime: fake,
                 known_string_id: None,
                 known_tag: Some(TAG_NUMBER),
+                known_argparser_id: None,
             },
             true,
         )

@@ -187,6 +187,7 @@ pub(crate) fn emit_instantiate<'ctx>(
                 runtime: object,
                 known_string_id: None,
                 known_tag: Some(TAG_OBJECT),
+                known_argparser_id: None,
             }];
             call_args.extend_from_slice(args);
             let qualname = qualname.clone();
@@ -211,6 +212,7 @@ pub(crate) fn emit_instantiate<'ctx>(
             runtime: object,
             known_string_id: None,
             known_tag: Some(TAG_OBJECT),
+            known_argparser_id: None,
         },
     )
 }
@@ -368,6 +370,7 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
             },
             known_string_id: None,
             known_tag: Some(TAG_OBJECT),
+            known_argparser_id: None,
         },
     )
 }
@@ -435,6 +438,7 @@ pub(crate) fn emit_property_load<'ctx>(
         runtime: receiver,
         known_string_id: None,
         known_tag: Some(TAG_OBJECT),
+        known_argparser_id: None,
     }];
 
     if candidates.len() == 1 {
@@ -787,6 +791,7 @@ pub(crate) fn emit_method_call<'ctx>(
         runtime: receiver,
         known_string_id: None,
         known_tag: Some(TAG_OBJECT),
+        known_argparser_id: None,
     }];
     call_args.extend_from_slice(args);
 
@@ -810,6 +815,7 @@ pub(crate) fn emit_method_call<'ctx>(
                 runtime: result,
                 known_string_id: None,
                 known_tag,
+                known_argparser_id: None,
             },
         );
     }
@@ -900,6 +906,7 @@ pub(crate) fn emit_method_call<'ctx>(
             runtime: RuntimeValue { value, tag },
             known_string_id: None,
             known_tag,
+            known_argparser_id: None,
         },
     )
 }

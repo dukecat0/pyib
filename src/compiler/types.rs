@@ -40,6 +40,20 @@ pub(crate) const TAG_FILE: u64 = 14;
 /// resume, and the heap frame holding its locals, operand stack, and loop
 /// iterators.
 pub(crate) const TAG_GENERATOR: u64 = 15;
+/// `argparse.ArgumentParser`. The payload is an integer id indexing a
+/// compile-time registry of argument definitions. The tag lets method calls
+/// (`add_argument`, `parse_args`) dispatch to the argparse emitters rather
+/// than falling through to a generic error.
+pub(crate) const TAG_ARGPARSER: u64 = 16;
+/// A compile-time description of one argument registered via
+/// `parser.add_argument(...)`. The name is interned; the flag byte is `b'f'`
+/// for flags (names starting with `-`) and `b'p'` for positional arguments.
+#[derive(Clone, Debug)]
+pub(crate) struct ArgparserDef {
+    pub(crate) name_id: usize,
+    pub(crate) kind: u8,
+}
+
 /// Frame slots reserved per `FOR_ITER` in a generator body, for the iterator's
 /// current/end/step. A loop spanning a `yield` has to find its place again on
 /// resume, so these cannot be allocas either.
@@ -346,6 +360,14 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) exc_parents_ptr: PointerValue<'ctx>,
     /// Every modelled exception class, indexed by code. See `ExceptionClasses`.
     pub(crate) exc_classes: ExceptionClasses,
+    /// Whether the program uses `argparse.ArgumentParser`, so `LOAD_ATTR` on
+    /// an unknown tag has to consider `add_argument` / `parse_args`.
+    pub(crate) uses_argparse: bool,
+    /// Compile-time argument definitions per parser id, accumulated by
+    /// `add_argument` calls and consumed by `parse_args`.
+    pub(crate) argparse_defs: Vec<Vec<ArgparserDef>>,
+    /// Next parser id to assign when `ArgumentParser(...)` is compiled.
+    pub(crate) next_argparse_id: usize,
 }
 
 pub(crate) enum LocalRepr<'ctx> {
@@ -383,6 +405,7 @@ pub(crate) struct UnitState<'ctx> {
     pub(crate) object_table_capacity_ptr: PointerValue<'ctx>,
     pub(crate) known_string_locals: HashMap<String, usize>,
     pub(crate) known_tag_locals: HashMap<String, u64>,
+    pub(crate) known_argparser_id_locals: HashMap<String, Option<usize>>,
     pub(crate) call_targets: Vec<CallTarget>,
     /// The module this unit belongs to. Bare names in the bytecode resolve
     /// against it, since every symbol is keyed `module:name`.
@@ -410,6 +433,7 @@ pub(crate) struct UnitState<'ctx> {
     pub(crate) iterators: HashMap<usize, IteratorSlots<'ctx>>,
     pub(crate) known_string_stack: Vec<Option<usize>>,
     pub(crate) known_tag_stack: Vec<Option<u64>>,
+    pub(crate) known_argparser_id_stack: Vec<Option<usize>>,
     pub(crate) range_for_iters: HashSet<usize>,
     pub(crate) slice_slots: HashMap<u32, SliceSlots<'ctx>>,
     pub(crate) next_slice_id: u32,
@@ -549,6 +573,7 @@ pub(crate) struct StackValueInfo<'ctx> {
     pub(crate) runtime: RuntimeValue<'ctx>,
     pub(crate) known_string_id: Option<usize>,
     pub(crate) known_tag: Option<u64>,
+    pub(crate) known_argparser_id: Option<usize>,
 }
 
 #[derive(Copy, Clone)]
@@ -637,4 +662,6 @@ pub(crate) enum CallTarget {
     Builtin(String),
     DictMethod(String),
     UserFunction(String),
+    /// A method on an `argparse.ArgumentParser` object.
+    ArgparserMethod(String),
 }

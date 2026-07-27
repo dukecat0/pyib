@@ -50,6 +50,7 @@ pub(crate) enum AbstractCallTarget {
     ListMethod(String),
     StringMethod(String),
     UserFunction(String),
+    ArgparserMethod(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -525,6 +526,15 @@ pub(crate) fn transfer_instruction(
                 // min/max return an element of the sequence, which may be a
                 // string; unboxing the result as a number would drop its tag.
                 Some(AbstractCallTarget::Min) | Some(AbstractCallTarget::Max) => AbstractType::Top,
+                Some(AbstractCallTarget::ArgparserMethod(name)) => {
+                    if !state.stack.is_empty() {
+                        pop_stack(state);
+                    }
+                    match name.as_str() {
+                        "parse_args" => AbstractType::List,
+                        _ => AbstractType::Top,
+                    }
+                }
                 None => AbstractType::Top,
             };
             state.stack.push(result);
@@ -875,6 +885,7 @@ pub(crate) fn emit_load_local<'ctx>(
                     },
                     known_string_id: None,
                     known_tag: Some(TAG_NUMBER),
+                    known_argparser_id: None,
                 },
             )
         }
@@ -894,6 +905,11 @@ pub(crate) fn emit_load_local<'ctx>(
                 .get(name)
                 .copied()
                 .or_else(|| loaded_tag.get_zero_extended_constant());
+            let known_argparser_id = if known_tag == Some(TAG_ARGPARSER) {
+                unit.known_argparser_id_locals.get(name).copied().flatten()
+            } else {
+                None
+            };
             push_value_info(
                 state,
                 unit,
@@ -904,6 +920,7 @@ pub(crate) fn emit_load_local<'ctx>(
                     },
                     known_string_id: None,
                     known_tag,
+                    known_argparser_id,
                 },
             )
         }
@@ -960,8 +977,19 @@ pub(crate) fn emit_store_local<'ctx>(
                 .or_else(|| value_info.runtime.tag.get_zero_extended_constant())
             {
                 unit.known_tag_locals.insert(name.to_owned(), tag_value);
+                if tag_value == TAG_ARGPARSER {
+                    unit.known_argparser_id_locals.insert(
+                        name.to_owned(),
+                        value_info
+                            .known_argparser_id
+                            .or_else(|| value_info.runtime.value.get_constant().map(|(raw, _)| raw as usize)),
+                    );
+                } else {
+                    unit.known_argparser_id_locals.remove(name);
+                }
             } else {
                 unit.known_tag_locals.remove(name);
+                unit.known_argparser_id_locals.remove(name);
             }
         }
     }

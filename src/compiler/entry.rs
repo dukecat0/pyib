@@ -738,6 +738,9 @@ fn compile_units_inner(
         exc_matches_fn,
         exc_parents_ptr,
         exc_classes,
+        uses_argparse: false,
+        argparse_defs: Vec::new(),
+        next_argparse_id: 0,
     };
 
     emit_print_value_function(&mut state)?;
@@ -1232,6 +1235,7 @@ pub(crate) fn emit_code_unit<'ctx>(
             module: unit.module.clone(),
             known_string_locals: HashMap::new(),
             known_tag_locals: HashMap::new(),
+            known_argparser_id_locals: HashMap::new(),
             call_targets: Vec::new(),
             pending_kw_names: None,
             blocks: Vec::new(),
@@ -1240,6 +1244,7 @@ pub(crate) fn emit_code_unit<'ctx>(
             iterators: HashMap::new(),
             known_string_stack: Vec::new(),
             known_tag_stack: Vec::new(),
+            known_argparser_id_stack: Vec::new(),
             range_for_iters: spec.range_for_iters.clone(),
             slice_slots: HashMap::new(),
             next_slice_id: 0,
@@ -1344,6 +1349,7 @@ pub(crate) fn emit_code_unit<'ctx>(
         module: unit.module.clone(),
         known_string_locals: HashMap::new(),
         known_tag_locals: HashMap::new(),
+        known_argparser_id_locals: HashMap::new(),
         call_targets: Vec::new(),
         pending_kw_names: None,
         blocks: llvm_blocks,
@@ -1352,6 +1358,7 @@ pub(crate) fn emit_code_unit<'ctx>(
         iterators: HashMap::new(),
         known_string_stack: Vec::new(),
         known_tag_stack: Vec::new(),
+        known_argparser_id_stack: Vec::new(),
         range_for_iters: spec.range_for_iters,
         slice_slots: HashMap::new(),
         next_slice_id: 0,
@@ -1401,6 +1408,7 @@ pub(crate) fn emit_code_unit<'ctx>(
             if jump_targets.contains(&offset) {
                 unit_state.known_string_locals.clear();
                 unit_state.known_tag_locals = stable_tag_locals.clone();
+                unit_state.known_argparser_id_locals.clear();
             }
         }
 

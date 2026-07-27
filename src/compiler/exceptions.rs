@@ -960,6 +960,7 @@ pub(crate) fn emit_missing_key_check<'ctx>(
             runtime: key,
             known_tag: key.tag.get_zero_extended_constant(),
             known_string_id: None,
+            known_argparser_id: None,
         }],
     )?;
     let instance_id = float_to_i32(state, instance.value, "key_error_instance")?;

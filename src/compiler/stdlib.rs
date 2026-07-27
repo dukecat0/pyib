@@ -368,6 +368,15 @@ fn build_registry() -> Vec<StdlibModule> {
         // purely for annotations. Baking in `False` is what makes that block
         // dead rather than a fabrication.
         module("typing", vec![boolean("TYPE_CHECKING", false)]),
+        module(
+            "argparse",
+            vec![function(
+                "ArgumentParser",
+                Arity::Between(0, 2),
+                TAG_ARGPARSER,
+                call_argparse_argument_parser,
+            )],
+        ),
     ]
 }
 
@@ -452,6 +461,15 @@ fn call_pathlib_path<'ctx>(
     args: &[StackValueInfo<'ctx>],
 ) -> Result<RuntimeValue<'ctx>, String> {
     emit_pathlib_new(state, unit, instruction, args)
+}
+
+fn call_argparse_argument_parser<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_argparser_create(state, unit, instruction, args)
 }
 
 // ---------------------------------------------------------------------------

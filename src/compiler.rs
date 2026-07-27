@@ -23,6 +23,7 @@ use std::path::Path;
 // the change is that a fragment cannot hold a `cfg(test)` module, so the pure
 // analysis passes had nowhere to put unit tests.
 mod analysis;
+mod argparse_builtins;
 mod calls;
 mod dicts;
 mod entry;
@@ -57,6 +58,7 @@ use entry::*;
 pub use types::CodeUnit;
 
 use analysis::*;
+use argparse_builtins::*;
 use calls::*;
 use dicts::*;
 use env_builtins::*;

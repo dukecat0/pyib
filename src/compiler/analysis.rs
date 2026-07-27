@@ -512,6 +512,13 @@ pub(crate) fn infer_unit_return_tag(
                             _ => Some(TAG_STRING),
                         }
                     }
+                    Some(CallTarget::ArgparserMethod(name)) => {
+                        let _ = stack.pop();
+                        match name.as_str() {
+                            "parse_args" => Some(TAG_TUPLE),
+                            _ => Some(TAG_NONE),
+                        }
+                    }
                     None => None,
                 };
 

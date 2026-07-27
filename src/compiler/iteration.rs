@@ -255,6 +255,7 @@ pub(crate) fn emit_get_iter<'ctx>(
             } else {
                 iterable.known_tag
             },
+            known_argparser_id: None,
         },
     )
 }
@@ -516,6 +517,7 @@ pub(crate) fn emit_for_iter<'ctx>(
                 },
                 known_string_id: None,
                 known_tag: Some(TAG_NUMBER),
+                known_argparser_id: None,
             },
         )?;
     } else {
@@ -693,6 +695,7 @@ pub(crate) fn emit_end_send<'ctx>(
             runtime: result.runtime,
             known_string_id: None,
             known_tag: None,
+            known_argparser_id: None,
         },
     )
 }

@@ -1016,6 +1016,7 @@ pub(crate) fn emit_path_abspath<'ctx>(
         runtime: joined,
         known_string_id: None,
         known_tag: Some(TAG_STRING),
+        known_argparser_id: None,
     }];
     emit_path_normpath(state, unit, &joined_arg)
 }
