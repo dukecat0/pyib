@@ -114,7 +114,7 @@ pub(crate) fn emit_binary_op<'ctx>(
     let lhs = pop_value_info(state, unit)?;
 
     if state.uses_exceptions && is_division_symbol(symbol) {
-        emit_zero_division_check(state, rhs.runtime.value)?;
+        emit_zero_division_check(state, unit, rhs.runtime.value, symbol)?;
     }
 
     let both_numbers = lhs.known_tag == Some(TAG_NUMBER) && rhs.known_tag == Some(TAG_NUMBER);

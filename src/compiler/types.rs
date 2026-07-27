@@ -315,8 +315,35 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) next_object_id_ptr: PointerValue<'ctx>,
     pub(crate) object_table_capacity_ptr: PointerValue<'ctx>,
     pub(crate) uses_exceptions: bool,
+    /// Class code of the exception in flight, or 0 when none is.
     pub(crate) exc_type_ptr: PointerValue<'ctx>,
+    /// Instance id of the exception in flight. Read by the landing pad, which
+    /// is what puts the *instance* (with its message and args) on the stack
+    /// rather than a bare type code.
+    pub(crate) exc_value_ptr: PointerValue<'ctx>,
+    /// Class code of the exception currently being handled, for bare `raise`.
     pub(crate) exc_current_ptr: PointerValue<'ctx>,
+    /// Instance id to go with `exc_current_ptr`.
+    pub(crate) exc_current_value_ptr: PointerValue<'ctx>,
+    /// Exception instances, in the same id-table shape lists and dicts use:
+    /// class code, message string id, args tuple id, and `__cause__` instance
+    /// id (`EXC_NO_CAUSE` when there is none).
+    pub(crate) exc_codes_ptr: PointerValue<'ctx>,
+    pub(crate) exc_messages_ptr: PointerValue<'ctx>,
+    pub(crate) exc_args_ptr: PointerValue<'ctx>,
+    pub(crate) exc_causes_ptr: PointerValue<'ctx>,
+    pub(crate) next_exc_id_ptr: PointerValue<'ctx>,
+    pub(crate) exc_table_capacity_ptr: PointerValue<'ctx>,
+    /// `(code, message, args) -> id`: allocate an exception instance.
+    pub(crate) new_exception_fn: FunctionValue<'ctx>,
+    /// `(exc_code, cls_code) -> i1`: does a handler for `cls_code` catch it?
+    /// Walks `exc_parents_ptr`, so it covers user-defined subclasses too.
+    pub(crate) exc_matches_fn: FunctionValue<'ctx>,
+    /// Constant `[i32]` of each exception class's parent code, indexed by code
+    /// (0 = no parent). Custom classes are appended after the builtins.
+    pub(crate) exc_parents_ptr: PointerValue<'ctx>,
+    /// Every modelled exception class, indexed by code. See `ExceptionClasses`.
+    pub(crate) exc_classes: ExceptionClasses,
 }
 
 pub(crate) enum LocalRepr<'ctx> {
@@ -594,6 +621,13 @@ pub(crate) enum CallTarget {
     Value,
     /// The `LOAD_BUILD_CLASS` call itself, which is discarded.
     BuildClass,
+    /// `assert cond, msg`. `LOAD_ASSERTION_ERROR` leaves the class with no
+    /// `PUSH_NULL`, and CPython passes the message in the self slot -- so the
+    /// CALL that follows has an argument count of 0 and the message still on
+    /// the stack. Only this marker distinguishes that shape from a call whose
+    /// callee is the message itself. A message-less `assert` raises straight
+    /// from the class, and `emit_raise_varargs` drops the unused marker.
+    AssertionError,
     /// An imported module named in `mymod.thing`; the following `LOAD_ATTR`
     /// resolves the qualified symbol.
     ModuleRef(String),

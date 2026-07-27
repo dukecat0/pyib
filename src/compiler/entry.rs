@@ -175,11 +175,16 @@ fn compile_units_inner(
                 && instr.argrepr.rsplit(' ').next().unwrap_or("").trim() == "Path"
         })
     });
-    let (uses_list, mut uses_dict) = scan_list_dict_usage(units);
+    let (mut uses_list, mut uses_dict) = scan_list_dict_usage(units);
     // Instance attributes are stored in a dict, so any class forces the dict
     // tables on even if the program never writes a dict literal.
     if !classes.is_empty() {
         uses_dict = true;
+    }
+    // Every exception carries an args tuple, which lives in the list tables --
+    // so a program that only raises still needs them.
+    if uses_exceptions(units) {
+        uses_list = true;
     }
 
     let context = Context::create();
@@ -326,7 +331,45 @@ fn compile_units_inner(
 
     let uses_exceptions = uses_exceptions(units);
     let exc_type_ptr = internal_global!(&module, i32_type, "pyib_exc_type");
+    let exc_value_ptr = internal_global!(&module, i32_type, "pyib_exc_value");
     let exc_current_ptr = internal_global!(&module, i32_type, "pyib_exc_current");
+    let exc_current_value_ptr = internal_global!(&module, i32_type, "pyib_exc_current_value");
+    // Exception instances, in the id-table shape lists and dicts use: four
+    // parallel columns grown together, starting empty.
+    let exc_codes_ptr = internal_global!(&module, ptr_type, "pyib_exc_codes");
+    let exc_messages_ptr = internal_global!(&module, ptr_type, "pyib_exc_messages");
+    let exc_args_ptr = internal_global!(&module, ptr_type, "pyib_exc_args");
+    let exc_causes_ptr = internal_global!(&module, ptr_type, "pyib_exc_causes");
+    let next_exc_id_ptr = internal_global!(&module, i32_type, "pyib_next_exc_id");
+    let exc_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_exc_table_capacity");
+    let new_exception_fn = module.add_function(
+        "pyib_new_exception",
+        i32_type.fn_type(&[i32_type.into(), i32_type.into(), i32_type.into()], false),
+        None,
+    );
+    new_exception_fn.set_linkage(Linkage::Internal);
+    let exc_matches_fn = module.add_function(
+        "pyib_exc_matches",
+        context
+            .bool_type()
+            .fn_type(&[i32_type.into(), i32_type.into()], false),
+        None,
+    );
+    exc_matches_fn.set_linkage(Linkage::Internal);
+    // The class hierarchy is fixed at compile time, so the parent chain
+    // `pyib_exc_matches` walks is a constant.
+    let exc_classes = collect_exception_classes(&classes)?;
+    let parents_type = i32_type.array_type(exc_classes.len() as u32);
+    let parents_global = module.add_global(parents_type, None, "pyib_exc_parents");
+    parents_global.set_linkage(Linkage::Internal);
+    parents_global.set_constant(true);
+    let parent_values: Vec<_> = exc_classes
+        .parents
+        .iter()
+        .map(|parent| i32_type.const_int(*parent, false))
+        .collect();
+    parents_global.set_initializer(&i32_type.const_array(&parent_values));
+    let exc_parents_ptr = parents_global.as_pointer_value();
 
     let snprintf_fn = module.add_function(
         "snprintf",
@@ -453,6 +496,11 @@ fn compile_units_inner(
     // Builtin constants are ordinary interned strings; the table is frozen once
     // unit compilation starts, so they have to be reserved here.
     for text in builtin_constant_texts() {
+        intern_string(&mut string_ids, &mut string_values, text);
+    }
+    // Messages for the exceptions pyib raises itself, plus the empty string an
+    // argument-less exception carries and the quote KeyError renders with.
+    for text in exception_message_texts() {
         intern_string(&mut string_ids, &mut string_values, text);
     }
     let num_string_constants = string_values.len();
@@ -658,11 +706,25 @@ fn compile_units_inner(
         object_table_capacity_ptr,
         uses_exceptions,
         exc_type_ptr,
+        exc_value_ptr,
         exc_current_ptr,
+        exc_current_value_ptr,
+        exc_codes_ptr,
+        exc_messages_ptr,
+        exc_args_ptr,
+        exc_causes_ptr,
+        next_exc_id_ptr,
+        exc_table_capacity_ptr,
+        new_exception_fn,
+        exc_matches_fn,
+        exc_parents_ptr,
+        exc_classes,
     };
 
     emit_print_value_function(&mut state)?;
     emit_deep_equal_function(&mut state)?;
+    emit_new_exception_function(&mut state)?;
+    emit_exc_matches_function(&mut state)?;
     emit_string_eq_function(&mut state)?;
     emit_string_cmp_function(&mut state)?;
 

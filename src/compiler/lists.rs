@@ -497,6 +497,7 @@ pub(crate) fn emit_list_append_value<'ctx>(
 pub(crate) fn emit_list_pop_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
     list: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     let id = float_to_i32(state, list.value, "pop_list_id")?;
@@ -506,6 +507,15 @@ pub(crate) fn emit_list_pop_value<'ctx>(
         .build_load(state.i32_type, len_ptr, "list_len")
         .map_err(builder_error)?
         .into_int_value();
+    // `[].pop()` would otherwise read index -1 and leave a negative length.
+    emit_index_bounds_check(
+        state,
+        unit,
+        instruction,
+        state.i32_type.const_zero(),
+        len,
+        "pop from empty list",
+    )?;
     let index = state
         .builder
         .build_int_sub(len, state.i32_type.const_int(1, false), "pop_index")
@@ -607,6 +617,7 @@ pub(crate) fn emit_list_insert<'ctx>(
 pub(crate) fn emit_list_remove<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
     list: RuntimeValue<'ctx>,
     needle: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
@@ -709,15 +720,27 @@ pub(crate) fn emit_list_remove<'ctx>(
         .build_conditional_branch(not_found, not_found_bb, shift_bb)
         .map_err(builder_error)?;
     state.builder.position_at_end(not_found_bb);
-    state
-        .builder
-        .build_call(
-            state.exit_fn,
-            &[state.i32_type.const_int(1, false).into()],
-            "remove_not_found_exit",
-        )
-        .map_err(builder_error)?;
-    state.builder.build_unreachable().map_err(builder_error)?;
+    if state.uses_exceptions {
+        emit_raise_builtin(
+            state,
+            unit,
+            instruction,
+            EXC_CODE_VALUE,
+            "list.remove(x): x not in list",
+        )?;
+    } else {
+        // Without exception constructs there is nothing to catch it, so the
+        // program still stops here -- silently, as it did before.
+        state
+            .builder
+            .build_call(
+                state.exit_fn,
+                &[state.i32_type.const_int(1, false).into()],
+                "remove_not_found_exit",
+            )
+            .map_err(builder_error)?;
+        state.builder.build_unreachable().map_err(builder_error)?;
+    }
     state.builder.position_at_end(shift_bb);
     let found_pos = state
         .builder
@@ -1277,12 +1300,17 @@ pub(crate) fn emit_list_length<'ctx>(
 /// Uses a signed float->int conversion so negatives survive, then adds the
 /// list length when the index is below zero. Non-negative indices are returned
 /// unchanged, matching the previous `float_to_i32` behaviour.
+/// Convert a subscript to a concrete offset, and -- when `bounds` names the
+/// instruction and the message to use -- raise IndexError if it lands outside
+/// the sequence. Callers that have already clamped the index (slices) pass
+/// `None`.
 pub(crate) fn emit_normalize_list_index<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
     index_val: FloatValue<'ctx>,
     name: &str,
+    bounds: Option<(&PyInstruction, &str)>,
 ) -> Result<IntValue<'ctx>, String> {
     let raw = state
         .builder
@@ -1302,11 +1330,15 @@ pub(crate) fn emit_normalize_list_index<'ctx>(
         .builder
         .build_int_add(raw, len, &format!("{name}_plus_len"))
         .map_err(builder_error)?;
-    Ok(state
+    let index = state
         .builder
         .build_select(is_negative, adjusted, raw, name)
         .map_err(builder_error)?
-        .into_int_value())
+        .into_int_value();
+    if let Some((instruction, message)) = bounds {
+        emit_index_bounds_check(state, unit, instruction, index, len, message)?;
+    }
+    Ok(index)
 }
 
 pub(crate) fn emit_list_load_index<'ctx>(

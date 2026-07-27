@@ -156,15 +156,22 @@ pub(crate) fn emit_dict_length<'ctx>(
         .into_int_value())
 }
 
+/// `d[k]`. When `missing` names the instruction, a key that is not there raises
+/// KeyError instead of reading whatever the not-found sentinel indexes; the
+/// `.get()` path passes `None` because a miss is its normal outcome.
 pub(crate) fn emit_dict_load_key<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     dict: RuntimeValue<'ctx>,
     key: RuntimeValue<'ctx>,
+    missing: Option<&PyInstruction>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     let id = float_to_i32(state, dict.value, "dict_load_id")?;
     let len = emit_dict_length(state, unit, dict)?;
     let index = emit_dict_find_index(state, unit, id, len, key)?;
+    if let Some(instruction) = missing {
+        emit_missing_key_check(state, unit, instruction, index, key)?;
+    }
     let value_ptr = emit_dict_value_ptr(state, unit, id, index)?;
     let tag_ptr = emit_dict_value_tag_ptr(state, unit, id, index)?;
     let value = state

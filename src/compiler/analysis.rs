@@ -450,6 +450,8 @@ pub(crate) fn infer_unit_return_tag(
                     // can reach the next instruction.
                     Some(CallTarget::Value) => Some(TAG_OBJECT),
                     Some(CallTarget::ContextExit) => Some(TAG_BOOL),
+                    // `assert cond, msg` builds the AssertionError instance.
+                    Some(CallTarget::AssertionError) => Some(TAG_EXCEPTION),
                     Some(CallTarget::FileMethod(name)) => match name.as_str() {
                         "read" => Some(TAG_STRING),
                         _ => Some(TAG_NONE),

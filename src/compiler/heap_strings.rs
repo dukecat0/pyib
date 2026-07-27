@@ -477,6 +477,21 @@ pub(crate) fn emit_to_string<'ctx>(
             value: state.f64_type.const_float(state.none_string_id as f64),
             tag: tag_const(state, TAG_STRING),
         }),
+        // An exception renders as its message, which was built when the
+        // instance was. Several constructor arguments render as the args tuple
+        // in CPython, which needs a list to format: those keep an empty
+        // message here, and only `print(e)` shows them.
+        Some(TAG_EXCEPTION) => {
+            let id = float_to_i32(state, value.runtime.value, "str_exc_id")?;
+            let message = emit_exc_field(state, state.exc_messages_ptr, id, "str_exc_message")?;
+            Ok(RuntimeValue {
+                value: state
+                    .builder
+                    .build_unsigned_int_to_float(message, state.f64_type, "str_exc_message_f64")
+                    .map_err(builder_error)?,
+                tag: tag_const(state, TAG_STRING),
+            })
+        }
         Some(other) => Err(format!(
             "str() of a value with tag {other} is not supported"
         )),
@@ -560,9 +575,47 @@ pub(crate) fn emit_to_string_runtime<'ctx>(
         .builder
         .build_int_compare(inkwell::IntPredicate::EQ, value.tag, tag_const(state, TAG_NONE), "str_tag_is_none")
         .map_err(builder_error)?;
+    let check_exception_bb = state
+        .context
+        .append_basic_block(function, "str_check_exception");
     state
         .builder
-        .build_conditional_branch(is_none, none_bb, number_bb)
+        .build_conditional_branch(is_none, none_bb, check_exception_bb)
+        .map_err(builder_error)?;
+
+    // An exception's text is the message it was built with, so `str(e)` on a
+    // value whose tag only shows up at runtime -- `e.__cause__`, or an
+    // exception read out of a container -- still renders.
+    state.builder.position_at_end(check_exception_bb);
+    let exception_bb = state.context.append_basic_block(function, "str_is_exception");
+    let is_exception = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            value.tag,
+            tag_const(state, TAG_EXCEPTION),
+            "str_tag_is_exception",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_exception, exception_bb, number_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(exception_bb);
+    let exc_id = float_to_i32(state, value.value, "str_exc_runtime_id")?;
+    let exc_message = emit_exc_field(state, state.exc_messages_ptr, exc_id, "str_exc_runtime_msg")?;
+    let exc_message_f64 = state
+        .builder
+        .build_unsigned_int_to_float(exc_message, state.f64_type, "str_exc_runtime_msg_f64")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(result_ptr, exc_message_f64)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
         .map_err(builder_error)?;
 
     state.builder.position_at_end(none_bb);

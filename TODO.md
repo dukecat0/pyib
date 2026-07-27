@@ -328,12 +328,10 @@ iteration, printing).
   (`ArithmeticError`/`LookupError`/`Exception`), `else`, `finally`, `raise`,
   bare re-raise, `assert`, and propagation across user-function calls. Covered by
   `tests/exceptions_basic.py`, `tests/exceptions_raise.py`, and
-  `tests/exceptions_control.py`. Limitations: exceptions carry no value/message
-  or traceback (only a type code); `ZeroDivisionError` is the only builtin
-  operation wired to raise, and only when the program uses exception constructs
-  (a bare `1 // 0` with no surrounding `try` anywhere still yields `inf`); an
-  uncaught exception writes a one-line `<TypeName>` to stderr and exits 1 rather
-  than a CPython traceback.
+  `tests/exceptions_control.py`. Limitations at the time: exceptions carried no
+  value/message or traceback (only a type code), and `ZeroDivisionError` was the
+  only builtin operation wired to raise. See the richer-exceptions item below
+  for what that turned into.
 - [x] **Classes (first cut).** Instances are `TAG_OBJECT`, a payload id indexing
   `pyib_object_class` (class id) and `pyib_object_attrs` (a dict id holding the
   attributes). Attributes reuse the dict machinery wholesale -- keys are
@@ -650,9 +648,52 @@ iteration, printing).
   already did), and `yield from "ab"` yields nothing, because iterating a
   string is not modelled at all. That last one is silent rather than loud and
   wants fixing where `for` handles it.
-- [ ] Longer-term: star-unpacking (`UNPACK_EX`), and richer
-  exceptions (messages/args, `raise ... from`, custom exception classes, more
-  builtin operations wired to raise: index-out-of-range, `KeyError`, etc.).
+- [x] **Star-unpacking (`UNPACK_EX`).** `a, *rest, b = seq`. The operand packs
+  the count of targets before the star in its low byte and the count after it in
+  the next; the starred slice is `seq[before : len - after]`, whose length is a
+  runtime value, so `emit_unpack_ex` fills the star list with a counted loop over
+  `max(0, len - before - after)` and then pushes the trailing targets, the list,
+  and the leading targets -- in that order, so the leftmost target lands on top.
+  Covered by `tests/unpack_star.py`. A sequence too short for the fixed targets
+  leaves the star empty and the fixed ones reading past the end; CPython raises
+  `ValueError` with a message counting both sides, which needs a runtime-built
+  string.
+- [x] **Richer exceptions.** An exception is now an *instance*, not a bare type
+  code: `pyib_new_exception(code, message, args)` allocates an id into four
+  parallel tables (class code, message string id, args tuple id, `__cause__`),
+  and `pyib_exc_value`/`pyib_exc_current_value` carry it alongside the codes the
+  control flow already used. What that buys:
+  * **Messages and args.** `raise ValueError("boom")` keeps the text: `print(e)`,
+    `str(e)`, and f-strings render it, `e.args` is a real tuple, and `repr()`
+    (what a container element gets) prints `ValueError('boom')`. The message is
+    rendered at *construction*, where the argument's tag is most likely known;
+    `str(e)` afterwards has only the id. Several arguments render as the args
+    tuple the way CPython does, except through `str()`/f-strings, which would
+    need list formatting and yield `""`.
+  * **`raise ... from`.** RAISE_VARARGS with two operands stores the cause on the
+    instance; `e.__cause__` reads it back, and `from None` leaves the sentinel a
+    plain `raise` starts with.
+  * **Custom exception classes.** `class ConfigError(Exception)` gets a code
+    appended after the builtins, and `pyib_exc_matches` walks a constant parent
+    table instead of the hardcoded `ArithmeticError`/`LookupError` special cases
+    -- so a user subclass is caught by a handler for any of its bases, at any
+    depth. A subclass that defines members is rejected rather than silently
+    reduced to a type code.
+  * **Builtin operations that raise.** Index out of range on a list or tuple
+    (load *and* store), a missing dict key (`KeyError('k')`, quoted the way
+    CPython's repr does), `pop` from an empty list, `remove` of a value that is
+    not there, and division/modulo by zero -- all with CPython's wording. Also
+    `assert cond, "msg"`, whose message CPython passes in the callable's self
+    slot, which took a `CallTarget` marker to read correctly.
+  * An uncaught exception now writes `ClassName: message` to stderr (CPython's
+    last traceback line) and exits 1.
+  Covered by `tests/exceptions_messages.py`, `tests/exceptions_custom.py`, and
+  `tests/exceptions_raising_ops.py`. Limits: the raising operations only raise in
+  a program that uses exception constructs *somewhere*, since a program with no
+  handlers emits no propagation checks and the flag would go unread (the same
+  rule division by zero already followed); `.args`/`__cause__` need a receiver
+  whose tag is known, so an exception read out of a container answers `str()` but
+  not `.args`; and there is still no traceback.
 
 ## Running a real library: `platformdirs`
 

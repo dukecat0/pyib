@@ -183,6 +183,11 @@ pub(crate) fn emit_print_dispatch<'ctx>(
     let dict_bb = state
         .uses_dict
         .then(|| state.context.append_basic_block(function, "print_dict"));
+    // Only reachable in a program that has exceptions at all, and its args
+    // tuple needs the list tables -- which `uses_exceptions` also turns on.
+    let exception_bb = state
+        .uses_exceptions
+        .then(|| state.context.append_basic_block(function, "print_exception"));
 
     let is_bool = state
         .builder
@@ -208,6 +213,7 @@ pub(crate) fn emit_print_dispatch<'ctx>(
         (TAG_LIST, list_bb, "list"),
         (TAG_TUPLE, tuple_bb, "tuple"),
         (TAG_DICT, dict_bb, "dict"),
+        (TAG_EXCEPTION, exception_bb, "exception"),
     ] {
         let Some(target) = target else { continue };
         let matches = state
@@ -397,6 +403,11 @@ pub(crate) fn emit_print_dispatch<'ctx>(
     if let Some(dict_bb) = dict_bb {
         state.builder.position_at_end(dict_bb);
         emit_print_dict_value(state, unit, value, after_bb)?;
+    }
+
+    if let Some(exception_bb) = exception_bb {
+        state.builder.position_at_end(exception_bb);
+        emit_print_exception_value(state, unit, function, value, repr, after_bb)?;
     }
 
     state.builder.position_at_end(number_bb);
@@ -700,6 +711,224 @@ pub(crate) fn emit_print_sequence_value<'ctx>(
         .builder
         .build_unconditional_branch(after_bb)
         .map_err(builder_error)?;
+    Ok(())
+}
+
+/// Print an exception instance. `str()` shows the message CPython would --
+/// nothing for no arguments, the single argument for one, and the args tuple
+/// for several -- while `repr()` (used for container elements) shows
+/// `ClassName(args...)`.
+pub(crate) fn emit_print_exception_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    function: FunctionValue<'ctx>,
+    value: RuntimeValue<'ctx>,
+    repr: IntValue<'ctx>,
+    after_bb: BasicBlock<'ctx>,
+) -> Result<(), String> {
+    let id = float_to_i32(state, value.value, "print_exc_id")?;
+    let code = emit_exc_field(state, state.exc_codes_ptr, id, "print_exc_code")?;
+    let message = emit_exc_field(state, state.exc_messages_ptr, id, "print_exc_message")?;
+    let args_id = emit_exc_field(state, state.exc_args_ptr, id, "print_exc_args")?;
+    let args = RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(args_id, state.f64_type, "print_exc_args_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_TUPLE),
+    };
+    let arg_count = emit_list_length(state, unit, args)?;
+
+    let repr_bb = state.context.append_basic_block(function, "print_exc_repr");
+    let str_bb = state.context.append_basic_block(function, "print_exc_str");
+    let use_repr = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            repr,
+            state.i32_type.const_zero(),
+            "print_exc_use_repr",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(use_repr, repr_bb, str_bb)
+        .map_err(builder_error)?;
+
+    // repr(): `ValueError('boom')`, `ValueError()`, `ValueError('a', 'b')`.
+    state.builder.position_at_end(repr_bb);
+    let args_bb = state.context.append_basic_block(function, "print_exc_repr_args");
+    emit_print_exception_name(state, function, code, args_bb)?;
+    state.builder.position_at_end(args_bb);
+    let open = state
+        .builder
+        .build_global_string_ptr("(", "exc_repr_open")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_call(
+            state.printf_fn,
+            &[open.as_pointer_value().into()],
+            "print_exc_open",
+        )
+        .map_err(builder_error)?;
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "print_exc_i")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    emit_counted_loop(state, "print_exc_args", index_ptr, arg_count, |state| {
+        let index = state
+            .builder
+            .build_load(state.i32_type, index_ptr, "print_exc_index")
+            .map_err(builder_error)?
+            .into_int_value();
+        let is_first = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                index,
+                state.i32_type.const_zero(),
+                "print_exc_is_first",
+            )
+            .map_err(builder_error)?;
+        let function = state
+            .builder
+            .get_insert_block()
+            .and_then(|block| block.get_parent())
+            .ok_or_else(|| "missing function while printing exception args".to_owned())?;
+        let comma_bb = state.context.append_basic_block(function, "print_exc_comma");
+        let item_bb = state.context.append_basic_block(function, "print_exc_item");
+        state
+            .builder
+            .build_conditional_branch(is_first, item_bb, comma_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(comma_bb);
+        let comma = state
+            .builder
+            .build_global_string_ptr(", ", "exc_repr_comma")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_call(
+                state.printf_fn,
+                &[comma.as_pointer_value().into()],
+                "print_exc_comma_call",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(item_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(item_bb);
+        let item = emit_list_load_index(state, unit, args, index)?;
+        emit_print_element_value(state, item)
+    })?;
+    let close = state
+        .builder
+        .build_global_string_ptr(")", "exc_repr_close")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_call(
+            state.printf_fn,
+            &[close.as_pointer_value().into()],
+            "print_exc_close",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    // str(): several arguments render as the args tuple, `(1, 2)`; otherwise
+    // the message rendered when the instance was built.
+    state.builder.position_at_end(str_bb);
+    let tuple_bb = state.context.append_basic_block(function, "print_exc_tuple");
+    let message_bb = state
+        .context
+        .append_basic_block(function, "print_exc_message");
+    let many_args = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::UGT,
+            arg_count,
+            state.i32_type.const_int(1, false),
+            "print_exc_many_args",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(many_args, tuple_bb, message_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(tuple_bb);
+    emit_print_sequence_value(state, unit, args, after_bb, true)?;
+
+    state.builder.position_at_end(message_bb);
+    let message_f64 = state
+        .builder
+        .build_unsigned_int_to_float(message, state.f64_type, "print_exc_message_f64")
+        .map_err(builder_error)?;
+    emit_print_string_value(
+        state,
+        function,
+        message_f64,
+        state.i32_type.const_zero(),
+        after_bb,
+    )
+}
+
+/// Print the class name for an exception code. The names are compile-time
+/// constants, so this is a switch over the code with one global per class.
+fn emit_print_exception_name<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    function: FunctionValue<'ctx>,
+    code: IntValue<'ctx>,
+    continue_bb: BasicBlock<'ctx>,
+) -> Result<(), String> {
+    let mut cases = Vec::new();
+    for value in 1..state.exc_classes.len() as u64 {
+        let name = state.exc_classes.name(value).to_owned();
+        let case_bb = state.context.append_basic_block(function, "print_exc_name");
+        cases.push((state.i32_type.const_int(value, false), case_bb, name));
+    }
+    let default_bb = state
+        .context
+        .append_basic_block(function, "print_exc_name_default");
+    let switch_cases: Vec<_> = cases.iter().map(|(value, bb, _)| (*value, *bb)).collect();
+    state
+        .builder
+        .build_switch(code, default_bb, &switch_cases)
+        .map_err(builder_error)?;
+    for (case_bb, name) in cases
+        .into_iter()
+        .map(|(_, bb, name)| (bb, name))
+        .chain(std::iter::once((default_bb, "BaseException".to_owned())))
+    {
+        state.builder.position_at_end(case_bb);
+        let text = state
+            .builder
+            .build_global_string_ptr(&name, "exc_name_text")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_call(
+                state.printf_fn,
+                &[text.as_pointer_value().into()],
+                "print_exc_name_call",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(continue_bb)
+            .map_err(builder_error)?;
+    }
     Ok(())
 }
 

@@ -57,6 +57,33 @@ pub(crate) fn emit_load<'ctx>(
         }
     }
 
+    // An exception class is a type code rather than an object: calling one
+    // builds an instance in the exception tables, not one with an attribute
+    // dict. Checked before the general class path so a user-defined subclass of
+    // `Exception` takes this route too.
+    if instruction.opname != "LOAD_FAST" {
+        let resolved = state.resolve_symbol(&unit.module, &name);
+        if let Some(code) = state
+            .exc_classes
+            .custom_code(&resolved)
+            .or_else(|| state.exc_classes.builtin_code(&name))
+        {
+            // Inside a class body the name is a *base*, and the CALL to
+            // `__build_class__` only discards it.
+            if matches!(unit.call_targets.last(), Some(CallTarget::BuildClass)) {
+                return push_number(state, unit, state.f64_type.const_float(0.0));
+            }
+            return push_value(
+                state,
+                unit,
+                RuntimeValue {
+                    value: state.f64_type.const_float(code as f64),
+                    tag: tag_const(state, TAG_EXC_CLASS),
+                },
+            );
+        }
+    }
+
     if instruction.opname != "LOAD_FAST" {
         let resolved = state.resolve_symbol(&unit.module, &name);
         if state.classes.contains_key(&resolved) {
@@ -188,19 +215,6 @@ pub(crate) fn emit_load<'ctx>(
         if state.function_names.contains(&resolved) {
             push_call_target(unit, CallTarget::UserFunction(resolved));
             return Ok(());
-        }
-    }
-
-    if instruction.opname != "LOAD_FAST" {
-        if let Some(code) = exception_code_for_name(&name) {
-            return push_value(
-                state,
-                unit,
-                RuntimeValue {
-                    value: state.f64_type.const_float(code as f64),
-                    tag: tag_const(state, TAG_EXC_CLASS),
-                },
-            );
         }
     }
 
@@ -736,6 +750,19 @@ pub(crate) fn emit_call<'ctx>(
             };
             push_value(state, unit, value)
         }
+        // `assert cond, msg`: the message rides in the self slot, so it is
+        // still on the stack above the class rather than counted as an
+        // argument.
+        Some(CallTarget::AssertionError) => {
+            let mut args = args;
+            if args.is_empty() {
+                args.push(pop_value_info(state, unit)?);
+            }
+            let cls = pop_value(state, unit)?;
+            let code = exception_code_value(state, cls.value, "assert_class_code")?;
+            let instance = emit_construct_exception(state, unit, code, &args)?;
+            push_value(state, unit, instance)
+        }
         Some(CallTarget::Class(name)) => {
             emit_instantiate(state, unit, instruction, &name, &args, kw_names.as_deref())
         }
@@ -946,18 +973,13 @@ fn emit_value_call<'ctx>(
 ) -> Result<(), String> {
     let callee_tag = unit.known_tag_stack.last().copied().flatten();
 
-    // Calling an exception class (e.g. `ValueError("msg")`) constructs an
-    // exception instance carrying the class's type code.
+    // Calling an exception class (e.g. `ValueError("msg")`) builds an instance
+    // carrying the class code, the rendered message, and the args tuple.
     if callee_tag == Some(TAG_EXC_CLASS) {
         let cls = pop_value(state, unit)?;
-        return push_value(
-            state,
-            unit,
-            RuntimeValue {
-                value: cls.value,
-                tag: tag_const(state, TAG_EXCEPTION),
-            },
-        );
+        let code = exception_code_value(state, cls.value, "exc_class_code")?;
+        let instance = emit_construct_exception(state, unit, code, args)?;
+        return push_value(state, unit, instance);
     }
 
     // A class travelling as a value. When the tag is unknown the value could be
@@ -1106,7 +1128,7 @@ pub(crate) fn emit_binary_subscr<'ctx>(
             if !state.uses_dict {
                 return Err(error_at(instruction, "dict subscript on non-dict value"));
             }
-            let value = emit_dict_load_key(state, unit, container.runtime, index)
+            let value = emit_dict_load_key(state, unit, container.runtime, index, Some(instruction))
                 .map_err(|msg| error_at(instruction, msg))?;
             push_value(state, unit, value)
         }
@@ -1114,12 +1136,18 @@ pub(crate) fn emit_binary_subscr<'ctx>(
             if !state.uses_list {
                 return Err(error_at(instruction, "list subscript on non-list value"));
             }
+            let message = if container.known_tag == Some(TAG_TUPLE) {
+                "tuple index out of range"
+            } else {
+                "list index out of range"
+            };
             let index = emit_normalize_list_index(
                 state,
                 unit,
                 container.runtime,
                 index.value,
                 "subscr_index",
+                Some((instruction, message)),
             )?;
             let value = emit_list_load_index(state, unit, container.runtime, index)
                 .map_err(|msg| error_at(instruction, msg))?;
@@ -1210,7 +1238,7 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     .map_err(builder_error)?;
 
                 state.builder.position_at_end(dict_bb);
-                let dict_value = emit_dict_load_key(state, unit, container.runtime, index)
+                let dict_value = emit_dict_load_key(state, unit, container.runtime, index, Some(instruction))
                     .map_err(|msg| error_at(instruction, msg))?;
                 state
                     .builder
@@ -1232,6 +1260,7 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     container.runtime,
                     index.value,
                     "subscr_index",
+                    Some((instruction, "list index out of range")),
                 )?;
                 let list_value = emit_list_load_index(state, unit, container.runtime, list_index)
                     .map_err(|msg| error_at(instruction, msg))?;
@@ -1248,7 +1277,7 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     .build_unconditional_branch(after_bb)
                     .map_err(builder_error)?;
             } else if state.uses_dict {
-                let dict_value = emit_dict_load_key(state, unit, container.runtime, index)
+                let dict_value = emit_dict_load_key(state, unit, container.runtime, index, Some(instruction))
                     .map_err(|msg| error_at(instruction, msg))?;
                 state
                     .builder
@@ -1269,6 +1298,7 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     container.runtime,
                     index.value,
                     "subscr_index",
+                    Some((instruction, "list index out of range")),
                 )?;
                 let list_value = emit_list_load_index(state, unit, container.runtime, list_index)
                     .map_err(|msg| error_at(instruction, msg))?;
@@ -1350,6 +1380,7 @@ pub(crate) fn emit_store_subscr<'ctx>(
                 container.runtime,
                 index.value,
                 "store_subscr_index",
+                Some((instruction, "list assignment index out of range")),
             )?;
             emit_list_store_index(state, unit, container.runtime, index, value)
                 .map_err(|msg| error_at(instruction, msg))
@@ -1435,6 +1466,7 @@ pub(crate) fn emit_store_subscr<'ctx>(
                     container.runtime,
                     index.value,
                     "store_subscr_index",
+                    Some((instruction, "list assignment index out of range")),
                 )?;
                 emit_list_store_index(state, unit, container.runtime, list_index, value)
                     .map_err(|msg| error_at(instruction, msg))?;
@@ -1456,6 +1488,7 @@ pub(crate) fn emit_store_subscr<'ctx>(
                     container.runtime,
                     index.value,
                     "store_subscr_index",
+                    Some((instruction, "list assignment index out of range")),
                 )?;
                 emit_list_store_index(state, unit, container.runtime, list_index, value)
                     .map_err(|msg| error_at(instruction, msg))?;
@@ -1497,7 +1530,7 @@ pub(crate) fn emit_list_method<'ctx>(
                 return Err(error_at(instruction, "pop expects at most one argument"));
             }
             let value = if args.is_empty() {
-                emit_list_pop_value(state, unit, receiver)?
+                emit_list_pop_value(state, unit, instruction, receiver)?
             } else {
                 emit_list_pop_at_index(state, unit, receiver, args[0].runtime)?
             };
@@ -1548,7 +1581,7 @@ pub(crate) fn emit_list_method<'ctx>(
             if args.len() != 1 {
                 return Err(error_at(instruction, "remove expects one argument"));
             }
-            emit_list_remove(state, unit, receiver, args[0].runtime)?;
+            emit_list_remove(state, unit, instruction, receiver, args[0].runtime)?;
             push_number(state, unit, state.f64_type.const_float(0.0))
         }
         "clear" => {
@@ -1986,6 +2019,14 @@ pub(crate) fn emit_load_attr<'ctx>(
             let receiver = pop_value(state, unit)?;
             push_call_target(unit, CallTarget::ListMethod(name.to_owned()));
             return push_value(state, unit, receiver);
+        }
+        // The two attributes an exception instance has. Anything else would be
+        // a member of a user-defined subclass, which pyib rejects when it
+        // collects the class.
+        Some(TAG_EXCEPTION) => {
+            let receiver = pop_value(state, unit)?;
+            let value = emit_exception_attribute(state, instruction, &name, receiver)?;
+            return push_value(state, unit, value);
         }
         _ => {}
     }

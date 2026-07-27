@@ -28,6 +28,7 @@ Python script, but in binary
 - Context managers: `BEFORE_WITH`, `WITH_EXCEPT_START` (a file from
   `Path.open()`; user-defined managers are not supported)
 - Star arguments: `CALL_FUNCTION_EX`, `CALL_INTRINSIC_1` (`LIST_TO_TUPLE`)
+- Unpacking: `UNPACK_SEQUENCE`, `UNPACK_EX` (`a, *rest, b = seq`)
 - Identity: `IS_OP`, `POP_JUMP_IF_NONE`, `POP_JUMP_IF_NOT_NONE`
 - Exceptions: `PUSH_EXC_INFO`, `CHECK_EXC_MATCH`, `POP_EXCEPT`, `RERAISE`, `RAISE_VARARGS`, `COPY`, `LOAD_ASSERTION_ERROR` (driven by the code object's exception table)
 - Strings: `BUILD_STRING`, `FORMAT_VALUE` (f-strings), `str()`, `+` concatenation, single-substitution `%s`/`{}` formatting
@@ -138,10 +139,19 @@ gets a compile-time tag and the specializer can still unbox the result.
 `try`/`except` is lowered from CPython 3.12's exception table. Bare, typed, and
 tuple `except` clauses, `except ... as e`, `else`, `finally`, `raise`, bare
 re-raise, `assert`, and propagation across user-function calls are supported.
-Exceptions are represented as integer type codes rather than objects, so they
-carry no message or traceback; `ZeroDivisionError` is currently the only builtin
-operation wired to raise (and only inside programs that use exception
-constructs). See `src/compiler/exceptions.rs`.
+An exception class is an integer type code; an *instance* is an id into the
+`pyib_exc_*` tables, holding the class, the rendered message, the args tuple, and
+`__cause__`. So `raise ValueError("boom")` keeps its text -- `print(e)`, `str(e)`,
+f-strings, `repr()` inside a container, and `e.args` all match CPython -- and
+`raise X from Y` records the cause. Classes inheriting from `Exception` get a code
+of their own and are matched by walking a constant parent table, so a user
+subclass is caught by a handler for any of its bases (one that defines members is
+rejected instead: an instance carries only class, message, and args). Index out of
+range, a missing dict key, `pop` from an empty list, `remove` of an absent value,
+and division by zero raise with CPython's wording -- but only in a program that
+uses exception constructs somewhere, since one without handlers emits no
+propagation checks at all. An uncaught exception writes `ClassName: message` to
+stderr and exits 1, in place of a traceback. See `src/compiler/exceptions.rs`.
 
 ## Compiling a real library
 
