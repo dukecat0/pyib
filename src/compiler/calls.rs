@@ -1988,7 +1988,10 @@ pub(crate) fn emit_load_attr<'ctx>(
     // known it settles the question outright, so check it first.
     let receiver_tag = unit.known_tag_stack.last().copied().flatten();
     match receiver_tag {
-        Some(TAG_STRING) if is_string_method(&name) => {
+        // A known string receiver settles `count`/`index` too: without this they
+        // fall through to the list arm below and index the list tables with a
+        // string id.
+        Some(TAG_STRING) if is_string_method(&name) || is_shared_string_method(&name) => {
             let receiver = pop_value(state, unit)?;
             push_call_target(unit, CallTarget::StringMethod(name.to_owned()));
             return push_value(state, unit, receiver);

@@ -313,17 +313,21 @@ iteration, printing).
   path when a tag was known at compile time, so `a + b` on two parameters added
   string *ids*; `emit_dynamic_add` now dispatches on the tag at runtime.
 - [x] **String methods.** `startswith`, `endswith`, `lower`, `upper`, `strip`,
-  `lstrip`, `rstrip`, `split`, `join`, and `replace` are lowered over the heap
+  `lstrip`, `rstrip`, `split`, `join`, `replace`, `count`, and `index` are
+  lowered over the heap
   string table (`src/compiler/string_methods.rs`), emitted inline since the
   tables are module globals. `join` and `replace` size the output buffer in a
   counting pass before allocating, so each result is one `malloc`. Dispatch is
-  by method name at `LOAD_ATTR`: `count` and `index` are shared with `list` and
-  stay on the list path. Covered by `tests/string_methods.py`. Limitations: byte
+  by method name at `LOAD_ATTR`, except for `count` and `index`, which `list`
+  also defines: those reach the string path only where the receiver's tag is
+  known to be a string, and stay on the list path otherwise. Covered by
+  `tests/string_methods.py` and `tests/string_count_index.py`. Limitations: byte
   comparisons throughout, so ASCII-only;
   `split` requires an explicit separator (no whitespace-splitting `split()`) and
   yields `[s]` for an empty separator where CPython raises `ValueError`;
   `replace` treats an empty `old` as a no-op; `join` reads non-string elements as
-  string ids instead of raising `TypeError`.
+  string ids instead of raising `TypeError`; `count`/`index` take no `start`/`end`
+  bounds, and `str.index` on a receiver of unknown type is still read as a list.
 
   `strip`/`lstrip`/`rstrip` now take the character-set argument too, scanned
   linearly per byte examined — the argument is a handful of characters in every

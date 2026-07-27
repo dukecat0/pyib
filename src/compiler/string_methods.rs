@@ -1233,8 +1233,305 @@ pub(crate) fn emit_string_replace<'ctx>(
     emit_finish_string(state, buffer, total)
 }
 
-/// Method names that only ever belong to `str`. `count` and `index` are shared
-/// with `list` and stay on the list path.
+/// `s.count(sub)`. Occurrences do not overlap, so a hit steps over the whole
+/// needle rather than one byte. An empty needle matches at every position
+/// including the one past the end, which is CPython's `len(s) + 1`.
+pub(crate) fn emit_string_count<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    subject: RuntimeValue<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let subject_idx = emit_string_index(state, subject, "count_subject_idx")?;
+    let needle_idx = emit_string_index(state, needle, "count_needle_idx")?;
+    let length = emit_string_len(state, subject_idx)?;
+    let needle_len = emit_string_len(state, needle_idx)?;
+    let source = emit_string_ptr(state, subject_idx)?;
+    let needle_ptr = emit_string_ptr(state, needle_idx)?;
+
+    let one = state.i32_type.const_int(1, false);
+    let needle_empty = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SLE,
+            needle_len,
+            state.i32_type.const_zero(),
+            "count_needle_empty",
+        )
+        .map_err(builder_error)?;
+    // An empty needle matches without consuming anything, so it has to advance
+    // by one or the scan would never end.
+    let hit_step = state
+        .builder
+        .build_select(needle_empty, one, needle_len, "count_hit_step")
+        .map_err(builder_error)?
+        .into_int_value();
+
+    let cursor_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "count_cursor")
+        .map_err(builder_error)?;
+    let total_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "count_total")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(cursor_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(total_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+
+    emit_while_loop(
+        state,
+        "count_scan",
+        |state| {
+            let cursor = state
+                .builder
+                .build_load(state.i32_type, cursor_ptr, "count_cursor_load")
+                .map_err(builder_error)?
+                .into_int_value();
+            let reach = state
+                .builder
+                .build_int_add(cursor, needle_len, "count_reach")
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::SLE,
+                    reach,
+                    length,
+                    "count_in_range",
+                )
+                .map_err(builder_error)
+        },
+        |state| {
+            let cursor = state
+                .builder
+                .build_load(state.i32_type, cursor_ptr, "count_body_cursor")
+                .map_err(builder_error)?
+                .into_int_value();
+            let matches =
+                emit_bytes_match(state, source, cursor, needle_ptr, needle_len, "count_match")?;
+            let total = state
+                .builder
+                .build_load(state.i32_type, total_ptr, "count_total_load")
+                .map_err(builder_error)?
+                .into_int_value();
+            let bumped = state
+                .builder
+                .build_int_add(total, one, "count_bump")
+                .map_err(builder_error)?;
+            let next_total = state
+                .builder
+                .build_select(matches, bumped, total, "count_next_total")
+                .map_err(builder_error)?
+                .into_int_value();
+            state
+                .builder
+                .build_store(total_ptr, next_total)
+                .map_err(builder_error)?;
+            let step = state
+                .builder
+                .build_select(matches, hit_step, one, "count_step")
+                .map_err(builder_error)?
+                .into_int_value();
+            let advanced = state
+                .builder
+                .build_int_add(cursor, step, "count_advance")
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(cursor_ptr, advanced)
+                .map_err(builder_error)?;
+            Ok(())
+        },
+    )?;
+
+    let total = state
+        .builder
+        .build_load(state.i32_type, total_ptr, "count_result")
+        .map_err(builder_error)?
+        .into_int_value();
+    let out = state
+        .builder
+        .build_signed_int_to_float(total, state.f64_type, "count_f64")
+        .map_err(builder_error)?;
+    Ok(RuntimeValue {
+        value: out,
+        tag: tag_const(state, TAG_NUMBER),
+    })
+}
+
+/// `s.index(sub)`: the offset of the first occurrence, or `ValueError` when
+/// there is none. Only the *first* hit is wanted, so unlike `count` the cursor
+/// steps one byte at a time and overlap never arises.
+pub(crate) fn emit_string_index_of<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    subject: RuntimeValue<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let subject_idx = emit_string_index(state, subject, "find_subject_idx")?;
+    let needle_idx = emit_string_index(state, needle, "find_needle_idx")?;
+    let length = emit_string_len(state, subject_idx)?;
+    let needle_len = emit_string_len(state, needle_idx)?;
+    let source = emit_string_ptr(state, subject_idx)?;
+    let needle_ptr = emit_string_ptr(state, needle_idx)?;
+
+    let missing_marker = state.i32_type.const_int(u32::MAX as u64, false);
+    let cursor_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "find_cursor")
+        .map_err(builder_error)?;
+    let found_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "find_found")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(cursor_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(found_ptr, missing_marker)
+        .map_err(builder_error)?;
+
+    emit_while_loop(
+        state,
+        "find_scan",
+        |state| {
+            let cursor = state
+                .builder
+                .build_load(state.i32_type, cursor_ptr, "find_cursor_load")
+                .map_err(builder_error)?
+                .into_int_value();
+            let reach = state
+                .builder
+                .build_int_add(cursor, needle_len, "find_reach")
+                .map_err(builder_error)?;
+            let in_range = state
+                .builder
+                .build_int_compare(inkwell::IntPredicate::SLE, reach, length, "find_in_range")
+                .map_err(builder_error)?;
+            let found = state
+                .builder
+                .build_load(state.i32_type, found_ptr, "find_found_load")
+                .map_err(builder_error)?
+                .into_int_value();
+            // Stop at the first hit; a later one would only overwrite it.
+            let still_missing = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    found,
+                    missing_marker,
+                    "find_still_missing",
+                )
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_and(in_range, still_missing, "find_continue")
+                .map_err(builder_error)
+        },
+        |state| {
+            let cursor = state
+                .builder
+                .build_load(state.i32_type, cursor_ptr, "find_body_cursor")
+                .map_err(builder_error)?
+                .into_int_value();
+            let matches =
+                emit_bytes_match(state, source, cursor, needle_ptr, needle_len, "find_match")?;
+            let found = state
+                .builder
+                .build_load(state.i32_type, found_ptr, "find_body_found")
+                .map_err(builder_error)?
+                .into_int_value();
+            let next_found = state
+                .builder
+                .build_select(matches, cursor, found, "find_next_found")
+                .map_err(builder_error)?
+                .into_int_value();
+            state
+                .builder
+                .build_store(found_ptr, next_found)
+                .map_err(builder_error)?;
+            let advanced = state
+                .builder
+                .build_int_add(cursor, state.i32_type.const_int(1, false), "find_advance")
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(cursor_ptr, advanced)
+                .map_err(builder_error)?;
+            Ok(())
+        },
+    )?;
+
+    let found = state
+        .builder
+        .build_load(state.i32_type, found_ptr, "find_result")
+        .map_err(builder_error)?
+        .into_int_value();
+    let absent = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            found,
+            missing_marker,
+            "find_absent",
+        )
+        .map_err(builder_error)?;
+
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "no current function for str.index()"))?;
+    let absent_bb = state.context.append_basic_block(function, "find_absent_raise");
+    let ok_bb = state.context.append_basic_block(function, "find_ok");
+    state
+        .builder
+        .build_conditional_branch(absent, absent_bb, ok_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(absent_bb);
+    if state.uses_exceptions {
+        emit_raise_builtin(
+            state,
+            unit,
+            instruction,
+            EXC_CODE_VALUE,
+            "substring not found",
+        )?;
+    } else {
+        // Nothing could catch it, so the program stops here -- silently, the
+        // same way `list.remove` of an absent value does.
+        state
+            .builder
+            .build_call(
+                state.exit_fn,
+                &[state.i32_type.const_int(1, false).into()],
+                "find_absent_exit",
+            )
+            .map_err(builder_error)?;
+        state.builder.build_unreachable().map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(ok_bb);
+    let out = state
+        .builder
+        .build_signed_int_to_float(found, state.f64_type, "find_f64")
+        .map_err(builder_error)?;
+    Ok(RuntimeValue {
+        value: out,
+        tag: tag_const(state, TAG_NUMBER),
+    })
+}
+
+/// Method names that only ever belong to `str`.
 pub(crate) fn is_string_method(name: &str) -> bool {
     matches!(
         name,
@@ -1249,6 +1546,14 @@ pub(crate) fn is_string_method(name: &str) -> bool {
             | "join"
             | "replace"
     )
+}
+
+/// Method names `str` shares with `list`. Dispatching on the name alone cannot
+/// tell the two receivers apart, so these reach the string path only where the
+/// receiver's tag is known to be a string; anywhere else they stay on the list
+/// path, which is where a receiver of unknown type has always gone.
+pub(crate) fn is_shared_string_method(name: &str) -> bool {
+    matches!(name, "count" | "index")
 }
 
 pub(crate) fn emit_string_method<'ctx>(
@@ -1328,6 +1633,16 @@ pub(crate) fn emit_string_method<'ctx>(
         "replace" => {
             expect(2)?;
             emit_string_replace(state, receiver, args[0].runtime, args[1].runtime)?
+        }
+        // CPython also takes optional `start`/`end` bounds; `expect` rejects
+        // those rather than ignoring them.
+        "count" => {
+            expect(1)?;
+            emit_string_count(state, receiver, args[0].runtime)?
+        }
+        "index" => {
+            expect(1)?;
+            emit_string_index_of(state, unit, instruction, receiver, args[0].runtime)?
         }
         _ => {
             return Err(error_at(
