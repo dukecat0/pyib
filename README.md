@@ -59,6 +59,15 @@ and a list can be iterated in the same program and by the same loop. The view
 methods return snapshots rather than CPython's live views, and lookup is a
 linear scan.
 
+Equality (`src/compiler/equality.rs`) is structural for containers: `[1, 2] ==
+[1, 2]` is true for two distinct lists, dicts compare key by key regardless of
+insertion order, and a list never equals a tuple. Elements nest arbitrarily and
+their tags are only known at runtime, so the walk is a self-calling function,
+`pyib_deep_equal`, in the same shape as the runtime printer; comparisons whose
+tags are known at compile time are still emitted inline. `is` is unaffected --
+it compares tag and payload, which for a container is its table id, so identity
+stays identity.
+
 Classes (`src/compiler/objects.rs`): `__init__`, instance attributes, methods
 with `self`, single and multiple inheritance, `@property`, and runtime dispatch
 on the receiver's class. Instances are `TAG_OBJECT` and store their attributes

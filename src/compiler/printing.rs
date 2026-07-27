@@ -61,10 +61,11 @@ pub(crate) fn emit_print_value_call<'ctx>(
     Ok(())
 }
 
-/// Build a `UnitState` for use inside `pyib_print_value`. The printer only
-/// touches the list/dict/string id tables (module globals); the operand stack
-/// and local slots are never used, so those get fresh throwaway allocas.
-pub(crate) fn print_unit_state<'ctx>(state: &CompilerState<'ctx>) -> Result<UnitState<'ctx>, String> {
+/// Build a `UnitState` for use inside a runtime helper function
+/// (`pyib_print_value`, `pyib_deep_equal`). These only touch the list/dict/string
+/// id tables (module globals); the operand stack and local slots are never used,
+/// so those get fresh throwaway allocas.
+pub(crate) fn helper_unit_state<'ctx>(state: &CompilerState<'ctx>) -> Result<UnitState<'ctx>, String> {
     Ok(UnitState {
         stack_ptr: state
             .builder
@@ -146,7 +147,7 @@ pub(crate) fn emit_print_value_function<'ctx>(state: &mut CompilerState<'ctx>) -
         .ok_or_else(|| "print helper is missing its repr parameter".to_owned())?
         .into_int_value();
 
-    let unit = print_unit_state(state)?;
+    let unit = helper_unit_state(state)?;
     // Every branch below terminates by jumping here, which returns.
     let after_bb = state.context.append_basic_block(function, "print_ret");
 

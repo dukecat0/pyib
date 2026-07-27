@@ -12,7 +12,7 @@ use super::*;
 /// Populate `os.environ`. Emitted into `main` before any module body runs, so a
 /// module-level `os.environ[...]` already sees it.
 pub(crate) fn emit_environ_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
-    let unit = print_unit_state(state)?;
+    let unit = helper_unit_state(state)?;
     let dict_id = allocate_dict(state, &unit)?;
     state
         .builder

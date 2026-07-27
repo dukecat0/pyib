@@ -23,13 +23,26 @@ iteration, printing).
   Slices already handled negative bounds. Covered by `tests/negative_index.py`.
   Out-of-range negatives still read/write garbage rather than raising
   `IndexError` (see the runtime error messages item below).
-- [ ] **Deep container equality.** `==` on two lists/tuples/dicts compares their
-  table *ids*, so it means identity: `[1, 2] == [1, 2]` is false where CPython
-  says true. Needs a recursive runtime helper like `pyib_print_value` (elements
-  nest arbitrarily and their tags are only known at runtime, so the recursion
-  has to happen at runtime, not during emission), reusing `emit_runtime_equal`
-  for the element compare. `is` is already correct -- identity is exactly what
-  it should test. Noted while adding `tests/identity_ops.py`.
+- [x] **Deep container equality.** `==` on two lists/tuples/dicts compared their
+  table *ids*, so it meant identity: `[1, 2] == [1, 2]` was false where CPython
+  says true. `emit_runtime_equal` now keeps only the cases it can settle from
+  compile-time tags and hands everything else -- a container, or a tag known
+  only at runtime -- to `pyib_deep_equal` (`src/compiler/equality.rs`), a
+  self-calling function in the same shape as `pyib_print_value`: sequences
+  compare length then element-wise, dicts compare length then probe each left
+  key in the right one with `emit_dict_find_index` (so order does not matter and
+  tuple keys match by content), and elements recurse through the same call. Same
+  tag with the same payload short-circuits to true, which is both the fast path
+  and what stops a self-referential list from recursing forever. Because `in`,
+  `.count()`, `.index()`, `.remove()` and dict lookup all share
+  `emit_runtime_equal`, they became structural too. `is` is untouched -- identity
+  is exactly what it should test. Covered by `tests/container_equality.py`.
+  Cost: an unknown-tag comparison is now a call instead of an inline branch, so
+  a loop doing 120M dict-probe comparisons went 0.13s -> 0.19s (~0.5ns each);
+  `tests/benchmark_*.py` show no measurable change. Guarding the call with an
+  inline numeric compare did not recover it, so that was left out.
+  A nested tuple *constant* (`(1, (2, 3))`) still fails `validate_const`, so the
+  test builds those from variables.
 - [x] **Module-level variables in globals.** Every unit allocated its own
   alloca for each name it mentioned, so a module-level variable read inside a
   function was a *different* zeroed slot: `LIMIT = 5` followed by `def f():

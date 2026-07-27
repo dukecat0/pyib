@@ -250,6 +250,10 @@ pub(crate) struct CompilerState<'ctx> {
     /// nest to arbitrary depth and the element tag is only known at runtime, so
     /// element rendering has to recurse at *runtime* rather than during emission.
     pub(crate) print_value_fn: FunctionValue<'ctx>,
+    /// Recursive runtime equality: `(lhs, lhs_tag, rhs, rhs_tag) -> i1`. Like
+    /// the printer, it has to recurse at *runtime*: `==` on two lists compares
+    /// their elements, whose tags (and nesting depth) are only known then.
+    pub(crate) deep_equal_fn: FunctionValue<'ctx>,
     pub(crate) string_ptrs_ptr: PointerValue<'ctx>,
     pub(crate) string_lengths_ptr: PointerValue<'ctx>,
     pub(crate) next_string_id_ptr: PointerValue<'ctx>,

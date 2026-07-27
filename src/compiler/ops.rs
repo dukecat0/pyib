@@ -789,10 +789,18 @@ pub(crate) fn emit_is_numeric_tag<'ctx>(
 ///
 /// * numbers and bools compare by value, across tags
 /// * strings compare by *content* (ids are not canonical -- see `pyib_string_eq`)
+/// * lists, tuples and dicts compare *structurally*, element by element
 /// * everything else requires matching tags, then compares the payload, which
-///   for containers is an id and therefore means identity, not deep equality
+///   is identity -- Python's default `__eq__`
 /// * mismatched tags are unequal, so `None == 0` is false even though `None`
 ///   carries a payload of 0.0
+///
+/// The cases settled at compile time are emitted inline; a container, or a tag
+/// only known at runtime, becomes a call to `pyib_deep_equal`, which applies the
+/// same rules and recurses into elements (see `emit_deep_equal_function`).
+/// Guarding that call with an inline number-vs-number test -- the case the
+/// scans in `in`/`.index()`/dict probes actually hit -- measured no faster than
+/// the plain call, so the unknown-tag case is left as the single call.
 pub(crate) fn emit_runtime_equal<'ctx>(
     state: &mut CompilerState<'ctx>,
     lhs: RuntimeValue<'ctx>,
@@ -819,127 +827,16 @@ pub(crate) fn emit_runtime_equal<'ctx>(
         if left == TAG_STRING || left == TAG_PATH {
             return emit_string_eq_call(state, lhs.value, rhs.value);
         }
-        return value_eq();
+        if !is_container_tag(left) {
+            return value_eq();
+        }
+        // A container, with both tags matching: the helper walks it.
+        return emit_deep_equal_call(state, lhs, rhs);
     }
 
-    // At least one tag is only known at runtime: dispatch.
-    let function = state
-        .builder
-        .get_insert_block()
-        .and_then(|block| block.get_parent())
-        .ok_or_else(|| "missing function while comparing values".to_owned())?;
-    let result_ptr = state
-        .builder
-        .build_alloca(state.context.bool_type(), "eq_result")
-        .map_err(builder_error)?;
-    let numeric_bb = state.context.append_basic_block(function, "eq_numeric");
-    let tagged_bb = state.context.append_basic_block(function, "eq_same_tag");
-    let string_bb = state.context.append_basic_block(function, "eq_string");
-    let payload_bb = state.context.append_basic_block(function, "eq_payload");
-    let false_bb = state.context.append_basic_block(function, "eq_false");
-    let after_bb = state.context.append_basic_block(function, "eq_after");
-
-    let lhs_numeric = emit_is_numeric_tag(state, lhs.tag, "eq_lhs")?;
-    let rhs_numeric = emit_is_numeric_tag(state, rhs.tag, "eq_rhs")?;
-    let both_numeric = state
-        .builder
-        .build_and(lhs_numeric, rhs_numeric, "eq_both_numeric")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_conditional_branch(both_numeric, numeric_bb, tagged_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(numeric_bb);
-    let numeric_eq = value_eq()?;
-    state
-        .builder
-        .build_store(result_ptr, numeric_eq)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_unconditional_branch(after_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(tagged_bb);
-    let tag_eq = state
-        .builder
-        .build_int_compare(inkwell::IntPredicate::EQ, lhs.tag, rhs.tag, "eq_tag_eq")
-        .map_err(builder_error)?;
-    let tag_match_bb = state.context.append_basic_block(function, "eq_tag_match");
-    state
-        .builder
-        .build_conditional_branch(tag_eq, tag_match_bb, false_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(tag_match_bb);
-    // Both tags are equal here, so testing one is enough. Paths compare by
-    // text like strings; their payload is a string id.
-    let eq_is_string = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            lhs.tag,
-            tag_const(state, TAG_STRING),
-            "eq_is_string",
-        )
-        .map_err(builder_error)?;
-    let eq_is_path = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            lhs.tag,
-            tag_const(state, TAG_PATH),
-            "eq_is_path",
-        )
-        .map_err(builder_error)?;
-    let is_string = state
-        .builder
-        .build_or(eq_is_string, eq_is_path, "eq_texty")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_conditional_branch(is_string, string_bb, payload_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(string_bb);
-    let content_eq = emit_string_eq_call(state, lhs.value, rhs.value)?;
-    state
-        .builder
-        .build_store(result_ptr, content_eq)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_unconditional_branch(after_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(payload_bb);
-    let payload_eq = value_eq()?;
-    state
-        .builder
-        .build_store(result_ptr, payload_eq)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_unconditional_branch(after_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(false_bb);
-    state
-        .builder
-        .build_store(result_ptr, state.context.bool_type().const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_unconditional_branch(after_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(after_bb);
-    Ok(state
-        .builder
-        .build_load(state.context.bool_type(), result_ptr, "eq_result_load")
-        .map_err(builder_error)?
-        .into_int_value())
+    // A tag only known at runtime: the helper applies the same rules, and is
+    // the only thing that can walk elements whose own tags are runtime values.
+    emit_deep_equal_call(state, lhs, rhs)
 }
 
 pub(crate) fn emit_string_eq_call<'ctx>(

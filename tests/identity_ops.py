@@ -58,10 +58,12 @@ for i in range(4):
         count = count + 1
 print(count)
 
-# Containers are compared by identity. (`p == q` would be True in CPython --
-# list `==` is element-wise -- but pyib compares container ids; see TODO.)
+# `is` on containers is identity, which is *not* what `==` tests: two distinct
+# lists with equal elements are equal but not identical. (See
+# tests/container_equality.py for the equality side.)
 p = [1, 2]
 q = [1, 2]
 r = p
+print(p == q)
 print(p is q)
 print(p is r)

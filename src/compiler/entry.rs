@@ -425,6 +425,17 @@ fn compile_units_inner(
         None,
     );
     print_value_fn.set_linkage(Linkage::Internal);
+    // Same reason: `[[1], [2]] == [[1], [2]]` recurses into elements whose tags
+    // are runtime values, so the comparison is a self-calling function too.
+    let deep_equal_fn = module.add_function(
+        "pyib_deep_equal",
+        context.bool_type().fn_type(
+            &[f64_type.into(), i32_type.into(), f64_type.into(), i32_type.into()],
+            false,
+        ),
+        None,
+    );
+    deep_equal_fn.set_linkage(Linkage::Internal);
     let string_ptrs_ptr = internal_global!(&module, ptr_type, "pyib_string_ptrs");
     let string_lengths_ptr = internal_global!(&module, ptr_type, "pyib_string_lengths");
     let next_string_id_ptr = internal_global!(&module, i32_type, "pyib_next_string_id");
@@ -599,6 +610,7 @@ fn compile_units_inner(
         environ_ptr,
         env_dict_ptr,
         print_value_fn,
+        deep_equal_fn,
         string_eq_fn,
         string_cmp_fn,
         string_ptrs_ptr,
@@ -648,6 +660,7 @@ fn compile_units_inner(
     };
 
     emit_print_value_function(&mut state)?;
+    emit_deep_equal_function(&mut state)?;
     emit_string_eq_function(&mut state)?;
     emit_string_cmp_function(&mut state)?;
 
