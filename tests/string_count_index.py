@@ -68,6 +68,43 @@ print(xs.count(9))
 print("a,b,a".split(",").count("a"))
 print("a,b,a".split(",").index("b"))
 
+# A receiver whose type is not known until runtime -- a parameter, a container
+# element, a return value. The same function serves both types.
+def hits(thing, needle):
+    return thing.count(needle)
+
+
+def where(thing, needle):
+    return thing.index(needle)
+
+
+print(hits("banana", "a"))
+print(hits([1, 2, 2, 3], 2))
+print(hits("banana", "na"))
+print(hits([], 1))
+print(where("banana", "n"))
+print(where([1, 2, 2, 3], 2))
+print(where("banana", "banana"))
+
+box = ["mississippi", [1, 2, 2]]
+print(box[0].count("ss"))
+print(box[1].count(2))
+print(box[0].index("ss"))
+
+
+def longest():
+    return "aaaa"
+
+
+print(hits(longest(), "aa"))
+print(where(longest(), "a"))
+
+# The ValueError still comes from a receiver of unknown type.
+try:
+    print(where("banana", "z"))
+except ValueError as e:
+    print(e)
+
 # A count is a number, so it composes with the usual arithmetic and tests.
 print("aXbXc".count("X") > 0)
 print("aXbXc".count("z") > 0)

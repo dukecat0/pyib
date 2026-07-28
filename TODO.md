@@ -319,15 +319,19 @@ iteration, printing).
   tables are module globals. `join` and `replace` size the output buffer in a
   counting pass before allocating, so each result is one `malloc`. Dispatch is
   by method name at `LOAD_ATTR`, except for `count` and `index`, which `list`
-  also defines: those reach the string path only where the receiver's tag is
-  known to be a string, and stay on the list path otherwise. Covered by
+  also defines: a receiver whose tag is known takes its type's path directly,
+  and one whose tag is not known compiles to `CallTarget::SharedMethod`, which
+  branches on the tag at runtime (`emit_shared_method`) rather than assuming
+  list. That is what makes `def hits(x, n): return x.count(n)` correct for a
+  string and a list argument alike. Covered by
   `tests/string_methods.py` and `tests/string_count_index.py`. Limitations: byte
   comparisons throughout, so ASCII-only;
   `split` requires an explicit separator (no whitespace-splitting `split()`) and
   yields `[s]` for an empty separator where CPython raises `ValueError`;
   `replace` treats an empty `old` as a no-op; `join` reads non-string elements as
   string ids instead of raising `TypeError`; `count`/`index` take no `start`/`end`
-  bounds, and `str.index` on a receiver of unknown type is still read as a list.
+  bounds; and `str.index` raises `ValueError` for an absent needle while
+  `list.index` still returns `-1`.
 
   `strip`/`lstrip`/`rstrip` now take the character-set argument too, scanned
   linearly per byte examined — the argument is a handful of characters in every

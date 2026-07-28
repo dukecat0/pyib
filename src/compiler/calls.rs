@@ -653,6 +653,9 @@ pub(crate) fn emit_call<'ctx>(
         Some(CallTarget::StringMethod(name)) => {
             emit_string_method(state, unit, instruction, &name, args)
         }
+        Some(CallTarget::SharedMethod(name)) => {
+            emit_shared_method(state, unit, instruction, &name, args)
+        }
         Some(CallTarget::DictMethod(name)) => {
             emit_dict_method(state, unit, instruction, &name, args)
         }
@@ -1628,6 +1631,109 @@ pub(crate) fn emit_list_method<'ctx>(
     }
 }
 
+/// `count` / `index` on a receiver whose type is only known at runtime.
+///
+/// Both `str` and `list` define these names. Choosing by name alone picked
+/// `list`, which then read the list tables with a string id -- a wrong answer
+/// followed by a segfault. The tag travels with the value, so the choice can be
+/// deferred to a single compare against `TAG_STRING`. Both arms produce a
+/// number, so only the payload has to be merged.
+pub(crate) fn emit_shared_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    args: Vec<StackValueInfo<'ctx>>,
+) -> Result<(), String> {
+    let receiver = pop_value(state, unit)?;
+    if args.len() != 1 {
+        return Err(error_at(
+            instruction,
+            format!("{name} expects one argument, got {}", args.len()),
+        ));
+    }
+    let needle = args[0].runtime;
+
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, format!("no current function for '{name}'")))?;
+    let result_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "shared_result")
+        .map_err(builder_error)?;
+    let string_bb = state.context.append_basic_block(function, "shared_string");
+    let list_bb = state.context.append_basic_block(function, "shared_list");
+    let after_bb = state.context.append_basic_block(function, "shared_after");
+
+    let is_string = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            receiver.tag,
+            tag_const(state, TAG_STRING),
+            "shared_is_string",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_string, string_bb, list_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(string_bb);
+    let string_result = if name == "count" {
+        emit_string_count(state, receiver, needle)?
+    } else {
+        emit_string_index_of(state, unit, instruction, receiver, needle)?
+    };
+    state
+        .builder
+        .build_store(result_ptr, string_result.value)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(list_bb);
+    if state.uses_list {
+        let list_result = if name == "count" {
+            emit_list_count_value(state, unit, receiver, needle)?
+        } else {
+            emit_list_index_value(state, unit, receiver, needle)?
+        };
+        state
+            .builder
+            .build_store(result_ptr, list_result)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+    } else {
+        // No lists in this program, so the tables are dummies and the receiver
+        // had nowhere to come from. Trap rather than read them.
+        state
+            .builder
+            .build_call(
+                state.exit_fn,
+                &[state.i32_type.const_int(1, false).into()],
+                "shared_not_string_exit",
+            )
+            .map_err(builder_error)?;
+        state.builder.build_unreachable().map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(after_bb);
+    let result = state
+        .builder
+        .build_load(state.f64_type, result_ptr, "shared_result_load")
+        .map_err(builder_error)?
+        .into_float_value();
+    push_number(state, unit, result)
+}
+
 pub(crate) fn emit_len_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
@@ -2128,6 +2234,15 @@ pub(crate) fn emit_load_attr<'ctx>(
         return push_value(state, unit, receiver);
     }
 
+    // `count`/`index` are defined by both `str` and `list`, and nothing above
+    // settled which this is -- the receiver is a parameter, or came out of a
+    // container. Its tag is known at runtime even though it is not known here,
+    // so defer the choice rather than assuming list.
+    if is_shared_string_method(&name) {
+        let receiver = pop_value(state, unit)?;
+        push_call_target(unit, CallTarget::SharedMethod(name.to_owned()));
+        return push_value(state, unit, receiver);
+    }
     if is_list_method(&name) {
         let receiver = pop_value(state, unit)?;
         push_call_target(unit, CallTarget::ListMethod(name.to_owned()));

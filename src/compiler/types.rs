@@ -626,6 +626,11 @@ pub(crate) enum CallTarget {
     Reversed,
     ListMethod(String),
     StringMethod(String),
+    /// `count` or `index` on a receiver whose type is not known at compile time
+    /// -- a parameter, or a value read out of a container. Both `str` and
+    /// `list` define these, so the choice is made on the receiver's tag at
+    /// runtime rather than guessed here.
+    SharedMethod(String),
     /// A filesystem method on a `Path`. Unlike `.name`/`.parent`, which are
     /// attribute reads, these are calls and can take keyword arguments.
     PathMethod(String),

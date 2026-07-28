@@ -484,6 +484,15 @@ pub(crate) fn infer_unit_return_tag(
                             _ => None,
                         }
                     }
+                    // `count`/`index` decided on the receiver's tag at runtime.
+                    // The LOAD_ATTR arm above files these under `ListMethod`,
+                    // which is harmless for tag inference -- both the string and
+                    // the list answer is a number -- but the variant still has
+                    // to be handled where it does reach here.
+                    Some(CallTarget::SharedMethod(_)) => {
+                        let _ = stack.pop();
+                        Some(TAG_NUMBER)
+                    }
                     // Constructing an instance yields TAG_OBJECT. A method's
                     // return tag is not resolved here, since the receiver's
                     // class is a runtime property.
