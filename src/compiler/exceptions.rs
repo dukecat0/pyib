@@ -73,6 +73,10 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "list.remove(x): x not in list",
         "substring not found",
         "string index out of range",
+        // `int(s)`/`float(s)` name the offending text, so these are the prefix
+        // of a message finished at runtime rather than the whole of one.
+        "invalid literal for int() with base 10: ",
+        "could not convert string to float: ",
     ]
 }
 

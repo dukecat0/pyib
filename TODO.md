@@ -212,6 +212,21 @@ iteration, printing).
   runtime. The index conversion is `build_float_to_signed_int`, not
   `float_to_i32`, which is unsigned and makes `s[-1]` poison. Covered by
   `tests/string_subscript.py`.
+- [x] **`int(s)` / `float(s)`.** Both used to truncate the argument's payload as
+  a float, and a string's payload is its table id -- so `int("42")` returned
+  whichever id that literal occupied, silently. They now branch on the tag
+  (`emit_numeric_conversion`) and parse a string through `strtol`/`strtod`
+  (`emit_string_to_number`), with the `endptr` out-parameter deciding whether
+  the whole string was consumed: a partial parse is CPython's
+  `ValueError: invalid literal for int() with base 10: '3a'` /
+  `could not convert string to float: 'abc'`, built at runtime since the
+  message names the text. Surrounding whitespace is allowed, as in CPython.
+  Covered by `tests/numeric_conversion.py`. Divergences: `_` digit separators
+  are rejected (`int("1_000")` raises where CPython gives `1000`), since libc
+  does the parsing; and a value too large for `f64` loses precision, pyib having
+  one number type. That same single number type is why a whole float still
+  prints as `42` rather than `42.0` -- the separate float-repr problem, not
+  this one.
 - [x] **`None` as a distinct value (`TAG_NONE`).** `None` used to be the number
   `0.0` with `TAG_NUMBER`, so it printed as `0` and `None == 0` was true. It now
   has its own tag: it prints as `None` (top level and nested in containers),

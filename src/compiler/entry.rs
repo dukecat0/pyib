@@ -403,6 +403,23 @@ fn compile_units_inner(
         i32_type.fn_type(&[ptr_type.into()], false),
         None,
     );
+    // `int(s)` and `float(s)`. Both report where they stopped through the
+    // `endptr` out-parameter, which is what tells a full parse from a partial
+    // one -- `int("3a")` has to raise, not quietly yield 3.
+    let strtol_fn = module.add_function(
+        "strtol",
+        context
+            .i64_type()
+            .fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into()], false),
+        None,
+    );
+    let strtod_fn = module.add_function(
+        "strtod",
+        context
+            .f64_type()
+            .fn_type(&[ptr_type.into(), ptr_type.into()], false),
+        None,
+    );
     // The filesystem, kept to the two calls whose interface is a path and an
     // int: no `struct stat`, whose layout pyib would have to assume.
     let mkdir_fn = module.add_function(
@@ -667,6 +684,8 @@ fn compile_units_inner(
         memcpy_fn,
         memcmp_fn,
         strlen_fn,
+        strtol_fn,
+        strtod_fn,
         mkdir_fn,
         access_fn,
         getuid_fn,

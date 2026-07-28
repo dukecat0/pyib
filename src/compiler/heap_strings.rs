@@ -454,6 +454,213 @@ pub(crate) fn emit_number_to_string<'ctx>(
     })
 }
 
+/// `int(s)` / `float(s)`: parse a string's bytes into a number.
+///
+/// Both used to truncate the payload as a float, and a string's payload is its
+/// table id -- so `int("42")` gave back whichever id `"42"` happened to occupy.
+/// libc does the parsing; the work here is deciding whether it consumed the
+/// whole string, since a partial parse is a `ValueError` in CPython rather than
+/// the prefix's value.
+pub(crate) fn emit_string_to_number<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    subject: RuntimeValue<'ctx>,
+    want_int: bool,
+) -> Result<FloatValue<'ctx>, String> {
+    let id = float_to_i32(state, subject.value, "parse_id")?;
+    let text = emit_string_ptr(state, id)?;
+    let end_slot = state
+        .builder
+        .build_alloca(state.ptr_type, "parse_end")
+        .map_err(builder_error)?;
+
+    // strtol/strtod skip leading whitespace themselves and leave `end` at the
+    // first byte they did not consume.
+    let parsed = if want_int {
+        let raw = state
+            .builder
+            .build_call(
+                state.strtol_fn,
+                &[
+                    text.into(),
+                    end_slot.into(),
+                    state.i32_type.const_int(10, false).into(),
+                ],
+                "parse_strtol",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "strtol returned void".to_owned())?
+            .into_int_value();
+        state
+            .builder
+            .build_signed_int_to_float(raw, state.f64_type, "parse_int_f64")
+            .map_err(builder_error)?
+    } else {
+        state
+            .builder
+            .build_call(
+                state.strtod_fn,
+                &[text.into(), end_slot.into()],
+                "parse_strtod",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "strtod returned void".to_owned())?
+            .into_float_value()
+    };
+
+    let end = state
+        .builder
+        .build_load(state.ptr_type, end_slot, "parse_end_load")
+        .map_err(builder_error)?
+        .into_pointer_value();
+    // `end == text` means nothing was converted: an empty string, or one that
+    // starts with something that is not a number.
+    let consumed_something = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            state
+                .builder
+                .build_ptr_to_int(end, state.context.i64_type(), "parse_end_int")
+                .map_err(builder_error)?,
+            state
+                .builder
+                .build_ptr_to_int(text, state.context.i64_type(), "parse_text_int")
+                .map_err(builder_error)?,
+            "parse_consumed",
+        )
+        .map_err(builder_error)?;
+
+    // CPython allows whitespace on both sides, so skip any that trails the
+    // number; anything else left over makes the whole literal invalid.
+    let cursor_slot = state
+        .builder
+        .build_alloca(state.ptr_type, "parse_cursor")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(cursor_slot, end)
+        .map_err(builder_error)?;
+    emit_while_loop(
+        state,
+        "parse_tail",
+        |state| {
+            let cursor = state
+                .builder
+                .build_load(state.ptr_type, cursor_slot, "parse_tail_cursor")
+                .map_err(builder_error)?
+                .into_pointer_value();
+            let byte = emit_byte_at(state, cursor, state.i32_type.const_zero(), "parse_tail_byte")?;
+            emit_is_space(state, byte)
+        },
+        |state| {
+            let cursor = state
+                .builder
+                .build_load(state.ptr_type, cursor_slot, "parse_tail_step")
+                .map_err(builder_error)?
+                .into_pointer_value();
+            let next = emit_byte_ptr(
+                state,
+                cursor,
+                state.i32_type.const_int(1, false),
+                "parse_tail_next",
+            )?;
+            state
+                .builder
+                .build_store(cursor_slot, next)
+                .map_err(builder_error)?;
+            Ok(())
+        },
+    )?;
+    let cursor = state
+        .builder
+        .build_load(state.ptr_type, cursor_slot, "parse_tail_final")
+        .map_err(builder_error)?
+        .into_pointer_value();
+    let last = emit_byte_at(state, cursor, state.i32_type.const_zero(), "parse_last_byte")?;
+    let at_end = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            last,
+            state.context.i8_type().const_zero(),
+            "parse_at_end",
+        )
+        .map_err(builder_error)?;
+    let valid = state
+        .builder
+        .build_and(consumed_something, at_end, "parse_valid")
+        .map_err(builder_error)?;
+
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "no current function for a numeric conversion"))?;
+    let bad_bb = state.context.append_basic_block(function, "parse_bad");
+    let ok_bb = state.context.append_basic_block(function, "parse_ok");
+    state
+        .builder
+        .build_conditional_branch(valid, ok_bb, bad_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(bad_bb);
+    if state.uses_exceptions {
+        // CPython names the offending text, so the message is built here rather
+        // than interned whole.
+        let prefix = runtime_string_value(
+            state,
+            string_id(
+                state,
+                if want_int {
+                    "invalid literal for int() with base 10: "
+                } else {
+                    "could not convert string to float: "
+                },
+            )?,
+        )?;
+        let quote = runtime_string_value(state, string_id(state, "'")?)?;
+        let opened = emit_runtime_concat(state, prefix, quote)?;
+        let with_text = emit_runtime_concat(state, opened, subject)?;
+        let message = emit_runtime_concat(state, with_text, quote)?;
+        let code = state.i32_type.const_int(EXC_CODE_VALUE, false);
+        let instance = emit_construct_exception(
+            state,
+            unit,
+            code,
+            &[StackValueInfo {
+                runtime: message,
+                known_tag: Some(TAG_STRING),
+                known_string_id: None,
+                known_argparser_id: None,
+            }],
+        )?;
+        let instance_id = float_to_i32(state, instance.value, "parse_error_instance")?;
+        store_raised(state, code, instance_id)?;
+        emit_raise_transfer(state, unit, instruction)?;
+    } else {
+        // Nothing could catch it, so the program stops here -- silently, the
+        // same way `list.remove` of an absent value does.
+        state
+            .builder
+            .build_call(
+                state.exit_fn,
+                &[state.i32_type.const_int(1, false).into()],
+                "parse_bad_exit",
+            )
+            .map_err(builder_error)?;
+        state.builder.build_unreachable().map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(ok_bb);
+    Ok(parsed)
+}
+
 /// Convert any value to its `str()` representation.
 pub(crate) fn emit_to_string<'ctx>(
     state: &mut CompilerState<'ctx>,

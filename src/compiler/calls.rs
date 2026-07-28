@@ -591,14 +591,7 @@ pub(crate) fn emit_call<'ctx>(
                     format!("int expects one argument, got {argc}"),
                 ));
             }
-            let int_value = state
-                .builder
-                .build_float_to_signed_int(args[0].runtime.value, state.i32_type, "int_cast")
-                .map_err(builder_error)?;
-            let out = state
-                .builder
-                .build_signed_int_to_float(int_value, state.f64_type, "int_cast_f64")
-                .map_err(builder_error)?;
+            let out = emit_numeric_conversion(state, unit, instruction, args[0], true)?;
             push_number(state, unit, out)
         }
         Some(CallTarget::Float) => {
@@ -608,7 +601,8 @@ pub(crate) fn emit_call<'ctx>(
                     format!("float expects one argument, got {argc}"),
                 ));
             }
-            push_number(state, unit, args[0].runtime.value)
+            let out = emit_numeric_conversion(state, unit, instruction, args[0], false)?;
+            push_number(state, unit, out)
         }
         Some(CallTarget::Str) => {
             if args.len() != 1 {
@@ -1679,6 +1673,102 @@ pub(crate) fn emit_list_method<'ctx>(
             instruction,
             format!("list method '{name}' is not supported"),
         )),
+    }
+}
+
+/// `int(x)` / `float(x)`.
+///
+/// A string has to be parsed; anything else is already a number and only needs
+/// truncating, for `int`. The two used to share the truncating path, which read
+/// a string's table id as its value.
+fn emit_numeric_conversion<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    arg: StackValueInfo<'ctx>,
+    want_int: bool,
+) -> Result<FloatValue<'ctx>, String> {
+    // `int` truncates toward zero; `float` of a number is already the answer.
+    let truncate = |state: &mut CompilerState<'ctx>,
+                    value: FloatValue<'ctx>|
+     -> Result<FloatValue<'ctx>, String> {
+        if !want_int {
+            return Ok(value);
+        }
+        let whole = state
+            .builder
+            .build_float_to_signed_int(value, state.i32_type, "int_cast")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_signed_int_to_float(whole, state.f64_type, "int_cast_f64")
+            .map_err(builder_error)
+    };
+
+    match arg
+        .known_tag
+        .or_else(|| arg.runtime.tag.get_zero_extended_constant())
+    {
+        Some(TAG_STRING) => emit_string_to_number(state, unit, instruction, arg.runtime, want_int),
+        Some(_) => truncate(state, arg.runtime.value),
+        None => {
+            // The tag is only known at runtime -- a parameter, or a value out of
+            // a container. Branch on it rather than assuming a number.
+            let function = state
+                .builder
+                .get_insert_block()
+                .and_then(|block| block.get_parent())
+                .ok_or_else(|| error_at(instruction, "no current function for int()/float()"))?;
+            let result_ptr = state
+                .builder
+                .build_alloca(state.f64_type, "convert_result")
+                .map_err(builder_error)?;
+            let string_bb = state.context.append_basic_block(function, "convert_string");
+            let number_bb = state.context.append_basic_block(function, "convert_number");
+            let after_bb = state.context.append_basic_block(function, "convert_after");
+            let is_string = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    arg.runtime.tag,
+                    tag_const(state, TAG_STRING),
+                    "convert_is_string",
+                )
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_conditional_branch(is_string, string_bb, number_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(string_bb);
+            let parsed = emit_string_to_number(state, unit, instruction, arg.runtime, want_int)?;
+            state
+                .builder
+                .build_store(result_ptr, parsed)
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(number_bb);
+            let truncated = truncate(state, arg.runtime.value)?;
+            state
+                .builder
+                .build_store(result_ptr, truncated)
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(after_bb);
+            Ok(state
+                .builder
+                .build_load(state.f64_type, result_ptr, "convert_result_load")
+                .map_err(builder_error)?
+                .into_float_value())
+        }
     }
 }
 

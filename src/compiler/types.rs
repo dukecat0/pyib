@@ -221,6 +221,10 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) memcpy_fn: FunctionValue<'ctx>,
     pub(crate) memcmp_fn: FunctionValue<'ctx>,
     pub(crate) strlen_fn: FunctionValue<'ctx>,
+    /// `int(s)` / `float(s)`. libc does the parsing so the accepted syntax is
+    /// C's, which agrees with CPython on everything but `_` digit separators.
+    pub(crate) strtol_fn: FunctionValue<'ctx>,
+    pub(crate) strtod_fn: FunctionValue<'ctx>,
     /// `mkdir(path, mode)` and `access(path, mode)`. Deliberately not `stat`:
     /// reading `struct stat` means depending on its layout, which is why
     /// `is_dir`/`is_file` are still absent while `exists` is not.
