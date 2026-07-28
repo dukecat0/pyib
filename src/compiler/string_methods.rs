@@ -1418,16 +1418,17 @@ pub(crate) fn emit_string_count<'ctx>(
     })
 }
 
-/// `s.index(sub)`: the offset of the first occurrence, or `ValueError` when
-/// there is none. Only the *first* hit is wanted, so unlike `count` the cursor
-/// steps one byte at a time and overlap never arises.
-pub(crate) fn emit_string_index_of<'ctx>(
+/// The offset of the first occurrence of `needle` in `subject`, or `-1`.
+///
+/// The scan behind both `s.index(sub)` and `sub in s`: only the *first* hit is
+/// wanted, so unlike `count` the cursor steps one byte at a time and overlap
+/// never arises. An empty needle matches at 0, which is what makes
+/// `"" in "abc"` true and `"abc".index("")` zero, as in CPython.
+pub(crate) fn emit_string_find<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
-    instruction: &PyInstruction,
     subject: RuntimeValue<'ctx>,
     needle: RuntimeValue<'ctx>,
-) -> Result<RuntimeValue<'ctx>, String> {
+) -> Result<IntValue<'ctx>, String> {
     let subject_idx = emit_string_index(state, subject, "find_subject_idx")?;
     let needle_idx = emit_string_index(state, needle, "find_needle_idx")?;
     let length = emit_string_len(state, subject_idx)?;
@@ -1529,12 +1530,43 @@ pub(crate) fn emit_string_index_of<'ctx>(
         .build_load(state.i32_type, found_ptr, "find_result")
         .map_err(builder_error)?
         .into_int_value();
+    Ok(found)
+}
+
+/// `sub in s`. An `i1`, like the list and dict membership tests.
+pub(crate) fn emit_string_contains<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    subject: RuntimeValue<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let found = emit_string_find(state, subject, needle)?;
+    state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            found,
+            state.i32_type.const_int(u32::MAX as u64, false),
+            "str_contains",
+        )
+        .map_err(builder_error)
+}
+
+/// `s.index(sub)`: the offset of the first occurrence, or `ValueError` when
+/// there is none.
+pub(crate) fn emit_string_index_of<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    subject: RuntimeValue<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let found = emit_string_find(state, subject, needle)?;
     let absent = state
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
             found,
-            missing_marker,
+            state.i32_type.const_int(u32::MAX as u64, false),
             "find_absent",
         )
         .map_err(builder_error)?;

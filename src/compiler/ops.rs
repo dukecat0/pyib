@@ -590,10 +590,13 @@ pub(crate) fn emit_contains_op<'ctx>(
             }
             emit_sequence_contains(state, unit, container.runtime, needle)?
         }
+        // `sub in s` is a substring test, not an element test -- the one case
+        // where `in` does not mean "is one of the items".
+        Some(TAG_STRING) => emit_string_contains(state, container.runtime, needle)?,
         Some(other) => {
             return Err(error_at(
                 instruction,
-                format!("'in' is only supported for lists, tuples, and dicts (tag {other})"),
+                format!("'in' is only supported for strings, lists, tuples, and dicts (tag {other})"),
             ));
         }
         None => emit_contains_dynamic(state, unit, instruction, container.runtime, needle)?,
@@ -682,14 +685,44 @@ pub(crate) fn emit_contains_dynamic<'ctx>(
         Ok(())
     };
 
+    let current_block = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| error_at(instruction, "missing current block for CONTAINS_OP"))?;
+    let function = current_block
+        .get_parent()
+        .ok_or_else(|| error_at(instruction, "missing current function for CONTAINS_OP"))?;
+
+    // A string container means a substring test, and here its tag is only known
+    // at runtime. Split it off first so the list/dict logic below is unchanged.
+    let str_bb = state.context.append_basic_block(function, "contains_str");
+    let rest_bb = state.context.append_basic_block(function, "contains_rest");
+    let joined_bb = state.context.append_basic_block(function, "contains_joined");
+    let is_string = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            container.tag,
+            tag_const(state, TAG_STRING),
+            "contains_is_string",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_string, str_bb, rest_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(str_bb);
+    let str_bit = emit_string_contains(state, container, needle)?;
+    store_bit(state, str_bit)?;
+    state
+        .builder
+        .build_unconditional_branch(joined_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(rest_bb);
+
     if state.uses_dict && state.uses_list {
-        let current_block = state
-            .builder
-            .get_insert_block()
-            .ok_or_else(|| error_at(instruction, "missing current block for CONTAINS_OP"))?;
-        let function = current_block
-            .get_parent()
-            .ok_or_else(|| error_at(instruction, "missing current function for CONTAINS_OP"))?;
         let dict_bb = state.context.append_basic_block(function, "contains_dict");
         let seq_bb = state.context.append_basic_block(function, "contains_seq");
         let after_bb = state.context.append_basic_block(function, "contains_after");
@@ -731,11 +764,26 @@ pub(crate) fn emit_contains_dynamic<'ctx>(
         let seq_bit = emit_sequence_contains(state, unit, container, needle)?;
         store_bit(state, seq_bit)?;
     } else {
-        return Err(error_at(
-            instruction,
-            "'in' requires a list, tuple, or dict operand",
-        ));
+        // Neither table exists, so the string branch above is the only one a
+        // real container can take. Trap rather than read a dummy table.
+        state
+            .builder
+            .build_call(
+                state.exit_fn,
+                &[state.i32_type.const_int(1, false).into()],
+                "contains_not_a_container",
+            )
+            .map_err(builder_error)?;
+        state.builder.build_unreachable().map_err(builder_error)?;
     }
+
+    if !block_has_terminator(state) {
+        state
+            .builder
+            .build_unconditional_branch(joined_bb)
+            .map_err(builder_error)?;
+    }
+    state.builder.position_at_end(joined_bb);
 
     let flag = state
         .builder

@@ -200,8 +200,17 @@ iteration, printing).
   byte while `emit_string_table_init` records lengths in *characters*, so a
   non-ASCII string iterates by the wrong count and cuts multi-byte characters
   apart; and each character is a fresh table entry, so iterating a long string
-  leaks one allocation per character (ids are never reused). `'a' in 'abc'`
-  remains unimplemented.
+  leaks one allocation per character (ids are never reused).
+- [x] **`sub in s`.** `CONTAINS_OP` rejected a string container outright
+  ("'in' is only supported for lists, tuples, and dicts"). It now has a string
+  arm, at compile time where the container's tag is known and on a runtime tag
+  test where it is not, so `def has(hay, pin): return pin in hay` serves a
+  string, a list, a tuple, and a dict alike. `in` on a string is a *substring*
+  test rather than an element test, which is the one place the operator changes
+  meaning with its operand. The scan is shared with `str.index` --
+  `emit_string_find` returns the first offset or `-1`, and `index` adds the
+  `ValueError` on top -- so the two cannot disagree. Covered by
+  `tests/string_contains.py`.
 - [x] **`s[i]`.** String subscript is its own arm of `BINARY_SUBSCR`
   (`emit_string_subscript`), with CPython's negative indexing and
   `IndexError: string index out of range`. It had no arm at all before: a
