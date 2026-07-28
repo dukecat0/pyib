@@ -150,6 +150,60 @@ pub(crate) fn emit_string_char_at<'ctx>(
     emit_substring(state, source, index, state.i32_type.const_int(1, false))
 }
 
+/// `s[i]` as a fresh one-character string, with CPython's negative indexing and
+/// `IndexError` for anything outside the string.
+///
+/// A string is a container `BINARY_SUBSCR` has to recognise in its own right.
+/// Falling through to the list path read the list tables with a string id,
+/// which produced a wrong character rather than an error.
+pub(crate) fn emit_string_subscript<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    subject: RuntimeValue<'ctx>,
+    index: FloatValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = emit_string_index(state, subject, "subscr_str_id")?;
+    let length = emit_string_len(state, id)?;
+    // Signed, unlike `float_to_i32`: `fptoui` on a negative index is poison,
+    // and `s[-1]` has to survive the conversion to be wrapped below.
+    let raw = state
+        .builder
+        .build_float_to_signed_int(index, state.i32_type, "subscr_str_raw")
+        .map_err(builder_error)?;
+
+    // A negative index counts back from the end. Out-of-range stays out of
+    // range after the wrap, which is what the bounds check then catches.
+    let negative = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SLT,
+            raw,
+            state.i32_type.const_zero(),
+            "subscr_str_negative",
+        )
+        .map_err(builder_error)?;
+    let wrapped = state
+        .builder
+        .build_int_add(raw, length, "subscr_str_wrapped")
+        .map_err(builder_error)?;
+    let normalized = state
+        .builder
+        .build_select(negative, wrapped, raw, "subscr_str_index")
+        .map_err(builder_error)?
+        .into_int_value();
+
+    emit_index_bounds_check(
+        state,
+        unit,
+        instruction,
+        normalized,
+        length,
+        "string index out of range",
+    )?;
+    emit_string_char_at(state, subject, normalized)
+}
+
 /// The string id of a value, as an `i32` index into the table.
 pub(crate) fn emit_string_index<'ctx>(
     state: &mut CompilerState<'ctx>,

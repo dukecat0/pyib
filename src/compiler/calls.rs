@@ -1158,6 +1158,11 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                 .map_err(|msg| error_at(instruction, msg))?;
             push_value(state, unit, value)
         }
+        Some(TAG_STRING) => {
+            let value =
+                emit_string_subscript(state, unit, instruction, container.runtime, index.value)?;
+            push_value(state, unit, value)
+        }
         Some(_) => {
             if !state.uses_list {
                 return Err(error_at(instruction, "list subscript on non-list value"));
@@ -1245,6 +1250,44 @@ pub(crate) fn emit_binary_subscr<'ctx>(
             }
 
             state.builder.position_at_end(index_bb);
+
+            // A string is a container too, and here its tag is only known at
+            // runtime -- a parameter, or something read out of another
+            // container. Settle it with the same compare the known-tag arm
+            // above makes at compile time, so it cannot reach the list path.
+            let string_bb = state.context.append_basic_block(function, "subscr_string");
+            let other_bb = state.context.append_basic_block(function, "subscr_other");
+            let is_string = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    container.runtime.tag,
+                    tag_const(state, TAG_STRING),
+                    "subscr_is_string",
+                )
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_conditional_branch(is_string, string_bb, other_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(string_bb);
+            let string_value =
+                emit_string_subscript(state, unit, instruction, container.runtime, index.value)?;
+            state
+                .builder
+                .build_store(value_ptr, string_value.value)
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(tag_ptr, string_value.tag)
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(other_bb);
 
             if state.uses_dict && state.uses_list {
                 let dict_bb = state.context.append_basic_block(function, "subscr_dict");
@@ -1341,10 +1384,18 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     .build_unconditional_branch(after_bb)
                     .map_err(builder_error)?;
             } else {
-                return Err(error_at(
-                    instruction,
-                    "BINARY_SUBSCR requires list or dict support",
-                ));
+                // Neither table exists in this program, so the string branch
+                // above is the only one a real value can take. Trap rather than
+                // read a dummy table, the way the slice branch does.
+                state
+                    .builder
+                    .build_call(
+                        state.exit_fn,
+                        &[state.i32_type.const_int(1, false).into()],
+                        "subscr_not_a_container",
+                    )
+                    .map_err(builder_error)?;
+                state.builder.build_unreachable().map_err(builder_error)?;
             }
 
             if state.uses_dict && state.uses_list {

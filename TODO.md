@@ -200,9 +200,18 @@ iteration, printing).
   byte while `emit_string_table_init` records lengths in *characters*, so a
   non-ASCII string iterates by the wrong count and cuts multi-byte characters
   apart; and each character is a fresh table entry, so iterating a long string
-  leaks one allocation per character (ids are never reused). `s[i]` and
-  `'a' in 'abc'` remain unimplemented -- iteration is the only way into a
-  string's characters today.
+  leaks one allocation per character (ids are never reused). `'a' in 'abc'`
+  remains unimplemented.
+- [x] **`s[i]`.** String subscript is its own arm of `BINARY_SUBSCR`
+  (`emit_string_subscript`), with CPython's negative indexing and
+  `IndexError: string index out of range`. It had no arm at all before: a
+  known-string receiver hit the `Some(_)` catch-all and a receiver of unknown
+  type -- a parameter, or a value out of a container -- fell to the list
+  branch, so `s[i]` read the list tables with a string id and returned a wrong
+  character with no error. Both sites now test the tag, the dynamic one at
+  runtime. The index conversion is `build_float_to_signed_int`, not
+  `float_to_i32`, which is unsigned and makes `s[-1]` poison. Covered by
+  `tests/string_subscript.py`.
 - [x] **`None` as a distinct value (`TAG_NONE`).** `None` used to be the number
   `0.0` with `TAG_NUMBER`, so it printed as `0` and `None == 0` was true. It now
   has its own tag: it prints as `None` (top level and nested in containers),

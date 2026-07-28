@@ -72,6 +72,7 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "pop from empty list",
         "list.remove(x): x not in list",
         "substring not found",
+        "string index out of range",
     ]
 }
 
