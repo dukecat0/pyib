@@ -522,14 +522,23 @@ fn compile_units_inner(
     let false_string_id = intern_string(&mut string_ids, &mut string_values, "False");
     let none_string_id = intern_string(&mut string_ids, &mut string_values, "None");
     // Builtin constants are ordinary interned strings; the table is frozen once
-    // unit compilation starts, so they have to be reserved here.
-    for text in builtin_constant_texts() {
+    // unit compilation starts, so they have to be reserved here -- but only the
+    // ones this program could name. Seeding the whole registry meant a program
+    // with no strings in it still carried `string.hexdigits` and `os.devnull`.
+    let referenced = referenced_names(units);
+    for text in builtin_constant_texts(&referenced) {
         intern_string(&mut string_ids, &mut string_values, text);
     }
-    // Messages for the exceptions pyib raises itself, plus the empty string an
-    // argument-less exception carries and the quote KeyError renders with.
-    for text in exception_message_texts() {
-        intern_string(&mut string_ids, &mut string_values, text);
+    // Messages for the exceptions pyib raises itself. Every builtin operation
+    // that raises checks `uses_exceptions` first and exits silently without it,
+    // so in a program with no exception constructs none of these is reachable.
+    // The empty string is seeded either way: it is the message an argument-less
+    // exception carries, and other paths want it too.
+    intern_string(&mut string_ids, &mut string_values, "");
+    if uses_exceptions {
+        for text in exception_message_texts() {
+            intern_string(&mut string_ids, &mut string_values, text);
+        }
     }
     let num_string_constants = string_values.len();
 

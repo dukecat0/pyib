@@ -1315,6 +1315,39 @@ pub(crate) fn collect_function_defaults(units: &[CodeUnit]) -> HashMap<String, V
     defaults
 }
 
+/// Every name the program mentions, for deciding which stdlib constants have to
+/// be interned before the string table freezes.
+///
+/// Deliberately coarse. A name here does not mean the program reaches that
+/// stdlib member -- a local called `sep` looks the same as `os.sep` -- so this
+/// over-includes, which costs a few bytes. Under-including would be the
+/// dangerous direction, and it fails loudly rather than quietly: a constant
+/// missing from the table makes `string_id` return "string value 'x' is missing
+/// from string table", which fails the compile.
+pub(crate) fn referenced_names(units: &[CodeUnit]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for unit in units {
+        for instruction in &unit.instructions {
+            let argrepr = match instruction.opname.as_str() {
+                "LOAD_NAME" | "LOAD_GLOBAL" | "IMPORT_FROM" | "IMPORT_NAME" | "LOAD_ATTR"
+                | "LOAD_METHOD" | "STORE_NAME" | "STORE_GLOBAL" => instruction.argrepr.trim(),
+                _ => continue,
+            };
+            // A method-style load renders as `NULL|self + name`, and an import
+            // as a dotted path; take the whole thing and each component, since
+            // either spelling can be what names the member.
+            names.insert(argrepr.to_owned());
+            for part in argrepr.split([' ', '.', '|', '+']) {
+                let part = part.trim();
+                if !part.is_empty() {
+                    names.insert(part.to_owned());
+                }
+            }
+        }
+    }
+    names
+}
+
 pub(crate) fn collect_string_constants(units: &[CodeUnit]) -> (HashMap<String, usize>, Vec<String>) {
     let mut ids = HashMap::new();
     let mut values = Vec::new();

@@ -560,18 +560,30 @@ pub(crate) fn stdlib_member_needs(name: &str) -> (bool, bool) {
     (lists, dicts)
 }
 
-/// Every string the builtins need interned before any unit is compiled, since
+/// The strings the builtins need interned before any unit is compiled, since
 /// the table is frozen at that point (see `interned_fold_id`).
 ///
-/// Two kinds: the constants a program can name, and the literals the builtin
-/// *implementations* construct internally. The latter are easy to forget --
-/// `normpath` builds `"//"`, which only worked while a test happened to contain
-/// that literal itself.
-pub(crate) fn builtin_constant_texts() -> Vec<&'static str> {
+/// Two kinds, and they are gated differently.
+///
+/// The constants a program can *name* are included only when `referenced`
+/// contains the member's name. Seeding all of them made every binary carry the
+/// whole registry: a program with no strings at all was paying for
+/// `string.hexdigits`, `os.devnull` and `sys.platform`, ~19 constants it had no
+/// way to reach. `referenced` over-includes rather than under-includes, and
+/// under-including is a compile error rather than a wrong answer, so this is
+/// safe to keep tight.
+///
+/// The literals the builtin *implementations* construct internally are always
+/// included. They are not named in the source, so nothing in `referenced` could
+/// imply them -- and they are easy to forget: `normpath` builds `"//"`, which
+/// only worked while a test happened to contain that literal itself. Eleven
+/// bytes in total, which is not worth a second gating rule to save.
+pub(crate) fn builtin_constant_texts(referenced: &HashSet<String>) -> Vec<&'static str> {
     let mut texts: Vec<&'static str> = registry()
         .iter()
         .flat_map(|module| module.members.iter())
         .filter(|member| member.is_available())
+        .filter(|member| referenced.contains(member.name))
         .filter_map(|member| match member.kind {
             MemberKind::Text(value) => Some(value),
             _ => None,
@@ -766,9 +778,17 @@ mod tests {
         }
     }
 
+    /// Every available constant is reachable through the seeding path, given a
+    /// program that names it. The table freezes before any unit compiles, so a
+    /// member missing here is a compile error the first time someone reads it.
     #[test]
     fn constants_are_interned_before_compilation() {
-        let texts = builtin_constant_texts();
+        let referenced: HashSet<String> = registry()
+            .iter()
+            .flat_map(|module| module.members.iter())
+            .map(|member| member.name.to_owned())
+            .collect();
+        let texts = builtin_constant_texts(&referenced);
         for module in registry() {
             for member in &module.members {
                 if let MemberKind::Text(value) = member.kind {
@@ -783,6 +803,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// ...and a program that names none of them seeds none of them. Without
+    /// this the gate could silently stop gating and the only symptom would be
+    /// binaries quietly carrying the whole registry again.
+    #[test]
+    fn unreferenced_constants_are_not_interned() {
+        let texts = builtin_constant_texts(&HashSet::new());
+        // Only the literals the builtin implementations construct internally,
+        // which no source name implies.
+        assert_eq!(texts, vec!["", ".", "..", "/", "//", "HOME"]);
+
+        // Naming one member brings in that member and nothing else.
+        let referenced: HashSet<String> = ["hexdigits".to_owned()].into_iter().collect();
+        let texts = builtin_constant_texts(&referenced);
+        assert!(texts.contains(&"0123456789abcdefABCDEF"));
+        assert!(
+            !texts.contains(&"/dev/null"),
+            "os.devnull is not implied by naming string.hexdigits"
+        );
     }
 
     /// A function that builds a tuple or a list must say so, or it writes

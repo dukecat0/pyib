@@ -480,12 +480,19 @@ mod tests {
     #[test]
     fn container_growth() {
         // Past the initial id-table capacity of 256, so the outer arrays have to
-        // realloc while ids keep resolving. Ids are dense and ascending.
+        // realloc while ids keep resolving.
+        //
+        // Only *increasing* is asserted, not contiguous. `pyib_list_new` does
+        // hand ids out one at a time, but the tables are process-global and the
+        // test harness runs tests in parallel, so another test allocating a
+        // container interleaves. Asserting `previous + 1` passed until the
+        // string tests started building lists for `join`, then failed on
+        // whichever thread lost the race.
         let first = unsafe { pyib_list_new() };
         let mut previous = first;
         for _ in 0..400 {
             let id = unsafe { pyib_list_new() };
-            assert_eq!(id, previous + 1, "ids are handed out one at a time");
+            assert!(id > previous, "ids only ever move forward");
             previous = id;
         }
         // The first list is still readable after all that reallocation.
