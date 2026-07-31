@@ -489,19 +489,19 @@ pub(crate) fn emit_list_append_value<'ctx>(
     Ok(())
 }
 
+/// `xs.pop()`, always from the end -- `pop(i)` is not supported.
+///
+/// Only the removal moves: the emptiness check has to stay here because it
+/// raises, and reading the last element is two loads. `pyib_list_delete_at` on
+/// the last index shifts nothing, so this is the same work it always was, with
+/// one place that knows how a list shortens.
 pub(crate) fn emit_list_pop_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     instruction: &PyInstruction,
     list: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let id = float_to_i32(state, list.value, "pop_list_id")?;
-    let len_ptr = emit_list_length_ptr(state, unit, id)?;
-    let len = state
-        .builder
-        .build_load(state.i32_type, len_ptr, "list_len")
-        .map_err(builder_error)?
-        .into_int_value();
+    let len = emit_list_length(state, unit, list)?;
     // `[].pop()` would otherwise read index -1 and leave a negative length.
     emit_index_bounds_check(
         state,
@@ -518,97 +518,48 @@ pub(crate) fn emit_list_pop_value<'ctx>(
     let value = emit_list_load_index(state, unit, list, index)?;
     state
         .builder
-        .build_store(len_ptr, index)
+        .build_call(
+            state.rt.get("pyib_list_delete_at"),
+            &[list.value.into(), index.into()],
+            "list_pop_delete",
+        )
         .map_err(builder_error)?;
     Ok(value)
 }
 
+/// `xs.insert(i, v)`. The shift is `pyib_list_insert_at`.
+///
+/// The index conversion stays here and stays *unsigned*, which is what the
+/// emitted version did -- so a negative index is not Python's clamp-to-zero but
+/// a very large one. Preserved rather than fixed, because changing it is a
+/// behaviour change that belongs with the other negative-index work.
 pub(crate) fn emit_list_insert<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
     index: RuntimeValue<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let id = float_to_i32(state, list.value, "insert_list_id")?;
     let insert_pos = float_to_i32(state, index.value, "insert_index")?;
-    let len_ptr = emit_list_length_ptr(state, unit, id)?;
-    let len = state
+    state
         .builder
-        .build_load(state.i32_type, len_ptr, "list_len")
-        .map_err(builder_error)?
-        .into_int_value();
-    emit_ensure_list_capacity(state, unit, list, len)?;
-    let current_block = state
-        .builder
-        .get_insert_block()
-        .ok_or_else(|| "missing current block for list insert".to_owned())?;
-    let function = current_block
-        .get_parent()
-        .ok_or_else(|| "missing current function for list insert".to_owned())?;
-    let shift_bb = state
-        .context
-        .append_basic_block(function, "insert_shift");
-    let after_shift_bb = state
-        .context
-        .append_basic_block(function, "insert_after_shift");
-    let at_end = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            insert_pos,
-            len,
-            "insert_at_end",
+        .build_call(
+            state.rt.get("pyib_list_insert_at"),
+            &[
+                list.value.into(),
+                insert_pos.into(),
+                value.value.into(),
+                value.tag.into(),
+            ],
+            "list_insert_at",
         )
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_conditional_branch(at_end, after_shift_bb, shift_bb)
-        .map_err(builder_error)?;
-    state.builder.position_at_end(shift_bb);
-    let shift_i_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "insert_shift_i")
-        .map_err(builder_error)?;
-    let one = state.i32_type.const_int(1, false);
-    let shift_start = state
-        .builder
-        .build_int_sub(len, one, "insert_shift_start")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(shift_i_ptr, shift_start)
-        .map_err(builder_error)?;
-    emit_counted_loop_reverse(state, "insert_shift", shift_i_ptr, insert_pos, |state| {
-        let i = state
-            .builder
-            .build_load(state.i32_type, shift_i_ptr, "insert_shift_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        let src = emit_list_load_index(state, unit, list, i)?;
-        let dst = state
-            .builder
-            .build_int_add(i, one, "insert_shift_dst")
-            .map_err(builder_error)?;
-        emit_list_store_index(state, unit, list, dst, src)
-    })?;
-    state
-        .builder
-        .build_unconditional_branch(after_shift_bb)
-        .map_err(builder_error)?;
-    state.builder.position_at_end(after_shift_bb);
-    emit_list_store_index(state, unit, list, insert_pos, value)?;
-    let next_len = state
-        .builder
-        .build_int_add(len, one, "list_len_inc")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(len_ptr, next_len)
         .map_err(builder_error)?;
     Ok(())
 }
 
+/// `xs.remove(v)`. The scan is `pyib_list_find` and the shift
+/// `pyib_list_delete_at`; what stays here is the raise, which the runtime
+/// cannot do -- the same split `str.index` already uses.
 pub(crate) fn emit_list_remove<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
@@ -616,104 +567,46 @@ pub(crate) fn emit_list_remove<'ctx>(
     list: RuntimeValue<'ctx>,
     needle: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let id = float_to_i32(state, list.value, "remove_list_id")?;
-    let len_ptr = emit_list_length_ptr(state, unit, id)?;
-    let len = state
+    let found = state
         .builder
-        .build_load(state.i32_type, len_ptr, "list_len")
-        .map_err(builder_error)?
-        .into_int_value();
-    let i_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "remove_i")
-        .map_err(builder_error)?;
-    let found_pos_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "remove_found_pos")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(i_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(
-            found_pos_ptr,
-            state.i32_type.const_int(u32::MAX as u64, false),
+        .build_call(
+            state.rt.get("pyib_list_find"),
+            &[list.value.into(), needle.value.into(), needle.tag.into()],
+            "remove_find",
         )
-        .map_err(builder_error)?;
-    let sentinel = state.i32_type.const_int(u32::MAX as u64, false);
-    emit_counted_loop(state, "remove_scan", i_ptr, len, |state| {
-        let i = state
-            .builder
-            .build_load(state.i32_type, i_ptr, "remove_scan_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        let item = emit_list_load_index(state, unit, list, i)?;
-        let eq = emit_runtime_equal(state, item, needle)?;
-        let prev_pos = state
-            .builder
-            .build_load(state.i32_type, found_pos_ptr, "remove_prev_pos")
-            .map_err(builder_error)?
-            .into_int_value();
-        let not_yet_found = state
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::EQ,
-                prev_pos,
-                sentinel,
-                "remove_not_yet_found",
-            )
-            .map_err(builder_error)?;
-        let should_store = state
-            .builder
-            .build_and(not_yet_found, eq, "remove_should_store")
-            .map_err(builder_error)?;
-        let new_pos = state
-            .builder
-            .build_select(should_store, i, prev_pos, "remove_new_pos")
-            .map_err(builder_error)?
-            .into_int_value();
-        state
-            .builder
-            .build_store(found_pos_ptr, new_pos)
-            .map_err(builder_error)?;
-        Ok(())
-    })?;
-    let found_pos = state
-        .builder
-        .build_load(state.i32_type, found_pos_ptr, "remove_found_pos")
         .map_err(builder_error)?
-        .into_int_value();
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_list_find returned void".to_owned())?
+        .into_float_value();
+    // Signed, so the -1 sentinel survives the conversion.
+    let index = state
+        .builder
+        .build_float_to_signed_int(found, state.i32_type, "remove_index")
+        .map_err(builder_error)?;
     let not_found = state
         .builder
         .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            found_pos,
-            sentinel,
-            "remove_not_found_final",
+            inkwell::IntPredicate::SLT,
+            index,
+            state.i32_type.const_zero(),
+            "remove_not_found",
         )
         .map_err(builder_error)?;
-    let current_block = state
+
+    let function = state
         .builder
         .get_insert_block()
-        .ok_or_else(|| "missing current block for list remove".to_owned())?;
-    let function = current_block
-        .get_parent()
+        .and_then(|block| block.get_parent())
         .ok_or_else(|| "missing current function for list remove".to_owned())?;
-    let not_found_bb = state
-        .context
-        .append_basic_block(function, "remove_not_found");
-    let shift_bb = state
-        .context
-        .append_basic_block(function, "remove_shift");
-    let after_bb = state
-        .context
-        .append_basic_block(function, "remove_after");
+    let not_found_bb = state.context.append_basic_block(function, "remove_not_found");
+    let shift_bb = state.context.append_basic_block(function, "remove_found");
+    let after_bb = state.context.append_basic_block(function, "remove_after");
     state
         .builder
         .build_conditional_branch(not_found, not_found_bb, shift_bb)
         .map_err(builder_error)?;
+
     state.builder.position_at_end(not_found_bb);
     if state.uses_exceptions {
         emit_raise_builtin(
@@ -736,45 +629,15 @@ pub(crate) fn emit_list_remove<'ctx>(
             .map_err(builder_error)?;
         state.builder.build_unreachable().map_err(builder_error)?;
     }
+
     state.builder.position_at_end(shift_bb);
-    let found_pos = state
-        .builder
-        .build_load(state.i32_type, found_pos_ptr, "remove_found_pos")
-        .map_err(builder_error)?
-        .into_int_value();
-    let one = state.i32_type.const_int(1, false);
-    let shift_start = state
-        .builder
-        .build_int_add(found_pos, one, "remove_shift_start")
-        .map_err(builder_error)?;
-    let next_len = state
-        .builder
-        .build_int_sub(len, one, "remove_next_len")
-        .map_err(builder_error)?;
-    let shift_i_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "remove_shift_i")
-        .map_err(builder_error)?;
     state
         .builder
-        .build_store(shift_i_ptr, shift_start)
-        .map_err(builder_error)?;
-    emit_counted_loop(state, "remove_shift", shift_i_ptr, len, |state| {
-        let i = state
-            .builder
-            .build_load(state.i32_type, shift_i_ptr, "remove_shift_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        let src = emit_list_load_index(state, unit, list, i)?;
-        let dst = state
-            .builder
-            .build_int_sub(i, one, "remove_shift_dst")
-            .map_err(builder_error)?;
-        emit_list_store_index(state, unit, list, dst, src)
-    })?;
-    state
-        .builder
-        .build_store(len_ptr, next_len)
+        .build_call(
+            state.rt.get("pyib_list_delete_at"),
+            &[list.value.into(), index.into()],
+            "list_delete_at",
+        )
         .map_err(builder_error)?;
     state
         .builder
@@ -1465,25 +1328,6 @@ pub(crate) fn emit_list_tag_ptr<'ctx>(
     }
 }
 
-/// Make room to write at `index`. `pyib_list_reserve` in
-/// runtime/containers.c does the growing; the policy that a list can be asked
-/// to grow past double lives there, next to the buffers it reallocates.
-pub(crate) fn emit_ensure_list_capacity<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    _unit: &UnitState<'ctx>,
-    list: RuntimeValue<'ctx>,
-    index: IntValue<'ctx>,
-) -> Result<(), String> {
-    state
-        .builder
-        .build_call(
-            state.rt.get("pyib_list_reserve"),
-            &[list.value.into(), index.into()],
-            "list_reserve",
-        )
-        .map_err(builder_error)?;
-    Ok(())
-}
 
 pub(crate) struct SliceOperands<'ctx> {
     pub(crate) start_val: FloatValue<'ctx>,

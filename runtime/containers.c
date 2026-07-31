@@ -145,6 +145,44 @@ double pyib_list_find(double id_value, double needle, int32_t needle_tag) {
     return -1.0;
 }
 
+/* Open a gap at `index` and write into it.
+ *
+ * `index` is the caller's responsibility, as it is for `pyib_list_reserve`: the
+ * emitter bounds-checks first because only it can raise the Python error with
+ * the right message. Checking again here could not produce that, only a second
+ * diagnostic for the same mistake. */
+void pyib_list_insert_at(double id_value, int32_t index, double value, int32_t tag) {
+    int32_t id = pyib_list_index(id_value);
+    int32_t length = pyib_list_lengths[id];
+    /* Before the buffers are read: this can realloc them. */
+    pyib_list_reserve(id_value, length);
+    double *values = pyib_list_value_ptrs[id];
+    int32_t *tags = pyib_list_tag_ptrs[id];
+
+    for (int32_t i = length - 1; i >= index; i--) {
+        values[i + 1] = values[i];
+        tags[i + 1] = tags[i];
+    }
+    values[index] = value;
+    tags[index] = tag;
+    pyib_list_lengths[id] = length + 1;
+}
+
+/* Close the gap at `index`. Removing the last element shifts nothing, which is
+ * what makes this `pop()` as well as `remove()`. */
+void pyib_list_delete_at(double id_value, int32_t index) {
+    int32_t id = pyib_list_index(id_value);
+    int32_t length = pyib_list_lengths[id];
+    double *values = pyib_list_value_ptrs[id];
+    int32_t *tags = pyib_list_tag_ptrs[id];
+
+    for (int32_t i = index + 1; i < length; i++) {
+        values[i - 1] = values[i];
+        tags[i - 1] = tags[i];
+    }
+    pyib_list_lengths[id] = length - 1;
+}
+
 void pyib_list_free_all(void) {
     for (int32_t id = 0; id < pyib_next_list_id; id++) {
         free(pyib_list_value_ptrs[id]);

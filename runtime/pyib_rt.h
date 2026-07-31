@@ -106,6 +106,13 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
  * the new id. The one allocation point for runtime strings. */
 double pyib_str_new(const char *data, int32_t length);
 
+/* Append a buffer the table takes ownership of, without copying it. Internal to
+ * the runtime -- not in `RUNTIME_API`, because generated code has no business
+ * handing raw pointers across. A builder that has already sized and filled its
+ * output uses this so the operation stays at one allocation; handing the same
+ * buffer to `pyib_str_new` would copy it into a second. */
+double pyib_str_adopt(char *buffer, int32_t length);
+
 /* Content equality. Equal ids short-circuit; otherwise length then memcmp. */
 bool pyib_string_eq(double lhs, double rhs);
 
@@ -129,6 +136,12 @@ double pyib_str_replace(double subject, double from, double to);
 double pyib_str_count(double subject, double needle);
 /* Byte offset of the first occurrence, or -1. The caller raises ValueError. */
 double pyib_str_find(double subject, double needle);
+
+/* The two that cross into the list tables: `split` returns a fresh list of
+ * pieces, `join` consumes one. Declared after the id tables below in spirit --
+ * they are here because they are string methods. */
+double pyib_str_split(double subject, double separator);
+double pyib_str_join(double separator, double items);
 
 /* ------------------------------------------------------------------- tags */
 
@@ -217,6 +230,11 @@ double pyib_list_find(double id, double needle, int32_t needle_tag);
 /* Index of `key`, or -1 -- the same 32 bits as the `u32::MAX` sentinel the
  * emitter compares against. */
 int32_t pyib_dict_find(double id, double key, int32_t key_tag);
+
+/* Shift to open or close a gap at `index`, backing `insert` / `remove` / `pop`.
+ * The index is the caller's, already checked -- see the note at the definition. */
+void pyib_list_insert_at(double id, int32_t index, double value, int32_t tag);
+void pyib_list_delete_at(double id, int32_t index);
 
 /* Release every buffer and reset the table to empty. Only reachable from the
  * emitter's end-of-unit cleanup, which runs when nothing can still hold an id. */

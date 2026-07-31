@@ -308,14 +308,14 @@ What this deletes, replacing builder-call transcription with ordinary Rust:
 
 | Module | Lines at the start of Stage 0 | Now |
 |---|---|---|
-| `lists.rs` | 2,363 | 2,100 |
+| `lists.rs` | 2,363 | 1,944 |
 | `string_methods.rs` | 1,655 | 1,061 |
 | `printing.rs` | 1,129 | 255 |
 | `heap_strings.rs` | 820 | 801 |
 | `dicts.rs` | 779 | 570 |
 | `equality.rs` | 600 | 42 |
 
-Against ~1,130 lines of `runtime/` so far (including the header).
+Against ~1,190 lines of `runtime/` so far (including the header).
 
 ~7,300 lines of emitter become perhaps 2,500 lines of runtime that a normal
 `#[test]` can call. This is the single highest-value change in the document and
@@ -349,6 +349,40 @@ agnostic, which is why it is scheduled after the IR lands.
 Today `free` is called only to release the old buffer after a table grow and for
 scratch C strings. Every list, dict, object, generator frame, and runtime string
 leaks, so memory tracks *total* allocations.
+
+**Measured**, peak RSS in KB, over a loop that allocates and immediately drops
+one value per iteration:
+
+| iterations | one string each | one 3-element list each | CPython |
+|---|---|---|---|
+| 100,000 | 12,376 | 17,108 | 10,336 |
+| 200,000 | 22,512 | 31,888 | 10,172 |
+| 400,000 | 44,460 | 61,612 | 10,328 |
+
+Exactly linear once the ~2.2MB floor is subtracted: **~104 bytes per runtime
+string and ~149 bytes per list**, without bound. CPython is flat, because none
+of these values is live past its iteration.
+
+The useful way to state it is the crossover. A compiled binary starts around
+2MB against CPython's 10MB, so pyib is ahead until roughly **80,000 string
+allocations or 55,000 list allocations**, and behind linearly and forever after
+that. Short-lived tools stay comfortably on the right side; anything with a
+long-running loop that builds values does not.
+
+Two notes on why this is not a language problem. It is not fixed by moving the
+runtime to Rust: the design has no owner to run a `Drop`. Ids index global
+tables that only grow, and a `Vec<Vec<f64>>` in that shape never drops either,
+because the table outlives every value in it. And it predates the runtime moving
+to C — the emitted version allocated identically.
+
+**The bounds check in `pyib_id_index` depends on this and must be revisited
+here.** It is sound only because ids are never reused: the watermark rises
+monotonically, so an id below it always names the object it named when it was
+handed out. `RegionExit` rolls the id counters *back*, so after a rollback a
+stale id is once again below the watermark — pointing at a different object. The
+check would still pass and read the wrong thing, which is precisely the class of
+bug it exists to catch. Whatever reclaims ids needs to carry a generation
+alongside them, or the check needs to become something else.
 
 A tracing GC is the wrong fix, and not only on cost grounds: locals are allocas
 and the operand stack is an alloca, so after mem2reg the live references sit in
@@ -544,11 +578,26 @@ Both scans compare with `pyib_deep_equal` rather than `emit_runtime_equal`. That
 is not a semantic change: an element's tag is a load rather than a constant, so
 `emit_runtime_equal` always reached the same call anyway.
 
-Still to move, roughly in order of payoff: `pop` / `insert` / `remove` (each
-raises, so the split is the one `str.index` already uses -- the scan returns a
-sentinel and the emitter raises), then `heap_strings.rs`'s remaining builders.
-`split` and `join` were left behind because they build lists; the tables having
-moved is what unblocks them.
+**Then the shifts.** `insert` / `remove` / `pop` came down to two primitives,
+`pyib_list_insert_at` and `pyib_list_delete_at`, which open and close a gap;
+removing the last element shifts nothing, which is what makes `pop` the same
+call. `remove`'s scan is `pyib_list_find`, already there for `.index()`.
+
+The split for the raising cases is the one `str.index` established: **the runtime
+returns a sentinel and the emitter raises.** The runtime cannot construct a
+Python exception -- `exceptions.rs` still owns that -- and it should not try, so
+`pyib_list_find` returns -1 and the emitter turns that into
+`ValueError: list.remove(x): x not in list`. `pop`'s emptiness check stays in the
+emitter for the same reason.
+
+`lists.rs` went 2,100 -> 1,944, and `emit_ensure_list_capacity` and
+`emit_counted_loop_reverse` fell dead with them. No size change on the sample
+programs, because none of them call these methods -- unlike the scans, which
+every attribute access reached.
+
+Still to move: `heap_strings.rs`'s remaining builders, and `split` / `join`,
+which were left behind because they build lists -- the tables having moved is
+what unblocks them.
 
 When porting a helper, match its allocation count — see the note under *The
 runtime moves out*.
@@ -559,35 +608,88 @@ This was originally written down as an expedient, with a Rust staticlib as the
 destination. The bitcode link changed the calculus, and the decision is now
 deliberate.
 
-**The version coupling runs the wrong way for Rust.** Linking bitcode means the
-producer's LLVM has to be readable by inkwell's. With C that is a free choice:
-`build.rs` looks for a clang matching inkwell and degrades to the archive when
-it finds none. With Rust it is not a choice at all — rustc's LLVM ships with the
-toolchain and moves every six weeks. Measured on the machine this was written
-on, `rustc --emit=llvm-bc` (LLVM 22.1.2, rustc 1.95) is rejected by both
-installed LLVMs:
+**The version coupling is a smaller obstacle than it first looked.** Linking
+bitcode means the producer's LLVM has to be readable by inkwell's, and today
+`rustc --emit=llvm-bc` (LLVM 22.1.2, rustc 1.95) is rejected by both LLVMs
+installed here:
 
 ```
 LLVM 18: Unknown attribute kind (102)   Producer: LLVM22.1.2-rust-1.95.0-stable
 LLVM 20: Unknown attribute kind (105)   Producer: LLVM22.1.2-rust-1.95.0-stable
 ```
 
-Making that work means pinning inkwell's LLVM feature, the system LLVM dev
-package, and the rustc version together, and re-pinning on every `rustup
-update`. The alternative is a Rust staticlib on the archive path, which needs no
-version agreement — and costs exactly what the archive column above costs: a
-trivial program's `.text` goes 513 → 1,772, and both benchmarks give back their
-10%.
+But inkwell 0.9 — already the dependency — offers `llvm22-1`, which matches
+rustc's LLVM *exactly*, so the versions line up at the current release of both.
+Bitcode is backward-readable, so moving inkwell up to 22 would keep the C path
+working and add the Rust one; it is not a trade. What remains is real but
+smaller than "they cannot line up":
+
+- `llvm-22-dev` is not installable here. The configured `apt.llvm.org` source is
+  pinned to `llvm-toolchain-noble-20`.
+- The reader must be at least the producer, and llvm-sys support lands after an
+  LLVM release while rustc adopts quickly, so there are windows where rustc
+  cannot be updated. A `rust-toolchain.toml` pin handles it.
+- Moving inkwell 18 → 22 is four majors of API churn in the emitter. That is the
+  largest item, and it has nothing to do with the runtime's language.
+
+**What actually costs, measured.** `equal.c` was ported to `no_std` Rust and
+linked in place of the C on the archive path. Behaviour is identical on
+`container_equality`, `classes` and `dict_basic`. `.text` grows by a **fixed
+~3,970 bytes** in all three — 18%, 20% and 57% respectively.
+
+The constant is the tell. It is not the equality logic being bigger; it is
+`core::fmt`, dragged in by `panic_bounds_check` formatting an index-and-length
+message. The three largest added symbols are `core::str::count::do_count_chars`
+(1,464 B), `core::fmt::Formatter::pad_integral` (1,265 B) and integer `Display`.
+The `#[panic_handler]` here discards the message and calls `pyib_trap_bad_id`,
+so all of it is dead weight that `--gc-sections` cannot see is dead.
+
+That floor lands hardest on exactly the programs this project is best at: a
+trivial program is 513 bytes of `.text`, so +4KB is an eightfold increase.
+
+**The obvious escape was tested and does not work.** On nightly 1.99 the old
+`panic_immediate_abort` cargo feature has been promoted to a real strategy,
+`panic = "immediate-abort"`, and with `-Zbuild-std` it does close the gap
+completely — `.text` lands within 99–112 bytes of C on all three programs. But
+it closes it by **removing the diagnostic**. `immediate-abort` emits a bare
+`ud2` and never calls `#[panic_handler]`, so a failed bounds check goes from
+
+```
+pyib: internal error: list id 7 is out of range (2 live)      exit 1
+```
+
+to `Illegal instruction (core dumped)`, exit 132. The 4KB it deletes *is* the
+machinery that turns a failed check into a message. That trades directly against
+property 2, and for a worse failure mode than the C has now.
+
+For completeness, `-Zbuild-std` with ordinary `panic = "abort"` keeps the
+message and costs **+31KB** — far worse than the precompiled `core`. Rebuilding
+`core` only pays off in combination with the strategy that removes the reporting.
+
+So the revisit condition is not "immediate-abort stabilises". It is a panic
+strategy that aborts *through the handler* without dragging in formatting, which
+does not appear to exist. Failing that, the fourth option is explicit checks that
+call `pyib_trap_bad_id` and never let a slice panic — size parity and the message
+kept, but that is manual bounds checking, which is the one thing Rust was being
+brought in to provide.
+
+Three smaller frictions, all worth knowing before trying again: `--emit=obj`
+leaves `core::panicking` undefined, so it has to be `--crate-type=staticlib`;
+the shipped `libcore` is built `panic=unwind`, so a `rust_eh_personality` stub is
+needed by hand even under `-C panic=abort`; and the unstable strategy needs both
+`cargo-features = ["panic-immediate-abort"]` and `-Zbuild-std`.
 
 **The safety argument is answered directly instead.** The real case for Rust was
 never ergonomics; it was that `pyib_id_index` is an unchecked `f64`→`i32` cast
 used to index every table, so a bug in the tag analysis becomes an arbitrary
-read inside the *user's* binary — which is the exact opposite of what "if a
-program compiles, it runs" promises. That hazard is a bounds check at the places
-an id becomes a table index, not a language. See *Trapping bad ids* below.
+read inside the *user's* binary — the exact opposite of what "if a program
+compiles, it runs" promises. The Rust port does get those checks from the
+language, for free, which is the genuine win. In C they are ~200 bytes of
+`trap.c` plus the per-call-site compare measured under *Trapping bad ids* —
+still well under the 4KB.
 
-Revisit this if the LLVM versions ever line up without being forced to. The
-boundary is a C ABI, so the move stays contained.
+So: C, on size and on diagnostics, with the toolchain argument demoted to a
+footnote. Nothing currently available changes that.
 
 ### Trapping bad ids
 

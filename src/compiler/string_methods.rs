@@ -398,342 +398,66 @@ pub(crate) fn emit_string_index_of<'ctx>(
 }
 
 
-/// `s.split(sep)` with an explicit, non-empty separator.
+/// `s.split(sep)`. `pyib_str_split` in runtime/strings.c, which returns the
+/// list of pieces as a payload.
 ///
-/// An empty separator is `ValueError` in CPython. pyib has no exception to raise
-/// from a builtin here, so it yields `[s]` rather than looping forever.
+/// It was the last string method left in the emitter, and only because it
+/// builds a list; the list tables moved to the runtime, so the reason is gone.
+/// The two divergences from CPython -- no whitespace-splitting form, and `[s]`
+/// for an empty separator rather than `ValueError` -- moved with it and are
+/// documented at the definition.
 pub(crate) fn emit_string_split<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
     subject: RuntimeValue<'ctx>,
     separator: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let subject_idx = emit_string_index(state, subject, "split_subject_idx")?;
-    let sep_idx = emit_string_index(state, separator, "split_sep_idx")?;
-    let length = emit_string_len(state, subject_idx)?;
-    let sep_len = emit_string_len(state, sep_idx)?;
-    let source = emit_string_ptr(state, subject_idx)?;
-    let sep_ptr = emit_string_ptr(state, sep_idx)?;
-
-    let list_id = allocate_list(state, unit)?;
-    let list = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(list_id, state.f64_type, "split_list_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_LIST),
-    };
-
-    let start_ptr = state
+    let value = state
         .builder
-        .build_alloca(state.i32_type, "split_start")
-        .map_err(builder_error)?;
-    let cursor_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "split_cursor")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(start_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(cursor_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-
-    let sep_empty = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::SLE,
-            sep_len,
-            state.i32_type.const_zero(),
-            "split_sep_empty",
+        .build_call(
+            state.rt.get("pyib_str_split"),
+            &[subject.value.into(), separator.value.into()],
+            "str_split",
         )
-        .map_err(builder_error)?;
-
-    emit_while_loop(
-        state,
-        "split_scan",
-        |state| {
-            let cursor = state
-                .builder
-                .build_load(state.i32_type, cursor_ptr, "split_cursor_load")
-                .map_err(builder_error)?
-                .into_int_value();
-            let reach = state
-                .builder
-                .build_int_add(cursor, sep_len, "split_reach")
-                .map_err(builder_error)?;
-            let in_range = state
-                .builder
-                .build_int_compare(inkwell::IntPredicate::SLE, reach, length, "split_in_range")
-                .map_err(builder_error)?;
-            // An empty separator would match at every position forever.
-            let not_empty = state
-                .builder
-                .build_not(sep_empty, "split_not_empty")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_and(in_range, not_empty, "split_continue")
-                .map_err(builder_error)
-        },
-        |state| {
-            let cursor = state
-                .builder
-                .build_load(state.i32_type, cursor_ptr, "split_body_cursor")
-                .map_err(builder_error)?
-                .into_int_value();
-            let matches =
-                emit_bytes_match(state, source, cursor, sep_ptr, sep_len, "split_match")?;
-            let function = state
-                .builder
-                .get_insert_block()
-                .and_then(|block| block.get_parent())
-                .ok_or_else(|| "missing function in split body".to_owned())?;
-            let hit_bb = state.context.append_basic_block(function, "split_hit");
-            let miss_bb = state.context.append_basic_block(function, "split_miss");
-            let join_bb = state.context.append_basic_block(function, "split_next");
-            state
-                .builder
-                .build_conditional_branch(matches, hit_bb, miss_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(hit_bb);
-            let start = state
-                .builder
-                .build_load(state.i32_type, start_ptr, "split_hit_start")
-                .map_err(builder_error)?
-                .into_int_value();
-            let width = state
-                .builder
-                .build_int_sub(cursor, start, "split_piece_width")
-                .map_err(builder_error)?;
-            let piece = emit_substring(state, source, start, width)?;
-            emit_list_append_value(state, unit, list, piece)?;
-            let after = state
-                .builder
-                .build_int_add(cursor, sep_len, "split_after")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(start_ptr, after)
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(cursor_ptr, after)
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_unconditional_branch(join_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(miss_bb);
-            let stepped = state
-                .builder
-                .build_int_add(cursor, state.i32_type.const_int(1, false), "split_step")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(cursor_ptr, stepped)
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_unconditional_branch(join_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(join_bb);
-            Ok(())
-        },
-    )?;
-
-    // Whatever follows the last separator is always a piece, including "" when
-    // the string ends with the separator.
-    let start = state
-        .builder
-        .build_load(state.i32_type, start_ptr, "split_tail_start")
         .map_err(builder_error)?
-        .into_int_value();
-    let tail_width = state
-        .builder
-        .build_int_sub(length, start, "split_tail_width")
-        .map_err(builder_error)?;
-    let tail = emit_substring(state, source, start, tail_width)?;
-    emit_list_append_value(state, unit, list, tail)?;
-    Ok(list)
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_split returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue {
+        value,
+        tag: tag_const(state, TAG_LIST),
+    })
 }
 
-/// `sep.join(items)`. Elements are assumed to be strings; a non-string element
-/// is `TypeError` in CPython but is read as a string id here.
+/// `sep.join(items)`. `pyib_str_join` in runtime/strings.c.
+///
+/// Elements are read as string ids without a tag check, which is what the
+/// emitted version did; CPython raises `TypeError`. A non-string element now
+/// surfaces as an out-of-range string id from `pyib_id_index` rather than as a
+/// silently wrong answer, which is an improvement but still not the right error.
 pub(crate) fn emit_string_join<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
     separator: RuntimeValue<'ctx>,
     items: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let sep_idx = emit_string_index(state, separator, "join_sep_idx")?;
-    let sep_len = emit_string_len(state, sep_idx)?;
-    let sep_ptr = emit_string_ptr(state, sep_idx)?;
-    let count = emit_list_length(state, unit, items)?;
-
-    // Pass one: total size, so the buffer is allocated exactly once.
-    let total_ptr = state
+    let value = state
         .builder
-        .build_alloca(state.i32_type, "join_total")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(total_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "join_i")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(index_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    emit_counted_loop(state, "join_size", index_ptr, count, |state| {
-        let index = state
-            .builder
-            .build_load(state.i32_type, index_ptr, "join_size_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        let element = emit_list_load_index(state, unit, items, index)?;
-        let element_idx = emit_string_index(state, element, "join_size_element_idx")?;
-        let element_len = emit_string_len(state, element_idx)?;
-        let total = state
-            .builder
-            .build_load(state.i32_type, total_ptr, "join_size_total")
-            .map_err(builder_error)?
-            .into_int_value();
-        let next = state
-            .builder
-            .build_int_add(total, element_len, "join_size_next")
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(total_ptr, next)
-            .map_err(builder_error)?;
-        Ok(())
-    })?;
-
-    // Separators sit between elements, so there are `count - 1` of them.
-    let gaps = state
-        .builder
-        .build_int_sub(count, state.i32_type.const_int(1, false), "join_gaps")
-        .map_err(builder_error)?;
-    let has_gaps = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::SGT,
-            count,
-            state.i32_type.const_zero(),
-            "join_has_gaps",
+        .build_call(
+            state.rt.get("pyib_str_join"),
+            &[separator.value.into(), items.value.into()],
+            "str_join",
         )
-        .map_err(builder_error)?;
-    let safe_gaps = state
-        .builder
-        .build_select(has_gaps, gaps, state.i32_type.const_zero(), "join_safe_gaps")
         .map_err(builder_error)?
-        .into_int_value();
-    let sep_total = state
-        .builder
-        .build_int_mul(safe_gaps, sep_len, "join_sep_total")
-        .map_err(builder_error)?;
-    let elements_total = state
-        .builder
-        .build_load(state.i32_type, total_ptr, "join_elements_total")
-        .map_err(builder_error)?
-        .into_int_value();
-    let total = state
-        .builder
-        .build_int_add(elements_total, sep_total, "join_total_size")
-        .map_err(builder_error)?;
-    let size = state
-        .builder
-        .build_int_add(total, state.i32_type.const_int(1, false), "join_alloc_size")
-        .map_err(builder_error)?;
-    let buffer = emit_malloc(state, size, "join_alloc")?;
-
-    // Pass two: copy.
-    let pos_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "join_pos")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(pos_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(index_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    emit_counted_loop(state, "join_copy", index_ptr, count, |state| {
-        let index = state
-            .builder
-            .build_load(state.i32_type, index_ptr, "join_copy_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        let pos = state
-            .builder
-            .build_load(state.i32_type, pos_ptr, "join_copy_pos")
-            .map_err(builder_error)?
-            .into_int_value();
-        // Emit the separator before every element except the first.
-        let needs_sep = state
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::SGT,
-                index,
-                state.i32_type.const_zero(),
-                "join_needs_sep",
-            )
-            .map_err(builder_error)?;
-        let copy_len = state
-            .builder
-            .build_select(needs_sep, sep_len, state.i32_type.const_zero(), "join_sep_len")
-            .map_err(builder_error)?
-            .into_int_value();
-        let sep_dest = emit_byte_ptr(state, buffer, pos, "join_sep_dest")?;
-        state
-            .builder
-            .build_call(
-                state.memcpy_fn,
-                &[sep_dest.into(), sep_ptr.into(), copy_len.into()],
-                "join_sep_copy",
-            )
-            .map_err(builder_error)?;
-        let after_sep = state
-            .builder
-            .build_int_add(pos, copy_len, "join_after_sep")
-            .map_err(builder_error)?;
-
-        let element = emit_list_load_index(state, unit, items, index)?;
-        let element_idx = emit_string_index(state, element, "join_copy_element_idx")?;
-        let element_len = emit_string_len(state, element_idx)?;
-        let element_ptr = emit_string_ptr(state, element_idx)?;
-        let element_dest = emit_byte_ptr(state, buffer, after_sep, "join_element_dest")?;
-        state
-            .builder
-            .build_call(
-                state.memcpy_fn,
-                &[element_dest.into(), element_ptr.into(), element_len.into()],
-                "join_element_copy",
-            )
-            .map_err(builder_error)?;
-        let next_pos = state
-            .builder
-            .build_int_add(after_sep, element_len, "join_next_pos")
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(pos_ptr, next_pos)
-            .map_err(builder_error)?;
-        Ok(())
-    })?;
-
-    emit_finish_string(state, buffer, total)
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_join returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue {
+        value,
+        tag: tag_const(state, TAG_STRING),
+    })
 }
 
 /// The offset of the first occurrence of `needle` in `subject`, or `-1`.

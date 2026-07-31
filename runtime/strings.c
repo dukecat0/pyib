@@ -67,7 +67,7 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
  * operation into two plus a free. That cost is measurable on a string-heavy
  * loop, so `lower`, `upper` and `replace` below all build in place and adopt.
  */
-static double str_adopt(char *buffer, int32_t length) {
+double pyib_str_adopt(char *buffer, int32_t length) {
     int32_t id = pyib_next_string_id;
     str_reserve(id);
     buffer[length] = '\0';
@@ -82,7 +82,7 @@ double pyib_str_new(const char *data, int32_t length) {
     if (length > 0) {
         memcpy(buffer, data, (size_t)length);
     }
-    return str_adopt(buffer, length);
+    return pyib_str_adopt(buffer, length);
 }
 
 /* ---------------------------------------------------------- comparison */
@@ -182,7 +182,7 @@ double pyib_str_lower(double subject) {
         unsigned char byte = (unsigned char)source[i];
         buffer[i] = (char)(byte >= 'A' && byte <= 'Z' ? byte + 32 : byte);
     }
-    return str_adopt(buffer, length);
+    return pyib_str_adopt(buffer, length);
 }
 
 double pyib_str_upper(double subject) {
@@ -193,7 +193,7 @@ double pyib_str_upper(double subject) {
         unsigned char byte = (unsigned char)source[i];
         buffer[i] = (char)(byte >= 'a' && byte <= 'z' ? byte - 32 : byte);
     }
-    return str_adopt(buffer, length);
+    return pyib_str_adopt(buffer, length);
 }
 
 /* The ASCII whitespace str.strip() removes with no argument. */
@@ -285,5 +285,86 @@ double pyib_str_replace(double subject, double from, double to) {
             buffer[out++] = source[cursor++];
         }
     }
-    return str_adopt(buffer, total);
+    return pyib_str_adopt(buffer, total);
+}
+
+/* ----------------------------------------------------------- split / join */
+
+/* These two were the last string methods left in the emitter, and only because
+ * they cross into the list tables -- `split` builds a list and `join` consumes
+ * one. Those tables live here now (containers.c), so the reason is gone. */
+
+/* `s.split(sep)`.
+ *
+ * Two divergences from CPython, both inherited from the emitted version rather
+ * than chosen here. There is no whitespace-splitting `split()` -- the separator
+ * is always explicit, which the emitter enforces. And an empty separator is
+ * `ValueError` in CPython; a builtin here has no way to raise, so the scan below
+ * is skipped and the whole string comes back as the single tail piece, giving
+ * `[s]`. Looping instead would never terminate, since an empty needle matches at
+ * every position. */
+double pyib_str_split(double subject, double separator) {
+    const char *source = str_ptr(subject);
+    const char *sep = str_ptr(separator);
+    int32_t length = str_len(subject);
+    int32_t sep_len = str_len(separator);
+
+    double list = (double)(uint32_t)pyib_list_new();
+
+    int32_t start = 0;
+    if (sep_len > 0) {
+        for (int32_t cursor = 0; cursor + sep_len <= length;) {
+            if (matches_at(source, cursor, sep, sep_len)) {
+                pyib_list_append(list, pyib_str_new(source + start, cursor - start),
+                                 PYIB_TAG_STRING);
+                cursor += sep_len;
+                start = cursor;
+            } else {
+                cursor++;
+            }
+        }
+    }
+    /* Whatever follows the last separator is always a piece, including "" when
+     * the string ends with the separator. */
+    pyib_list_append(list, pyib_str_new(source + start, length - start), PYIB_TAG_STRING);
+    return list;
+}
+
+/* `sep.join(items)`.
+ *
+ * Elements are read as string ids without checking their tag; a non-string
+ * element is `TypeError` in CPython and is read as a string id here. Inherited,
+ * and the reason `pyib_id_index` catches it as an out-of-range string id rather
+ * than as a type error.
+ *
+ * Sized in a counting pass so the result is one allocation, then adopted rather
+ * than copied -- see the note on `pyib_str_adopt`. */
+double pyib_str_join(double separator, double items) {
+    const char *sep = str_ptr(separator);
+    int32_t sep_len = str_len(separator);
+    int32_t list = pyib_list_index(items);
+    int32_t count = pyib_list_lengths[list];
+    const double *elements = pyib_list_value_ptrs[list];
+
+    int32_t total = 0;
+    for (int32_t i = 0; i < count; i++) {
+        total += pyib_str_length(elements[i]);
+    }
+    /* Separators sit between elements, so there are `count - 1` of them. */
+    if (count > 0) {
+        total += (count - 1) * sep_len;
+    }
+
+    char *buffer = malloc((size_t)total + 1);
+    int32_t out = 0;
+    for (int32_t i = 0; i < count; i++) {
+        if (i > 0) {
+            memcpy(buffer + out, sep, (size_t)sep_len);
+            out += sep_len;
+        }
+        int32_t element_len = pyib_str_length(elements[i]);
+        memcpy(buffer + out, pyib_str_buffer(elements[i]), (size_t)element_len);
+        out += element_len;
+    }
+    return pyib_str_adopt(buffer, total);
 }

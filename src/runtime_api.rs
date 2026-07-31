@@ -105,6 +105,9 @@ runtime_api! {
     fn pyib_str_replace(subject: F64, from: F64, to: F64) -> F64;
     fn pyib_str_count(subject: F64, needle: F64) -> F64;
     fn pyib_str_find(subject: F64, needle: F64) -> F64;
+    // The two that cross into the list tables.
+    fn pyib_str_split(subject: F64, separator: F64) -> F64;
+    fn pyib_str_join(separator: F64, items: F64) -> F64;
 
     // Printing and equality. Both recurse into container elements at runtime,
     // because an element's tag is not known while emitting.
@@ -121,6 +124,8 @@ runtime_api! {
     fn pyib_list_count(id: F64, needle: F64, needle_tag: I32) -> F64;
     fn pyib_list_find(id: F64, needle: F64, needle_tag: I32) -> F64;
     fn pyib_dict_find(id: F64, key: F64, key_tag: I32) -> I32;
+    fn pyib_list_insert_at(id: F64, index: I32, value: F64, tag: I32) -> Void;
+    fn pyib_list_delete_at(id: F64, index: I32) -> Void;
     fn pyib_list_free_all() -> Void;
     fn pyib_dict_free_all() -> Void;
 }
@@ -220,9 +225,14 @@ mod tests {
             "l",       // 8
             "L",       // 9
             "abcabc",  // 10
+            "a,b,c",   // 11
+            ",",       // 12
+            "a,,b",    // 13
+            "a,",      // 14
         ]);
         let (hello, he, lo, upper_hello, empty) = (ids[0], ids[1], ids[2], ids[3], ids[4]);
         let (pad, xyx, x, l, big_l, abcabc) = (ids[5], ids[6], ids[7], ids[8], ids[9], ids[10]);
+        let (a_b_c, comma, a_gap_b, a_trail) = (ids[11], ids[12], ids[13], ids[14]);
 
         // Equality is by content, and ids are not canonical: a runtime copy of
         // "hello" must still compare equal to the constant.
@@ -269,6 +279,40 @@ mod tests {
         assert_eq!(unsafe { pyib_str_find(hello, lo) }, 3.0);
         assert_eq!(unsafe { pyib_str_find(hello, empty) }, 0.0);
         assert_eq!(unsafe { pyib_str_find(hello, xyx) }, -1.0);
+
+        // split and join, the two that reach into the list tables. Until those
+        // moved to the runtime these could only be exercised by compiling a
+        // program; the `os.path` fuzz corpus is still the broader check.
+        assert_eq!(pieces(unsafe { pyib_str_split(a_b_c, comma) }), ["a", "b", "c"]);
+        // An empty field between two separators is a piece, and so is the empty
+        // tail after a trailing one.
+        assert_eq!(pieces(unsafe { pyib_str_split(a_gap_b, comma) }), ["a", "", "b"]);
+        assert_eq!(pieces(unsafe { pyib_str_split(a_trail, comma) }), ["a", ""]);
+        assert_eq!(pieces(unsafe { pyib_str_split(hello, comma) }), ["hello"]);
+        // Documented divergence: CPython raises ValueError on an empty
+        // separator. Looping would not terminate, so the whole string comes
+        // back as one piece.
+        assert_eq!(pieces(unsafe { pyib_str_split(hello, empty) }), ["hello"]);
+
+        let joined = install_lists(&[
+            &[(he, TAG_STRING), (lo, TAG_STRING)],
+            &[],
+            &[(he, TAG_STRING)],
+        ]);
+        assert_eq!(text(unsafe { pyib_str_join(comma, joined[0]) }), "he,lo");
+        assert_eq!(text(unsafe { pyib_str_join(comma, joined[1]) }), "", "no elements, no separators");
+        assert_eq!(text(unsafe { pyib_str_join(comma, joined[2]) }), "he", "one element, no separators");
+        assert_eq!(text(unsafe { pyib_str_join(empty, joined[0]) }), "helo");
+    }
+
+    /// The text of every element of a list of strings.
+    fn pieces(list: f64) -> Vec<String> {
+        unsafe {
+            let index = list as usize;
+            let length = *pyib_list_lengths.add(index) as usize;
+            let values = *pyib_list_value_ptrs.add(index);
+            (0..length).map(|i| text(*values.add(i))).collect()
+        }
     }
 
     // Tags, spelled out rather than imported: `compiler::types` is private to
@@ -276,6 +320,7 @@ mod tests {
     // numbers to `runtime/pyib_rt.h`.
     const TAG_NUMBER: i32 = 0;
     const TAG_BOOL: i32 = 1;
+    const TAG_STRING: i32 = 4;
     const TAG_LIST: i32 = 5;
     const TAG_DICT: i32 = 6;
     const TAG_TUPLE: i32 = 7;
