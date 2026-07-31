@@ -194,34 +194,25 @@ pub(crate) fn emit_register_string<'ctx>(
         .map_err(builder_error)
 }
 
-/// Format a numeric value as a decimal string (matching `print`'s `%.15g`).
+/// `str(n)`, and every f-string interpolation of a number.
+/// `pyib_str_from_number` in runtime/strings.c, which keeps the `%.15g` format
+/// and the reason a whole float prints as `42`.
 pub(crate) fn emit_number_to_string<'ctx>(
     state: &mut CompilerState<'ctx>,
     value: FloatValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let buffer = emit_malloc(state, state.i32_type.const_int(32, false), "num_str_buf")?;
-    let fmt = state
-        .builder
-        .build_global_string_ptr("%.15g", "num_str_fmt")
-        .map_err(builder_error)?;
-    let written = state
+    let id = state
         .builder
         .build_call(
-            state.snprintf_fn,
-            &[
-                buffer.into(),
-                state.i32_type.const_int(32, false).into(),
-                fmt.as_pointer_value().into(),
-                value.into(),
-            ],
-            "num_str_len",
+            state.rt.get("pyib_str_from_number"),
+            &[value.into()],
+            "str_from_number",
         )
         .map_err(builder_error)?
         .try_as_basic_value()
         .basic()
-        .ok_or_else(|| "snprintf returned void".to_owned())?
-        .into_int_value();
-    let id = emit_register_string(state, buffer, written)?;
+        .ok_or_else(|| "pyib_str_from_number returned void".to_owned())?
+        .into_float_value();
     Ok(RuntimeValue {
         value: id,
         tag: tag_const(state, TAG_STRING),
@@ -748,54 +739,30 @@ pub(crate) fn emit_format_substitute<'ctx>(
     })
 }
 
-/// Concatenate two runtime strings into a freshly allocated buffer.
+/// `a + b` on two strings. `pyib_str_concat` in runtime/strings.c.
+///
+/// This had nine call sites, each emitting the same two memcpys and a
+/// terminator store, so it is the largest per-call-site duplication left in the
+/// string paths.
 pub(crate) fn emit_runtime_concat<'ctx>(
     state: &mut CompilerState<'ctx>,
     lhs: RuntimeValue<'ctx>,
     rhs: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let lhs_id = float_to_i32(state, lhs.value, "concat_lhs_id")?;
-    let rhs_id = float_to_i32(state, rhs.value, "concat_rhs_id")?;
-    let lhs_ptr = emit_string_ptr(state, lhs_id)?;
-    let lhs_len = emit_string_len(state, lhs_id)?;
-    let rhs_ptr = emit_string_ptr(state, rhs_id)?;
-    let rhs_len = emit_string_len(state, rhs_id)?;
-    let total = state
+    let value = state
         .builder
-        .build_int_add(lhs_len, rhs_len, "concat_len")
-        .map_err(builder_error)?;
-    let buf_size = state
-        .builder
-        .build_int_add(total, state.i32_type.const_int(1, false), "concat_buf_size")
-        .map_err(builder_error)?;
-    let buffer = emit_malloc(state, buf_size, "concat_buf")?;
-    state
-        .builder
-        .build_call(state.memcpy_fn, &[buffer.into(), lhs_ptr.into(), lhs_len.into()], "concat_copy_lhs")
-        .map_err(builder_error)?;
-    let second = unsafe {
-        state
-            .builder
-            .build_in_bounds_gep(state.context.i8_type(), buffer, &[lhs_len], "concat_second")
-            .map_err(builder_error)?
-    };
-    state
-        .builder
-        .build_call(state.memcpy_fn, &[second.into(), rhs_ptr.into(), rhs_len.into()], "concat_copy_rhs")
-        .map_err(builder_error)?;
-    let terminator = unsafe {
-        state
-            .builder
-            .build_in_bounds_gep(state.context.i8_type(), buffer, &[total], "concat_terminator")
-            .map_err(builder_error)?
-    };
-    state
-        .builder
-        .build_store(terminator, state.context.i8_type().const_zero())
-        .map_err(builder_error)?;
-    let id = emit_register_string(state, buffer, total)?;
+        .build_call(
+            state.rt.get("pyib_str_concat"),
+            &[lhs.value.into(), rhs.value.into()],
+            "str_concat",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_concat returned void".to_owned())?
+        .into_float_value();
     Ok(RuntimeValue {
-        value: id,
+        value,
         tag: tag_const(state, TAG_STRING),
     })
 }

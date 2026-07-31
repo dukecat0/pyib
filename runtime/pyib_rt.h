@@ -137,6 +137,10 @@ double pyib_str_count(double subject, double needle);
 /* Byte offset of the first occurrence, or -1. The caller raises ValueError. */
 double pyib_str_find(double subject, double needle);
 
+/* Concatenation, and the number rendering `str(n)` and f-strings share. */
+double pyib_str_concat(double lhs, double rhs);
+double pyib_str_from_number(double value);
+
 /* The two that cross into the list tables: `split` returns a fresh list of
  * pieces, `join` consumes one. Declared after the id tables below in spirit --
  * they are here because they are string methods. */

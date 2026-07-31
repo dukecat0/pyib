@@ -9,6 +9,7 @@
 
 #include "pyib_rt.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -286,6 +287,35 @@ double pyib_str_replace(double subject, double from, double to) {
         }
     }
     return pyib_str_adopt(buffer, total);
+}
+
+/* ------------------------------------------------------------- building */
+
+double pyib_str_concat(double lhs, double rhs) {
+    int32_t lhs_len = str_len(lhs);
+    int32_t rhs_len = str_len(rhs);
+    int32_t total = lhs_len + rhs_len;
+    char *buffer = malloc((size_t)total + 1);
+    memcpy(buffer, str_ptr(lhs), (size_t)lhs_len);
+    memcpy(buffer + lhs_len, str_ptr(rhs), (size_t)rhs_len);
+    return pyib_str_adopt(buffer, total);
+}
+
+/* `str(n)`, and the rendering every f-string interpolation of a number goes
+ * through.
+ *
+ * `%.15g` is the same format `print` uses, which is why a whole float shows as
+ * `42` rather than CPython's `42.0` -- pyib has one number type, and the
+ * divergence belongs to that rather than to this function.
+ *
+ * The buffer is a fixed 32 bytes because `%.15g` cannot exceed 24 including the
+ * sign, exponent and terminator. `snprintf` returns what it *would* have
+ * written, so a format that could overflow would corrupt the adopt below; that
+ * is safe for this one format and would not be for a wider one. */
+double pyib_str_from_number(double value) {
+    char *buffer = malloc(32);
+    int written = snprintf(buffer, 32, "%.15g", value);
+    return pyib_str_adopt(buffer, written);
 }
 
 /* ----------------------------------------------------------- split / join */

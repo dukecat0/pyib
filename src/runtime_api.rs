@@ -105,6 +105,8 @@ runtime_api! {
     fn pyib_str_replace(subject: F64, from: F64, to: F64) -> F64;
     fn pyib_str_count(subject: F64, needle: F64) -> F64;
     fn pyib_str_find(subject: F64, needle: F64) -> F64;
+    fn pyib_str_concat(lhs: F64, rhs: F64) -> F64;
+    fn pyib_str_from_number(value: F64) -> F64;
     // The two that cross into the list tables.
     fn pyib_str_split(subject: F64, separator: F64) -> F64;
     fn pyib_str_join(separator: F64, items: F64) -> F64;
@@ -303,6 +305,25 @@ mod tests {
         assert_eq!(text(unsafe { pyib_str_join(comma, joined[1]) }), "", "no elements, no separators");
         assert_eq!(text(unsafe { pyib_str_join(comma, joined[2]) }), "he", "one element, no separators");
         assert_eq!(text(unsafe { pyib_str_join(empty, joined[0]) }), "helo");
+
+        // Concatenation and number rendering: nine and two call sites in the
+        // emitter respectively, and neither had any coverage below the
+        // differential suite.
+        assert_eq!(text(unsafe { pyib_str_concat(he, lo) }), "helo");
+        assert_eq!(text(unsafe { pyib_str_concat(hello, empty) }), "hello");
+        assert_eq!(text(unsafe { pyib_str_concat(empty, empty) }), "");
+
+        assert_eq!(text(unsafe { pyib_str_from_number(42.0) }), "42");
+        assert_eq!(text(unsafe { pyib_str_from_number(-1.5) }), "-1.5");
+        assert_eq!(text(unsafe { pyib_str_from_number(0.0) }), "0");
+        // %.15g, so a whole float loses its .0 -- the single-number-type
+        // divergence, not a formatting choice made here.
+        assert_eq!(text(unsafe { pyib_str_from_number(3.0) }), "3");
+        // Widest output the fixed 32-byte buffer has to hold.
+        assert_eq!(
+            text(unsafe { pyib_str_from_number(-1.23456789012345e-308) }).len(),
+            22
+        );
     }
 
     /// The text of every element of a list of strings.
