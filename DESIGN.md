@@ -223,22 +223,42 @@ operation on both sides and make them match. Second, this was straightforward to
 find and fix precisely because the code had become readable C; the same bug
 expressed as builder calls is the kind that hides for a long time.
 
-LTO across the boundary is therefore *not* required, which is a good thing:
+**Amended after the print/equality port.** The paragraph above holds for
+strings and *does not generalise*, which is worth stating plainly because the
+first version of this document drew the general conclusion.
+
+`printing.rs` and `equality.rs` moved next, and both regressed ~10% with no
+allocation change at all: a comparison-and-dict-probe loop went 0.10s → 0.11s
+and a container-printing loop 0.25s → 0.28s. Rebuilding the same IR with
+`-flto -fuse-ld=lld` recovered it (0.10s and 0.26s), so here the variable
+really is cross-module inlining.
+
+The difference is how much work one call does. `pyib_string_eq` runs a `memcmp`
+over a buffer, so the call is amortised. `pyib_deep_equal` on two numbers is
+three instructions, and `pyib_print_value`'s dispatch folds to a single arm
+whenever the caller's tag is a compile-time constant -- which it usually is at
+the top level. Those are exactly the cases an internal function got inlined and
+specialised into, and an external one does not.
+
+So the rule for the remaining ports is **both**: match the allocation count, and
+check whether the helper is small enough that the call is the cost. The second
+one implies a decision that is still open, because turning LTO on is not free --
 `cc` uses `/usr/bin/cc` (Apple clang 17 on this machine) while the link uses
 homebrew clang 20, and cross-version LTO fails outright with `LLVM ERROR:
-Unsupported stack probing method`. Same-compiler LTO does work, and buys nothing
-measurable. Leave it off.
+Unsupported stack probing method`. Same-compiler LTO does work. The target
+pipeline above already assumes it; Stage 0 has not turned it on, and the 10%
+stands until it does.
 
 What this deletes, replacing builder-call transcription with ordinary Rust:
 
-| Module | Lines today |
-|---|---|
-| `lists.rs` | 2,363 |
-| `string_methods.rs` | 1,655 |
-| `printing.rs` | 1,129 |
-| `heap_strings.rs` | 820 |
-| `dicts.rs` | 779 |
-| `equality.rs` | 600 |
+| Module | Lines at the start of Stage 0 | Now |
+|---|---|---|
+| `lists.rs` | 2,363 | 2,363 |
+| `string_methods.rs` | 1,655 | 1,061 |
+| `printing.rs` | 1,129 | 255 |
+| `heap_strings.rs` | 820 | 801 |
+| `dicts.rs` | 779 | 779 |
+| `equality.rs` | 600 | 42 |
 
 ~7,300 lines of emitter become perhaps 2,500 lines of runtime that a normal
 `#[test]` can call. This is the single highest-value change in the document and
@@ -408,13 +428,37 @@ implementation fails `cargo build`.
 
 Moved so far: the string table, `pyib_string_eq`, `pyib_string_cmp`, and
 `startswith` / `endswith` / `lower` / `upper` / `strip` / `lstrip` / `rstrip` /
-`replace` / `count` / `index`. `string_methods.rs` went 1,655 → 807 lines.
+`replace` / `count` / `index` (`runtime/strings.c`), then `pyib_print_value`
+(`runtime/print.c`) and `pyib_deep_equal` (`runtime/equal.c`).
+`string_methods.rs` went 1,655 → 1,061; `printing.rs` 1,129 → 255 and
+`equality.rs` 600 → 42, the remainder in each being call sites and the
+compile-time cases that decide whether to make the call at all.
 
-Still to move, roughly in order of payoff: `printing.rs` (1,129) and
-`equality.rs` (600), then `heap_strings.rs`'s remaining builders, then the
-container operations in `lists.rs` (2,363) and `dicts.rs` (779) — which need the
-list and dict tables to move the way the string table already has. `split` and
-`join` are deliberately left behind for now because they build lists.
+The print/equality move needed one thing the string move did not: the id tables
+those two *read*. Rather than move the tables — that is the `lists.rs` /
+`dicts.rs` job, and it is where allocation and growth live — the direction is
+simply reversed for them. The generated module defines `pyib_list_value_ptrs`,
+`pyib_dict_key_values`, `pyib_exc_codes` and the rest with external linkage, and
+`runtime/pyib_rt.h` declares them `extern`. Two consequences worth knowing:
+
+* Those globals are now defined even in a program that builds no lists or dicts,
+  because a precompiled runtime names every table and the linker has to resolve
+  each one. The arm that would read a null table is unreachable, since the tag
+  cannot occur. The old `uses_list` / `uses_dict` dummy-global trick existed only
+  to keep the *emitted* printer from loading a dummy, and is gone.
+* Exception class names are program-specific, so they could not move as code.
+  The module emits `pyib_exc_class_names` as a constant array and the runtime
+  indexes it, replacing a switch with one string constant per arm.
+
+`src/runtime_api.rs` also defines those symbols for pyib's own link, since
+`LINK_GUARD` drags every archive member in; that is what lets a `#[test]` build
+a list table by hand and call `pyib_deep_equal` on it directly.
+
+Still to move, roughly in order of payoff: `heap_strings.rs`'s remaining
+builders, then the container operations in `lists.rs` (2,363) and `dicts.rs`
+(779) — which need the list and dict tables to move the way the string table
+already has. `split` and `join` are deliberately left behind for now because
+they build lists.
 
 Two notes for whoever continues it. The runtime is **C, not Rust**: `cc` puts
 the archive in OUT_DIR *and* links it into pyib, so `#[test]` can call the

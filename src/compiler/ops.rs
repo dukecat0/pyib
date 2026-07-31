@@ -801,36 +801,10 @@ pub(crate) fn emit_contains_dynamic<'ctx>(
         .map_err(builder_error)
 }
 
-/// Numbers and bools compare across tags (`True == 1` is true in Python), so
-/// they are folded into one class before tags are compared.
-pub(crate) fn emit_is_numeric_tag<'ctx>(
-    state: &CompilerState<'ctx>,
-    tag: IntValue<'ctx>,
-    name: &str,
-) -> Result<IntValue<'ctx>, String> {
-    let is_number = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            tag,
-            tag_const(state, TAG_NUMBER),
-            &format!("{name}_is_number"),
-        )
-        .map_err(builder_error)?;
-    let is_bool = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            tag,
-            tag_const(state, TAG_BOOL),
-            &format!("{name}_is_bool"),
-        )
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_or(is_number, is_bool, &format!("{name}_is_numeric"))
-        .map_err(builder_error)
-}
+// `emit_is_numeric_tag` lived here: numbers and bools compare across tags
+// (`True == 1` in Python), so they were folded into one class before tags were
+// compared. Its only caller was the emitted `pyib_deep_equal`; the rule is now
+// `is_numeric_tag` in runtime/equal.c.
 
 /// Value equality with Python's tag rules. Shared by `==`/`!=`, `in`,
 /// `.count()`, `.index()`, and dict key lookup so they all agree.

@@ -83,6 +83,25 @@ macro_rules! internal_global {
     }};
 }
 
+/// A table the linked runtime reads. Same storage as `internal_global!`, but
+/// external so the `extern` declarations in `runtime/pyib_rt.h` bind to it --
+/// the reverse of the string table, which the runtime defines and this module
+/// declares. Allocation and growth stay in the emitter, so the definition
+/// belongs here; `print.c` and `equal.c` only ever read.
+///
+/// These are defined even in a program that builds no lists or dicts. The
+/// runtime is compiled once and names every table, so the linker has to resolve
+/// each one; the arm that would read it is simply unreachable, because the
+/// corresponding tag cannot occur.
+macro_rules! shared_global {
+    ($module:expr, $ty:expr, $name:expr) => {{
+        let gv = $module.add_global($ty, None, $name);
+        gv.set_linkage(Linkage::External);
+        gv.set_initializer(&$ty.const_zero());
+        gv.as_pointer_value()
+    }};
+}
+
 /// Why a compile attempt stopped.
 enum CompileFailure {
     /// A module body would not lower. The module cannot exist, but the program
@@ -208,30 +227,16 @@ fn compile_units_inner(
     let stack_type = f64_type.array_type(STACK_DEPTH);
     let tag_stack_type = i32_type.array_type(STACK_DEPTH);
 
-    let (
-        list_value_ptrs_ptr,
-        list_tag_ptrs_ptr,
-        list_lengths_ptr,
-        list_capacities_ptr,
-        next_list_id_ptr,
-        list_table_capacity_ptr,
-    );
-    if uses_list {
-        list_value_ptrs_ptr = internal_global!(&module, ptr_type, "pyib_list_value_ptrs");
-        list_tag_ptrs_ptr = internal_global!(&module, ptr_type, "pyib_list_tag_ptrs");
-        list_lengths_ptr = internal_global!(&module, ptr_type, "pyib_list_lengths");
-        list_capacities_ptr = internal_global!(&module, ptr_type, "pyib_list_capacities");
-        next_list_id_ptr = internal_global!(&module, i32_type, "pyib_next_list_id");
-        list_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_list_table_capacity");
-    } else {
-        let dummy = internal_global!(&module, ptr_type, "_");
-        list_value_ptrs_ptr = dummy;
-        list_tag_ptrs_ptr = dummy;
-        list_lengths_ptr = dummy;
-        list_capacities_ptr = dummy;
-        next_list_id_ptr = dummy;
-        list_table_capacity_ptr = dummy;
-    }
+    // The three columns the runtime reads are shared; the rest only the emitter
+    // touches. `uses_list` no longer gates the definitions -- it used to,
+    // because the emitted printer had to avoid loading a dummy, and the printer
+    // is C now. It still gates the code paths, which is where it earns its keep.
+    let list_value_ptrs_ptr = shared_global!(&module, ptr_type, "pyib_list_value_ptrs");
+    let list_tag_ptrs_ptr = shared_global!(&module, ptr_type, "pyib_list_tag_ptrs");
+    let list_lengths_ptr = shared_global!(&module, ptr_type, "pyib_list_lengths");
+    let list_capacities_ptr = internal_global!(&module, ptr_type, "pyib_list_capacities");
+    let next_list_id_ptr = internal_global!(&module, i32_type, "pyib_next_list_id");
+    let list_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_list_table_capacity");
 
     // One entry per live generator: which function it belongs to, where to
     // resume, its stack pointer, and the two heap buffers holding its frame.
@@ -286,36 +291,15 @@ fn compile_units_inner(
         object_table_capacity_ptr = dummy;
     }
 
-    let (
-        dict_key_values_ptr,
-        dict_key_tags_ptr,
-        dict_values_ptr,
-        dict_value_tags_ptr,
-        dict_lengths_ptr,
-        dict_capacities_ptr,
-        next_dict_id_ptr,
-        dict_table_capacity_ptr,
-    );
-    if uses_dict {
-        dict_key_values_ptr = internal_global!(&module, ptr_type, "pyib_dict_key_values");
-        dict_key_tags_ptr = internal_global!(&module, ptr_type, "pyib_dict_key_tags");
-        dict_values_ptr = internal_global!(&module, ptr_type, "pyib_dict_values");
-        dict_value_tags_ptr = internal_global!(&module, ptr_type, "pyib_dict_value_tags");
-        dict_lengths_ptr = internal_global!(&module, ptr_type, "pyib_dict_lengths");
-        dict_capacities_ptr = internal_global!(&module, ptr_type, "pyib_dict_capacities");
-        next_dict_id_ptr = internal_global!(&module, i32_type, "pyib_next_dict_id");
-        dict_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_dict_table_capacity");
-    } else {
-        let dummy = internal_global!(&module, ptr_type, "_");
-        dict_key_values_ptr = dummy;
-        dict_key_tags_ptr = dummy;
-        dict_values_ptr = dummy;
-        dict_value_tags_ptr = dummy;
-        dict_lengths_ptr = dummy;
-        dict_capacities_ptr = dummy;
-        next_dict_id_ptr = dummy;
-        dict_table_capacity_ptr = dummy;
-    }
+    // Shared and unconditional for the same reason as the list columns above.
+    let dict_key_values_ptr = shared_global!(&module, ptr_type, "pyib_dict_key_values");
+    let dict_key_tags_ptr = shared_global!(&module, ptr_type, "pyib_dict_key_tags");
+    let dict_values_ptr = shared_global!(&module, ptr_type, "pyib_dict_values");
+    let dict_value_tags_ptr = shared_global!(&module, ptr_type, "pyib_dict_value_tags");
+    let dict_lengths_ptr = shared_global!(&module, ptr_type, "pyib_dict_lengths");
+    let dict_capacities_ptr = internal_global!(&module, ptr_type, "pyib_dict_capacities");
+    let next_dict_id_ptr = internal_global!(&module, i32_type, "pyib_next_dict_id");
+    let dict_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_dict_table_capacity");
 
     let floor_fn = module.add_function(
         "llvm.floor.f64",
@@ -348,9 +332,10 @@ fn compile_units_inner(
     let exc_current_value_ptr = internal_global!(&module, i32_type, "pyib_exc_current_value");
     // Exception instances, in the id-table shape lists and dicts use: four
     // parallel columns grown together, starting empty.
-    let exc_codes_ptr = internal_global!(&module, ptr_type, "pyib_exc_codes");
-    let exc_messages_ptr = internal_global!(&module, ptr_type, "pyib_exc_messages");
-    let exc_args_ptr = internal_global!(&module, ptr_type, "pyib_exc_args");
+    // The three the runtime printer reads are shared; causes stay internal.
+    let exc_codes_ptr = shared_global!(&module, ptr_type, "pyib_exc_codes");
+    let exc_messages_ptr = shared_global!(&module, ptr_type, "pyib_exc_messages");
+    let exc_args_ptr = shared_global!(&module, ptr_type, "pyib_exc_args");
     let exc_causes_ptr = internal_global!(&module, ptr_type, "pyib_exc_causes");
     let next_exc_id_ptr = internal_global!(&module, i32_type, "pyib_next_exc_id");
     let exc_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_exc_table_capacity");
@@ -382,6 +367,38 @@ fn compile_units_inner(
         .collect();
     parents_global.set_initializer(&i32_type.const_array(&parent_values));
     let exc_parents_ptr = parents_global.as_pointer_value();
+
+    // Class names by code, for the runtime printer's `repr()`. This is the one
+    // thing in `pyib_print_value` that could not simply move to C: the table is
+    // program-specific, because a user-defined subclass gets a code appended
+    // after the builtins. The emitted printer switched over the codes with a
+    // string constant per arm; `runtime/print.c` indexes this instead.
+    let class_name_ptrs: Vec<_> = exc_classes
+        .names
+        .iter()
+        .enumerate()
+        .map(|(code, name)| {
+            let text = context.const_string(name.as_bytes(), true);
+            let global =
+                module.add_global(text.get_type(), None, &format!("pyib_exc_class_name_{code}"));
+            global.set_linkage(Linkage::Internal);
+            global.set_constant(true);
+            global.set_initializer(&text);
+            global.as_pointer_value()
+        })
+        .collect();
+    let class_names_global = module.add_global(
+        ptr_type.array_type(class_name_ptrs.len() as u32),
+        None,
+        "pyib_exc_class_names",
+    );
+    class_names_global.set_linkage(Linkage::External);
+    class_names_global.set_constant(true);
+    class_names_global.set_initializer(&ptr_type.const_array(&class_name_ptrs));
+    let class_count_global = module.add_global(i32_type, None, "pyib_exc_class_count");
+    class_count_global.set_linkage(Linkage::External);
+    class_count_global.set_constant(true);
+    class_count_global.set_initializer(&i32_type.const_int(class_name_ptrs.len() as u64, false));
 
     let snprintf_fn = module.add_function(
         "snprintf",
@@ -485,28 +502,13 @@ fn compile_units_inner(
     // rather than being inlined -- now C ones.
     let string_eq_fn = rt.get("pyib_string_eq");
     let string_cmp_fn = rt.get("pyib_string_cmp");
-    // Declared up front so its own body (emitted later) can call itself for
-    // nested container elements.
-    let print_value_fn = module.add_function(
-        "pyib_print_value",
-        context.void_type().fn_type(
-            &[f64_type.into(), i32_type.into(), i32_type.into()],
-            false,
-        ),
-        None,
-    );
-    print_value_fn.set_linkage(Linkage::Internal);
-    // Same reason: `[[1], [2]] == [[1], [2]]` recurses into elements whose tags
-    // are runtime values, so the comparison is a self-calling function too.
-    let deep_equal_fn = module.add_function(
-        "pyib_deep_equal",
-        context.bool_type().fn_type(
-            &[f64_type.into(), i32_type.into(), f64_type.into(), i32_type.into()],
-            false,
-        ),
-        None,
-    );
-    deep_equal_fn.set_linkage(Linkage::Internal);
+    // Rendering a value and comparing two structurally both have to recurse
+    // into container elements at *runtime*, because an element's tag is not
+    // known while emitting. They used to be self-calling functions built here;
+    // they are runtime/print.c and runtime/equal.c now, and the id tables they
+    // read are declared extern there against the definitions below.
+    let print_value_fn = rt.get("pyib_print_value");
+    let deep_equal_fn = rt.get("pyib_deep_equal");
     // The string table is defined in the runtime, not here: generated code and
     // the C share one table, so a string built by either side is visible to
     // both. Paths that have not moved yet still append to it inline, which is
@@ -757,13 +759,12 @@ fn compile_units_inner(
         next_argparse_id: 0,
     };
 
-    emit_print_value_function(&mut state)?;
-    emit_deep_equal_function(&mut state)?;
     emit_new_exception_function(&mut state)?;
     emit_exc_matches_function(&mut state)?;
-    // pyib_string_eq and pyib_string_cmp used to be emitted here. They are C
-    // now (runtime/strings.c), so there is nothing to build -- the declarations
-    // from `declare_runtime` are all the module needs.
+    // pyib_string_eq, pyib_string_cmp, pyib_print_value and pyib_deep_equal
+    // used to be emitted here. They are C now (runtime/strings.c, print.c,
+    // equal.c), so there is nothing to build -- the declarations from
+    // `declare_runtime` are all the module needs.
 
     // `PYIB_STRICT=1` restores the old behaviour, where any unit pyib cannot
     // lower fails the whole build.

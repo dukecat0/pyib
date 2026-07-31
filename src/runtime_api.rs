@@ -105,6 +105,47 @@ runtime_api! {
     fn pyib_str_replace(subject: F64, from: F64, to: F64) -> F64;
     fn pyib_str_count(subject: F64, needle: F64) -> F64;
     fn pyib_str_find(subject: F64, needle: F64) -> F64;
+
+    // Printing and equality. Both recurse into container elements at runtime,
+    // because an element's tag is not known while emitting.
+    fn pyib_print_value(value: F64, tag: I32, repr: I32) -> Void;
+    fn pyib_deep_equal(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32) -> Bool;
+}
+
+// The id tables `print.c` and `equal.c` read are defined by the *generated
+// module*, not by the runtime -- allocation and growth still live in the
+// emitter. That leaves pyib's own link short of them, because `LINK_GUARD`
+// above drags every archive member in; these definitions satisfy it, and give
+// the unit tests below a table to populate.
+//
+// A compiled program never sees them: they are in the pyib binary, not in
+// `libpyib_rt.a`.
+macro_rules! runtime_tables {
+    ($( $name:ident : $ty:ty = $init:expr; )*) => {
+        $(
+            #[no_mangle]
+            pub(crate) static mut $name: $ty = $init;
+        )*
+    };
+}
+
+runtime_tables! {
+    pyib_list_value_ptrs: *mut *mut f64 = std::ptr::null_mut();
+    pyib_list_tag_ptrs: *mut *mut i32 = std::ptr::null_mut();
+    pyib_list_lengths: *mut i32 = std::ptr::null_mut();
+    pyib_dict_key_values: *mut *mut f64 = std::ptr::null_mut();
+    pyib_dict_key_tags: *mut *mut i32 = std::ptr::null_mut();
+    pyib_dict_values: *mut *mut f64 = std::ptr::null_mut();
+    pyib_dict_value_tags: *mut *mut i32 = std::ptr::null_mut();
+    pyib_dict_lengths: *mut i32 = std::ptr::null_mut();
+    pyib_exc_codes: *mut i32 = std::ptr::null_mut();
+    pyib_exc_messages: *mut i32 = std::ptr::null_mut();
+    pyib_exc_args: *mut i32 = std::ptr::null_mut();
+    // An array in the header, so an array here: a pointer would link fine and
+    // read the wrong memory. The count stays 0, which is what keeps the arm
+    // that indexes it unreachable in pyib's own binary.
+    pyib_exc_class_names: [*const u8; 1] = [std::ptr::null()];
+    pyib_exc_class_count: i32 = 0;
 }
 
 #[cfg(test)]
@@ -219,6 +260,128 @@ mod tests {
         assert_eq!(unsafe { pyib_str_find(hello, lo) }, 3.0);
         assert_eq!(unsafe { pyib_str_find(hello, empty) }, 0.0);
         assert_eq!(unsafe { pyib_str_find(hello, xyx) }, -1.0);
+    }
+
+    // Tags, spelled out rather than imported: `compiler::types` is private to
+    // that module. `tags_match_the_runtime_header` there is what pins these
+    // numbers to `runtime/pyib_rt.h`.
+    const TAG_NUMBER: i32 = 0;
+    const TAG_BOOL: i32 = 1;
+    const TAG_LIST: i32 = 5;
+    const TAG_DICT: i32 = 6;
+    const TAG_TUPLE: i32 = 7;
+    const TAG_NONE: i32 = 10;
+
+    /// Point the list tables at `rows`. Leaked, because the tables are process
+    /// globals with no notion of ownership -- the same arrangement a compiled
+    /// program has, where nothing is ever reclaimed.
+    fn install_lists(rows: &[&[(f64, i32)]]) {
+        let mut value_rows: Vec<*mut f64> = Vec::new();
+        let mut tag_rows: Vec<*mut i32> = Vec::new();
+        let mut lengths: Vec<i32> = Vec::new();
+        for row in rows {
+            let mut values: Vec<f64> = row.iter().map(|(value, _)| *value).collect();
+            let mut tags: Vec<i32> = row.iter().map(|(_, tag)| *tag).collect();
+            value_rows.push(values.as_mut_ptr());
+            tag_rows.push(tags.as_mut_ptr());
+            lengths.push(row.len() as i32);
+            std::mem::forget(values);
+            std::mem::forget(tags);
+        }
+        unsafe {
+            pyib_list_value_ptrs = value_rows.as_mut_ptr();
+            pyib_list_tag_ptrs = tag_rows.as_mut_ptr();
+            pyib_list_lengths = lengths.as_mut_ptr();
+        }
+        std::mem::forget(value_rows);
+        std::mem::forget(tag_rows);
+        std::mem::forget(lengths);
+    }
+
+    /// Same, for dicts: one `(key, value)` row per dict, in insertion order.
+    fn install_dicts(rows: &[&[((f64, i32), (f64, i32))]]) {
+        let mut key_rows: Vec<*mut f64> = Vec::new();
+        let mut key_tag_rows: Vec<*mut i32> = Vec::new();
+        let mut value_rows: Vec<*mut f64> = Vec::new();
+        let mut value_tag_rows: Vec<*mut i32> = Vec::new();
+        let mut lengths: Vec<i32> = Vec::new();
+        for row in rows {
+            let mut keys: Vec<f64> = row.iter().map(|((key, _), _)| *key).collect();
+            let mut key_tags: Vec<i32> = row.iter().map(|((_, tag), _)| *tag).collect();
+            let mut values: Vec<f64> = row.iter().map(|(_, (value, _))| *value).collect();
+            let mut value_tags: Vec<i32> = row.iter().map(|(_, (_, tag))| *tag).collect();
+            key_rows.push(keys.as_mut_ptr());
+            key_tag_rows.push(key_tags.as_mut_ptr());
+            value_rows.push(values.as_mut_ptr());
+            value_tag_rows.push(value_tags.as_mut_ptr());
+            lengths.push(row.len() as i32);
+            std::mem::forget(keys);
+            std::mem::forget(key_tags);
+            std::mem::forget(values);
+            std::mem::forget(value_tags);
+        }
+        unsafe {
+            pyib_dict_key_values = key_rows.as_mut_ptr();
+            pyib_dict_key_tags = key_tag_rows.as_mut_ptr();
+            pyib_dict_values = value_rows.as_mut_ptr();
+            pyib_dict_value_tags = value_tag_rows.as_mut_ptr();
+            pyib_dict_lengths = lengths.as_mut_ptr();
+        }
+        std::mem::forget(key_rows);
+        std::mem::forget(key_tag_rows);
+        std::mem::forget(value_rows);
+        std::mem::forget(value_tag_rows);
+        std::mem::forget(lengths);
+    }
+
+    fn equal(lhs: (f64, i32), rhs: (f64, i32)) -> bool {
+        unsafe { pyib_deep_equal(lhs.0, lhs.1, rhs.0, rhs.1) }
+    }
+
+    /// `pyib_deep_equal` over hand-built tables.
+    ///
+    /// This is the thing the move was for: the same rules used to be reachable
+    /// only by compiling a program and diffing its stdout. It deliberately
+    /// touches no strings, because the string table is process-global and the
+    /// test above owns it -- these run in the same process, in parallel.
+    #[test]
+    fn deep_equality() {
+        // Numbers and bools are one class, so `1 == True`; everything else has
+        // to match tags, so `None == 0` is false even sharing a payload of 0.
+        assert!(equal((1.0, TAG_NUMBER), (1.0, TAG_BOOL)));
+        assert!(!equal((1.0, TAG_NUMBER), (2.0, TAG_NUMBER)));
+        assert!(!equal((0.0, TAG_NONE), (0.0, TAG_NUMBER)));
+        assert!(equal((0.0, TAG_NONE), (0.0, TAG_NONE)));
+
+        let one_two: &[(f64, i32)] = &[(1.0, TAG_NUMBER), (2.0, TAG_NUMBER)];
+        let one_three: &[(f64, i32)] = &[(1.0, TAG_NUMBER), (3.0, TAG_NUMBER)];
+        let one: &[(f64, i32)] = &[(1.0, TAG_NUMBER)];
+        // 4 and 5 nest ids 0 and 2, so the recursion has something to walk.
+        let nested_a: &[(f64, i32)] = &[(0.0, TAG_LIST)];
+        let nested_b: &[(f64, i32)] = &[(2.0, TAG_LIST)];
+        install_lists(&[one_two, one_three, one_two, one, nested_a, nested_b]);
+
+        // Distinct ids, equal contents: structural, not identity.
+        assert!(equal((0.0, TAG_LIST), (2.0, TAG_LIST)));
+        assert!(!equal((0.0, TAG_LIST), (1.0, TAG_LIST)));
+        assert!(!equal((0.0, TAG_LIST), (3.0, TAG_LIST)), "length differs");
+        // Same elements, different tag: `[1, 2] == (1, 2)` is false in Python.
+        assert!(!equal((0.0, TAG_LIST), (2.0, TAG_TUPLE)));
+        assert!(equal((0.0, TAG_TUPLE), (2.0, TAG_TUPLE)));
+        assert!(equal((4.0, TAG_LIST), (5.0, TAG_LIST)), "nested elements");
+
+        let ab: &[((f64, i32), (f64, i32))] =
+            &[((1.0, TAG_NUMBER), (10.0, TAG_NUMBER)), ((2.0, TAG_NUMBER), (20.0, TAG_NUMBER))];
+        let ba: &[((f64, i32), (f64, i32))] =
+            &[((2.0, TAG_NUMBER), (20.0, TAG_NUMBER)), ((1.0, TAG_NUMBER), (10.0, TAG_NUMBER))];
+        let changed: &[((f64, i32), (f64, i32))] =
+            &[((1.0, TAG_NUMBER), (10.0, TAG_NUMBER)), ((2.0, TAG_NUMBER), (99.0, TAG_NUMBER))];
+        install_dicts(&[ab, ba, changed]);
+
+        // Key order does not matter; a differing value does.
+        assert!(equal((0.0, TAG_DICT), (1.0, TAG_DICT)));
+        assert!(!equal((0.0, TAG_DICT), (2.0, TAG_DICT)));
+        assert!(equal((0.0, TAG_DICT), (0.0, TAG_DICT)), "identical id");
     }
 
     /// The emitter looks functions up by name, so a duplicate row would make

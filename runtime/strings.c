@@ -22,13 +22,10 @@ int32_t pyib_string_table_capacity = 0;
  * sides have to grow the shared table the same way. */
 #define PYIB_INITIAL_STRING_TABLE_CAPACITY 256
 
-/* A string id as a table index. The emitter converts with fptoui, so ids are
- * unsigned; ids are dense and small, and never negative. */
-static inline int32_t str_idx(double id) { return (int32_t)(uint32_t)id; }
-
-static inline const char *str_ptr(double id) { return pyib_string_ptrs[str_idx(id)]; }
-
-static inline int32_t str_len(double id) { return pyib_string_lengths[str_idx(id)]; }
+/* The id-to-table-slot accessors live in the header now that print.c and
+ * equal.c index the same table; these are the local spellings. */
+#define str_ptr(id) pyib_str_buffer(id)
+#define str_len(id) pyib_str_length(id)
 
 /* Grow so that `id` is addressable. One doubling, because ids are handed out
  * one at a time -- the same assumption emit_grow_id_table makes. */

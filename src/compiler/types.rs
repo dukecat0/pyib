@@ -679,3 +679,60 @@ pub(crate) enum CallTarget {
     /// A method on an `argparse.ArgumentParser` object.
     ArgparserMethod(String),
 }
+
+#[cfg(test)]
+mod tests {
+    /// The tags are written down twice -- here and as `PYIB_TAG_*` in
+    /// `runtime/pyib_rt.h`, which `print.c` and `equal.c` switch on. Nothing in
+    /// the type system connects the two, and a renumbering on one side would
+    /// send values down the wrong arm of the runtime with no diagnostic at all,
+    /// so the header is parsed and compared here.
+    ///
+    /// The C is the copy, so this asserts the header matches these constants
+    /// rather than the other way round.
+    #[test]
+    fn tags_match_the_runtime_header() {
+        let header = include_str!("../../runtime/pyib_rt.h");
+        let defined: std::collections::HashMap<&str, u64> = header
+            .lines()
+            .filter_map(|line| line.strip_prefix("#define PYIB_TAG_"))
+            .filter_map(|rest| {
+                let (name, value) = rest.split_once(' ')?;
+                Some((name, value.trim().parse().ok()?))
+            })
+            .collect();
+
+        let expected = [
+            ("NUMBER", super::TAG_NUMBER),
+            ("BOOL", super::TAG_BOOL),
+            ("RANGE", super::TAG_RANGE),
+            ("SLICE", super::TAG_SLICE),
+            ("STRING", super::TAG_STRING),
+            ("LIST", super::TAG_LIST),
+            ("DICT", super::TAG_DICT),
+            ("TUPLE", super::TAG_TUPLE),
+            ("EXCEPTION", super::TAG_EXCEPTION),
+            ("EXC_CLASS", super::TAG_EXC_CLASS),
+            ("NONE", super::TAG_NONE),
+            ("OBJECT", super::TAG_OBJECT),
+            ("PATH", super::TAG_PATH),
+            ("CLASS", super::TAG_CLASS),
+            ("FILE", super::TAG_FILE),
+            ("GENERATOR", super::TAG_GENERATOR),
+            ("ARGPARSER", super::TAG_ARGPARSER),
+        ];
+
+        for (name, value) in expected {
+            assert_eq!(
+                defined.get(name),
+                Some(&value),
+                "PYIB_TAG_{name} in runtime/pyib_rt.h disagrees with TAG_{name}"
+            );
+        }
+        assert_eq!(
+            defined.len(),
+            expected.len(),
+            "runtime/pyib_rt.h defines a tag this test does not check"
+        );
+    }
+}

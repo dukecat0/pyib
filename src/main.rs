@@ -103,6 +103,11 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
     let mut command = Command::new("clang");
     command
         .arg("-O2")
+        // Per-function sections on the generated module too, not just on the
+        // runtime archive (see build.rs) -- a unit whose only caller was
+        // constant-folded away is otherwise kept for the same reason.
+        .arg("-ffunction-sections")
+        .arg("-fdata-sections")
         .arg("-x")
         .arg("ir")
         .arg(ir_path)
@@ -118,6 +123,16 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
     // libm linked explicitly.
     if !cfg!(any(target_os = "macos", target_os = "windows")) {
         command.arg("-lm");
+    }
+
+    // Drop the sections nothing reaches. The spelling is per linker: ld64 calls
+    // it -dead_strip, ELF linkers --gc-sections. Windows is left alone because
+    // the MSVC linker's equivalent (/OPT:REF) is already on for an optimised
+    // link and would reject the GNU spelling.
+    if cfg!(target_os = "macos") {
+        command.arg("-Wl,-dead_strip");
+    } else if !cfg!(target_os = "windows") {
+        command.arg("-Wl,--gc-sections");
     }
     let status = command
         .status()

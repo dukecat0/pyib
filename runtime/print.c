@@ -1,0 +1,175 @@
+/* The recursive value printer.
+ *
+ * This was `src/compiler/printing.rs`'s `emit_print_value_function` and the
+ * dispatch under it -- about 900 lines of builder calls describing what is,
+ * read plainly, a switch and two loops. The semantics are preserved exactly,
+ * including the places pyib diverges from CPython, which are called out where
+ * they occur. The differential suite compares stdout against CPython, so drift
+ * shows up as a test failure.
+ *
+ * One structural difference from the emitted version. That one could omit the
+ * list arm entirely in a program that builds no lists, because it was generated
+ * per program; a precompiled runtime cannot, so every arm is always present and
+ * the unreachable ones are simply never taken. See the note on the id tables in
+ * pyib_rt.h.
+ */
+
+#include "pyib_rt.h"
+
+#include <stdio.h>
+
+/* Strings are printed as a "%s" *argument* rather than as the format string, so
+ * text containing '%' is safe. A string carrying an embedded NUL would truncate
+ * here, which is what the emitted printer did too -- nothing in the supported
+ * subset can build one. */
+static void print_text(const char *text) {
+    printf("%s", text);
+}
+
+static void print_string_id(double id, int32_t repr) {
+    printf(repr ? "'%s'" : "%s", pyib_str_buffer(id));
+}
+
+/* One container element. CPython renders elements with repr(), and passing 1
+ * here is also what lets containers nest arbitrarily deep -- the recursion is
+ * at runtime, so `[[1, 2]]` costs no extra code. */
+static void print_element(double value, int32_t tag) {
+    pyib_print_value(value, tag, 1);
+}
+
+static void print_sequence(double id_value, bool as_tuple) {
+    int32_t id = pyib_id_index(id_value);
+    int32_t length = pyib_list_lengths[id];
+    const double *values = pyib_list_value_ptrs[id];
+    const int32_t *tags = pyib_list_tag_ptrs[id];
+
+    print_text(as_tuple ? "(" : "[");
+    for (int32_t i = 0; i < length; i++) {
+        if (i > 0) {
+            print_text(", ");
+        }
+        print_element(values[i], tags[i]);
+    }
+    /* CPython renders a single-element tuple with a trailing comma: (1,) */
+    if (as_tuple && length == 1) {
+        print_text(",");
+    }
+    print_text(as_tuple ? ")" : "]");
+}
+
+static void print_dict(double id_value) {
+    int32_t id = pyib_id_index(id_value);
+    int32_t length = pyib_dict_lengths[id];
+    const double *keys = pyib_dict_key_values[id];
+    const int32_t *key_tags = pyib_dict_key_tags[id];
+    const double *values = pyib_dict_values[id];
+    const int32_t *value_tags = pyib_dict_value_tags[id];
+
+    print_text("{");
+    for (int32_t i = 0; i < length; i++) {
+        if (i > 0) {
+            print_text(", ");
+        }
+        print_element(keys[i], key_tags[i]);
+        print_text(": ");
+        print_element(values[i], value_tags[i]);
+    }
+    print_text("}");
+}
+
+/* The class name for a code. Code 0 is unused and anything past the table is a
+ * class this program does not know, both of which render as the root -- which
+ * is what the emitted switch's default arm did. */
+static void print_exception_name(int32_t code) {
+    const char *name = "BaseException";
+    if (code > 0 && code < pyib_exc_class_count) {
+        name = pyib_exc_class_names[code];
+    }
+    print_text(name);
+}
+
+/* str() shows the message CPython would -- nothing for no arguments, the single
+ * argument for one, the args tuple for several -- while repr(), which container
+ * elements get, shows `ClassName(args...)`. */
+static void print_exception(double id_value, int32_t repr) {
+    int32_t id = pyib_id_index(id_value);
+    int32_t code = pyib_exc_codes[id];
+    int32_t message = pyib_exc_messages[id];
+    int32_t args = pyib_exc_args[id];
+    int32_t arg_count = pyib_list_lengths[args];
+
+    if (repr) {
+        print_exception_name(code);
+        print_text("(");
+        const double *values = pyib_list_value_ptrs[args];
+        const int32_t *tags = pyib_list_tag_ptrs[args];
+        for (int32_t i = 0; i < arg_count; i++) {
+            if (i > 0) {
+                print_text(", ");
+            }
+            print_element(values[i], tags[i]);
+        }
+        print_text(")");
+        return;
+    }
+
+    if (arg_count > 1) {
+        print_sequence((double)(uint32_t)args, true);
+        return;
+    }
+    /* The message was rendered when the instance was built, where the
+     * argument's tag was most likely still known; only the id survives here. */
+    print_string_id((double)(uint32_t)message, 0);
+}
+
+void pyib_print_value(double value, int32_t tag, int32_t repr) {
+    switch (tag) {
+    case PYIB_TAG_BOOL:
+        print_text(value != 0.0 ? "True" : "False");
+        return;
+
+    case PYIB_TAG_NONE:
+        print_text("None");
+        return;
+
+    /* `print(Path("/a"))` shows `/a`, but inside a container CPython uses
+     * repr: `[PosixPath('/a')]`. The payload is a string id either way, so the
+     * wrapper goes around the ordinary string printer, which already quotes. */
+    case PYIB_TAG_PATH:
+        if (repr) {
+            print_text("PosixPath(");
+        }
+        print_string_id(value, repr);
+        if (repr) {
+            print_text(")");
+        }
+        return;
+
+    case PYIB_TAG_LIST:
+        print_sequence(value, false);
+        return;
+
+    case PYIB_TAG_TUPLE:
+        print_sequence(value, true);
+        return;
+
+    case PYIB_TAG_DICT:
+        print_dict(value);
+        return;
+
+    case PYIB_TAG_EXCEPTION:
+        print_exception(value, repr);
+        return;
+
+    case PYIB_TAG_STRING:
+        print_string_id(value, repr);
+        return;
+
+    /* Objects, generators, ranges, files, classes: no rendering of their own,
+     * so they fall through to the number format on their payload. Inherited
+     * from the emitted printer, which had no arm for them either. */
+    default:
+        printf("%.15g", value);
+        return;
+    }
+}

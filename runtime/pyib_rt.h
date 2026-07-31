@@ -47,6 +47,25 @@ extern int32_t *pyib_string_lengths;
 extern int32_t pyib_next_string_id;
 extern int32_t pyib_string_table_capacity;
 
+/* An id payload as a table index -- strings here, and the list/dict/exception
+ * tables further down, which are all indexed the same way. The emitter converts
+ * with fptoui, so ids are unsigned; they are dense and small, and never
+ * negative.
+ *
+ * Shared rather than repeated per file: three translation units index these
+ * tables now, and a cast that disagreed between them would corrupt quietly. */
+static inline int32_t pyib_id_index(double id) {
+    return (int32_t)(uint32_t)id;
+}
+
+static inline const char *pyib_str_buffer(double id) {
+    return pyib_string_ptrs[pyib_id_index(id)];
+}
+
+static inline int32_t pyib_str_length(double id) {
+    return pyib_string_lengths[pyib_id_index(id)];
+}
+
 /* Install the compile-time constants. `data` and `lengths` are static arrays in
  * the generated module; the table borrows the pointers rather than copying. */
 void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_t count);
@@ -78,5 +97,95 @@ double pyib_str_replace(double subject, double from, double to);
 double pyib_str_count(double subject, double needle);
 /* Byte offset of the first occurrence, or -1. The caller raises ValueError. */
 double pyib_str_find(double subject, double needle);
+
+/* ------------------------------------------------------------------- tags */
+
+/* The tag half of a value. These must agree with `src/compiler/types.rs`; the
+ * `tags_match_the_runtime_header` test in `src/runtime_api.rs` asserts it, so a
+ * renumbering on either side fails `cargo test` rather than silently sending a
+ * value down the wrong arm here. */
+#define PYIB_TAG_NUMBER 0
+#define PYIB_TAG_BOOL 1
+#define PYIB_TAG_RANGE 2
+#define PYIB_TAG_SLICE 3
+#define PYIB_TAG_STRING 4
+#define PYIB_TAG_LIST 5
+#define PYIB_TAG_DICT 6
+#define PYIB_TAG_TUPLE 7
+#define PYIB_TAG_EXCEPTION 8
+#define PYIB_TAG_EXC_CLASS 9
+#define PYIB_TAG_NONE 10
+#define PYIB_TAG_OBJECT 11
+#define PYIB_TAG_PATH 12
+#define PYIB_TAG_CLASS 13
+#define PYIB_TAG_FILE 14
+#define PYIB_TAG_GENERATOR 15
+#define PYIB_TAG_ARGPARSER 16
+
+/* ----------------------------------------------------------- id tables */
+
+/* Unlike the string table above, these are defined by the *generated module*
+ * and declared here -- the direction is reversed. Allocation and growth still
+ * live in the emitter (`lists.rs`, `dicts.rs`, `exceptions.rs`), which is why
+ * their storage stays there; printing and equality only ever read, so they can
+ * move here ahead of the tables themselves. DESIGN.md stages the rest.
+ *
+ * Both container tables are two-level and indexed the same way:
+ * `pyib_list_value_ptrs[id][index]` is one element's payload and
+ * `pyib_list_tag_ptrs[id][index]` its tag. Lists and tuples share the list
+ * tables; the tag on the value is what tells them apart.
+ *
+ * A program that builds no lists (or no dicts) still defines these, as null
+ * pointers -- the corresponding tag can never occur in such a program, so the
+ * arms below are dead rather than wrong. That is a change from when the printer
+ * was emitted: it could omit the arm entirely, which a single precompiled
+ * runtime cannot do.
+ */
+extern double **pyib_list_value_ptrs;
+extern int32_t **pyib_list_tag_ptrs;
+extern int32_t *pyib_list_lengths;
+
+extern double **pyib_dict_key_values;
+extern int32_t **pyib_dict_key_tags;
+extern double **pyib_dict_values;
+extern int32_t **pyib_dict_value_tags;
+extern int32_t *pyib_dict_lengths;
+
+/* Exception instances: parallel columns indexed by instance id. `messages` and
+ * `args` hold a string id and a tuple id respectively. */
+extern int32_t *pyib_exc_codes;
+extern int32_t *pyib_exc_messages;
+extern int32_t *pyib_exc_args;
+
+/* Class names by code, for `repr()` and the uncaught-exception report. The
+ * table is program-specific -- user-defined subclasses get codes appended after
+ * the builtins -- so the generated module emits it and this reads it. Code 0 is
+ * unused; a code at or past the count renders as "BaseException". */
+extern const char *const pyib_exc_class_names[];
+extern const int32_t pyib_exc_class_count;
+
+/* ------------------------------------------------------- print and equal */
+
+/* Print one value with no separator and no trailing newline.
+ *
+ * `repr` selects repr() semantics over str(): strings are quoted, a Path shows
+ * as `PosixPath('...')`, and an exception as `ValueError('boom')`. CPython uses
+ * repr() for container elements and str() at the top level, so the recursion
+ * into elements below always passes 1 while `print()` passes 0.
+ *
+ * Recursion happens here rather than in the emitter because an element's tag is
+ * only known at runtime -- emitting the nested dispatch inline would not
+ * terminate. */
+void pyib_print_value(double value, int32_t tag, int32_t repr);
+
+/* Structural equality, the `==` Python means: `[1, 2] == [1, 2]` is true for
+ * two distinct lists, and nesting is unbounded.
+ *
+ * Numbers and bools compare across their two tags, so `1 == True`. Everything
+ * else must carry the same tag, so `None == 0` and `[1] == (1,)` are both
+ * false. Strings and paths compare by content, sequences element-wise, dicts
+ * key-by-key regardless of order; anything else compares by payload, which is
+ * identity -- Python's default `__eq__`. */
+bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag);
 
 #endif /* PYIB_RT_H */
