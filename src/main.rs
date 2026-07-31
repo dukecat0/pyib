@@ -96,10 +96,17 @@ fn default_output_path(script_path: &Path) -> PathBuf {
 }
 
 fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Error>> {
-    // The generated module declares the runtime's functions and string table
-    // as externals; this archive is where they resolve. It comes after the IR
-    // on the command line because static archives are searched in order.
-    let runtime_archive = runtime::archive_path()?;
+    // When the runtime went in as bitcode the IR already contains it, and
+    // putting the archive on the command line as well would offer the linker a
+    // second, external copy of every definition the module now holds.
+    //
+    // Otherwise the generated module declares the runtime's functions and string
+    // table as externals, and this archive is where they resolve. It comes after
+    // the IR because static archives are searched in order.
+    let runtime_archive = match runtime::uses_bitcode() {
+        true => None,
+        false => Some(runtime::archive_path()?),
+    };
     let mut command = Command::new("clang");
     command
         .arg("-O2")
@@ -108,16 +115,22 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
         // constant-folded away is otherwise kept for the same reason.
         .arg("-ffunction-sections")
         .arg("-fdata-sections")
+        // With the runtime linked in as bitcode the module carries the triple
+        // the *build-time* clang normalised for this host, and the clang running
+        // now may spell the same host differently -- `x86_64-pc-linux-gnu`
+        // against `x86_64-unknown-linux-gnu` on the machine this was written on.
+        // Clang overrides the module's triple with its own and warns; the
+        // override is what we want, and the warning is on every compile.
+        .arg("-Wno-override-module")
         .arg("-x")
         .arg("ir")
-        .arg(ir_path)
+        .arg(ir_path);
+    if let Some(archive) = &runtime_archive {
         // `-x` sticks to every input after it, so the archive needs the kind
         // reset or clang tries to parse `!<arch>` as LLVM IR.
-        .arg("-x")
-        .arg("none")
-        .arg(&runtime_archive)
-        .arg("-o")
-        .arg(output_path);
+        command.arg("-x").arg("none").arg(archive);
+    }
+    command.arg("-o").arg(output_path);
     // math intrinsics (e.g. llvm.floor.f64) lower to libm calls; on macOS and
     // Windows these live in the default system libraries, but ELF targets need
     // libm linked explicitly.

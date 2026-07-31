@@ -849,12 +849,86 @@ fn compile_units_inner(
         .module
         .verify()
         .map_err(|msg| format!("LLVM verification failed: {msg}"))?;
+    // Before the optimiser, so the runtime is optimized as part of the program
+    // rather than beside it.
+    link_runtime_bitcode(&context, &state.module)?;
     optimize_module_for_output(&state.module)?;
     state
         .module
         .verify()
         .map_err(|msg| format!("LLVM verification failed after optimization: {msg}"))?;
     Ok(state.module.print_to_string().to_string())
+}
+
+/// Pull the runtime's bitcode into the generated module, if there is any.
+///
+/// This is the difference between the runtime being *linked to* and being *part
+/// of* the program. An archive member is opaque to the optimiser: every call
+/// into it is a call, and anything the program does not use survives to the
+/// linker, where `--gc-sections` can drop whole functions but not the arms
+/// inside one. Merged in here, before `default<O1>` and before clang's `-O2`
+/// sees the result, `pyib_deep_equal` on two numbers inlines to a compare and
+/// `pyib_print_value` folds to the single arm the caller's tag selects.
+///
+/// Everything the runtime defines is made internal first. That is what licenses
+/// the dead-stripping: an external definition has to survive in case something
+/// outside calls it, and after this link nothing is outside.
+///
+/// Returns `Ok(())` having done nothing when `build.rs` produced no bitcode, in
+/// which case `main.rs` puts the archive on the clang command line instead. The
+/// two paths must stay behaviourally identical -- they are the same C.
+fn link_runtime_bitcode<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Result<(), String> {
+    if !crate::runtime::uses_bitcode() {
+        return Ok(());
+    }
+    let paths = crate::runtime::bitcode_paths()
+        .map_err(|err| format!("could not write out the runtime bitcode: {err}"))?;
+
+    // Every runtime module goes in *before* anything is internalized. The two
+    // steps cannot interleave: `print.c` calls `pyib_string_eq` and reads
+    // `pyib_string_ptrs`, both defined in `strings.c`, and an internal symbol is
+    // invisible to a later link -- so internalizing as we went left print.bc's
+    // declarations permanently unresolved.
+    let mut defined: Vec<String> = Vec::new();
+    for path in paths {
+        let buffer = MemoryBuffer::create_from_file(&path)
+            .map_err(|msg| format!("failed to read {}: {msg}", path.display()))?;
+        let runtime = Module::parse_bitcode_from_buffer(&buffer, context)
+            .map_err(|msg| format!("failed to parse {}: {msg}", path.display()))?;
+
+        // Collected before the link, because afterwards there is no telling
+        // which definitions came from where.
+        defined.extend(
+            runtime
+                .get_functions()
+                .filter(|function| function.count_basic_blocks() > 0)
+                .map(|function| function.get_name().to_string_lossy().into_owned())
+                .chain(
+                    runtime
+                        .get_globals()
+                        .filter(|global| global.get_initializer().is_some())
+                        .map(|global| global.get_name().to_string_lossy().into_owned()),
+                ),
+        );
+
+        module
+            .link_in_module(runtime)
+            .map_err(|msg| format!("failed to link {}: {msg}", path.display()))?;
+    }
+
+    for name in defined {
+        if let Some(function) = module.get_function(&name) {
+            function.set_linkage(Linkage::Internal);
+        } else if let Some(global) = module.get_global(&name) {
+            global.set_linkage(Linkage::Internal);
+        }
+    }
+
+    // The module now carries the triple and data layout the runtime bitcode was
+    // built with, which is left alone deliberately -- it is accurate, and the
+    // one thing here that would be wrong to guess at. `main.rs` passes
+    // -Wno-override-module for the mismatch it causes; see the note there.
+    Ok(())
 }
 
 /// Run LLVM's optimiser over the emitted module.

@@ -241,13 +241,51 @@ the top level. Those are exactly the cases an internal function got inlined and
 specialised into, and an external one does not.
 
 So the rule for the remaining ports is **both**: match the allocation count, and
-check whether the helper is small enough that the call is the cost. The second
-one implies a decision that is still open, because turning LTO on is not free --
-`cc` uses `/usr/bin/cc` (Apple clang 17 on this machine) while the link uses
-homebrew clang 20, and cross-version LTO fails outright with `LLVM ERROR:
-Unsupported stack probing method`. Same-compiler LTO does work. The target
-pipeline above already assumes it; Stage 0 has not turned it on, and the 10%
-stands until it does.
+check whether the helper is small enough that the call is the cost.
+
+**How that was resolved: the runtime links as bitcode, not as an archive.**
+`build.rs` emits `*.bc` alongside `libpyib_rt.a`, and `link_runtime_bitcode` in
+`entry.rs` merges them into the generated module before the optimiser runs, then
+marks everything the runtime defines `internal`. That last step is what licenses
+dead-stripping: an external definition has to survive in case something outside
+calls it, and after the merge nothing is outside.
+
+This is better than `-flto` for the same reason it is more portable: the merge
+happens inside pyib, using the LLVM inkwell is already linked against, so the
+final `clang` never has to agree with anything. The Apple-clang-17 / homebrew-
+clang-20 split that makes LTO fail outright with `LLVM ERROR: Unsupported stack
+probing method` is simply not in the path.
+
+| | archive | bitcode |
+|---|---|---|
+| compare + dict-probe loop | 0.11s | **0.10s** |
+| container printing loop | 0.28s | **0.26s** |
+| trivial program | 13,720 | **12,160** |
+| `dict_basic.py` | **22,408** | 26,536 |
+| compile wall time | **0.57s** | 0.64s |
+
+Speed is recovered in full. Size is a genuine trade rather than a win: a program
+that touches little of the runtime gets smaller, because the optimiser strips
+per-arm where `--gc-sections` could only strip per-function; a program that uses
+containers heavily gets *bigger*, because inlining duplicates the printer into
+several call sites. Compile time costs ~12%, from parsing and optimising the
+extra IR.
+
+The version coupling is real and is the price. Bitcode is not readable by an
+older LLVM, so `build.rs` needs a clang matching inkwell's LLVM (18.1 today). It
+version-checks candidates rather than trusting `clang-18` by name, and when it
+finds none it warns, skips the bitcode, and the archive path takes over --
+`PYIB_NO_BITCODE=1` forces that at run time too. **Both paths are kept green by
+the differential suite**, which is what stops the fallback from rotting.
+
+Two things that cost an afternoon and are worth not rediscovering. Bitcode must
+be parsed from a *file*: inkwell's `MemoryBuffer::create_from_memory_range` and
+its `_copy` sibling both yield "Invalid bitcode signature" for bytes that are
+byte-identical to a file LLVM parses happily. And every module must be linked
+*before* any of them is internalized -- `print.c` calls `pyib_string_eq` from
+`strings.c`, and an internal symbol is invisible to a later link, so
+internalizing as you go leaves the second module's declarations permanently
+unresolved.
 
 What this deletes, replacing builder-call transcription with ordinary Rust:
 
