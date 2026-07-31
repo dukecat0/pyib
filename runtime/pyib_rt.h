@@ -156,35 +156,33 @@ double pyib_str_find(double subject, double needle);
 
 /* ----------------------------------------------------------- id tables */
 
-/* Unlike the string table above, these are defined by the *generated module*
- * and declared here -- the direction is reversed. Allocation and growth still
- * live in the emitter (`lists.rs`, `dicts.rs`, `exceptions.rs`), which is why
- * their storage stays there; printing and equality only ever read, so they can
- * move here ahead of the tables themselves. DESIGN.md stages the rest.
+/* The list and dict tables are defined in `containers.c`, like the string table
+ * above, and the generated module declares them as externals. Both are
+ * two-level and indexed the same way: `pyib_list_value_ptrs[id][index]` is one
+ * element's payload and `pyib_list_tag_ptrs[id][index]` its tag. Lists and
+ * tuples share the list tables; the tag on the value is what tells them apart.
  *
- * Both container tables are two-level and indexed the same way:
- * `pyib_list_value_ptrs[id][index]` is one element's payload and
- * `pyib_list_tag_ptrs[id][index]` its tag. Lists and tuples share the list
- * tables; the tag on the value is what tells them apart.
- *
- * A program that builds no lists (or no dicts) still defines these, as null
- * pointers -- the corresponding tag can never occur in such a program, so the
- * arms below are dead rather than wrong. That is a change from when the printer
- * was emitted: it could omit the arm entirely, which a single precompiled
- * runtime cannot do.
+ * The exception columns further down are still the other way round -- defined by
+ * the module, declared here -- because `exceptions.rs` has not moved yet. That
+ * asymmetry is temporary; DESIGN.md stages the rest.
  */
 extern double **pyib_list_value_ptrs;
 extern int32_t **pyib_list_tag_ptrs;
 extern int32_t *pyib_list_lengths;
+extern int32_t *pyib_list_capacities;
+extern int32_t pyib_list_table_capacity;
 
 extern double **pyib_dict_key_values;
 extern int32_t **pyib_dict_key_tags;
 extern double **pyib_dict_values;
 extern int32_t **pyib_dict_value_tags;
 extern int32_t *pyib_dict_lengths;
+extern int32_t *pyib_dict_capacities;
+extern int32_t pyib_dict_table_capacity;
 
 /* Exception instances: parallel columns indexed by instance id. `messages` and
- * `args` hold a string id and a tuple id respectively. */
+ * `args` hold a string id and a tuple id respectively. Still defined by the
+ * generated module. */
 extern int32_t *pyib_exc_codes;
 extern int32_t *pyib_exc_messages;
 extern int32_t *pyib_exc_args;
@@ -195,6 +193,35 @@ extern int32_t *pyib_exc_args;
 extern int32_t pyib_next_list_id;
 extern int32_t pyib_next_dict_id;
 extern int32_t pyib_next_exc_id;
+
+/* Allocate a fresh empty container and return its id. Grows the outer table
+ * when the id is past its end. */
+int32_t pyib_list_new(void);
+int32_t pyib_dict_new(void);
+
+/* Make room to write at `index`, growing the element buffers if needed. `id` is
+ * the container's payload, so it goes through the checked accessor. */
+void pyib_list_reserve(double id, int32_t index);
+void pyib_dict_reserve(double id, int32_t index);
+
+/* Append one tagged value, growing the buffers if needed. */
+void pyib_list_append(double id, double value, int32_t tag);
+
+/* Scans, both by `pyib_deep_equal`, which is what makes them agree with `==`.
+ * `count` backs `xs.count(x)` and `x in xs`; `find` backs `xs.index(x)` and
+ * returns -1 when absent, leaving the ValueError to the caller the way
+ * `pyib_str_find` does. */
+double pyib_list_count(double id, double needle, int32_t needle_tag);
+double pyib_list_find(double id, double needle, int32_t needle_tag);
+
+/* Index of `key`, or -1 -- the same 32 bits as the `u32::MAX` sentinel the
+ * emitter compares against. */
+int32_t pyib_dict_find(double id, double key, int32_t key_tag);
+
+/* Release every buffer and reset the table to empty. Only reachable from the
+ * emitter's end-of-unit cleanup, which runs when nothing can still hold an id. */
+void pyib_list_free_all(void);
+void pyib_dict_free_all(void);
 
 /* Named for the tables above, so a trap message says which one. */
 static inline int32_t pyib_list_index(double id) {

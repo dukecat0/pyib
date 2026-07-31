@@ -62,10 +62,16 @@ def main() -> int:
     # their own, so they must not be picked up as tests themselves. `fuzz_*.py`
     # are harnesses that generate and check their own programs, run separately
     # below rather than compiled as tests.
+    #
+    # The rest of the harnesses are named, because they have nothing in common
+    # to match on. They are ordinary Python that imports whatever it needs, so
+    # compiling them is not a meaningful test -- it just reports the first
+    # unsupported import.
+    harnesses = {script_path.name, "bench_summary.py"}
     tests = sorted(
         p
         for p in tests_dir.glob("*.py")
-        if p.name != script_path.name and not p.name.startswith("fuzz_")
+        if p.name not in harnesses and not p.name.startswith("fuzz_")
     )
     tests += sorted(tests_dir.glob("*/main.py"))
 

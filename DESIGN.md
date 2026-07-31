@@ -308,12 +308,14 @@ What this deletes, replacing builder-call transcription with ordinary Rust:
 
 | Module | Lines at the start of Stage 0 | Now |
 |---|---|---|
-| `lists.rs` | 2,363 | 2,363 |
+| `lists.rs` | 2,363 | 2,100 |
 | `string_methods.rs` | 1,655 | 1,061 |
 | `printing.rs` | 1,129 | 255 |
 | `heap_strings.rs` | 820 | 801 |
-| `dicts.rs` | 779 | 779 |
+| `dicts.rs` | 779 | 570 |
 | `equality.rs` | 600 | 42 |
+
+Against ~1,130 lines of `runtime/` so far (including the header).
 
 ~7,300 lines of emitter become perhaps 2,500 lines of runtime that a normal
 `#[test]` can call. This is the single highest-value change in the document and
@@ -510,11 +512,43 @@ simply reversed for them. The generated module defines `pyib_list_value_ptrs`,
 `LINK_GUARD` drags every archive member in; that is what lets a `#[test]` build
 a list table by hand and call `pyib_deep_equal` on it directly.
 
-Still to move, roughly in order of payoff: `heap_strings.rs`'s remaining
-builders, then the container operations in `lists.rs` (2,363) and `dicts.rs`
-(779) — which need the list and dict tables to move the way the string table
-already has. `split` and `join` are deliberately left behind for now because
-they build lists.
+**The container tables followed** (`runtime/containers.c`). Allocation, both
+growth policies and teardown moved, which flips the list and dict tables to the
+same arrangement as the string table: defined in the runtime, declared as
+externals by the module. `lists.rs` went 2,363 → 2,142 and `dicts.rs` 779 → 626,
+and with them went `emit_grow_id_table`'s container callers, both capacity
+accessors, `emit_free_id_tables`, the four `INITIAL_*_CAPACITY` constants, and
+six fields each off `CompilerState` and `UnitState`.
+
+The size result was the surprise. `.text` on `classes.py` fell 39,741 → 31,990
+(−19.5%) and `dict_basic.py` 11,509 → 10,718, with both benchmarks unchanged.
+The reason is that `allocate_list` emitted the whole grow-the-table-then-malloc
+sequence *at every allocation site*; there is one call now. That is the same
+effect the printer move had, and it is worth expecting from the remaining ports
+rather than treating as a bonus: **emitted helpers are duplicated per call site,
+runtime ones are not.**
+
+**Then the scans**, which turned out to be the largest size win of the whole
+stage. `pyib_list_append`, `pyib_list_count`, `pyib_list_find` and
+`pyib_dict_find` replaced four emitted counted loops. `.text` on `classes.py`
+fell 31,990 → **22,738** and `dict_basic.py` 10,718 → 9,646, benchmarks
+unchanged.
+
+`pyib_dict_find` is nearly all of it, for a reason worth knowing: an instance
+attribute *is* a dict lookup here, so `emit_dict_find_index` was emitting a whole
+scan-with-a-`pyib_deep_equal`-call at every `self.x` in the program. One call
+now. It also let `equal.c` delete a private copy of the same scan that the
+earlier port had duplicated.
+
+Both scans compare with `pyib_deep_equal` rather than `emit_runtime_equal`. That
+is not a semantic change: an element's tag is a load rather than a constant, so
+`emit_runtime_equal` always reached the same call anyway.
+
+Still to move, roughly in order of payoff: `pop` / `insert` / `remove` (each
+raises, so the split is the one `str.index` already uses -- the scan returns a
+sentinel and the emitter raises), then `heap_strings.rs`'s remaining builders.
+`split` and `join` were left behind because they build lists; the tables having
+moved is what unblocks them.
 
 When porting a helper, match its allocation count — see the note under *The
 runtime moves out*.
@@ -603,12 +637,12 @@ are not:
 What did help, marginally, was folding `index < 0 || index >= live` into one
 unsigned compare (`classes.py` 14.8% → 13.9%).
 
-Worth stating plainly: on `classes.py` this leaves `.text` at 39,741 against
-33,106 for the original emitted printer — **20% larger than where Stage 0
-started**, for that shape of program. Trivial programs are 82% smaller. Whether
-that trade is right is a judgement about which property matters more, and it is
-the one place so far where this work moves against *the output binary carries
-nothing it does not use*.
+When this landed it left `classes.py` at 39,741 against 33,106 for the original
+emitted printer — 20% *larger* than where Stage 0 started, and the one place
+this work had moved against *the output binary carries nothing it does not
+use*. Moving the container tables in the next step took it back to 31,990,
+below the starting point, so that regression is gone. The check itself still
+costs what the table above says; it is simply no longer the largest term.
 
 **Stage 1 — introduce the IR.** Define `pyib-ir` with its verifier and printer.
 Write a *bytecode* → IR lowerer reusing `python_bridge`, and codegen from IR. The

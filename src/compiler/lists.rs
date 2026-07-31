@@ -1,58 +1,19 @@
 use super::*;
 
+/// A fresh empty list, as its id. Allocation, table growth and the initial
+/// element buffers are `pyib_list_new` in runtime/containers.c.
 pub(crate) fn allocate_list<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let id = state
+    Ok(state
         .builder
-        .build_load(state.i32_type, unit.next_list_id_ptr, "list_id")
+        .build_call(state.rt.get("pyib_list_new"), &[], "list_new")
         .map_err(builder_error)?
-        .into_int_value();
-    let next = state
-        .builder
-        .build_int_add(id, state.i32_type.const_int(1, false), "next_list_id")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(unit.next_list_id_ptr, next)
-        .map_err(builder_error)?;
-    emit_grow_id_table(
-        state,
-        id,
-        unit.list_table_capacity_ptr,
-        &[unit.list_value_ptrs_ptr, unit.list_tag_ptrs_ptr],
-        &[unit.list_lengths_ptr, unit.list_capacities_ptr],
-        INITIAL_LIST_TABLE_CAPACITY,
-        "list",
-    )?;
-    let len_ptr = emit_list_length_ptr(state, unit, id)?;
-    state
-        .builder
-        .build_store(len_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    let capacity = state.i32_type.const_int(INITIAL_LIST_CAPACITY, false);
-    let capacity_ptr = emit_list_capacity_ptr(state, unit, id)?;
-    state
-        .builder
-        .build_store(capacity_ptr, capacity)
-        .map_err(builder_error)?;
-
-    let values_size = state.i32_type.const_int(INITIAL_LIST_CAPACITY * 8, false);
-    let tags_size = state.i32_type.const_int(INITIAL_LIST_CAPACITY * 4, false);
-    let values_ptr = emit_malloc(state, values_size, "list_values_alloc")?;
-    let tags_ptr = emit_malloc(state, tags_size, "list_tags_alloc")?;
-    let values_slot = emit_list_value_base_slot(state, unit, id)?;
-    let tags_slot = emit_list_tag_base_slot(state, unit, id)?;
-    state
-        .builder
-        .build_store(values_slot, values_ptr)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(tags_slot, tags_ptr)
-        .map_err(builder_error)?;
-    Ok(id)
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_list_new returned void".to_owned())?
+        .into_int_value())
 }
 
 pub(crate) fn emit_unit_return<'ctx>(
@@ -132,87 +93,18 @@ pub(crate) fn emit_pack_tagged<'ctx>(
         .into_struct_value())
 }
 
+/// Release every list buffer. `pyib_list_free_all` in runtime/containers.c.
 pub(crate) fn emit_free_lists<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
 ) -> Result<(), String> {
-    let count = state
-        .builder
-        .build_load(state.i32_type, unit.next_list_id_ptr, "list_free_count")
-        .map_err(builder_error)?
-        .into_int_value();
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "list_free_i")
-        .map_err(builder_error)?;
     state
         .builder
-        .build_store(index_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    emit_counted_loop(state, "list_free", index_ptr, count, |state| {
-        let index = state
-            .builder
-            .build_load(state.i32_type, index_ptr, "list_free_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        let value_ptr = emit_list_value_base(state, unit, index)?;
-        let tag_ptr = emit_list_tag_base(state, unit, index)?;
-        state
-            .builder
-            .build_call(state.free_fn, &[value_ptr.into()], "free_list_values")
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_call(state.free_fn, &[tag_ptr.into()], "free_list_tags")
-            .map_err(builder_error)?;
-        Ok(())
-    })?;
-    emit_free_id_tables(
-        state,
-        unit.list_table_capacity_ptr,
-        unit.next_list_id_ptr,
-        &[
-            unit.list_value_ptrs_ptr,
-            unit.list_tag_ptrs_ptr,
-            unit.list_lengths_ptr,
-            unit.list_capacities_ptr,
-        ],
-        "list",
-    )
-}
-
-pub(crate) fn emit_free_id_tables<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    table_capacity_ptr: PointerValue<'ctx>,
-    next_id_ptr: PointerValue<'ctx>,
-    tables: &[PointerValue<'ctx>],
-    label: &str,
-) -> Result<(), String> {
-    for table_ptr in tables {
-        let base = state
-            .builder
-            .build_load(state.ptr_type, *table_ptr, &format!("{label}_table_free"))
-            .map_err(builder_error)?
-            .into_pointer_value();
-        state
-            .builder
-            .build_call(state.free_fn, &[base.into()], "free_id_table")
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(*table_ptr, state.ptr_type.const_null())
-            .map_err(builder_error)?;
-    }
-    state
-        .builder
-        .build_store(table_capacity_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(next_id_ptr, state.i32_type.const_zero())
+        .build_call(state.rt.get("pyib_list_free_all"), &[], "list_free_all")
         .map_err(builder_error)?;
     Ok(())
 }
+
 
 pub(crate) fn emit_list_copy<'ctx>(
     state: &mut CompilerState<'ctx>,
@@ -582,26 +474,17 @@ fn emit_sequence_iter_item<'ctx>(
 
 pub(crate) fn emit_list_append_value<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let id = float_to_i32(state, list.value, "append_list_id")?;
-    let len_ptr = emit_list_length_ptr(state, unit, id)?;
-    let len = state
-        .builder
-        .build_load(state.i32_type, len_ptr, "list_len")
-        .map_err(builder_error)?
-        .into_int_value();
-    emit_ensure_list_capacity(state, unit, list, len)?;
-    emit_list_store_index(state, unit, list, len, value)?;
-    let next_len = state
-        .builder
-        .build_int_add(len, state.i32_type.const_int(1, false), "list_len_inc")
-        .map_err(builder_error)?;
     state
         .builder
-        .build_store(len_ptr, next_len)
+        .build_call(
+            state.rt.get("pyib_list_append"),
+            &[list.value.into(), value.value.into(), value.tag.into()],
+            "list_append",
+        )
         .map_err(builder_error)?;
     Ok(())
 }
@@ -1134,60 +1017,27 @@ pub(crate) fn emit_unpack_ex<'ctx>(
     Ok(())
 }
 
+/// How many elements equal `needle`. `pyib_list_count` in
+/// runtime/containers.c, which compares with `pyib_deep_equal` -- the same rule
+/// `emit_runtime_equal` reached anyway here, since an element's tag is a load
+/// rather than a compile-time constant.
 pub(crate) fn emit_list_count_value<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
     needle: RuntimeValue<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
-    let length = emit_list_length(state, unit, list)?;
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "list_count_i")
-        .map_err(builder_error)?;
-    let count_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "list_count")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(index_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(count_ptr, state.f64_type.const_float(0.0))
-        .map_err(builder_error)?;
-    emit_counted_loop(state, "list_count", index_ptr, length, |state| {
-        let index = state
-            .builder
-            .build_load(state.i32_type, index_ptr, "list_count_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        let item = emit_list_load_index(state, unit, list, index)?;
-        let eq = emit_runtime_equal(state, item, needle)?;
-        let current = state
-            .builder
-            .build_load(state.f64_type, count_ptr, "list_count_current")
-            .map_err(builder_error)?
-            .into_float_value();
-        let addend = state
-            .builder
-            .build_unsigned_int_to_float(eq, state.f64_type, "list_count_addend")
-            .map_err(builder_error)?;
-        let next = state
-            .builder
-            .build_float_add(current, addend, "list_count_next")
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(count_ptr, next)
-            .map_err(builder_error)?;
-        Ok(())
-    })?;
     Ok(state
         .builder
-        .build_load(state.f64_type, count_ptr, "list_count_result")
+        .build_call(
+            state.rt.get("pyib_list_count"),
+            &[list.value.into(), needle.value.into(), needle.tag.into()],
+            "list_count",
+        )
         .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_list_count returned void".to_owned())?
         .into_float_value())
 }
 
@@ -1530,19 +1380,6 @@ pub(crate) fn emit_list_length_ptr<'ctx>(
     )
 }
 
-pub(crate) fn emit_list_capacity_ptr<'ctx>(
-    state: &CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
-    id: IntValue<'ctx>,
-) -> Result<PointerValue<'ctx>, String> {
-    emit_id_table_slot(
-        state,
-        unit.list_capacities_ptr,
-        state.i32_type.into(),
-        id,
-        "list_capacity_ptr",
-    )
-}
 
 pub(crate) fn emit_list_value_base_slot<'ctx>(
     state: &CompilerState<'ctx>,
@@ -1628,123 +1465,23 @@ pub(crate) fn emit_list_tag_ptr<'ctx>(
     }
 }
 
+/// Make room to write at `index`. `pyib_list_reserve` in
+/// runtime/containers.c does the growing; the policy that a list can be asked
+/// to grow past double lives there, next to the buffers it reallocates.
 pub(crate) fn emit_ensure_list_capacity<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
     index: IntValue<'ctx>,
 ) -> Result<(), String> {
-    let id = float_to_i32(state, list.value, "capacity_list_id")?;
-    let capacity_ptr = emit_list_capacity_ptr(state, unit, id)?;
-    let capacity = state
-        .builder
-        .build_load(state.i32_type, capacity_ptr, "list_capacity")
-        .map_err(builder_error)?
-        .into_int_value();
-    let needs_growth = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::UGE,
-            index,
-            capacity,
-            "list_needs_growth",
-        )
-        .map_err(builder_error)?;
-    let current_block = state
-        .builder
-        .get_insert_block()
-        .ok_or_else(|| "missing current block while growing list".to_owned())?;
-    let function = current_block
-        .get_parent()
-        .ok_or_else(|| "missing current function while growing list".to_owned())?;
-    let grow_bb = state.context.append_basic_block(function, "list_grow");
-    let after_bb = state
-        .context
-        .append_basic_block(function, "list_grow_after");
     state
         .builder
-        .build_conditional_branch(needs_growth, grow_bb, after_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(grow_bb);
-    let doubled = state
-        .builder
-        .build_int_mul(
-            capacity,
-            state.i32_type.const_int(2, false),
-            "list_capacity_doubled",
+        .build_call(
+            state.rt.get("pyib_list_reserve"),
+            &[list.value.into(), index.into()],
+            "list_reserve",
         )
         .map_err(builder_error)?;
-    let required = state
-        .builder
-        .build_int_add(
-            index,
-            state.i32_type.const_int(1, false),
-            "list_required_capacity",
-        )
-        .map_err(builder_error)?;
-    let doubled_enough = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::UGE,
-            doubled,
-            required,
-            "list_doubled_enough",
-        )
-        .map_err(builder_error)?;
-    let new_capacity = state
-        .builder
-        .build_select(doubled_enough, doubled, required, "list_new_capacity")
-        .map_err(builder_error)?
-        .into_int_value();
-    let value_bytes = state
-        .builder
-        .build_int_mul(
-            new_capacity,
-            state.i32_type.const_int(8, false),
-            "list_value_bytes",
-        )
-        .map_err(builder_error)?;
-    let tag_bytes = state
-        .builder
-        .build_int_mul(
-            new_capacity,
-            state.i32_type.const_int(4, false),
-            "list_tag_bytes",
-        )
-        .map_err(builder_error)?;
-    let value_slot = emit_list_value_base_slot(state, unit, id)?;
-    let tag_slot = emit_list_tag_base_slot(state, unit, id)?;
-    let old_values = state
-        .builder
-        .build_load(state.ptr_type, value_slot, "old_list_values")
-        .map_err(builder_error)?
-        .into_pointer_value();
-    let old_tags = state
-        .builder
-        .build_load(state.ptr_type, tag_slot, "old_list_tags")
-        .map_err(builder_error)?
-        .into_pointer_value();
-    let new_values = emit_realloc(state, old_values, value_bytes, "new_list_values")?;
-    let new_tags = emit_realloc(state, old_tags, tag_bytes, "new_list_tags")?;
-    state
-        .builder
-        .build_store(value_slot, new_values)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(tag_slot, new_tags)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(capacity_ptr, new_capacity)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_unconditional_branch(after_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(after_bb);
     Ok(())
 }
 

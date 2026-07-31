@@ -227,16 +227,15 @@ fn compile_units_inner(
     let stack_type = f64_type.array_type(STACK_DEPTH);
     let tag_stack_type = i32_type.array_type(STACK_DEPTH);
 
-    // The three columns the runtime reads are shared; the rest only the emitter
-    // touches. `uses_list` no longer gates the definitions -- it used to,
-    // because the emitted printer had to avoid loading a dummy, and the printer
-    // is C now. It still gates the code paths, which is where it earns its keep.
-    let list_value_ptrs_ptr = shared_global!(&module, ptr_type, "pyib_list_value_ptrs");
-    let list_tag_ptrs_ptr = shared_global!(&module, ptr_type, "pyib_list_tag_ptrs");
-    let list_lengths_ptr = shared_global!(&module, ptr_type, "pyib_list_lengths");
-    let list_capacities_ptr = internal_global!(&module, ptr_type, "pyib_list_capacities");
-    let next_list_id_ptr = shared_global!(&module, i32_type, "pyib_next_list_id");
-    let list_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_list_table_capacity");
+    // The list table lives in the runtime now (runtime/containers.c), like the
+    // string table -- so these are declarations, and the linker binds them to
+    // the C definitions. `uses_list` no longer gates them at all: allocation
+    // moved out, and a program that builds no lists never calls the function
+    // that would grow them. It still gates the emitted code paths, which is
+    // where it earns its keep.
+    let list_value_ptrs_ptr = extern_global(&module, ptr_type, "pyib_list_value_ptrs");
+    let list_tag_ptrs_ptr = extern_global(&module, ptr_type, "pyib_list_tag_ptrs");
+    let list_lengths_ptr = extern_global(&module, ptr_type, "pyib_list_lengths");
 
     // One entry per live generator: which function it belongs to, where to
     // resume, its stack pointer, and the two heap buffers holding its frame.
@@ -291,15 +290,13 @@ fn compile_units_inner(
         object_table_capacity_ptr = dummy;
     }
 
-    // Shared and unconditional for the same reason as the list columns above.
-    let dict_key_values_ptr = shared_global!(&module, ptr_type, "pyib_dict_key_values");
-    let dict_key_tags_ptr = shared_global!(&module, ptr_type, "pyib_dict_key_tags");
-    let dict_values_ptr = shared_global!(&module, ptr_type, "pyib_dict_values");
-    let dict_value_tags_ptr = shared_global!(&module, ptr_type, "pyib_dict_value_tags");
-    let dict_lengths_ptr = shared_global!(&module, ptr_type, "pyib_dict_lengths");
-    let dict_capacities_ptr = internal_global!(&module, ptr_type, "pyib_dict_capacities");
-    let next_dict_id_ptr = shared_global!(&module, i32_type, "pyib_next_dict_id");
-    let dict_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_dict_table_capacity");
+    // Declarations against runtime/containers.c, for the same reason as the
+    // list columns above.
+    let dict_key_values_ptr = extern_global(&module, ptr_type, "pyib_dict_key_values");
+    let dict_key_tags_ptr = extern_global(&module, ptr_type, "pyib_dict_key_tags");
+    let dict_values_ptr = extern_global(&module, ptr_type, "pyib_dict_values");
+    let dict_value_tags_ptr = extern_global(&module, ptr_type, "pyib_dict_value_tags");
+    let dict_lengths_ptr = extern_global(&module, ptr_type, "pyib_dict_lengths");
 
     let floor_fn = module.add_function(
         "llvm.floor.f64",
@@ -659,17 +656,11 @@ fn compile_units_inner(
         list_value_ptrs_ptr,
         list_tag_ptrs_ptr,
         list_lengths_ptr,
-        list_capacities_ptr,
-        next_list_id_ptr,
-        list_table_capacity_ptr,
         dict_key_values_ptr,
         dict_key_tags_ptr,
         dict_values_ptr,
         dict_value_tags_ptr,
         dict_lengths_ptr,
-        dict_capacities_ptr,
-        next_dict_id_ptr,
-        dict_table_capacity_ptr,
         floor_fn,
         printf_fn,
         malloc_fn,
@@ -1122,17 +1113,11 @@ pub(crate) fn emit_code_unit<'ctx>(
     let list_value_ptrs_ptr = state.list_value_ptrs_ptr;
     let list_tag_ptrs_ptr = state.list_tag_ptrs_ptr;
     let list_lengths_ptr = state.list_lengths_ptr;
-    let list_capacities_ptr = state.list_capacities_ptr;
-    let next_list_id_ptr = state.next_list_id_ptr;
-    let list_table_capacity_ptr = state.list_table_capacity_ptr;
     let dict_key_values_ptr = state.dict_key_values_ptr;
     let dict_key_tags_ptr = state.dict_key_tags_ptr;
     let dict_values_ptr = state.dict_values_ptr;
     let dict_value_tags_ptr = state.dict_value_tags_ptr;
     let dict_lengths_ptr = state.dict_lengths_ptr;
-    let dict_capacities_ptr = state.dict_capacities_ptr;
-    let next_dict_id_ptr = state.next_dict_id_ptr;
-    let dict_table_capacity_ptr = state.dict_table_capacity_ptr;
     let object_class_ptr = state.object_class_ptr;
     let object_attrs_ptr = state.object_attrs_ptr;
     let next_object_id_ptr = state.next_object_id_ptr;
@@ -1304,17 +1289,11 @@ pub(crate) fn emit_code_unit<'ctx>(
             list_value_ptrs_ptr,
             list_tag_ptrs_ptr,
             list_lengths_ptr,
-            list_capacities_ptr,
-            next_list_id_ptr,
-            list_table_capacity_ptr,
             dict_key_values_ptr,
             dict_key_tags_ptr,
             dict_values_ptr,
             dict_value_tags_ptr,
             dict_lengths_ptr,
-            dict_capacities_ptr,
-            next_dict_id_ptr,
-            dict_table_capacity_ptr,
             object_class_ptr,
             object_attrs_ptr,
             next_object_id_ptr,
@@ -1419,17 +1398,11 @@ pub(crate) fn emit_code_unit<'ctx>(
         list_value_ptrs_ptr,
         list_tag_ptrs_ptr,
         list_lengths_ptr,
-        list_capacities_ptr,
-        next_list_id_ptr,
-        list_table_capacity_ptr,
         dict_key_values_ptr,
         dict_key_tags_ptr,
         dict_values_ptr,
         dict_value_tags_ptr,
         dict_lengths_ptr,
-        dict_capacities_ptr,
-        next_dict_id_ptr,
-        dict_table_capacity_ptr,
         object_class_ptr: state.object_class_ptr,
         object_attrs_ptr: state.object_attrs_ptr,
         next_object_id_ptr: state.next_object_id_ptr,

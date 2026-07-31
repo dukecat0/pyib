@@ -110,16 +110,29 @@ runtime_api! {
     // because an element's tag is not known while emitting.
     fn pyib_print_value(value: F64, tag: I32, repr: I32) -> Void;
     fn pyib_deep_equal(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32) -> Bool;
+
+    // Container lifecycle. The tables themselves live in the runtime now, so
+    // these are the only way a program gets an id.
+    fn pyib_list_new() -> I32;
+    fn pyib_dict_new() -> I32;
+    fn pyib_list_reserve(id: F64, index: I32) -> Void;
+    fn pyib_dict_reserve(id: F64, index: I32) -> Void;
+    fn pyib_list_append(id: F64, value: F64, tag: I32) -> Void;
+    fn pyib_list_count(id: F64, needle: F64, needle_tag: I32) -> F64;
+    fn pyib_list_find(id: F64, needle: F64, needle_tag: I32) -> F64;
+    fn pyib_dict_find(id: F64, key: F64, key_tag: I32) -> I32;
+    fn pyib_list_free_all() -> Void;
+    fn pyib_dict_free_all() -> Void;
 }
 
-// The id tables `print.c` and `equal.c` read are defined by the *generated
-// module*, not by the runtime -- allocation and growth still live in the
-// emitter. That leaves pyib's own link short of them, because `LINK_GUARD`
-// above drags every archive member in; these definitions satisfy it, and give
-// the unit tests below a table to populate.
+// The exception columns are defined by the *generated module*, not by the
+// runtime, because `exceptions.rs` still owns their allocation. That leaves
+// pyib's own link short of them, since `LINK_GUARD` above drags every archive
+// member in and `print.c` names them; these definitions satisfy it.
 //
 // A compiled program never sees them: they are in the pyib binary, not in
-// `libpyib_rt.a`.
+// `libpyib_rt.a`. The list and dict tables used to be here for the same reason
+// and are not any more -- `containers.c` defines those now.
 macro_rules! runtime_tables {
     ($( $name:ident : $ty:ty = $init:expr; )*) => {
         $(
@@ -130,22 +143,12 @@ macro_rules! runtime_tables {
 }
 
 runtime_tables! {
-    pyib_list_value_ptrs: *mut *mut f64 = std::ptr::null_mut();
-    pyib_list_tag_ptrs: *mut *mut i32 = std::ptr::null_mut();
-    pyib_list_lengths: *mut i32 = std::ptr::null_mut();
-    pyib_dict_key_values: *mut *mut f64 = std::ptr::null_mut();
-    pyib_dict_key_tags: *mut *mut i32 = std::ptr::null_mut();
-    pyib_dict_values: *mut *mut f64 = std::ptr::null_mut();
-    pyib_dict_value_tags: *mut *mut i32 = std::ptr::null_mut();
-    pyib_dict_lengths: *mut i32 = std::ptr::null_mut();
+    // Only the exception columns are still module-defined; the list and dict
+    // tables moved into runtime/containers.c, so defining them here too would
+    // be a duplicate symbol.
     pyib_exc_codes: *mut i32 = std::ptr::null_mut();
     pyib_exc_messages: *mut i32 = std::ptr::null_mut();
     pyib_exc_args: *mut i32 = std::ptr::null_mut();
-    // Id watermarks. `pyib_id_index` bounds-checks against these, so a table
-    // populated without also raising its counter reads as empty -- which is the
-    // correct answer for pyib's own binary, where no program is running.
-    pyib_next_list_id: i32 = 0;
-    pyib_next_dict_id: i32 = 0;
     pyib_next_exc_id: i32 = 0;
     // An array in the header, so an array here: a pointer would link fine and
     // read the wrong memory. The count stays 0, which is what keeps the arm
@@ -278,70 +281,71 @@ mod tests {
     const TAG_TUPLE: i32 = 7;
     const TAG_NONE: i32 = 10;
 
-    /// Point the list tables at `rows`. Leaked, because the tables are process
-    /// globals with no notion of ownership -- the same arrangement a compiled
-    /// program has, where nothing is ever reclaimed.
-    fn install_lists(rows: &[&[(f64, i32)]]) {
-        let mut value_rows: Vec<*mut f64> = Vec::new();
-        let mut tag_rows: Vec<*mut i32> = Vec::new();
-        let mut lengths: Vec<i32> = Vec::new();
+    // The container tables live in C now, so reach them the way generated code
+    // does rather than defining them here.
+    extern "C" {
+        static pyib_list_value_ptrs: *mut *mut f64;
+        static pyib_list_tag_ptrs: *mut *mut i32;
+        static pyib_list_lengths: *mut i32;
+        static pyib_dict_key_values: *mut *mut f64;
+        static pyib_dict_key_tags: *mut *mut i32;
+        static pyib_dict_values: *mut *mut f64;
+        static pyib_dict_value_tags: *mut *mut i32;
+        static pyib_dict_lengths: *mut i32;
+    }
+
+    /// Build real lists, one per row, and return their ids as payloads.
+    ///
+    /// The ids are returned rather than assumed to start at 0: the tables are
+    /// process-global C state, and tests run in the same process, so any other
+    /// test that allocates a container shifts them.
+    ///
+    /// This goes through `pyib_list_new` and `pyib_list_reserve` rather than
+    /// pointing the tables at fabricated storage, so the allocation and growth
+    /// paths are exercised too. Nothing is freed, matching a compiled program.
+    fn install_lists(rows: &[&[(f64, i32)]]) -> Vec<f64> {
+        let mut ids = Vec::new();
         for row in rows {
-            let mut values: Vec<f64> = row.iter().map(|(value, _)| *value).collect();
-            let mut tags: Vec<i32> = row.iter().map(|(_, tag)| *tag).collect();
-            value_rows.push(values.as_mut_ptr());
-            tag_rows.push(tags.as_mut_ptr());
-            lengths.push(row.len() as i32);
-            std::mem::forget(values);
-            std::mem::forget(tags);
+            let id = unsafe { pyib_list_new() };
+            unsafe {
+                // Room to write at the last index; also covers the empty row,
+                // where this reserves one slot that stays unused.
+                pyib_list_reserve(id as f64, row.len() as i32);
+                let values = *pyib_list_value_ptrs.add(id as usize);
+                let tags = *pyib_list_tag_ptrs.add(id as usize);
+                for (index, (value, tag)) in row.iter().enumerate() {
+                    *values.add(index) = *value;
+                    *tags.add(index) = *tag;
+                }
+                *pyib_list_lengths.add(id as usize) = row.len() as i32;
+            }
+            ids.push(id as f64);
         }
-        unsafe {
-            pyib_list_value_ptrs = value_rows.as_mut_ptr();
-            pyib_list_tag_ptrs = tag_rows.as_mut_ptr();
-            pyib_list_lengths = lengths.as_mut_ptr();
-            // The accessors bounds-check against this, so a table installed
-            // without it reads as empty and every lookup traps.
-            pyib_next_list_id = rows.len() as i32;
-        }
-        std::mem::forget(value_rows);
-        std::mem::forget(tag_rows);
-        std::mem::forget(lengths);
+        ids
     }
 
     /// Same, for dicts: one `(key, value)` row per dict, in insertion order.
-    fn install_dicts(rows: &[&[((f64, i32), (f64, i32))]]) {
-        let mut key_rows: Vec<*mut f64> = Vec::new();
-        let mut key_tag_rows: Vec<*mut i32> = Vec::new();
-        let mut value_rows: Vec<*mut f64> = Vec::new();
-        let mut value_tag_rows: Vec<*mut i32> = Vec::new();
-        let mut lengths: Vec<i32> = Vec::new();
+    fn install_dicts(rows: &[&[((f64, i32), (f64, i32))]]) -> Vec<f64> {
+        let mut ids = Vec::new();
         for row in rows {
-            let mut keys: Vec<f64> = row.iter().map(|((key, _), _)| *key).collect();
-            let mut key_tags: Vec<i32> = row.iter().map(|((_, tag), _)| *tag).collect();
-            let mut values: Vec<f64> = row.iter().map(|(_, (value, _))| *value).collect();
-            let mut value_tags: Vec<i32> = row.iter().map(|(_, (_, tag))| *tag).collect();
-            key_rows.push(keys.as_mut_ptr());
-            key_tag_rows.push(key_tags.as_mut_ptr());
-            value_rows.push(values.as_mut_ptr());
-            value_tag_rows.push(value_tags.as_mut_ptr());
-            lengths.push(row.len() as i32);
-            std::mem::forget(keys);
-            std::mem::forget(key_tags);
-            std::mem::forget(values);
-            std::mem::forget(value_tags);
+            let id = unsafe { pyib_dict_new() };
+            unsafe {
+                pyib_dict_reserve(id as f64, row.len() as i32);
+                let keys = *pyib_dict_key_values.add(id as usize);
+                let key_tags = *pyib_dict_key_tags.add(id as usize);
+                let values = *pyib_dict_values.add(id as usize);
+                let value_tags = *pyib_dict_value_tags.add(id as usize);
+                for (index, ((key, key_tag), (value, value_tag))) in row.iter().enumerate() {
+                    *keys.add(index) = *key;
+                    *key_tags.add(index) = *key_tag;
+                    *values.add(index) = *value;
+                    *value_tags.add(index) = *value_tag;
+                }
+                *pyib_dict_lengths.add(id as usize) = row.len() as i32;
+            }
+            ids.push(id as f64);
         }
-        unsafe {
-            pyib_dict_key_values = key_rows.as_mut_ptr();
-            pyib_dict_key_tags = key_tag_rows.as_mut_ptr();
-            pyib_dict_values = value_rows.as_mut_ptr();
-            pyib_dict_value_tags = value_tag_rows.as_mut_ptr();
-            pyib_dict_lengths = lengths.as_mut_ptr();
-            pyib_next_dict_id = rows.len() as i32;
-        }
-        std::mem::forget(key_rows);
-        std::mem::forget(key_tag_rows);
-        std::mem::forget(value_rows);
-        std::mem::forget(value_tag_rows);
-        std::mem::forget(lengths);
+        ids
     }
 
     fn equal(lhs: (f64, i32), rhs: (f64, i32)) -> bool {
@@ -366,19 +370,23 @@ mod tests {
         let one_two: &[(f64, i32)] = &[(1.0, TAG_NUMBER), (2.0, TAG_NUMBER)];
         let one_three: &[(f64, i32)] = &[(1.0, TAG_NUMBER), (3.0, TAG_NUMBER)];
         let one: &[(f64, i32)] = &[(1.0, TAG_NUMBER)];
-        // 4 and 5 nest ids 0 and 2, so the recursion has something to walk.
-        let nested_a: &[(f64, i32)] = &[(0.0, TAG_LIST)];
-        let nested_b: &[(f64, i32)] = &[(2.0, TAG_LIST)];
-        install_lists(&[one_two, one_three, one_two, one, nested_a, nested_b]);
+        let flat = install_lists(&[one_two, one_three, one_two, one]);
+        let (a, b, copy_of_a, shorter) = (flat[0], flat[1], flat[2], flat[3]);
+        // Each nests one of the lists above, so the recursion has a level to
+        // walk; they are built second because they need those ids.
+        let nested = install_lists(&[&[(a, TAG_LIST)], &[(copy_of_a, TAG_LIST)]]);
 
         // Distinct ids, equal contents: structural, not identity.
-        assert!(equal((0.0, TAG_LIST), (2.0, TAG_LIST)));
-        assert!(!equal((0.0, TAG_LIST), (1.0, TAG_LIST)));
-        assert!(!equal((0.0, TAG_LIST), (3.0, TAG_LIST)), "length differs");
+        assert!(equal((a, TAG_LIST), (copy_of_a, TAG_LIST)));
+        assert!(!equal((a, TAG_LIST), (b, TAG_LIST)));
+        assert!(!equal((a, TAG_LIST), (shorter, TAG_LIST)), "length differs");
         // Same elements, different tag: `[1, 2] == (1, 2)` is false in Python.
-        assert!(!equal((0.0, TAG_LIST), (2.0, TAG_TUPLE)));
-        assert!(equal((0.0, TAG_TUPLE), (2.0, TAG_TUPLE)));
-        assert!(equal((4.0, TAG_LIST), (5.0, TAG_LIST)), "nested elements");
+        assert!(!equal((a, TAG_LIST), (copy_of_a, TAG_TUPLE)));
+        assert!(equal((a, TAG_TUPLE), (copy_of_a, TAG_TUPLE)));
+        assert!(
+            equal((nested[0], TAG_LIST), (nested[1], TAG_LIST)),
+            "nested elements"
+        );
 
         let ab: &[((f64, i32), (f64, i32))] =
             &[((1.0, TAG_NUMBER), (10.0, TAG_NUMBER)), ((2.0, TAG_NUMBER), (20.0, TAG_NUMBER))];
@@ -386,12 +394,74 @@ mod tests {
             &[((2.0, TAG_NUMBER), (20.0, TAG_NUMBER)), ((1.0, TAG_NUMBER), (10.0, TAG_NUMBER))];
         let changed: &[((f64, i32), (f64, i32))] =
             &[((1.0, TAG_NUMBER), (10.0, TAG_NUMBER)), ((2.0, TAG_NUMBER), (99.0, TAG_NUMBER))];
-        install_dicts(&[ab, ba, changed]);
+        let dicts = install_dicts(&[ab, ba, changed]);
 
         // Key order does not matter; a differing value does.
-        assert!(equal((0.0, TAG_DICT), (1.0, TAG_DICT)));
-        assert!(!equal((0.0, TAG_DICT), (2.0, TAG_DICT)));
-        assert!(equal((0.0, TAG_DICT), (0.0, TAG_DICT)), "identical id");
+        assert!(equal((dicts[0], TAG_DICT), (dicts[1], TAG_DICT)));
+        assert!(!equal((dicts[0], TAG_DICT), (dicts[2], TAG_DICT)));
+        assert!(
+            equal((dicts[0], TAG_DICT), (dicts[0], TAG_DICT)),
+            "identical id"
+        );
+    }
+
+    /// Allocation and the three growth policies in `containers.c`.
+    ///
+    /// These were emitted logic until now, and the only way to reach them was to
+    /// compile a program that happened to allocate enough. The policies differ
+    /// between the id table and the element buffers, and the difference is easy
+    /// to get wrong in a way no small program notices.
+    #[test]
+    fn container_growth() {
+        // Past the initial id-table capacity of 256, so the outer arrays have to
+        // realloc while ids keep resolving. Ids are dense and ascending.
+        let first = unsafe { pyib_list_new() };
+        let mut previous = first;
+        for _ in 0..400 {
+            let id = unsafe { pyib_list_new() };
+            assert_eq!(id, previous + 1, "ids are handed out one at a time");
+            previous = id;
+        }
+        // The first list is still readable after all that reallocation.
+        unsafe {
+            assert_eq!(*pyib_list_lengths.add(first as usize), 0);
+            assert!(!(*pyib_list_value_ptrs.add(first as usize)).is_null());
+        }
+
+        // A list grows past double in one step. The initial capacity is 8, so
+        // reserving index 100 cannot be reached by doubling from the request --
+        // this is the case `pyib_list_reserve` takes `max(2*cap, index+1)` for,
+        // and a plain doubling would silently under-allocate.
+        let big = unsafe { pyib_list_new() };
+        unsafe {
+            pyib_list_reserve(big as f64, 100);
+            let values = *pyib_list_value_ptrs.add(big as usize);
+            let tags = *pyib_list_tag_ptrs.add(big as usize);
+            for index in 0..=100usize {
+                *values.add(index) = index as f64;
+                *tags.add(index) = TAG_NUMBER;
+            }
+            *pyib_list_lengths.add(big as usize) = 101;
+            assert_eq!(*values.add(100), 100.0);
+        }
+        // A structural compare walks all 101 elements, so a short buffer would
+        // show up here rather than as a quiet out-of-bounds read.
+        assert!(equal((big as f64, TAG_LIST), (big as f64, TAG_LIST)));
+
+        // Dicts only ever grow one entry at a time, so plain doubling is enough
+        // -- but it has to actually happen at the boundary.
+        let dict = unsafe { pyib_dict_new() };
+        unsafe {
+            for index in 0..40 {
+                pyib_dict_reserve(dict as f64, index);
+                *(*pyib_dict_key_values.add(dict as usize)).add(index as usize) = index as f64;
+                *(*pyib_dict_key_tags.add(dict as usize)).add(index as usize) = TAG_NUMBER;
+                *(*pyib_dict_values.add(dict as usize)).add(index as usize) = index as f64 * 2.0;
+                *(*pyib_dict_value_tags.add(dict as usize)).add(index as usize) = TAG_NUMBER;
+                *pyib_dict_lengths.add(dict as usize) = index + 1;
+            }
+            assert_eq!(*(*pyib_dict_values.add(dict as usize)).add(39), 78.0);
+        }
     }
 
     /// The emitter looks functions up by name, so a duplicate row would make

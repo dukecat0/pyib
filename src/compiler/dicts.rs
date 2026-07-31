@@ -68,78 +68,20 @@ pub(crate) fn emit_build_const_key_map<'ctx>(
     push_value(state, unit, dict)
 }
 
+/// A fresh empty dict, as its id. See `allocate_list` -- same shape, and the
+/// implementation is `pyib_dict_new` in runtime/containers.c.
 pub(crate) fn allocate_dict<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let id = state
+    Ok(state
         .builder
-        .build_load(state.i32_type, unit.next_dict_id_ptr, "dict_id")
+        .build_call(state.rt.get("pyib_dict_new"), &[], "dict_new")
         .map_err(builder_error)?
-        .into_int_value();
-    let next = state
-        .builder
-        .build_int_add(id, state.i32_type.const_int(1, false), "next_dict_id")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(unit.next_dict_id_ptr, next)
-        .map_err(builder_error)?;
-    emit_grow_id_table(
-        state,
-        id,
-        unit.dict_table_capacity_ptr,
-        &[
-            unit.dict_key_values_ptr,
-            unit.dict_key_tags_ptr,
-            unit.dict_values_ptr,
-            unit.dict_value_tags_ptr,
-        ],
-        &[unit.dict_lengths_ptr, unit.dict_capacities_ptr],
-        INITIAL_DICT_TABLE_CAPACITY,
-        "dict",
-    )?;
-    let len_ptr = emit_dict_length_ptr(state, unit, id)?;
-    state
-        .builder
-        .build_store(len_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    let capacity = state
-        .i32_type
-        .const_int(INITIAL_DICT_CAPACITY, false);
-    let capacity_ptr = emit_dict_capacity_ptr(state, unit, id)?;
-    state
-        .builder
-        .build_store(capacity_ptr, capacity)
-        .map_err(builder_error)?;
-
-    let value_bytes = state
-        .i32_type
-        .const_int(INITIAL_DICT_CAPACITY * 8, false);
-    let tag_bytes = state
-        .i32_type
-        .const_int(INITIAL_DICT_CAPACITY * 4, false);
-    let key_values = emit_malloc(state, value_bytes, "dict_key_values_alloc")?;
-    let key_tags = emit_malloc(state, tag_bytes, "dict_key_tags_alloc")?;
-    let values = emit_malloc(state, value_bytes, "dict_values_alloc")?;
-    let value_tags = emit_malloc(state, tag_bytes, "dict_value_tags_alloc")?;
-    state
-        .builder
-        .build_store(emit_dict_key_values_slot(state, unit, id)?, key_values)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(emit_dict_key_tags_slot(state, unit, id)?, key_tags)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(emit_dict_values_slot(state, unit, id)?, values)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(emit_dict_value_tags_slot(state, unit, id)?, value_tags)
-        .map_err(builder_error)?;
-    Ok(id)
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_dict_new returned void".to_owned())?
+        .into_int_value())
 }
 
 pub(crate) fn emit_dict_length<'ctx>(
@@ -167,8 +109,7 @@ pub(crate) fn emit_dict_load_key<'ctx>(
     missing: Option<&PyInstruction>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     let id = float_to_i32(state, dict.value, "dict_load_id")?;
-    let len = emit_dict_length(state, unit, dict)?;
-    let index = emit_dict_find_index(state, unit, id, len, key)?;
+    let index = emit_dict_find_index(state, unit, id, key)?;
     if let Some(instruction) = missing {
         emit_missing_key_check(state, unit, instruction, index, key)?;
     }
@@ -201,7 +142,7 @@ pub(crate) fn emit_dict_store_key<'ctx>(
         .build_load(state.i32_type, len_ptr, "dict_len")
         .map_err(builder_error)?
         .into_int_value();
-    let found = emit_dict_find_index(state, unit, id, len, key)?;
+    let found = emit_dict_find_index(state, unit, id, key)?;
     let not_found = state
         .builder
         .build_int_compare(
@@ -249,89 +190,34 @@ pub(crate) fn emit_dict_store_key<'ctx>(
     Ok(())
 }
 
+/// Index of `key`, or the not-found sentinel. `pyib_dict_find` in
+/// runtime/containers.c.
+///
+/// It takes the dict's *payload* rather than the `i32` id the callers here hold,
+/// so the id is widened for the call -- which is also what routes it through the
+/// bounds check. `len` is no longer a parameter: the runtime reads the length
+/// from the table, and every caller was passing exactly that.
 pub(crate) fn emit_dict_find_index<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
-    len: IntValue<'ctx>,
     key: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let index_ptr = state
+    let id_value = state
         .builder
-        .build_alloca(state.i32_type, "dict_find_i")
+        .build_unsigned_int_to_float(id, state.f64_type, "dict_find_id")
         .map_err(builder_error)?;
-    let result_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "dict_find_result")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(index_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(result_ptr, state.i32_type.const_int(u32::MAX as u64, false))
-        .map_err(builder_error)?;
-    emit_counted_loop(state, "dict_find", index_ptr, len, |state| {
-        let index = state
-            .builder
-            .build_load(state.i32_type, index_ptr, "dict_find_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        let result = state
-            .builder
-            .build_load(state.i32_type, result_ptr, "dict_find_current")
-            .map_err(builder_error)?
-            .into_int_value();
-        let not_found_yet = state
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::EQ,
-                result,
-                state.i32_type.const_int(u32::MAX as u64, false),
-                "dict_find_not_found_yet",
-            )
-            .map_err(builder_error)?;
-        let candidate = RuntimeValue {
-            value: state
-                .builder
-                .build_load(
-                    state.f64_type,
-                    emit_dict_key_value_ptr(state, unit, id, index)?,
-                    "dict_key_value",
-                )
-                .map_err(builder_error)?
-                .into_float_value(),
-            tag: state
-                .builder
-                .build_load(
-                    state.i32_type,
-                    emit_dict_key_tag_ptr(state, unit, id, index)?,
-                    "dict_key_tag",
-                )
-                .map_err(builder_error)?
-                .into_int_value(),
-        };
-        let eq = emit_runtime_equal(state, candidate, key)?;
-        let should_store = state
-            .builder
-            .build_and(not_found_yet, eq, "dict_find_should_store")
-            .map_err(builder_error)?;
-        let next_result = state
-            .builder
-            .build_select(should_store, index, result, "dict_find_next_result")
-            .map_err(builder_error)?
-            .into_int_value();
-        state
-            .builder
-            .build_store(result_ptr, next_result)
-            .map_err(builder_error)?;
-        Ok(())
-    })?;
     Ok(state
         .builder
-        .build_load(state.i32_type, result_ptr, "dict_find_result")
+        .build_call(
+            state.rt.get("pyib_dict_find"),
+            &[id_value.into(), key.value.into(), key.tag.into()],
+            "dict_find",
+        )
         .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_dict_find returned void".to_owned())?
         .into_int_value())
 }
 
@@ -480,127 +366,39 @@ pub(crate) fn emit_dict_items<'ctx>(
     Ok(out)
 }
 
+/// Release every dict buffer. `pyib_dict_free_all` in runtime/containers.c.
 pub(crate) fn emit_free_dicts<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
 ) -> Result<(), String> {
-    let count = state
-        .builder
-        .build_load(state.i32_type, unit.next_dict_id_ptr, "dict_free_count")
-        .map_err(builder_error)?
-        .into_int_value();
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "dict_free_i")
-        .map_err(builder_error)?;
     state
         .builder
-        .build_store(index_ptr, state.i32_type.const_zero())
+        .build_call(state.rt.get("pyib_dict_free_all"), &[], "dict_free_all")
         .map_err(builder_error)?;
-    emit_counted_loop(state, "dict_free", index_ptr, count, |state| {
-        let index = state
-            .builder
-            .build_load(state.i32_type, index_ptr, "dict_free_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        for ptr in [
-            emit_dict_key_values_base(state, unit, index)?,
-            emit_dict_key_tags_base(state, unit, index)?,
-            emit_dict_values_base(state, unit, index)?,
-            emit_dict_value_tags_base(state, unit, index)?,
-        ] {
-            state
-                .builder
-                .build_call(state.free_fn, &[ptr.into()], "free_dict_buffer")
-                .map_err(builder_error)?;
-        }
-        Ok(())
-    })?;
-    emit_free_id_tables(
-        state,
-        unit.dict_table_capacity_ptr,
-        unit.next_dict_id_ptr,
-        &[
-            unit.dict_key_values_ptr,
-            unit.dict_key_tags_ptr,
-            unit.dict_values_ptr,
-            unit.dict_value_tags_ptr,
-            unit.dict_lengths_ptr,
-            unit.dict_capacities_ptr,
-        ],
-        "dict",
-    )
+    Ok(())
 }
 
+/// See `emit_ensure_list_capacity`. The id arrives as an `i32` here rather than
+/// inside a `RuntimeValue`, so it is widened for the call -- the runtime takes
+/// payloads, and that is what routes it through the bounds check.
 pub(crate) fn emit_ensure_dict_capacity<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
     index: IntValue<'ctx>,
 ) -> Result<(), String> {
-    let capacity_ptr = emit_dict_capacity_ptr(state, unit, id)?;
-    let capacity = state
+    let id_value = state
         .builder
-        .build_load(state.i32_type, capacity_ptr, "dict_capacity")
-        .map_err(builder_error)?
-        .into_int_value();
-    let needs_growth = state
-        .builder
-        .build_int_compare(inkwell::IntPredicate::UGE, index, capacity, "dict_needs_growth")
-        .map_err(builder_error)?;
-    let current_block = state
-        .builder
-        .get_insert_block()
-        .ok_or_else(|| "missing current block while growing dict".to_owned())?;
-    let function = current_block
-        .get_parent()
-        .ok_or_else(|| "missing current function while growing dict".to_owned())?;
-    let grow_bb = state.context.append_basic_block(function, "dict_grow");
-    let after_bb = state.context.append_basic_block(function, "dict_grow_after");
-    state
-        .builder
-        .build_conditional_branch(needs_growth, grow_bb, after_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(grow_bb);
-    let doubled = state
-        .builder
-        .build_int_mul(capacity, state.i32_type.const_int(2, false), "dict_capacity_doubled")
-        .map_err(builder_error)?;
-    let value_bytes = state
-        .builder
-        .build_int_mul(doubled, state.i32_type.const_int(8, false), "dict_value_bytes")
-        .map_err(builder_error)?;
-    let tag_bytes = state
-        .builder
-        .build_int_mul(doubled, state.i32_type.const_int(4, false), "dict_tag_bytes")
-        .map_err(builder_error)?;
-    for (slot, bytes, name) in [
-        (emit_dict_key_values_slot(state, unit, id)?, value_bytes, "dict_key_values"),
-        (emit_dict_key_tags_slot(state, unit, id)?, tag_bytes, "dict_key_tags"),
-        (emit_dict_values_slot(state, unit, id)?, value_bytes, "dict_values"),
-        (emit_dict_value_tags_slot(state, unit, id)?, tag_bytes, "dict_value_tags"),
-    ] {
-        let old = state
-            .builder
-            .build_load(state.ptr_type, slot, name)
-            .map_err(builder_error)?
-            .into_pointer_value();
-        let new = emit_realloc(state, old, bytes, name)?;
-        state
-            .builder
-            .build_store(slot, new)
-            .map_err(builder_error)?;
-    }
-    state
-        .builder
-        .build_store(capacity_ptr, doubled)
+        .build_unsigned_int_to_float(id, state.f64_type, "dict_reserve_id")
         .map_err(builder_error)?;
     state
         .builder
-        .build_unconditional_branch(after_bb)
+        .build_call(
+            state.rt.get("pyib_dict_reserve"),
+            &[id_value.into(), index.into()],
+            "dict_reserve",
+        )
         .map_err(builder_error)?;
-    state.builder.position_at_end(after_bb);
     Ok(())
 }
 
@@ -612,13 +410,6 @@ pub(crate) fn emit_dict_length_ptr<'ctx>(
     emit_dict_i32_slot(state, unit.dict_lengths_ptr, id, "dict_length_ptr")
 }
 
-pub(crate) fn emit_dict_capacity_ptr<'ctx>(
-    state: &CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
-    id: IntValue<'ctx>,
-) -> Result<PointerValue<'ctx>, String> {
-    emit_dict_i32_slot(state, unit.dict_capacities_ptr, id, "dict_capacity_ptr")
-}
 
 pub(crate) fn emit_dict_i32_slot<'ctx>(
     state: &CompilerState<'ctx>,

@@ -141,11 +141,7 @@ pub(crate) struct ClassInfo {
     /// attribute would miss the attribute dict and read garbage.
     pub(crate) unsupported: HashSet<String>,
 }
-pub(crate) const INITIAL_LIST_TABLE_CAPACITY: u64 = 256;
-pub(crate) const INITIAL_DICT_TABLE_CAPACITY: u64 = 256;
 pub(crate) const INITIAL_STRING_TABLE_CAPACITY: u64 = 256;
-pub(crate) const INITIAL_LIST_CAPACITY: u64 = 8;
-pub(crate) const INITIAL_DICT_CAPACITY: u64 = 8;
 
 #[derive(Clone, Debug)]
 pub struct CodeUnit {
@@ -200,17 +196,11 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) list_value_ptrs_ptr: PointerValue<'ctx>,
     pub(crate) list_tag_ptrs_ptr: PointerValue<'ctx>,
     pub(crate) list_lengths_ptr: PointerValue<'ctx>,
-    pub(crate) list_capacities_ptr: PointerValue<'ctx>,
-    pub(crate) next_list_id_ptr: PointerValue<'ctx>,
-    pub(crate) list_table_capacity_ptr: PointerValue<'ctx>,
     pub(crate) dict_key_values_ptr: PointerValue<'ctx>,
     pub(crate) dict_key_tags_ptr: PointerValue<'ctx>,
     pub(crate) dict_values_ptr: PointerValue<'ctx>,
     pub(crate) dict_value_tags_ptr: PointerValue<'ctx>,
     pub(crate) dict_lengths_ptr: PointerValue<'ctx>,
-    pub(crate) dict_capacities_ptr: PointerValue<'ctx>,
-    pub(crate) next_dict_id_ptr: PointerValue<'ctx>,
-    pub(crate) dict_table_capacity_ptr: PointerValue<'ctx>,
     pub(crate) floor_fn: FunctionValue<'ctx>,
     pub(crate) printf_fn: FunctionValue<'ctx>,
     pub(crate) malloc_fn: FunctionValue<'ctx>,
@@ -397,17 +387,11 @@ pub(crate) struct UnitState<'ctx> {
     pub(crate) list_value_ptrs_ptr: PointerValue<'ctx>,
     pub(crate) list_tag_ptrs_ptr: PointerValue<'ctx>,
     pub(crate) list_lengths_ptr: PointerValue<'ctx>,
-    pub(crate) list_capacities_ptr: PointerValue<'ctx>,
-    pub(crate) next_list_id_ptr: PointerValue<'ctx>,
-    pub(crate) list_table_capacity_ptr: PointerValue<'ctx>,
     pub(crate) dict_key_values_ptr: PointerValue<'ctx>,
     pub(crate) dict_key_tags_ptr: PointerValue<'ctx>,
     pub(crate) dict_values_ptr: PointerValue<'ctx>,
     pub(crate) dict_value_tags_ptr: PointerValue<'ctx>,
     pub(crate) dict_lengths_ptr: PointerValue<'ctx>,
-    pub(crate) dict_capacities_ptr: PointerValue<'ctx>,
-    pub(crate) next_dict_id_ptr: PointerValue<'ctx>,
-    pub(crate) dict_table_capacity_ptr: PointerValue<'ctx>,
     pub(crate) object_class_ptr: PointerValue<'ctx>,
     pub(crate) object_attrs_ptr: PointerValue<'ctx>,
     pub(crate) next_object_id_ptr: PointerValue<'ctx>,

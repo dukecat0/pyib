@@ -577,7 +577,7 @@ pub(crate) fn emit_object_load_attr<'ctx>(
     // exception to raise from here, so exit non-zero.
     let dict_id = float_to_i32(state, attrs.value, "attr_dict_id")?;
     let len = emit_dict_length(state, unit, attrs)?;
-    let index = emit_dict_find_index(state, unit, dict_id, len, key)?;
+    let index = emit_dict_find_index(state, unit, dict_id, key)?;
     // `emit_dict_find_index` signals a miss with `u32::MAX`. The comparison must
     // be *unsigned*: as a signed i32 that sentinel is -1, which compares less
     // than the length and would index one slot before the array.

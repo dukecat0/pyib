@@ -1,3 +1,4 @@
 target
 tests/.pyib_artifacts
+tests/.bench
 __pycache__/

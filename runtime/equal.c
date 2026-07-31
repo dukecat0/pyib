@@ -42,21 +42,6 @@ static bool sequence_equal(double lhs, double rhs) {
     return true;
 }
 
-/* Index of `key` in dict `id`, or -1. The linear scan `emit_dict_find_index`
- * performs, with the same first-match-wins rule; probing through
- * `pyib_deep_equal` is what makes a tuple key match by content. */
-static int32_t dict_find(int32_t id, double key, int32_t key_tag) {
-    int32_t length = pyib_dict_lengths[id];
-    const double *keys = pyib_dict_key_values[id];
-    const int32_t *key_tags = pyib_dict_key_tags[id];
-    for (int32_t i = 0; i < length; i++) {
-        if (pyib_deep_equal(keys[i], key_tags[i], key, key_tag)) {
-            return i;
-        }
-    }
-    return -1;
-}
-
 /* Two dicts: same length, then every key of the left must appear in the right
  * with an equal value. Order does not matter, matching Python -- and equal
  * lengths plus unique keys are what make the one-way check enough. */
@@ -75,7 +60,7 @@ static bool dict_equal(double lhs, double rhs) {
     const double *right_values = pyib_dict_values[right];
     const int32_t *right_value_tags = pyib_dict_value_tags[right];
     for (int32_t i = 0; i < length; i++) {
-        int32_t found = dict_find(right, keys[i], key_tags[i]);
+        int32_t found = pyib_dict_find(rhs, keys[i], key_tags[i]);
         if (found < 0) {
             return false;
         }

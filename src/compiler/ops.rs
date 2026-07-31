@@ -646,8 +646,7 @@ pub(crate) fn emit_dict_contains<'ctx>(
     key: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
     let id = float_to_i32(state, dict.value, "dict_contains_id")?;
-    let len = emit_dict_length(state, unit, dict)?;
-    let found = emit_dict_find_index(state, unit, id, len, key)?;
+    let found = emit_dict_find_index(state, unit, id, key)?;
     state
         .builder
         .build_int_compare(

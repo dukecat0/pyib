@@ -29,6 +29,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/print.c",
     "runtime/equal.c",
     "runtime/trap.c",
+    "runtime/containers.c",
 ];
 
 fn main() {

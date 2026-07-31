@@ -237,7 +237,7 @@ pub(crate) fn emit_getenv_raw<'ctx>(
     let dict = emit_environ_value(state)?;
     let id = float_to_i32(state, dict.value, "getenv_dict_id")?;
     let len = emit_dict_length(state, unit, dict)?;
-    let index = emit_dict_find_index(state, unit, id, len, name)?;
+    let index = emit_dict_find_index(state, unit, id, name)?;
     // A miss is reported as u32::MAX, so the bounds check must be unsigned.
     let found = state
         .builder
@@ -591,7 +591,7 @@ pub(crate) fn emit_dict_method<'ctx>(
                 .unwrap_or_else(|| none_value(state));
             let id = float_to_i32(state, receiver.value, "get_dict_id")?;
             let len = emit_dict_length(state, unit, receiver)?;
-            let index = emit_dict_find_index(state, unit, id, len, args[0].runtime)?;
+            let index = emit_dict_find_index(state, unit, id, args[0].runtime)?;
             // `emit_dict_find_index` reports a miss as u32::MAX, so the bounds
             // check must be unsigned -- as a signed i32 that sentinel is -1.
             let found = state
