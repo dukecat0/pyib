@@ -141,6 +141,12 @@ runtime_tables! {
     pyib_exc_codes: *mut i32 = std::ptr::null_mut();
     pyib_exc_messages: *mut i32 = std::ptr::null_mut();
     pyib_exc_args: *mut i32 = std::ptr::null_mut();
+    // Id watermarks. `pyib_id_index` bounds-checks against these, so a table
+    // populated without also raising its counter reads as empty -- which is the
+    // correct answer for pyib's own binary, where no program is running.
+    pyib_next_list_id: i32 = 0;
+    pyib_next_dict_id: i32 = 0;
+    pyib_next_exc_id: i32 = 0;
     // An array in the header, so an array here: a pointer would link fine and
     // read the wrong memory. The count stays 0, which is what keeps the arm
     // that indexes it unreachable in pyib's own binary.
@@ -292,6 +298,9 @@ mod tests {
             pyib_list_value_ptrs = value_rows.as_mut_ptr();
             pyib_list_tag_ptrs = tag_rows.as_mut_ptr();
             pyib_list_lengths = lengths.as_mut_ptr();
+            // The accessors bounds-check against this, so a table installed
+            // without it reads as empty and every lookup traps.
+            pyib_next_list_id = rows.len() as i32;
         }
         std::mem::forget(value_rows);
         std::mem::forget(tag_rows);
@@ -326,6 +335,7 @@ mod tests {
             pyib_dict_values = value_rows.as_mut_ptr();
             pyib_dict_value_tags = value_tag_rows.as_mut_ptr();
             pyib_dict_lengths = lengths.as_mut_ptr();
+            pyib_next_dict_id = rows.len() as i32;
         }
         std::mem::forget(key_rows);
         std::mem::forget(key_tag_rows);

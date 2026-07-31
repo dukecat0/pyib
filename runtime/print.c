@@ -38,7 +38,7 @@ static void print_element(double value, int32_t tag) {
 }
 
 static void print_sequence(double id_value, bool as_tuple) {
-    int32_t id = pyib_id_index(id_value);
+    int32_t id = pyib_list_index(id_value);
     int32_t length = pyib_list_lengths[id];
     const double *values = pyib_list_value_ptrs[id];
     const int32_t *tags = pyib_list_tag_ptrs[id];
@@ -58,7 +58,7 @@ static void print_sequence(double id_value, bool as_tuple) {
 }
 
 static void print_dict(double id_value) {
-    int32_t id = pyib_id_index(id_value);
+    int32_t id = pyib_dict_index(id_value);
     int32_t length = pyib_dict_lengths[id];
     const double *keys = pyib_dict_key_values[id];
     const int32_t *key_tags = pyib_dict_key_tags[id];
@@ -92,17 +92,18 @@ static void print_exception_name(int32_t code) {
  * argument for one, the args tuple for several -- while repr(), which container
  * elements get, shows `ClassName(args...)`. */
 static void print_exception(double id_value, int32_t repr) {
-    int32_t id = pyib_id_index(id_value);
+    int32_t id = pyib_exc_index(id_value);
     int32_t code = pyib_exc_codes[id];
     int32_t message = pyib_exc_messages[id];
     int32_t args = pyib_exc_args[id];
-    int32_t arg_count = pyib_list_lengths[args];
+    int32_t args_index = pyib_list_index((double)(uint32_t)args);
+    int32_t arg_count = pyib_list_lengths[args_index];
 
     if (repr) {
         print_exception_name(code);
         print_text("(");
-        const double *values = pyib_list_value_ptrs[args];
-        const int32_t *tags = pyib_list_tag_ptrs[args];
+        const double *values = pyib_list_value_ptrs[args_index];
+        const int32_t *tags = pyib_list_tag_ptrs[args_index];
         for (int32_t i = 0; i < arg_count; i++) {
             if (i > 0) {
                 print_text(", ");

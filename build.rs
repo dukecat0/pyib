@@ -24,7 +24,12 @@ use std::process::Command;
 /// happens to be first on PATH.
 const INKWELL_LLVM_MAJOR: &str = "18";
 
-const RUNTIME_SOURCES: &[&str] = &["runtime/strings.c", "runtime/print.c", "runtime/equal.c"];
+const RUNTIME_SOURCES: &[&str] = &[
+    "runtime/strings.c",
+    "runtime/print.c",
+    "runtime/equal.c",
+    "runtime/trap.c",
+];
 
 fn main() {
     println!("cargo:rerun-if-changed=runtime");

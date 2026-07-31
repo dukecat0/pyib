@@ -55,9 +55,9 @@ source.py
    IR (lowered) ─────────────────────────────────────┘
    │  pyib-codegen    one match arm per Inst → LLVM → .o
    ▼
-  object file ──┐
-                ├─ link ─→ ./binary
-  libpyib_rt.a ─┘  (pyib-runtime, Rust staticlib, LTO'd across the boundary)
+   │  merged with pyib-runtime's bitcode, then optimized as one module
+   ▼
+  object file ── link ─→ ./binary
 ```
 
 ## Crates
@@ -68,7 +68,7 @@ pyib-syntax     parse, HIR, diagnostics
 pyib-ir         IR types, builder, verifier, printer
 pyib-passes     the pass pipeline
 pyib-codegen    IR → LLVM → object file
-pyib-runtime    #[no_mangle] extern "C" runtime, compiled to a staticlib
+pyib-runtime    the C runtime, compiled to bitcode and to a fallback archive
 pyib-driver     CLI (build / run / emit-ir / emit-llvm), linking
 pyib-test       differential + golden harness
 ```
@@ -260,16 +260,33 @@ probing method` is simply not in the path.
 |---|---|---|
 | compare + dict-probe loop | 0.11s | **0.10s** |
 | container printing loop | 0.28s | **0.26s** |
-| trivial program | 13,720 | **12,160** |
-| `dict_basic.py` | **22,408** | 26,536 |
 | compile wall time | **0.57s** | 0.64s |
 
-Speed is recovered in full. Size is a genuine trade rather than a win: a program
-that touches little of the runtime gets smaller, because the optimiser strips
-per-arm where `--gc-sections` could only strip per-function; a program that uses
-containers heavily gets *bigger*, because inlining duplicates the printer into
-several call sites. Compile time costs ~12%, from parsing and optimising the
-extra IR.
+Speed is recovered in full; the two numbers match what the emitted versions did
+before the port. Compile time costs ~12%, from parsing and optimising the extra
+IR.
+
+Size, as `.text` — measure this rather than file size, which moves in 4KB steps
+as segments cross page boundaries and made this look four times worse than it
+is:
+
+| program | emitted | archive | bitcode |
+|---|---|---|---|
+| arithmetic only | 2,914 | 1,772 | **513** |
+| `while_loop.py` | 2,962 | 1,820 | **569** |
+| `dict_basic.py` | 12,274 | **9,742** | 11,068 |
+| `classes.py` | 33,106 | **30,910** | 34,886 |
+
+A program that touches little of the runtime ends up ~70% smaller than the
+archive build and ~5x smaller than the emitted one, because the optimiser strips
+per *arm* where `--gc-sections` could only strip per function. A program that
+uses containers throughout pays ~13% for the inlining that bought the speed.
+
+Marking `pyib_print_value` `noinline` was tried on the theory that the growth
+was the recursive printer being duplicated per call site. It is not: `.text` for
+`dict_basic.py` moved by 16 bytes, `classes.py` by −1.6%, the trivial programs
+got slightly *bigger*, and the printing benchmark lost a millisecond. The
+growth is `pyib_deep_equal` inlining, which is the case worth paying for.
 
 The version coupling is real and is the price. Bitcode is not readable by an
 older LLVM, so `build.rs` needs a clang matching inkwell's LLVM (18.1 today). It
@@ -442,7 +459,8 @@ top-level check. Add the layers underneath it that make a failure *locatable*:
 - **Pass unit tests** — lattice and escape analysis over hand-built IR, no LLVM
   context required. This is the thing the current architecture makes impossible
   and the reason `compiler.rs` notes that fragments could not hold `cfg(test)`.
-- **Runtime unit tests** — ordinary `#[test]` in `pyib-runtime`.
+- **Runtime unit tests** — ordinary `#[test]` calling the C through the
+  `extern "C"` block `pyib-api` generates, as `runtime_api.rs` already does.
 - **Peak-RSS assertions** in the differential runner, so a region regression
   fails loudly rather than becoming a slow leak.
 - **Rejection tests** — every unsupported construct must produce a named, spanned
@@ -498,12 +516,99 @@ builders, then the container operations in `lists.rs` (2,363) and `dicts.rs`
 already has. `split` and `join` are deliberately left behind for now because
 they build lists.
 
-Two notes for whoever continues it. The runtime is **C, not Rust**: `cc` puts
-the archive in OUT_DIR *and* links it into pyib, so `#[test]` can call the
-functions directly with no nested-cargo build step, and the link step uses the
-same compiler family. The testability goal is met either way, and the boundary
-is a C ABI, so a later move to Rust is contained. And when porting a helper,
-match its allocation count — see the note under *The runtime moves out*.
+When porting a helper, match its allocation count — see the note under *The
+runtime moves out*.
+
+### The runtime stays C
+
+This was originally written down as an expedient, with a Rust staticlib as the
+destination. The bitcode link changed the calculus, and the decision is now
+deliberate.
+
+**The version coupling runs the wrong way for Rust.** Linking bitcode means the
+producer's LLVM has to be readable by inkwell's. With C that is a free choice:
+`build.rs` looks for a clang matching inkwell and degrades to the archive when
+it finds none. With Rust it is not a choice at all — rustc's LLVM ships with the
+toolchain and moves every six weeks. Measured on the machine this was written
+on, `rustc --emit=llvm-bc` (LLVM 22.1.2, rustc 1.95) is rejected by both
+installed LLVMs:
+
+```
+LLVM 18: Unknown attribute kind (102)   Producer: LLVM22.1.2-rust-1.95.0-stable
+LLVM 20: Unknown attribute kind (105)   Producer: LLVM22.1.2-rust-1.95.0-stable
+```
+
+Making that work means pinning inkwell's LLVM feature, the system LLVM dev
+package, and the rustc version together, and re-pinning on every `rustup
+update`. The alternative is a Rust staticlib on the archive path, which needs no
+version agreement — and costs exactly what the archive column above costs: a
+trivial program's `.text` goes 513 → 1,772, and both benchmarks give back their
+10%.
+
+**The safety argument is answered directly instead.** The real case for Rust was
+never ergonomics; it was that `pyib_id_index` is an unchecked `f64`→`i32` cast
+used to index every table, so a bug in the tag analysis becomes an arbitrary
+read inside the *user's* binary — which is the exact opposite of what "if a
+program compiles, it runs" promises. That hazard is a bounds check at the places
+an id becomes a table index, not a language. See *Trapping bad ids* below.
+
+Revisit this if the LLVM versions ever line up without being forced to. The
+boundary is a C ABI, so the move stays contained.
+
+### Trapping bad ids
+
+`pyib_id_index` bounds-checks against the table's id watermark
+(`pyib_next_list_id` and friends, which the module now shares with the runtime)
+and calls `pyib_trap_bad_id` on a miss:
+
+```
+pyib: internal error: list id 7 is out of range (2 live)
+this is a bug in pyib, not in the program it compiled
+```
+
+The wording is deliberate. Every other failure a compiled program reports is the
+*program's* — an IndexError, a bad conversion. This one is not reachable from any
+Python source: an id only becomes a table index after the emitter has committed
+to the value's tag, so arriving here means the tag was wrong. That is the failure
+this design is most exposed to, because the tag analysis is the least trustworthy
+part of the compiler, and without the check it lands as an arbitrary read inside
+the user's binary.
+
+**Time cost: none measurable.** Both benchmarks are unchanged.
+
+**Size cost, `.text`:**
+
+| program | no checks | checked |
+|---|---|---|
+| arithmetic only | 513 | 513 |
+| `while_loop.py` | 569 | 569 |
+| `dict_basic.py` | 11,068 | 11,509 (+4.0%) |
+| `classes.py` | 34,886 | 39,741 (+13.9%) |
+
+A program that never builds a container pays nothing — the checks strip with the
+arms. The cost lands on programs that use containers throughout, and it is
+spread across *every generated function* rather than sitting in the runtime,
+because the accessors inline into all of them.
+
+Two attempts to reduce it, both recorded because they look obviously right and
+are not:
+
+* **`cold` on the trap** — no change at all. The cost is the compare, not the
+  layout of the failure path.
+* **`noinline` on the container arms**, to make the checks appear once instead of
+  per call site — actively worse: `dict_basic.py` went 11,509 → 12,181 and the
+  printing benchmark 0.27s → 0.29s. Inlining those arms is worth more than the
+  duplicated checks cost.
+
+What did help, marginally, was folding `index < 0 || index >= live` into one
+unsigned compare (`classes.py` 14.8% → 13.9%).
+
+Worth stating plainly: on `classes.py` this leaves `.text` at 39,741 against
+33,106 for the original emitted printer — **20% larger than where Stage 0
+started**, for that shape of program. Trivial programs are 82% smaller. Whether
+that trade is right is a judgement about which property matters more, and it is
+the one place so far where this work moves against *the output binary carries
+nothing it does not use*.
 
 **Stage 1 — introduce the IR.** Define `pyib-ir` with its verifier and printer.
 Write a *bytecode* → IR lowerer reusing `python_bridge`, and codegen from IR. The

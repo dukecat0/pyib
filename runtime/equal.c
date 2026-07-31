@@ -23,8 +23,8 @@ static bool is_numeric_tag(int32_t tag) {
  * its counted loop had no early exit -- it just stopped recursing. Returning
  * here is the same answer sooner: comparison has no side effects to preserve. */
 static bool sequence_equal(double lhs, double rhs) {
-    int32_t left = pyib_id_index(lhs);
-    int32_t right = pyib_id_index(rhs);
+    int32_t left = pyib_list_index(lhs);
+    int32_t right = pyib_list_index(rhs);
     int32_t length = pyib_list_lengths[left];
     if (length != pyib_list_lengths[right]) {
         return false;
@@ -61,8 +61,8 @@ static int32_t dict_find(int32_t id, double key, int32_t key_tag) {
  * with an equal value. Order does not matter, matching Python -- and equal
  * lengths plus unique keys are what make the one-way check enough. */
 static bool dict_equal(double lhs, double rhs) {
-    int32_t left = pyib_id_index(lhs);
-    int32_t right = pyib_id_index(rhs);
+    int32_t left = pyib_dict_index(lhs);
+    int32_t right = pyib_dict_index(rhs);
     int32_t length = pyib_dict_lengths[left];
     if (length != pyib_dict_lengths[right]) {
         return false;

@@ -235,7 +235,7 @@ fn compile_units_inner(
     let list_tag_ptrs_ptr = shared_global!(&module, ptr_type, "pyib_list_tag_ptrs");
     let list_lengths_ptr = shared_global!(&module, ptr_type, "pyib_list_lengths");
     let list_capacities_ptr = internal_global!(&module, ptr_type, "pyib_list_capacities");
-    let next_list_id_ptr = internal_global!(&module, i32_type, "pyib_next_list_id");
+    let next_list_id_ptr = shared_global!(&module, i32_type, "pyib_next_list_id");
     let list_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_list_table_capacity");
 
     // One entry per live generator: which function it belongs to, where to
@@ -298,7 +298,7 @@ fn compile_units_inner(
     let dict_value_tags_ptr = shared_global!(&module, ptr_type, "pyib_dict_value_tags");
     let dict_lengths_ptr = shared_global!(&module, ptr_type, "pyib_dict_lengths");
     let dict_capacities_ptr = internal_global!(&module, ptr_type, "pyib_dict_capacities");
-    let next_dict_id_ptr = internal_global!(&module, i32_type, "pyib_next_dict_id");
+    let next_dict_id_ptr = shared_global!(&module, i32_type, "pyib_next_dict_id");
     let dict_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_dict_table_capacity");
 
     let floor_fn = module.add_function(
@@ -337,7 +337,7 @@ fn compile_units_inner(
     let exc_messages_ptr = shared_global!(&module, ptr_type, "pyib_exc_messages");
     let exc_args_ptr = shared_global!(&module, ptr_type, "pyib_exc_args");
     let exc_causes_ptr = internal_global!(&module, ptr_type, "pyib_exc_causes");
-    let next_exc_id_ptr = internal_global!(&module, i32_type, "pyib_next_exc_id");
+    let next_exc_id_ptr = shared_global!(&module, i32_type, "pyib_next_exc_id");
     let exc_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_exc_table_capacity");
     let new_exception_fn = module.add_function(
         "pyib_new_exception",

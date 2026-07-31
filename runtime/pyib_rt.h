@@ -47,23 +47,55 @@ extern int32_t *pyib_string_lengths;
 extern int32_t pyib_next_string_id;
 extern int32_t pyib_string_table_capacity;
 
+/* Report an id that is not a live table entry, and exit.
+ *
+ * Reaching this is a bug in pyib, not in the compiled program: an id only
+ * becomes a table index after the emitter has decided the value's tag, so an
+ * out-of-range one means the tag was wrong. `kind` names the table.
+ *
+ * `cold` measured as making no difference to size, and is kept because it states
+ * something true about the function rather than because it bought anything. What
+ * checking costs is the compare inside each inlined copy of an accessor, not the
+ * layout of the failure path; DESIGN.md records what else was tried. */
+#if defined(__GNUC__) || defined(__clang__)
+#define PYIB_COLD __attribute__((cold))
+#else
+#define PYIB_COLD
+#endif
+PYIB_COLD _Noreturn void pyib_trap_bad_id(const char *kind, int32_t id, int32_t live);
+
 /* An id payload as a table index -- strings here, and the list/dict/exception
  * tables further down, which are all indexed the same way. The emitter converts
  * with fptoui, so ids are unsigned; they are dense and small, and never
  * negative.
  *
- * Shared rather than repeated per file: three translation units index these
- * tables now, and a cast that disagreed between them would corrupt quietly. */
-static inline int32_t pyib_id_index(double id) {
-    return (int32_t)(uint32_t)id;
+ * Shared rather than repeated per file: four translation units index these
+ * tables now, and a cast that disagreed between them would corrupt quietly.
+ *
+ * `live` is the table's id watermark. Checking against it is what keeps a wrong
+ * tag from becoming an arbitrary read inside the user's binary -- the single
+ * biggest hazard in having the runtime be C, and the reason this is a checked
+ * accessor rather than a bare cast. See DESIGN.md, *The runtime stays C*.
+ * A program whose tables were never allocated has `live == 0`, so a tag that
+ * cannot occur in it traps here rather than dereferencing a null table. */
+static inline int32_t pyib_id_index(double id, const char *kind, int32_t live) {
+    int32_t index = (int32_t)(uint32_t)id;
+    /* One unsigned compare rather than `index < 0 || index >= live`: a payload
+     * too large for int32 wraps to a negative index, and reading that as
+     * unsigned puts it above any watermark. Halves the check, and this inlines
+     * into every caller of the runtime, so the halving is worth having. */
+    if ((uint32_t)index >= (uint32_t)live) {
+        pyib_trap_bad_id(kind, index, live);
+    }
+    return index;
 }
 
 static inline const char *pyib_str_buffer(double id) {
-    return pyib_string_ptrs[pyib_id_index(id)];
+    return pyib_string_ptrs[pyib_id_index(id, "string", pyib_next_string_id)];
 }
 
 static inline int32_t pyib_str_length(double id) {
-    return pyib_string_lengths[pyib_id_index(id)];
+    return pyib_string_lengths[pyib_id_index(id, "string", pyib_next_string_id)];
 }
 
 /* Install the compile-time constants. `data` and `lengths` are static arrays in
@@ -156,6 +188,26 @@ extern int32_t *pyib_dict_lengths;
 extern int32_t *pyib_exc_codes;
 extern int32_t *pyib_exc_messages;
 extern int32_t *pyib_exc_args;
+
+/* The id watermark for each table: one past the highest id handed out, so an id
+ * is live exactly when it is below. These are what `pyib_id_index` checks
+ * against. Ids are never reused, so these only grow. */
+extern int32_t pyib_next_list_id;
+extern int32_t pyib_next_dict_id;
+extern int32_t pyib_next_exc_id;
+
+/* Named for the tables above, so a trap message says which one. */
+static inline int32_t pyib_list_index(double id) {
+    return pyib_id_index(id, "list", pyib_next_list_id);
+}
+
+static inline int32_t pyib_dict_index(double id) {
+    return pyib_id_index(id, "dict", pyib_next_dict_id);
+}
+
+static inline int32_t pyib_exc_index(double id) {
+    return pyib_id_index(id, "exception", pyib_next_exc_id);
+}
 
 /* Class names by code, for `repr()` and the uncaught-exception report. The
  * table is program-specific -- user-defined subclasses get codes appended after
