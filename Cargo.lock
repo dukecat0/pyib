@@ -105,6 +105,7 @@ dependencies = [
 name = "pyib"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "inkwell",
  "serde",
  "serde_json",

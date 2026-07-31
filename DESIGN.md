@@ -1,0 +1,475 @@
+# pyib architecture
+
+A target design and a staged path to it. Written against the current tree
+(~26k lines, one crate, 30 files).
+
+## The thesis
+
+pyib's defensible product is **restricted Python compiled to a small,
+freestanding native binary**: no interpreter, no GC, no runtime object model,
+instant startup, and unsupported constructs rejected by name at compile time.
+
+Everything here optimizes for that. Notably it is *not* a design for running
+arbitrary Python — that road ends at a full object model, inline caches, and a
+tracing collector, at which point the project is a worse version of something
+that already exists.
+
+Two properties follow, and they are the ones to protect:
+
+1. The output binary carries nothing it does not use.
+2. If a program compiles, it runs; if it does not, the error names the
+   construct and points at the source.
+
+## What is wrong with the current shape
+
+| Problem | Where | Cost |
+|---|---|---|
+| Runtime is emitted as LLVM IR via builder calls | `printing.rs`, `string_methods.rs`, `equality.rs`, `dicts.rs`, `lists.rs`, `heap_strings.rs` | ~7k lines of ordinary logic in the most expensive possible notation; untestable except end-to-end |
+| No IR between bytecode and LLVM | whole `compiler/` | ~50 whole-program rescans in `analysis.rs` keyed by `(unit, offset)`, because there is nowhere to hang a fact |
+| God objects | `CompilerState` (~127 fields), `UnitState` | every table pointer and libc decl is a named field; `UnitState` duplicates 18 of them |
+| No module boundaries | `compiler.rs` declares the flat namespace deliberately | 26k lines, `use super::*`, everything `pub(crate)` |
+| Frontend is `dis` over a subprocess | `python_bridge.rs` | pinned to 3.12 bytecode, no source spans, reverse-engineers the CPython compiler's intent |
+| Simulated operand stack | `entry.rs:1019` | 1024-entry f64 + i32 array alloca'd per frame (~12KB) before SROA |
+| `{f64, i32}` values | `types.rs` | 16 bytes, no exact integers past 2^53, struct returns |
+| Nothing is ever reclaimed | `free` appears only for table growth and scratch buffers | memory grows with *total* allocations, not live ones |
+| Stdlib types are hand-numbered tags + bespoke modules | `TAG_ARGPARSER = 16` + `argparse_builtins.rs` | ~3k lines across five `*_builtins.rs`; does not scale past a handful of types |
+
+## Target pipeline
+
+```
+source.py
+   │  pyib-syntax     ruff parse → AST → HIR (names resolved, spans attached)
+   ▼
+  HIR
+   │  pyib-ir         lower to SSA IR: block params, explicit CFG, no operand stack
+   ▼
+   IR ──────────────────────────────────────────────┐
+   │  pyib-passes                                    │  verifier + printer run
+   │    1. resolve      imports, classes, stdlib     │  between every pass
+   │    2. tags         abstract interp to fixpoint  │
+   │    3. prune        fold + drop dead blocks      │
+   │    4. escape       region annotation            │
+   │    5. degen        generators → state machines  │
+   │    6. specialize   monomorphic ops where known  │
+   ▼                                                 │
+   IR (lowered) ─────────────────────────────────────┘
+   │  pyib-codegen    one match arm per Inst → LLVM → .o
+   ▼
+  object file ──┐
+                ├─ link ─→ ./binary
+  libpyib_rt.a ─┘  (pyib-runtime, Rust staticlib, LTO'd across the boundary)
+```
+
+## Crates
+
+```
+pyib-api        runtime signature table — single source of truth
+pyib-syntax     parse, HIR, diagnostics
+pyib-ir         IR types, builder, verifier, printer
+pyib-passes     the pass pipeline
+pyib-codegen    IR → LLVM → object file
+pyib-runtime    #[no_mangle] extern "C" runtime, compiled to a staticlib
+pyib-driver     CLI (build / run / emit-ir / emit-llvm), linking
+pyib-test       differential + golden harness
+```
+
+`pyib-api` is the anti-drift piece. It holds one macro invocation describing
+every runtime function, and expands to *both* the `extern "C"` declarations
+that `pyib-runtime` implements and the signature table `pyib-codegen` emits
+calls against. The two sides cannot disagree, because there is one list.
+
+```rust
+runtime_api! {
+    fn pyib_str_eq(a: Value, b: Value) -> bool           { retains: false }
+    fn pyib_deep_eq(a: Value, b: Value) -> bool          { retains: false }
+    fn pyib_list_append(l: Value, v: Value)              { retains: true  }
+    fn pyib_dict_get(d: Value, k: Value) -> Value        { retains: false }
+    fn pyib_print(v: Value)                              { retains: false }
+    // ...
+}
+```
+
+`retains` feeds the escape analysis directly — see *Memory*.
+
+## The IR
+
+Block parameters instead of phi nodes; explicit terminators; no operand stack.
+
+```rust
+pub struct Program {
+    pub funcs:   IndexVec<FuncId, Func>,
+    pub classes: IndexVec<ClassId, Class>,
+    pub consts:  ConstPool,
+    pub entry:   FuncId,
+}
+
+pub struct Func {
+    pub name:   Symbol,
+    pub params: Vec<ValueId>,
+    pub blocks: IndexVec<BlockId, Block>,
+    pub kind:   FuncKind,            // Normal | Generator | ModuleInit
+}
+
+pub struct Block {
+    pub params:  Vec<ValueId>,
+    pub insts:   Vec<Inst>,
+    pub term:    Terminator,
+    /// Where a raise inside this block lands. Replaces threading the
+    /// bytecode exception table through every emitter.
+    pub handler: Option<BlockId>,
+}
+
+pub enum Inst {
+    Const   { dst: ValueId, k: ConstId },
+    Bin     { dst: ValueId, op: BinOp, lhs: ValueId, rhs: ValueId },
+    Un      { dst: ValueId, op: UnOp,  val: ValueId },
+    Cmp     { dst: ValueId, op: CmpOp, lhs: ValueId, rhs: ValueId },
+
+    // Call targets are already resolved. Nothing downstream does name lookup.
+    CallStatic   { dst: ValueId, func: FuncId,    args: Vec<ValueId> },
+    CallRuntime  { dst: ValueId, rt:   RuntimeFn, args: Vec<ValueId> },
+    CallIndirect { dst: ValueId, callee: ValueId, args: Vec<ValueId> },
+
+    NewList  { dst: ValueId },
+    NewDict  { dst: ValueId },
+    NewObject{ dst: ValueId, class: ClassId },
+    GetIndex { dst: ValueId, base: ValueId, idx: ValueId },
+    SetIndex { base: ValueId, idx: ValueId, val: ValueId },
+    GetAttr  { dst: ValueId, obj: ValueId, name: Symbol },
+    SetAttr  { obj: ValueId, name: Symbol, val: ValueId },
+
+    RegionEnter { mark: ValueId },
+    RegionExit  { mark: ValueId, promote: Vec<ValueId> },
+}
+
+pub enum Terminator {
+    Jump   (BlockId, Vec<ValueId>),
+    Branch { cond: ValueId, then: Target, els: Target },
+    Switch { on: ValueId, cases: Vec<(u64, Target)>, default: Target },
+    Return (ValueId),
+    Raise  (ValueId),
+    /// Erased by the `degen` pass; never reaches codegen.
+    Yield  { val: ValueId, resume: BlockId },
+    Trap   (TrapReason),
+}
+```
+
+Three deliberate choices:
+
+**Block params, not phis.** Cleaner to build, cleaner to verify, and it is what
+the lowering naturally produces.
+
+**`handler` on the block, not invoke-per-call.** Almost every call in Python can
+raise, so invoke-style would double the CFG. The verifier rule that makes this
+sound: a value defined in a block is not live into that block's handler unless
+passed as a handler block parameter.
+
+**Resolution happens before the IR exists.** The reason `emit_call` is 2,150
+lines today is that it dispatches on name, arity, tag, and the stdlib registry
+*at emission time*. In this design the resolver has already picked
+`CallStatic` / `CallRuntime` / `CallIndirect`, so codegen has nothing to decide.
+
+Every pass runs behind a verifier and an IR printer. The printer is what makes
+golden tests possible.
+
+## Tags: one lattice, not fifty rescans
+
+```
+        Any
+     ╱   │   ╲
+   Num  Str  Container…
+   ╱ ╲
+ Int  Float
+  │
+Const(n)
+   ╲   │   ╱
+      Never
+```
+
+One abstract interpretation over the SSA CFG, to fixpoint, with a fixpoint over
+the call graph for return tags. That single pass subsumes:
+
+- `specialize.rs` (1,309) — emit the monomorphic op when the tag is known, the
+  runtime dispatch call when it is `Any`
+- `pruning.rs` (498) — a comparison that folds to a constant turns `Branch` into
+  `Jump`; unreachable blocks are dropped by the CFG cleanup that follows
+- `infer_function_return_tags` and friends in `analysis.rs` (2,201) — the join
+  over `Return` terminators
+
+Roughly 4,000 lines of ad-hoc rescanning become one pass with a defined algebra
+and a lattice you can unit-test on hand-built IR, with no LLVM context in sight.
+
+## The runtime moves out
+
+The runtime is an ordinary separately-compiled library exposing the `pyib-api`
+surface, linked against the generated object file.
+
+**Measured, after Stage 0 landed the string half of this** (see *Staging*):
+moving these operations behind a call boundary costs nothing, and cross-module
+inlining turns out not to be the variable that matters.
+
+The first port of the string methods ran **27% slower** on a string-saturated
+hot loop. Enabling LTO across the boundary changed that by 0.2ms — nothing. The
+actual cause was an allocation regression: the C built each result into a
+`malloc`'d buffer and then handed it to a constructor that *copied* it into a
+second buffer, where the emitted code had registered its buffer directly. Adding
+a `str_adopt` that takes ownership of a caller-built buffer restored parity
+(23.7ms vs 24.2ms for the emitted version — the C is marginally ahead, within
+noise).
+
+Two things to carry forward. First, **what to hold constant when porting a
+helper is its allocation behaviour, not its inlining** — count the mallocs per
+operation on both sides and make them match. Second, this was straightforward to
+find and fix precisely because the code had become readable C; the same bug
+expressed as builder calls is the kind that hides for a long time.
+
+LTO across the boundary is therefore *not* required, which is a good thing:
+`cc` uses `/usr/bin/cc` (Apple clang 17 on this machine) while the link uses
+homebrew clang 20, and cross-version LTO fails outright with `LLVM ERROR:
+Unsupported stack probing method`. Same-compiler LTO does work, and buys nothing
+measurable. Leave it off.
+
+What this deletes, replacing builder-call transcription with ordinary Rust:
+
+| Module | Lines today |
+|---|---|
+| `lists.rs` | 2,363 |
+| `string_methods.rs` | 1,655 |
+| `printing.rs` | 1,129 |
+| `heap_strings.rs` | 820 |
+| `dicts.rs` | 779 |
+| `equality.rs` | 600 |
+
+~7,300 lines of emitter become perhaps 2,500 lines of runtime that a normal
+`#[test]` can call. This is the single highest-value change in the document and
+it does not depend on anything else here.
+
+## Values: NaN-boxed u64
+
+```
+double:  any bit pattern that is not our quiet-NaN signature
+tagged:  0xFFF8_0000_0000_0000 | (tag << 46) | payload46
+```
+
+- 8 bytes instead of 16; one register; function returns become a plain `i64`
+  instead of a `{double, i32}` struct
+- a distinct `Int` tag with an exact 46-bit signed payload — this fixes the
+  current correctness bug where every integer is an `f64` and silently loses
+  exactness past 2^53
+- floats stay unboxed, which matters because `%.15g` printing and math are
+  already supported
+
+Integer overflow past 46 bits **traps with a named error** rather than silently
+promoting to float. Silent promotion would trade a loud limit for a quiet wrong
+answer, which is the opposite of this project's philosophy. A boxed bigint can
+be added later as a runtime function — cheap, now that the runtime is Rust.
+
+This change touches the runtime ABI and codegen only. The IR is representation
+agnostic, which is why it is scheduled after the IR lands.
+
+## Memory: regions, not a collector
+
+Today `free` is called only to release the old buffer after a table grow and for
+scratch C strings. Every list, dict, object, generator frame, and runtime string
+leaks, so memory tracks *total* allocations.
+
+A tracing GC is the wrong fix, and not only on cost grounds: locals are allocas
+and the operand stack is an alloca, so after mem2reg the live references sit in
+machine registers with no map. Tracing would need a shadow stack or
+`gc.statepoint` — spilling every live value at every safepoint, which destroys
+the tight scalar codegen that is the whole point.
+
+The design instead is **regions with promotion, and no per-store cost**:
+
+- `RegionEnter` / `RegionExit` bracket every loop body and function frame.
+- An escape analysis over SSA marks a value as escaping if it is returned,
+  stored into something that escapes, or passed to a runtime function whose
+  `retains` flag is set — which `pyib-api` already declares.
+- At `RegionExit`, non-escaping allocations are reclaimed by rolling back a bump
+  pointer and the id counters. Escaping values are promoted into the enclosing
+  region. The outermost region is the program.
+
+No refcounts, so no per-store overhead and no cycle problem — `a.append(a)` and
+`node.parent = self` are both just live data. The bound users get is
+
+> peak memory = peak live data + garbage produced in the current region chain
+
+instead of "grows forever." The residual case — allocation that genuinely
+escapes a long-running loop — is real live data and *should* grow. Since the
+analysis knows exactly where that happens, emit it as a compile-time note:
+
+```
+note: allocation at main.py:14 escapes the enclosing loop
+      memory will grow with iteration count
+```
+
+That is a feature, not a caveat. A compiler that tells you where your program
+grows is a genuinely nice thing to have, and it falls out of a pass the design
+needs anyway.
+
+## Stdlib as data, all the way
+
+`stdlib.rs` already has the right instinct; extend it to cover *types*, so
+`TAG_ARGPARSER = 16` plus a bespoke module stops being the pattern.
+
+```rust
+StdType {
+    name:    "pathlib.Path",
+    tag:     auto,                       // allocated, not hand-numbered
+    methods: &[
+        Method { name: "open", arity: 0..=1, rt: RuntimeFn::PathOpen, ret: Tag::File },
+        // ...
+    ],
+}
+
+StdFn {
+    path:    "os.path.join",
+    arity:   1..,
+    rt:      RuntimeFn::PathJoin,
+    ret:     Tag::Str,
+    targets: Posix | Windows,
+}
+```
+
+`path_builtins.rs` (1,022), `pathlib_builtins.rs` (839), `env_builtins.rs`
+(662), `argparse_builtins.rs` (389), `os_builtins.rs` (111) — ~3,000 lines —
+become table rows plus runtime functions. Adding a stdlib member returns to what
+STDLIB.md promises: a row and an emitter, where "an emitter" is now just a Rust
+function.
+
+## Generators become a pass
+
+`gen_frame: Option<GeneratorFrameSlots>` currently rides in `UnitState` and every
+emitter has to know about it. Replace with `degen`: a pass taking a `Func` with
+`Yield` terminators and producing one with none — an explicit frame struct plus a
+resume `Switch` in the entry block. Downstream of that pass, generators do not
+exist. `generators.rs` (482) plus its scattered special cases collapse into one
+self-contained transform.
+
+## Backend: stay on LLVM
+
+Worth stating explicitly, since the obvious comparison invites the opposite
+conclusion. Cranelift is the right backend for a JIT — fast compilation, tiering,
+OSR. pyib has no JIT and never will under this thesis; it has exactly one
+priority, which is the quality of the final AOT binary. That is LLVM's home
+ground, especially with LTO into the Rust runtime. **Different backends because
+different products**, not because one is more modern.
+
+Two changes: emit an object file through `TargetMachine` rather than writing
+`.ll` and shelling out to `clang -x ir`, and make codegen dumb — one match arm
+per `Inst`, no analysis, no dispatch decisions, target under 1,500 lines.
+
+## Frontend: source, not bytecode
+
+`dis`-over-subprocess costs a 3.12 pin, a JSON round trip, no source spans, and
+the standing burden of reverse-engineering the CPython compiler's intent — the
+embedded script's own comments cite `PUSH_NULL` marking calls, bit 0 of
+`LOAD_GLOBAL`, the method bit on `LOAD_ATTR`.
+
+Parse in Rust and lower AST → HIR → IR. Real spans mean diagnostics can point at
+source, which is a direct upgrade to the property this project sells.
+
+Caveat worth knowing before committing: ruff's crates are workspace-internal,
+not a stable published crates.io API, so this means a git pin and occasional
+churn on upgrade. RustPython's parser is the alternative — more stable surface,
+less actively tuned. Either is fine; the pin is the cost.
+
+## Testing
+
+Keep the differential harness — comparing stdout against CPython is the right
+top-level check. Add the layers underneath it that make a failure *locatable*:
+
+- **IR golden tests** — `.py` → printed IR, checked in. A pass regression shows
+  up as a readable diff instead of a wrong number at the end of a program.
+- **Pass unit tests** — lattice and escape analysis over hand-built IR, no LLVM
+  context required. This is the thing the current architecture makes impossible
+  and the reason `compiler.rs` notes that fragments could not hold `cfg(test)`.
+- **Runtime unit tests** — ordinary `#[test]` in `pyib-runtime`.
+- **Peak-RSS assertions** in the differential runner, so a region regression
+  fails loudly rather than becoming a slow leak.
+- **Rejection tests** — every unsupported construct must produce a named, spanned
+  error. Precise rejection is a stated strength; make it enforced rather than
+  incidental.
+- **Grammar fuzzing** over the supported subset, differentially against CPython.
+
+## Staging
+
+Sequenced so the test suite stays green at every step and each stage ships value
+on its own. No rewrite.
+
+**Stage 0 — extract the runtime.** *Strings done; the rest outstanding.*
+
+The boundary exists: `runtime/` compiled by `build.rs` into `libpyib_rt.a`,
+embedded in the pyib binary and linked into every compiled program;
+`src/runtime_api.rs` holds the one signature list, which expands to both the
+emitter's declaration table and a Rust `extern "C"` block; `#[used]` references
+force the linker to resolve every declaration, so a name in the table with no
+implementation fails `cargo build`.
+
+Moved so far: the string table, `pyib_string_eq`, `pyib_string_cmp`, and
+`startswith` / `endswith` / `lower` / `upper` / `strip` / `lstrip` / `rstrip` /
+`replace` / `count` / `index`. `string_methods.rs` went 1,655 → 807 lines.
+
+Still to move, roughly in order of payoff: `printing.rs` (1,129) and
+`equality.rs` (600), then `heap_strings.rs`'s remaining builders, then the
+container operations in `lists.rs` (2,363) and `dicts.rs` (779) — which need the
+list and dict tables to move the way the string table already has. `split` and
+`join` are deliberately left behind for now because they build lists.
+
+Two notes for whoever continues it. The runtime is **C, not Rust**: `cc` puts
+the archive in OUT_DIR *and* links it into pyib, so `#[test]` can call the
+functions directly with no nested-cargo build step, and the link step uses the
+same compiler family. The testability goal is met either way, and the boundary
+is a C ABI, so a later move to Rust is contained. And when porting a helper,
+match its allocation count — see the note under *The runtime moves out*.
+
+**Stage 1 — introduce the IR.** Define `pyib-ir` with its verifier and printer.
+Write a *bytecode* → IR lowerer reusing `python_bridge`, and codegen from IR. The
+pipeline becomes bytecode → IR → LLVM with tests still green.
+
+**Stage 2 — move analysis into passes.** Retire `analysis.rs`, `pruning.rs`, and
+`specialize.rs` incrementally as their logic moves into the tag lattice.
+
+**Stage 3 — `degen`.** Generator lowering as a pass; delete `gen_frame` from the
+unit state.
+
+**Stage 4 — NaN boxing.** Runtime ABI and codegen only, because the IR is
+representation agnostic. This is the payoff for having done 0–1 first.
+
+**Stage 5 — regions.** Escape analysis, `RegionEnter`/`RegionExit`, the
+escapes-the-loop diagnostic.
+
+**Stage 6 — swap the frontend.** Add the AST lowerer alongside the bytecode one;
+delete the bytecode path when it passes the full suite.
+
+## Projected size
+
+| | now | target |
+|---|---|---|
+| `pyib-syntax` | — | ~1,500 |
+| `pyib-ir` | — | ~1,200 |
+| `pyib-passes` | — | ~2,500 |
+| `pyib-codegen` | — | ~1,500 |
+| `pyib-runtime` | — | ~2,500 |
+| `pyib-api` | — | ~400 |
+| `pyib-driver` | — | ~400 |
+| **total** | **26,116** | **~10,000** |
+
+An estimate, not a promise. The direction is what matters: the current tree is
+large mostly because ordinary logic is written as LLVM builder calls and
+ordinary facts have nowhere to live.
+
+## Loose ends
+
+- `main.rs` prompts interactively for a script path when given no argument.
+  Replace with `clap` subcommands (`build`, `run`, `emit-ir`, `emit-llvm`).
+- The 12KB-per-frame operand stack alloca disappears for free once the IR is
+  SSA — there is no simulated stack to reserve. Fixes the recursion-depth
+  ceiling as a side effect.
+- README claims an automatic fallback to "a runtime Python launcher executable".
+  It does not do that — `emit_unsupported_stub` emits a `write` + `exit(1)` trap
+  and `main` errors out. Fix the text.
+- The inline commentary in this codebase is unusually good — the `TAG_FILE` note
+  on files being snapshots rather than streams, the `TAG_CLASS` note on why the
+  tag exists only for the traveling-class case. That style is worth carrying into
+  every new crate; it is a real asset and easy to lose in a restructure.

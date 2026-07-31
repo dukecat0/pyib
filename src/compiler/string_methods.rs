@@ -247,408 +247,156 @@ pub(crate) fn emit_bytes_match<'ctx>(
         .map_err(builder_error)
 }
 
-/// `startswith` / `endswith`. A needle longer than the string is never a match,
-/// which also keeps the offset arithmetic below from going negative.
-pub(crate) fn emit_string_affix<'ctx>(
+/// Call a runtime function whose result is a string id, and tag it.
+///
+/// Everything below is a thin wrapper of this shape. The bodies these replaced
+/// were 60-300 lines of builder calls each; they now live in
+/// `runtime/strings.c`, where a `#[test]` can call them directly.
+fn emit_rt_string<'ctx>(
     state: &mut CompilerState<'ctx>,
-    subject: RuntimeValue<'ctx>,
-    affix: RuntimeValue<'ctx>,
-    at_end: bool,
+    name: &str,
+    args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+    tag: u64,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let subject_idx = emit_string_index(state, subject, "affix_subject_idx")?;
-    let affix_idx = emit_string_index(state, affix, "affix_needle_idx")?;
-    let subject_len = emit_string_len(state, subject_idx)?;
-    let affix_len = emit_string_len(state, affix_idx)?;
-    let subject_ptr = emit_string_ptr(state, subject_idx)?;
-    let affix_ptr = emit_string_ptr(state, affix_idx)?;
+    let value = state
+        .builder
+        .build_call(state.rt.get(name), args, name)
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| format!("{name} returned void"))?
+        .into_float_value();
+    Ok(RuntimeValue {
+        value,
+        tag: tag_const(state, tag),
+    })
+}
 
-    let fits = state
+/// Call a runtime predicate, widening the `i1` it returns into a bool value.
+fn emit_rt_bool<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    name: &str,
+    args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let raw = state
         .builder
-        .build_int_compare(
-            inkwell::IntPredicate::SLE,
-            affix_len,
-            subject_len,
-            "affix_fits",
-        )
-        .map_err(builder_error)?;
-    let offset = if at_end {
-        state
-            .builder
-            .build_int_sub(subject_len, affix_len, "affix_offset")
-            .map_err(builder_error)?
-    } else {
-        state.i32_type.const_zero()
-    };
-    // Clamp so the out-of-range case still reads in bounds; `fits` discards it.
-    let safe_offset = state
-        .builder
-        .build_select(fits, offset, state.i32_type.const_zero(), "affix_safe_offset")
+        .build_call(state.rt.get(name), args, name)
         .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| format!("{name} returned void"))?
         .into_int_value();
-    let safe_len = state
+    let value = state
         .builder
-        .build_select(fits, affix_len, state.i32_type.const_zero(), "affix_safe_len")
-        .map_err(builder_error)?
-        .into_int_value();
-    let matches = emit_bytes_match(
-        state,
-        subject_ptr,
-        safe_offset,
-        affix_ptr,
-        safe_len,
-        "affix_match",
-    )?;
-    let result = state
-        .builder
-        .build_and(matches, fits, "affix_result")
-        .map_err(builder_error)?;
-    let out = state
-        .builder
-        .build_unsigned_int_to_float(result, state.f64_type, "affix_f64")
+        .build_unsigned_int_to_float(raw, state.f64_type, "rt_bool_f64")
         .map_err(builder_error)?;
     Ok(RuntimeValue {
-        value: out,
+        value,
         tag: tag_const(state, TAG_BOOL),
     })
 }
 
-/// `lower()` / `upper()`, ASCII only.
-pub(crate) fn emit_string_case<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    subject: RuntimeValue<'ctx>,
-    to_upper: bool,
-) -> Result<RuntimeValue<'ctx>, String> {
-    let subject_idx = emit_string_index(state, subject, "case_idx")?;
-    let length = emit_string_len(state, subject_idx)?;
-    let source = emit_string_ptr(state, subject_idx)?;
-    let size = state
-        .builder
-        .build_int_add(length, state.i32_type.const_int(1, false), "case_size")
-        .map_err(builder_error)?;
-    let buffer = emit_malloc(state, size, "case_alloc")?;
-
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "case_i")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(index_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-
-    // Shift only the opposite case's range; every other byte passes through.
-    let (low, high, delta) = if to_upper {
-        (b'a', b'z', -32i64)
-    } else {
-        (b'A', b'Z', 32i64)
-    };
-    let i8_type = state.context.i8_type();
-    emit_counted_loop(state, "case", index_ptr, length, |state| {
-        let index = state
-            .builder
-            .build_load(state.i32_type, index_ptr, "case_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        let byte = emit_byte_at(state, source, index, "case_byte")?;
-        let ge_low = state
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::UGE,
-                byte,
-                i8_type.const_int(low as u64, false),
-                "case_ge_low",
-            )
-            .map_err(builder_error)?;
-        let le_high = state
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::ULE,
-                byte,
-                i8_type.const_int(high as u64, false),
-                "case_le_high",
-            )
-            .map_err(builder_error)?;
-        let in_range = state
-            .builder
-            .build_and(ge_low, le_high, "case_in_range")
-            .map_err(builder_error)?;
-        let shifted = state
-            .builder
-            .build_int_add(byte, i8_type.const_int(delta as u64, true), "case_shifted")
-            .map_err(builder_error)?;
-        let converted = state
-            .builder
-            .build_select(in_range, shifted, byte, "case_converted")
-            .map_err(builder_error)?
-            .into_int_value();
-        let slot = emit_byte_ptr(state, buffer, index, "case_out")?;
-        state
-            .builder
-            .build_store(slot, converted)
-            .map_err(builder_error)?;
-        Ok(())
-    })?;
-
-    emit_finish_string(state, buffer, length)
-}
-
-/// True when `byte` is one of the ASCII whitespace characters `str.strip()`
-/// removes: space, tab, newline, carriage return, vertical tab, form feed.
-pub(crate) fn emit_is_space<'ctx>(
-    state: &CompilerState<'ctx>,
-    byte: IntValue<'ctx>,
-) -> Result<IntValue<'ctx>, String> {
-    let i8_type = state.context.i8_type();
-    let mut result: Option<IntValue<'ctx>> = None;
-    for candidate in [b' ', b'\t', b'\n', b'\r', 0x0b, 0x0c] {
-        let is_match = state
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::EQ,
-                byte,
-                i8_type.const_int(candidate as u64, false),
-                "space_eq",
-            )
-            .map_err(builder_error)?;
-        result = Some(match result {
-            Some(previous) => state
-                .builder
-                .build_or(previous, is_match, "space_or")
-                .map_err(builder_error)?,
-            None => is_match,
-        });
-    }
-    result.ok_or_else(|| "no whitespace candidates".to_owned())
-}
-
-/// Whether `byte` is one of the characters in `chars`, for `strip(chars)`.
-///
-/// A linear scan: the argument is a handful of characters in every real use,
-/// and a lookup table would cost more to build than the scan saves.
-fn emit_byte_in_chars<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    chars_ptr: PointerValue<'ctx>,
-    chars_len: IntValue<'ctx>,
-    byte: IntValue<'ctx>,
-) -> Result<IntValue<'ctx>, String> {
-    let bool_type = state.context.bool_type();
-    let found_ptr = state
-        .builder
-        .build_alloca(bool_type, "strip_found")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(found_ptr, bool_type.const_zero())
-        .map_err(builder_error)?;
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "strip_set_i")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(index_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    emit_counted_loop(state, "strip_set", index_ptr, chars_len, |state| {
-        let index = state
-            .builder
-            .build_load(state.i32_type, index_ptr, "strip_set_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        let candidate = emit_byte_at(state, chars_ptr, index, "strip_set_byte")?;
-        let matches = state
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::EQ,
-                byte,
-                candidate,
-                "strip_set_eq",
-            )
-            .map_err(builder_error)?;
-        let previous = state
-            .builder
-            .build_load(bool_type, found_ptr, "strip_set_prev")
-            .map_err(builder_error)?
-            .into_int_value();
-        let next = state
-            .builder
-            .build_or(previous, matches, "strip_set_any")
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(found_ptr, next)
-            .map_err(builder_error)?;
-        Ok(())
-    })?;
-    Ok(state
-        .builder
-        .build_load(bool_type, found_ptr, "strip_set_found")
-        .map_err(builder_error)?
-        .into_int_value())
-}
-
 /// `strip()` / `lstrip()` / `rstrip()`. With no argument this trims ASCII
 /// whitespace; with one it trims any character in that string, as CPython does.
-pub(crate) fn emit_string_strip<'ctx>(
+fn emit_string_strip<'ctx>(
     state: &mut CompilerState<'ctx>,
     subject: RuntimeValue<'ctx>,
     trim_left: bool,
     trim_right: bool,
     chars: Option<RuntimeValue<'ctx>>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let subject_idx = emit_string_index(state, subject, "strip_idx")?;
-    let length = emit_string_len(state, subject_idx)?;
-    let source = emit_string_ptr(state, subject_idx)?;
-
-    // Resolved once, outside the loops, so the character set is not re-read per
-    // byte examined.
-    let char_set = match chars {
-        Some(chars) => {
-            let idx = emit_string_index(state, chars, "strip_chars_idx")?;
-            Some((emit_string_ptr(state, idx)?, emit_string_len(state, idx)?))
-        }
-        None => None,
-    };
-
-    let start_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "strip_start")
-        .map_err(builder_error)?;
-    let end_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "strip_end")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(start_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(end_ptr, length)
-        .map_err(builder_error)?;
-
-    if trim_left {
-        emit_while_loop(
+    let bool_type = state.context.bool_type();
+    let left = bool_type.const_int(trim_left as u64, false);
+    let right = bool_type.const_int(trim_right as u64, false);
+    match chars {
+        Some(chars) => emit_rt_string(
             state,
-            "strip_left",
-            |state| {
-                let start = state
-                    .builder
-                    .build_load(state.i32_type, start_ptr, "strip_l_start")
-                    .map_err(builder_error)?
-                    .into_int_value();
-                let end = state
-                    .builder
-                    .build_load(state.i32_type, end_ptr, "strip_l_end")
-                    .map_err(builder_error)?
-                    .into_int_value();
-                let in_range = state
-                    .builder
-                    .build_int_compare(inkwell::IntPredicate::SLT, start, end, "strip_l_in_range")
-                    .map_err(builder_error)?;
-                let byte = emit_byte_at(state, source, start, "strip_l_byte")?;
-                let trimmed = match char_set {
-                    Some((ptr, len)) => emit_byte_in_chars(state, ptr, len, byte)?,
-                    None => emit_is_space(state, byte)?,
-                };
-                state
-                    .builder
-                    .build_and(in_range, trimmed, "strip_l_continue")
-                    .map_err(builder_error)
-            },
-            |state| {
-                let start = state
-                    .builder
-                    .build_load(state.i32_type, start_ptr, "strip_l_cur")
-                    .map_err(builder_error)?
-                    .into_int_value();
-                let next = state
-                    .builder
-                    .build_int_add(start, state.i32_type.const_int(1, false), "strip_l_next")
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_store(start_ptr, next)
-                    .map_err(builder_error)?;
-                Ok(())
-            },
-        )?;
-    }
-
-    if trim_right {
-        emit_while_loop(
+            "pyib_str_strip_chars",
+            &[
+                subject.value.into(),
+                chars.value.into(),
+                left.into(),
+                right.into(),
+            ],
+            TAG_STRING,
+        ),
+        None => emit_rt_string(
             state,
-            "strip_right",
-            |state| {
-                let start = state
-                    .builder
-                    .build_load(state.i32_type, start_ptr, "strip_r_start")
-                    .map_err(builder_error)?
-                    .into_int_value();
-                let end = state
-                    .builder
-                    .build_load(state.i32_type, end_ptr, "strip_r_end")
-                    .map_err(builder_error)?
-                    .into_int_value();
-                let in_range = state
-                    .builder
-                    .build_int_compare(inkwell::IntPredicate::SGT, end, start, "strip_r_in_range")
-                    .map_err(builder_error)?;
-                // Guard the read: when the range is empty, look at index 0
-                // instead of -1. `in_range` discards the result either way.
-                let probe = state
-                    .builder
-                    .build_int_sub(end, state.i32_type.const_int(1, false), "strip_r_probe")
-                    .map_err(builder_error)?;
-                let safe_probe = state
-                    .builder
-                    .build_select(in_range, probe, state.i32_type.const_zero(), "strip_r_safe")
-                    .map_err(builder_error)?
-                    .into_int_value();
-                let byte = emit_byte_at(state, source, safe_probe, "strip_r_byte")?;
-                let trimmed = match char_set {
-                    Some((ptr, len)) => emit_byte_in_chars(state, ptr, len, byte)?,
-                    None => emit_is_space(state, byte)?,
-                };
-                state
-                    .builder
-                    .build_and(in_range, trimmed, "strip_r_continue")
-                    .map_err(builder_error)
-            },
-            |state| {
-                let end = state
-                    .builder
-                    .build_load(state.i32_type, end_ptr, "strip_r_cur")
-                    .map_err(builder_error)?
-                    .into_int_value();
-                let next = state
-                    .builder
-                    .build_int_sub(end, state.i32_type.const_int(1, false), "strip_r_next")
-                    .map_err(builder_error)?;
-                state
-                    .builder
-                    .build_store(end_ptr, next)
-                    .map_err(builder_error)?;
-                Ok(())
-            },
-        )?;
+            "pyib_str_strip_ws",
+            &[subject.value.into(), left.into(), right.into()],
+            TAG_STRING,
+        ),
     }
-
-    let start = state
-        .builder
-        .build_load(state.i32_type, start_ptr, "strip_final_start")
-        .map_err(builder_error)?
-        .into_int_value();
-    let end = state
-        .builder
-        .build_load(state.i32_type, end_ptr, "strip_final_end")
-        .map_err(builder_error)?
-        .into_int_value();
-    let width = state
-        .builder
-        .build_int_sub(end, start, "strip_width")
-        .map_err(builder_error)?;
-    emit_substring(state, source, start, width)
 }
+
+/// `s.index(sub)`: the offset of the first occurrence, or `ValueError` when
+/// there is none.
+///
+/// The search is `pyib_str_find`, which reports a miss as -1; raising stays
+/// here because it needs the unit's handler and the instruction's location,
+/// neither of which the runtime has.
+pub(crate) fn emit_string_index_of<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    subject: RuntimeValue<'ctx>,
+    needle: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let found = emit_rt_string(
+        state,
+        "pyib_str_find",
+        &[subject.value.into(), needle.value.into()],
+        TAG_NUMBER,
+    )?;
+    let absent = state
+        .builder
+        .build_float_compare(
+            FloatPredicate::OEQ,
+            found.value,
+            state.f64_type.const_float(-1.0),
+            "find_absent",
+        )
+        .map_err(builder_error)?;
+
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "no current function for str.index()"))?;
+    let absent_bb = state.context.append_basic_block(function, "find_absent_raise");
+    let ok_bb = state.context.append_basic_block(function, "find_ok");
+    state
+        .builder
+        .build_conditional_branch(absent, absent_bb, ok_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(absent_bb);
+    if state.uses_exceptions {
+        emit_raise_builtin(
+            state,
+            unit,
+            instruction,
+            EXC_CODE_VALUE,
+            "substring not found",
+        )?;
+    } else {
+        // Nothing could catch it, so the program stops here -- silently, the
+        // same way `list.remove` of an absent value does.
+        state
+            .builder
+            .build_call(
+                state.exit_fn,
+                &[state.i32_type.const_int(1, false).into()],
+                "find_absent_exit",
+            )
+            .map_err(builder_error)?;
+        state.builder.build_unreachable().map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(ok_bb);
+    Ok(found)
+}
+
 
 /// `s.split(sep)` with an explicit, non-empty separator.
 ///
@@ -988,436 +736,6 @@ pub(crate) fn emit_string_join<'ctx>(
     emit_finish_string(state, buffer, total)
 }
 
-/// `s.replace(old, new)`, replacing every occurrence.
-///
-/// Two passes, like `join`: count the hits to size the buffer, then rebuild. An
-/// empty `old` is a no-op here rather than CPython's insert-between-every-char.
-pub(crate) fn emit_string_replace<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    subject: RuntimeValue<'ctx>,
-    old: RuntimeValue<'ctx>,
-    new: RuntimeValue<'ctx>,
-) -> Result<RuntimeValue<'ctx>, String> {
-    let subject_idx = emit_string_index(state, subject, "replace_subject_idx")?;
-    let old_idx = emit_string_index(state, old, "replace_old_idx")?;
-    let new_idx = emit_string_index(state, new, "replace_new_idx")?;
-    let length = emit_string_len(state, subject_idx)?;
-    let old_len = emit_string_len(state, old_idx)?;
-    let new_len = emit_string_len(state, new_idx)?;
-    let source = emit_string_ptr(state, subject_idx)?;
-    let old_ptr = emit_string_ptr(state, old_idx)?;
-    let new_ptr = emit_string_ptr(state, new_idx)?;
-
-    let old_empty = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::SLE,
-            old_len,
-            state.i32_type.const_zero(),
-            "replace_old_empty",
-        )
-        .map_err(builder_error)?;
-    let scanning = state
-        .builder
-        .build_not(old_empty, "replace_scanning")
-        .map_err(builder_error)?;
-
-    let cursor_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "replace_cursor")
-        .map_err(builder_error)?;
-    let hits_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "replace_hits")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(cursor_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(hits_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-
-    // Pass one: count occurrences.
-    emit_while_loop(
-        state,
-        "replace_count",
-        |state| {
-            let cursor = state
-                .builder
-                .build_load(state.i32_type, cursor_ptr, "replace_count_cursor")
-                .map_err(builder_error)?
-                .into_int_value();
-            let reach = state
-                .builder
-                .build_int_add(cursor, old_len, "replace_count_reach")
-                .map_err(builder_error)?;
-            let in_range = state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::SLE,
-                    reach,
-                    length,
-                    "replace_count_in_range",
-                )
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_and(in_range, scanning, "replace_count_continue")
-                .map_err(builder_error)
-        },
-        |state| {
-            let cursor = state
-                .builder
-                .build_load(state.i32_type, cursor_ptr, "replace_count_body_cursor")
-                .map_err(builder_error)?
-                .into_int_value();
-            let matches =
-                emit_bytes_match(state, source, cursor, old_ptr, old_len, "replace_count_match")?;
-            let hits = state
-                .builder
-                .build_load(state.i32_type, hits_ptr, "replace_count_hits")
-                .map_err(builder_error)?
-                .into_int_value();
-            let bumped = state
-                .builder
-                .build_int_add(hits, state.i32_type.const_int(1, false), "replace_count_bump")
-                .map_err(builder_error)?;
-            let next_hits = state
-                .builder
-                .build_select(matches, bumped, hits, "replace_count_next_hits")
-                .map_err(builder_error)?
-                .into_int_value();
-            state
-                .builder
-                .build_store(hits_ptr, next_hits)
-                .map_err(builder_error)?;
-            // Skip the whole match so overlapping needles are not double-counted.
-            let skip = state
-                .builder
-                .build_select(matches, old_len, state.i32_type.const_int(1, false), "replace_count_skip")
-                .map_err(builder_error)?
-                .into_int_value();
-            let advanced = state
-                .builder
-                .build_int_add(cursor, skip, "replace_count_advance")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(cursor_ptr, advanced)
-                .map_err(builder_error)?;
-            Ok(())
-        },
-    )?;
-
-    let hits = state
-        .builder
-        .build_load(state.i32_type, hits_ptr, "replace_final_hits")
-        .map_err(builder_error)?
-        .into_int_value();
-    let delta = state
-        .builder
-        .build_int_sub(new_len, old_len, "replace_delta")
-        .map_err(builder_error)?;
-    let growth = state
-        .builder
-        .build_int_mul(hits, delta, "replace_growth")
-        .map_err(builder_error)?;
-    let total = state
-        .builder
-        .build_int_add(length, growth, "replace_total")
-        .map_err(builder_error)?;
-    let size = state
-        .builder
-        .build_int_add(total, state.i32_type.const_int(1, false), "replace_size")
-        .map_err(builder_error)?;
-    let buffer = emit_malloc(state, size, "replace_alloc")?;
-
-    // Pass two: copy, substituting as we go.
-    let pos_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "replace_pos")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(pos_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(cursor_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    emit_while_loop(
-        state,
-        "replace_build",
-        |state| {
-            let cursor = state
-                .builder
-                .build_load(state.i32_type, cursor_ptr, "replace_build_cursor")
-                .map_err(builder_error)?
-                .into_int_value();
-            state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::SLT,
-                    cursor,
-                    length,
-                    "replace_build_continue",
-                )
-                .map_err(builder_error)
-        },
-        |state| {
-            let cursor = state
-                .builder
-                .build_load(state.i32_type, cursor_ptr, "replace_build_body_cursor")
-                .map_err(builder_error)?
-                .into_int_value();
-            let pos = state
-                .builder
-                .build_load(state.i32_type, pos_ptr, "replace_build_pos")
-                .map_err(builder_error)?
-                .into_int_value();
-            let reach = state
-                .builder
-                .build_int_add(cursor, old_len, "replace_build_reach")
-                .map_err(builder_error)?;
-            let fits = state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::SLE,
-                    reach,
-                    length,
-                    "replace_build_fits",
-                )
-                .map_err(builder_error)?;
-            let can_match = state
-                .builder
-                .build_and(fits, scanning, "replace_build_can_match")
-                .map_err(builder_error)?;
-            // Clamp the compare length so the guarded read stays in bounds.
-            let probe_len = state
-                .builder
-                .build_select(can_match, old_len, state.i32_type.const_zero(), "replace_build_probe_len")
-                .map_err(builder_error)?
-                .into_int_value();
-            let bytes_equal =
-                emit_bytes_match(state, source, cursor, old_ptr, probe_len, "replace_build_match")?;
-            let matches = state
-                .builder
-                .build_and(bytes_equal, can_match, "replace_build_matches")
-                .map_err(builder_error)?;
-
-            let function = state
-                .builder
-                .get_insert_block()
-                .and_then(|block| block.get_parent())
-                .ok_or_else(|| "missing function in replace body".to_owned())?;
-            let hit_bb = state.context.append_basic_block(function, "replace_hit");
-            let miss_bb = state.context.append_basic_block(function, "replace_miss");
-            let join_bb = state.context.append_basic_block(function, "replace_next");
-            state
-                .builder
-                .build_conditional_branch(matches, hit_bb, miss_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(hit_bb);
-            let dest = emit_byte_ptr(state, buffer, pos, "replace_hit_dest")?;
-            state
-                .builder
-                .build_call(
-                    state.memcpy_fn,
-                    &[dest.into(), new_ptr.into(), new_len.into()],
-                    "replace_hit_copy",
-                )
-                .map_err(builder_error)?;
-            let hit_pos = state
-                .builder
-                .build_int_add(pos, new_len, "replace_hit_pos")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(pos_ptr, hit_pos)
-                .map_err(builder_error)?;
-            let hit_cursor = state
-                .builder
-                .build_int_add(cursor, old_len, "replace_hit_cursor")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(cursor_ptr, hit_cursor)
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_unconditional_branch(join_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(miss_bb);
-            let byte = emit_byte_at(state, source, cursor, "replace_miss_byte")?;
-            let slot = emit_byte_ptr(state, buffer, pos, "replace_miss_dest")?;
-            state
-                .builder
-                .build_store(slot, byte)
-                .map_err(builder_error)?;
-            let miss_pos = state
-                .builder
-                .build_int_add(pos, state.i32_type.const_int(1, false), "replace_miss_pos")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(pos_ptr, miss_pos)
-                .map_err(builder_error)?;
-            let miss_cursor = state
-                .builder
-                .build_int_add(cursor, state.i32_type.const_int(1, false), "replace_miss_cursor")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(cursor_ptr, miss_cursor)
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_unconditional_branch(join_bb)
-                .map_err(builder_error)?;
-
-            state.builder.position_at_end(join_bb);
-            Ok(())
-        },
-    )?;
-
-    emit_finish_string(state, buffer, total)
-}
-
-/// `s.count(sub)`. Occurrences do not overlap, so a hit steps over the whole
-/// needle rather than one byte. An empty needle matches at every position
-/// including the one past the end, which is CPython's `len(s) + 1`.
-pub(crate) fn emit_string_count<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    subject: RuntimeValue<'ctx>,
-    needle: RuntimeValue<'ctx>,
-) -> Result<RuntimeValue<'ctx>, String> {
-    let subject_idx = emit_string_index(state, subject, "count_subject_idx")?;
-    let needle_idx = emit_string_index(state, needle, "count_needle_idx")?;
-    let length = emit_string_len(state, subject_idx)?;
-    let needle_len = emit_string_len(state, needle_idx)?;
-    let source = emit_string_ptr(state, subject_idx)?;
-    let needle_ptr = emit_string_ptr(state, needle_idx)?;
-
-    let one = state.i32_type.const_int(1, false);
-    let needle_empty = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::SLE,
-            needle_len,
-            state.i32_type.const_zero(),
-            "count_needle_empty",
-        )
-        .map_err(builder_error)?;
-    // An empty needle matches without consuming anything, so it has to advance
-    // by one or the scan would never end.
-    let hit_step = state
-        .builder
-        .build_select(needle_empty, one, needle_len, "count_hit_step")
-        .map_err(builder_error)?
-        .into_int_value();
-
-    let cursor_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "count_cursor")
-        .map_err(builder_error)?;
-    let total_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "count_total")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(cursor_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(total_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-
-    emit_while_loop(
-        state,
-        "count_scan",
-        |state| {
-            let cursor = state
-                .builder
-                .build_load(state.i32_type, cursor_ptr, "count_cursor_load")
-                .map_err(builder_error)?
-                .into_int_value();
-            let reach = state
-                .builder
-                .build_int_add(cursor, needle_len, "count_reach")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::SLE,
-                    reach,
-                    length,
-                    "count_in_range",
-                )
-                .map_err(builder_error)
-        },
-        |state| {
-            let cursor = state
-                .builder
-                .build_load(state.i32_type, cursor_ptr, "count_body_cursor")
-                .map_err(builder_error)?
-                .into_int_value();
-            let matches =
-                emit_bytes_match(state, source, cursor, needle_ptr, needle_len, "count_match")?;
-            let total = state
-                .builder
-                .build_load(state.i32_type, total_ptr, "count_total_load")
-                .map_err(builder_error)?
-                .into_int_value();
-            let bumped = state
-                .builder
-                .build_int_add(total, one, "count_bump")
-                .map_err(builder_error)?;
-            let next_total = state
-                .builder
-                .build_select(matches, bumped, total, "count_next_total")
-                .map_err(builder_error)?
-                .into_int_value();
-            state
-                .builder
-                .build_store(total_ptr, next_total)
-                .map_err(builder_error)?;
-            let step = state
-                .builder
-                .build_select(matches, hit_step, one, "count_step")
-                .map_err(builder_error)?
-                .into_int_value();
-            let advanced = state
-                .builder
-                .build_int_add(cursor, step, "count_advance")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(cursor_ptr, advanced)
-                .map_err(builder_error)?;
-            Ok(())
-        },
-    )?;
-
-    let total = state
-        .builder
-        .build_load(state.i32_type, total_ptr, "count_result")
-        .map_err(builder_error)?
-        .into_int_value();
-    let out = state
-        .builder
-        .build_signed_int_to_float(total, state.f64_type, "count_f64")
-        .map_err(builder_error)?;
-    Ok(RuntimeValue {
-        value: out,
-        tag: tag_const(state, TAG_NUMBER),
-    })
-}
-
 /// The offset of the first occurrence of `needle` in `subject`, or `-1`.
 ///
 /// The scan behind both `s.index(sub)` and `sub in s`: only the *first* hit is
@@ -1551,71 +869,51 @@ pub(crate) fn emit_string_contains<'ctx>(
         .map_err(builder_error)
 }
 
-/// `s.index(sub)`: the offset of the first occurrence, or `ValueError` when
-/// there is none.
-pub(crate) fn emit_string_index_of<'ctx>(
+/// True when `byte` is one of the ASCII whitespace characters `str.strip()`
+/// removes: space, tab, newline, carriage return, vertical tab, form feed.
+pub(crate) fn emit_is_space<'ctx>(
+    state: &CompilerState<'ctx>,
+    byte: IntValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let i8_type = state.context.i8_type();
+    let mut result: Option<IntValue<'ctx>> = None;
+    for candidate in [b' ', b'\t', b'\n', b'\r', 0x0b, 0x0c] {
+        let is_match = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                byte,
+                i8_type.const_int(candidate as u64, false),
+                "space_eq",
+            )
+            .map_err(builder_error)?;
+        result = Some(match result {
+            Some(previous) => state
+                .builder
+                .build_or(previous, is_match, "space_or")
+                .map_err(builder_error)?,
+            None => is_match,
+        });
+    }
+    result.ok_or_else(|| "no whitespace candidates".to_owned())
+}
+
+/// `s.count(sub)`, served by the C runtime. This thin wrapper exists so the
+/// shared string/list dispatch in `calls.rs` can call `count` by name; the
+/// direct method path reaches `pyib_str_count` through `emit_rt_string`.
+pub(crate) fn emit_string_count<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
-    instruction: &PyInstruction,
     subject: RuntimeValue<'ctx>,
     needle: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let found = emit_string_find(state, subject, needle)?;
-    let absent = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            found,
-            state.i32_type.const_int(u32::MAX as u64, false),
-            "find_absent",
-        )
-        .map_err(builder_error)?;
-
-    let function = state
-        .builder
-        .get_insert_block()
-        .and_then(|block| block.get_parent())
-        .ok_or_else(|| error_at(instruction, "no current function for str.index()"))?;
-    let absent_bb = state.context.append_basic_block(function, "find_absent_raise");
-    let ok_bb = state.context.append_basic_block(function, "find_ok");
-    state
-        .builder
-        .build_conditional_branch(absent, absent_bb, ok_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(absent_bb);
-    if state.uses_exceptions {
-        emit_raise_builtin(
-            state,
-            unit,
-            instruction,
-            EXC_CODE_VALUE,
-            "substring not found",
-        )?;
-    } else {
-        // Nothing could catch it, so the program stops here -- silently, the
-        // same way `list.remove` of an absent value does.
-        state
-            .builder
-            .build_call(
-                state.exit_fn,
-                &[state.i32_type.const_int(1, false).into()],
-                "find_absent_exit",
-            )
-            .map_err(builder_error)?;
-        state.builder.build_unreachable().map_err(builder_error)?;
-    }
-
-    state.builder.position_at_end(ok_bb);
-    let out = state
-        .builder
-        .build_signed_int_to_float(found, state.f64_type, "find_f64")
-        .map_err(builder_error)?;
-    Ok(RuntimeValue {
-        value: out,
-        tag: tag_const(state, TAG_NUMBER),
-    })
+    emit_rt_string(
+        state,
+        "pyib_str_count",
+        &[subject.value.into(), needle.value.into()],
+        TAG_NUMBER,
+    )
 }
+
 
 /// Method names that only ever belong to `str`.
 pub(crate) fn is_string_method(name: &str) -> bool {
@@ -1667,19 +965,27 @@ pub(crate) fn emit_string_method<'ctx>(
     let result = match name {
         "startswith" => {
             expect(1)?;
-            emit_string_affix(state, receiver, args[0].runtime, false)?
+            emit_rt_bool(
+                state,
+                "pyib_str_startswith",
+                &[receiver.value.into(), args[0].runtime.value.into()],
+            )?
         }
         "endswith" => {
             expect(1)?;
-            emit_string_affix(state, receiver, args[0].runtime, true)?
+            emit_rt_bool(
+                state,
+                "pyib_str_endswith",
+                &[receiver.value.into(), args[0].runtime.value.into()],
+            )?
         }
         "lower" => {
             expect(0)?;
-            emit_string_case(state, receiver, false)?
+            emit_rt_string(state, "pyib_str_lower", &[receiver.value.into()], TAG_STRING)?
         }
         "upper" => {
             expect(0)?;
-            emit_string_case(state, receiver, true)?
+            emit_rt_string(state, "pyib_str_upper", &[receiver.value.into()], TAG_STRING)?
         }
         "strip" | "lstrip" | "rstrip" => {
             if args.len() > 1 {
@@ -1718,13 +1024,27 @@ pub(crate) fn emit_string_method<'ctx>(
         }
         "replace" => {
             expect(2)?;
-            emit_string_replace(state, receiver, args[0].runtime, args[1].runtime)?
+            emit_rt_string(
+                state,
+                "pyib_str_replace",
+                &[
+                    receiver.value.into(),
+                    args[0].runtime.value.into(),
+                    args[1].runtime.value.into(),
+                ],
+                TAG_STRING,
+            )?
         }
         // CPython also takes optional `start`/`end` bounds; `expect` rejects
         // those rather than ignoring them.
         "count" => {
             expect(1)?;
-            emit_string_count(state, receiver, args[0].runtime)?
+            emit_rt_string(
+                state,
+                "pyib_str_count",
+                &[receiver.value.into(), args[0].runtime.value.into()],
+                TAG_NUMBER,
+            )?
         }
         "index" => {
             expect(1)?;

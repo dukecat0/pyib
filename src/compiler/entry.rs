@@ -475,25 +475,16 @@ fn compile_units_inner(
     // Dict id of `os.environ`, filled in by `emit_environ_init` before any
     // module body runs.
     let env_dict_ptr = internal_global!(&module, i32_type, "pyib_env_dict");
-    // String equality compares content, not table ids, so it needs a length
-    // check plus a memcmp. Factored into a function rather than emitted inline
-    // because every `==`, `in`, `.count`, `.index`, and dict key probe needs it,
-    // and the sequence scans call it from inside a loop.
-    let string_eq_fn = module.add_function(
-        "pyib_string_eq",
-        context
-            .bool_type()
-            .fn_type(&[f64_type.into(), f64_type.into()], false),
-        None,
-    );
-    string_eq_fn.set_linkage(Linkage::Internal);
-    // Three-way lexicographic ordering, for `<`/`<=`/`>`/`>=` on strings.
-    let string_cmp_fn = module.add_function(
-        "pyib_string_cmp",
-        i32_type.fn_type(&[f64_type.into(), f64_type.into()], false),
-        None,
-    );
-    string_cmp_fn.set_linkage(Linkage::Internal);
+    // Everything in `runtime/`, declared from the one signature table in
+    // `crate::runtime_api`. These are external, so they resolve against
+    // libpyib_rt.a at link time instead of being built out of builder calls.
+    let rt = declare_runtime(&context, &module);
+    // Content equality and three-way lexicographic ordering. Every `==`, `in`,
+    // `.count`, `.index`, and dict key probe reaches one of these, and the
+    // sequence scans call them from inside a loop, so they stay functions
+    // rather than being inlined -- now C ones.
+    let string_eq_fn = rt.get("pyib_string_eq");
+    let string_cmp_fn = rt.get("pyib_string_cmp");
     // Declared up front so its own body (emitted later) can call itself for
     // nested container elements.
     let print_value_fn = module.add_function(
@@ -516,11 +507,14 @@ fn compile_units_inner(
         None,
     );
     deep_equal_fn.set_linkage(Linkage::Internal);
-    let string_ptrs_ptr = internal_global!(&module, ptr_type, "pyib_string_ptrs");
-    let string_lengths_ptr = internal_global!(&module, ptr_type, "pyib_string_lengths");
-    let next_string_id_ptr = internal_global!(&module, i32_type, "pyib_next_string_id");
-    let string_table_capacity_ptr =
-        internal_global!(&module, i32_type, "pyib_string_table_capacity");
+    // The string table is defined in the runtime, not here: generated code and
+    // the C share one table, so a string built by either side is visible to
+    // both. Paths that have not moved yet still append to it inline, which is
+    // why the growth policy is duplicated in runtime/strings.c.
+    let string_ptrs_ptr = extern_global(&module, ptr_type, "pyib_string_ptrs");
+    let string_lengths_ptr = extern_global(&module, ptr_type, "pyib_string_lengths");
+    let next_string_id_ptr = extern_global(&module, i32_type, "pyib_next_string_id");
+    let string_table_capacity_ptr = extern_global(&module, i32_type, "pyib_string_table_capacity");
 
     let (mut string_ids, mut string_values) = collect_string_constants(units);
     // Reserve stable ids for the strings the runtime `str()`/f-string conversions
@@ -699,6 +693,7 @@ fn compile_units_inner(
         env_dict_ptr,
         print_value_fn,
         deep_equal_fn,
+        rt,
         string_eq_fn,
         string_cmp_fn,
         string_ptrs_ptr,
@@ -766,8 +761,9 @@ fn compile_units_inner(
     emit_deep_equal_function(&mut state)?;
     emit_new_exception_function(&mut state)?;
     emit_exc_matches_function(&mut state)?;
-    emit_string_eq_function(&mut state)?;
-    emit_string_cmp_function(&mut state)?;
+    // pyib_string_eq and pyib_string_cmp used to be emitted here. They are C
+    // now (runtime/strings.c), so there is nothing to build -- the declarations
+    // from `declare_runtime` are all the module needs.
 
     // `PYIB_STRICT=1` restores the old behaviour, where any unit pyib cannot
     // lower fails the whole build.

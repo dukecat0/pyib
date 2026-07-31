@@ -261,6 +261,11 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) environ_ptr: PointerValue<'ctx>,
     /// Dict id backing `os.environ`.
     pub(crate) env_dict_ptr: PointerValue<'ctx>,
+    /// Declarations for everything in `runtime/`, keyed by name. Call sites
+    /// reach the linked C through this rather than through a field per
+    /// function; the fields below survive only where a name is used often
+    /// enough that the lookup would be noise.
+    pub(crate) rt: RuntimeFns<'ctx>,
     /// `(lhs_id, rhs_id) -> i1`: content equality for two heap string ids.
     pub(crate) string_eq_fn: FunctionValue<'ctx>,
     /// `(lhs_id, rhs_id) -> i32`: three-way lexicographic ordering, negative /

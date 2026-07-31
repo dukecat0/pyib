@@ -15,299 +15,73 @@ use super::*;
 // immutable, so buffers are never mutated in place and are intentionally leaked
 // (the process is short-lived).
 
-/// Emit the body of `pyib_string_eq(lhs_id, rhs_id) -> i1`: content equality
-/// for two string ids.
-///
-/// Ids are not canonical -- the same text can be interned as a constant *and*
-/// built again on the heap -- so identical ids imply equality but differing ids
-/// do not imply inequality. Compare lengths first (cheap, and rules out most
-/// pairs), then the bytes.
-pub(crate) fn emit_string_eq_function<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
-    let function = state.string_eq_fn;
-    let entry_bb = state.context.append_basic_block(function, "entry");
-    let check_len_bb = state.context.append_basic_block(function, "check_len");
-    let compare_bb = state.context.append_basic_block(function, "compare");
-    let done_bb = state.context.append_basic_block(function, "done");
-
-    state.builder.position_at_end(entry_bb);
-    let lhs = function
-        .get_nth_param(0)
-        .ok_or_else(|| "pyib_string_eq missing lhs parameter".to_owned())?
-        .into_float_value();
-    let rhs = function
-        .get_nth_param(1)
-        .ok_or_else(|| "pyib_string_eq missing rhs parameter".to_owned())?
-        .into_float_value();
-    let result_ptr = state
-        .builder
-        .build_alloca(state.context.bool_type(), "str_eq_result")
-        .map_err(builder_error)?;
-    // Same id: trivially equal, and skips the table loads.
-    let same_id = state
-        .builder
-        .build_float_compare(FloatPredicate::OEQ, lhs, rhs, "str_eq_same_id")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(result_ptr, state.context.bool_type().const_int(1, false))
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_conditional_branch(same_id, done_bb, check_len_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(check_len_bb);
-    let lhs_idx = state
-        .builder
-        .build_float_to_unsigned_int(lhs, state.i32_type, "str_eq_lhs_idx")
-        .map_err(builder_error)?;
-    let rhs_idx = state
-        .builder
-        .build_float_to_unsigned_int(rhs, state.i32_type, "str_eq_rhs_idx")
-        .map_err(builder_error)?;
-    let lhs_len = emit_string_len(state, lhs_idx)?;
-    let rhs_len = emit_string_len(state, rhs_idx)?;
-    let len_eq = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            lhs_len,
-            rhs_len,
-            "str_eq_len_eq",
-        )
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(result_ptr, state.context.bool_type().const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_conditional_branch(len_eq, compare_bb, done_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(compare_bb);
-    let lhs_ptr = emit_string_ptr(state, lhs_idx)?;
-    let rhs_ptr = emit_string_ptr(state, rhs_idx)?;
-    let cmp = state
-        .builder
-        .build_call(
-            state.memcmp_fn,
-            &[lhs_ptr.into(), rhs_ptr.into(), lhs_len.into()],
-            "str_eq_memcmp",
-        )
-        .map_err(builder_error)?
-        .try_as_basic_value()
-        .basic()
-        .ok_or_else(|| "memcmp returned void".to_owned())?
-        .into_int_value();
-    let bytes_eq = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            cmp,
-            state.i32_type.const_zero(),
-            "str_eq_bytes_eq",
-        )
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(result_ptr, bytes_eq)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_unconditional_branch(done_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(done_bb);
-    let result = state
-        .builder
-        .build_load(state.context.bool_type(), result_ptr, "str_eq_load")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_return(Some(&result))
-        .map_err(builder_error)?;
-    Ok(())
-}
-
-/// Emit the body of `pyib_string_cmp(lhs_id, rhs_id) -> i32`: Python's
-/// lexicographic string ordering.
-///
-/// Compare the shared prefix with `memcmp`; if it is identical, the shorter
-/// string sorts first (`"ab" < "abc"`). Bytes are compared unsigned, so this is
-/// only correct for ASCII -- consistent with the byte-based `len()`.
-pub(crate) fn emit_string_cmp_function<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
-    let function = state.string_cmp_fn;
-    let entry_bb = state.context.append_basic_block(function, "entry");
-    let by_length_bb = state.context.append_basic_block(function, "by_length");
-    let done_bb = state.context.append_basic_block(function, "done");
-
-    state.builder.position_at_end(entry_bb);
-    let lhs = function
-        .get_nth_param(0)
-        .ok_or_else(|| "pyib_string_cmp missing lhs parameter".to_owned())?
-        .into_float_value();
-    let rhs = function
-        .get_nth_param(1)
-        .ok_or_else(|| "pyib_string_cmp missing rhs parameter".to_owned())?
-        .into_float_value();
-    let result_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "str_cmp_result")
-        .map_err(builder_error)?;
-    let lhs_idx = state
-        .builder
-        .build_float_to_unsigned_int(lhs, state.i32_type, "str_cmp_lhs_idx")
-        .map_err(builder_error)?;
-    let rhs_idx = state
-        .builder
-        .build_float_to_unsigned_int(rhs, state.i32_type, "str_cmp_rhs_idx")
-        .map_err(builder_error)?;
-    let lhs_len = emit_string_len(state, lhs_idx)?;
-    let rhs_len = emit_string_len(state, rhs_idx)?;
-    let lhs_shorter = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::ULT,
-            lhs_len,
-            rhs_len,
-            "str_cmp_lhs_shorter",
-        )
-        .map_err(builder_error)?;
-    let min_len = state
-        .builder
-        .build_select(lhs_shorter, lhs_len, rhs_len, "str_cmp_min_len")
-        .map_err(builder_error)?
-        .into_int_value();
-    let lhs_ptr = emit_string_ptr(state, lhs_idx)?;
-    let rhs_ptr = emit_string_ptr(state, rhs_idx)?;
-    let prefix = state
-        .builder
-        .build_call(
-            state.memcmp_fn,
-            &[lhs_ptr.into(), rhs_ptr.into(), min_len.into()],
-            "str_cmp_memcmp",
-        )
-        .map_err(builder_error)?
-        .try_as_basic_value()
-        .basic()
-        .ok_or_else(|| "memcmp returned void".to_owned())?
-        .into_int_value();
-    state
-        .builder
-        .build_store(result_ptr, prefix)
-        .map_err(builder_error)?;
-    let prefix_equal = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            prefix,
-            state.i32_type.const_zero(),
-            "str_cmp_prefix_equal",
-        )
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_conditional_branch(prefix_equal, by_length_bb, done_bb)
-        .map_err(builder_error)?;
-
-    // Shared prefix is identical, so the shorter string sorts first.
-    state.builder.position_at_end(by_length_bb);
-    let len_diff = state
-        .builder
-        .build_int_sub(lhs_len, rhs_len, "str_cmp_len_diff")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(result_ptr, len_diff)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_unconditional_branch(done_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(done_bb);
-    let result = state
-        .builder
-        .build_load(state.i32_type, result_ptr, "str_cmp_load")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_return(Some(&result))
-        .map_err(builder_error)?;
-    Ok(())
-}
-
 /// Populate the string table with the compile-time constants. Emitted once at
 /// the start of `main`, before `py_main` runs.
+///
+/// The constants become two module-global arrays -- the buffers and their
+/// lengths -- handed to the runtime in one call. The table borrows those
+/// pointers rather than copying, so the buffers stay the static globals they
+/// already were.
 pub(crate) fn emit_string_table_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
     let count = state.num_string_constants;
     if count == 0 {
         // No constants: the tables stay null with capacity 0 and grow lazily.
         return Ok(());
     }
-    let capacity = state.i32_type.const_int(count as u64, false);
-    let ptrs = emit_malloc(
-        state,
-        state.i32_type.const_int(count as u64 * 8, false),
-        "string_ptrs_alloc",
-    )?;
-    let lengths = emit_malloc(
-        state,
-        state.i32_type.const_int(count as u64 * 4, false),
-        "string_lengths_alloc",
-    )?;
-    state
-        .builder
-        .build_store(state.string_ptrs_ptr, ptrs)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(state.string_lengths_ptr, lengths)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(state.string_table_capacity_ptr, capacity)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(state.next_string_id_ptr, capacity)
-        .map_err(builder_error)?;
 
     let string_values = state.string_values.clone();
+    let mut buffers = Vec::with_capacity(count);
+    let mut lengths = Vec::with_capacity(count);
     for (index, text) in string_values.iter().enumerate() {
-        let global = state
-            .builder
-            .build_global_string_ptr(text, &format!("str_data_{index}"))
-            .map_err(builder_error)?
-            .as_pointer_value();
-        let idx = state.i32_type.const_int(index as u64, false);
-        let ptr_slot = unsafe {
+        buffers.push(
             state
                 .builder
-                .build_in_bounds_gep(state.ptr_type, ptrs, &[idx], "string_init_ptr_slot")
+                .build_global_string_ptr(text, &format!("str_data_{index}"))
                 .map_err(builder_error)?
-        };
-        state
-            .builder
-            .build_store(ptr_slot, global)
-            .map_err(builder_error)?;
-        let len_slot = unsafe {
+                .as_pointer_value(),
+        );
+        // Character count, not byte count. The two agree for ASCII, which is
+        // the range every string operation here is defined over.
+        lengths.push(
             state
-                .builder
-                .build_in_bounds_gep(state.i32_type, lengths, &[idx], "string_init_len_slot")
-                .map_err(builder_error)?
-        };
-        state
-            .builder
-            .build_store(
-                len_slot,
-                state.i32_type.const_int(text.chars().count() as u64, false),
-            )
-            .map_err(builder_error)?;
+                .i32_type
+                .const_int(text.chars().count() as u64, false),
+        );
     }
+
+    let buffers_global = state.module.add_global(
+        state.ptr_type.array_type(count as u32),
+        None,
+        "pyib_string_constants",
+    );
+    buffers_global.set_initializer(&state.ptr_type.const_array(&buffers));
+    buffers_global.set_constant(true);
+    buffers_global.set_linkage(Linkage::Internal);
+
+    let lengths_global = state.module.add_global(
+        state.i32_type.array_type(count as u32),
+        None,
+        "pyib_string_constant_lengths",
+    );
+    lengths_global.set_initializer(&state.i32_type.const_array(&lengths));
+    lengths_global.set_constant(true);
+    lengths_global.set_linkage(Linkage::Internal);
+
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_str_table_init"),
+            &[
+                buffers_global.as_pointer_value().into(),
+                lengths_global.as_pointer_value().into(),
+                state.i32_type.const_int(count as u64, false).into(),
+            ],
+            "str_table_init",
+        )
+        .map_err(builder_error)?;
     Ok(())
 }
+
 
 /// Load the byte-buffer pointer for string `id`.
 pub(crate) fn emit_string_ptr<'ctx>(

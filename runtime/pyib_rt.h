@@ -1,0 +1,82 @@
+/* pyib runtime.
+ *
+ * Ordinary C compiled once by `build.rs` into `libpyib_rt.a`, embedded in the
+ * pyib binary, and linked into every program pyib compiles. It exists so that
+ * runtime behaviour -- string comparison, the string table, string methods --
+ * stops being written as LLVM builder calls inside the emitter, where it could
+ * only be tested end-to-end by running a compiled program and diffing stdout.
+ *
+ * The boundary is a C ABI, so the emitter's only knowledge of this file is the
+ * signature table in `src/runtime_api.rs`. That table also expands to Rust
+ * `extern "C"` declarations, so a function listed there but missing here is a
+ * link error in `cargo build`, not a miscompile discovered later.
+ *
+ * VALUES. The emitter represents a Python value as a `{ double, i32 }` pair --
+ * payload and tag. Functions here take and return the payload as `double` even
+ * when it is logically an integer id, because that is what the emitter already
+ * has in hand at the call site; converting at the boundary would mean a
+ * fptoui/uitofp round trip in generated code for no benefit.
+ */
+
+#ifndef PYIB_RT_H
+#define PYIB_RT_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+/* ---------------------------------------------------------------- strings */
+
+/* The string table. Every `TAG_STRING` value is an index into these two
+ * parallel arrays: a NUL-terminated byte buffer and its length in bytes.
+ *
+ * Ids are not canonical. The same text can be interned as a compile-time
+ * constant *and* rebuilt at runtime, so equal ids imply equal contents but
+ * unequal ids imply nothing -- which is why comparison is by content.
+ *
+ * Compile-time constants occupy ids `0..count` and point at static globals in
+ * the generated module, so they are not owned by the table. Runtime strings are
+ * malloc'd copies appended above that watermark. Strings are immutable, so
+ * buffers are never mutated in place, and nothing is freed -- see DESIGN.md on
+ * regions for where that is headed.
+ *
+ * These are defined here and referenced from generated code as externals, so
+ * the runtime and the compiled program share one table.
+ */
+extern char **pyib_string_ptrs;
+extern int32_t *pyib_string_lengths;
+extern int32_t pyib_next_string_id;
+extern int32_t pyib_string_table_capacity;
+
+/* Install the compile-time constants. `data` and `lengths` are static arrays in
+ * the generated module; the table borrows the pointers rather than copying. */
+void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_t count);
+
+/* Copy `length` bytes into a fresh NUL-terminated buffer, append it, and return
+ * the new id. The one allocation point for runtime strings. */
+double pyib_str_new(const char *data, int32_t length);
+
+/* Content equality. Equal ids short-circuit; otherwise length then memcmp. */
+bool pyib_string_eq(double lhs, double rhs);
+
+/* Three-way lexicographic ordering for `<` `<=` `>` `>=`. Bytes compare
+ * unsigned, so this is ASCII-only -- consistent with the byte-based `len()`. */
+int32_t pyib_string_cmp(double lhs, double rhs);
+
+/* --------------------------------------------------------- string methods */
+/* All of these are ASCII-only and take/return string ids as doubles. */
+
+bool pyib_str_startswith(double subject, double affix);
+bool pyib_str_endswith(double subject, double affix);
+double pyib_str_lower(double subject);
+double pyib_str_upper(double subject);
+/* `left`/`right` select strip / lstrip / rstrip. The `_ws` form trims ASCII
+ * whitespace; the `_chars` form trims any byte appearing in `chars`. */
+double pyib_str_strip_ws(double subject, bool left, bool right);
+double pyib_str_strip_chars(double subject, double chars, bool left, bool right);
+double pyib_str_replace(double subject, double from, double to);
+/* Number of non-overlapping occurrences, as a number payload. */
+double pyib_str_count(double subject, double needle);
+/* Byte offset of the first occurrence, or -1. The caller raises ValueError. */
+double pyib_str_find(double subject, double needle);
+
+#endif /* PYIB_RT_H */

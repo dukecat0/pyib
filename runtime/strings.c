@@ -1,0 +1,292 @@
+/* The string table and every operation over it.
+ *
+ * Semantics here are the ones the emitter used to build inline, preserved
+ * deliberately -- including the two places pyib diverges from CPython, which
+ * are called out at their definitions. The differential suite compares against
+ * CPython, so a change in behaviour shows up as a test failure rather than a
+ * silent drift.
+ */
+
+#include "pyib_rt.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+char **pyib_string_ptrs = NULL;
+int32_t *pyib_string_lengths = NULL;
+int32_t pyib_next_string_id = 0;
+int32_t pyib_string_table_capacity = 0;
+
+/* Matches INITIAL_STRING_TABLE_CAPACITY in src/compiler/types.rs. Generated
+ * code still appends strings inline for the paths not yet moved here, so both
+ * sides have to grow the shared table the same way. */
+#define PYIB_INITIAL_STRING_TABLE_CAPACITY 256
+
+/* A string id as a table index. The emitter converts with fptoui, so ids are
+ * unsigned; ids are dense and small, and never negative. */
+static inline int32_t str_idx(double id) { return (int32_t)(uint32_t)id; }
+
+static inline const char *str_ptr(double id) { return pyib_string_ptrs[str_idx(id)]; }
+
+static inline int32_t str_len(double id) { return pyib_string_lengths[str_idx(id)]; }
+
+/* Grow so that `id` is addressable. One doubling, because ids are handed out
+ * one at a time -- the same assumption emit_grow_id_table makes. */
+static void str_reserve(int32_t id) {
+    if (id < pyib_string_table_capacity) {
+        return;
+    }
+    int32_t capacity = pyib_string_table_capacity == 0
+                           ? PYIB_INITIAL_STRING_TABLE_CAPACITY
+                           : pyib_string_table_capacity * 2;
+    pyib_string_ptrs = realloc(pyib_string_ptrs, (size_t)capacity * sizeof(char *));
+    pyib_string_lengths = realloc(pyib_string_lengths, (size_t)capacity * sizeof(int32_t));
+    pyib_string_table_capacity = capacity;
+}
+
+void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_t count) {
+    if (count <= 0) {
+        /* No constants: the tables stay null with capacity 0 and grow lazily. */
+        return;
+    }
+    pyib_string_ptrs = malloc((size_t)count * sizeof(char *));
+    pyib_string_lengths = malloc((size_t)count * sizeof(int32_t));
+    for (int32_t i = 0; i < count; i++) {
+        /* Constants point at static globals in the generated module, so the
+         * table borrows them; only runtime strings are owned. */
+        pyib_string_ptrs[i] = (char *)data[i];
+        pyib_string_lengths[i] = lengths[i];
+    }
+    pyib_string_table_capacity = count;
+    pyib_next_string_id = count;
+}
+
+/* Append a buffer the table takes ownership of. It must have room for
+ * `length + 1` bytes; the terminator is written here.
+ *
+ * This is what the emitter's `emit_register_string` did, and having it matters:
+ * a builder that has already malloc'd its output would otherwise have to hand
+ * it to `pyib_str_new`, which copies -- turning one allocation per string
+ * operation into two plus a free. That cost is measurable on a string-heavy
+ * loop, so `lower`, `upper` and `replace` below all build in place and adopt.
+ */
+static double str_adopt(char *buffer, int32_t length) {
+    int32_t id = pyib_next_string_id;
+    str_reserve(id);
+    buffer[length] = '\0';
+    pyib_string_ptrs[id] = buffer;
+    pyib_string_lengths[id] = length;
+    pyib_next_string_id = id + 1;
+    return (double)(uint32_t)id;
+}
+
+double pyib_str_new(const char *data, int32_t length) {
+    char *buffer = malloc((size_t)length + 1);
+    if (length > 0) {
+        memcpy(buffer, data, (size_t)length);
+    }
+    return str_adopt(buffer, length);
+}
+
+/* ---------------------------------------------------------- comparison */
+
+bool pyib_string_eq(double lhs, double rhs) {
+    /* Same id is trivially equal, and skips the table loads. The converse does
+     * not hold: ids are not canonical. */
+    if (lhs == rhs) {
+        return true;
+    }
+    int32_t lhs_len = str_len(lhs);
+    if (lhs_len != str_len(rhs)) {
+        return false;
+    }
+    return memcmp(str_ptr(lhs), str_ptr(rhs), (size_t)lhs_len) == 0;
+}
+
+int32_t pyib_string_cmp(double lhs, double rhs) {
+    int32_t lhs_len = str_len(lhs);
+    int32_t rhs_len = str_len(rhs);
+    int32_t min_len = lhs_len < rhs_len ? lhs_len : rhs_len;
+    int prefix = memcmp(str_ptr(lhs), str_ptr(rhs), (size_t)min_len);
+    if (prefix != 0) {
+        return prefix;
+    }
+    /* Shared prefix is identical, so the shorter string sorts first. */
+    return lhs_len - rhs_len;
+}
+
+/* ------------------------------------------------------------- searching */
+
+/* Whether `needle` occurs at `offset`. An empty needle matches anywhere. */
+static bool matches_at(const char *subject, int32_t offset, const char *needle, int32_t needle_len) {
+    return memcmp(subject + offset, needle, (size_t)needle_len) == 0;
+}
+
+bool pyib_str_startswith(double subject, double affix) {
+    int32_t affix_len = str_len(affix);
+    if (affix_len > str_len(subject)) {
+        return false;
+    }
+    return matches_at(str_ptr(subject), 0, str_ptr(affix), affix_len);
+}
+
+bool pyib_str_endswith(double subject, double affix) {
+    int32_t subject_len = str_len(subject);
+    int32_t affix_len = str_len(affix);
+    if (affix_len > subject_len) {
+        return false;
+    }
+    return matches_at(str_ptr(subject), subject_len - affix_len, str_ptr(affix), affix_len);
+}
+
+double pyib_str_count(double subject, double needle) {
+    const char *source = str_ptr(subject);
+    const char *pattern = str_ptr(needle);
+    int32_t length = str_len(subject);
+    int32_t needle_len = str_len(needle);
+    /* Occurrences do not overlap, so a hit steps over the whole needle. An
+     * empty needle steps one byte and so matches at every position including
+     * the one past the end, which is CPython's len(s) + 1. */
+    int32_t step = needle_len > 0 ? needle_len : 1;
+    int32_t hits = 0;
+    for (int32_t cursor = 0; cursor + needle_len <= length;) {
+        if (matches_at(source, cursor, pattern, needle_len)) {
+            hits++;
+            cursor += step;
+        } else {
+            cursor++;
+        }
+    }
+    return (double)hits;
+}
+
+double pyib_str_find(double subject, double needle) {
+    const char *source = str_ptr(subject);
+    const char *pattern = str_ptr(needle);
+    int32_t length = str_len(subject);
+    int32_t needle_len = str_len(needle);
+    /* Only the first hit is wanted, so the cursor steps one byte and overlap
+     * never arises. An empty needle is found at 0. */
+    for (int32_t cursor = 0; cursor + needle_len <= length; cursor++) {
+        if (matches_at(source, cursor, pattern, needle_len)) {
+            return (double)cursor;
+        }
+    }
+    return -1.0;
+}
+
+/* ------------------------------------------------------------- rewriting */
+
+double pyib_str_lower(double subject) {
+    int32_t length = str_len(subject);
+    const char *source = str_ptr(subject);
+    char *buffer = malloc((size_t)length + 1);
+    for (int32_t i = 0; i < length; i++) {
+        unsigned char byte = (unsigned char)source[i];
+        buffer[i] = (char)(byte >= 'A' && byte <= 'Z' ? byte + 32 : byte);
+    }
+    return str_adopt(buffer, length);
+}
+
+double pyib_str_upper(double subject) {
+    int32_t length = str_len(subject);
+    const char *source = str_ptr(subject);
+    char *buffer = malloc((size_t)length + 1);
+    for (int32_t i = 0; i < length; i++) {
+        unsigned char byte = (unsigned char)source[i];
+        buffer[i] = (char)(byte >= 'a' && byte <= 'z' ? byte - 32 : byte);
+    }
+    return str_adopt(buffer, length);
+}
+
+/* The ASCII whitespace str.strip() removes with no argument. */
+static bool is_space(unsigned char byte) {
+    return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == 0x0b ||
+           byte == 0x0c;
+}
+
+static bool in_chars(unsigned char byte, const char *chars, int32_t chars_len) {
+    /* A linear scan: the argument is a handful of characters in every real use,
+     * and a lookup table would cost more to build than the scan saves. */
+    for (int32_t i = 0; i < chars_len; i++) {
+        if ((unsigned char)chars[i] == byte) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static double strip_impl(double subject, const char *chars, int32_t chars_len, bool use_chars,
+                         bool left, bool right) {
+    const char *source = str_ptr(subject);
+    int32_t start = 0;
+    int32_t end = str_len(subject);
+    if (left) {
+        while (start < end) {
+            unsigned char byte = (unsigned char)source[start];
+            if (!(use_chars ? in_chars(byte, chars, chars_len) : is_space(byte))) {
+                break;
+            }
+            start++;
+        }
+    }
+    if (right) {
+        while (end > start) {
+            unsigned char byte = (unsigned char)source[end - 1];
+            if (!(use_chars ? in_chars(byte, chars, chars_len) : is_space(byte))) {
+                break;
+            }
+            end--;
+        }
+    }
+    return pyib_str_new(source + start, end - start);
+}
+
+double pyib_str_strip_ws(double subject, bool left, bool right) {
+    return strip_impl(subject, NULL, 0, false, left, right);
+}
+
+double pyib_str_strip_chars(double subject, double chars, bool left, bool right) {
+    return strip_impl(subject, str_ptr(chars), str_len(chars), true, left, right);
+}
+
+double pyib_str_replace(double subject, double from, double to) {
+    const char *source = str_ptr(subject);
+    const char *old = str_ptr(from);
+    const char *new_text = str_ptr(to);
+    int32_t length = str_len(subject);
+    int32_t old_len = str_len(from);
+    int32_t new_len = str_len(to);
+
+    /* An empty `old` is a no-op here rather than CPython's
+     * insert-between-every-character. Deliberate, and inherited from the
+     * emitter this replaced. Still a fresh string, so `is` keeps its meaning. */
+    if (old_len <= 0) {
+        return pyib_str_new(source, length);
+    }
+
+    /* Two passes: count the hits to size the buffer, then rebuild. */
+    int32_t hits = 0;
+    for (int32_t cursor = 0; cursor + old_len <= length;) {
+        if (matches_at(source, cursor, old, old_len)) {
+            hits++;
+            cursor += old_len;
+        } else {
+            cursor++;
+        }
+    }
+
+    int32_t total = length + hits * (new_len - old_len);
+    char *buffer = malloc((size_t)total + 1);
+    int32_t out = 0;
+    for (int32_t cursor = 0; cursor < length;) {
+        if (cursor + old_len <= length && matches_at(source, cursor, old, old_len)) {
+            memcpy(buffer + out, new_text, (size_t)new_len);
+            out += new_len;
+            cursor += old_len;
+        } else {
+            buffer[out++] = source[cursor++];
+        }
+    }
+    return str_adopt(buffer, total);
+}

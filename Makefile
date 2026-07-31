@@ -1,7 +1,7 @@
 .PHONY: test bench
 
 test:
-	python3 tests/run_compare.py
+	python3.12 tests/run_compare.py
 
 bench: test
 	@for test in tests/*.py; do \
@@ -12,6 +12,6 @@ bench: test
 		echo; \
 		echo "==> $$name"; \
 		hyperfine --warmup 3 --runs 20 \
-			"python3 $$test" \
+			"python3.12 $$test" \
 			"tests/.pyib_artifacts/$$name"; \
 	done

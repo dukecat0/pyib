@@ -1,5 +1,7 @@
 mod compiler;
 mod python_bridge;
+mod runtime;
+mod runtime_api;
 
 use std::env;
 use std::error::Error;
@@ -94,12 +96,21 @@ fn default_output_path(script_path: &Path) -> PathBuf {
 }
 
 fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Error>> {
+    // The generated module declares the runtime's functions and string table
+    // as externals; this archive is where they resolve. It comes after the IR
+    // on the command line because static archives are searched in order.
+    let runtime_archive = runtime::archive_path()?;
     let mut command = Command::new("clang");
     command
         .arg("-O2")
         .arg("-x")
         .arg("ir")
         .arg(ir_path)
+        // `-x` sticks to every input after it, so the archive needs the kind
+        // reset or clang tries to parse `!<arch>` as LLVM IR.
+        .arg("-x")
+        .arg("none")
+        .arg(&runtime_archive)
         .arg("-o")
         .arg(output_path);
     // math intrinsics (e.g. llvm.floor.f64) lower to libm calls; on macOS and

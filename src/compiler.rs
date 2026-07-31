@@ -42,6 +42,9 @@ mod path_builtins;
 mod pathlib_builtins;
 mod printing;
 mod pruning;
+// Declarations for the linked C runtime (`runtime/`), as opposed to the
+// helpers below that the emitter still builds itself.
+mod runtime_decls;
 mod specialize;
 mod stack;
 // The registry of natively provided stdlib modules. Adding a function is a row
@@ -76,6 +79,7 @@ use path_builtins::*;
 use pathlib_builtins::*;
 use printing::*;
 use pruning::*;
+use runtime_decls::*;
 use specialize::*;
 use stack::*;
 use stdlib::*;
