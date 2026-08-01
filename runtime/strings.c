@@ -322,23 +322,90 @@ static int32_t map_case(char *out, uint32_t cp, bool upper) {
     return utf8_encode(out, cp);
 }
 
+static bool in_ranges(uint32_t cp, const uint32_t *start, const uint32_t *end, int32_t count) {
+    int32_t lo = 0;
+    int32_t hi = count - 1;
+    while (lo <= hi) {
+        int32_t mid = lo + (hi - lo) / 2;
+        if (cp < start[mid]) {
+            hi = mid - 1;
+        } else if (cp > end[mid]) {
+            lo = mid + 1;
+        } else {
+            return true;
+        }
+    }
+    return false;
+}
+
+#define PYIB_CASED(cp) in_ranges((cp), pyib_cased_start, pyib_cased_end, PYIB_CASED_RANGES)
+#define PYIB_IGNORABLE(cp) \
+    in_ranges((cp), pyib_ignorable_start, pyib_ignorable_end, PYIB_IGNORABLE_RANGES)
+
+/* Greek capital sigma is the one character in Unicode whose *lowercase* depends
+ * on its neighbours: it becomes final sigma at the end of a word and ordinary
+ * sigma inside one, so `"ΣΊΣΥΦΟΣ".lower()` is `σίσυφος` and not `σίσυφοσ`.
+ *
+ * Unicode states the condition as: preceded by a cased letter and then any
+ * number of case-ignorable characters, and *not* followed by any number of
+ * case-ignorable characters and then a cased letter. `preceded` is accumulated
+ * by the caller as it walks; the lookahead is here.
+ *
+ * A per-character test cannot see this, which is why the sweep in
+ * `tests/fuzz_case.py` missed it and a fixed test with a whole Greek word did
+ * not. */
+static bool final_sigma(const char *source, int32_t length, int32_t after, bool preceded) {
+    if (!preceded) {
+        return false;
+    }
+    for (int32_t i = after; i < length;) {
+        uint32_t cp;
+        i += utf8_decode(source, length, i, &cp);
+        if (PYIB_IGNORABLE(cp)) {
+            continue;
+        }
+        return !PYIB_CASED(cp);
+    }
+    return true;
+}
+
 static double map_case_string(double subject, bool upper) {
     int32_t length = str_len(subject);
     const char *source = str_ptr(subject);
 
+    /* Both passes have to make the same decision for every character, so the
+     * sigma context is recomputed identically rather than remembered. */
     int32_t total = 0;
+    bool preceded = false;
     for (int32_t i = 0; i < length;) {
         uint32_t cp;
-        i += utf8_decode(source, length, i, &cp);
-        total += map_case(NULL, cp, upper);
+        int32_t width = utf8_decode(source, length, i, &cp);
+        i += width;
+        if (!upper && cp == 0x3A3 && final_sigma(source, length, i, preceded)) {
+            total += utf8_encode(NULL, 0x3C2);
+        } else {
+            total += map_case(NULL, cp, upper);
+        }
+        if (!PYIB_IGNORABLE(cp)) {
+            preceded = PYIB_CASED(cp);
+        }
     }
 
     char *buffer = malloc((size_t)total + 1);
     int32_t out = 0;
+    preceded = false;
     for (int32_t i = 0; i < length;) {
         uint32_t cp;
-        i += utf8_decode(source, length, i, &cp);
-        out += map_case(buffer + out, cp, upper);
+        int32_t width = utf8_decode(source, length, i, &cp);
+        i += width;
+        if (!upper && cp == 0x3A3 && final_sigma(source, length, i, preceded)) {
+            out += utf8_encode(buffer + out, 0x3C2);
+        } else {
+            out += map_case(buffer + out, cp, upper);
+        }
+        if (!PYIB_IGNORABLE(cp)) {
+            preceded = PYIB_CASED(cp);
+        }
     }
     return pyib_str_adopt(buffer, total);
 }

@@ -7,8 +7,11 @@
 # now, and len() counts characters from them.
 #
 # Deliberately absent, because they are still byte-based and would fail:
-# subscripting (s[0]), iterating (for c in s), and case mapping -- .upper() maps
-# a-z only, so "café".upper() gives "CAFé" where CPython gives "CAFÉ".
+# subscripting (s[0]) and iterating (for c in s).
+#
+# Case mapping used to be listed here too and is not any more: .upper()/.lower()
+# follow Unicode now. fuzz_case.py sweeps every code point against CPython;
+# what is below are the shapes worth pinning in a fixed test.
 
 n = 7
 s = "café"
@@ -38,3 +41,11 @@ print("é".join(["1", "2"]))
 print("aé»bé»c".split("é»"))
 print(s.replace("é", "e"))
 print(s.strip("é"))
+
+# Case mapping, including the two things a byte-wise implementation cannot do:
+# map outside ASCII at all, and turn one code point into several.
+print(s.upper(), s.lower())
+print("ß".upper(), len("ß".upper()))
+print("ΣΊΣΥΦΟΣ".lower(), "ﬁ".upper())
+print("ЖУРНАЛ".lower(), "журнал".upper())
+print("İ".lower() == "i̇")
