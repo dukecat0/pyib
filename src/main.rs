@@ -1,4 +1,5 @@
 mod compiler;
+mod ir;
 mod python_bridge;
 mod runtime;
 mod runtime_api;
@@ -52,6 +53,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         )
     })?;
 
+    if env::var_os("PYIB_EMIT_IR").is_some() {
+        write_ir_report(&code_units, &output_path.with_extension("ir"))?;
+    }
+
     let ir_path = output_path.with_extension("ll");
     fs::write(&ir_path, llvm_ir)?;
     build_executable(&ir_path, &output_path)?;
@@ -59,6 +64,55 @@ fn run() -> Result<(), Box<dyn Error>> {
     println!("Generated LLVM IR: {}", ir_path.display());
     println!("Generated executable: {}", output_path.display());
     Ok(())
+}
+
+/// Lower every unit and write the result, plus a line per unit the IR refused.
+///
+/// Behind `PYIB_EMIT_IR` because nothing consumes the IR yet -- Stage 1 is not
+/// finished until codegen reads it. Until then this is how the lowerer's
+/// coverage is measured against real programs rather than against the hand-built
+/// units in its own tests, which is the only way to tell whether the subset was
+/// drawn in a useful place.
+fn write_ir_report(units: &[compiler::CodeUnit], path: &Path) -> io::Result<()> {
+    // A call resolves against bare names, which is what the bytecode carries at
+    // the call site; the qualname's last segment is that name.
+    let names: std::collections::HashSet<String> = units
+        .iter()
+        .filter_map(|unit| {
+            unit.name
+                .rsplit(|c| c == '.' || c == ':')
+                .next()
+                .map(str::to_owned)
+        })
+        .collect();
+
+    let mut text = String::new();
+    let mut lowered = 0usize;
+    for unit in units {
+        match ir::lower_unit(unit, &names) {
+            Ok(func) => match ir::verify_func(&func) {
+                Ok(()) => {
+                    lowered += 1;
+                    text.push_str(&ir::print_func(&func));
+                    text.push('\n');
+                }
+                // A unit that lowers but does not verify is a lowering bug, not
+                // an unsupported construct, so it is called out differently.
+                Err(error) => {
+                    text.push_str(&format!("; {} LOWERED BUT INVALID: {error}\n\n", unit.name));
+                }
+            },
+            Err(error) => {
+                text.push_str(&format!("; {} not lowered: {}\n\n", unit.name, error.message));
+            }
+        }
+    }
+
+    eprintln!(
+        "ir: {lowered}/{} units lowered and verified",
+        units.len()
+    );
+    fs::write(path, text)
 }
 
 fn prompt_line(prompt: &str) -> io::Result<String> {

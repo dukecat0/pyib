@@ -936,6 +936,51 @@ costs what the table above says; it is simply no longer the largest term.
 Write a *bytecode* → IR lowerer reusing `python_bridge`, and codegen from IR. The
 pipeline becomes bytecode → IR → LLVM with tests still green.
 
+*In progress: the IR, verifier, printer and lowerer are in `src/ir/`; codegen
+from it is not written, so nothing consumes the IR yet and the emitter path is
+untouched.*
+
+The module is `src/ir/` rather than a crate, because the split buys nothing
+until there is a second consumer. What it already buys is the property the
+whole stage is for: `types`, `print` and `verify` depend on nothing but `std`,
+so the 16 tests over them build hand-written `Func`s and assert on printed
+output **without constructing an LLVM context**. That is the thing the emitter's
+architecture makes impossible.
+
+Two deliberate departures from the sketch above:
+
+* **Locals stay slots.** The sketch assumes locals arrive in SSA form, which
+  means dominance frontiers in the lowerer. `LoadLocal` / `StoreLocal` leave
+  that to LLVM's mem2reg, which is what the emitter already relies on and
+  produces the same machine code. The *operand stack* is gone either way, and
+  that was the part that mattered.
+* **No block parameters yet.** The lowerer's subset is bounded by one rule --
+  the operand stack must be empty at every block boundary -- and with nothing
+  live across an edge there is nothing to pass. CPython leaves the stack empty
+  between statements, so `if`/`while`, arithmetic, calls and returns qualify;
+  `for` carries its iterator across the back edge and does not. Block params are
+  the next thing to add, and are what unblock `for`, comprehensions and `with`.
+
+The lowerer **refuses by name rather than guessing**, which is what lets units
+move over one construct at a time. Measured over `tests/` — 363 units:
+
+| | |
+|---|---|
+| lowered *and verified* | **73** |
+| lowered but failing the verifier | **0** |
+
+The zero is the number that matters: everything the lowerer produces is
+well-formed by the verifier's rules, so every one of the remaining 290 is an
+honest "not supported yet" rather than a silent bug. The refusals rank:
+nested `def` (58, a code object constant — the module body of any program with
+a function), `LOAD_ATTR`/`STORE_ATTR` (83), generators (40), exception tables
+(23), `BUILD_LIST` (23). Attributes and list literals are the cheapest next
+wins; block params are the one that unlocks a whole class.
+
+`PYIB_EMIT_IR=1` writes `<output>.ir` beside the `.ll`, which is how that table
+was produced. It is an environment variable rather than a flag because the CLI
+is still two positional arguments — see *Loose ends*.
+
 **Stage 2 — move analysis into passes.** Retire `analysis.rs`, `pruning.rs`, and
 `specialize.rs` incrementally as their logic moves into the tag lattice.
 

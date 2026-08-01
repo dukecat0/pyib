@@ -1,0 +1,390 @@
+//! The IR's data types.
+//!
+//! Deliberately free of `inkwell` and of `crate::compiler`: the point of the IR
+//! is that passes over it can be unit-tested on hand-built functions with no
+//! LLVM context in sight, which is the thing the emitter's architecture makes
+//! impossible. Nothing here may grow a dependency on either.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// An SSA value. Unique within a `Func`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct ValueId(pub u32);
+
+/// A basic block, indexing `Func::blocks`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct BlockId(pub u32);
+
+/// A named local slot, indexing `Func::locals`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct LocalId(pub u32);
+
+impl fmt::Display for ValueId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "%{}", self.0)
+    }
+}
+
+impl fmt::Display for BlockId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "bb{}", self.0)
+    }
+}
+
+/// A literal. `Int` and `Float` are separate here even though pyib has one
+/// runtime number type -- the distinction is the compiler's, and throwing it
+/// away at the IR boundary is what forced the specializer to recover it from
+/// the bytecode later.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Const {
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    TrueDiv,
+    FloorDiv,
+    Mod,
+}
+
+impl BinOp {
+    /// The Python spelling, which is also what `BINARY_OP`'s `argrepr` carries.
+    pub fn symbol(self) -> &'static str {
+        match self {
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Mul => "*",
+            BinOp::TrueDiv => "/",
+            BinOp::FloorDiv => "//",
+            BinOp::Mod => "%",
+        }
+    }
+
+    /// Parse `BINARY_OP`'s operator spelling, accepting the in-place forms --
+    /// `x += 1` compiles to `BINARY_OP` with `+=`, and pyib has no separate
+    /// in-place semantics to model.
+    pub fn from_symbol(symbol: &str) -> Option<Self> {
+        match symbol.trim().trim_end_matches('=') {
+            "+" => Some(BinOp::Add),
+            "-" => Some(BinOp::Sub),
+            "*" => Some(BinOp::Mul),
+            "/" => Some(BinOp::TrueDiv),
+            "//" => Some(BinOp::FloorDiv),
+            "%" => Some(BinOp::Mod),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl CmpOp {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            CmpOp::Eq => "==",
+            CmpOp::Ne => "!=",
+            CmpOp::Lt => "<",
+            CmpOp::Le => "<=",
+            CmpOp::Gt => ">",
+            CmpOp::Ge => ">=",
+        }
+    }
+
+    pub fn from_symbol(symbol: &str) -> Option<Self> {
+        match symbol.trim() {
+            "==" => Some(CmpOp::Eq),
+            "!=" => Some(CmpOp::Ne),
+            "<" => Some(CmpOp::Lt),
+            "<=" => Some(CmpOp::Le),
+            ">" => Some(CmpOp::Gt),
+            ">=" => Some(CmpOp::Ge),
+            _ => None,
+        }
+    }
+}
+
+/// One instruction. Every variant that produces a value names its `dst` first,
+/// so `defined_value` stays a single match arm per shape rather than per opcode.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Inst {
+    Const {
+        dst: ValueId,
+        value: Const,
+    },
+    Bin {
+        dst: ValueId,
+        op: BinOp,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    Un {
+        dst: ValueId,
+        op: UnOp,
+        val: ValueId,
+    },
+    Cmp {
+        dst: ValueId,
+        op: CmpOp,
+        lhs: ValueId,
+        rhs: ValueId,
+    },
+    /// Read a named local. DESIGN.md's sketch has no such instruction, because
+    /// it assumes locals arrive already in SSA form. Constructing that in the
+    /// lowerer means dominance frontiers; leaving locals as slots and letting
+    /// LLVM's mem2reg promote them is what the emitter already does, and it
+    /// gets the same machine code. The *operand stack* is gone either way,
+    /// which is the part that mattered.
+    LoadLocal {
+        dst: ValueId,
+        local: LocalId,
+    },
+    StoreLocal {
+        local: LocalId,
+        val: ValueId,
+    },
+    /// A call to another compiled unit, resolved before the IR exists.
+    CallStatic {
+        dst: ValueId,
+        func: String,
+        args: Vec<ValueId>,
+    },
+    /// `print(...)` and friends: a builtin the codegen knows how to emit.
+    CallBuiltin {
+        dst: ValueId,
+        builtin: Builtin,
+        args: Vec<ValueId>,
+    },
+}
+
+/// The builtins this slice of the lowerer resolves. Deliberately a closed set:
+/// an unknown name is a lowering refusal, not a guess.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Builtin {
+    Print,
+    Len,
+    Str,
+    Int,
+    Float,
+    Abs,
+}
+
+impl Builtin {
+    pub fn name(self) -> &'static str {
+        match self {
+            Builtin::Print => "print",
+            Builtin::Len => "len",
+            Builtin::Str => "str",
+            Builtin::Int => "int",
+            Builtin::Float => "float",
+            Builtin::Abs => "abs",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "print" => Some(Builtin::Print),
+            "len" => Some(Builtin::Len),
+            "str" => Some(Builtin::Str),
+            "int" => Some(Builtin::Int),
+            "float" => Some(Builtin::Float),
+            "abs" => Some(Builtin::Abs),
+            _ => None,
+        }
+    }
+}
+
+impl Inst {
+    /// The value this instruction defines, if any.
+    pub fn defined_value(&self) -> Option<ValueId> {
+        match self {
+            Inst::Const { dst, .. }
+            | Inst::Bin { dst, .. }
+            | Inst::Un { dst, .. }
+            | Inst::Cmp { dst, .. }
+            | Inst::LoadLocal { dst, .. }
+            | Inst::CallStatic { dst, .. }
+            | Inst::CallBuiltin { dst, .. } => Some(*dst),
+            Inst::StoreLocal { .. } => None,
+        }
+    }
+
+    /// Every value this instruction reads, in operand order.
+    pub fn used_values(&self) -> Vec<ValueId> {
+        match self {
+            Inst::Const { .. } | Inst::LoadLocal { .. } => Vec::new(),
+            Inst::Bin { lhs, rhs, .. } | Inst::Cmp { lhs, rhs, .. } => vec![*lhs, *rhs],
+            Inst::Un { val, .. } | Inst::StoreLocal { val, .. } => vec![*val],
+            Inst::CallStatic { args, .. } | Inst::CallBuiltin { args, .. } => args.clone(),
+        }
+    }
+}
+
+/// Where a block hands control on. Every block has exactly one, which is what
+/// makes the CFG explicit rather than implied by fallthrough.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Terminator {
+    Jump(BlockId),
+    Branch {
+        cond: ValueId,
+        then_block: BlockId,
+        else_block: BlockId,
+    },
+    Return(ValueId),
+    /// Only while a block is under construction. The verifier rejects it, so it
+    /// cannot reach a pass or codegen.
+    Unset,
+}
+
+impl Terminator {
+    pub fn successors(&self) -> Vec<BlockId> {
+        match self {
+            Terminator::Jump(target) => vec![*target],
+            Terminator::Branch {
+                then_block,
+                else_block,
+                ..
+            } => vec![*then_block, *else_block],
+            Terminator::Return(_) | Terminator::Unset => Vec::new(),
+        }
+    }
+
+    pub fn used_values(&self) -> Vec<ValueId> {
+        match self {
+            Terminator::Branch { cond, .. } => vec![*cond],
+            Terminator::Return(value) => vec![*value],
+            Terminator::Jump(_) | Terminator::Unset => Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug)]
+pub struct Block {
+    pub insts: Vec<Inst>,
+    pub term: Terminator,
+}
+
+impl Block {
+    pub fn new() -> Self {
+        Self {
+            insts: Vec::new(),
+            term: Terminator::Unset,
+        }
+    }
+}
+
+impl Default for Block {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One lowered code unit.
+///
+/// `locals` is ordered so `LocalId` is an index; the names are kept because
+/// codegen binds parameters by name and the printer is unreadable without them.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Func {
+    /// The qualname, matching `CodeUnit::name`, so codegen can find the LLVM
+    /// function the emitter already declared for this unit.
+    pub name: String,
+    /// Parameter locals, in declaration order. Always the first `param_count`
+    /// entries of `locals`.
+    pub param_count: usize,
+    pub locals: Vec<String>,
+    pub blocks: Vec<Block>,
+    /// Bytecode offset each block starts at, for the printer and for mapping a
+    /// jump target back to a block during lowering.
+    pub block_offsets: Vec<usize>,
+    next_value: u32,
+}
+
+impl Func {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            param_count: 0,
+            locals: Vec::new(),
+            blocks: Vec::new(),
+            block_offsets: Vec::new(),
+            next_value: 0,
+        }
+    }
+
+    pub fn new_value(&mut self) -> ValueId {
+        let id = ValueId(self.next_value);
+        self.next_value += 1;
+        id
+    }
+
+    pub fn value_count(&self) -> u32 {
+        self.next_value
+    }
+
+    pub fn new_block(&mut self, offset: usize) -> BlockId {
+        let id = BlockId(self.blocks.len() as u32);
+        self.blocks.push(Block::new());
+        self.block_offsets.push(offset);
+        id
+    }
+
+    pub fn block(&self, id: BlockId) -> &Block {
+        &self.blocks[id.0 as usize]
+    }
+
+    pub fn block_mut(&mut self, id: BlockId) -> &mut Block {
+        &mut self.blocks[id.0 as usize]
+    }
+
+    /// Intern a local by name, so repeated loads of `x` share one slot.
+    pub fn local(&mut self, name: &str) -> LocalId {
+        if let Some(index) = self.locals.iter().position(|existing| existing == name) {
+            return LocalId(index as u32);
+        }
+        self.locals.push(name.to_owned());
+        LocalId(self.locals.len() as u32 - 1)
+    }
+
+    pub fn local_name(&self, id: LocalId) -> &str {
+        &self.locals[id.0 as usize]
+    }
+
+    /// Predecessors per block, by index. Built on demand rather than stored,
+    /// because every edit would have to keep a stored copy honest.
+    pub fn predecessors(&self) -> BTreeMap<BlockId, Vec<BlockId>> {
+        let mut out: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
+        for (index, block) in self.blocks.iter().enumerate() {
+            for successor in block.term.successors() {
+                out.entry(successor).or_default().push(BlockId(index as u32));
+            }
+        }
+        out
+    }
+}
+
+/// Everything lowered from one script.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct Program {
+    pub funcs: Vec<Func>,
+}
