@@ -190,6 +190,9 @@ fn compile_units_inner(
         .collect();
     let mut classes = collect_classes(units);
     resolve_class_bases(&mut classes, &aliases);
+    // After the bases resolve, so a subclass's layout can inherit the
+    // attributes its base's `__init__` sets.
+    assign_attribute_slots(units, &mut classes);
     let uses_environ = units.iter().any(|unit| {
         unit.instructions.iter().any(|instr| {
             matches!(instr.opname.as_str(), "LOAD_ATTR" | "LOAD_METHOD")
@@ -714,6 +717,7 @@ fn compile_units_inner(
         uses_dict,
         uses_paths,
         classes,
+        attr_slot_tables: HashMap::new(),
         module_globals,
         aliases,
         module_refs,

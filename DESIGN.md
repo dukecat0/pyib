@@ -601,6 +601,39 @@ Still to move: `heap_strings.rs`'s remaining builders, and `split` / `join`,
 which were left behind because they build lists -- the tables having moved is
 what unblocks them.
 
+**Then attribute slots, which removed the largest of those scans rather than
+relocating it.** Collapsing `emit_dict_find_index` into one `pyib_dict_find`
+call made every `self.x` smaller, but it was still a scan: a `pyib_deep_equal`
+call per entry, each one a string compare, so an attribute read cost time
+proportional to how many attributes the instance had. There was nothing to
+search for. `STORE_ATTR` always carries a constant name and pyib models no
+`setattr`, so `assign_attribute_slots` can fix a slot per name at compile time;
+`pyib_object_init_attrs` writes the whole key column at construction, and an
+access indexes a constant. Resolution is a load from a per-name constant
+`[class count x i32]` table indexed by the receiver's class id, which folds away
+wherever the class is known, with -1 standing for the AttributeError case.
+
+| | `.text` before | after |
+|---|---|---|
+| `classes.py` | 21,996 | **16,795** |
+| `inheritance.py` | 26,316 | **20,299** |
+| `class_values.py` | 14,570 | **11,309** |
+
+An attribute-heavy benchmark (8 attributes, 2M accesses) went 184ms → **15ms**,
+against CPython's 313ms — so the gap widened from 1.7x to 21x. Peak RSS did not
+regress. Two consequences worth knowing:
+
+* A slot now exists from construction, so "has a slot" no longer means "has a
+  value". `TAG_UNSET` carries that distinction, and reading an attribute before
+  it is assigned traps on the tag rather than on a failed probe.
+* `pyib_dict_reserve` grew to `max(doubled, required)`, matching the list. Its
+  one-doubling assumption held only while dicts grew an entry at a time, which
+  laying out a whole class no longer does.
+
+The remaining `pyib_dict_find` callers are real dict lookups, where the key is
+genuinely dynamic. Those are still O(n) per access and want a hash column next
+to the key column — the same shape of win, one layer down.
+
 When porting a helper, match its allocation count — see the note under *The
 runtime moves out*.
 

@@ -7,10 +7,17 @@ use super::*;
 //   * `pyib_object_class` - i32*, the instance's class id
 //   * `pyib_object_attrs` - i32*, a dict id holding the instance's attributes
 //
-// Attributes reuse the dict machinery wholesale: keys are `TAG_STRING`, and dict
-// lookup already compares string keys by content, so `self.name = x` is a dict
-// store keyed by the interned "name". That is why any program defining a class
-// forces `uses_dict`.
+// Attributes use the dict tables for storage, but not for lookup. Slots are
+// fixed per class at compile time (`assign_attribute_slots`), the key column is
+// written in full at construction (`pyib_object_init_attrs`), and an access
+// indexes a constant slot found by `emit_attr_slot`. That is why any program
+// defining a class still forces `uses_dict`.
+//
+// It used to be a dict lookup in the full sense: `self.name` probed for the
+// interned "name" through `pyib_dict_find`, which compares every key with
+// `pyib_deep_equal`, so one attribute read cost a string compare per attribute
+// the instance had. Attribute names are static -- `STORE_ATTR` always carries a
+// constant and pyib models no `setattr` -- so there was nothing to search for.
 //
 // Classes themselves are compile-time only. `LOAD_BUILD_CLASS` is never
 // executed; `collect_classes` scans for it and reads the method table off the
@@ -97,7 +104,71 @@ pub(crate) fn allocate_object<'ctx>(
         .builder
         .build_store(attrs_slot, attrs_id)
         .map_err(builder_error)?;
+    emit_init_attr_slots(state, class_index, attrs_id)?;
     Ok(id)
+}
+
+/// Write the class's attribute layout into a freshly allocated instance's dict.
+///
+/// Every slot is keyed up front and left `TAG_UNSET`, which is what lets each
+/// later access index a constant instead of scanning. One runtime call rather
+/// than a store per slot: the sequence would otherwise be duplicated at every
+/// construction site, which is the effect that shrank `.text` when the container
+/// tables moved (see DESIGN.md, *Staging*).
+fn emit_init_attr_slots<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    class_index: u64,
+    attrs_id: IntValue<'ctx>,
+) -> Result<(), String> {
+    let names: Vec<String> = state
+        .classes
+        .values()
+        .find(|info| info.index == class_index)
+        .map(|info| info.attr_slots.clone())
+        .unwrap_or_default();
+    if names.is_empty() {
+        return Ok(());
+    }
+
+    // The name ids are constant, so the table is shared by every construction of
+    // this class rather than rebuilt per site.
+    let table_name = format!("pyib_attr_names_{class_index}");
+    let table = match state.module.get_global(&table_name) {
+        Some(existing) => existing.as_pointer_value(),
+        None => {
+            let ids: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    string_id(state, name).map(|id| state.i32_type.const_int(id as u64, false))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let global = state
+                .module
+                .add_global(state.i32_type.array_type(ids.len() as u32), None, &table_name);
+            global.set_linkage(Linkage::Internal);
+            global.set_constant(true);
+            global.set_initializer(&state.i32_type.const_array(&ids));
+            global.as_pointer_value()
+        }
+    };
+
+    let attrs_value = state
+        .builder
+        .build_unsigned_int_to_float(attrs_id, state.f64_type, "attrs_init_id")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_object_init_attrs"),
+            &[
+                attrs_value.into(),
+                table.into(),
+                state.i32_type.const_int(names.len() as u64, false).into(),
+            ],
+            "object_init_attrs",
+        )
+        .map_err(builder_error)?;
+    Ok(())
 }
 
 pub(crate) fn emit_object_i32_slot<'ctx>(
@@ -146,13 +217,117 @@ pub(crate) fn emit_object_class<'ctx>(
         .into_int_value())
 }
 
-/// A string constant as a `TAG_STRING` value, for use as an attribute key.
-pub(crate) fn emit_attr_key<'ctx>(
+/// The slot-per-class lookup table for `name`, built once and cached.
+///
+/// A constant `[class count x i32]` whose entry `c` is the slot holding `name`
+/// on an instance of the class with id `c`, or -1 when that class has no such
+/// attribute. Indexing it with the receiver's class id is the whole of attribute
+/// resolution: one load from a constant array, which LLVM folds outright
+/// wherever the class id is known.
+///
+/// The -1 entry is what replaces the failed dict probe. A class that never
+/// assigns the attribute is the case CPython answers with AttributeError.
+pub(crate) fn emit_attr_slot_table<'ctx>(
     state: &mut CompilerState<'ctx>,
     name: &str,
-) -> Result<RuntimeValue<'ctx>, String> {
-    let id = string_id(state, name)?;
-    runtime_string_value(state, id)
+) -> Result<PointerValue<'ctx>, String> {
+    if let Some(found) = state.attr_slot_tables.get(name) {
+        return Ok(*found);
+    }
+    let mut slots = vec![-1i32; state.classes.len()];
+    for info in state.classes.values() {
+        if let Some(slot) = info.attr_slot(name) {
+            slots[info.index as usize] = slot as i32;
+        }
+    }
+    let values: Vec<_> = slots
+        .iter()
+        // Sign-extended, so the -1 miss survives as -1 rather than becoming a
+        // huge positive index.
+        .map(|slot| state.i32_type.const_int(*slot as i64 as u64, true))
+        .collect();
+    let table_type = state.i32_type.array_type(values.len() as u32);
+    let global = state
+        .module
+        .add_global(table_type, None, &format!("pyib_attr_slots_{name}"));
+    global.set_linkage(Linkage::Internal);
+    global.set_constant(true);
+    global.set_initializer(&state.i32_type.const_array(&values));
+    let ptr = global.as_pointer_value();
+    state.attr_slot_tables.insert(name.to_owned(), ptr);
+    Ok(ptr)
+}
+
+/// The slot holding `name` on `object`, trapping when its class has none.
+///
+/// Leaves the builder in the block where the slot is known good, so callers can
+/// go straight on to indexing with it.
+pub(crate) fn emit_attr_slot<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    name: &str,
+    object: RuntimeValue<'ctx>,
+    label: &str,
+) -> Result<IntValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| format!("missing function while resolving attribute '{name}'"))?;
+    let table = emit_attr_slot_table(state, name)?;
+    let class_id = emit_object_class(state, unit, object)?;
+    let slot_ptr = unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(
+                state.i32_type,
+                table,
+                &[class_id],
+                &format!("{label}_slot_ptr"),
+            )
+            .map_err(builder_error)?
+    };
+    let slot = state
+        .builder
+        .build_load(state.i32_type, slot_ptr, &format!("{label}_slot"))
+        .map_err(builder_error)?
+        .into_int_value();
+
+    let has_slot = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SGE,
+            slot,
+            state.i32_type.const_zero(),
+            &format!("{label}_has_slot"),
+        )
+        .map_err(builder_error)?;
+    let ok_bb = state
+        .context
+        .append_basic_block(function, &format!("{label}_slot_ok"));
+    let miss_bb = state
+        .context
+        .append_basic_block(function, &format!("{label}_slot_miss"));
+    state
+        .builder
+        .build_conditional_branch(has_slot, ok_bb, miss_bb)
+        .map_err(builder_error)?;
+
+    // CPython raises AttributeError; there is no exception to raise from here,
+    // so exit non-zero -- the same answer the dict miss gave.
+    state.builder.position_at_end(miss_bb);
+    state
+        .builder
+        .build_call(
+            state.exit_fn,
+            &[state.i32_type.const_int(1, false).into()],
+            &format!("{label}_slot_miss_exit"),
+        )
+        .map_err(builder_error)?;
+    state.builder.build_unreachable().map_err(builder_error)?;
+
+    state.builder.position_at_end(ok_bb);
+    Ok(slot)
 }
 
 /// `Cls(args...)`: allocate the instance, then run `__init__` if the class has
@@ -569,27 +744,39 @@ pub(crate) fn emit_object_load_attr<'ctx>(
 
     state.builder.position_at_end(object_bb);
     let attrs = emit_object_attrs(state, unit, object)?;
-    let key = emit_attr_key(state, name)?;
-
-    // A miss must not fall through to `emit_dict_load_key`, which indexes with
-    // whatever `emit_dict_find_index` returned and would read past the end of
-    // the attribute arrays. CPython raises AttributeError; there is no
-    // exception to raise from here, so exit non-zero.
     let dict_id = float_to_i32(state, attrs.value, "attr_dict_id")?;
-    let len = emit_dict_length(state, unit, attrs)?;
-    let index = emit_dict_find_index(state, unit, dict_id, key)?;
-    // `emit_dict_find_index` signals a miss with `u32::MAX`. The comparison must
-    // be *unsigned*: as a signed i32 that sentinel is -1, which compares less
-    // than the length and would index one slot before the array.
-    let found = state
+    // The slot is fixed by the class, so this is a load at a known index rather
+    // than the `pyib_dict_find` scan it used to be -- which compared every key
+    // through `pyib_deep_equal`, making one attribute read cost a string compare
+    // per attribute the instance had. `emit_attr_slot` traps when the receiver's
+    // class has no such attribute.
+    let index = emit_attr_slot(state, unit, name, object, "attr")?;
+    let value_ptr = emit_dict_value_ptr(state, unit, dict_id, index)?;
+    let tag_ptr = emit_dict_value_tag_ptr(state, unit, dict_id, index)?;
+    let tag = state
         .builder
-        .build_int_compare(inkwell::IntPredicate::ULT, index, len, "attr_found")
+        .build_load(state.i32_type, tag_ptr, "attr_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+
+    // Having a slot is not having a value: every slot exists from construction,
+    // so an attribute read before `__init__` assigns it lands here still tagged
+    // `TAG_UNSET`. That is the other half of the miss the dict probe used to
+    // report by failing to find the key at all.
+    let is_set = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            tag,
+            tag_const(state, TAG_UNSET),
+            "attr_is_set",
+        )
         .map_err(builder_error)?;
     let found_bb = state.context.append_basic_block(function, "attr_found");
     let missing_bb = state.context.append_basic_block(function, "attr_missing");
     state
         .builder
-        .build_conditional_branch(found, found_bb, missing_bb)
+        .build_conditional_branch(is_set, found_bb, missing_bb)
         .map_err(builder_error)?;
 
     state.builder.position_at_end(missing_bb);
@@ -604,19 +791,13 @@ pub(crate) fn emit_object_load_attr<'ctx>(
     state.builder.build_unreachable().map_err(builder_error)?;
 
     state.builder.position_at_end(found_bb);
-    let value_ptr = emit_dict_value_ptr(state, unit, dict_id, index)?;
-    let tag_ptr = emit_dict_value_tag_ptr(state, unit, dict_id, index)?;
     Ok(RuntimeValue {
         value: state
             .builder
             .build_load(state.f64_type, value_ptr, "attr_value")
             .map_err(builder_error)?
             .into_float_value(),
-        tag: state
-            .builder
-            .build_load(state.i32_type, tag_ptr, "attr_tag")
-            .map_err(builder_error)?
-            .into_int_value(),
+        tag,
     })
 }
 
@@ -762,9 +943,23 @@ pub(crate) fn emit_store_attr<'ctx>(
             ));
         }
     }
+    // The slot already exists -- `pyib_object_init_attrs` wrote the whole key
+    // column at construction -- so this is a store at a known index, with none
+    // of the probe-then-append `emit_dict_store_key` does.
     let attrs = emit_object_attrs(state, unit, object.runtime)?;
-    let key = emit_attr_key(state, &name)?;
-    emit_dict_store_key(state, unit, attrs, key, value)
+    let dict_id = float_to_i32(state, attrs.value, "attr_store_dict_id")?;
+    let index = emit_attr_slot(state, unit, &name, object.runtime, "attr_store")?;
+    let value_ptr = emit_dict_value_ptr(state, unit, dict_id, index)?;
+    let tag_ptr = emit_dict_value_tag_ptr(state, unit, dict_id, index)?;
+    state
+        .builder
+        .build_store(value_ptr, value.value)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(tag_ptr, value.tag)
+        .map_err(builder_error)?;
+    Ok(())
 }
 
 /// `obj.m(args...)`. The receiver's class is only known at runtime, so this

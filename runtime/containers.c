@@ -227,20 +227,55 @@ int32_t pyib_dict_new(void) {
     return id;
 }
 
-/* Plain doubling, because a dict only ever grows one entry at a time -- there is
- * no dict equivalent of slice assignment landing past the end. */
+/* Whichever of "twice as big" and "exactly big enough" is larger, matching the
+ * list above. Doubling alone was enough while a dict only ever grew one entry at
+ * a time; `pyib_object_init_attrs` writes a whole attribute layout at once, and
+ * a class with more attributes than the initial capacity would land past a
+ * single doubling. */
 void pyib_dict_reserve(double id_value, int32_t index) {
     int32_t id = pyib_dict_index(id_value);
     int32_t capacity = pyib_dict_capacities[id];
     if ((uint32_t)index < (uint32_t)capacity) {
         return;
     }
-    int32_t next = capacity * 2;
+    int32_t doubled = capacity * 2;
+    int32_t required = index + 1;
+    int32_t next = doubled >= required ? doubled : required;
     pyib_dict_key_values[id] = realloc(pyib_dict_key_values[id], (size_t)next * sizeof(double));
     pyib_dict_key_tags[id] = realloc(pyib_dict_key_tags[id], (size_t)next * sizeof(int32_t));
     pyib_dict_values[id] = realloc(pyib_dict_values[id], (size_t)next * sizeof(double));
     pyib_dict_value_tags[id] = realloc(pyib_dict_value_tags[id], (size_t)next * sizeof(int32_t));
     pyib_dict_capacities[id] = next;
+}
+
+/* Lay out an instance's attributes.
+ *
+ * Attribute names are static -- `STORE_ATTR` always carries a constant name and
+ * pyib has no `setattr` -- so `assign_attribute_slots` can fix a slot per name
+ * at compile time. Writing the whole key column here, once per construction, is
+ * what lets every later `obj.x` be a load at a constant index instead of a
+ * `pyib_dict_find` scan comparing string keys with `pyib_deep_equal`.
+ *
+ * Values are left PYIB_TAG_UNSET rather than zero: a slot now exists from
+ * construction, so "has a slot" no longer means "has a value", and reading one
+ * before `__init__` assigns it has to stay the trap it was when it was a failed
+ * probe. */
+void pyib_object_init_attrs(double id_value, const int32_t *name_ids, int32_t count) {
+    if (count <= 0) {
+        return;
+    }
+    int32_t id = pyib_dict_index(id_value);
+    /* Before the buffers are read: this can realloc them. */
+    pyib_dict_reserve(id_value, count - 1);
+    double *keys = pyib_dict_key_values[id];
+    int32_t *key_tags = pyib_dict_key_tags[id];
+    int32_t *value_tags = pyib_dict_value_tags[id];
+    for (int32_t i = 0; i < count; i++) {
+        keys[i] = (double)name_ids[i];
+        key_tags[i] = PYIB_TAG_STRING;
+        value_tags[i] = PYIB_TAG_UNSET;
+    }
+    pyib_dict_lengths[id] = count;
 }
 
 /* Index of `key` in the dict, or -1.

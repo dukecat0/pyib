@@ -1051,6 +1051,9 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                     properties: HashMap::new(),
                     bases,
                     unsupported: HashSet::new(),
+                    // Filled by `assign_attribute_slots`, once bases are
+                    // resolved and the MRO can be walked.
+                    attr_slots: Vec::new(),
                 },
             );
         }
@@ -1176,6 +1179,104 @@ pub(crate) fn resolve_class_bases(
     };
     for info in classes.values_mut() {
         info.bases = info.bases.iter().map(&resolve).collect();
+    }
+}
+
+/// Class names from `class` up through its bases, over a bare class map.
+///
+/// `CompilerState::mro` is the same walk, but this runs before there is a
+/// `CompilerState` to ask -- layouts have to be fixed before the emitter starts.
+fn mro_over(classes: &HashMap<String, ClassInfo>, class: &str) -> Vec<String> {
+    let mut order = Vec::new();
+    let mut pending = vec![class.to_owned()];
+    while let Some(name) = pending.pop() {
+        if order.contains(&name) {
+            continue;
+        }
+        let Some(info) = classes.get(&name) else {
+            continue;
+        };
+        order.push(name);
+        for base in info.bases.iter().rev() {
+            pending.push(base.clone());
+        }
+    }
+    order
+}
+
+/// Give every class a fixed slot layout for its instance attributes.
+///
+/// The set of attributes an instance can hold is knowable here: `STORE_ATTR`
+/// always carries a constant name, and pyib models no `setattr`. Fixing a slot
+/// per name is what lets `emit_object_load_attr` index the attribute dict at a
+/// constant rather than call `pyib_dict_find`, which scanned every entry through
+/// `pyib_deep_equal` -- so an attribute read cost a string compare per attribute
+/// the instance had.
+///
+/// A `STORE_ATTR` inside `C.method` is attributed to `C`. One anywhere else --
+/// module level, a plain function taking an instance -- names a receiver whose
+/// class is not known without tracking values across calls, so it is added to
+/// every class. Over-wide is safe (a spare slot costs one unused entry); missing
+/// a name would be a store with nowhere to go.
+///
+/// The union runs over the MRO, because a subclass instance carries whatever the
+/// base's `__init__` sets on it.
+pub(crate) fn assign_attribute_slots(
+    units: &[CodeUnit],
+    classes: &mut HashMap<String, ClassInfo>,
+) {
+    if classes.is_empty() {
+        return;
+    }
+    let class_names: Vec<String> = classes.keys().cloned().collect();
+    let mut own: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut floating: BTreeSet<String> = BTreeSet::new();
+
+    for unit in units {
+        // The longest matching prefix wins, so a method of a nested class is
+        // not claimed by the class enclosing it.
+        let owner = class_names
+            .iter()
+            .filter(|name| unit.name.starts_with(&format!("{name}.")))
+            .max_by_key(|name| name.len())
+            .cloned();
+        for instruction in &unit.instructions {
+            if instruction.opname != "STORE_ATTR" {
+                continue;
+            }
+            let Some(name) = extract_name(instruction) else {
+                continue;
+            };
+            match &owner {
+                Some(class) => {
+                    own.entry(class.clone()).or_default().insert(name);
+                }
+                None => {
+                    floating.insert(name);
+                }
+            }
+        }
+    }
+
+    // Collected before any mutation, since the MRO walk reads the same map.
+    // `BTreeSet` is what makes the slot order sorted and so stable across runs.
+    let layouts: Vec<(String, Vec<String>)> = class_names
+        .iter()
+        .map(|class| {
+            let mut names = floating.clone();
+            for ancestor in mro_over(classes, class) {
+                if let Some(found) = own.get(&ancestor) {
+                    names.extend(found.iter().cloned());
+                }
+            }
+            (class.clone(), names.into_iter().collect())
+        })
+        .collect();
+
+    for (class, slots) in layouts {
+        if let Some(info) = classes.get_mut(&class) {
+            info.attr_slots = slots;
+        }
     }
 }
 

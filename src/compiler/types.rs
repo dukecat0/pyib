@@ -45,6 +45,16 @@ pub(crate) const TAG_GENERATOR: u64 = 15;
 /// (`add_argument`, `parse_args`) dispatch to the argparse emitters rather
 /// than falling through to a generic error.
 pub(crate) const TAG_ARGPARSER: u64 = 16;
+/// An attribute slot that has not been assigned yet.
+///
+/// Instance attributes get their slots laid out at compile time, so the key
+/// column of an instance's attribute dict is written in full at construction
+/// (`pyib_object_init_attrs`) before any `__init__` runs. That means a slot
+/// existing no longer implies the attribute has a value, which is what this tag
+/// records: reading a slot still carrying it is the miss that used to be a
+/// failed dict probe. It never reaches the printer or `pyib_deep_equal`, because
+/// the read traps first.
+pub(crate) const TAG_UNSET: u64 = 17;
 /// A compile-time description of one argument registered via
 /// `parser.add_argument(...)`. The name is interned; the flag byte is `b'f'`
 /// for flags (names starting with `-`) and `b'p'` for positional arguments.
@@ -140,6 +150,16 @@ pub(crate) struct ClassInfo {
     /// Accessing one must be a compile error -- treating it as an instance
     /// attribute would miss the attribute dict and read garbage.
     pub(crate) unsupported: HashSet<String>,
+    /// This class's instance attributes, in slot order. Sorted, so the layout is
+    /// stable across runs. See `assign_attribute_slots`.
+    pub(crate) attr_slots: Vec<String>,
+}
+
+impl ClassInfo {
+    /// Which slot holds `name` on an instance of this class, if it has one.
+    pub(crate) fn attr_slot(&self, name: &str) -> Option<usize> {
+        self.attr_slots.iter().position(|slot| slot == name)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -311,6 +331,11 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) uses_paths: bool,
     /// Classes by name, with their runtime ids and method tables.
     pub(crate) classes: HashMap<String, ClassInfo>,
+    /// Attribute name -> its slot-per-class lookup table, built on first use by
+    /// `emit_attr_slot_table`. One constant `[class count x i32]` global per
+    /// attribute name, so an access indexes it with the receiver's class id
+    /// rather than probing the attribute dict.
+    pub(crate) attr_slot_tables: HashMap<String, PointerValue<'ctx>>,
     /// Module-level variables, as `(value, tag)` global pointers. Shared by the
     /// module body and every function that reads them.
     pub(crate) module_globals: HashMap<String, (PointerValue<'ctx>, PointerValue<'ctx>)>,
@@ -701,6 +726,7 @@ mod tests {
             ("FILE", super::TAG_FILE),
             ("GENERATOR", super::TAG_GENERATOR),
             ("ARGPARSER", super::TAG_ARGPARSER),
+            ("UNSET", super::TAG_UNSET),
         ];
 
         for (name, value) in expected {

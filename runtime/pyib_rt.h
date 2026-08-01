@@ -196,6 +196,7 @@ double pyib_str_join(double separator, double items);
 #define PYIB_TAG_FILE 14
 #define PYIB_TAG_GENERATOR 15
 #define PYIB_TAG_ARGPARSER 16
+#define PYIB_TAG_UNSET 17
 
 /* ----------------------------------------------------------- id tables */
 
@@ -249,6 +250,11 @@ void pyib_dict_reserve(double id, int32_t index);
 
 /* Append one tagged value, growing the buffers if needed. */
 void pyib_list_append(double id, double value, int32_t tag);
+
+/* Lay out an instance's attribute dict: write `count` keys from `name_ids` and
+ * leave every value PYIB_TAG_UNSET. Called once per construction, which is what
+ * lets each later access index a compile-time slot instead of scanning. */
+void pyib_object_init_attrs(double id, const int32_t *name_ids, int32_t count);
 
 /* Scans, both by `pyib_deep_equal`, which is what makes them agree with `==`.
  * `count` backs `xs.count(x)` and `x in xs`; `find` backs `xs.index(x)` and
