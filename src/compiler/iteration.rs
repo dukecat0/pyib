@@ -153,68 +153,43 @@ pub(crate) fn emit_get_iter<'ctx>(
         // range whose tag wasn't known at compile time (a range not recognised
         // by the specializer still stores its stop bound directly, as
         // `is_known_range` does above).
-        // Each length read is only emitted when the corresponding table
-        // exists (`uses_list`/`uses_dict`), so a program that never builds
-        // the other kind never touches its dummy globals. The string table
-        // always exists, but its read is a branch rather than a select --
-        // see `emit_string_iter_end`.
+        //
+        // Each arm is a branch, not a select -- see `emit_tagged_iter_end`.
         let mut end = iterable.runtime.value;
         if state.uses_list {
-            let list_len = emit_list_length(state, unit, iterable.runtime)?;
-            let list_len_f64 = state
-                .builder
-                .build_unsigned_int_to_float(list_len, state.f64_type, "list_iter_len_f64")
-                .map_err(builder_error)?;
-            let is_list = state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::EQ,
-                    iterable.runtime.tag,
-                    tag_const(state, TAG_LIST),
-                    "iterable_is_list",
-                )
-                .map_err(builder_error)?;
-            let is_tuple = state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::EQ,
-                    iterable.runtime.tag,
-                    tag_const(state, TAG_TUPLE),
-                    "iterable_is_tuple",
-                )
-                .map_err(builder_error)?;
-            let is_sequence = state
-                .builder
-                .build_or(is_list, is_tuple, "iterable_is_sequence")
-                .map_err(builder_error)?;
-            end = state
-                .builder
-                .build_select(is_sequence, list_len_f64, end, "iter_end_value_seq")
-                .map_err(builder_error)?
-                .into_float_value();
+            end = emit_tagged_iter_end(
+                state,
+                unit,
+                iterable.runtime,
+                end,
+                &[TAG_LIST, TAG_TUPLE],
+                "seq",
+                |state, unit| emit_list_length(state, unit, iterable.runtime),
+            )?;
         }
         if state.uses_dict {
-            let dict_len = emit_dict_length(state, unit, iterable.runtime)?;
-            let dict_len_f64 = state
-                .builder
-                .build_unsigned_int_to_float(dict_len, state.f64_type, "dict_iter_len_f64")
-                .map_err(builder_error)?;
-            let is_dict = state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::EQ,
-                    iterable.runtime.tag,
-                    tag_const(state, TAG_DICT),
-                    "iterable_is_dict",
-                )
-                .map_err(builder_error)?;
-            end = state
-                .builder
-                .build_select(is_dict, dict_len_f64, end, "iter_end_value_dict")
-                .map_err(builder_error)?
-                .into_float_value();
+            end = emit_tagged_iter_end(
+                state,
+                unit,
+                iterable.runtime,
+                end,
+                &[TAG_DICT],
+                "dict",
+                |state, unit| emit_dict_length(state, unit, iterable.runtime),
+            )?;
         }
-        end = emit_string_iter_end(state, iterable.runtime, end)?;
+        end = emit_tagged_iter_end(
+            state,
+            unit,
+            iterable.runtime,
+            end,
+            &[TAG_STRING],
+            "str",
+            |state, _| {
+                let id = float_to_i32(state, iterable.runtime.value, "string_iter_id")?;
+                emit_string_len(state, id)
+            },
+        )?;
         (
             state.f64_type.const_float(0.0),
             end,
@@ -260,18 +235,37 @@ pub(crate) fn emit_get_iter<'ctx>(
     )
 }
 
-/// Replace `end` with the iterable's character count when it turns out to be a
-/// string at runtime.
+/// Replace `end` with a length read out of one table, on a branch guarded by
+/// the iterable carrying one of `tags`.
 ///
-/// Unlike the list and dict lengths this is a *branch* rather than a select:
-/// the string table is indexed by the payload, and an unconditional load would
-/// read far outside it for an iterable that is not a string -- a range carries
-/// its stop bound there, so `for i in range(1000000)` would index the table a
-/// million entries in.
-fn emit_string_iter_end<'ctx>(
+/// A *branch*, never a select, and that is the whole point of this function.
+/// Every one of these lengths is read by indexing a table with the iterable's
+/// payload, and the payload is only an index into that table when the tag says
+/// so. A select computes both sides, so the read happens whatever the tag is,
+/// and there are two ways that faults:
+///
+///   * the payload is not an id at all. A range carries its stop bound there,
+///     so `for i in range(1000000)` indexes the table a million entries in.
+///   * the table was never allocated. `uses_dict` means the program *could*
+///     build a dict, not that it did -- an instance stores its attributes in
+///     one, so defining a class sets the flag, and a class that is never
+///     instantiated leaves the table a null pointer. Iterating a plain list in
+///     such a program then loaded the dict length from null and segfaulted.
+///
+/// Both read a value the program immediately discards, which is what made the
+/// select look free. The string arm was already a branch for the first reason;
+/// the second is why the list and dict arms are now branches too.
+fn emit_tagged_iter_end<'ctx>(
     state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
     iterable: RuntimeValue<'ctx>,
     end: FloatValue<'ctx>,
+    tags: &[u64],
+    label: &str,
+    length: impl FnOnce(
+        &mut CompilerState<'ctx>,
+        &UnitState<'ctx>,
+    ) -> Result<IntValue<'ctx>, String>,
 ) -> Result<FloatValue<'ctx>, String> {
     let function = state
         .builder
@@ -280,36 +274,52 @@ fn emit_string_iter_end<'ctx>(
         .ok_or_else(|| "missing function while sizing an iterator".to_owned())?;
     let end_ptr = state
         .builder
-        .build_alloca(state.f64_type, "iter_end_value_str")
+        .build_alloca(state.f64_type, &format!("iter_end_value_{label}"))
         .map_err(builder_error)?;
     state
         .builder
         .build_store(end_ptr, end)
         .map_err(builder_error)?;
-    let is_string = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            iterable.tag,
-            tag_const(state, TAG_STRING),
-            "iterable_is_string",
-        )
-        .map_err(builder_error)?;
-    let string_bb = state.context.append_basic_block(function, "iter_end_string");
+
+    // A tuple is read out of the list tables, so one arm can answer to several
+    // tags; the guard is then "any of them".
+    let mut matches = None;
+    for tag in tags {
+        let is_tag = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                iterable.tag,
+                tag_const(state, *tag),
+                &format!("iterable_is_{tag}"),
+            )
+            .map_err(builder_error)?;
+        matches = Some(match matches {
+            None => is_tag,
+            Some(previous) => state
+                .builder
+                .build_or(previous, is_tag, &format!("iterable_is_{label}"))
+                .map_err(builder_error)?,
+        });
+    }
+    let matches = matches.ok_or_else(|| "an iterator arm guards on no tag".to_owned())?;
+
+    let read_bb = state
+        .context
+        .append_basic_block(function, &format!("iter_end_{label}"));
     let after_bb = state
         .context
-        .append_basic_block(function, "iter_end_after_string");
+        .append_basic_block(function, &format!("iter_end_after_{label}"));
     state
         .builder
-        .build_conditional_branch(is_string, string_bb, after_bb)
+        .build_conditional_branch(matches, read_bb, after_bb)
         .map_err(builder_error)?;
 
-    state.builder.position_at_end(string_bb);
-    let id = float_to_i32(state, iterable.value, "string_iter_id")?;
-    let length = emit_string_len(state, id)?;
+    state.builder.position_at_end(read_bb);
+    let length = length(state, unit)?;
     let length_f64 = state
         .builder
-        .build_unsigned_int_to_float(length, state.f64_type, "string_iter_len_f64")
+        .build_unsigned_int_to_float(length, state.f64_type, &format!("{label}_iter_len_f64"))
         .map_err(builder_error)?;
     state
         .builder
@@ -323,7 +333,7 @@ fn emit_string_iter_end<'ctx>(
     state.builder.position_at_end(after_bb);
     Ok(state
         .builder
-        .build_load(state.f64_type, end_ptr, "iter_end_value_str_load")
+        .build_load(state.f64_type, end_ptr, &format!("iter_end_value_{label}_load"))
         .map_err(builder_error)?
         .into_float_value())
 }
