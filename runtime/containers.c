@@ -28,6 +28,9 @@
 #define PYIB_INITIAL_DICT_TABLE_CAPACITY 256
 #define PYIB_INITIAL_LIST_CAPACITY 8
 #define PYIB_INITIAL_DICT_CAPACITY 8
+/* A power of two, and twice the initial entry capacity so a dict that fills to
+ * capacity has not yet passed the half-full mark. */
+#define PYIB_INITIAL_DICT_SLOTS 16
 
 double **pyib_list_value_ptrs = NULL;
 int32_t **pyib_list_tag_ptrs = NULL;
@@ -44,6 +47,33 @@ int32_t *pyib_dict_lengths = NULL;
 int32_t *pyib_dict_capacities = NULL;
 int32_t pyib_next_dict_id = 0;
 int32_t pyib_dict_table_capacity = 0;
+
+/* The lookup side of a dict, and the reason `d[k]` is not a scan.
+ *
+ * `key_hashes` runs parallel to the key columns above -- one `pyib_hash_value`
+ * per entry, computed once when the entry is stored. `index_slots` is an
+ * open-addressed table of *entry indices* (-1 for empty) sized to a power of two
+ * with `index_masks` holding size-1.
+ *
+ * Splitting it this way is what keeps insertion order intact: the entry columns
+ * stay exactly as they were, appended to and never reordered, so `.keys()`,
+ * `.items()`, iteration, printing and `pyib_deep_equal` are untouched and still
+ * walk 0..length. Only `pyib_dict_find` knows the probe table exists.
+ *
+ * These are internal to this file -- unlike the entry columns, the generated
+ * module never names them.
+ *
+ * Two invariants hold them together:
+ *   * every dict with a non-zero length has a probe table, because
+ *     `pyib_dict_store` and `pyib_object_init_attrs` are the only ways an entry
+ *     appears and both maintain it;
+ *   * the table is at most half full, which is what makes the probe loop
+ *     terminate -- there is always an empty slot to stop at.
+ * There is no deletion anywhere in pyib, so no tombstones and no rehash on
+ * removal. */
+static int32_t **pyib_dict_key_hashes = NULL;
+static int32_t **pyib_dict_index_slots = NULL;
+static int32_t *pyib_dict_index_masks = NULL;
 
 /* ------------------------------------------------------------ id tables */
 
@@ -215,6 +245,9 @@ int32_t pyib_dict_new(void) {
         pyib_dict_value_tags = realloc(pyib_dict_value_tags, (size_t)capacity * sizeof(int32_t *));
         pyib_dict_lengths = realloc(pyib_dict_lengths, (size_t)capacity * sizeof(int32_t));
         pyib_dict_capacities = realloc(pyib_dict_capacities, (size_t)capacity * sizeof(int32_t));
+        pyib_dict_key_hashes = realloc(pyib_dict_key_hashes, (size_t)capacity * sizeof(int32_t *));
+        pyib_dict_index_slots = realloc(pyib_dict_index_slots, (size_t)capacity * sizeof(int32_t *));
+        pyib_dict_index_masks = realloc(pyib_dict_index_masks, (size_t)capacity * sizeof(int32_t));
         pyib_dict_table_capacity = capacity;
     }
 
@@ -224,7 +257,94 @@ int32_t pyib_dict_new(void) {
     pyib_dict_key_tags[id] = malloc(PYIB_INITIAL_DICT_CAPACITY * sizeof(int32_t));
     pyib_dict_values[id] = malloc(PYIB_INITIAL_DICT_CAPACITY * sizeof(double));
     pyib_dict_value_tags[id] = malloc(PYIB_INITIAL_DICT_CAPACITY * sizeof(int32_t));
+    pyib_dict_key_hashes[id] = malloc(PYIB_INITIAL_DICT_CAPACITY * sizeof(int32_t));
+
+    /* Allocated here rather than lazily, so "length > 0 implies a probe table"
+     * holds from the moment the id exists and no caller has to check. */
+    int32_t *slots = malloc(PYIB_INITIAL_DICT_SLOTS * sizeof(int32_t));
+    for (int32_t i = 0; i < PYIB_INITIAL_DICT_SLOTS; i++) {
+        slots[i] = -1;
+    }
+    pyib_dict_index_slots[id] = slots;
+    pyib_dict_index_masks[id] = PYIB_INITIAL_DICT_SLOTS - 1;
     return id;
+}
+
+/* Resize the probe table to hold `entries` at half capacity and refill it.
+ *
+ * A rebuild is a straight reinsertion because there is no deletion: no
+ * tombstones to carry over, and the entry indices themselves never move. */
+static void dict_rebuild_index(int32_t id, int32_t entries) {
+    int32_t slot_count = PYIB_INITIAL_DICT_SLOTS;
+    while (slot_count < entries * 2) {
+        slot_count *= 2;
+    }
+    int32_t *slots =
+        realloc(pyib_dict_index_slots[id], (size_t)slot_count * sizeof(int32_t));
+    for (int32_t i = 0; i < slot_count; i++) {
+        slots[i] = -1;
+    }
+
+    uint32_t mask = (uint32_t)slot_count - 1;
+    const int32_t *hashes = pyib_dict_key_hashes[id];
+    int32_t length = pyib_dict_lengths[id];
+    for (int32_t entry = 0; entry < length; entry++) {
+        uint32_t probe = (uint32_t)hashes[entry] & mask;
+        while (slots[probe] >= 0) {
+            probe = (probe + 1) & mask;
+        }
+        slots[probe] = entry;
+    }
+
+    pyib_dict_index_slots[id] = slots;
+    pyib_dict_index_masks[id] = (int32_t)mask;
+}
+
+/* Record `entry` in the probe table, growing it first if this entry would take
+ * it past half full. */
+static void dict_index_insert(int32_t id, int32_t entry, uint32_t hash) {
+    int32_t slot_count = pyib_dict_index_masks[id] + 1;
+    if ((entry + 1) * 2 > slot_count) {
+        dict_rebuild_index(id, entry + 1);
+        return;
+    }
+    int32_t *slots = pyib_dict_index_slots[id];
+    uint32_t mask = (uint32_t)pyib_dict_index_masks[id];
+    uint32_t probe = hash & mask;
+    while (slots[probe] >= 0) {
+        probe = (probe + 1) & mask;
+    }
+    slots[probe] = entry;
+}
+
+/* `pyib_dict_find` once the hash is already in hand, so storing does not hash
+ * the key a second time -- which for a tuple key means walking it twice. */
+static int32_t dict_find_hashed(int32_t id, double key, int32_t key_tag, uint32_t hash) {
+    int32_t length = pyib_dict_lengths[id];
+    if (length <= 0) {
+        return -1;
+    }
+    const int32_t *slots = pyib_dict_index_slots[id];
+    const int32_t *hashes = pyib_dict_key_hashes[id];
+    const double *keys = pyib_dict_key_values[id];
+    const int32_t *key_tags = pyib_dict_key_tags[id];
+    uint32_t mask = (uint32_t)pyib_dict_index_masks[id];
+
+    uint32_t probe = hash & mask;
+    for (;;) {
+        int32_t entry = slots[probe];
+        if (entry < 0) {
+            return -1;
+        }
+        /* The stored hash settles almost every mismatch without touching the
+         * key at all, which is what makes the rare `pyib_deep_equal` call
+         * affordable -- on two strings that is a length check plus a memcmp. */
+        if ((uint32_t)hashes[entry] == hash
+            && pyib_deep_equal(keys[entry], key_tags[entry], key, key_tag)) {
+            return entry;
+        }
+        probe = (probe + 1) & mask;
+    }
 }
 
 /* Whichever of "twice as big" and "exactly big enough" is larger, matching the
@@ -245,6 +365,7 @@ void pyib_dict_reserve(double id_value, int32_t index) {
     pyib_dict_key_tags[id] = realloc(pyib_dict_key_tags[id], (size_t)next * sizeof(int32_t));
     pyib_dict_values[id] = realloc(pyib_dict_values[id], (size_t)next * sizeof(double));
     pyib_dict_value_tags[id] = realloc(pyib_dict_value_tags[id], (size_t)next * sizeof(int32_t));
+    pyib_dict_key_hashes[id] = realloc(pyib_dict_key_hashes[id], (size_t)next * sizeof(int32_t));
     pyib_dict_capacities[id] = next;
 }
 
@@ -270,12 +391,19 @@ void pyib_object_init_attrs(double id_value, const int32_t *name_ids, int32_t co
     double *keys = pyib_dict_key_values[id];
     int32_t *key_tags = pyib_dict_key_tags[id];
     int32_t *value_tags = pyib_dict_value_tags[id];
+    int32_t *hashes = pyib_dict_key_hashes[id];
     for (int32_t i = 0; i < count; i++) {
-        keys[i] = (double)name_ids[i];
+        double key = (double)name_ids[i];
+        keys[i] = key;
         key_tags[i] = PYIB_TAG_STRING;
+        hashes[i] = pyib_hash_value(key, PYIB_TAG_STRING);
         value_tags[i] = PYIB_TAG_UNSET;
     }
     pyib_dict_lengths[id] = count;
+    /* Attributes are reached by slot, so nothing probes this table -- but the
+     * "length > 0 implies a probe table" invariant is what lets `pyib_dict_find`
+     * skip checking, so it is maintained here too rather than excepted. */
+    dict_rebuild_index(id, count);
 }
 
 /* Index of `key` in the dict, or -1.
@@ -284,20 +412,49 @@ void pyib_object_init_attrs(double id_value, const int32_t *name_ids, int32_t co
  * there -- the same 32 bits either way, so the comparison at the call site is
  * unchanged.
  *
- * First match wins. Keys are unique, so that only matters for the moment inside
- * `pyib_dict_store` when a key is being replaced. Probing through
- * `pyib_deep_equal` is what makes a tuple key match by content. */
+ * This was a scan of every entry through `pyib_deep_equal`, so `d[k]` cost time
+ * proportional to the size of the dict. It is a probe of the index table now;
+ * matching still finishes in `pyib_deep_equal`, which is what makes a tuple key
+ * match by content, but only for entries whose hash already agreed. */
 int32_t pyib_dict_find(double id_value, double key, int32_t key_tag) {
     int32_t id = pyib_dict_index(id_value);
-    int32_t length = pyib_dict_lengths[id];
-    const double *keys = pyib_dict_key_values[id];
-    const int32_t *key_tags = pyib_dict_key_tags[id];
-    for (int32_t i = 0; i < length; i++) {
-        if (pyib_deep_equal(keys[i], key_tags[i], key, key_tag)) {
-            return i;
-        }
+    return dict_find_hashed(id, key, key_tag, (uint32_t)pyib_hash_value(key, key_tag));
+}
+
+/* Insert or overwrite `key`.
+ *
+ * This was emitted -- `emit_dict_store_key` probed, selected between the found
+ * index and the length, wrote four columns and bumped the length, at every store
+ * site in the program. Bringing it here is what gives the index table and the
+ * hash column a single writer to be maintained by; leaving the store in the
+ * emitter would have meant teaching generated IR to probe and rehash.
+ *
+ * Insertion order is preserved: a new key appends at the end, an existing one is
+ * updated where it already sits. Everything that walks 0..length -- `.keys()`,
+ * `.items()`, iteration, printing -- therefore sees what it saw before. */
+void pyib_dict_store(double id_value, double key, int32_t key_tag, double value,
+                     int32_t value_tag) {
+    int32_t id = pyib_dict_index(id_value);
+    uint32_t hash = (uint32_t)pyib_hash_value(key, key_tag);
+
+    int32_t found = dict_find_hashed(id, key, key_tag, hash);
+    if (found >= 0) {
+        pyib_dict_values[id][found] = value;
+        pyib_dict_value_tags[id][found] = value_tag;
+        return;
     }
-    return -1;
+
+    int32_t length = pyib_dict_lengths[id];
+    /* Before the buffers are read: this can realloc them. */
+    pyib_dict_reserve(id_value, length);
+    pyib_dict_key_values[id][length] = key;
+    pyib_dict_key_tags[id][length] = key_tag;
+    pyib_dict_key_hashes[id][length] = (int32_t)hash;
+    pyib_dict_values[id][length] = value;
+    pyib_dict_value_tags[id][length] = value_tag;
+    pyib_dict_lengths[id] = length + 1;
+
+    dict_index_insert(id, length, hash);
 }
 
 void pyib_dict_free_all(void) {
@@ -306,6 +463,8 @@ void pyib_dict_free_all(void) {
         free(pyib_dict_key_tags[id]);
         free(pyib_dict_values[id]);
         free(pyib_dict_value_tags[id]);
+        free(pyib_dict_key_hashes[id]);
+        free(pyib_dict_index_slots[id]);
     }
     free(pyib_dict_key_values);
     free(pyib_dict_key_tags);
@@ -313,12 +472,18 @@ void pyib_dict_free_all(void) {
     free(pyib_dict_value_tags);
     free(pyib_dict_lengths);
     free(pyib_dict_capacities);
+    free(pyib_dict_key_hashes);
+    free(pyib_dict_index_slots);
+    free(pyib_dict_index_masks);
     pyib_dict_key_values = NULL;
     pyib_dict_key_tags = NULL;
     pyib_dict_values = NULL;
     pyib_dict_value_tags = NULL;
     pyib_dict_lengths = NULL;
     pyib_dict_capacities = NULL;
+    pyib_dict_key_hashes = NULL;
+    pyib_dict_index_slots = NULL;
+    pyib_dict_index_masks = NULL;
     pyib_next_dict_id = 0;
     pyib_dict_table_capacity = 0;
 }

@@ -264,8 +264,18 @@ double pyib_list_count(double id, double needle, int32_t needle_tag);
 double pyib_list_find(double id, double needle, int32_t needle_tag);
 
 /* Index of `key`, or -1 -- the same 32 bits as the `u32::MAX` sentinel the
- * emitter compares against. */
+ * emitter compares against. A probe of the dict's index table, not a scan. */
 int32_t pyib_dict_find(double id, double key, int32_t key_tag);
+
+/* Insert or overwrite `key`. The only way an entry enters a dict, which is what
+ * lets the index table and the hash column be maintained in one place -- the
+ * emitter used to write the columns itself. Insertion order is preserved: a new
+ * key appends, an existing one is updated where it already sits. */
+void pyib_dict_store(double id, double key, int32_t key_tag, double value, int32_t value_tag);
+
+/* Hash agreeing with `pyib_deep_equal`; see the note above the definition in
+ * equal.c. Exposed for the test that checks the two agree. */
+int32_t pyib_hash_value(double value, int32_t tag);
 
 /* Shift to open or close a gap at `index`, backing `insert` / `remove` / `pop`.
  * The index is the caller's, already checked -- see the note at the definition. */

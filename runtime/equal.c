@@ -11,6 +11,8 @@
 
 #include "pyib_rt.h"
 
+#include <string.h>
+
 /* Numbers and bools compare across tags, so `True == 1` as in Python. */
 static bool is_numeric_tag(int32_t tag) {
     return tag == PYIB_TAG_NUMBER || tag == PYIB_TAG_BOOL;
@@ -111,4 +113,109 @@ bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
     default:
         return lhs == rhs;
     }
+}
+
+/* ------------------------------------------------------------- hashing */
+
+/* `pyib_hash_value` backs dict lookup, and it lives here rather than next to the
+ * dict tables for one reason: it is correct only if it agrees with
+ * `pyib_deep_equal` directly above. The obligation runs one way,
+ *
+ *     pyib_deep_equal(a, b)  =>  pyib_hash_value(a) == pyib_hash_value(b)
+ *
+ * so a collision only costs a comparison, while two equal values hashing apart
+ * is a lookup that silently misses. Every arm below is forced by the arm of
+ * `pyib_deep_equal` it sits under; moving one means moving the other. */
+
+static uint32_t mix32(uint64_t bits) {
+    /* splitmix64's finaliser, folded to 32 bits. Doubles holding small integers
+     * differ only in a few high bits, and those are exactly what dict keys tend
+     * to be, so the low bits the probe uses have to come from a mix rather than
+     * from the payload directly. */
+    bits ^= bits >> 30;
+    bits *= 0xbf58476d1ce4e5b9ULL;
+    bits ^= bits >> 27;
+    bits *= 0x94d049bb133111ebULL;
+    bits ^= bits >> 31;
+    return (uint32_t)(bits ^ (bits >> 32));
+}
+
+static uint32_t hash_double(double value) {
+    /* `0.0 == -0.0` while their bit patterns differ, so the sign of zero cannot
+     * reach the mix. */
+    if (value == 0.0) {
+        value = 0.0;
+    }
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    return mix32(bits);
+}
+
+/* Depth bound for the recursive arms.
+ *
+ * Python rejects a list or a dict as a key, so neither should arrive here at
+ * all -- but pyib does not enforce hashability, and `pyib_deep_equal` is total
+ * only because its identity check cuts self-reference short. Hashing has no
+ * equivalent, so `a.append(a)` as a key would recurse forever. Past the bound
+ * the answer is a constant, which is always a safe hash. */
+#define PYIB_HASH_MAX_DEPTH 8
+
+static uint32_t hash_at(double value, int32_t tag, int32_t depth);
+
+static uint32_t hash_sequence(double id, int32_t tag, int32_t depth) {
+    int32_t index = pyib_list_index(id);
+    int32_t length = pyib_list_lengths[index];
+    const double *values = pyib_list_value_ptrs[index];
+    const int32_t *tags = pyib_list_tag_ptrs[index];
+    /* Seeded with the tag, because `[1] == (1,)` is false. */
+    uint32_t hash = mix32((uint64_t)(uint32_t)tag);
+    for (int32_t i = 0; i < length; i++) {
+        hash = hash * 31u + hash_at(values[i], tags[i], depth + 1);
+    }
+    return hash;
+}
+
+static uint32_t hash_at(double value, int32_t tag, int32_t depth) {
+    if (depth >= PYIB_HASH_MAX_DEPTH) {
+        return 0;
+    }
+    /* Numeric tags compare across each other, so the tag must not take part --
+     * `True == 1` has to hash alike. */
+    if (is_numeric_tag(tag)) {
+        return hash_double(value);
+    }
+    switch (tag) {
+    /* Content, not the id: ids are not canonical, so the same text can be both
+     * interned and rebuilt at runtime. The tag is folded in because a Path
+     * never equals a str. */
+    case PYIB_TAG_STRING:
+    case PYIB_TAG_PATH: {
+        const char *bytes = pyib_str_buffer(value);
+        int32_t length = pyib_str_length(value);
+        uint32_t hash = 2166136261u ^ (uint32_t)tag;
+        for (int32_t i = 0; i < length; i++) {
+            hash = (hash ^ (uint8_t)bytes[i]) * 16777619u;
+        }
+        return hash;
+    }
+
+    case PYIB_TAG_LIST:
+    case PYIB_TAG_TUPLE:
+        return hash_sequence(value, tag, depth);
+
+    /* Unhashable in Python, so a dict key of this shape is already a program
+     * CPython would reject. Walking one on every probe to hash it by content is
+     * not worth it; the tag alone is correct, just degenerate. */
+    case PYIB_TAG_DICT:
+        return mix32((uint64_t)(uint32_t)tag);
+
+    /* Everything else -- objects, generators, ranges, files, None, classes --
+     * compares by tag and payload, so that is what it hashes. */
+    default:
+        return hash_double(value) ^ mix32((uint64_t)(uint32_t)tag);
+    }
+}
+
+int32_t pyib_hash_value(double value, int32_t tag) {
+    return (int32_t)hash_at(value, tag, 0);
 }

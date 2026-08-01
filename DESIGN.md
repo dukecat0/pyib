@@ -630,9 +630,62 @@ regress. Two consequences worth knowing:
   one-doubling assumption held only while dicts grew an entry at a time, which
   laying out a whole class no longer does.
 
-The remaining `pyib_dict_find` callers are real dict lookups, where the key is
-genuinely dynamic. Those are still O(n) per access and want a hash column next
-to the key column — the same shape of win, one layer down.
+**Then the dict itself, which was the same scan without a compile-time answer.**
+With attributes off the scan, the remaining `pyib_dict_find` callers were real
+lookups over genuinely dynamic keys, and still linear: `d[k]` compared every
+entry through `pyib_deep_equal`, so it cost the size of the dict.
+
+Each dict now carries two columns beside its entries — one `pyib_hash_value` per
+key, and an open-addressed table of entry indices kept at most half full.
+`pyib_dict_find` probes that table; `pyib_deep_equal` still settles a match, but
+only for an entry whose stored hash already agreed. The entry columns are
+untouched, which is what keeps insertion order: `.keys()`, `.items()`,
+iteration, printing and `pyib_deep_equal` all still walk 0..length and never
+learn the probe table exists. There is no deletion anywhere in pyib, so no
+tombstones.
+
+The store moved to the runtime to make this possible. `emit_dict_store_key` was
+emitting probe-select-write-four-columns-bump-length at every store site; the
+index table and hash column need one writer to stay in step with the entries,
+and that cannot be generated IR. `pyib_dict_store` is now the only way an entry
+enters a dict.
+
+Same 80,000 lookups, against dicts differing only in size:
+
+| | 100 keys | 800 keys |
+|---|---|---|
+| before | 11ms | 84ms |
+| after | **1ms** | **1ms** |
+| CPython | 14ms | 15ms |
+
+The before row is the linear signature — 8x the dict for 7.6x the time — and at
+800 keys pyib was **5.6x slower than the interpreter it replaces**. It is now
+flat, and 14x faster.
+
+`.text` moves both ways, and the direction depends on how many store sites a
+program has. The hash and probe code is a fixed ~1.3KB linked into anything that
+touches a dict; against that, every store site got smaller.
+
+| | before | after |
+|---|---|---|
+| `dict_basic.py` | 9,707 | **8,874** |
+| `dict_iter.py` | 11,675 | **11,337** |
+| `dict_growth.py` | 3,786 | 4,609 |
+| `classes.py` | 16,795 | 17,548 |
+
+`classes.py` is the case worth naming: attribute dicts are reached by slot and
+never probed, so the index `pyib_object_init_attrs` builds is pure cost — ~750
+bytes, and construction time too small to measure. It is built anyway, because
+the alternative is a dict that looks like a dict and silently fails every
+lookup, which is exactly the failure this change exists to prevent. Skipping it
+safely means making the absence explicit enough to trap, not implicit.
+
+The hash carries one obligation, and `hash_agrees_with_deep_equal` in
+`runtime_api.rs` is what holds it: `pyib_deep_equal(a, b)` must imply equal
+hashes, or a lookup silently misses. It is checked over every pair of a set
+chosen for the places equality crosses a representation boundary — `True == 1`
+spans two tags, `0.0 == -0.0` two bit patterns, equal strings or tuples two ids.
+The reverse costs only a comparison.
 
 When porting a helper, match its allocation count — see the note under *The
 runtime moves out*.

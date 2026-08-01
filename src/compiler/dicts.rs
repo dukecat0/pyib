@@ -128,64 +128,36 @@ pub(crate) fn emit_dict_load_key<'ctx>(
     Ok(RuntimeValue { value, tag })
 }
 
+/// `d[k] = v`. `pyib_dict_store` in runtime/containers.c.
+///
+/// This used to be emitted in full: probe, select between the found index and
+/// the length, write four columns, bump the length -- at every store site. It
+/// moved for the same reason the scans did, and for one more: the dict's index
+/// table and hash column need a single writer to keep them in step, and that
+/// cannot be generated IR.
+///
+/// Takes the dict's *payload* rather than the `i32` id, like
+/// `emit_dict_find_index`, which is what routes it through the bounds check.
 pub(crate) fn emit_dict_store_key<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
     dict: RuntimeValue<'ctx>,
     key: RuntimeValue<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let id = float_to_i32(state, dict.value, "dict_store_id")?;
-    let len_ptr = emit_dict_length_ptr(state, unit, id)?;
-    let len = state
+    state
         .builder
-        .build_load(state.i32_type, len_ptr, "dict_len")
-        .map_err(builder_error)?
-        .into_int_value();
-    let found = emit_dict_find_index(state, unit, id, key)?;
-    let not_found = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            found,
-            state.i32_type.const_int(u32::MAX as u64, false),
-            "dict_not_found",
+        .build_call(
+            state.rt.get("pyib_dict_store"),
+            &[
+                dict.value.into(),
+                key.value.into(),
+                key.tag.into(),
+                value.value.into(),
+                value.tag.into(),
+            ],
+            "dict_store",
         )
-        .map_err(builder_error)?;
-    emit_ensure_dict_capacity(state, unit, id, len)?;
-    let index = state
-        .builder
-        .build_select(not_found, len, found, "dict_store_index")
-        .map_err(builder_error)?
-        .into_int_value();
-    state
-        .builder
-        .build_store(emit_dict_key_value_ptr(state, unit, id, index)?, key.value)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(emit_dict_key_tag_ptr(state, unit, id, index)?, key.tag)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(emit_dict_value_ptr(state, unit, id, index)?, value.value)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(emit_dict_value_tag_ptr(state, unit, id, index)?, value.tag)
-        .map_err(builder_error)?;
-    let new_len = state
-        .builder
-        .build_int_add(len, state.i32_type.const_int(1, false), "dict_len_inc")
-        .map_err(builder_error)?;
-    let next_len = state
-        .builder
-        .build_select(not_found, new_len, len, "dict_next_len")
-        .map_err(builder_error)?
-        .into_int_value();
-    state
-        .builder
-        .build_store(len_ptr, next_len)
         .map_err(builder_error)?;
     Ok(())
 }
@@ -374,30 +346,6 @@ pub(crate) fn emit_free_dicts<'ctx>(
     state
         .builder
         .build_call(state.rt.get("pyib_dict_free_all"), &[], "dict_free_all")
-        .map_err(builder_error)?;
-    Ok(())
-}
-
-/// See `emit_ensure_list_capacity`. The id arrives as an `i32` here rather than
-/// inside a `RuntimeValue`, so it is widened for the call -- the runtime takes
-/// payloads, and that is what routes it through the bounds check.
-pub(crate) fn emit_ensure_dict_capacity<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    _unit: &UnitState<'ctx>,
-    id: IntValue<'ctx>,
-    index: IntValue<'ctx>,
-) -> Result<(), String> {
-    let id_value = state
-        .builder
-        .build_unsigned_int_to_float(id, state.f64_type, "dict_reserve_id")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_call(
-            state.rt.get("pyib_dict_reserve"),
-            &[id_value.into(), index.into()],
-            "dict_reserve",
-        )
         .map_err(builder_error)?;
     Ok(())
 }

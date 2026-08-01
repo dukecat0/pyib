@@ -138,6 +138,8 @@ runtime_api! {
     fn pyib_list_count(id: F64, needle: F64, needle_tag: I32) -> F64;
     fn pyib_list_find(id: F64, needle: F64, needle_tag: I32) -> F64;
     fn pyib_dict_find(id: F64, key: F64, key_tag: I32) -> I32;
+    fn pyib_dict_store(id: F64, key: F64, key_tag: I32, value: F64, value_tag: I32) -> Void;
+    fn pyib_hash_value(value: F64, tag: I32) -> I32;
     fn pyib_list_insert_at(id: F64, index: I32, value: F64, tag: I32) -> Void;
     fn pyib_list_delete_at(id: F64, index: I32) -> Void;
     fn pyib_list_free_all() -> Void;
@@ -403,23 +405,18 @@ mod tests {
     }
 
     /// Same, for dicts: one `(key, value)` row per dict, in insertion order.
+    ///
+    /// Through `pyib_dict_store` rather than by writing the columns, unlike the
+    /// list helper above. A dict now carries a hash column and an index table
+    /// beside its entries, and `pyib_dict_store` is the only thing that keeps
+    /// the three in step -- filling the columns by hand would build a dict that
+    /// every lookup misses.
     fn install_dicts(rows: &[&[((f64, i32), (f64, i32))]]) -> Vec<f64> {
         let mut ids = Vec::new();
         for row in rows {
             let id = unsafe { pyib_dict_new() };
-            unsafe {
-                pyib_dict_reserve(id as f64, row.len() as i32);
-                let keys = *pyib_dict_key_values.add(id as usize);
-                let key_tags = *pyib_dict_key_tags.add(id as usize);
-                let values = *pyib_dict_values.add(id as usize);
-                let value_tags = *pyib_dict_value_tags.add(id as usize);
-                for (index, ((key, key_tag), (value, value_tag))) in row.iter().enumerate() {
-                    *keys.add(index) = *key;
-                    *key_tags.add(index) = *key_tag;
-                    *values.add(index) = *value;
-                    *value_tags.add(index) = *value_tag;
-                }
-                *pyib_dict_lengths.add(id as usize) = row.len() as i32;
+            for ((key, key_tag), (value, value_tag)) in row.iter() {
+                unsafe { pyib_dict_store(id as f64, *key, *key_tag, *value, *value_tag) };
             }
             ids.push(id as f64);
         }
@@ -480,6 +477,84 @@ mod tests {
         assert!(
             equal((dicts[0], TAG_DICT), (dicts[0], TAG_DICT)),
             "identical id"
+        );
+    }
+
+    /// The one obligation `pyib_hash_value` owes `pyib_deep_equal`.
+    ///
+    /// Dict lookup probes by hash and only then compares, so equal values that
+    /// hash apart are a lookup that silently misses -- a wrong answer, not a
+    /// slow one. The converse is free: a collision only costs a comparison.
+    ///
+    /// Checked over every pair of a representative set rather than on chosen
+    /// examples, because the arms that can break this are exactly the ones where
+    /// equality crosses a representation boundary: `True == 1` spans two tags,
+    /// `0.0 == -0.0` two bit patterns, and equal strings or tuples two ids.
+    #[test]
+    fn hash_agrees_with_deep_equal() {
+        let hello = unsafe { pyib_str_new(b"hello".as_ptr(), 5) };
+        let hello_again = unsafe { pyib_str_new(b"hello".as_ptr(), 5) };
+        let world = unsafe { pyib_str_new(b"world".as_ptr(), 5) };
+        assert_ne!(hello, hello_again, "the same text under two ids");
+
+        let one_two: &[(f64, i32)] = &[(1.0, TAG_NUMBER), (2.0, TAG_NUMBER)];
+        let one_two_again: &[(f64, i32)] = &[(1.0, TAG_NUMBER), (2.0, TAG_NUMBER)];
+        let one_three: &[(f64, i32)] = &[(1.0, TAG_NUMBER), (3.0, TAG_NUMBER)];
+        // A bool element beside the number it equals, so the numeric rule has to
+        // hold inside a sequence too and not just at the top level.
+        let true_two: &[(f64, i32)] = &[(1.0, TAG_BOOL), (2.0, TAG_NUMBER)];
+        let seqs = install_lists(&[one_two, one_two_again, one_three, true_two]);
+
+        let pairs: &[((f64, i32), (f64, i32))] =
+            &[((1.0, TAG_NUMBER), (10.0, TAG_NUMBER))];
+        let dicts = install_dicts(&[pairs, pairs]);
+
+        let values: Vec<(f64, i32)> = vec![
+            (1.0, TAG_NUMBER),
+            (1.0, TAG_BOOL),
+            (0.0, TAG_NUMBER),
+            (-0.0, TAG_NUMBER),
+            (0.0, TAG_BOOL),
+            (2.0, TAG_NUMBER),
+            (-1.5, TAG_NUMBER),
+            (1e308, TAG_NUMBER),
+            (0.0, TAG_NONE),
+            (hello, TAG_STRING),
+            (hello_again, TAG_STRING),
+            (world, TAG_STRING),
+            (seqs[0], TAG_LIST),
+            (seqs[1], TAG_LIST),
+            (seqs[2], TAG_LIST),
+            (seqs[3], TAG_LIST),
+            (seqs[0], TAG_TUPLE),
+            (seqs[1], TAG_TUPLE),
+            (dicts[0], TAG_DICT),
+            (dicts[1], TAG_DICT),
+        ];
+
+        let hash = |value: (f64, i32)| unsafe { pyib_hash_value(value.0, value.1) };
+
+        let mut equal_pairs = 0;
+        for lhs in &values {
+            // Reflexive, so a value always finds itself in its own dict.
+            assert_eq!(hash(*lhs), hash(*lhs));
+            for rhs in &values {
+                if equal(*lhs, *rhs) {
+                    equal_pairs += 1;
+                    assert_eq!(
+                        hash(*lhs),
+                        hash(*rhs),
+                        "{lhs:?} == {rhs:?} but they hash apart, so a dict \
+                         keyed by one would not find the other"
+                    );
+                }
+            }
+        }
+        // The set really does contain cross-representation equalities; without
+        // this the loop above would pass on a set where nothing is equal.
+        assert!(
+            equal_pairs > values.len(),
+            "expected equal pairs beyond the reflexive ones, got {equal_pairs}"
         );
     }
 
