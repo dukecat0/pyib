@@ -2046,152 +2046,59 @@ pub(crate) fn emit_len_value<'ctx>(
         .map_err(builder_error)
 }
 
+/// `sum(xs)`. `pyib_list_sum` in runtime/containers.c.
 pub(crate) fn emit_list_sum<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
-    let length = emit_list_length(state, unit, list)?;
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "list_sum_i")
-        .map_err(builder_error)?;
-    let sum_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "list_sum")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(index_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(sum_ptr, state.f64_type.const_float(0.0))
-        .map_err(builder_error)?;
-    emit_counted_loop(state, "list_sum", index_ptr, length, |state| {
-        let index = state
-            .builder
-            .build_load(state.i32_type, index_ptr, "list_sum_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        let item = emit_list_load_index(state, unit, list, index)?;
-        let current = state
-            .builder
-            .build_load(state.f64_type, sum_ptr, "list_sum_current")
-            .map_err(builder_error)?
-            .into_float_value();
-        let next = state
-            .builder
-            .build_float_add(current, item.value, "list_sum_next")
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(sum_ptr, next)
-            .map_err(builder_error)?;
-        Ok(())
-    })?;
     Ok(state
         .builder
-        .build_load(state.f64_type, sum_ptr, "list_sum_result")
+        .build_call(state.rt.get("pyib_list_sum"), &[list.value.into()], "list_sum")
         .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_list_sum returned void".to_owned())?
         .into_float_value())
 }
 
+/// `min(xs)` / `max(xs)`. `pyib_list_min_max` in runtime/containers.c.
+///
+/// The winner's tag comes back through an out-parameter rather than the return
+/// value: `min` of a list of strings is a string, so the payload alone would be
+/// a bare table id.
 pub(crate) fn emit_list_min_max<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
     want_max: bool,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let length = emit_list_length(state, unit, list)?;
-    let result_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "list_min_max")
-        .map_err(builder_error)?;
-    // The winning element's tag travels with its payload: `min` of a list of
-    // strings returns a string, not the raw table id.
-    let result_tag_ptr = state
+    let tag_slot = state
         .builder
         .build_alloca(state.i32_type, "list_min_max_tag")
         .map_err(builder_error)?;
-    let zero = state.i32_type.const_zero();
-    let first = emit_list_load_index(state, unit, list, zero)?;
-    state
+    let value = state
         .builder
-        .build_store(result_ptr, first.value)
-        .map_err(builder_error)?;
-    state
+        .build_call(
+            state.rt.get("pyib_list_min_max"),
+            &[
+                list.value.into(),
+                state.context.bool_type().const_int(want_max as u64, false).into(),
+                tag_slot.into(),
+            ],
+            "list_min_max",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_list_min_max returned void".to_owned())?
+        .into_float_value();
+    let tag = state
         .builder
-        .build_store(result_tag_ptr, first.tag)
-        .map_err(builder_error)?;
-
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "list_min_max_i")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(index_ptr, state.i32_type.const_int(1, false))
-        .map_err(builder_error)?;
-    emit_counted_loop(state, "list_min_max", index_ptr, length, |state| {
-        let index = state
-            .builder
-            .build_load(state.i32_type, index_ptr, "list_min_max_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        let item = emit_list_load_index(state, unit, list, index)?;
-        let current = RuntimeValue {
-            value: state
-                .builder
-                .build_load(state.f64_type, result_ptr, "list_min_max_current")
-                .map_err(builder_error)?
-                .into_float_value(),
-            tag: state
-                .builder
-                .build_load(state.i32_type, result_tag_ptr, "list_min_max_current_tag")
-                .map_err(builder_error)?
-                .into_int_value(),
-        };
-        let (symbol, pred) = if want_max {
-            (">", FloatPredicate::OGT)
-        } else {
-            ("<", FloatPredicate::OLT)
-        };
-        // Element tags are only known at runtime; string elements compare by
-        // content rather than by table id.
-        let should_replace = emit_dynamic_ordering(state, symbol, pred, item, current)?;
-        let next = state
-            .builder
-            .build_select(should_replace, item.value, current.value, "list_min_max_next")
-            .map_err(builder_error)?
-            .into_float_value();
-        let next_tag = state
-            .builder
-            .build_select(should_replace, item.tag, current.tag, "list_min_max_next_tag")
-            .map_err(builder_error)?
-            .into_int_value();
-        state
-            .builder
-            .build_store(result_ptr, next)
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(result_tag_ptr, next_tag)
-            .map_err(builder_error)?;
-        Ok(())
-    })?;
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_load(state.f64_type, result_ptr, "list_min_max_result")
-            .map_err(builder_error)?
-            .into_float_value(),
-        tag: state
-            .builder
-            .build_load(state.i32_type, result_tag_ptr, "list_min_max_result_tag")
-            .map_err(builder_error)?
-            .into_int_value(),
-    })
+        .build_load(state.i32_type, tag_slot, "list_min_max_tag_load")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue { value, tag })
 }
 
 pub(crate) fn emit_load_attr<'ctx>(

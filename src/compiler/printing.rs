@@ -116,6 +116,7 @@ pub(crate) fn helper_unit_state<'ctx>(state: &CompilerState<'ctx>) -> Result<Uni
         known_tag_stack: Vec::new(),
         known_argparser_id_stack: Vec::new(),
         range_for_iters: HashSet::new(),
+        integer_ops: HashSet::new(),
         slice_slots: HashMap::new(),
         next_slice_id: 0,
         none_stack: Vec::new(),

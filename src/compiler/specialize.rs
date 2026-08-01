@@ -4,6 +4,15 @@ use super::*;
 pub(crate) enum AbstractType {
     Bottom,
     Number,
+    /// A `Number` that is provably a Python *int* rather than a float.
+    ///
+    /// pyib has one number type, so this is a compile-time distinction only --
+    /// nothing about the emitted value changes. It exists for the 2^53 check:
+    /// past that a double stops representing every integer, and only where both
+    /// operands are known ints does CPython's exact arithmetic diverge from what
+    /// pyib computes. A float operand means the double *is* the answer, which is
+    /// why `1e300 * 2` must not be flagged. See `integer_ops`.
+    Integer,
     Bool,
     String,
     List,
@@ -24,8 +33,24 @@ impl AbstractType {
             (Bottom, value) | (value, Bottom) => value,
             (Top, _) | (_, Top) => Top,
             (left, right) if left == right => left,
+            // `Integer` sits under `Number`, so the two agree that the value is
+            // numeric. Widening to `Top` here would cost the unboxing
+            // `number_locals` gives a name assigned an int on one path and a
+            // float on another -- and give up a tag that is not in doubt.
+            //
+            // `Bool` is deliberately not part of this. Python calls it an int,
+            // but pyib gives it its own runtime tag, and that tag is what makes
+            // it print as `True` rather than `1`; meeting it into a number would
+            // let `stable_tag_locals` hand out TAG_NUMBER and lose that.
+            (Integer, Number) | (Number, Integer) => Number,
             _ => Top,
         }
+    }
+
+    /// Whether this is numeric at all. `Integer` is a `Number`, so the two
+    /// cannot be told apart by `==` where only numeric-ness is being asked.
+    pub(crate) fn is_number(self) -> bool {
+        matches!(self, AbstractType::Number | AbstractType::Integer)
     }
 }
 
@@ -170,6 +195,12 @@ pub(crate) fn abstract_const_type(instruction: &PyInstruction) -> AbstractType {
         // `None` must not be unboxed as a number: its payload is 0.0 but the
         // TAG_NONE tag is what makes it print as `None`, and unboxing drops it.
         JsonValue::Null => AbstractType::Top,
+        // The one place int and float are still told apart. `dis` hands the
+        // constant over as Python wrote it and the JSON bridge keeps the
+        // distinction, so `1` arrives as an integer and `1.0` as a float. That
+        // is what lets the 2^53 check fire only where CPython would have been
+        // exact and pyib is not.
+        JsonValue::Number(number) if !number.is_f64() => AbstractType::Integer,
         _ => AbstractType::Number,
     }
 }
@@ -208,12 +239,23 @@ pub(crate) fn resolve_call_target(
     }
 }
 
+/// Operations that can take two in-range integers out of range.
+///
+/// `//`, `%` and the bitwise operators cannot grow a magnitude, and `/` is true
+/// division, whose result is a float in Python and so exactly the double that
+/// was computed. `<<` would belong here, but the emitter rejects it outright --
+/// `binary operator '<<' is not supported` -- so a shift never reaches a check.
+pub(crate) fn is_magnitude_growing_op(symbol: &str) -> bool {
+    matches!(symbol.trim(), "+" | "+=" | "-" | "-=" | "*" | "*=")
+}
+
 pub(crate) fn transfer_instruction(
     state: &mut TypeState,
     instruction: &PyInstruction,
     function_names: &HashSet<String>,
     function_return_tags: &HashMap<String, Option<u64>>,
     range_for_iters: &mut HashSet<usize>,
+    integer_ops: &mut HashSet<usize>,
 ) {
     let pop_stack =
         |state: &mut TypeState| -> AbstractType { state.stack.pop().unwrap_or(AbstractType::Top) };
@@ -228,7 +270,7 @@ pub(crate) fn transfer_instruction(
                 state.stack.push(abstract_const_type(instruction));
             }
         }
-        "LOAD_SMALL_INT" => state.stack.push(AbstractType::Number),
+        "LOAD_SMALL_INT" => state.stack.push(AbstractType::Integer),
         "LOAD_NAME" | "LOAD_GLOBAL" => {
             if let Some(name) = extract_name(instruction) {
                 if let Some(target) =
@@ -263,10 +305,12 @@ pub(crate) fn transfer_instruction(
         }
         "UNARY_NEGATIVE" => {
             let value = pop_stack(state);
-            state.stack.push(if value == AbstractType::Number {
-                AbstractType::Number
-            } else {
-                AbstractType::Top
+            // Negation cannot leave the range its operand was already in, so an
+            // int stays an int and needs no check of its own.
+            state.stack.push(match value {
+                AbstractType::Integer => AbstractType::Integer,
+                AbstractType::Number => AbstractType::Number,
+                _ => AbstractType::Top,
             });
         }
         "BINARY_OP"
@@ -289,6 +333,14 @@ pub(crate) fn transfer_instruction(
                     _ => "",
                 }
             };
+            let both_integers = lhs == AbstractType::Integer && rhs == AbstractType::Integer;
+            // Only the operations that can carry two in-range integers out of
+            // range. `//`, `%` and the bitwise ops cannot grow a magnitude, and
+            // `/` is true division, whose result is a float in Python and so
+            // exactly what the double already holds.
+            if both_integers && is_magnitude_growing_op(symbol) {
+                integer_ops.insert(instruction.offset);
+            }
             let result = match symbol {
                 "+" | "+=" if lhs == AbstractType::String || rhs == AbstractType::String => {
                     if lhs == AbstractType::String && rhs == AbstractType::String {
@@ -297,8 +349,16 @@ pub(crate) fn transfer_instruction(
                         AbstractType::Top
                     }
                 }
-                "+" | "+=" | "-" | "-=" | "*" | "*=" | "/" | "/=" | "//" | "//=" | "%" | "%="
-                    if lhs == AbstractType::Number && rhs == AbstractType::Number =>
+                // True division is the one arm that leaves the integers behind:
+                // `3 / 2` is 1.5, and even `4 / 2` is a float in Python.
+                "/" | "/=" if lhs.is_number() && rhs.is_number() => AbstractType::Number,
+                "+" | "+=" | "-" | "-=" | "*" | "*=" | "//" | "//=" | "%" | "%="
+                    if both_integers =>
+                {
+                    AbstractType::Integer
+                }
+                "+" | "+=" | "-" | "-=" | "*" | "*=" | "//" | "//=" | "%" | "%="
+                    if lhs.is_number() && rhs.is_number() =>
                 {
                     AbstractType::Number
                 }
@@ -467,7 +527,9 @@ pub(crate) fn transfer_instruction(
             if marker == AbstractType::Range {
                 range_for_iters.insert(instruction.offset);
                 state.stack.push(AbstractType::Range);
-                state.stack.push(AbstractType::Number);
+                // `range` yields ints, which is what makes the ordinary
+                // `for i in range(n): total = total + i` accumulator checkable.
+                state.stack.push(AbstractType::Integer);
             } else {
                 state.stack.push(marker);
                 state.stack.push(AbstractType::Top);
@@ -515,12 +577,16 @@ pub(crate) fn transfer_instruction(
                 Some(AbstractCallTarget::List) => AbstractType::List,
                 Some(AbstractCallTarget::Tuple) => AbstractType::Tuple,
                 Some(AbstractCallTarget::Reversed) => AbstractType::List,
+                // Both return a Python int for any argument they accept.
+                // `sum` and `abs` do not: they follow their operand, which has
+                // already been popped, so they stay the wider `Number`.
+                Some(AbstractCallTarget::Len) | Some(AbstractCallTarget::Int) => {
+                    AbstractType::Integer
+                }
                 Some(AbstractCallTarget::Print)
                 | Some(AbstractCallTarget::Bool)
-                | Some(AbstractCallTarget::Len)
                 | Some(AbstractCallTarget::Sum)
                 | Some(AbstractCallTarget::Abs)
-                | Some(AbstractCallTarget::Int)
                 | Some(AbstractCallTarget::Float)
                 | Some(AbstractCallTarget::Exit) => AbstractType::Number,
                 // min/max return an element of the sequence, which may be a
@@ -599,6 +665,7 @@ pub(crate) fn transfer_block(
     function_names: &HashSet<String>,
     function_return_tags: &HashMap<String, Option<u64>>,
     range_for_iters: &mut HashSet<usize>,
+    integer_ops: &mut HashSet<usize>,
 ) -> TypeState {
     for instruction in instructions {
         transfer_instruction(
@@ -607,6 +674,7 @@ pub(crate) fn transfer_block(
             function_names,
             function_return_tags,
             range_for_iters,
+            integer_ops,
         );
     }
     state
@@ -701,6 +769,7 @@ pub(crate) fn analyze_unit(
     // transferred at least once; until then it is still the `bottom` seed.
     let mut transferred = vec![false; blocks.len()];
     let mut range_for_iters = HashSet::new();
+    let mut integer_ops = HashSet::new();
 
     for _ in 0..64 {
         let mut changed = false;
@@ -711,6 +780,11 @@ pub(crate) fn analyze_unit(
         // emitter takes `range_for_iters` as proof that the iterable is a
         // range and reads it as one.
         range_for_iters.clear();
+        // Same reasoning, and the stakes are the mirror image: a marker left
+        // over from an early pass would put a trap on an operation the
+        // converged states say is not integer arithmetic at all, killing a
+        // program that is perfectly correct.
+        integer_ops.clear();
         for (index, block) in blocks.iter().enumerate() {
             // Predecessors that have not been transferred yet contribute
             // nothing, and meeting against their `bottom` is a loss rather
@@ -744,6 +818,7 @@ pub(crate) fn analyze_unit(
                 function_names,
                 function_return_tags,
                 &mut range_for_iters,
+                &mut integer_ops,
             );
             if new_out != out_states[index] {
                 changed = true;
@@ -778,7 +853,9 @@ pub(crate) fn analyze_unit(
         let always_number = in_states.iter().chain(out_states.iter()).all(|state| {
             matches!(
                 state.locals.get(&name),
-                None | Some(AbstractType::Number) | Some(AbstractType::Bottom)
+                None | Some(AbstractType::Number)
+                    | Some(AbstractType::Integer)
+                    | Some(AbstractType::Bottom)
             )
         });
         if always_number {
@@ -793,6 +870,7 @@ pub(crate) fn analyze_unit(
         number_locals,
         stable_tag_locals,
         range_for_iters,
+        integer_ops,
     }
 }
 
@@ -823,7 +901,9 @@ pub(crate) fn stable_tag_for(
         }
     }
     match found? {
-        AbstractType::Number => Some(TAG_NUMBER),
+        // Both are TAG_NUMBER at runtime; `Integer` is a compile-time refinement
+        // with no tag of its own.
+        AbstractType::Number | AbstractType::Integer => Some(TAG_NUMBER),
         AbstractType::Bool => Some(TAG_BOOL),
         AbstractType::String => Some(TAG_STRING),
         AbstractType::List => Some(TAG_LIST),
@@ -1224,6 +1304,176 @@ mod tests {
         right.stack = vec![AbstractType::Number, AbstractType::Number];
 
         assert!(left.meet_state(&right).stack.is_empty());
+    }
+
+    /// The integer facts the 2^53 check rests on.
+    ///
+    /// The check is only sound because `integer_ops` marks nothing it cannot
+    /// prove: a float operand means the double *is* CPython's answer, so a
+    /// marker there would trap a correct program. Both directions matter, and
+    /// the negative ones are the ones that would go unnoticed.
+    fn integer_ops_of(instructions: Vec<PyInstruction>) -> HashSet<usize> {
+        analyze(&function("f", instructions)).integer_ops
+    }
+
+    #[test]
+    fn two_int_literals_added_are_checked() {
+        let ops = integer_ops_of(vec![
+            instruction("LOAD_CONST").val(json!(2)),
+            instruction("LOAD_CONST").val(json!(3)),
+            instruction("BINARY_OP").repr("+"),
+            instruction("RETURN_VALUE"),
+        ]);
+        assert!(ops.contains(&offset_of(2)));
+    }
+
+    #[test]
+    fn a_float_operand_is_not_checked() {
+        // `2 * 1.5` is float arithmetic in Python, so the double result is
+        // already the right answer and a trap would be a false one.
+        for constant in [json!(1.5), json!(1.0)] {
+            let ops = integer_ops_of(vec![
+                instruction("LOAD_CONST").val(json!(2)),
+                instruction("LOAD_CONST").val(constant.clone()),
+                instruction("BINARY_OP").repr("*"),
+                instruction("RETURN_VALUE"),
+            ]);
+            assert!(
+                ops.is_empty(),
+                "{constant} is a float literal, so this is float arithmetic"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_operand_is_not_checked() {
+        // A parameter could hold either, and unprovable means unchecked.
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_FAST").val(json!("n")),
+                instruction("LOAD_CONST").val(json!(2)),
+                instruction("BINARY_OP").repr("*"),
+                instruction("RETURN_VALUE"),
+            ],
+        )
+        .with_params(&["n"]);
+        assert!(analyze(&unit).integer_ops.is_empty());
+    }
+
+    #[test]
+    fn only_magnitude_growing_operators_are_checked() {
+        // `//` and `%` cannot carry two in-range integers out of range, and `/`
+        // is true division, whose result is a float.
+        for symbol in ["//", "%", "/"] {
+            let ops = integer_ops_of(vec![
+                instruction("LOAD_CONST").val(json!(9)),
+                instruction("LOAD_CONST").val(json!(2)),
+                instruction("BINARY_OP").repr(symbol),
+                instruction("RETURN_VALUE"),
+            ]);
+            assert!(ops.is_empty(), "{symbol} cannot grow a magnitude");
+        }
+    }
+
+    #[test]
+    fn integers_flow_through_a_local_and_a_range_loop() {
+        // total = 0; for i in range(...): total = total + i
+        // Both operands reach the add as integers -- the accumulator through a
+        // store and a merge, the loop variable out of `range` -- which is the
+        // shape that matters most and the one linear tracking cannot see.
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_CONST").val(json!(0)),
+                instruction("STORE_FAST").val(json!("total")),
+                instruction("LOAD_GLOBAL").val(json!("range")),
+                instruction("LOAD_CONST").val(json!(10)),
+                instruction("CALL").count(1),
+                instruction("GET_ITER"),
+                // Targets the instruction *after* the loop, not the back edge.
+                instruction("FOR_ITER").val(json!(offset_of(13))),
+                instruction("STORE_FAST").val(json!("i")),
+                instruction("LOAD_FAST").val(json!("total")),
+                instruction("LOAD_FAST").val(json!("i")),
+                instruction("BINARY_OP").repr("+"),
+                instruction("STORE_FAST").val(json!("total")),
+                instruction("JUMP_BACKWARD").val(json!(offset_of(6))),
+                instruction("RETURN_CONST").val(JsonValue::Null),
+            ],
+        );
+        assert!(analyze(&unit).integer_ops.contains(&offset_of(10)));
+    }
+
+    #[test]
+    fn a_float_reaching_the_accumulator_disarms_the_check() {
+        // The same loop, but `total` starts as a float, so `total + i` is float
+        // arithmetic on every iteration and must not be checked. The merge is
+        // what has to carry this: linearly, `total` looks integral by the time
+        // the back edge is taken.
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_CONST").val(json!(0.0)),
+                instruction("STORE_FAST").val(json!("total")),
+                instruction("LOAD_GLOBAL").val(json!("range")),
+                instruction("LOAD_CONST").val(json!(10)),
+                instruction("CALL").count(1),
+                instruction("GET_ITER"),
+                // Targets the instruction *after* the loop, not the back edge.
+                instruction("FOR_ITER").val(json!(offset_of(13))),
+                instruction("STORE_FAST").val(json!("i")),
+                instruction("LOAD_FAST").val(json!("total")),
+                instruction("LOAD_FAST").val(json!("i")),
+                instruction("BINARY_OP").repr("+"),
+                instruction("STORE_FAST").val(json!("total")),
+                instruction("JUMP_BACKWARD").val(json!(offset_of(6))),
+                instruction("RETURN_CONST").val(JsonValue::Null),
+            ],
+        );
+        assert!(analyze(&unit).integer_ops.is_empty());
+    }
+
+    #[test]
+    fn integer_is_a_number_but_bool_is_not() {
+        use AbstractType::*;
+        // Meeting the two keeps the value numeric, so a name assigned an int on
+        // one path and a float on another is still unboxed.
+        assert_eq!(Integer.meet(Number), Number);
+        assert_eq!(Number.meet(Integer), Number);
+        assert_eq!(Integer.meet(Integer), Integer);
+        assert!(Integer.is_number());
+
+        // Bool stays out of it: its runtime tag is what prints `True` rather
+        // than `1`, and meeting it into a number would let `stable_tag_locals`
+        // hand out TAG_NUMBER and lose that.
+        assert_eq!(Integer.meet(Bool), Top);
+        assert_eq!(Number.meet(Bool), Top);
+
+        // Both are TAG_NUMBER at runtime; `Integer` adds no tag of its own.
+        let states = [TypeState::bottom()];
+        let mut with_int = TypeState::bottom();
+        with_int.locals.insert("x".to_owned(), Integer);
+        assert_eq!(
+            stable_tag_for("x", &states, &[with_int]),
+            Some(TAG_NUMBER),
+            "an integer local still carries TAG_NUMBER"
+        );
+    }
+
+    #[test]
+    fn an_integer_local_is_still_unboxed() {
+        // `Integer` is a refinement of `Number`, so it must not cost the
+        // unboxing `number_locals` already gave these.
+        let unit = function(
+            "f",
+            vec![
+                instruction("LOAD_CONST").val(json!(1)),
+                instruction("STORE_FAST").val(json!("x")),
+                instruction("RETURN_CONST").val(JsonValue::Null),
+            ],
+        );
+        assert!(analyze(&unit).number_locals.contains("x"));
     }
 
     #[test]

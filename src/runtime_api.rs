@@ -121,6 +121,9 @@ runtime_api! {
     // The two that cross into the list tables.
     fn pyib_str_split(subject: F64, separator: F64) -> F64;
     fn pyib_str_join(separator: F64, items: F64) -> F64;
+    fn pyib_str_parse_number(subject: F64, want_int: Bool, out: Ptr) -> Bool;
+    fn pyib_str_wellknown_init(none_id: I32, true_id: I32, false_id: I32) -> Void;
+    fn pyib_str_of(value: F64, tag: I32) -> F64;
 
     // Printing and equality. Both recurse into container elements at runtime,
     // because an element's tag is not known while emitting.
@@ -140,6 +143,15 @@ runtime_api! {
     fn pyib_dict_find(id: F64, key: F64, key_tag: I32) -> I32;
     fn pyib_dict_store(id: F64, key: F64, key_tag: I32, value: F64, value_tag: I32) -> Void;
     fn pyib_hash_value(value: F64, tag: I32) -> I32;
+    fn pyib_value_cmp(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32) -> I32;
+    fn pyib_list_sort(id: F64) -> Void;
+    fn pyib_list_reverse(id: F64) -> Void;
+    fn pyib_list_sum(id: F64) -> F64;
+    fn pyib_list_min_max(id: F64, want_max: Bool, out_tag: Ptr) -> F64;
+    fn pyib_list_copy(id: F64, reverse: Bool) -> I32;
+    fn pyib_list_extend(list: F64, source: F64) -> Void;
+    fn pyib_dict_keys_or_values(id: F64, want_keys: Bool) -> I32;
+    fn pyib_dict_items(id: F64) -> I32;
     fn pyib_list_insert_at(id: F64, index: I32, value: F64, tag: I32) -> Void;
     fn pyib_list_delete_at(id: F64, index: I32) -> Void;
     fn pyib_list_free_all() -> Void;

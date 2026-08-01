@@ -81,6 +81,30 @@ pub(crate) fn emit_string_table_init<'ctx>(state: &mut CompilerState<'ctx>) -> R
             "str_table_init",
         )
         .map_err(builder_error)?;
+
+    // Where the interner put "None", "True" and "False". `pyib_str_of` renders
+    // a None or a bool as one of these ids, and only this side knows them.
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_str_wellknown_init"),
+            &[
+                state
+                    .i32_type
+                    .const_int(state.none_string_id as u64, false)
+                    .into(),
+                state
+                    .i32_type
+                    .const_int(state.true_string_id as u64, false)
+                    .into(),
+                state
+                    .i32_type
+                    .const_int(state.false_string_id as u64, false)
+                    .into(),
+            ],
+            "str_wellknown_init",
+        )
+        .map_err(builder_error)?;
     Ok(())
 }
 
@@ -223,134 +247,38 @@ pub(crate) fn emit_string_to_number<'ctx>(
     subject: RuntimeValue<'ctx>,
     want_int: bool,
 ) -> Result<FloatValue<'ctx>, String> {
-    let id = float_to_i32(state, subject.value, "parse_id")?;
-    let text = emit_string_ptr(state, id)?;
-    let end_slot = state
+    // `pyib_str_parse_number` in runtime/strings.c does the parsing and the
+    // whole-string check; only the ValueError stays here, because the runtime
+    // cannot build a Python exception. Same split as `pyib_str_find`.
+    let out_slot = state
         .builder
-        .build_alloca(state.ptr_type, "parse_end")
-        .map_err(builder_error)?;
-
-    // strtol/strtod skip leading whitespace themselves and leave `end` at the
-    // first byte they did not consume.
-    let parsed = if want_int {
-        let raw = state
-            .builder
-            .build_call(
-                state.strtol_fn,
-                &[
-                    text.into(),
-                    end_slot.into(),
-                    state.i32_type.const_int(10, false).into(),
-                ],
-                "parse_strtol",
-            )
-            .map_err(builder_error)?
-            .try_as_basic_value()
-            .basic()
-            .ok_or_else(|| "strtol returned void".to_owned())?
-            .into_int_value();
-        state
-            .builder
-            .build_signed_int_to_float(raw, state.f64_type, "parse_int_f64")
-            .map_err(builder_error)?
-    } else {
-        state
-            .builder
-            .build_call(
-                state.strtod_fn,
-                &[text.into(), end_slot.into()],
-                "parse_strtod",
-            )
-            .map_err(builder_error)?
-            .try_as_basic_value()
-            .basic()
-            .ok_or_else(|| "strtod returned void".to_owned())?
-            .into_float_value()
-    };
-
-    let end = state
-        .builder
-        .build_load(state.ptr_type, end_slot, "parse_end_load")
-        .map_err(builder_error)?
-        .into_pointer_value();
-    // `end == text` means nothing was converted: an empty string, or one that
-    // starts with something that is not a number.
-    let consumed_something = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::NE,
-            state
-                .builder
-                .build_ptr_to_int(end, state.context.i64_type(), "parse_end_int")
-                .map_err(builder_error)?,
-            state
-                .builder
-                .build_ptr_to_int(text, state.context.i64_type(), "parse_text_int")
-                .map_err(builder_error)?,
-            "parse_consumed",
-        )
-        .map_err(builder_error)?;
-
-    // CPython allows whitespace on both sides, so skip any that trails the
-    // number; anything else left over makes the whole literal invalid.
-    let cursor_slot = state
-        .builder
-        .build_alloca(state.ptr_type, "parse_cursor")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(cursor_slot, end)
-        .map_err(builder_error)?;
-    emit_while_loop(
-        state,
-        "parse_tail",
-        |state| {
-            let cursor = state
-                .builder
-                .build_load(state.ptr_type, cursor_slot, "parse_tail_cursor")
-                .map_err(builder_error)?
-                .into_pointer_value();
-            let byte = emit_byte_at(state, cursor, state.i32_type.const_zero(), "parse_tail_byte")?;
-            emit_is_space(state, byte)
-        },
-        |state| {
-            let cursor = state
-                .builder
-                .build_load(state.ptr_type, cursor_slot, "parse_tail_step")
-                .map_err(builder_error)?
-                .into_pointer_value();
-            let next = emit_byte_ptr(
-                state,
-                cursor,
-                state.i32_type.const_int(1, false),
-                "parse_tail_next",
-            )?;
-            state
-                .builder
-                .build_store(cursor_slot, next)
-                .map_err(builder_error)?;
-            Ok(())
-        },
-    )?;
-    let cursor = state
-        .builder
-        .build_load(state.ptr_type, cursor_slot, "parse_tail_final")
-        .map_err(builder_error)?
-        .into_pointer_value();
-    let last = emit_byte_at(state, cursor, state.i32_type.const_zero(), "parse_last_byte")?;
-    let at_end = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            last,
-            state.context.i8_type().const_zero(),
-            "parse_at_end",
-        )
+        .build_alloca(state.f64_type, "parse_out")
         .map_err(builder_error)?;
     let valid = state
         .builder
-        .build_and(consumed_something, at_end, "parse_valid")
-        .map_err(builder_error)?;
+        .build_call(
+            state.rt.get("pyib_str_parse_number"),
+            &[
+                subject.value.into(),
+                state
+                    .context
+                    .bool_type()
+                    .const_int(want_int as u64, false)
+                    .into(),
+                out_slot.into(),
+            ],
+            "parse_number",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_parse_number returned void".to_owned())?
+        .into_int_value();
+    let parsed = state
+        .builder
+        .build_load(state.f64_type, out_slot, "parse_value")
+        .map_err(builder_error)?
+        .into_float_value();
 
     let function = state
         .builder
@@ -482,133 +410,30 @@ pub(crate) fn emit_bool_string_id<'ctx>(
 }
 
 /// Runtime `str()` dispatch when the value's tag is not known at compile time.
+///
+/// `pyib_str_of` in runtime/strings.c. This was seven basic blocks of tag
+/// comparisons emitted at every such call site; the dispatch is the same one
+/// `pyib_print_value` already does next door, and keeping the two as neighbours
+/// in C is what makes it obvious they agree on a Path and an exception.
+///
+/// The *known*-tag cases deliberately stay in `emit_to_string`: with a constant
+/// tag this folds to a single arm, and then the call would be the whole cost --
+/// the lesson the printer port recorded under *The runtime moves out*.
 pub(crate) fn emit_to_string_runtime<'ctx>(
     state: &mut CompilerState<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let function = state
-        .builder
-        .get_insert_block()
-        .and_then(|block| block.get_parent())
-        .ok_or_else(|| "missing function while converting to string".to_owned())?;
-    let result_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "str_result_id")
-        .map_err(builder_error)?;
-
-    let string_bb = state.context.append_basic_block(function, "str_is_string");
-    let bool_bb = state.context.append_basic_block(function, "str_is_bool");
-    let none_bb = state.context.append_basic_block(function, "str_is_none");
-    let number_bb = state.context.append_basic_block(function, "str_is_number");
-    let after_bb = state.context.append_basic_block(function, "str_after");
-    let check_bool_bb = state.context.append_basic_block(function, "str_check_bool");
-    let check_none_bb = state.context.append_basic_block(function, "str_check_none");
-
-    let is_string_tag = state
-        .builder
-        .build_int_compare(inkwell::IntPredicate::EQ, value.tag, tag_const(state, TAG_STRING), "str_tag_is_string")
-        .map_err(builder_error)?;
-    // A Path carries a string id too, so it renders the same way.
-    let is_path_tag = state
-        .builder
-        .build_int_compare(inkwell::IntPredicate::EQ, value.tag, tag_const(state, TAG_PATH), "str_tag_is_path")
-        .map_err(builder_error)?;
-    let is_string = state
-        .builder
-        .build_or(is_string_tag, is_path_tag, "str_tag_texty")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_conditional_branch(is_string, string_bb, check_bool_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(check_bool_bb);
-    let is_bool = state
-        .builder
-        .build_int_compare(inkwell::IntPredicate::EQ, value.tag, tag_const(state, TAG_BOOL), "str_tag_is_bool")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_conditional_branch(is_bool, bool_bb, check_none_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(check_none_bb);
-    let is_none = state
-        .builder
-        .build_int_compare(inkwell::IntPredicate::EQ, value.tag, tag_const(state, TAG_NONE), "str_tag_is_none")
-        .map_err(builder_error)?;
-    let check_exception_bb = state
-        .context
-        .append_basic_block(function, "str_check_exception");
-    state
-        .builder
-        .build_conditional_branch(is_none, none_bb, check_exception_bb)
-        .map_err(builder_error)?;
-
-    // An exception's text is the message it was built with, so `str(e)` on a
-    // value whose tag only shows up at runtime -- `e.__cause__`, or an
-    // exception read out of a container -- still renders.
-    state.builder.position_at_end(check_exception_bb);
-    let exception_bb = state.context.append_basic_block(function, "str_is_exception");
-    let is_exception = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            value.tag,
-            tag_const(state, TAG_EXCEPTION),
-            "str_tag_is_exception",
-        )
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_conditional_branch(is_exception, exception_bb, number_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(exception_bb);
-    let exc_id = float_to_i32(state, value.value, "str_exc_runtime_id")?;
-    let exc_message = emit_exc_field(state, state.exc_messages_ptr, exc_id, "str_exc_runtime_msg")?;
-    let exc_message_f64 = state
-        .builder
-        .build_unsigned_int_to_float(exc_message, state.f64_type, "str_exc_runtime_msg_f64")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(result_ptr, exc_message_f64)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_unconditional_branch(after_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(none_bb);
-    state
-        .builder
-        .build_store(
-            result_ptr,
-            state.f64_type.const_float(state.none_string_id as f64),
-        )
-        .map_err(builder_error)?;
-    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
-
-    state.builder.position_at_end(string_bb);
-    state.builder.build_store(result_ptr, value.value).map_err(builder_error)?;
-    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
-
-    state.builder.position_at_end(bool_bb);
-    let bool_id = emit_bool_string_id(state, value.value)?;
-    state.builder.build_store(result_ptr, bool_id).map_err(builder_error)?;
-    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
-
-    state.builder.position_at_end(number_bb);
-    let number = emit_number_to_string(state, value.value)?;
-    state.builder.build_store(result_ptr, number.value).map_err(builder_error)?;
-    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
-
-    state.builder.position_at_end(after_bb);
     let id = state
         .builder
-        .build_load(state.f64_type, result_ptr, "str_result")
+        .build_call(
+            state.rt.get("pyib_str_of"),
+            &[value.value.into(), value.tag.into()],
+            "str_of",
+        )
         .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_of returned void".to_owned())?
         .into_float_value();
     Ok(RuntimeValue {
         value: id,

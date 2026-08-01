@@ -106,6 +106,12 @@ pub(crate) fn emit_free_lists<'ctx>(
 }
 
 
+/// Copy `source` into a fresh list and push it wearing `target_tag`.
+/// `pyib_list_copy` in runtime/containers.c.
+///
+/// One walk serves `list(xs)`, `tuple(xs)`, `xs.copy()` and `reversed(xs)`:
+/// the copy is the same either way, and only the tag the caller asks for and
+/// the direction differ.
 pub(crate) fn emit_list_copy<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -113,7 +119,21 @@ pub(crate) fn emit_list_copy<'ctx>(
     reverse: bool,
     target_tag: u64,
 ) -> Result<(), String> {
-    let target_id = allocate_list(state, unit)?;
+    let target_id = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_list_copy"),
+            &[
+                source.value.into(),
+                state.context.bool_type().const_int(reverse as u64, false).into(),
+            ],
+            "list_copy",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_list_copy returned void".to_owned())?
+        .into_int_value();
     let target = RuntimeValue {
         value: state
             .builder
@@ -121,36 +141,6 @@ pub(crate) fn emit_list_copy<'ctx>(
             .map_err(builder_error)?,
         tag: tag_const(state, target_tag),
     };
-    let length = emit_list_length(state, unit, source)?;
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "list_copy_i")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(index_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    emit_counted_loop(state, "list_copy", index_ptr, length, |state| {
-        let index = state
-            .builder
-            .build_load(state.i32_type, index_ptr, "list_copy_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        let source_index = if reverse {
-            let last = state
-                .builder
-                .build_int_sub(length, state.i32_type.const_int(1, false), "copy_last")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_int_sub(last, index, "copy_reverse_index")
-                .map_err(builder_error)?
-        } else {
-            index
-        };
-        let item = emit_list_load_index(state, unit, source, source_index)?;
-        emit_list_append_value(state, unit, target, item)
-    })?;
     push_value(state, unit, target)
 }
 
@@ -661,30 +651,22 @@ pub(crate) fn emit_list_clear<'ctx>(
     Ok(())
 }
 
+/// `xs.extend(ys)`. `pyib_list_extend` in runtime/containers.c.
 pub(crate) fn emit_list_extend_method<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
     source: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let src_len = emit_list_length(state, unit, source)?;
-    let i_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "extend_i")
-        .map_err(builder_error)?;
     state
         .builder
-        .build_store(i_ptr, state.i32_type.const_zero())
+        .build_call(
+            state.rt.get("pyib_list_extend"),
+            &[list.value.into(), source.value.into()],
+            "list_extend",
+        )
         .map_err(builder_error)?;
-    emit_counted_loop(state, "extend_loop", i_ptr, src_len, |state| {
-        let i = state
-            .builder
-            .build_load(state.i32_type, i_ptr, "extend_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        let item = emit_list_load_index(state, unit, source, i)?;
-        emit_list_append_value(state, unit, list, item)
-    })
+    Ok(())
 }
 
 pub(crate) fn emit_list_pop_at_index<'ctx>(
@@ -975,135 +957,38 @@ pub(crate) fn emit_list_index_value<'ctx>(
         .map_err(builder_error)
 }
 
+/// `xs.sort()`, in place. `pyib_list_sort` in runtime/containers.c.
+///
+/// This was a bubble sort emitted at every call site: `length` outer passes with
+/// no early exit, so each one ran `length * length` comparisons and each
+/// comparison was a call. The runtime does a stable merge instead.
 pub(crate) fn emit_list_sort<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let length = emit_list_length(state, unit, list)?;
-    let i_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "list_sort_i")
-        .map_err(builder_error)?;
     state
         .builder
-        .build_store(i_ptr, state.i32_type.const_zero())
+        .build_call(state.rt.get("pyib_list_sort"), &[list.value.into()], "list_sort")
         .map_err(builder_error)?;
-    emit_counted_loop(state, "list_sort_outer", i_ptr, length, |state| {
-        let j_ptr = state
-            .builder
-            .build_alloca(state.i32_type, "list_sort_j")
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(j_ptr, state.i32_type.const_zero())
-            .map_err(builder_error)?;
-        emit_counted_loop(state, "list_sort_inner", j_ptr, length, |state| {
-            let j = state
-                .builder
-                .build_load(state.i32_type, j_ptr, "list_sort_j_value")
-                .map_err(builder_error)?
-                .into_int_value();
-            let next = state
-                .builder
-                .build_int_add(j, state.i32_type.const_int(1, false), "list_sort_j_next")
-                .map_err(builder_error)?;
-            let in_bounds = state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::ULT,
-                    next,
-                    length,
-                    "sort_next_in_bounds",
-                )
-                .map_err(builder_error)?;
-            let current_block = state
-                .builder
-                .get_insert_block()
-                .ok_or_else(|| "missing current block while sorting list".to_owned())?;
-            let function = current_block
-                .get_parent()
-                .ok_or_else(|| "missing function while sorting list".to_owned())?;
-            let compare_bb = state
-                .context
-                .append_basic_block(function, "list_sort_compare");
-            let after_bb = state
-                .context
-                .append_basic_block(function, "list_sort_after_compare");
-            state
-                .builder
-                .build_conditional_branch(in_bounds, compare_bb, after_bb)
-                .map_err(builder_error)?;
-            state.builder.position_at_end(compare_bb);
-            let lhs = emit_list_load_index(state, unit, list, j)?;
-            let rhs = emit_list_load_index(state, unit, list, next)?;
-            // Element tags are only known at runtime, so route through the
-            // dynamic ordering: string elements have to be ordered by content,
-            // not by their table id.
-            let swap = emit_dynamic_ordering(state, ">", FloatPredicate::OGT, lhs, rhs)?;
-            let swap_bb = state.context.append_basic_block(function, "list_sort_swap");
-            state
-                .builder
-                .build_conditional_branch(swap, swap_bb, after_bb)
-                .map_err(builder_error)?;
-            state.builder.position_at_end(swap_bb);
-            emit_list_store_index(state, unit, list, j, rhs)?;
-            emit_list_store_index(state, unit, list, next, lhs)?;
-            state
-                .builder
-                .build_unconditional_branch(after_bb)
-                .map_err(builder_error)?;
-            state.builder.position_at_end(after_bb);
-            Ok(())
-        })
-    })
+    Ok(())
 }
 
+/// `xs.reverse()`, in place. `pyib_list_reverse` in runtime/containers.c.
 pub(crate) fn emit_list_reverse_in_place<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
+    _unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let length = emit_list_length(state, unit, list)?;
-    let half = state
-        .builder
-        .build_int_unsigned_div(
-            length,
-            state.i32_type.const_int(2, false),
-            "list_reverse_half",
-        )
-        .map_err(builder_error)?;
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "list_reverse_i")
-        .map_err(builder_error)?;
     state
         .builder
-        .build_store(index_ptr, state.i32_type.const_zero())
+        .build_call(
+            state.rt.get("pyib_list_reverse"),
+            &[list.value.into()],
+            "list_reverse",
+        )
         .map_err(builder_error)?;
-    emit_counted_loop(state, "list_reverse", index_ptr, half, |state| {
-        let index = state
-            .builder
-            .build_load(state.i32_type, index_ptr, "list_reverse_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        let last = state
-            .builder
-            .build_int_sub(
-                length,
-                state.i32_type.const_int(1, false),
-                "list_reverse_last",
-            )
-            .map_err(builder_error)?;
-        let opposite = state
-            .builder
-            .build_int_sub(last, index, "list_reverse_opposite")
-            .map_err(builder_error)?;
-        let lhs = emit_list_load_index(state, unit, list, index)?;
-        let rhs = emit_list_load_index(state, unit, list, opposite)?;
-        emit_list_store_index(state, unit, list, index, rhs)?;
-        emit_list_store_index(state, unit, list, opposite, lhs)
-    })
+    Ok(())
 }
 
 pub(crate) fn emit_list_length<'ctx>(

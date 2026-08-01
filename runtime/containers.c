@@ -213,6 +213,189 @@ void pyib_list_delete_at(double id_value, int32_t index) {
     pyib_list_lengths[id] = length - 1;
 }
 
+/* One element, so the value and its tag move together through the sort. */
+typedef struct {
+    double value;
+    int32_t tag;
+} pyib_element;
+
+/* Stable bottom-up merge, `scratch` sized like `items`.
+ *
+ * Stability is not a nicety here. `pyib_value_cmp` calls genuinely distinct
+ * values equal -- `1`, `True` and `1.0` all compare the same -- so an unstable
+ * sort would reorder them, and `[1, True]` printing as `[True, 1]` is an
+ * observable disagreement with CPython, whose sort is stable. */
+static void merge_sort_elements(pyib_element *items, pyib_element *scratch, int32_t length) {
+    for (int32_t width = 1; width < length; width *= 2) {
+        for (int32_t start = 0; start < length; start += width * 2) {
+            int32_t middle = start + width;
+            int32_t end = start + width * 2;
+            if (middle > length) {
+                middle = length;
+            }
+            if (end > length) {
+                end = length;
+            }
+            int32_t left = start;
+            int32_t right = middle;
+            int32_t out = start;
+            while (left < middle && right < end) {
+                /* `<= 0` takes from the left run on a tie, which is what keeps
+                 * equal elements in their original order. */
+                if (pyib_value_cmp(items[left].value, items[left].tag, items[right].value,
+                                   items[right].tag)
+                    <= 0) {
+                    scratch[out++] = items[left++];
+                } else {
+                    scratch[out++] = items[right++];
+                }
+            }
+            while (left < middle) {
+                scratch[out++] = items[left++];
+            }
+            while (right < end) {
+                scratch[out++] = items[right++];
+            }
+        }
+        for (int32_t i = 0; i < length; i++) {
+            items[i] = scratch[i];
+        }
+    }
+}
+
+/* `xs.sort()`.
+ *
+ * The emitted version was a bubble sort -- `length` outer passes with no early
+ * exit, so a 1,000-element list ran a million comparisons, each one a call.
+ *
+ * This is the one port that does *not* match its predecessor's allocation
+ * count, against the rule under *The runtime moves out*: two buffers per sort
+ * call, where the in-place bubble allocated nothing. That is deliberate. The
+ * allocations are per call rather than per element, and they buy O(n log n);
+ * the rule exists to stop a port quietly adding a malloc per operation, which
+ * this is not. */
+void pyib_list_sort(double id_value) {
+    int32_t id = pyib_list_index(id_value);
+    int32_t length = pyib_list_lengths[id];
+    if (length < 2) {
+        return;
+    }
+    double *values = pyib_list_value_ptrs[id];
+    int32_t *tags = pyib_list_tag_ptrs[id];
+
+    pyib_element *items = malloc((size_t)length * sizeof *items);
+    pyib_element *scratch = malloc((size_t)length * sizeof *scratch);
+    for (int32_t i = 0; i < length; i++) {
+        items[i].value = values[i];
+        items[i].tag = tags[i];
+    }
+    merge_sort_elements(items, scratch, length);
+    for (int32_t i = 0; i < length; i++) {
+        values[i] = items[i].value;
+        tags[i] = items[i].tag;
+    }
+    free(items);
+    free(scratch);
+}
+
+/* `xs.reverse()`, in place. */
+void pyib_list_reverse(double id_value) {
+    int32_t id = pyib_list_index(id_value);
+    int32_t length = pyib_list_lengths[id];
+    double *values = pyib_list_value_ptrs[id];
+    int32_t *tags = pyib_list_tag_ptrs[id];
+    for (int32_t i = 0; i < length / 2; i++) {
+        int32_t mirror = length - 1 - i;
+        double value = values[i];
+        values[i] = values[mirror];
+        values[mirror] = value;
+        int32_t tag = tags[i];
+        tags[i] = tags[mirror];
+        tags[mirror] = tag;
+    }
+}
+
+/* `sum(xs)`.
+ *
+ * Payloads only, matching the emitted version exactly -- which is why summing a
+ * list of strings adds table ids rather than raising the TypeError CPython
+ * does. Preserved rather than fixed here: changing it is a semantics decision,
+ * not a port. */
+double pyib_list_sum(double id_value) {
+    int32_t id = pyib_list_index(id_value);
+    int32_t length = pyib_list_lengths[id];
+    const double *values = pyib_list_value_ptrs[id];
+    double total = 0.0;
+    for (int32_t i = 0; i < length; i++) {
+        total += values[i];
+    }
+    return total;
+}
+
+/* `min(xs)` / `max(xs)`. The winning element's tag goes out through `out_tag`,
+ * because `min` of a list of strings is a string and not a raw table id.
+ *
+ * An empty list yields 0 rather than CPython's ValueError -- the emitted
+ * version read element 0 of an empty buffer, so this is at least deterministic,
+ * but it is still not the right answer. */
+double pyib_list_min_max(double id_value, bool want_max, int32_t *out_tag) {
+    int32_t id = pyib_list_index(id_value);
+    int32_t length = pyib_list_lengths[id];
+    const double *values = pyib_list_value_ptrs[id];
+    const int32_t *tags = pyib_list_tag_ptrs[id];
+    if (length <= 0) {
+        *out_tag = PYIB_TAG_NUMBER;
+        return 0.0;
+    }
+
+    double best = values[0];
+    int32_t best_tag = tags[0];
+    for (int32_t i = 1; i < length; i++) {
+        int32_t order = pyib_value_cmp(values[i], tags[i], best, best_tag);
+        /* Strictly better only, so the *first* of several equal elements wins --
+         * which is what CPython returns. */
+        if (want_max ? order > 0 : order < 0) {
+            best = values[i];
+            best_tag = tags[i];
+        }
+    }
+    *out_tag = best_tag;
+    return best;
+}
+
+/* Copy every element into a fresh list, optionally back to front. Backs
+ * `list(xs)`, `tuple(xs)`, `xs.copy()` and `reversed(xs)`; the caller tags the
+ * result, which is what makes the list and tuple cases the same code. */
+int32_t pyib_list_copy(double id_value, bool reverse) {
+    int32_t source = pyib_list_index(id_value);
+    int32_t length = pyib_list_lengths[source];
+    int32_t out = pyib_list_new();
+    /* Re-read after `pyib_list_new`: allocating grew the outer table, so the
+     * pointer taken before it would be stale. */
+    const double *values = pyib_list_value_ptrs[source];
+    const int32_t *tags = pyib_list_tag_ptrs[source];
+    for (int32_t i = 0; i < length; i++) {
+        int32_t at = reverse ? length - 1 - i : i;
+        pyib_list_append((double)out, values[at], tags[at]);
+    }
+    return out;
+}
+
+/* `xs.extend(ys)`, and the same walk behind `list(...)` with a starred
+ * argument. Appending to `list` cannot move `source`'s buffer unless they are
+ * the same list, so the length is taken once up front -- which also makes
+ * `xs.extend(xs)` terminate, copying the original contents once. */
+void pyib_list_extend(double list, double source) {
+    int32_t from = pyib_list_index(source);
+    int32_t length = pyib_list_lengths[from];
+    for (int32_t i = 0; i < length; i++) {
+        /* Re-read each time: appending to `list` can realloc `from`'s buffer
+         * when the two are the same id. */
+        pyib_list_append((double)list, pyib_list_value_ptrs[from][i],
+                         pyib_list_tag_ptrs[from][i]);
+    }
+}
+
 void pyib_list_free_all(void) {
     for (int32_t id = 0; id < pyib_next_list_id; id++) {
         free(pyib_list_value_ptrs[id]);
@@ -455,6 +638,37 @@ void pyib_dict_store(double id_value, double key, int32_t key_tag, double value,
     pyib_dict_lengths[id] = length + 1;
 
     dict_index_insert(id, length, hash);
+}
+
+/* `.keys()` / `.values()` as a fresh list, in insertion order -- which is what
+ * the entry columns are, so this is a straight walk of 0..length. */
+int32_t pyib_dict_keys_or_values(double id_value, bool want_keys) {
+    int32_t dict = pyib_dict_index(id_value);
+    int32_t length = pyib_dict_lengths[dict];
+    int32_t out = pyib_list_new();
+    for (int32_t i = 0; i < length; i++) {
+        double value = want_keys ? pyib_dict_key_values[dict][i] : pyib_dict_values[dict][i];
+        int32_t tag = want_keys ? pyib_dict_key_tags[dict][i] : pyib_dict_value_tags[dict][i];
+        pyib_list_append((double)out, value, tag);
+    }
+    return out;
+}
+
+/* `.items()`: a list of `(key, value)` pairs, each pair a two-element list
+ * wearing the tuple tag -- lists and tuples share storage here. */
+int32_t pyib_dict_items(double id_value) {
+    int32_t dict = pyib_dict_index(id_value);
+    int32_t length = pyib_dict_lengths[dict];
+    int32_t out = pyib_list_new();
+    for (int32_t i = 0; i < length; i++) {
+        int32_t pair = pyib_list_new();
+        pyib_list_append((double)pair, pyib_dict_key_values[dict][i],
+                         pyib_dict_key_tags[dict][i]);
+        pyib_list_append((double)pair, pyib_dict_values[dict][i],
+                         pyib_dict_value_tags[dict][i]);
+        pyib_list_append((double)out, (double)pair, PYIB_TAG_TUPLE);
+    }
+    return out;
 }
 
 void pyib_dict_free_all(void) {

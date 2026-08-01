@@ -230,10 +230,6 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) memcpy_fn: FunctionValue<'ctx>,
     pub(crate) memcmp_fn: FunctionValue<'ctx>,
     pub(crate) strlen_fn: FunctionValue<'ctx>,
-    /// `int(s)` / `float(s)`. libc does the parsing so the accepted syntax is
-    /// C's, which agrees with CPython on everything but `_` digit separators.
-    pub(crate) strtol_fn: FunctionValue<'ctx>,
-    pub(crate) strtod_fn: FunctionValue<'ctx>,
     /// `mkdir(path, mode)` and `access(path, mode)`. Deliberately not `stat`:
     /// reading `struct stat` means depending on its layout, which is why
     /// `is_dir`/`is_file` are still absent while `exists` is not.
@@ -450,6 +446,8 @@ pub(crate) struct UnitState<'ctx> {
     pub(crate) known_tag_stack: Vec<Option<u64>>,
     pub(crate) known_argparser_id_stack: Vec<Option<usize>>,
     pub(crate) range_for_iters: HashSet<usize>,
+    /// See `SpecializationInfo::integer_ops`.
+    pub(crate) integer_ops: HashSet<usize>,
     pub(crate) slice_slots: HashMap<u32, SliceSlots<'ctx>>,
     pub(crate) next_slice_id: u32,
     pub(crate) none_stack: Vec<bool>,
@@ -619,6 +617,10 @@ pub(crate) struct SpecializationInfo {
     /// tracking has to give up.
     pub(crate) stable_tag_locals: HashMap<String, u64>,
     pub(crate) range_for_iters: HashSet<usize>,
+    /// Offsets of arithmetic whose operands are both provably Python ints and
+    /// whose result can leave the exactly-representable range. Only these get
+    /// the 2^53 check -- see `emit_integer_range_check`.
+    pub(crate) integer_ops: HashSet<usize>,
 }
 
 #[derive(Clone, Debug)]

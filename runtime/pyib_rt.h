@@ -173,6 +173,20 @@ double pyib_str_format(const char *prefix, int32_t prefix_len, double arg, const
 double pyib_str_split(double subject, double separator);
 double pyib_str_join(double separator, double items);
 
+/* `int(s)` / `float(s)`. Writes the value through `out` and returns whether the
+ * whole string was a valid literal; a partial parse is a ValueError in CPython,
+ * which the emitter raises on a false return. */
+bool pyib_str_parse_number(double subject, bool want_int, double *out);
+
+/* Install the ids of "None", "True" and "False". Called once from `main`
+ * alongside `pyib_str_table_init`; `pyib_str_of` needs them to render a None or
+ * a bool as a table id rather than as text. */
+void pyib_str_wellknown_init(int32_t none_id, int32_t true_id, int32_t false_id);
+
+/* `str(x)` for a tag only known at runtime, as a string id. The compile-time
+ * cases stay in the emitter, where the dispatch folds to one arm. */
+double pyib_str_of(double value, int32_t tag);
+
 /* ------------------------------------------------------------------- tags */
 
 /* The tag half of a value. These must agree with `src/compiler/types.rs`; the
@@ -276,6 +290,27 @@ void pyib_dict_store(double id, double key, int32_t key_tag, double value, int32
 /* Hash agreeing with `pyib_deep_equal`; see the note above the definition in
  * equal.c. Exposed for the test that checks the two agree. */
 int32_t pyib_hash_value(double value, int32_t tag);
+
+/* Three-way ordering agreeing with `pyib_deep_equal`: two strings by content,
+ * anything else by payload. Backs `sort`, and `<`/`>` on a runtime tag. */
+int32_t pyib_value_cmp(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag);
+
+/* `xs.sort()` and `xs.reverse()`, both in place. The sort is stable, which
+ * matters because the ordering above calls `1` and `True` equal. */
+void pyib_list_sort(double id);
+void pyib_list_reverse(double id);
+
+/* Whole-list scans. `min_max` reports the winner's tag through `out_tag`. */
+double pyib_list_sum(double id);
+double pyib_list_min_max(double id, bool want_max, int32_t *out_tag);
+
+/* Build a fresh list: a copy (optionally reversed), or a dict's key, value or
+ * item column. The caller tags the result, which is what lets one copy serve
+ * both `list(xs)` and `tuple(xs)`. */
+int32_t pyib_list_copy(double id, bool reverse);
+void pyib_list_extend(double list, double source);
+int32_t pyib_dict_keys_or_values(double id, bool want_keys);
+int32_t pyib_dict_items(double id);
 
 /* Shift to open or close a gap at `index`, backing `insert` / `remove` / `pop`.
  * The index is the caller's, already checked -- see the note at the definition. */

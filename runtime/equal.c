@@ -115,6 +115,29 @@ bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
     }
 }
 
+/* ------------------------------------------------------------ ordering */
+
+/* Three-way ordering: negative, zero, positive as `lhs` sorts before, with, or
+ * after `rhs`.
+ *
+ * This is `emit_dynamic_ordering`'s rule, and it lives beside `pyib_deep_equal`
+ * for the same reason the hash below does -- the two have to agree. Two strings
+ * order by content; anything else orders by payload, which is what makes `1`,
+ * `True` and `1.0` all compare equal here exactly as they do above.
+ *
+ * Deliberately not a total order over mixed types: comparing a string with a
+ * number orders their payloads, which is meaningless but is what the emitted
+ * version did, and CPython raises TypeError there rather than defining one. */
+int32_t pyib_value_cmp(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
+    if (lhs_tag == PYIB_TAG_STRING && rhs_tag == PYIB_TAG_STRING) {
+        return pyib_string_cmp(lhs, rhs);
+    }
+    if (lhs < rhs) {
+        return -1;
+    }
+    return lhs > rhs ? 1 : 0;
+}
+
 /* ------------------------------------------------------------- hashing */
 
 /* `pyib_hash_value` backs dict lookup, and it lives here rather than next to the

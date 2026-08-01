@@ -343,6 +343,49 @@ promoting to float. Silent promotion would trade a loud limit for a quiet wrong
 answer, which is the opposite of this project's philosophy. A boxed bigint can
 be added later as a runtime function — cheap, now that the runtime is Rust.
 
+**The property is already in, ahead of the representation.** Losing exactness
+past 2^53 was the one place the compiler produced a wrong answer *quietly* —
+`2**53 + 1` printed 9007199254740992 and said nothing — so the trap landed
+first, at 2^53, which is looser than the 46 bits above and so accepts everything
+the eventual design will. `emit_integer_range_check` is one compare against the
+result, and the whole difficulty is knowing when to emit it: pyib has one number
+type, so `1e300 * 2` is arithmetic whose double result *is* what CPython
+computes, and trapping there would kill a correct program.
+
+That gate is an `Integer` type under `Number` in the specializer's lattice —
+`Num → Int | Float`, the split this document already wanted. Int-ness is seeded
+where it is provable (an integer literal, `LOAD_SMALL_INT`, `len`, `int`, a
+`range` loop variable) and propagated through the existing fixpoint, so an
+accumulator keeps it across the back edge while a float reaching it anywhere
+disarms the check. Nothing unprovable is marked; a parameter is `Top` and its
+arithmetic goes unchecked, which is the old silent behaviour and not a
+regression. `//`, `%` and the bitwise operators cannot grow a magnitude, and `/`
+is float division, so only `+`, `-` and `*` are checked. (`<<` would qualify;
+the emitter rejects shifts outright, so none reaches a check — the README's
+operator list is wrong about that.)
+
+Two costs worth knowing:
+
+* The limit is inclusive, and that is load-bearing rather than an off-by-one:
+  the check sees the *rounded* result, and `2**53 + 1` rounds down to exactly
+  2^53, so a strict `>` would miss the smallest wrong answer there is. The price
+  is that a result landing exactly on 2^53 traps even when it was computed
+  exactly. Reporting only genuine precision loss means 2Sum on every add and an
+  FMA on every product.
+* **A branch per checked operation, and on a tight loop that is not free.**
+  `benchmark_n_queens` goes 10.8ms → 14.6ms (+35%); `fib` +2%; the knapsack
+  benchmark is unchanged because its arithmetic runs on parameters and is never
+  marked. The n_queens cost is a single check on `col = col + 1` in the
+  innermost recursive loop, and no cheap bound removes it — `col` is an
+  induction variable compared against a *parameter*, so proving it small needs
+  interprocedural constant propagation. `llvm.expect` on the branch changed
+  nothing, byte for byte.
+
+The second cost is an argument for the representation change rather than against
+the check: with a real integer tag this becomes `llvm.sadd.with.overflow`, which
+is a flag read rather than a compare, and exact rather than conservative. The
+expensive imprecise version is what the interim float representation forces.
+
 This change touches the runtime ABI and codegen only. The IR is representation
 agnostic, which is why it is scheduled after the IR lands.
 
@@ -511,7 +554,7 @@ top-level check. Add the layers underneath it that make a failure *locatable*:
 Sequenced so the test suite stays green at every step and each stage ships value
 on its own. No rewrite.
 
-**Stage 0 — extract the runtime.** *Strings done; the rest outstanding.*
+**Stage 0 — extract the runtime.** *Done.*
 
 The boundary exists: `runtime/` compiled by `build.rs` into `libpyib_rt.a`,
 embedded in the pyib binary and linked into every compiled program;
@@ -597,9 +640,64 @@ emitter for the same reason.
 programs, because none of them call these methods -- unlike the scans, which
 every attribute access reached.
 
-Still to move: `heap_strings.rs`'s remaining builders, and `split` / `join`,
-which were left behind because they build lists -- the tables having moved is
-what unblocks them.
+`split` / `join` followed once the list tables were there to build into.
+
+**Then the last of `heap_strings.rs`.** `int(s)` / `float(s)` was ~130 lines of
+emitted parsing -- strtol/strtod, a pointer comparison to tell a partial parse
+from a whole one, and a hand-emitted loop skipping trailing whitespace. It is
+`pyib_str_parse_number` now, reporting validity as a bool with the ValueError
+left in the emitter: the same split `pyib_str_find` established, because the
+runtime cannot construct a Python exception. `emit_is_space` and the `strtol` /
+`strtod` declarations fell dead with it.
+
+The runtime `str()` dispatch went too, as `pyib_str_of` -- seven basic blocks of
+tag comparisons emitted at every call site where the tag was not a constant.
+It sits beside `pyib_print_value`, which does the same dispatch, and being
+neighbours in C is what makes it checkable that they agree on a Path and on an
+exception. The *known*-tag cases deliberately stayed emitted: there the dispatch
+folds to one arm and the call would be the whole cost, which is the lesson
+recorded above. Rendering a None or a bool needs the ids the interner gave
+"None" / "True" / "False", so `pyib_str_wellknown_init` installs them next to
+the string table itself.
+
+**Then the container operations the staging notes above had not enumerated.**
+`sum`, `min`/`max`, `copy` (which serves `list()`, `tuple()`, `.copy()` and
+`reversed()`), `extend`, and a dict's `.keys()` / `.values()` / `.items()` were
+all still emitted counted loops. `min`/`max` needed an ordering primitive, so
+`pyib_value_cmp` joined `pyib_deep_equal` in `equal.c` -- same file for the same
+reason as the hash: the two have to agree, and `1`, `True` and `1.0` comparing
+equal is a property of both.
+
+**`sort` is the one worth calling out.** It was a *bubble* sort: `length` outer
+passes with no early exit, so a 1,200-element list ran ~1.4M comparisons and
+each one was a call. It is a stable bottom-up merge now. Stability is not a
+nicety -- `pyib_value_cmp` calls genuinely distinct values equal, so an unstable
+sort would reorder `[1, True]` observably, and CPython's sort is stable.
+`tests/list_sort_order.py` pins that, along with the tail handling a merge has
+and a bubble does not.
+
+This is the one port that does not match its predecessor's allocation count,
+against the rule under *The runtime moves out*: two buffers per sort call where
+the bubble allocated nothing. Deliberate -- the allocations are per call rather
+than per element, and they buy O(n log n). The rule exists to catch a malloc
+added per *operation*, which this is not.
+
+| | before | after |
+|---|---|---|
+| sort benchmark (12 x 1,200 elements) | 14ms | **1ms** |
+| `dict_methods.py` `.text` | 21,001 | **12,597** |
+| `numeric_conversion.py` `.text` | 16,772 | **15,780** |
+| `list_methods_sort.py` `.text` | 7,022 | 7,338 |
+| eight programs, total `.text` | 102,473 | **92,393** |
+
+`list_methods_sort` is the honest counter-example: a merge sort is more code
+than a bubble sort, so that one grew 4.5% to run 14x faster.
+
+What is left in the emitter is not runtime logic. `unpack_star` and the `pop`
+shift are tied to the operand stack, the exception tuple builder belongs to
+`exceptions.rs`, and the `os.path` / `pathlib` / `os.environ` loops are the
+~3,000 lines *Stdlib as data* is about -- a different stage, and a table
+problem rather than a port.
 
 **Then attribute slots, which removed the largest of those scans rather than
 relocating it.** Collapsing `emit_dict_find_index` into one `pyib_dict_find`

@@ -883,3 +883,82 @@ double pyib_str_join(double separator, double items) {
     }
     return pyib_str_adopt(buffer, total);
 }
+
+/* Ids of "None", "True" and "False" in the constant table.
+ *
+ * `str()` of a None or a bool has to hand back an *id*, not text, and only the
+ * generated module knows where the interner put those three -- so they are
+ * installed once, next to the table itself. -1 until then; nothing can call
+ * `pyib_str_of` before `main` runs the installers. */
+static int32_t wellknown_none_id = -1;
+static int32_t wellknown_true_id = -1;
+static int32_t wellknown_false_id = -1;
+
+void pyib_str_wellknown_init(int32_t none_id, int32_t true_id, int32_t false_id) {
+    wellknown_none_id = none_id;
+    wellknown_true_id = true_id;
+    wellknown_false_id = false_id;
+}
+
+/* `str(x)` where the tag is only known at runtime.
+ *
+ * The compile-time cases stay in the emitter -- with a known tag this folds to
+ * one arm and the call would be the whole cost, which is the lesson the printer
+ * port recorded. This is the other path: a value out of a container, or an
+ * `__cause__`, where the tag is a load.
+ *
+ * Rendering agrees with `pyib_print_value` next door by construction for the
+ * cases they share: a Path renders as its text like a string, and an exception
+ * as the message it was built with. */
+double pyib_str_of(double value, int32_t tag) {
+    switch (tag) {
+    /* Already a string id. A Path's payload is one too, which is what makes
+     * `str(Path("/a"))` the text rather than a repr. */
+    case PYIB_TAG_STRING:
+    case PYIB_TAG_PATH:
+        return value;
+
+    case PYIB_TAG_BOOL:
+        return (double)(value != 0.0 ? wellknown_true_id : wellknown_false_id);
+
+    case PYIB_TAG_NONE:
+        return (double)wellknown_none_id;
+
+    case PYIB_TAG_EXCEPTION:
+        return (double)(uint32_t)pyib_exc_messages[pyib_exc_index(value)];
+
+    /* Numbers, and anything without a rendering of its own. */
+    default:
+        return pyib_str_from_number(value);
+    }
+}
+
+/* `int(s)` / `float(s)`.
+ *
+ * libc does the parsing, so the accepted syntax is C's -- which agrees with
+ * CPython on everything but `_` digit separators. The work here is deciding
+ * whether the whole string was consumed: CPython treats a partial parse as a
+ * ValueError rather than taking the prefix's value, and both functions allow
+ * surrounding whitespace (strtol and strtod skip it on the left themselves, so
+ * only the tail is walked here).
+ *
+ * Returning a flag rather than raising follows the split `pyib_str_find`
+ * established: the runtime cannot build a Python exception -- `exceptions.rs`
+ * owns that -- so it reports and the emitter raises. */
+bool pyib_str_parse_number(double subject, bool want_int, double *out) {
+    const char *text = str_ptr(subject);
+    char *end = NULL;
+
+    *out = want_int ? (double)strtol(text, &end, 10) : strtod(text, &end);
+
+    /* `end == text` means nothing converted: an empty string, or one starting
+     * with something that is not a number. */
+    if (end == text) {
+        return false;
+    }
+    while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r' || *end == '\f'
+           || *end == '\v') {
+        end++;
+    }
+    return *end == '\0';
+}

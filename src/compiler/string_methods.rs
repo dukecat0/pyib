@@ -612,35 +612,6 @@ pub(crate) fn emit_string_contains<'ctx>(
         .map_err(builder_error)
 }
 
-/// True when `byte` is one of the ASCII whitespace characters `str.strip()`
-/// removes: space, tab, newline, carriage return, vertical tab, form feed.
-pub(crate) fn emit_is_space<'ctx>(
-    state: &CompilerState<'ctx>,
-    byte: IntValue<'ctx>,
-) -> Result<IntValue<'ctx>, String> {
-    let i8_type = state.context.i8_type();
-    let mut result: Option<IntValue<'ctx>> = None;
-    for candidate in [b' ', b'\t', b'\n', b'\r', 0x0b, 0x0c] {
-        let is_match = state
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::EQ,
-                byte,
-                i8_type.const_int(candidate as u64, false),
-                "space_eq",
-            )
-            .map_err(builder_error)?;
-        result = Some(match result {
-            Some(previous) => state
-                .builder
-                .build_or(previous, is_match, "space_or")
-                .map_err(builder_error)?,
-            None => is_match,
-        });
-    }
-    result.ok_or_else(|| "no whitespace candidates".to_owned())
-}
-
 /// `s.count(sub)`, served by the C runtime. This thin wrapper exists so the
 /// shared string/list dispatch in `calls.rs` can call `count` by name; the
 /// direct method path reaches `pyib_str_count` through `emit_rt_string`.
