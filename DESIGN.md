@@ -936,9 +936,11 @@ costs what the table above says; it is simply no longer the largest term.
 Write a *bytecode* → IR lowerer reusing `python_bridge`, and codegen from IR. The
 pipeline becomes bytecode → IR → LLVM with tests still green.
 
-*In progress: the IR, verifier, printer and lowerer are in `src/ir/`; codegen
-from it is not written, so nothing consumes the IR yet and the emitter path is
-untouched.*
+*In progress: the IR, verifier, printer and lowerer are in `src/ir/`, and
+codegen from it is in `src/compiler/ir_codegen.rs`. `PYIB_USE_IR=1` routes every
+unit that lowers through bytecode → IR → LLVM; **the whole differential suite
+passes both ways**. Off by default until Stage 2 gives codegen tags to work
+with.*
 
 The module is `src/ir/` rather than a crate, because the split buys nothing
 until there is a second consumer. What it already buys is the property the
@@ -962,24 +964,84 @@ Two deliberate departures from the sketch above:
   the next thing to add, and are what unblock `for`, comprehensions and `with`.
 
 The lowerer **refuses by name rather than guessing**, which is what lets units
-move over one construct at a time. Measured over `tests/` — 363 units:
+move over one construct at a time. The funnel over `tests/` — 363 units:
 
 | | |
 |---|---|
-| lowered *and verified* | **73** |
+| lowered *and verified* | **56** |
 | lowered but failing the verifier | **0** |
+| lowered but refused by codegen | **0** |
 
-The zero is the number that matters: everything the lowerer produces is
-well-formed by the verifier's rules, so every one of the remaining 290 is an
-honest "not supported yet" rather than a silent bug. The refusals rank:
-nested `def` (58, a code object constant — the module body of any program with
-a function), `LOAD_ATTR`/`STORE_ATTR` (83), generators (40), exception tables
-(23), `BUILD_LIST` (23). Attributes and list literals are the cheapest next
-wins; block params are the one that unlocks a whole class.
+Both zeros matter. The first says everything the lowerer produces is well-formed
+by the verifier's rules, so each of the remaining 307 is an honest "not supported
+yet" rather than a silent bug. The second says codegen now takes everything the
+lowerer offers — see below.
+
+**One refusal was a correctness fix, not a limit.** An earlier cut lowered 73
+units, and 17 of those were wrong: `LOAD_GLOBAL` / `STORE_NAME` of a *module
+global* became a plain local, so a read would have found an empty slot and
+returned a plausible zero rather than failing. The IR has no global form yet, so
+those now refuse by name. Coverage went down and correctness went up, which is
+the right direction to be caught in before codegen existed.
+
+The remaining refusals rank: nested `def` (a code object constant — the module
+body of any program with a function), `LOAD_ATTR`/`STORE_ATTR`, generators,
+exception tables, `BUILD_LIST`, and module globals. Attributes and list literals
+are the cheapest next wins; block params are the one that unlocks a whole class,
+and a global form is what unlocks module bodies.
 
 `PYIB_EMIT_IR=1` writes `<output>.ir` beside the `.ll`, which is how that table
 was produced. It is an environment variable rather than a flag because the CLI
 is still two positional arguments — see *Loose ends*.
+
+### Codegen from the IR
+
+`src/compiler/ir_codegen.rs`, not `src/ir/`: the IR must not know about
+`inkwell`, so its consumer lives with the rest of the emitter. It becomes
+`pyib-codegen` at the crate split.
+
+Under `PYIB_USE_IR=1`, **all 56 units the lowerer accepts** across the 80 test
+programs are emitted from the IR, and the entire differential suite passes —
+same stdout, same exit codes, the four fuzzers included. On `fib.py`, which is
+emitted entirely from the IR, `.text` comes out **byte-identical** at 1,573 and
+the runtime is within noise of the emitter's (288ms against 285ms). That
+equivalence is the point of the stage; the flag stays off only because coverage
+is partial, and widening it is now purely a lowerer problem.
+
+`can_emit` decides every refusal *before* a block is appended, and has to:
+emission cannot be abandoned halfway, because the blocks are already on the LLVM
+function and falling back would leave the emitter's entry block behind a
+half-built one. It started out rejecting every builtin but `print`; `len`,
+`str`, `int`, `float` and `abs` now route to the same helpers the emitter's own
+`CallTarget` arms use, so the two cannot disagree about a corner. What is left
+in it is arity, an unresolvable call target, and a callee that is a generator —
+none of which any currently-lowering unit hits.
+
+`PYIB_USE_IR=1` also prints an `ir-skip:` line per unit that lowered and was
+then refused, which is the list to work down. It is empty today.
+
+**One deliberate compromise.** Arithmetic, comparison and calls are emitted by
+handing the operands to the existing emitter helpers through a scratch
+`UnitState`, rather than by building the float ops in codegen. DESIGN.md wants
+codegen dumb — one arm per `Inst` — and this is not that yet. It is the right
+first step anyway: those helpers carry semantics that are easy to get subtly
+wrong and expensive to find through a differential test (`//` is floored, `+`
+dispatches to string concatenation on a runtime tag, `==` has its own rule
+order). Reusing them makes the IR path identical *by construction* to the one it
+replaces, which is exactly what licenses running the suite both ways and
+comparing. Replacing them with direct emission is a follow-up that can then be
+validated against a known-good baseline rather than against nothing.
+
+Two bugs worth recording, because both were found by tooling rather than by a
+failing program:
+
+* LLVM's own verifier caught an entry block whose terminator was followed by
+  allocas — `helper_unit_state` builds its allocas at the builder's current
+  position, and the scratch state was being created after the branch.
+* `helper_unit_state` leaves `sp` uninitialised, which is harmless for its
+  existing callers because none of them push. This one does. An undef `sp`
+  means every push writes at a garbage offset, and it surfaced as `fib(40)`
+  returning `40`: the comparison driving the base case was reading noise.
 
 **Stage 2 — move analysis into passes.** Retire `analysis.rs`, `pruning.rs`, and
 `specialize.rs` incrementally as their logic moves into the tag lattice.

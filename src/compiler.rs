@@ -33,6 +33,9 @@ mod equality;
 mod exceptions;
 mod heap_strings;
 mod instruction;
+// Codegen from `crate::ir`. Here rather than under `src/ir/` because the IR
+// must stay free of `inkwell`; this is its consumer.
+mod ir_codegen;
 mod iteration;
 mod lists;
 mod generators;
@@ -70,6 +73,7 @@ use equality::*;
 use exceptions::*;
 use heap_strings::*;
 use instruction::*;
+use ir_codegen::*;
 use iteration::*;
 use lists::*;
 use generators::*;

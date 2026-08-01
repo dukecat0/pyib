@@ -30,10 +30,9 @@ pub mod verify;
 #[cfg(test)]
 mod tests;
 
-pub use lower::{lower_unit, LowerError};
-pub use print::{print_func, print_program};
-pub use types::{
-    BinOp, Block, BlockId, Builtin, CmpOp, Const, Func, Inst, LocalId, Program, Terminator, UnOp,
-    ValueId,
-};
-pub use verify::{verify_func, verify_program, VerifyError};
+// Convenience re-exports for the consumers there are. Everything else stays
+// reachable through the modules above, which are public.
+pub use lower::lower_unit;
+pub use print::print_func;
+pub use types::{Builtin, Const, Func, Inst, Terminator, UnOp, ValueId};
+pub use verify::verify_func;

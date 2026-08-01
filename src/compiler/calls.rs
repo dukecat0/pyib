@@ -1681,7 +1681,7 @@ pub(crate) fn emit_list_method<'ctx>(
 /// A string has to be parsed; anything else is already a number and only needs
 /// truncating, for `int`. The two used to share the truncating path, which read
 /// a string's table id as its value.
-fn emit_numeric_conversion<'ctx>(
+pub(crate) fn emit_numeric_conversion<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,

@@ -427,6 +427,17 @@ fn lower_inst(
                 lowering.callees.push(callee);
                 return Ok(());
             }
+            // `LOAD_FAST` is the only load that certainly names a local.
+            // `LOAD_NAME` / `LOAD_GLOBAL` reaching here is a module global or a
+            // builtin outside the modelled set, and treating either as a local
+            // would read a fresh empty slot instead -- silently, and with a
+            // plausible zero. The IR has no global yet, so this refuses.
+            if instruction.opname != "LOAD_FAST" {
+                return Err(lowering.refuse(
+                    Some(instruction),
+                    format!("'{name}' is a module global or an unmodelled builtin"),
+                ));
+            }
             let local = lowering.func.local(&name);
             let dst = lowering.func.new_value();
             lowering
@@ -440,6 +451,15 @@ fn lower_inst(
             let Some(name) = name_of(instruction) else {
                 return Err(lowering.refuse(Some(instruction), "store without a name"));
             };
+            // Same asymmetry as the loads: a `STORE_NAME` at module level binds
+            // a global that other units read, and writing it to a local slot
+            // would lose the binding rather than fail.
+            if instruction.opname != "STORE_FAST" {
+                return Err(lowering.refuse(
+                    Some(instruction),
+                    format!("'{name}' is a module global, which the IR has no form for yet"),
+                ));
+            }
             let val = lowering.pop(instruction)?;
             let local = lowering.func.local(&name);
             lowering

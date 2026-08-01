@@ -1,0 +1,522 @@
+use super::*;
+use crate::ir;
+use std::collections::HashMap;
+
+// Codegen from the IR.
+//
+// This lives here rather than in `src/ir/` on purpose: the IR must not know
+// about `inkwell`, because a pass being testable without an LLVM context is the
+// whole reason it exists. Codegen is the consumer, so it sits with the rest of
+// the emitter. It becomes `pyib-codegen` at the crate split.
+//
+// A unit reaches here only if `ir::lower_unit` accepted it and the verifier
+// passed. Anything this cannot emit returns `Err`, and the caller falls back to
+// the emitter -- so a gap here is a slower compile, never a wrong program.
+//
+// ONE DELIBERATE COMPROMISE. Arithmetic, comparison and calls are emitted by
+// handing the operands to the *existing* emitter helpers through a scratch
+// `UnitState`, rather than by building the float ops here. DESIGN.md wants
+// codegen dumb -- one match arm per `Inst`, no dispatch decisions -- and this is
+// not that yet.
+//
+// It is the right first step regardless. Those helpers carry semantics that are
+// easy to get subtly wrong and expensive to debug through a differential test:
+// `//` is a floored division rather than a truncated one, `+` has to dispatch to
+// string concatenation on a runtime tag, and `==` has its own rule order.
+// Reusing them makes the IR path *identical by construction* to the path it is
+// replacing, which is what lets the whole suite be run both ways and compared.
+// Replacing them with direct emission is a follow-up that can then be validated
+// against a known-good baseline instead of against nothing.
+//
+// The IR itself has no operand stack. The scratch `UnitState` is an emission
+// detail, used two values at a time and never across an instruction boundary.
+
+/// The emitter helpers reached below all take a `UnitState`. Nothing in it is
+/// meaningful here -- the stack is used as a two-slot scratchpad and the local
+/// map is empty, because locals are resolved through `slots` instead.
+fn scratch_unit<'ctx>(
+    state: &CompilerState<'ctx>,
+    func_name: &str,
+) -> Result<UnitState<'ctx>, String> {
+    let mut unit = helper_unit_state(state)?;
+    unit.unit_name = func_name.to_owned();
+    unit.module = func_name
+        .split(':')
+        .next()
+        .unwrap_or("__main__")
+        .to_owned();
+    // `helper_unit_state` leaves `sp` uninitialised, which is safe for its
+    // existing callers because none of them push. This one does, and an undef
+    // `sp` means every push writes at a garbage offset and every pop reads one
+    // back -- it showed up as `fib(40)` returning 40, because the comparison
+    // driving the base case came back as noise.
+    state
+        .builder
+        .build_store(unit.sp_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    Ok(unit)
+}
+
+/// A local's `(value, tag)` alloca pair. Always tagged: the IR carries no type
+/// information yet, so nothing here can justify unboxing one.
+struct Slot<'ctx> {
+    value: PointerValue<'ctx>,
+    tag: PointerValue<'ctx>,
+}
+
+/// A synthetic instruction for the emitter helpers that take one only to build
+/// an error message. Nothing reads its operands.
+fn placeholder_instruction(name: &str) -> PyInstruction {
+    PyInstruction {
+        opname: name.to_owned(),
+        arg: None,
+        argval: JsonValue::Null,
+        argrepr: String::new(),
+        offset: 0,
+    }
+}
+
+fn tagged(runtime: RuntimeValue<'_>) -> StackValueInfo<'_> {
+    StackValueInfo {
+        runtime,
+        known_string_id: None,
+        known_tag: None,
+        known_argparser_id: None,
+    }
+}
+
+/// Everything this codegen would refuse, checked before a single block is
+/// appended.
+///
+/// Emission cannot be abandoned halfway: the blocks are already on the LLVM
+/// function, and falling back would leave the emitter's own entry block behind
+/// a half-built IR one. So every refusal is decided here, and `emit_func_from_ir`
+/// only fails on what would be an outright bug.
+fn can_emit(state: &CompilerState<'_>, func: &ir::Func, module: &str) -> Result<(), String> {
+    for block in &func.blocks {
+        for inst in &block.insts {
+            match inst {
+                ir::Inst::CallStatic { func: callee, .. } => {
+                    let qualname = state.resolve_symbol(module, callee);
+                    if !state.functions.contains_key(&qualname) {
+                        return Err(format!("call target '{callee}' is not a compiled unit"));
+                    }
+                    // A generator is *built* rather than called, with a
+                    // different signature; the IR has no form for that yet.
+                    if state.generators.contains_key(&qualname) {
+                        return Err(format!("'{callee}' is a generator"));
+                    }
+                }
+                ir::Inst::CallBuiltin { builtin, args, .. } => {
+                    // `print` is variadic; the rest take exactly one argument.
+                    // Checked here rather than at emission because a wrong
+                    // arity has to fall back, and by then the blocks are built.
+                    if !matches!(builtin, ir::Builtin::Print) && args.len() != 1 {
+                        return Err(format!(
+                            "{} takes one argument, got {}",
+                            builtin.name(),
+                            args.len()
+                        ));
+                    }
+                    // A generator can only be driven by a `for` loop, so the
+                    // builtins that would otherwise consume one are refused --
+                    // the same rule `emit_call` applies. The IR has no tags, so
+                    // this cannot tell whether the argument *is* a generator;
+                    // what saves it is that the lowerer refuses any unit that
+                    // can produce one, since building a generator needs a call
+                    // shape the IR has no form for.
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lower, verify and emit `unit` from the IR.
+///
+/// `Ok(false)` means "not this one" -- the caller emits it the old way. Only a
+/// genuine failure after the point of no return is an `Err`.
+///
+/// `skipped` collects why a unit that *lowered* was still not emitted. Only
+/// those are worth reporting: a unit the lowerer refused is already accounted
+/// for by `PYIB_EMIT_IR`, while one that got past it and failed here is the
+/// list to work down.
+pub(crate) fn try_emit_from_ir<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &CodeUnit,
+    function_names: &std::collections::HashSet<String>,
+    skipped: &mut Vec<String>,
+) -> Result<bool, String> {
+    let Ok(func) = ir::lower_unit(unit, function_names) else {
+        return Ok(false);
+    };
+    if let Err(error) = ir::verify_func(&func) {
+        // A unit that lowers but does not verify is a bug in the lowerer. It
+        // must not be emitted, and failing the build over it would make the IR
+        // path harder to develop behind its flag -- so it falls back, loudly.
+        skipped.push(format!("{}: LOWERED BUT INVALID: {error}", unit.name));
+        return Ok(false);
+    }
+    let module = unit.module.clone();
+    if let Err(reason) = can_emit(state, &func, &module) {
+        skipped.push(format!("{}: {reason}", unit.name));
+        return Ok(false);
+    }
+    emit_func_from_ir(state, &func)?;
+    Ok(true)
+}
+
+pub(crate) fn emit_func_from_ir<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    func: &ir::Func,
+) -> Result<(), String> {
+    let function = *state
+        .functions
+        .get(&func.name)
+        .ok_or_else(|| format!("missing function for IR unit {}", func.name))?;
+
+    let entry = state.context.append_basic_block(function, "ir_entry");
+    state.builder.position_at_end(entry);
+
+    // Every local gets a pair of allocas in the entry block, which is what lets
+    // mem2reg promote them. This is the SSA construction the lowerer skipped.
+    let mut slots: Vec<Slot<'ctx>> = Vec::with_capacity(func.locals.len());
+    for name in &func.locals {
+        let ident = sanitize_ident(name);
+        let value = state
+            .builder
+            .build_alloca(state.f64_type, &format!("{ident}_value"))
+            .map_err(builder_error)?;
+        let tag = state
+            .builder
+            .build_alloca(state.i32_type, &format!("{ident}_tag"))
+            .map_err(builder_error)?;
+        // Zeroed so a local read before its first store is a deterministic
+        // `0`/TAG_NUMBER rather than whatever the frame held. CPython raises
+        // UnboundLocalError; pyib has no unbound locals anywhere, so this
+        // matches the emitter rather than improving on it.
+        state
+            .builder
+            .build_store(value, state.f64_type.const_zero())
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(tag, state.i32_type.const_zero())
+            .map_err(builder_error)?;
+        slots.push(Slot { value, tag });
+    }
+
+    // Parameters arrive as one `(value, tag)` pair each, in declaration order.
+    for index in 0..func.param_count {
+        let value = function
+            .get_nth_param((index * 2) as u32)
+            .ok_or_else(|| format!("{} is missing parameter {index}", func.name))?
+            .into_float_value();
+        let tag = function
+            .get_nth_param((index * 2 + 1) as u32)
+            .ok_or_else(|| format!("{} is missing parameter tag {index}", func.name))?
+            .into_int_value();
+        state
+            .builder
+            .build_store(slots[index].value, value)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(slots[index].tag, tag)
+            .map_err(builder_error)?;
+    }
+
+    // Before the branch below, not after: `helper_unit_state` builds its
+    // allocas at the builder's current position, and appending them once the
+    // entry block already had its terminator left the block malformed --
+    // "does not have terminator", because the last instruction was an alloca.
+    let mut scratch = scratch_unit(state, &func.name)?;
+
+    // Blocks up front, so a jump can name one that has not been emitted.
+    let blocks: Vec<BasicBlock<'ctx>> = (0..func.blocks.len())
+        .map(|index| {
+            state
+                .context
+                .append_basic_block(function, &format!("ir_bb{index}"))
+        })
+        .collect();
+    state
+        .builder
+        .build_unconditional_branch(blocks[0])
+        .map_err(builder_error)?;
+    for (index, block) in func.blocks.iter().enumerate() {
+        state.builder.position_at_end(blocks[index]);
+        // Values do not escape their block in this subset -- that is exactly the
+        // rule the lowerer enforces -- so the map is per block and a stale entry
+        // cannot be reached.
+        let mut values: HashMap<ir::ValueId, RuntimeValue<'ctx>> = HashMap::new();
+        for inst in &block.insts {
+            emit_inst(state, &mut scratch, func, inst, &slots, &mut values)?;
+        }
+        emit_terminator(state, &mut scratch, &block.term, &blocks, &values, &func.name)?;
+    }
+
+    Ok(())
+}
+
+fn lookup<'ctx>(
+    values: &HashMap<ir::ValueId, RuntimeValue<'ctx>>,
+    id: ir::ValueId,
+    func_name: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    values
+        .get(&id)
+        .copied()
+        .ok_or_else(|| format!("{func_name}: {id} is not defined in this block"))
+}
+
+fn emit_inst<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    scratch: &mut UnitState<'ctx>,
+    func: &ir::Func,
+    inst: &ir::Inst,
+    slots: &[Slot<'ctx>],
+    values: &mut HashMap<ir::ValueId, RuntimeValue<'ctx>>,
+) -> Result<(), String> {
+    match inst {
+        ir::Inst::Const { dst, value } => {
+            let runtime = emit_const(state, value)?;
+            values.insert(*dst, runtime);
+        }
+        ir::Inst::LoadLocal { dst, local } => {
+            let slot = &slots[local.0 as usize];
+            let value = state
+                .builder
+                .build_load(state.f64_type, slot.value, "ir_load")
+                .map_err(builder_error)?
+                .into_float_value();
+            let tag = state
+                .builder
+                .build_load(state.i32_type, slot.tag, "ir_load_tag")
+                .map_err(builder_error)?
+                .into_int_value();
+            values.insert(*dst, RuntimeValue { value, tag });
+        }
+        ir::Inst::StoreLocal { local, val } => {
+            let runtime = lookup(values, *val, &func.name)?;
+            let slot = &slots[local.0 as usize];
+            state
+                .builder
+                .build_store(slot.value, runtime.value)
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(slot.tag, runtime.tag)
+                .map_err(builder_error)?;
+        }
+        ir::Inst::Bin { dst, op, lhs, rhs } => {
+            let lhs = lookup(values, *lhs, &func.name)?;
+            let rhs = lookup(values, *rhs, &func.name)?;
+            push_value(state, scratch, lhs)?;
+            push_value(state, scratch, rhs)?;
+            emit_binary_op(state, scratch, op.symbol())?;
+            let result = pop_value(state, scratch)?;
+            values.insert(*dst, result);
+        }
+        ir::Inst::Cmp { dst, op, lhs, rhs } => {
+            let lhs = lookup(values, *lhs, &func.name)?;
+            let rhs = lookup(values, *rhs, &func.name)?;
+            push_value(state, scratch, lhs)?;
+            push_value(state, scratch, rhs)?;
+            emit_compare_op(state, scratch, op.symbol())?;
+            let result = pop_value(state, scratch)?;
+            values.insert(*dst, result);
+        }
+        ir::Inst::Un { dst, op, val } => {
+            let operand = lookup(values, *val, &func.name)?;
+            let result = match op {
+                ir::UnOp::Neg => RuntimeValue {
+                    value: state
+                        .builder
+                        .build_float_neg(operand.value, "ir_neg")
+                        .map_err(builder_error)?,
+                    tag: tag_const(state, TAG_NUMBER),
+                },
+                ir::UnOp::Not => {
+                    // Through the emitter's truthiness, so `not x` and `if x:`
+                    // cannot disagree about what is falsy.
+                    push_value(state, scratch, operand)?;
+                    let info = pop_value_info(state, scratch)?;
+                    let truthy = emit_truthy(state, scratch, info)?;
+                    let falsy = state
+                        .builder
+                        .build_not(truthy, "ir_not")
+                        .map_err(builder_error)?;
+                    RuntimeValue {
+                        value: state
+                            .builder
+                            .build_unsigned_int_to_float(falsy, state.f64_type, "ir_not_f64")
+                            .map_err(builder_error)?,
+                        tag: tag_const(state, TAG_BOOL),
+                    }
+                }
+            };
+            values.insert(*dst, result);
+        }
+        ir::Inst::CallStatic { dst, func: callee, args } => {
+            let qualname = state.resolve_symbol(&scratch.module, callee);
+            if !state.functions.contains_key(&qualname) {
+                return Err(format!("IR call target '{callee}' is not a compiled unit"));
+            }
+            let bound: Vec<StackValueInfo<'ctx>> = args
+                .iter()
+                .map(|arg| lookup(values, *arg, &func.name).map(tagged))
+                .collect::<Result<Vec<_>, _>>()?;
+            let instruction = placeholder_instruction("CALL");
+            let result = emit_direct_call(state, scratch, &instruction, &qualname, &bound, None)?;
+            // A callee that raised has to redirect here exactly as it would
+            // from the emitter, or an exception would be swallowed.
+            emit_propagation_check(state, scratch, &instruction)?;
+            values.insert(*dst, result);
+        }
+        ir::Inst::CallBuiltin { dst, builtin, args } => {
+            let bound: Vec<StackValueInfo<'ctx>> = args
+                .iter()
+                .map(|arg| lookup(values, *arg, &func.name).map(tagged))
+                .collect::<Result<Vec<_>, _>>()?;
+            // Each of these reaches the same helper the emitter's `CallTarget`
+            // arm does, so the two paths cannot disagree about a corner. Arity
+            // was settled by `can_emit`.
+            let result = match builtin {
+                ir::Builtin::Print => {
+                    emit_print_call(state, &bound)?;
+                    // `print` evaluates to None.
+                    none_value(state)
+                }
+                ir::Builtin::Len => {
+                    let len = emit_len_value(state, scratch, bound[0])?;
+                    RuntimeValue {
+                        value: len,
+                        tag: tag_const(state, TAG_NUMBER),
+                    }
+                }
+                ir::Builtin::Str => emit_to_string(state, bound[0])?,
+                ir::Builtin::Int | ir::Builtin::Float => {
+                    let want_int = matches!(builtin, ir::Builtin::Int);
+                    // Takes an instruction only to build the ValueError a bad
+                    // literal raises. The lowerer refuses any unit with an
+                    // exception table, so that raise always propagates to the
+                    // caller, which is what the emitter does here too.
+                    let instruction = placeholder_instruction("CALL");
+                    let out =
+                        emit_numeric_conversion(state, scratch, &instruction, bound[0], want_int)?;
+                    RuntimeValue {
+                        value: out,
+                        tag: tag_const(state, TAG_NUMBER),
+                    }
+                }
+                ir::Builtin::Abs => {
+                    let value = bound[0].runtime.value;
+                    let neg = state
+                        .builder
+                        .build_float_neg(value, "ir_abs_neg")
+                        .map_err(builder_error)?;
+                    let is_negative = state
+                        .builder
+                        .build_float_compare(
+                            FloatPredicate::OLT,
+                            value,
+                            state.f64_type.const_float(0.0),
+                            "ir_abs_is_negative",
+                        )
+                        .map_err(builder_error)?;
+                    RuntimeValue {
+                        value: state
+                            .builder
+                            .build_select(is_negative, neg, value, "ir_abs")
+                            .map_err(builder_error)?
+                            .into_float_value(),
+                        tag: tag_const(state, TAG_NUMBER),
+                    }
+                }
+            };
+            values.insert(*dst, result);
+        }
+    }
+    Ok(())
+}
+
+fn emit_const<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: &ir::Const,
+) -> Result<RuntimeValue<'ctx>, String> {
+    Ok(match value {
+        ir::Const::None => none_value(state),
+        ir::Const::Bool(flag) => RuntimeValue {
+            value: state.f64_type.const_float(f64::from(u8::from(*flag))),
+            tag: tag_const(state, TAG_BOOL),
+        },
+        // One runtime number type, so both land on the same tag. The IR keeps
+        // them apart for the analyses; nothing survives to here.
+        ir::Const::Int(number) => RuntimeValue {
+            value: state.f64_type.const_float(*number as f64),
+            tag: tag_const(state, TAG_NUMBER),
+        },
+        ir::Const::Float(number) => RuntimeValue {
+            value: state.f64_type.const_float(*number),
+            tag: tag_const(state, TAG_NUMBER),
+        },
+        ir::Const::Str(text) => {
+            // Interned by `collect_string_constants` before any unit compiles,
+            // and every string in the IR came from a `LOAD_CONST`, so a miss is
+            // a bug rather than a runtime condition.
+            let id = string_id(state, text)?;
+            runtime_string_value(state, id)?
+        }
+    })
+}
+
+fn emit_terminator<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    scratch: &mut UnitState<'ctx>,
+    term: &ir::Terminator,
+    blocks: &[BasicBlock<'ctx>],
+    values: &HashMap<ir::ValueId, RuntimeValue<'ctx>>,
+    func_name: &str,
+) -> Result<(), String> {
+    match term {
+        ir::Terminator::Jump(target) => {
+            state
+                .builder
+                .build_unconditional_branch(blocks[target.0 as usize])
+                .map_err(builder_error)?;
+        }
+        ir::Terminator::Branch {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            let value = lookup(values, *cond, func_name)?;
+            // Truthiness rather than a bare compare: `if xs:` on a list is
+            // emptiness, not a payload test.
+            push_value(state, scratch, value)?;
+            let info = pop_value_info(state, scratch)?;
+            let truthy = emit_truthy(state, scratch, info)?;
+            state
+                .builder
+                .build_conditional_branch(
+                    truthy,
+                    blocks[then_block.0 as usize],
+                    blocks[else_block.0 as usize],
+                )
+                .map_err(builder_error)?;
+        }
+        ir::Terminator::Return(value) => {
+            let runtime = lookup(values, *value, func_name)?;
+            // `emit_unit_return`'s non-generator, no-cleanup path. Neither
+            // applies to anything the lowerer accepts, and both are asserted by
+            // the lowerer refusing generators.
+            emit_tagged_return(state, runtime)?;
+        }
+        ir::Terminator::Unset => {
+            return Err(format!("{func_name}: the verifier let an unset terminator through"));
+        }
+    }
+    Ok(())
+}

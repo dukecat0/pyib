@@ -752,6 +752,24 @@ fn compile_units_inner(
     let strict_units = std::env::var_os("PYIB_STRICT").is_some();
     let mut stubbed: Vec<(String, String)> = Vec::new();
 
+    // Stage 1's IR path, off unless asked for. Codegen from the IR has no tag
+    // information to specialise with yet -- that is Stage 2 -- so it is not the
+    // default; what it is for now is being *provably equivalent*, by running the
+    // suite with and without it.
+    let use_ir_codegen = std::env::var_os("PYIB_USE_IR").is_some();
+    // Calls resolve against the bare name the bytecode carries at the call site.
+    let ir_function_names: HashSet<String> = units
+        .iter()
+        .filter_map(|unit| {
+            unit.name
+                .rsplit(|c| c == '.' || c == ':')
+                .next()
+                .map(str::to_owned)
+        })
+        .collect();
+    let mut ir_emitted = 0usize;
+    let mut ir_skipped: Vec<String> = Vec::new();
+
     for unit in units {
         // A class body is only a recipe for building the class -- it assigns
         // __module__/__qualname__ and the methods. `collect_classes` already
@@ -764,6 +782,18 @@ fn compile_units_inner(
             .get(&unit.name)
             .cloned()
             .unwrap_or_default();
+
+        // The IR path, when this unit lowers, verifies and emits. Opt-in while
+        // codegen has no tag information to work from -- see DESIGN.md, Stage 1
+        // -- so the default build is unaffected and the two can be compared by
+        // running the suite twice.
+        if use_ir_codegen
+            && try_emit_from_ir(&mut state, unit, &ir_function_names, &mut ir_skipped)?
+        {
+            ir_emitted += 1;
+            continue;
+        }
+
         if let Err(reason) = emit_code_unit(&mut state, unit, spec) {
             // A module body is the program's setup, so a failure there is
             // fatal: stubbing it would skip the initialisation silently. Any
@@ -781,6 +811,13 @@ fn compile_units_inner(
             }
             emit_unsupported_stub(&mut state, unit, &reason)?;
             stubbed.push((unit.name.clone(), reason));
+        }
+    }
+
+    if use_ir_codegen {
+        eprintln!("ir: {ir_emitted} unit(s) emitted from the IR");
+        for reason in &ir_skipped {
+            eprintln!("ir-skip: {reason}");
         }
     }
 
