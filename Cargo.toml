@@ -6,7 +6,12 @@ rust-version = "1.88"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+# `arbitrary_precision` is load-bearing, not a nicety: without it serde_json
+# parses a float literal with its own accumulator, which is not correctly
+# rounded and lands a whole ULP away for values like 9007199254740991.0. The
+# feature keeps the literal as text so `as_f64` uses Rust's parser, which is.
+# See `const_number` in src/compiler/analysis.rs.
+serde_json = { version = "1.0", features = ["arbitrary_precision"] }
 inkwell = { version = "0.9.0", features = ["llvm18-1-prefer-dynamic"] }
 
 [build-dependencies]

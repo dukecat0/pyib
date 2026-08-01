@@ -43,8 +43,15 @@ interned and rebuilt at runtime), so `==`/`!=` go through `pyib_string_eq`
 (length check plus `memcmp`) and `<`/`<=`/`>`/`>=` through `pyib_string_cmp`
 (lexicographic, ASCII-only). `in`, `.count()`, `.index()`, `.sort()`, `min()`,
 `max()`, and dict key lookup all share that equality and ordering.
-Numbers render with `%.15g`; f-string format specs and multi-argument
-formatting are not yet supported.
+Numbers render as CPython's `repr` does: the shortest decimal that reads back
+as the same double, found in `pyib_format_number` by bisecting on the digit
+count and round-tripping each candidate through libc. `0.1 + 0.2` prints
+`0.30000000000000004`, and the fixed/exponent threshold and the exponent's
+shape match CPython too -- `tests/fuzz_float_repr.py` checks that over 20,000
+values including random bit patterns. The one divergence left is the single
+number type: a whole float prints as `42` rather than `42.0`, which a distinct
+integer tag is what fixes. f-string format specs and multi-argument formatting
+are not yet supported.
 
 String methods (`src/compiler/string_methods.rs`): `startswith`, `endswith`,
 `lower`, `upper`, `strip`/`lstrip`/`rstrip`, `split`, `join`, `replace`. All

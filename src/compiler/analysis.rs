@@ -34,6 +34,14 @@ pub(crate) fn validate_json_const(instruction: &PyInstruction, value: &JsonValue
     }
 }
 
+/// The f64 behind a numeric constant, which has to be the *exact* double
+/// CPython held.
+///
+/// The bridge writes constants with `json.dumps`, which uses `repr` and so
+/// round-trips exactly; the risk is all on this side. `as_f64` is correctly
+/// rounded only because `serde_json` is built with `arbitrary_precision` -- see
+/// the note in Cargo.toml. A ULP lost here is invisible until something prints
+/// the number, and then it is a wrong answer rather than a missing feature.
 pub(crate) fn const_number(instruction: &PyInstruction) -> Result<f64, String> {
     match &instruction.argval {
         JsonValue::Number(number) => number

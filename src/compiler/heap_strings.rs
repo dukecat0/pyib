@@ -220,8 +220,9 @@ pub(crate) fn emit_register_string<'ctx>(
 }
 
 /// `str(n)`, and every f-string interpolation of a number.
-/// `pyib_str_from_number` in runtime/strings.c, which keeps the `%.15g` format
-/// and the reason a whole float prints as `42`.
+/// `pyib_str_from_number` in runtime/strings.c, which renders the shortest
+/// decimal that reads back as the same double -- CPython's rule -- and holds
+/// the reason a whole float still prints as `42` rather than `42.0`.
 pub(crate) fn emit_number_to_string<'ctx>(
     state: &mut CompilerState<'ctx>,
     value: FloatValue<'ctx>,

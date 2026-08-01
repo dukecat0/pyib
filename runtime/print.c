@@ -169,8 +169,11 @@ void pyib_print_value(double value, int32_t tag, int32_t repr) {
     /* Objects, generators, ranges, files, classes: no rendering of their own,
      * so they fall through to the number format on their payload. Inherited
      * from the emitted printer, which had no arm for them either. */
-    default:
-        printf("%.15g", value);
+    default: {
+        char buffer[PYIB_NUMBER_BUFFER];
+        pyib_format_number(buffer, value);
+        print_text(buffer);
         return;
+    }
     }
 }

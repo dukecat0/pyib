@@ -143,11 +143,10 @@ Two rules for what to print:
   own directory as the working directory and the compiled binary runs from the
   repository root, so print `os.path.abspath(".") == os.getcwd()`, never
   `os.getcwd()` itself. Nothing time-, pid-, or environment-dependent either.
-- **Nothing whose formatting pyib does not match.** Floats print through
-  `%.15g`, so `print(2 ** 0.5)` differs from CPython's shortest round-trip
-  repr, and pyib has no int/float distinction, so a CPython `4.0` prints as `4`.
-  Keep results integral, or compare them (`print(x == 4.0)`) instead of printing
-  them.
+- **Nothing whose formatting pyib does not match.** A float's digits are safe --
+  they are CPython's shortest round-trip repr -- but pyib has no int/float
+  distinction, so a CPython `4.0` prints as `4`. Keep results integral, or
+  compare them (`print(x == 4.0)`) instead of printing them.
 
 For a path function, also add its name to `SINGLE_ARG_FUNCTIONS` in
 [`tests/fuzz_os_path.py`](tests/fuzz_os_path.py). That harness runs every

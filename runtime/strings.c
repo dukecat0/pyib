@@ -11,6 +11,7 @@
 
 #include "case_tables.h"
 
+#include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -522,20 +523,198 @@ double pyib_str_concat(double lhs, double rhs) {
     return pyib_str_adopt(buffer, total);
 }
 
+/* --------------------------------------------------------- number rendering */
+
+/* Lay out digits with the decimal point `decpt` places in from the left, in the
+ * two shapes CPython chooses between. `digits` is significant digits only, no
+ * point and no sign; `decpt` is where the point falls relative to their start,
+ * so 0.25 is digits "25" and decpt 0. */
+
+static int32_t emit_exponential(char *out, const char *digits, int32_t ndigits, int32_t decpt,
+                                bool negative) {
+    char *p = out;
+    if (negative) {
+        *p++ = '-';
+    }
+    *p++ = digits[0];
+    /* CPython writes `1e+16`, not `1.0e+16`: no point when there is nothing
+     * after it. The `.0` it adds to a whole float is added to the fixed form
+     * only, which is the form pyib diverges on -- see pyib_format_number. */
+    if (ndigits > 1) {
+        *p++ = '.';
+        memcpy(p, digits + 1, (size_t)(ndigits - 1));
+        p += ndigits - 1;
+    }
+    *p++ = 'e';
+    int32_t exponent = decpt - 1;
+    if (exponent < 0) {
+        *p++ = '-';
+        exponent = -exponent;
+    } else {
+        *p++ = '+';
+    }
+    /* Always at least two digits, which is C's rule for %e and CPython's too:
+     * `1e-05`, not `1e-5`. */
+    if (exponent >= 100) {
+        *p++ = (char)('0' + exponent / 100);
+    }
+    *p++ = (char)(exponent >= 10 ? '0' + (exponent / 10) % 10 : '0');
+    *p++ = (char)('0' + exponent % 10);
+    *p = '\0';
+    return (int32_t)(p - out);
+}
+
+static int32_t emit_fixed(char *out, const char *digits, int32_t ndigits, int32_t decpt,
+                          bool negative) {
+    char *p = out;
+    if (negative) {
+        *p++ = '-';
+    }
+    if (decpt <= 0) {
+        /* The point lands left of every digit: 0.00123. */
+        *p++ = '0';
+        *p++ = '.';
+        for (int32_t i = 0; i < -decpt; i++) {
+            *p++ = '0';
+        }
+        memcpy(p, digits, (size_t)ndigits);
+        p += ndigits;
+    } else if (decpt >= ndigits) {
+        /* Right of every digit, so pad back out to the magnitude: 12300. This
+         * is the arm every whole number takes, and where the missing `.0`
+         * lives. */
+        memcpy(p, digits, (size_t)ndigits);
+        p += ndigits;
+        for (int32_t i = 0; i < decpt - ndigits; i++) {
+            *p++ = '0';
+        }
+    } else {
+        memcpy(p, digits, (size_t)decpt);
+        p += decpt;
+        *p++ = '.';
+        memcpy(p, digits + decpt, (size_t)(ndigits - decpt));
+        p += ndigits - decpt;
+    }
+    *p = '\0';
+    return (int32_t)(p - out);
+}
+
+/* Render `value` the way CPython's `repr` does, into at least
+ * PYIB_NUMBER_BUFFER bytes, and return the length written.
+ *
+ * CPython prints the *shortest* decimal that reads back as the same double.
+ * The old `%.15g` printed a fixed fifteen significant digits, which is not the
+ * same thing and is silently wrong in both directions: `0.1 + 0.2` came out as
+ * `0.3` rather than `0.30000000000000004`, and a sixteen-digit whole number
+ * came out in exponent form with digits dropped.
+ *
+ * Finding the shortest is done by asking libc, not by carrying a float printer:
+ * format at a given number of digits, read it back with `strtod`, and see
+ * whether the bits survived. That relies on this platform's `snprintf` and
+ * `strtod` being correctly rounded, which C requires and glibc and Apple libc
+ * both are. Doing it any other way means reimplementing arbitrary-precision
+ * decimal conversion.
+ *
+ * The search is a bisection over the digit count rather than a walk up from
+ * one, because round-tripping is monotonic in precision: a p-digit decimal is
+ * also a (p+1)-digit decimal, so the correctly-rounded (p+1)-digit form is
+ * never further from `value` than the p-digit one. If p round-trips, every
+ * longer p does too, and the shortest can be bisected for. Seventeen
+ * significant digits always round-trip, so the search has an answer to start
+ * from and only ever narrows.
+ *
+ * THE ONE DIVERGENCE. pyib has a single number type, so this cannot tell `42`
+ * from `42.0` and prints both as `42` where CPython's float repr says `42.0`.
+ * That belongs to the number representation, not to this function; a distinct
+ * integer tag is what fixes it. Everything else -- digits, the fixed/exponent
+ * threshold, the exponent's shape -- matches CPython exactly, and
+ * `tests/fuzz_float_repr.py` checks that over the whole format. */
+int32_t pyib_format_number(char *out, double value) {
+    if (value != value) {
+        /* CPython renders every NaN as `nan`, sign and payload included. */
+        memcpy(out, "nan", 4);
+        return 3;
+    }
+    if (value > DBL_MAX) {
+        memcpy(out, "inf", 4);
+        return 3;
+    }
+    if (value < -DBL_MAX) {
+        memcpy(out, "-inf", 5);
+        return 4;
+    }
+
+    /* Whole numbers under 1e16 are the overwhelming majority of what pyib
+     * prints, and for them the exact integer *is* the shortest form, so the
+     * bisection can be skipped entirely.
+     *
+     * That the two agree is not an approximation. Such a value has at most
+     * sixteen digits, so `decpt <= 16` and emit_fixed takes its `decpt >=
+     * ndigits` arm, which pads the shortest digits back out with zeros and
+     * reconstructs the integer. The padded result could only differ from the
+     * exact value if two whole numbers rounded to the same double, and doubles
+     * are spaced under 1 apart below 2^53; above it they are spaced 2 apart and
+     * are even, so neither neighbour ends in a zero to be shortened into. The
+     * int64_t cast is exact for the same reason the bound is 1e16 < 2^63. */
+    if (value > -1e16 && value < 1e16 && (double)(int64_t)value == value) {
+        return (int32_t)snprintf(out, PYIB_NUMBER_BUFFER, "%.0f", value);
+    }
+
+    char scratch[PYIB_NUMBER_BUFFER];
+    char best[PYIB_NUMBER_BUFFER];
+    int32_t lo = 0;
+    int32_t hi = 16;
+    bool found = false;
+    while (lo < hi) {
+        int32_t mid = (lo + hi) / 2;
+        snprintf(scratch, sizeof scratch, "%.*e", (int)mid, value);
+        if (strtod(scratch, NULL) == value) {
+            hi = mid;
+            memcpy(best, scratch, sizeof best);
+            found = true;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    if (!found) {
+        /* Nothing shorter survived, so the seventeen-digit form is the answer
+         * and is the one length never probed above. */
+        snprintf(best, sizeof best, "%.16e", value);
+    }
+
+    /* Take `%e` apart: [-]d[.ddd]e[+-]dd. Minimality means no trailing zero can
+     * appear among the digits -- a form ending in one would still round-trip a
+     * digit shorter -- so they are significant as they stand. */
+    const char *p = best;
+    bool negative = *p == '-';
+    if (negative) {
+        p++;
+    }
+    char digits[18];
+    int32_t ndigits = 0;
+    digits[ndigits++] = *p++;
+    if (*p == '.') {
+        p++;
+        while (*p != 'e') {
+            digits[ndigits++] = *p++;
+        }
+    }
+    int32_t decpt = (int32_t)strtol(p + 1, NULL, 10) + 1;
+
+    /* CPython's threshold for going exponential, and it is in terms of the
+     * decimal point's position rather than the digit count: 1e16 is `1e+16`
+     * but the sixteen-digit 1234567890123456.0 is written out in full. */
+    if (decpt <= -4 || decpt > 16) {
+        return emit_exponential(out, digits, ndigits, decpt, negative);
+    }
+    return emit_fixed(out, digits, ndigits, decpt, negative);
+}
+
 /* `str(n)`, and the rendering every f-string interpolation of a number goes
- * through.
- *
- * `%.15g` is the same format `print` uses, which is why a whole float shows as
- * `42` rather than CPython's `42.0` -- pyib has one number type, and the
- * divergence belongs to that rather than to this function.
- *
- * The buffer is a fixed 32 bytes because `%.15g` cannot exceed 24 including the
- * sign, exponent and terminator. `snprintf` returns what it *would* have
- * written, so a format that could overflow would corrupt the adopt below; that
- * is safe for this one format and would not be for a wider one. */
+ * through. */
 double pyib_str_from_number(double value) {
-    char *buffer = malloc(32);
-    int written = snprintf(buffer, 32, "%.15g", value);
+    char *buffer = malloc(PYIB_NUMBER_BUFFER);
+    int32_t written = pyib_format_number(buffer, value);
     return pyib_str_adopt(buffer, written);
 }
 

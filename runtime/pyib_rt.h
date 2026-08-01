@@ -145,6 +145,16 @@ double pyib_str_find(double subject, double needle);
 double pyib_str_concat(double lhs, double rhs);
 double pyib_str_from_number(double value);
 
+/* Every number pyib renders goes through here, whether it is becoming a string
+ * or being printed straight out -- one definition so the two cannot drift.
+ * Writes a NUL-terminated shortest-round-trip rendering and returns its length
+ * in bytes, never more than 24 of them: sign, seventeen digits, point,
+ * exponent marker, its sign and three digits. The buffer is round rather than
+ * snug because callers `malloc` it. Not in `src/runtime_api.rs`, since the
+ * emitter calls `pyib_str_from_number` and never this directly. */
+#define PYIB_NUMBER_BUFFER 32
+int32_t pyib_format_number(char *out, double value);
+
 /* One substitution into a constant template: `prefix + str(arg) + suffix`. The
  * halves are pointers into the generated module, not string ids; `extra_chars`
  * is their combined length in characters. See the definition for why both. */

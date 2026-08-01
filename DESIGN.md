@@ -333,8 +333,10 @@ tagged:  0xFFF8_0000_0000_0000 | (tag << 46) | payload46
 - a distinct `Int` tag with an exact 46-bit signed payload — this fixes the
   current correctness bug where every integer is an `f64` and silently loses
   exactness past 2^53
-- floats stay unboxed, which matters because `%.15g` printing and math are
-  already supported
+- floats stay unboxed, which matters because shortest-round-trip printing and
+  math are already supported. Splitting the tag is also what closes the last
+  gap in that printing: `pyib_format_number` already matches CPython digit for
+  digit, and cannot tell `42` from `42.0` only because there is one tag today
 
 Integer overflow past 46 bits **traps with a named error** rather than silently
 promoting to float. Silent promotion would trade a loud limit for a quiet wrong
