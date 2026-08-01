@@ -40,13 +40,15 @@ pub(crate) fn emit_string_table_init<'ctx>(state: &mut CompilerState<'ctx>) -> R
                 .map_err(builder_error)?
                 .as_pointer_value(),
         );
-        // Character count, not byte count. The two agree for ASCII, which is
-        // the range every string operation here is defined over.
-        lengths.push(
-            state
-                .i32_type
-                .const_int(text.chars().count() as u64, false),
-        );
+        // Bytes, matching what `pyib_str_adopt` records for a runtime string.
+        //
+        // This was the character count, on the reasoning that the two agree for
+        // ASCII. They do -- but every byte operation in the runtime reads this
+        // field as a length to `memcpy` or `memcmp`, so for a non-ASCII constant
+        // it copied too few bytes and sheared the last character in half.
+        // `len()` is the one caller that wants characters, and it counts them
+        // from the bytes; see `pyib_str_char_count`.
+        lengths.push(state.i32_type.const_int(text.len() as u64, false));
     }
 
     let buffers_global = state.module.add_global(
@@ -82,6 +84,29 @@ pub(crate) fn emit_string_table_init<'ctx>(state: &mut CompilerState<'ctx>) -> R
     Ok(())
 }
 
+
+/// `len(s)` for a string whose text is not known at compile time.
+///
+/// Separate from `emit_string_len`, which reads the table field directly: that
+/// field is a *byte* count, and `len()` is the one operation Python defines over
+/// characters. `pyib_str_char_count` walks the bytes.
+pub(crate) fn emit_string_char_count<'ctx>(
+    state: &CompilerState<'ctx>,
+    value: FloatValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    Ok(state
+        .builder
+        .build_call(
+            state.rt.get("pyib_str_char_count"),
+            &[value.into()],
+            "str_char_count",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_char_count returned void".to_owned())?
+        .into_int_value())
+}
 
 /// Load the byte-buffer pointer for string `id`.
 pub(crate) fn emit_string_ptr<'ctx>(

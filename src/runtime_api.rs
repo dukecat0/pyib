@@ -94,6 +94,7 @@ runtime_api! {
     // Comparison.
     fn pyib_string_eq(lhs: F64, rhs: F64) -> Bool;
     fn pyib_string_cmp(lhs: F64, rhs: F64) -> I32;
+    fn pyib_str_char_count(id: F64) -> I32;
 
     // Methods.
     fn pyib_str_startswith(subject: F64, affix: F64) -> Bool;

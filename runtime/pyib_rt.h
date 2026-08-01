@@ -113,6 +113,10 @@ double pyib_str_new(const char *data, int32_t length);
  * buffer to `pyib_str_new` would copy it into a second. */
 double pyib_str_adopt(char *buffer, int32_t length);
 
+/* Characters, not bytes -- what `len()` wants. The table stores bytes, so this
+ * counts UTF-8 lead bytes. See the definition for why the field is bytes. */
+int32_t pyib_str_char_count(double id);
+
 /* Content equality. Equal ids short-circuit; otherwise length then memcmp. */
 bool pyib_string_eq(double lhs, double rhs);
 

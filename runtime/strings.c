@@ -9,6 +9,8 @@
 
 #include "pyib_rt.h"
 
+#include "case_tables.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,6 +86,29 @@ double pyib_str_new(const char *data, int32_t length) {
         memcpy(buffer, data, (size_t)length);
     }
     return pyib_str_adopt(buffer, length);
+}
+
+/* `len(s)`, which is the one string operation Python defines over *characters*
+ * rather than bytes.
+ *
+ * The table stores byte lengths, so this counts UTF-8 lead bytes: every byte
+ * that is not a continuation byte (`10xxxxxx`) begins a character. O(n) rather
+ * than the O(1) field read it replaces, which is the price of the table field
+ * meaning one thing -- it used to hold characters for constants and bytes for
+ * runtime strings, and every `memcpy` in here read it as bytes.
+ *
+ * Indexing and iteration are still byte-based, so they remain ASCII-only; this
+ * fixes the corruption, not the whole of non-ASCII support. */
+int32_t pyib_str_char_count(double id) {
+    const char *bytes = pyib_str_buffer(id);
+    int32_t length = pyib_str_length(id);
+    int32_t chars = 0;
+    for (int32_t i = 0; i < length; i++) {
+        if (((unsigned char)bytes[i] & 0xC0) != 0x80) {
+            chars++;
+        }
+    }
+    return chars;
 }
 
 /* ---------------------------------------------------------- comparison */
@@ -175,26 +200,155 @@ double pyib_str_find(double subject, double needle) {
 
 /* ------------------------------------------------------------- rewriting */
 
-double pyib_str_lower(double subject) {
+/* ------------------------------------------------------------ case mapping */
+
+/* `.upper()` and `.lower()` follow CPython, which means real Unicode case
+ * mapping rather than the a-z shift these used to do. The tables in
+ * `case_tables.h` are generated from CPython's own database, so the two agree by
+ * construction; `tests/strings_utf8.py` sweeps every code point to check it.
+ *
+ * Case mapping is not a per-byte operation and not even length-preserving:
+ * `ß` uppercases to `SS` and `İ` lowercases to two code points, so the result is
+ * sized in a counting pass and filled in a second, the way `replace` is.
+ *
+ * Bytes that are not valid UTF-8 pass through untouched. pyib strings are byte
+ * strings underneath -- `Path.open()` reads arbitrary files into one -- so
+ * mangling them would be worse than leaving them alone. */
+
+/* Decode one code point at `i`. Returns the bytes consumed, and 1 with `*cp`
+ * set to the raw byte for anything that is not well-formed UTF-8. */
+static int32_t utf8_decode(const char *s, int32_t length, int32_t i, uint32_t *cp) {
+    unsigned char lead = (unsigned char)s[i];
+    int32_t extra;
+    uint32_t value;
+    if (lead < 0x80) {
+        *cp = lead;
+        return 1;
+    } else if ((lead & 0xE0) == 0xC0) {
+        extra = 1;
+        value = lead & 0x1Fu;
+    } else if ((lead & 0xF0) == 0xE0) {
+        extra = 2;
+        value = lead & 0x0Fu;
+    } else if ((lead & 0xF8) == 0xF0) {
+        extra = 3;
+        value = lead & 0x07u;
+    } else {
+        *cp = lead;
+        return 1;
+    }
+    if (i + extra >= length) {
+        *cp = lead;
+        return 1;
+    }
+    for (int32_t k = 1; k <= extra; k++) {
+        unsigned char byte = (unsigned char)s[i + k];
+        if ((byte & 0xC0) != 0x80) {
+            *cp = lead;
+            return 1;
+        }
+        value = (value << 6) | (byte & 0x3Fu);
+    }
+    *cp = value;
+    return extra + 1;
+}
+
+/* Encode `cp`, or measure it when `out` is NULL. */
+static int32_t utf8_encode(char *out, uint32_t cp) {
+    if (cp < 0x80) {
+        if (out) {
+            out[0] = (char)cp;
+        }
+        return 1;
+    }
+    if (cp < 0x800) {
+        if (out) {
+            out[0] = (char)(0xC0 | (cp >> 6));
+            out[1] = (char)(0x80 | (cp & 0x3F));
+        }
+        return 2;
+    }
+    if (cp < 0x10000) {
+        if (out) {
+            out[0] = (char)(0xE0 | (cp >> 12));
+            out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[2] = (char)(0x80 | (cp & 0x3F));
+        }
+        return 3;
+    }
+    if (out) {
+        out[0] = (char)(0xF0 | (cp >> 18));
+        out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
+        out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
+        out[3] = (char)(0x80 | (cp & 0x3F));
+    }
+    return 4;
+}
+
+/* One code point's replacement. Writes to `out` when it is not NULL and returns
+ * the byte count either way, so the sizing and filling passes cannot disagree. */
+static int32_t map_case(char *out, uint32_t cp, bool upper) {
+    const uint32_t *exp_cp = upper ? pyib_upper_exp_cp : pyib_lower_exp_cp;
+    const uint16_t *exp_offset = upper ? pyib_upper_exp_offset : pyib_lower_exp_offset;
+    const uint8_t *exp_len = upper ? pyib_upper_exp_len : pyib_lower_exp_len;
+    const uint8_t *exp_bytes = upper ? pyib_upper_exp_bytes : pyib_lower_exp_bytes;
+    int32_t exp_count = upper ? PYIB_UPPER_EXPANSIONS : PYIB_LOWER_EXPANSIONS;
+
+    /* Expansions first: a code point in this table has no simple mapping. */
+    for (int32_t i = 0; i < exp_count; i++) {
+        if (exp_cp[i] == cp) {
+            if (out) {
+                memcpy(out, exp_bytes + exp_offset[i], exp_len[i]);
+            }
+            return exp_len[i];
+        }
+    }
+
+    const uint32_t *start = upper ? pyib_upper_start : pyib_lower_start;
+    const uint16_t *count = upper ? pyib_upper_count : pyib_lower_count;
+    const int32_t *delta = upper ? pyib_upper_delta : pyib_lower_delta;
+    int32_t lo = 0;
+    int32_t hi = (upper ? PYIB_UPPER_RANGES : PYIB_LOWER_RANGES) - 1;
+    while (lo <= hi) {
+        int32_t mid = lo + (hi - lo) / 2;
+        if (cp < start[mid]) {
+            hi = mid - 1;
+        } else if (cp >= start[mid] + count[mid]) {
+            lo = mid + 1;
+        } else {
+            return utf8_encode(out, (uint32_t)((int32_t)cp + delta[mid]));
+        }
+    }
+    return utf8_encode(out, cp);
+}
+
+static double map_case_string(double subject, bool upper) {
     int32_t length = str_len(subject);
     const char *source = str_ptr(subject);
-    char *buffer = malloc((size_t)length + 1);
-    for (int32_t i = 0; i < length; i++) {
-        unsigned char byte = (unsigned char)source[i];
-        buffer[i] = (char)(byte >= 'A' && byte <= 'Z' ? byte + 32 : byte);
+
+    int32_t total = 0;
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        i += utf8_decode(source, length, i, &cp);
+        total += map_case(NULL, cp, upper);
     }
-    return pyib_str_adopt(buffer, length);
+
+    char *buffer = malloc((size_t)total + 1);
+    int32_t out = 0;
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        i += utf8_decode(source, length, i, &cp);
+        out += map_case(buffer + out, cp, upper);
+    }
+    return pyib_str_adopt(buffer, total);
+}
+
+double pyib_str_lower(double subject) {
+    return map_case_string(subject, false);
 }
 
 double pyib_str_upper(double subject) {
-    int32_t length = str_len(subject);
-    const char *source = str_ptr(subject);
-    char *buffer = malloc((size_t)length + 1);
-    for (int32_t i = 0; i < length; i++) {
-        unsigned char byte = (unsigned char)source[i];
-        buffer[i] = (char)(byte >= 'a' && byte <= 'z' ? byte - 32 : byte);
-    }
-    return pyib_str_adopt(buffer, length);
+    return map_case_string(subject, true);
 }
 
 /* The ASCII whitespace str.strip() removes with no argument. */

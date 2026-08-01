@@ -1890,8 +1890,7 @@ pub(crate) fn emit_len_value<'ctx>(
                 .const_float(state.string_values[id].chars().count() as f64));
         }
         // Runtime string: read its length from the heap table.
-        let id = float_to_i32(state, value.runtime.value, "len_string_id")?;
-        let length = emit_string_len(state, id)?;
+        let length = emit_string_char_count(state, value.runtime.value)?;
         return state
             .builder
             .build_unsigned_int_to_float(length, state.f64_type, "len_string_f64")
@@ -1951,8 +1950,7 @@ pub(crate) fn emit_len_value<'ctx>(
                 .map_err(builder_error)?;
 
             state.builder.position_at_end(string_bb);
-            let dyn_id = float_to_i32(state, value.runtime.value, "len_dyn_string_id")?;
-            let dyn_len = emit_string_len(state, dyn_id)?;
+            let dyn_len = emit_string_char_count(state, value.runtime.value)?;
             state
                 .builder
                 .build_store(len_ptr, dyn_len)
