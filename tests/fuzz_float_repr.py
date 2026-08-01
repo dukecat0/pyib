@@ -71,19 +71,37 @@ def random_values(count: int) -> list[float]:
     return values
 
 
-def build_program(values: list[float]) -> str:
-    """A list of literals and a loop over it.
+"""Literals per generated function.
 
-    `repr` round-trips exactly, so the constants the compiler reads out of the
-    bytecode are bit-for-bit the ones this corpus chose. The non-finite three
-    have no literal spelling and are printed on their own.
+One list of twenty thousand literals is a single basic block of twenty thousand
+appends, and `clang -O2` is superlinear in the size of a function: measured on
+this corpus, 2,000 values took 5s and 8,000 took 115s. Splitting the same values
+across functions makes it linear -- 8,000 values drop from 129s to 18s -- and
+anything from 50 to 500 per function measures the same, so this is picked for
+few enough functions to keep the program readable.
+
+The values are still literals in the bytecode, which is the point of the test:
+`repr` round-trips exactly, so the constants the compiler reads are bit-for-bit
+the ones the corpus chose. Reading them from a file at runtime would be faster
+still and would test `float(s)` instead.
+"""
+CHUNK = 250
+
+
+def build_program(values: list[float]) -> str:
+    """Chunks of literals, each in its own function, called in order.
+
+    The non-finite three have no literal spelling and are printed on their own.
     """
-    lines = ["values = ["]
-    lines += [f"    {v!r}," for v in values]
+    lines: list[str] = []
+    chunks = range(0, len(values), CHUNK)
+    for index, start in enumerate(chunks):
+        lines.append(f"def chunk_{index}():")
+        lines.append("    values = [")
+        lines += [f"        {v!r}," for v in values[start : start + CHUNK]]
+        lines += ["    ]", "    for v in values:", "        print(v)"]
+    lines += [f"chunk_{index}()" for index in range(len(chunks))]
     lines += [
-        "]",
-        "for v in values:",
-        "    print(v)",
         'print(float("inf"))',
         'print(float("-inf"))',
         'print(float("nan"))',
