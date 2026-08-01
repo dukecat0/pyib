@@ -90,11 +90,13 @@ runtime_api! {
     // String table.
     fn pyib_str_table_init(data: Ptr, lengths: Ptr, count: I32) -> Void;
     fn pyib_str_new(data: Ptr, length: I32) -> F64;
+    fn pyib_str_adopt(buffer: Ptr, length: I32) -> F64;
 
     // Comparison.
     fn pyib_string_eq(lhs: F64, rhs: F64) -> Bool;
     fn pyib_string_cmp(lhs: F64, rhs: F64) -> I32;
     fn pyib_str_char_count(id: F64) -> I32;
+    fn pyib_str_char_at(subject: F64, index: I32) -> F64;
 
     // Methods.
     fn pyib_str_startswith(subject: F64, affix: F64) -> Bool;

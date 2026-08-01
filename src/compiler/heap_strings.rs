@@ -156,67 +156,31 @@ pub(crate) fn emit_string_len<'ctx>(
 
 /// Append a freshly built buffer to the string table, returning the new id as a
 /// float (ready to store in a `TAG_STRING` value slot).
+///
+/// This used to write the table itself -- grow it, then store the pointer and
+/// the length. That made the emitter a *second* writer alongside
+/// `pyib_str_adopt`, and the two drifted the moment the table grew a third
+/// column for cached character counts: strings built here left that slot
+/// unwritten, so `len(os.path.basename("/a/bc"))` came back 0. Handing the
+/// buffer to the runtime instead leaves one writer, which is the only way the
+/// columns cannot disagree.
 pub(crate) fn emit_register_string<'ctx>(
     state: &mut CompilerState<'ctx>,
     buffer: PointerValue<'ctx>,
     length: IntValue<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
-    let id = state
+    Ok(state
         .builder
-        .build_load(state.i32_type, state.next_string_id_ptr, "new_string_id")
+        .build_call(
+            state.rt.get("pyib_str_adopt"),
+            &[buffer.into(), length.into()],
+            "str_adopt",
+        )
         .map_err(builder_error)?
-        .into_int_value();
-    emit_grow_id_table(
-        state,
-        id,
-        state.string_table_capacity_ptr,
-        &[state.string_ptrs_ptr],
-        &[state.string_lengths_ptr],
-        INITIAL_STRING_TABLE_CAPACITY,
-        "string",
-    )?;
-    let ptr_base = state
-        .builder
-        .build_load(state.ptr_type, state.string_ptrs_ptr, "string_ptrs_store_base")
-        .map_err(builder_error)?
-        .into_pointer_value();
-    let ptr_slot = unsafe {
-        state
-            .builder
-            .build_in_bounds_gep(state.ptr_type, ptr_base, &[id], "string_store_ptr_slot")
-            .map_err(builder_error)?
-    };
-    state
-        .builder
-        .build_store(ptr_slot, buffer)
-        .map_err(builder_error)?;
-    let len_base = state
-        .builder
-        .build_load(state.ptr_type, state.string_lengths_ptr, "string_lengths_store_base")
-        .map_err(builder_error)?
-        .into_pointer_value();
-    let len_slot = unsafe {
-        state
-            .builder
-            .build_in_bounds_gep(state.i32_type, len_base, &[id], "string_store_len_slot")
-            .map_err(builder_error)?
-    };
-    state
-        .builder
-        .build_store(len_slot, length)
-        .map_err(builder_error)?;
-    let next = state
-        .builder
-        .build_int_add(id, state.i32_type.const_int(1, false), "next_string_id")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(state.next_string_id_ptr, next)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_unsigned_int_to_float(id, state.f64_type, "new_string_id_f64")
-        .map_err(builder_error)
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_adopt returned void".to_owned())?
+        .into_float_value())
 }
 
 /// `str(n)`, and every f-string interpolation of a number.

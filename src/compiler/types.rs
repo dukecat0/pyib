@@ -141,7 +141,6 @@ pub(crate) struct ClassInfo {
     /// attribute would miss the attribute dict and read garbage.
     pub(crate) unsupported: HashSet<String>,
 }
-pub(crate) const INITIAL_STRING_TABLE_CAPACITY: u64 = 256;
 
 #[derive(Clone, Debug)]
 pub struct CodeUnit {
@@ -271,8 +270,6 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) deep_equal_fn: FunctionValue<'ctx>,
     pub(crate) string_ptrs_ptr: PointerValue<'ctx>,
     pub(crate) string_lengths_ptr: PointerValue<'ctx>,
-    pub(crate) next_string_id_ptr: PointerValue<'ctx>,
-    pub(crate) string_table_capacity_ptr: PointerValue<'ctx>,
     pub(crate) num_string_constants: usize,
     pub(crate) true_string_id: usize,
     pub(crate) false_string_id: usize,

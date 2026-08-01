@@ -18,6 +18,7 @@
 
 char **pyib_string_ptrs = NULL;
 int32_t *pyib_string_lengths = NULL;
+int32_t *pyib_string_char_lengths = NULL;
 int32_t pyib_next_string_id = 0;
 int32_t pyib_string_table_capacity = 0;
 
@@ -42,6 +43,8 @@ static void str_reserve(int32_t id) {
                            : pyib_string_table_capacity * 2;
     pyib_string_ptrs = realloc(pyib_string_ptrs, (size_t)capacity * sizeof(char *));
     pyib_string_lengths = realloc(pyib_string_lengths, (size_t)capacity * sizeof(int32_t));
+    pyib_string_char_lengths =
+        realloc(pyib_string_char_lengths, (size_t)capacity * sizeof(int32_t));
     pyib_string_table_capacity = capacity;
 }
 
@@ -52,11 +55,13 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
     }
     pyib_string_ptrs = malloc((size_t)count * sizeof(char *));
     pyib_string_lengths = malloc((size_t)count * sizeof(int32_t));
+    pyib_string_char_lengths = malloc((size_t)count * sizeof(int32_t));
     for (int32_t i = 0; i < count; i++) {
         /* Constants point at static globals in the generated module, so the
          * table borrows them; only runtime strings are owned. */
         pyib_string_ptrs[i] = (char *)data[i];
         pyib_string_lengths[i] = lengths[i];
+        pyib_string_char_lengths[i] = -1;
     }
     pyib_string_table_capacity = count;
     pyib_next_string_id = count;
@@ -77,6 +82,8 @@ double pyib_str_adopt(char *buffer, int32_t length) {
     buffer[length] = '\0';
     pyib_string_ptrs[id] = buffer;
     pyib_string_lengths[id] = length;
+    /* Counted on demand; see pyib_str_char_count. */
+    pyib_string_char_lengths[id] = -1;
     pyib_next_string_id = id + 1;
     return (double)(uint32_t)id;
 }
@@ -89,27 +96,70 @@ double pyib_str_new(const char *data, int32_t length) {
     return pyib_str_adopt(buffer, length);
 }
 
-/* `len(s)`, which is the one string operation Python defines over *characters*
- * rather than bytes.
+/* `len(s)` and `s[i]`, which Python defines over *characters* where everything
+ * else here works in bytes.
  *
- * The table stores byte lengths, so this counts UTF-8 lead bytes: every byte
- * that is not a continuation byte (`10xxxxxx`) begins a character. O(n) rather
- * than the O(1) field read it replaces, which is the price of the table field
- * meaning one thing -- it used to hold characters for constants and bytes for
- * runtime strings, and every `memcpy` in here read it as bytes.
+ * The character count is cached in a third column of the table rather than
+ * recomputed, because iteration asks for it once and then indexes n times. It
+ * is filled lazily -- `pyib_str_adopt` writes -1 -- so building a string that
+ * nobody measures costs nothing, which matters because concatenation is on hot
+ * paths and would otherwise pay a second pass over every byte it just copied.
  *
- * Indexing and iteration are still byte-based, so they remain ASCII-only; this
- * fixes the corruption, not the whole of non-ASCII support. */
+ * The cached count also buys the fast path in `pyib_str_char_at`: when it equals
+ * the byte length every character is one byte, so the i-th character is at
+ * offset i and indexing is O(1). That is the case for all ASCII, which is what
+ * keeps `for c in s` linear.
+ */
 int32_t pyib_str_char_count(double id) {
-    const char *bytes = pyib_str_buffer(id);
-    int32_t length = pyib_str_length(id);
+    int32_t index = pyib_id_index(id, "string", pyib_next_string_id);
+    int32_t cached = pyib_string_char_lengths[index];
+    if (cached >= 0) {
+        return cached;
+    }
+    const char *bytes = pyib_string_ptrs[index];
+    int32_t length = pyib_string_lengths[index];
     int32_t chars = 0;
     for (int32_t i = 0; i < length; i++) {
+        /* Every byte that is not a continuation byte begins a character. */
         if (((unsigned char)bytes[i] & 0xC0) != 0x80) {
             chars++;
         }
     }
+    pyib_string_char_lengths[index] = chars;
     return chars;
+}
+
+/* The `index`-th character of a string, as a fresh one-character string. This
+ * is both `s[i]` and the element `for c in s` yields.
+ *
+ * `index` counts characters and has already been bounds-checked by the caller
+ * against `pyib_str_char_count`. For a string that is all single-byte the offset
+ * is the index; otherwise the bytes are walked, which makes indexing a non-ASCII
+ * string O(i) and iterating one O(n^2). Sequential access could be cached, but
+ * a non-ASCII string long enough for that to matter is not a shape this
+ * compiler is aimed at. */
+double pyib_str_char_at(double subject, int32_t index) {
+    int32_t id = pyib_id_index(subject, "string", pyib_next_string_id);
+    const char *bytes = pyib_string_ptrs[id];
+    int32_t length = pyib_string_lengths[id];
+
+    if (pyib_str_char_count(subject) == length) {
+        return pyib_str_new(bytes + index, 1);
+    }
+
+    int32_t offset = 0;
+    for (int32_t seen = 0; seen < index && offset < length;) {
+        offset++;
+        while (offset < length && ((unsigned char)bytes[offset] & 0xC0) == 0x80) {
+            offset++;
+        }
+        seen++;
+    }
+    int32_t width = 1;
+    while (offset + width < length && ((unsigned char)bytes[offset + width] & 0xC0) == 0x80) {
+        width++;
+    }
+    return pyib_str_new(bytes + offset, width);
 }
 
 /* ---------------------------------------------------------- comparison */

@@ -512,8 +512,6 @@ fn compile_units_inner(
     // why the growth policy is duplicated in runtime/strings.c.
     let string_ptrs_ptr = extern_global(&module, ptr_type, "pyib_string_ptrs");
     let string_lengths_ptr = extern_global(&module, ptr_type, "pyib_string_lengths");
-    let next_string_id_ptr = extern_global(&module, i32_type, "pyib_next_string_id");
-    let string_table_capacity_ptr = extern_global(&module, i32_type, "pyib_string_table_capacity");
 
     let (mut string_ids, mut string_values) = collect_string_constants(units);
     // Reserve stable ids for the strings the runtime `str()`/f-string conversions
@@ -700,8 +698,6 @@ fn compile_units_inner(
         string_cmp_fn,
         string_ptrs_ptr,
         string_lengths_ptr,
-        next_string_id_ptr,
-        string_table_capacity_ptr,
         num_string_constants,
         true_string_id,
         false_string_id,

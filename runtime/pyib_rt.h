@@ -44,6 +44,8 @@
  */
 extern char **pyib_string_ptrs;
 extern int32_t *pyib_string_lengths;
+/* Character counts, filled lazily; -1 means not yet counted. */
+extern int32_t *pyib_string_char_lengths;
 extern int32_t pyib_next_string_id;
 extern int32_t pyib_string_table_capacity;
 
@@ -116,6 +118,10 @@ double pyib_str_adopt(char *buffer, int32_t length);
 /* Characters, not bytes -- what `len()` wants. The table stores bytes, so this
  * counts UTF-8 lead bytes. See the definition for why the field is bytes. */
 int32_t pyib_str_char_count(double id);
+
+/* The `index`-th character as a fresh one-character string. `index` counts
+ * characters and must already be in range. */
+double pyib_str_char_at(double subject, int32_t index);
 
 /* Content equality. Equal ids short-circuit; otherwise length then memcmp. */
 bool pyib_string_eq(double lhs, double rhs);

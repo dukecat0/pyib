@@ -6,12 +6,11 @@
 # last character in half: f"café{n}" came out as "caf\xc37". The field is bytes
 # now, and len() counts characters from them.
 #
-# Deliberately absent, because they are still byte-based and would fail:
-# subscripting (s[0]) and iterating (for c in s).
-#
-# Case mapping used to be listed here too and is not any more: .upper()/.lower()
-# follow Unicode now. fuzz_case.py sweeps every code point against CPython;
-# what is below are the shapes worth pinning in a fixed test.
+# Subscripting, iteration and case mapping were all listed here as byte-based
+# and are not any more; what remains byte-based is the *representation*, so
+# indexing a non-ASCII string is O(i) rather than O(1). fuzz_case.py sweeps
+# every code point's case mapping against CPython; what is below are the shapes
+# worth pinning in a fixed test.
 
 n = 7
 s = "café"
@@ -49,3 +48,30 @@ print("ß".upper(), len("ß".upper()))
 print("ΣΊΣΥΦΟΣ".lower(), "ﬁ".upper())
 print("ЖУРНАЛ".lower(), "журнал".upper())
 print("İ".lower() == "i̇")
+
+# Subscripting and iteration count characters, not bytes. "café»" is 5
+# characters and 7 bytes, so a byte-based version disagrees on nearly all of it.
+w = "café»"
+print(len(w), w[0], w[3], w[4], w[-1], w[-2])
+print([c for c in w])
+print("".join([c for c in w]) == w)
+print("日本語"[1], len("日本語"), [c for c in "日本語"])
+
+
+# `yield from` drives the same iterator through a different path.
+def each(t):
+    yield from t
+
+
+for c in each("aé»"):
+    print("gen", c)
+
+# The IndexError has to fire on the character range, not the byte range.
+try:
+    print(w[5])
+except IndexError as e:
+    print("IndexError", e)
+try:
+    print(w[-6])
+except IndexError as e:
+    print("IndexError", e)

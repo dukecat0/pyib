@@ -135,8 +135,7 @@ pub(crate) fn emit_get_iter<'ctx>(
         // A string is counted like a sequence and ends at its length. Reading
         // that from the compile-time tag also keeps a string id away from the
         // list and dict length tables below, which are indexed by the payload.
-        let id = float_to_i32(state, iterable.runtime.value, "string_iter_id")?;
-        let length = emit_string_len(state, id)?;
+        let length = emit_string_char_count(state, iterable.runtime.value)?;
         let length_f64 = state
             .builder
             .build_unsigned_int_to_float(length, state.f64_type, "string_iter_len_f64")
@@ -185,10 +184,11 @@ pub(crate) fn emit_get_iter<'ctx>(
             end,
             &[TAG_STRING],
             "str",
-            |state, _| {
-                let id = float_to_i32(state, iterable.runtime.value, "string_iter_id")?;
-                emit_string_len(state, id)
-            },
+            // Characters, matching the compile-time-tag arm above and what
+            // `pyib_str_char_at` indexes by. This arm is the one `yield from`
+            // and a loop over an untagged value take, so a byte count here
+            // yielded one item per *byte* -- five for "aé»" instead of three.
+            |state, _| emit_string_char_count(state, iterable.runtime.value),
         )?;
         (
             state.f64_type.const_float(0.0),

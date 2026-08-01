@@ -137,17 +137,35 @@ pub(crate) fn emit_substring<'ctx>(
     emit_finish_string(state, buffer, length)
 }
 
-/// `s[index]` as a fresh one-character string -- the element iterating a string
-/// yields. The caller has already established that `index` is in range, which
-/// is what the iterator's end bound is for.
+/// The `index`-th *character* of a string, as a fresh one-character string --
+/// both `s[i]` and the element `for c in s` yields. `pyib_str_char_at` in
+/// runtime/strings.c.
+///
+/// `index` counts characters, not bytes. It used to count bytes, which cut
+/// multi-byte characters apart; the runtime walks UTF-8, with a fast path when
+/// the string is all single-byte. The caller has already established that the
+/// index is in range, which is what the iterator end bound is for.
 pub(crate) fn emit_string_char_at<'ctx>(
     state: &mut CompilerState<'ctx>,
     value: RuntimeValue<'ctx>,
     index: IntValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let id = emit_string_index(state, value, "string_char_id")?;
-    let source = emit_string_ptr(state, id)?;
-    emit_substring(state, source, index, state.i32_type.const_int(1, false))
+    let id = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_str_char_at"),
+            &[value.value.into(), index.into()],
+            "str_char_at",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_char_at returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue {
+        value: id,
+        tag: tag_const(state, TAG_STRING),
+    })
 }
 
 /// `s[i]` as a fresh one-character string, with CPython's negative indexing and
@@ -163,8 +181,9 @@ pub(crate) fn emit_string_subscript<'ctx>(
     subject: RuntimeValue<'ctx>,
     index: FloatValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let id = emit_string_index(state, subject, "subscr_str_id")?;
-    let length = emit_string_len(state, id)?;
+    // Characters, not bytes: `s[-1]` counts back from the last character, and
+    // the IndexError has to fire over the same range CPython uses.
+    let length = emit_string_char_count(state, subject.value)?;
     // Signed, unlike `float_to_i32`: `fptoui` on a negative index is poison,
     // and `s[-1]` has to survive the conversion to be wrapped below.
     let raw = state
