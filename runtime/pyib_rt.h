@@ -141,6 +141,12 @@ double pyib_str_find(double subject, double needle);
 double pyib_str_concat(double lhs, double rhs);
 double pyib_str_from_number(double value);
 
+/* One substitution into a constant template: `prefix + str(arg) + suffix`. The
+ * halves are pointers into the generated module, not string ids; `extra_chars`
+ * is their combined length in characters. See the definition for why both. */
+double pyib_str_format(const char *prefix, int32_t prefix_len, double arg, const char *suffix,
+                       int32_t suffix_len, int32_t extra_chars);
+
 /* The two that cross into the list tables: `split` returns a fresh list of
  * pieces, `join` consumes one. Declared after the id tables below in spirit --
  * they are here because they are string methods. */

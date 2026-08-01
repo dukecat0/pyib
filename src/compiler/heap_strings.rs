@@ -630,6 +630,11 @@ pub(crate) fn emit_to_string_runtime<'ctx>(
 /// compile-time-constant `template` at its first `placeholder` occurrence.
 /// Used for `"..%s.." % x` and `"..{}..".format(x)` when the argument is only
 /// known at runtime.
+///
+/// The split happens here, where the template is a Rust `&str`; the copying is
+/// `pyib_str_format`. The two constant halves go across as pointers to module
+/// globals rather than string ids, because they are pieces of a template and
+/// were never interned -- see the note at the definition.
 pub(crate) fn emit_format_substitute<'ctx>(
     state: &mut CompilerState<'ctx>,
     template: &str,
@@ -643,98 +648,45 @@ pub(crate) fn emit_format_substitute<'ctx>(
     let suffix = &template[split + placeholder.len()..];
 
     let arg_string = emit_to_string(state, arg)?;
-    let arg_id = float_to_i32(state, arg_string.value, "fmt_arg_id")?;
-    let arg_ptr = emit_string_ptr(state, arg_id)?;
-    let arg_len = emit_string_len(state, arg_id)?;
 
-    let prefix_len = state.i32_type.const_int(prefix.len() as u64, false);
-    let suffix_len = state.i32_type.const_int(suffix.len() as u64, false);
-    let prefix_chars = prefix.chars().count() as u64;
-    let suffix_chars = suffix.chars().count() as u64;
-
-    let total_bytes = state
-        .builder
-        .build_int_add(
-            state
-                .builder
-                .build_int_add(prefix_len, arg_len, "fmt_prefix_arg")
-                .map_err(builder_error)?,
-            suffix_len,
-            "fmt_total_bytes",
-        )
-        .map_err(builder_error)?;
-    let buf_size = state
-        .builder
-        .build_int_add(total_bytes, state.i32_type.const_int(1, false), "fmt_buf_size")
-        .map_err(builder_error)?;
-    let buffer = emit_malloc(state, buf_size, "fmt_buf")?;
-
-    let i8 = state.context.i8_type();
-    if !prefix.is_empty() {
-        let prefix_global = state
-            .builder
-            .build_global_string_ptr(prefix, "fmt_prefix")
-            .map_err(builder_error)?
-            .as_pointer_value();
+    // An empty half still needs a valid pointer to hand over, and a zero-length
+    // memcpy from it never reads.
+    let half = |state: &CompilerState<'ctx>, text: &str, name: &str| {
         state
             .builder
-            .build_call(state.memcpy_fn, &[buffer.into(), prefix_global.into(), prefix_len.into()], "fmt_copy_prefix")
-            .map_err(builder_error)?;
-    }
-    let after_prefix = unsafe {
-        state
-            .builder
-            .build_in_bounds_gep(i8, buffer, &[prefix_len], "fmt_after_prefix")
-            .map_err(builder_error)?
+            .build_global_string_ptr(text, name)
+            .map(|global| global.as_pointer_value())
+            .map_err(builder_error)
     };
-    state
-        .builder
-        .build_call(state.memcpy_fn, &[after_prefix.into(), arg_ptr.into(), arg_len.into()], "fmt_copy_arg")
-        .map_err(builder_error)?;
-    if !suffix.is_empty() {
-        let prefix_arg_len = state
-            .builder
-            .build_int_add(prefix_len, arg_len, "fmt_prefix_arg_len")
-            .map_err(builder_error)?;
-        let after_arg = unsafe {
-            state
-                .builder
-                .build_in_bounds_gep(i8, buffer, &[prefix_arg_len], "fmt_after_arg")
-                .map_err(builder_error)?
-        };
-        let suffix_global = state
-            .builder
-            .build_global_string_ptr(suffix, "fmt_suffix")
-            .map_err(builder_error)?
-            .as_pointer_value();
-        state
-            .builder
-            .build_call(state.memcpy_fn, &[after_arg.into(), suffix_global.into(), suffix_len.into()], "fmt_copy_suffix")
-            .map_err(builder_error)?;
-    }
-    let terminator = unsafe {
-        state
-            .builder
-            .build_in_bounds_gep(i8, buffer, &[total_bytes], "fmt_terminator")
-            .map_err(builder_error)?
-    };
-    state
-        .builder
-        .build_store(terminator, i8.const_zero())
-        .map_err(builder_error)?;
+    let prefix_ptr = half(state, prefix, "fmt_prefix")?;
+    let suffix_ptr = half(state, suffix, "fmt_suffix")?;
 
-    // Character length: constant prefix/suffix plus the runtime argument length.
-    let char_len = state
+    // Bytes for the buffer, characters for the recorded length: the table
+    // measures a constant in characters, so the constant halves contribute
+    // their character counts.
+    let extra_chars = (prefix.chars().count() + suffix.chars().count()) as u64;
+
+    let value = state
         .builder
-        .build_int_add(
-            arg_len,
-            state.i32_type.const_int(prefix_chars + suffix_chars, false),
-            "fmt_char_len",
+        .build_call(
+            state.rt.get("pyib_str_format"),
+            &[
+                prefix_ptr.into(),
+                state.i32_type.const_int(prefix.len() as u64, false).into(),
+                arg_string.value.into(),
+                suffix_ptr.into(),
+                state.i32_type.const_int(suffix.len() as u64, false).into(),
+                state.i32_type.const_int(extra_chars, false).into(),
+            ],
+            "str_format",
         )
-        .map_err(builder_error)?;
-    let id = emit_register_string(state, buffer, char_len)?;
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_format returned void".to_owned())?
+        .into_float_value();
     Ok(RuntimeValue {
-        value: id,
+        value,
         tag: tag_const(state, TAG_STRING),
     })
 }

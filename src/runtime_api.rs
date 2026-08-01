@@ -107,6 +107,14 @@ runtime_api! {
     fn pyib_str_find(subject: F64, needle: F64) -> F64;
     fn pyib_str_concat(lhs: F64, rhs: F64) -> F64;
     fn pyib_str_from_number(value: F64) -> F64;
+    fn pyib_str_format(
+        prefix: Ptr,
+        prefix_len: I32,
+        arg: F64,
+        suffix: Ptr,
+        suffix_len: I32,
+        extra_chars: I32,
+    ) -> F64;
     // The two that cross into the list tables.
     fn pyib_str_split(subject: F64, separator: F64) -> F64;
     fn pyib_str_join(separator: F64, items: F64) -> F64;

@@ -318,6 +318,41 @@ double pyib_str_from_number(double value) {
     return pyib_str_adopt(buffer, written);
 }
 
+/* `"pre%spost" % x` and `"pre{}post".format(x)` where `x` is only known at
+ * runtime. The emitter has already split the template at its placeholder and
+ * converted the argument with `str()`.
+ *
+ * The halves arrive as pointers rather than string ids because they are pieces
+ * of a template, not strings the program ever named -- they are not in the
+ * table, and interning them would mean teaching the constant collector to
+ * perform the same split, giving two places that have to agree about where it
+ * happens.
+ *
+ * `extra_chars` is the two halves measured in *characters*, which is not their
+ * length in bytes. That is deliberate, not a rounding of the ASCII-only rule:
+ * the table records a constant's length in characters and a runtime string's in
+ * bytes, so `len(f"e{x}")` counts the constant part the way Python does. The
+ * buffer is still sized and terminated in bytes.
+ */
+double pyib_str_format(const char *prefix, int32_t prefix_len, double arg, const char *suffix,
+                       int32_t suffix_len, int32_t extra_chars) {
+    int32_t arg_len = pyib_str_length(arg);
+    int32_t total = prefix_len + arg_len + suffix_len;
+
+    char *buffer = malloc((size_t)total + 1);
+    memcpy(buffer, prefix, (size_t)prefix_len);
+    memcpy(buffer + prefix_len, pyib_str_buffer(arg), (size_t)arg_len);
+    memcpy(buffer + prefix_len + arg_len, suffix, (size_t)suffix_len);
+
+    /* Adopt with the byte count so the terminator lands at the end of the
+     * bytes, then correct the recorded length to the character count. Doing it
+     * in one step would put the terminator at the character offset and truncate
+     * a non-ASCII template. */
+    double id = pyib_str_adopt(buffer, total);
+    pyib_string_lengths[pyib_id_index(id, "string", pyib_next_string_id)] = arg_len + extra_chars;
+    return id;
+}
+
 /* ----------------------------------------------------------- split / join */
 
 /* These two were the last string methods left in the emitter, and only because
