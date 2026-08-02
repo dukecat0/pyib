@@ -129,11 +129,16 @@ enum Callee {
     Unresolved,
     Static(String),
     Builtin(Builtin),
+    Class(String),
+    /// `obj.name(...)`. The receiver stays on the value stack beneath the
+    /// arguments, exactly as the emitter leaves it.
+    Method(String),
 }
 
 struct Lowering<'a> {
     unit: &'a CodeUnit,
     functions: &'a HashSet<String>,
+    classes: &'a HashSet<String>,
     func: Func,
     /// Values live on the operand stack within the current block.
     stack: Vec<ValueId>,
@@ -310,7 +315,11 @@ fn is_supported_opcode(opname: &str) -> bool {
 ///
 /// This scans rather than lowers, so it sees all of them at once and "how many
 /// units would lower if I supported set X" becomes answerable.
-pub fn blockers(unit: &CodeUnit, functions: &HashSet<String>) -> BTreeSet<String> {
+pub fn blockers(
+    unit: &CodeUnit,
+    functions: &HashSet<String>,
+    classes: &HashSet<String>,
+) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     if is_class_body(unit) {
         // Returned alone: nothing else about the unit matters, because it is
@@ -345,8 +354,9 @@ pub fn blockers(unit: &CodeUnit, functions: &HashSet<String>) -> BTreeSet<String
             // -- `LOAD_NAME` outside a module body is a scope this cannot model.
             "LOAD_NAME" | "LOAD_GLOBAL" => {
                 if let Some(name) = name_of(instruction) {
-                    let callable =
-                        functions.contains(&name) || Builtin::from_name(&name).is_some();
+                    let callable = functions.contains(&name)
+                        || classes.contains(&name)
+                        || Builtin::from_name(&name).is_some();
                     if !callable && !binds_a_global(unit, opname) {
                         found.insert("scope".to_owned());
                     }
@@ -355,13 +365,6 @@ pub fn blockers(unit: &CodeUnit, functions: &HashSet<String>) -> BTreeSet<String
             "STORE_NAME" | "STORE_GLOBAL" => {
                 if !binds_a_global(unit, opname) {
                     found.insert("scope".to_owned());
-                }
-            }
-            "LOAD_ATTR" | "LOAD_METHOD" => {
-                if instruction.opname == "LOAD_METHOD"
-                    || instruction.arg.is_some_and(|arg| arg & 1 == 1)
-                {
-                    found.insert("method-call".to_owned());
                 }
             }
             "BINARY_OP" => {
@@ -380,7 +383,38 @@ pub fn blockers(unit: &CodeUnit, functions: &HashSet<String>) -> BTreeSet<String
     found
 }
 
-pub fn lower_unit(unit: &CodeUnit, functions: &HashSet<String>) -> Result<Func, LowerError> {
+/// Bare names of the *functions* among `units`.
+///
+/// Class bodies are excluded, and that exclusion is load-bearing: a class body
+/// is the unit named after its class, so leaving them in put `Point` in the
+/// function set and made `Point(1, 2)` lower as a call to a unit that is never
+/// emitted rather than as a construction.
+pub fn function_names(units: &[CodeUnit]) -> HashSet<String> {
+    units
+        .iter()
+        .filter(|unit| !is_class_body(unit))
+        .filter_map(bare_name)
+        .collect()
+}
+
+/// The last segment of a unit's qualified name, which is what the bytecode
+/// carries at a call site.
+fn bare_name(unit: &CodeUnit) -> Option<String> {
+    unit.name
+        .rsplit(|c| c == '.' || c == ':')
+        .next()
+        .map(str::to_owned)
+}
+
+pub fn class_names(units: &[CodeUnit]) -> HashSet<String> {
+    units.iter().filter(|unit| is_class_body(unit)).filter_map(bare_name).collect()
+}
+
+pub fn lower_unit(
+    unit: &CodeUnit,
+    functions: &HashSet<String>,
+    classes: &HashSet<String>,
+) -> Result<Func, LowerError> {
     let refuse_unit = |message: &str| LowerError {
         unit: unit.name.clone(),
         offset: None,
@@ -466,6 +500,7 @@ pub fn lower_unit(unit: &CodeUnit, functions: &HashSet<String>) -> Result<Func, 
     let mut lowering = Lowering {
         unit,
         functions,
+        classes,
         func,
         stack: Vec::new(),
         callees: Vec::new(),
@@ -696,6 +731,8 @@ fn lower_inst(
             // this subset, so it can never be anything else.
             let callee = if lowering.functions.contains(&name) {
                 Some(Callee::Static(name.clone()))
+            } else if lowering.classes.contains(&name) {
+                Some(Callee::Class(name.clone()))
             } else {
                 Builtin::from_name(&name).map(Callee::Builtin)
             };
@@ -843,12 +880,17 @@ fn lower_inst(
         "LOAD_ATTR" | "LOAD_METHOD" => {
             let is_method = instruction.opname == "LOAD_METHOD"
                 || instruction.arg.is_some_and(|arg| arg & 1 == 1);
-            if is_method {
-                return Err(lowering.refuse(Some(instruction), "a method call"));
-            }
             let Some(name) = name_of(instruction) else {
                 return Err(lowering.refuse(Some(instruction), "attribute without a name"));
             };
+            if is_method {
+                // The receiver goes back on the stack under the arguments the
+                // following `CALL` will push, and the name becomes the pending
+                // callee -- the shape the emitter uses, so `CALL` can pop the
+                // arguments and then the receiver.
+                lowering.callees.push(Callee::Method(name));
+                return Ok(());
+            }
             let obj = lowering.pop(instruction)?;
             let dst = lowering.func.new_value();
             lowering
@@ -917,6 +959,11 @@ fn lower_inst(
             let dst = lowering.func.new_value();
             let inst = match callee {
                 Callee::Static(name) => Inst::CallStatic { dst, func: name, args },
+                Callee::Class(class) => Inst::Construct { dst, class, args },
+                Callee::Method(name) => {
+                    let obj = lowering.pop(instruction)?;
+                    Inst::CallMethod { dst, obj, name, args }
+                }
                 Callee::Builtin(builtin) => Inst::CallBuiltin { dst, builtin, args },
                 Callee::Unresolved => {
                     return Err(lowering.refuse(

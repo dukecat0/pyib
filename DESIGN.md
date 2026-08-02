@@ -1141,6 +1141,45 @@ property. That is the whole argument for running the suite both ways: the IR
 path had become a second implementation of a decision the emitter makes in one
 place, and only a differential run finds the arm that was missed.
 
+### Method calls, and where name-based dispatch runs out
+
+`obj.name(...)` lowers to `CallMethod`, with the receiver as its own field
+rather than as `args[0]` — it sits *under* the arguments on the operand stack,
+and the emitter prepends it as `self` itself.
+
+**+13 units lowered, +3 emitted.** The gap is the point. pyib dispatches methods
+by name, so `s.upper()` and a class method called `upper` are indistinguishable
+without knowing what `s` is; the emitter refuses that collision rather than
+guessing, and `can_emit` reproduces the refusal. The ten units that lower and do
+not emit are all of that shape — `upper`, `strip`, `index`, `count` — and they
+fall back to the emitter, which *does* have the receiver's tag at the point it
+decides.
+
+So this is the ceiling of name-based dispatch, not a gap to plug. Getting those
+ten needs the lattice to prove `Tag::Str` and codegen to route to the
+string-method path, which is a further *use* of the lattice rather than a
+blocker in it — the same shape as the attribute work, one level along.
+
+### Construction, and what the lattice is actually for
+
+`Cls(...)` lowers to `Construct`, kept distinct from `CallStatic` because it is
+the one call shape whose result type is known. That is what lets the lattice say
+`Object` — and so the one thing that can *confirm* an attribute receiver rather
+than merely fail to rule it out.
+
+The coverage gain is one unit. The point is elsewhere: most constructing units
+are module bodies, still blocked on `LOAD_BUILD_CLASS`, so what this buys today
+is the tag rather than the throughput.
+
+**It also exposed a misclassification.** `function_names` was every unit's bare
+name — and a class body *is* the unit named after its class, so `Point` was in
+the function set and `Point(1, 2)` lowered as a call to a unit the compile loop
+never emits. `can_emit` caught it (`call target 'Point' is not a compiled unit`)
+and the unit fell back, so nothing was ever wrong in a compiled program; the
+guard did exactly the job it exists for. `function_names` and `class_names` are
+now derived together from `is_class_body`, so the report and the compile path
+cannot disagree about which a name is.
+
 **A fourth guard comes from the lattice, and it is the reason the lattice had to
 come first.** `LOAD_ATTR` with bit 0 set on the oparg is a *method* call, and
 every receiver the emitter would route elsewhere — a string, a path, a file,

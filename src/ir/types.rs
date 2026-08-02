@@ -217,6 +217,24 @@ pub enum Inst {
         name: String,
         val: ValueId,
     },
+    /// `Cls(...)`: allocate an instance and run `__init__`.
+    ///
+    /// Distinct from `CallStatic` because it is the one call shape whose result
+    /// type is known -- which is what lets the lattice say `Object`, and so what
+    /// lets an attribute receiver be *confirmed* rather than only not ruled out.
+    Construct {
+        dst: ValueId,
+        class: String,
+        args: Vec<ValueId>,
+    },
+    /// `obj.name(...)`. The receiver travels separately from the arguments
+    /// because the emitter prepends it as `self`.
+    CallMethod {
+        dst: ValueId,
+        obj: ValueId,
+        name: String,
+        args: Vec<ValueId>,
+    },
     /// A call to another compiled unit, resolved before the IR exists.
     CallStatic {
         dst: ValueId,
@@ -280,6 +298,8 @@ impl Inst {
             | Inst::LoadGlobal { dst, .. }
             | Inst::MakeFunction { dst, .. }
             | Inst::GetAttr { dst, .. }
+            | Inst::Construct { dst, .. }
+            | Inst::CallMethod { dst, .. }
             | Inst::CallStatic { dst, .. }
             | Inst::CallBuiltin { dst, .. } => Some(*dst),
             Inst::StoreLocal { .. } | Inst::StoreGlobal { .. } | Inst::SetAttr { .. } => None,
@@ -297,7 +317,14 @@ impl Inst {
             Inst::MakeFunction { code, .. } => vec![*code],
             Inst::GetAttr { obj, .. } => vec![*obj],
             Inst::SetAttr { obj, val, .. } => vec![*obj, *val],
-            Inst::CallStatic { args, .. } | Inst::CallBuiltin { args, .. } => args.clone(),
+            Inst::CallStatic { args, .. }
+            | Inst::CallBuiltin { args, .. }
+            | Inst::Construct { args, .. } => args.clone(),
+            Inst::CallMethod { obj, args, .. } => {
+                let mut used = vec![*obj];
+                used.extend_from_slice(args);
+                used
+            }
         }
     }
 }

@@ -15,6 +15,11 @@ fn no_functions() -> HashSet<String> {
     HashSet::new()
 }
 
+/// No classes, for the units that construct nothing.
+fn no_classes() -> HashSet<String> {
+    HashSet::new()
+}
+
 /// `def f(): return 1 + 2`
 fn add_unit() -> crate::compiler::CodeUnit {
     function(
@@ -30,7 +35,7 @@ fn add_unit() -> crate::compiler::CodeUnit {
 
 #[test]
 fn straight_line_arithmetic_lowers_and_verifies() {
-    let func = lower_unit(&add_unit(), &no_functions()).expect("should lower");
+    let func = lower_unit(&add_unit(), &no_functions(), &no_classes()).expect("should lower");
     verify_func(&func).expect("should verify");
 
     assert_eq!(
@@ -61,7 +66,7 @@ fn int_and_float_constants_stay_distinguishable() {
             instruction("RETURN_VALUE"),
         ],
     );
-    let func = lower_unit(&unit, &no_functions()).expect("should lower");
+    let func = lower_unit(&unit, &no_functions(), &no_classes()).expect("should lower");
     let text = print_func(&func);
     assert!(text.contains("const 2\n"), "an int prints without a point");
     assert!(text.contains("const 2.0"), "a float keeps its point");
@@ -84,7 +89,7 @@ fn a_branch_becomes_two_successors_and_a_merge() {
     )
     .with_params(&["c"]);
 
-    let func = lower_unit(&unit, &no_functions()).expect("should lower");
+    let func = lower_unit(&unit, &no_functions(), &no_classes()).expect("should lower");
     verify_func(&func).expect("should verify");
     assert_eq!(func.blocks.len(), 3, "entry, the taken arm, and the merge");
 
@@ -125,7 +130,7 @@ fn a_backward_jump_closes_a_loop() {
     )
     .with_params(&["c"]);
 
-    let func = lower_unit(&unit, &no_functions()).expect("should lower");
+    let func = lower_unit(&unit, &no_functions(), &no_classes()).expect("should lower");
     verify_func(&func).expect("should verify");
     let predecessors = func.predecessors();
     assert!(
@@ -160,7 +165,7 @@ fn conditional_expression_unit() -> crate::compiler::CodeUnit {
 
 #[test]
 fn a_value_live_across_a_merge_becomes_a_block_parameter() {
-    let func = lower_unit(&conditional_expression_unit(), &no_functions()).expect("should lower");
+    let func = lower_unit(&conditional_expression_unit(), &no_functions(), &no_classes()).expect("should lower");
     verify_func(&func).expect("should verify");
 
     assert_eq!(func.blocks.len(), 4, "entry, both arms, and the merge");
@@ -193,7 +198,7 @@ fn a_value_live_across_a_merge_becomes_a_block_parameter() {
 
 #[test]
 fn the_printer_shows_parameters_and_edge_arguments() {
-    let func = lower_unit(&conditional_expression_unit(), &no_functions()).expect("should lower");
+    let func = lower_unit(&conditional_expression_unit(), &no_functions(), &no_classes()).expect("should lower");
     let text = print_func(&func);
     assert!(
         text.contains("bb3(%"),
@@ -209,7 +214,7 @@ fn the_printer_shows_parameters_and_edge_arguments() {
 
 #[test]
 fn the_verifier_catches_an_edge_of_the_wrong_arity() {
-    let mut func = lower_unit(&conditional_expression_unit(), &no_functions()).expect("lowers");
+    let mut func = lower_unit(&conditional_expression_unit(), &no_functions(), &no_classes()).expect("lowers");
     // Drop one arm's argument: the merge still declares a parameter, so the phi
     // it becomes would have no incoming value on this edge.
     if let Terminator::Jump { args, .. } = &mut func.block_mut(BlockId(1)).term {
@@ -248,7 +253,7 @@ fn a_call_resolves_to_its_target() {
         ],
     );
 
-    let func = lower_unit(&unit, &functions).expect("should lower");
+    let func = lower_unit(&unit, &functions, &no_classes()).expect("should lower");
     verify_func(&func).expect("should verify");
     assert!(
         print_func(&func).contains("call g(%0)"),
@@ -271,7 +276,7 @@ fn a_builtin_is_resolved_separately_from_a_user_function() {
     )
     .with_params(&["xs"]);
 
-    let func = lower_unit(&unit, &no_functions()).expect("should lower");
+    let func = lower_unit(&unit, &no_functions(), &no_classes()).expect("should lower");
     assert!(print_func(&func).contains("builtin len(%0)"));
 }
 
@@ -291,7 +296,7 @@ fn a_load_with_the_null_bit_does_not_stack_two_callees() {
             instruction("RETURN_VALUE"),
         ],
     );
-    let func = lower_unit(&unit, &functions).expect("should lower");
+    let func = lower_unit(&unit, &functions, &no_classes()).expect("should lower");
     verify_func(&func).expect("should verify");
     assert!(print_func(&func).contains("call g()"));
 }
@@ -310,7 +315,7 @@ fn locals_are_interned_so_repeated_names_share_a_slot() {
     )
     .with_params(&["x"]);
 
-    let func = lower_unit(&unit, &no_functions()).expect("should lower");
+    let func = lower_unit(&unit, &no_functions(), &no_classes()).expect("should lower");
     assert_eq!(func.locals, vec!["x".to_owned()]);
 }
 
@@ -331,7 +336,7 @@ fn a_construct_outside_the_subset_is_refused_by_name() {
     )
     .with_params(&["xs"]);
 
-    let error = lower_unit(&unit, &no_functions()).expect_err("should refuse");
+    let error = lower_unit(&unit, &no_functions(), &no_classes()).expect_err("should refuse");
     assert!(
         error.message.contains("GET_ITER"),
         "the refusal names the construct, got {error}"
@@ -343,7 +348,7 @@ fn a_construct_outside_the_subset_is_refused_by_name() {
 fn a_generator_is_refused_before_any_lowering() {
     let mut unit = add_unit();
     unit.is_generator = true;
-    let error = lower_unit(&unit, &no_functions()).expect_err("should refuse");
+    let error = lower_unit(&unit, &no_functions(), &no_classes()).expect_err("should refuse");
     assert!(error.message.contains("generators"));
     assert_eq!(error.offset, None, "a whole-unit refusal has no offset");
 }
@@ -354,7 +359,7 @@ use super::tags::{infer_tags, Tag};
 
 /// The tag of the value a single-block function returns.
 fn returned_tag(unit: &crate::compiler::CodeUnit) -> Tag {
-    let func = lower_unit(unit, &no_functions()).expect("should lower");
+    let func = lower_unit(unit, &no_functions(), &no_classes()).expect("should lower");
     verify_func(&func).expect("should verify");
     let tags = infer_tags(&func);
     match func.block(BlockId(func.blocks.len() as u32 - 1)).term {
@@ -530,7 +535,7 @@ fn a_block_parameter_takes_the_join_of_its_incoming_edges() {
     )
     .with_params(&["c"]);
 
-    let func = lower_unit(&unit, &no_functions()).expect("should lower");
+    let func = lower_unit(&unit, &no_functions(), &no_classes()).expect("should lower");
     verify_func(&func).expect("should verify");
     let tags = infer_tags(&func);
 
@@ -607,6 +612,98 @@ fn a_loop_reaches_a_fixpoint_through_its_back_edge() {
 }
 
 #[test]
+fn construction_is_the_one_call_whose_result_type_is_known() {
+    // `Point(1, 2).x` -- and the attribute is what the tag is *for*: it is the
+    // only way a receiver gets confirmed as an instance rather than merely not
+    // ruled out, since `self` arrives as a parameter and so as `Top`.
+    let mut classes = HashSet::new();
+    classes.insert("Point".to_owned());
+    let unit = function(
+        "f",
+        vec![
+            instruction("PUSH_NULL"),
+            instruction("LOAD_GLOBAL").val(json!("Point")),
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("LOAD_CONST").val(json!(2)),
+            instruction("CALL").count(2),
+            instruction("LOAD_ATTR").val(json!("x")).count(0),
+            instruction("RETURN_VALUE"),
+        ],
+    );
+
+    let func = lower_unit(&unit, &no_functions(), &classes).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let text = print_func(&func);
+    assert!(text.contains("new Point(%0, %1)"), "got:\n{text}");
+
+    let tags = infer_tags(&func);
+    // The constructed value is an Object; the attribute read off it is not
+    // claimed to be anything, because an attribute holds whatever was last
+    // written to it from anywhere.
+    // By variant rather than by index: `PUSH_NULL` and the load that resolves
+    // the callee emit no instruction at all, so positions do not line up with
+    // the bytecode.
+    let block = func.block(BlockId(0));
+    let constructed = block
+        .insts
+        .iter()
+        .find_map(|inst| match inst {
+            Inst::Construct { dst, .. } => Some(*dst),
+            _ => None,
+        })
+        .expect("a construction");
+    assert_eq!(tags.tag(constructed), Tag::Object);
+
+    let (attr_dst, attr_obj) = block
+        .insts
+        .iter()
+        .find_map(|inst| match inst {
+            Inst::GetAttr { dst, obj, .. } => Some((*dst, *obj)),
+            _ => None,
+        })
+        .expect("an attribute read");
+    assert_eq!(attr_obj, constructed);
+    assert_eq!(tags.tag(attr_obj), Tag::Object, "the receiver is confirmed");
+    // An attribute holds whatever was last written to it, from anywhere.
+    assert_eq!(tags.tag(attr_dst), Tag::Top);
+}
+
+#[test]
+fn a_method_call_keeps_its_receiver_separate_from_its_arguments() {
+    // Bit 0 on the oparg marks a method call, and the receiver sits *under* the
+    // arguments on the operand stack. It comes out as its own field rather than
+    // as `args[0]`, because the emitter prepends it as `self` itself.
+    //
+    // Whether the call is safe to emit is not decided here: pyib dispatches
+    // methods by name, so `upper` on an unknown receiver could be a class method
+    // or `str.upper`, and telling them apart needs the compiler's method tables.
+    // That guard lives in `can_emit`, which is why this asserts shape only.
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_FAST").val(json!("p")),
+            instruction("LOAD_ATTR").val(json!("shifted")).count(1),
+            instruction("LOAD_CONST").val(json!(3)),
+            instruction("CALL").count(1),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["p"]);
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    match &func.block(BlockId(0)).insts[2] {
+        Inst::CallMethod { obj, name, args, .. } => {
+            assert_eq!(name, "shifted");
+            assert_eq!(args.len(), 1, "the receiver is not one of the arguments");
+            assert_ne!(*obj, args[0]);
+        }
+        other => panic!("expected a method call, got {other:?}"),
+    }
+    assert!(print_func(&func).contains(".shifted(%1)"));
+}
+
+#[test]
 fn a_global_and_a_call_are_not_claimed_to_be_anything() {
     // Both are facts this pass cannot have: a global is shared between units,
     // and a call's return type is interprocedural.
@@ -631,7 +728,7 @@ fn a_global_and_a_call_are_not_claimed_to_be_anything() {
             instruction("RETURN_VALUE"),
         ],
     );
-    let func = lower_unit(&unit, &functions).expect("should lower");
+    let func = lower_unit(&unit, &functions, &no_classes()).expect("should lower");
     let tags = infer_tags(&func);
     match func.block(BlockId(0)).term {
         Terminator::Return(value) => assert_eq!(tags.tag(value), Tag::Top),

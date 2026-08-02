@@ -24,11 +24,10 @@ use std::collections::HashMap;
 /// its own runtime tag, and that tag is what makes it print `True` rather than
 /// `1`.
 ///
-/// `allow(dead_code)`: `List`, `Tuple`, `Dict` and `Object` have no producer
-/// yet, because nothing lowers a list literal or an attribute. They are kept
-/// because they are the lattice's shape rather than speculation -- `join` is
-/// only meaningful over the whole set, and `Object` is what the next change,
-/// attributes, needs first.
+/// `allow(dead_code)`: `List`, `Tuple` and `Dict` have no producer yet, because
+/// nothing lowers a list or dict literal. They are kept because they are the
+/// lattice's shape rather than speculation -- `join` is only meaningful over the
+/// whole set. `Object` *is* produced now, by `Construct`.
 #[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tag {
@@ -247,7 +246,11 @@ pub fn infer_tags(func: &Func) -> TagInfo {
                     // Interprocedural, and not modelled: the emitter has
                     // `function_return_tags` for this and the IR has no
                     // equivalent yet.
-                    Inst::CallStatic { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
+                    Inst::CallStatic { dst, .. } | Inst::CallMethod { dst, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::Top)
+                    }
+                    // The one call whose result type is known.
+                    Inst::Construct { dst, .. } => changed |= widen(&mut values, *dst, Tag::Object),
                     Inst::CallBuiltin { dst, builtin, .. } => {
                         changed |= widen(&mut values, *dst, builtin_tag(*builtin))
                     }

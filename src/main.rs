@@ -76,27 +76,20 @@ fn run() -> Result<(), Box<dyn Error>> {
 fn write_ir_report(units: &[compiler::CodeUnit], path: &Path) -> io::Result<()> {
     // A call resolves against bare names, which is what the bytecode carries at
     // the call site; the qualname's last segment is that name.
-    let names: std::collections::HashSet<String> = units
-        .iter()
-        .filter_map(|unit| {
-            unit.name
-                .rsplit(|c| c == '.' || c == ':')
-                .next()
-                .map(str::to_owned)
-        })
-        .collect();
+    let names = ir::lower::function_names(units);
 
+    let classes = ir::lower::class_names(units);
     let mut text = String::new();
     let mut lowered = 0usize;
     for unit in units {
-        match ir::lower_unit(unit, &names) {
+        match ir::lower_unit(unit, &names, &classes) {
             Ok(func) => match ir::verify_func(&func) {
                 Ok(()) => {
                     lowered += 1;
                     // A unit that lowers but whose blocker scan says otherwise
                     // means `blockers` has drifted from the lowerer. It is a
                     // planning aid, so this reports rather than fails.
-                    let stale = ir::lower::blockers(unit, &names);
+                    let stale = ir::lower::blockers(unit, &names, &classes);
                     if !stale.is_empty() {
                         text.push_str(&format!(
                             "; {} LOWERED DESPITE BLOCKERS: {}\n",
@@ -121,7 +114,7 @@ fn write_ir_report(units: &[compiler::CodeUnit], path: &Path) -> io::Result<()> 
                 // what a reader wants, the set is what planning wants, and they
                 // answer different questions.
                 let blockers: Vec<String> =
-                    ir::lower::blockers(unit, &names).into_iter().collect();
+                    ir::lower::blockers(unit, &names, &classes).into_iter().collect();
                 text.push_str(&format!(
                     "; {} not lowered: {}\n; {} blockers: {}\n\n",
                     unit.name,

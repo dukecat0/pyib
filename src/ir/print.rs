@@ -52,6 +52,12 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::SetAttr { obj, name, val } => format!("{obj}.{name} = {val}"),
         Inst::MakeFunction { dst, code } => format!("{dst} = makefunction {code}"),
         Inst::StoreGlobal { name, val } => format!("store global {name} = {val}"),
+        Inst::CallMethod { dst, obj, name, args } => {
+            format!("{dst} = {obj}.{name}({})", render_args(args))
+        }
+        Inst::Construct { dst, class, args } => {
+            format!("{dst} = new {class}({})", render_args(args))
+        }
         Inst::CallStatic { dst, func: callee, args } => {
             format!("{dst} = call {callee}({})", render_args(args))
         }

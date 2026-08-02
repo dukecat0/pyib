@@ -102,6 +102,34 @@ fn can_emit(
     for block in &func.blocks {
         for inst in &block.insts {
             match inst {
+                // The guard `emit_load_attr` applies before it settles on a
+                // user method: pyib dispatches methods by *name*, so a name that
+                // is also a builtin list or str method cannot be told apart from
+                // one -- the emitter refuses rather than guessing, and so does
+                // this. The lattice adds the receiver check, which is what rules
+                // out a value already known to be a string.
+                ir::Inst::CallMethod { obj, name, .. } => {
+                    if !state.uses_objects() || !state.is_method_name(name) {
+                        return Err(format!("'{name}' is not a method of any class here"));
+                    }
+                    if is_list_method(name) || is_string_method(name) {
+                        return Err(format!(
+                            "'{name}' is both a class method and a builtin list/str method"
+                        ));
+                    }
+                    if !tags.tag(*obj).could_be_object() {
+                        return Err(format!(
+                            "'{name}' on a receiver inferred as {:?}",
+                            tags.tag(*obj)
+                        ));
+                    }
+                }
+                ir::Inst::Construct { class, .. } => {
+                    let qualname = state.resolve_symbol(module, class);
+                    if !state.classes.contains_key(&qualname) {
+                        return Err(format!("'{class}' is not a class this program defines"));
+                    }
+                }
                 ir::Inst::CallStatic { func: callee, .. } => {
                     let qualname = state.resolve_symbol(module, callee);
                     if !state.functions.contains_key(&qualname) {
@@ -203,9 +231,10 @@ pub(crate) fn try_emit_from_ir<'ctx>(
     unit: &CodeUnit,
     spec: &SpecializationInfo,
     function_names: &std::collections::HashSet<String>,
+    class_names: &std::collections::HashSet<String>,
     skipped: &mut Vec<String>,
 ) -> Result<bool, String> {
-    let Ok(func) = ir::lower_unit(unit, function_names) else {
+    let Ok(func) = ir::lower_unit(unit, function_names, class_names) else {
         return Ok(false);
     };
     if let Err(error) = ir::verify_func(&func) {
@@ -581,6 +610,37 @@ fn emit_inst<'ctx>(
                     }
                 }
             };
+            values.insert(*dst, result);
+        }
+        ir::Inst::CallMethod { dst, obj, name, args } => {
+            let receiver = lookup(values, *obj, &func.name)?;
+            let bound: Vec<StackValueInfo<'ctx>> = args
+                .iter()
+                .map(|arg| lookup(values, *arg, &func.name).map(tagged))
+                .collect::<Result<Vec<_>, _>>()?;
+            // `emit_method_call` pops the receiver off the stack and prepends it
+            // as `self`, so it goes on rather than into the argument list.
+            push_value(state, scratch, receiver)?;
+            let instruction = placeholder_instruction("CALL", 0);
+            emit_method_call(state, scratch, &instruction, name, &bound, None)?;
+            let result = pop_value(state, scratch)?;
+            emit_propagation_check(state, scratch, &instruction)?;
+            values.insert(*dst, result);
+        }
+        ir::Inst::Construct { dst, class, args } => {
+            let qualname = state.resolve_symbol(&scratch.module, class);
+            let bound: Vec<StackValueInfo<'ctx>> = args
+                .iter()
+                .map(|arg| lookup(values, *arg, &func.name).map(tagged))
+                .collect::<Result<Vec<_>, _>>()?;
+            let instruction = placeholder_instruction("CALL", 0);
+            // Pushes the instance rather than returning it, so it comes back off
+            // the scratch stack.
+            emit_instantiate(state, scratch, &instruction, &qualname, &bound, None)?;
+            let result = pop_value(state, scratch)?;
+            // `__init__` can raise, and a callee that did has to redirect here
+            // exactly as it would from the emitter.
+            emit_propagation_check(state, scratch, &instruction)?;
             values.insert(*dst, result);
         }
         ir::Inst::CallStatic { dst, func: callee, args } => {

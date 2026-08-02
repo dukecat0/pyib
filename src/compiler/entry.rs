@@ -758,15 +758,8 @@ fn compile_units_inner(
     // suite with and without it.
     let use_ir_codegen = std::env::var_os("PYIB_USE_IR").is_some();
     // Calls resolve against the bare name the bytecode carries at the call site.
-    let ir_function_names: HashSet<String> = units
-        .iter()
-        .filter_map(|unit| {
-            unit.name
-                .rsplit(|c| c == '.' || c == ':')
-                .next()
-                .map(str::to_owned)
-        })
-        .collect();
+    let ir_function_names = crate::ir::lower::function_names(units);
+    let ir_class_names = crate::ir::lower::class_names(units);
     let mut ir_emitted = 0usize;
     let mut ir_skipped: Vec<String> = Vec::new();
 
@@ -788,7 +781,14 @@ fn compile_units_inner(
         // -- so the default build is unaffected and the two can be compared by
         // running the suite twice.
         if use_ir_codegen
-            && try_emit_from_ir(&mut state, unit, &spec, &ir_function_names, &mut ir_skipped)?
+            && try_emit_from_ir(
+                &mut state,
+                unit,
+                &spec,
+                &ir_function_names,
+                &ir_class_names,
+                &mut ir_skipped,
+            )?
         {
             ir_emitted += 1;
             continue;
