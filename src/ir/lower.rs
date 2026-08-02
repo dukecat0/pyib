@@ -87,6 +87,24 @@ fn name_of(instruction: &PyInstruction) -> Option<String> {
     instruction.argval.as_str().map(str::to_owned)
 }
 
+/// Whether this unit is a class body.
+///
+/// Worth detecting because the compile loop never emits one -- `collect_classes`
+/// has already read what matters, and its `LOAD_NAME __name__` has no native
+/// meaning -- so lowering one would be effort spent on a unit that is thrown
+/// away. Leaving them in the count made class bodies look like the largest
+/// remaining group of unlowered units, all of them `LOAD_NAME`, when supporting
+/// that would have unlocked nothing at all.
+///
+/// The marker is `__qualname__`: CPython opens every class body by storing it,
+/// and nothing else does.
+fn is_class_body(unit: &CodeUnit) -> bool {
+    unit.instructions.iter().any(|instruction| {
+        instruction.opname == "STORE_NAME"
+            && instruction.argval.as_str() == Some("__qualname__")
+    })
+}
+
 /// Whether this opcode reaches a module-level binding rather than a local.
 ///
 /// The same rule `collect_unit_global_names` applies, and deliberately the same
@@ -275,6 +293,9 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "CALL_FUNCTION"
             | "CALL_METHOD"
             | "MAKE_FUNCTION"
+            | "LOAD_ATTR"
+            | "LOAD_METHOD"
+            | "STORE_ATTR"
     )
 }
 
@@ -291,6 +312,12 @@ fn is_supported_opcode(opname: &str) -> bool {
 /// units would lower if I supported set X" becomes answerable.
 pub fn blockers(unit: &CodeUnit, functions: &HashSet<String>) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
+    if is_class_body(unit) {
+        // Returned alone: nothing else about the unit matters, because it is
+        // never emitted either way.
+        found.insert("class-body".to_owned());
+        return found;
+    }
     if unit.is_generator {
         found.insert("generator".to_owned());
     }
@@ -330,6 +357,13 @@ pub fn blockers(unit: &CodeUnit, functions: &HashSet<String>) -> BTreeSet<String
                     found.insert("scope".to_owned());
                 }
             }
+            "LOAD_ATTR" | "LOAD_METHOD" => {
+                if instruction.opname == "LOAD_METHOD"
+                    || instruction.arg.is_some_and(|arg| arg & 1 == 1)
+                {
+                    found.insert("method-call".to_owned());
+                }
+            }
             "BINARY_OP" => {
                 if BinOp::from_symbol(&instruction.argrepr).is_none() {
                     found.insert(format!("binop:{}", instruction.argrepr.trim()));
@@ -353,6 +387,9 @@ pub fn lower_unit(unit: &CodeUnit, functions: &HashSet<String>) -> Result<Func, 
         message: message.to_owned(),
     };
 
+    if is_class_body(unit) {
+        return Err(refuse_unit("a class body, which the compile loop never emits"));
+    }
     if unit.is_generator {
         return Err(refuse_unit("generators are not lowered to IR yet"));
     }
@@ -795,6 +832,43 @@ fn lower_inst(
         }
         "POP_TOP" => {
             lowering.pop(instruction)?;
+        }
+        // `obj.name`. In 3.12 a *method* call carries the same opcode with bit 0
+        // set on the oparg, and that case is refused rather than lowered: the
+        // emitter picks between an instance attribute, a string method, a path
+        // method and a module member by reading the receiver's tag, and sending
+        // `s.upper()` into instance-attribute lookup would trap at runtime.
+        // Every mis-routable receiver reaches attributes as a method call, so
+        // refusing the bit is what makes the rest safe.
+        "LOAD_ATTR" | "LOAD_METHOD" => {
+            let is_method = instruction.opname == "LOAD_METHOD"
+                || instruction.arg.is_some_and(|arg| arg & 1 == 1);
+            if is_method {
+                return Err(lowering.refuse(Some(instruction), "a method call"));
+            }
+            let Some(name) = name_of(instruction) else {
+                return Err(lowering.refuse(Some(instruction), "attribute without a name"));
+            };
+            let obj = lowering.pop(instruction)?;
+            let dst = lowering.func.new_value();
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::GetAttr { dst, obj, name });
+            lowering.push(dst);
+        }
+        "STORE_ATTR" => {
+            let Some(name) = name_of(instruction) else {
+                return Err(lowering.refuse(Some(instruction), "attribute without a name"));
+            };
+            let obj = lowering.pop(instruction)?;
+            let val = lowering.pop(instruction)?;
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::SetAttr { obj, name, val });
         }
         // A `def`. The oparg is a flag set, each bit meaning one more operand
         // was pushed *below* the code object; the two refused here are the two

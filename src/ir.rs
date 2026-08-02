@@ -24,6 +24,7 @@
 
 pub mod lower;
 pub mod print;
+pub mod tags;
 pub mod types;
 pub mod verify;
 
@@ -33,6 +34,6 @@ mod tests;
 // Convenience re-exports for the consumers there are. Everything else stays
 // reachable through the modules above, which are public.
 pub use lower::lower_unit;
-pub use print::print_func;
+pub use tags::infer_tags;
 pub use types::{BlockId, Builtin, Const, Func, Inst, Terminator, UnOp, ValueId};
 pub use verify::verify_func;

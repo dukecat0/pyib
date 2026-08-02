@@ -4,6 +4,7 @@
 //! number at the end of a compiled program, so it is written for a person
 //! reading a `.ir` file next to the `.py` it came from -- not as a `Debug`.
 
+use super::tags::TagInfo;
 use super::types::{Block, Const, Func, Inst, Terminator};
 use std::fmt::Write;
 
@@ -47,6 +48,8 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
             format!("store {} = {val}", func.local_name(*local))
         }
         Inst::LoadGlobal { dst, name } => format!("{dst} = load global {name}"),
+        Inst::GetAttr { dst, obj, name } => format!("{dst} = {obj}.{name}"),
+        Inst::SetAttr { obj, name, val } => format!("{obj}.{name} = {val}"),
         Inst::MakeFunction { dst, code } => format!("{dst} = makefunction {code}"),
         Inst::StoreGlobal { name, val } => format!("store global {name} = {val}"),
         Inst::CallStatic { dst, func: callee, args } => {
@@ -93,7 +96,13 @@ fn render_terminator(term: &Terminator) -> String {
     }
 }
 
-fn print_block(out: &mut String, func: &Func, index: usize, block: &Block) {
+fn print_block(
+    out: &mut String,
+    func: &Func,
+    index: usize,
+    block: &Block,
+    tags: Option<&TagInfo>,
+) {
     let offset = func.block_offsets.get(index).copied().unwrap_or(0);
     let params = if block.params.is_empty() {
         String::new()
@@ -102,12 +111,36 @@ fn print_block(out: &mut String, func: &Func, index: usize, block: &Block) {
     };
     let _ = writeln!(out, "  bb{index}{params}:  ; offset {offset}");
     for inst in &block.insts {
-        let _ = writeln!(out, "    {}", render_inst(func, inst));
+        let rendered = render_inst(func, inst);
+        // The inferred tag as a trailing comment on the line that defines the
+        // value, which is where a reader looks for it.
+        match (tags, inst.defined_value()) {
+            (Some(tags), Some(dst)) => {
+                let _ = writeln!(out, "    {rendered:<44} ; {:?}", tags.tag(dst));
+            }
+            _ => {
+                let _ = writeln!(out, "    {rendered}");
+            }
+        }
     }
     let _ = writeln!(out, "    {}", render_terminator(&block.term));
 }
 
+/// `allow(dead_code)`: the tests print without tags, so this has no caller in
+/// the binary -- `write_ir_report` wants the annotated form.
+#[allow(dead_code)]
 pub fn print_func(func: &Func) -> String {
+    print_inner(func, None)
+}
+
+/// The same, with each value's inferred tag beside the instruction that defines
+/// it. What makes the lattice inspectable on a real program rather than only in
+/// its own tests.
+pub fn print_func_tagged(func: &Func, tags: &TagInfo) -> String {
+    print_inner(func, Some(tags))
+}
+
+fn print_inner(func: &Func, tags: Option<&TagInfo>) -> String {
     let mut out = String::new();
     let params = func.locals[..func.param_count].join(", ");
     let _ = writeln!(out, "func {}({params}) {{", func.name);
@@ -116,7 +149,7 @@ pub fn print_func(func: &Func) -> String {
         let _ = writeln!(out, "  ; locals: {rest}");
     }
     for (index, block) in func.blocks.iter().enumerate() {
-        print_block(&mut out, func, index, block);
+        print_block(&mut out, func, index, block, tags);
     }
     let _ = writeln!(out, "}}");
     out

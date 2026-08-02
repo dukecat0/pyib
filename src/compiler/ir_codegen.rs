@@ -93,7 +93,12 @@ fn tagged(runtime: RuntimeValue<'_>) -> StackValueInfo<'_> {
 /// function, and falling back would leave the emitter's own entry block behind
 /// a half-built IR one. So every refusal is decided here, and `emit_func_from_ir`
 /// only fails on what would be an outright bug.
-fn can_emit(state: &CompilerState<'_>, func: &ir::Func, module: &str) -> Result<(), String> {
+fn can_emit(
+    state: &CompilerState<'_>,
+    func: &ir::Func,
+    module: &str,
+    tags: &ir::tags::TagInfo,
+) -> Result<(), String> {
     for block in &func.blocks {
         for inst in &block.insts {
             match inst {
@@ -124,6 +129,40 @@ fn can_emit(state: &CompilerState<'_>, func: &ir::Func, module: &str) -> Result<
                 // load of the same name would be a genuine gap, which is why
                 // only the load arm above refuses.
                 ir::Inst::StoreGlobal { .. } => {}
+                // Attributes reach the *instance* path, which traps at runtime
+                // on a receiver that is not an object. Nothing here can confirm
+                // one -- `self` is a parameter, so it arrives as `Top` -- but the
+                // lattice can rule one out, and a receiver known to be a string
+                // or a list must not get that far.
+                ir::Inst::GetAttr { obj, name, .. } | ir::Inst::SetAttr { obj, name, .. } => {
+                    if !state.uses_objects() {
+                        return Err(format!("'{name}' on a program with no classes"));
+                    }
+                    if !tags.tag(*obj).could_be_object() {
+                        return Err(format!(
+                            "'{name}' on a receiver inferred as {:?}",
+                            tags.tag(*obj)
+                        ));
+                    }
+                    // The three guards `emit_load_attr` applies before it
+                    // reaches the instance path. Codegen calls that path
+                    // directly, so skipping them is not a missing optimisation
+                    // but a wrong answer -- a `@property` read looks exactly
+                    // like a data load and *runs a body*, and going to the
+                    // attribute dict instead finds no slot and traps. That is
+                    // what `stdlib_stubs.py` caught.
+                    if state.is_property_name(name) {
+                        return Err(format!("'{name}' is a @property, which runs a getter"));
+                    }
+                    if let Some(class_name) = state.unsupported_member(name) {
+                        return Err(format!("'{class_name}.{name}' is not a plain attribute"));
+                    }
+                    // A Path's attributes live nowhere near an attribute dict,
+                    // and one can arrive with no compile-time tag at all.
+                    if state.uses_paths && is_path_attribute(name) {
+                        return Err(format!("'{name}' is also a Path attribute"));
+                    }
+                }
                 ir::Inst::CallBuiltin { builtin, args, .. } => {
                     // `print` is variadic; the rest take exactly one argument.
                     // Checked here rather than at emission because a wrong
@@ -177,7 +216,8 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         return Ok(false);
     }
     let module = unit.module.clone();
-    if let Err(reason) = can_emit(state, &func, &module) {
+    let tags = ir::infer_tags(&func);
+    if let Err(reason) = can_emit(state, &func, &module, &tags) {
         skipped.push(format!("{}: {reason}", unit.name));
         return Ok(false);
     }
@@ -431,6 +471,23 @@ fn emit_inst<'ctx>(
                     tag: tag_const(state, TAG_NUMBER),
                 },
             );
+        }
+        ir::Inst::GetAttr { dst, obj, name } => {
+            let receiver = lookup(values, *obj, &func.name)?;
+            let result = emit_object_load_attr(state, scratch, name, receiver)?;
+            values.insert(*dst, result);
+        }
+        ir::Inst::SetAttr { obj, name, val } => {
+            let receiver = lookup(values, *obj, &func.name)?;
+            let value = lookup(values, *val, &func.name)?;
+            // `emit_store_attr` reads its operands off the stack and its name
+            // off the instruction, so both go in the shape it expects rather
+            // than being reimplemented here.
+            push_value(state, scratch, value)?;
+            push_value(state, scratch, receiver)?;
+            let mut instruction = placeholder_instruction("STORE_ATTR", 0);
+            instruction.argval = JsonValue::String(name.clone());
+            emit_store_attr(state, scratch, &instruction)?;
         }
         ir::Inst::StoreGlobal { name, val } => {
             let runtime = lookup(values, *val, &func.name)?;

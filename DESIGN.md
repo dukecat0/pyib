@@ -1085,8 +1085,74 @@ recurring, and it is why `Inst::Bin` carries its bytecode offset: the trap is
 keyed by `integer_ops`, which is a set of offsets. Stage 2 should replace that
 lookup with a fact on the value itself.
 
-Three units carry an empty blocker set and still refuse, so every figure above
-has a floor of three to subtract. They are call-shape refusals — an indirect
+**The scan itself was over-counting, and the correction is the interesting
+part.** It ran over every code unit, including *class bodies* — which the
+compile loop never emits, because `collect_classes` has already read what
+matters and their `LOAD_NAME __name__` has no native meaning. All 48 of them
+refused for the same reason, which made `LOAD_NAME` outside a module body look
+like the single largest remaining win at +48. Supporting it would have unlocked
+exactly nothing. The lowerer now refuses a class body by name, the scan reports
+it as its own blocker, and the denominator is 321 real units rather than 370.
+
+With globals and nested `def` landed and class bodies excluded, what is actually
+left, floor already subtracted:
+
+| supporting, on top of today | units unlocked |
+|---|---|
+| `LOAD_ATTR` | **40** |
+| `STORE_ATTR` | 35 |
+| `GET_ITER` / `FOR_ITER` / `END_FOR` | 0 |
+| exceptions | 0 |
+| `BUILD_LIST` | 0 |
+
+**And attributes turn out not to be a cheap opcode addition.** `emit_load_attr`
+is 208 lines of dispatch that decides between an instance attribute, a stdlib
+namespace member (`os.sep`), a submodule, and a method call — and it decides by
+reading the receiver's *known tag*: `TAG_STRING` routes to a string method,
+`TAG_PATH` to a path method, a module marker to a qualified symbol. That is
+compile-time type information the IR does not carry, so lowering `LOAD_ATTR`
+without it would route `s.upper()` to instance-attribute lookup.
+
+So the next chunk of Stage 1 coverage was gated on Stage 2's tag lattice rather
+than following it. The stages are more interleaved than the list above suggests:
+**a tag fact on an IR value is a prerequisite for attributes, not a later
+cleanup.**
+
+### Attributes, and the guards that make them safe
+
+Landed once the lattice existed, taking coverage **84 → 144 units** — more than
+the 40 the scan predicted, because attributes were also the last blocker on
+units that needed several of the things added since.
+
+`GetAttr` / `SetAttr` reach `emit_object_load_attr` and `emit_store_attr`
+directly, which means every guard the *dispatcher* applies has to be reproduced
+in `can_emit` or it is silently skipped. Three of them:
+
+* a `@property` read "looks exactly like a data load but runs a body", so
+  sending it to the attribute dict finds no slot and traps;
+* an `unsupported_member` is a decorated definition or class variable, which the
+  emitter reports as a clear error rather than lowering;
+* a `Path` attribute lives nowhere near an attribute dict and can arrive with no
+  compile-time tag at all.
+
+The first of those was not reasoned out in advance — `stdlib_stubs.py` failed
+under `PYIB_USE_IR=1` and nowhere else, on `self.area` where `area` is a
+property. That is the whole argument for running the suite both ways: the IR
+path had become a second implementation of a decision the emitter makes in one
+place, and only a differential run finds the arm that was missed.
+
+**A fourth guard comes from the lattice, and it is the reason the lattice had to
+come first.** `LOAD_ATTR` with bit 0 set on the oparg is a *method* call, and
+every receiver the emitter would route elsewhere — a string, a path, a file,
+an argparser — reaches attributes that way, so the lowerer refuses the bit
+outright. What is left is a plain data attribute on a receiver that is usually
+`self`, and `self` is a parameter, so it arrives as `Top`. Nothing can *confirm*
+an instance. What the lattice gives is the sound direction: it can rule one
+*out*, and `Tag::could_be_object` refuses a receiver inferred as a string or a
+list before it can reach instance lookup.
+
+Three units carried an empty blocker set and still refused when this was first
+measured, and seven do now, so every figure above has that floor to subtract. They are call-shape refusals — an indirect
 call, a callee that is a value, an operand stack that does not balance — which
 depend on the stack simulation and so cannot be seen by a scan. That is a real
 limit of the aid rather than a defect to fix: it is a planning tool, and the
@@ -1168,6 +1234,51 @@ failing program:
 
 **Stage 2 — move analysis into passes.** Retire `analysis.rs`, `pruning.rs`, and
 `specialize.rs` incrementally as their logic moves into the tag lattice.
+
+*Started, and earlier than the ordering above suggests: `src/ir/tags.rs` holds
+the lattice and a pass that infers one tag per SSA value. It is a prerequisite
+for the rest of Stage 1's coverage rather than a successor to it — see the
+attribute note under Stage 1.*
+
+`Int` and `Float` sit under `Number` because pyib has one runtime number type,
+so the distinction is the compiler's alone. `Bool` deliberately does not: Python
+calls it an int, but pyib gives it its own runtime tag, and that tag is what
+prints `True` rather than `1`.
+
+The pass is a fixpoint, not a walk, and the reason is worth stating because the
+obvious test does not show it. A loop whose body *agrees* with its initialiser
+settles in one pass and proves nothing; the case that needs iteration is one
+where the body disagrees —
+
+```python
+total = 0              # Int before the loop
+while c:
+    total = total + 0.5   # Float inside it
+return total           # so Number, not Int
+```
+
+— because the exit block is reached from the header while the header still
+believes `total` is an int, and the back edge that widens it is processed
+afterwards. A single-pass version answers `Int`, confidently and wrongly.
+`a_back_edge_widens_what_the_code_after_the_loop_sees` pins exactly that, and
+was written after checking that every other test still passed with the iteration
+bound set to one.
+
+Everything here depends on nothing but `std`, so the tests build `Func`s by hand
+and assert on inferred tags **without constructing an LLVM context**. That is
+the property the whole IR was for, and this is the first pass to use it.
+`PYIB_EMIT_IR` prints the tags beside the instructions that define them, which
+is what makes the lattice checkable against a real program:
+
+```
+  bb1:  ; offset 20
+    %5 = load total                              ; Int
+    %6 = load i                                  ; Int
+    %8 = %6 < %7                                 ; Bool
+    branch %8 ? bb2(%5) : bb3(%5)
+  bb4(%12, %13):  ; offset 38
+    %15 = %12 + %13                              ; Int
+```
 
 **Stage 3 — `degen`.** Generator lowering as a pass; delete `gen_frame` from the
 unit state.

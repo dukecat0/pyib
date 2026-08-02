@@ -201,6 +201,22 @@ pub enum Inst {
         dst: ValueId,
         code: ValueId,
     },
+    /// `obj.name`, for a plain attribute read.
+    ///
+    /// Only ever an *instance* attribute. A method call carries the same opcode
+    /// in 3.12 with a bit set on the oparg, and the lowerer refuses that: the
+    /// emitter routes `s.upper()` and `p.name` by the receiver's tag, and the IR
+    /// would send them into instance-attribute lookup instead.
+    GetAttr {
+        dst: ValueId,
+        obj: ValueId,
+        name: String,
+    },
+    SetAttr {
+        obj: ValueId,
+        name: String,
+        val: ValueId,
+    },
     /// A call to another compiled unit, resolved before the IR exists.
     CallStatic {
         dst: ValueId,
@@ -263,9 +279,10 @@ impl Inst {
             | Inst::LoadLocal { dst, .. }
             | Inst::LoadGlobal { dst, .. }
             | Inst::MakeFunction { dst, .. }
+            | Inst::GetAttr { dst, .. }
             | Inst::CallStatic { dst, .. }
             | Inst::CallBuiltin { dst, .. } => Some(*dst),
-            Inst::StoreLocal { .. } | Inst::StoreGlobal { .. } => None,
+            Inst::StoreLocal { .. } | Inst::StoreGlobal { .. } | Inst::SetAttr { .. } => None,
         }
     }
 
@@ -278,6 +295,8 @@ impl Inst {
             | Inst::StoreLocal { val, .. }
             | Inst::StoreGlobal { val, .. } => vec![*val],
             Inst::MakeFunction { code, .. } => vec![*code],
+            Inst::GetAttr { obj, .. } => vec![*obj],
+            Inst::SetAttr { obj, val, .. } => vec![*obj, *val],
             Inst::CallStatic { args, .. } | Inst::CallBuiltin { args, .. } => args.clone(),
         }
     }

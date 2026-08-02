@@ -1,0 +1,294 @@
+//! The tag lattice, and the pass that infers one tag per SSA value.
+//!
+//! Stage 2's opening move. `specialize.rs` does something like this over
+//! *bytecode*, threaded through the emitter's stack simulation; this does it
+//! over the IR, where a value has a name and a definition, so the result can be
+//! asserted on directly. Like the rest of `src/ir/`, it depends on nothing but
+//! `std` — the tests below build `Func`s by hand and never construct an LLVM
+//! context.
+//!
+//! It exists because the next chunk of lowering needs it rather than because the
+//! emitter would be tidier without it. `emit_load_attr` decides between an
+//! instance attribute, a string method, a path method and a module member by
+//! reading the receiver's tag; without that fact on an IR value, lowering
+//! `LOAD_ATTR` would route `s.upper()` into instance-attribute lookup.
+
+use super::types::{BinOp, Builtin, Const, Func, Inst, LocalId, Terminator, UnOp, ValueId};
+use std::collections::HashMap;
+
+/// What a value is known to be.
+///
+/// `Int` and `Float` sit under `Number` because pyib has one runtime number
+/// type: the distinction is the compiler's, and both carry TAG_NUMBER. `Bool`
+/// is deliberately *not* under it — Python calls it an int, but pyib gives it
+/// its own runtime tag, and that tag is what makes it print `True` rather than
+/// `1`.
+///
+/// `allow(dead_code)`: `List`, `Tuple`, `Dict` and `Object` have no producer
+/// yet, because nothing lowers a list literal or an attribute. They are kept
+/// because they are the lattice's shape rather than speculation -- `join` is
+/// only meaningful over the whole set, and `Object` is what the next change,
+/// attributes, needs first.
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tag {
+    /// No value reaches here yet. The seed for the fixpoint, and at the end it
+    /// means unreachable — never "could be anything", which is `Top`.
+    Bottom,
+    Int,
+    Float,
+    /// `Int` joined with `Float`: numeric, but not known which.
+    Number,
+    Bool,
+    Str,
+    List,
+    Tuple,
+    Dict,
+    None,
+    /// An instance of some class. Which class is deliberately not tracked: the
+    /// attribute slot table is indexed by class id *at runtime*, so codegen only
+    /// needs to know it is an instance at all.
+    Object,
+    Top,
+}
+
+impl Tag {
+    /// Least upper bound: what is still true when either could have arrived.
+    pub fn join(self, other: Self) -> Self {
+        use Tag::*;
+        match (self, other) {
+            (Bottom, tag) | (tag, Bottom) => tag,
+            (Top, _) | (_, Top) => Top,
+            (left, right) if left == right => left,
+            // The one non-trivial edge in the lattice.
+            (Int, Float) | (Float, Int) | (Number, Int) | (Int, Number) | (Number, Float)
+            | (Float, Number) => Number,
+            _ => Top,
+        }
+    }
+
+    /// Whether this could be a class instance.
+    ///
+    /// The useful direction is the negative one. Nothing here can *confirm* an
+    /// instance -- `self` is a parameter, so it arrives as `Top` -- but it can
+    /// rule one out, and that is what attribute lowering needs: a receiver known
+    /// to be a string or a list must not reach instance-attribute lookup.
+    pub fn could_be_object(self) -> bool {
+        matches!(self, Tag::Top | Tag::Bottom | Tag::Object)
+    }
+
+    /// Whether this is numeric at all. `Bool` is not: see the note on the enum.
+    pub fn is_number(self) -> bool {
+        matches!(self, Tag::Int | Tag::Float | Tag::Number)
+    }
+}
+
+/// One tag per value, as inferred over a whole function.
+#[derive(Clone, Debug, Default)]
+pub struct TagInfo {
+    values: HashMap<ValueId, Tag>,
+}
+
+impl TagInfo {
+    /// What `value` is known to be.
+    ///
+    /// `Bottom` for a value in unreachable code, and for one the pass has no
+    /// rule for. Consumers should test for the specific tag they want rather
+    /// than for the absence of one, so both cases simply mean "no
+    /// specialisation" instead of being mistaken for a fact.
+    pub fn tag(&self, value: ValueId) -> Tag {
+        self.values.get(&value).copied().unwrap_or(Tag::Bottom)
+    }
+}
+
+fn const_tag(value: &Const) -> Tag {
+    match value {
+        Const::None => Tag::None,
+        Const::Bool(_) => Tag::Bool,
+        Const::Int(_) => Tag::Int,
+        Const::Float(_) => Tag::Float,
+        Const::Str(_) => Tag::Str,
+        // Consumed by `MakeFunction` and never read; the placeholder it lowers
+        // to is a number, so that is what it is.
+        Const::CodeObject(_) => Tag::Number,
+    }
+}
+
+fn builtin_tag(builtin: Builtin) -> Tag {
+    match builtin {
+        // Both return a Python int for anything they accept.
+        Builtin::Len | Builtin::Int => Tag::Int,
+        Builtin::Float => Tag::Float,
+        Builtin::Str => Tag::Str,
+        // Follows its argument, which is not modelled here.
+        Builtin::Abs => Tag::Number,
+        Builtin::Print => Tag::None,
+    }
+}
+
+fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
+    match op {
+        // `+` is the only operator that is not arithmetic: two strings
+        // concatenate. Mixed is a TypeError in Python, which pyib does not
+        // raise, so nothing is claimed about it.
+        BinOp::Add if lhs == Tag::Str && rhs == Tag::Str => Tag::Str,
+        // True division is float even when it divides evenly: `4 / 2` is `2.0`.
+        BinOp::TrueDiv if lhs.is_number() && rhs.is_number() => Tag::Float,
+        _ if lhs == Tag::Int && rhs == Tag::Int => Tag::Int,
+        _ if lhs.is_number() && rhs.is_number() => Tag::Number,
+        _ => Tag::Top,
+    }
+}
+
+/// How many times the fixpoint may go round.
+///
+/// The lattice has height four, so a well-formed function converges in far
+/// fewer; the bound is only there so a malformed CFG cannot spin. Matches the
+/// one `analyze_unit` uses for the same reason.
+const MAX_PASSES: usize = 64;
+
+/// Widen `id`'s tag to include `tag`, reporting whether that changed anything.
+///
+/// Only ever widens, which is what makes the fixpoint terminate: the lattice has
+/// finite height, so a value can move up it a bounded number of times and never
+/// back down.
+fn widen(values: &mut HashMap<ValueId, Tag>, id: ValueId, tag: Tag) -> bool {
+    let existing = values.get(&id).copied().unwrap_or(Tag::Bottom);
+    let joined = existing.join(tag);
+    if joined == existing {
+        return false;
+    }
+    values.insert(id, joined);
+    true
+}
+
+/// Infer a tag for every value in `func`.
+///
+/// A fixpoint rather than a single pass, for two reasons: a loop header's
+/// parameters take their tag from a back edge whose values are computed later,
+/// and locals are slots rather than SSA, so a `LoadLocal` sees the join of every
+/// store that reaches it.
+pub fn infer_tags(func: &Func) -> TagInfo {
+    let mut values: HashMap<ValueId, Tag> = HashMap::new();
+    // Entry locals per block. `None` until an edge reaches the block, which is
+    // what keeps unreachable code from seeding facts into live code.
+    let mut entry_locals: Vec<Option<HashMap<LocalId, Tag>>> = vec![None; func.blocks.len()];
+    if func.blocks.is_empty() {
+        return TagInfo { values };
+    }
+
+    // A parameter arrives holding anything; every other local holds nothing
+    // until something stores to it.
+    let mut start: HashMap<LocalId, Tag> = HashMap::new();
+    for index in 0..func.param_count {
+        start.insert(LocalId(index as u32), Tag::Top);
+    }
+    entry_locals[0] = Some(start);
+
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        for (index, block) in func.blocks.iter().enumerate() {
+            let Some(mut locals) = entry_locals[index].clone() else {
+                continue;
+            };
+
+            for inst in &block.insts {
+                match inst {
+                    Inst::Const { dst, value } => changed |= widen(&mut values, *dst, const_tag(value)),
+                    Inst::Bin { dst, op, lhs, rhs, .. } => {
+                        let lhs = values.get(lhs).copied().unwrap_or(Tag::Bottom);
+                        let rhs = values.get(rhs).copied().unwrap_or(Tag::Bottom);
+                        // Nothing is claimed until both operands have one:
+                        // joining in a result computed from `Bottom` would let a
+                        // half-finished pass publish a fact it has to take back,
+                        // and the join only ever widens.
+                        if lhs != Tag::Bottom && rhs != Tag::Bottom {
+                            changed |= widen(&mut values, *dst, binary_tag(*op, lhs, rhs));
+                        }
+                    }
+                    Inst::Cmp { dst, .. } => changed |= widen(&mut values, *dst, Tag::Bool),
+                    Inst::Un { dst, op, val } => {
+                        let tag = match op {
+                            UnOp::Not => Tag::Bool,
+                            // Negation cannot leave the class its operand is in.
+                            UnOp::Neg => match values.get(val).copied().unwrap_or(Tag::Bottom) {
+                                other if other.is_number() => other,
+                                Tag::Bottom => Tag::Bottom,
+                                _ => Tag::Top,
+                            },
+                        };
+                        if tag != Tag::Bottom {
+                            changed |= widen(&mut values, *dst, tag);
+                        }
+                    }
+                    Inst::LoadLocal { dst, local } => {
+                        let tag = locals.get(local).copied().unwrap_or(Tag::Bottom);
+                        if tag != Tag::Bottom {
+                            changed |= widen(&mut values, *dst, tag);
+                        }
+                    }
+                    Inst::StoreLocal { local, val } => {
+                        let tag = values.get(val).copied().unwrap_or(Tag::Bottom);
+                        // A store *replaces* rather than joins: the slot holds
+                        // what was last written to it on this path, and joining
+                        // would keep a type the variable has moved on from.
+                        // Merging across paths happens at the block edge below.
+                        locals.insert(*local, tag);
+                    }
+                    // Shared between units and written by any of them, so no
+                    // single function's view of one is a fact.
+                    Inst::LoadGlobal { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
+                    // An attribute holds whatever was last written to it, from
+                    // anywhere; nothing here can narrow that.
+                    Inst::GetAttr { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
+                    Inst::SetAttr { .. } => {}
+                    Inst::StoreGlobal { .. } => {}
+                    Inst::MakeFunction { dst, .. } => changed |= widen(&mut values, *dst, Tag::Number),
+                    // Interprocedural, and not modelled: the emitter has
+                    // `function_return_tags` for this and the IR has no
+                    // equivalent yet.
+                    Inst::CallStatic { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
+                    Inst::CallBuiltin { dst, builtin, .. } => {
+                        changed |= widen(&mut values, *dst, builtin_tag(*builtin))
+                    }
+                }
+            }
+
+            // Hand the block's locals and its edge arguments to each successor.
+            for (target, args) in block.term.edges() {
+                let successor = target.0 as usize;
+                for (arg, param) in args.iter().zip(&func.blocks[successor].params) {
+                    let tag = values.get(arg).copied().unwrap_or(Tag::Bottom);
+                    if tag != Tag::Bottom {
+                        changed |= widen(&mut values, *param, tag);
+                    }
+                }
+                match &mut entry_locals[successor] {
+                    Some(existing) => {
+                        for (local, tag) in &locals {
+                            let merged =
+                                existing.get(local).copied().unwrap_or(Tag::Bottom).join(*tag);
+                            if existing.get(local).copied() != Some(merged) {
+                                existing.insert(*local, merged);
+                                changed = true;
+                            }
+                        }
+                    }
+                    slot @ None => {
+                        *slot = Some(locals.clone());
+                        changed = true;
+                    }
+                }
+            }
+
+            // A value returned is not passed anywhere, so `Return` needs nothing
+            // here; `Unset` cannot reach a pass, because the verifier rejects it.
+            debug_assert!(!matches!(block.term, Terminator::Unset));
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    TagInfo { values }
+}

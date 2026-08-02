@@ -5,7 +5,8 @@
 //! program and diffing its stdout.
 
 use super::types::*;
-use super::{lower_unit, print_func, verify_func};
+use super::print::print_func;
+use super::{lower_unit, verify_func};
 use crate::compiler::testing::{function, instruction, offset_of};
 use serde_json::json;
 use std::collections::HashSet;
@@ -345,6 +346,297 @@ fn a_generator_is_refused_before_any_lowering() {
     let error = lower_unit(&unit, &no_functions()).expect_err("should refuse");
     assert!(error.message.contains("generators"));
     assert_eq!(error.offset, None, "a whole-unit refusal has no offset");
+}
+
+// ----------------------------------------------------------- tag lattice
+
+use super::tags::{infer_tags, Tag};
+
+/// The tag of the value a single-block function returns.
+fn returned_tag(unit: &crate::compiler::CodeUnit) -> Tag {
+    let func = lower_unit(unit, &no_functions()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let tags = infer_tags(&func);
+    match func.block(BlockId(func.blocks.len() as u32 - 1)).term {
+        Terminator::Return(value) => tags.tag(value),
+        ref other => panic!("expected a return, got {other:?}"),
+    }
+}
+
+/// `return <lhs> <op> <rhs>` over two constants.
+fn binary_of(lhs: serde_json::Value, symbol: &str, rhs: serde_json::Value) -> Tag {
+    returned_tag(&function(
+        "f",
+        vec![
+            instruction("LOAD_CONST").val(lhs),
+            instruction("LOAD_CONST").val(rhs),
+            instruction("BINARY_OP").repr(symbol),
+            instruction("RETURN_VALUE"),
+        ],
+    ))
+}
+
+#[test]
+fn the_lattice_puts_int_and_float_under_number_but_not_bool() {
+    assert_eq!(Tag::Int.join(Tag::Float), Tag::Number);
+    assert_eq!(Tag::Int.join(Tag::Number), Tag::Number);
+    assert_eq!(Tag::Int.join(Tag::Int), Tag::Int);
+    assert_eq!(Tag::Bottom.join(Tag::Str), Tag::Str);
+    assert_eq!(Tag::Str.join(Tag::Int), Tag::Top);
+
+    // Bool keeps its own runtime tag, which is what prints `True` rather than
+    // `1`; folding it into the numbers would lose that.
+    assert_eq!(Tag::Bool.join(Tag::Int), Tag::Top);
+    assert!(!Tag::Bool.is_number());
+    assert!(Tag::Int.is_number() && Tag::Float.is_number() && Tag::Number.is_number());
+}
+
+#[test]
+fn arithmetic_keeps_int_and_float_apart() {
+    assert_eq!(binary_of(json!(1), "+", json!(2)), Tag::Int);
+    assert_eq!(binary_of(json!(1), "*", json!(2)), Tag::Int);
+    assert_eq!(binary_of(json!(1.5), "+", json!(2)), Tag::Number);
+    // True division is float even when it divides evenly -- `4 / 2` is `2.0`.
+    assert_eq!(binary_of(json!(4), "/", json!(2)), Tag::Float);
+    // The one operator that is not arithmetic.
+    assert_eq!(binary_of(json!("a"), "+", json!("b")), Tag::Str);
+    assert_eq!(binary_of(json!("a"), "+", json!(1)), Tag::Top);
+}
+
+#[test]
+fn a_comparison_is_a_bool_and_a_builtin_follows_its_rule() {
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("LOAD_CONST").val(json!(2)),
+            instruction("COMPARE_OP").repr("<"),
+            instruction("RETURN_VALUE"),
+        ],
+    );
+    assert_eq!(returned_tag(&unit), Tag::Bool);
+
+    let unit = function(
+        "f",
+        vec![
+            instruction("PUSH_NULL"),
+            instruction("LOAD_GLOBAL").val(json!("len")),
+            instruction("LOAD_FAST").val(json!("xs")),
+            instruction("CALL").count(1),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["xs"]);
+    assert_eq!(returned_tag(&unit), Tag::Int, "len is always an int");
+}
+
+#[test]
+fn a_local_carries_its_tag_and_a_reassignment_replaces_it() {
+    // s = "hi"; s = 1; return s  -- the second store wins, rather than joining
+    // with the first and widening to Top.
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_CONST").val(json!("hi")),
+            instruction("STORE_FAST").val(json!("s")),
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("STORE_FAST").val(json!("s")),
+            instruction("LOAD_FAST").val(json!("s")),
+            instruction("RETURN_VALUE"),
+        ],
+    );
+    assert_eq!(returned_tag(&unit), Tag::Int);
+}
+
+#[test]
+fn a_local_written_differently_on_two_paths_widens_at_the_merge() {
+    // if c: x = 1
+    // else: x = "s"
+    // return x
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_FAST").val(json!("c")),
+            instruction("POP_JUMP_IF_FALSE").val(json!(offset_of(5))),
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("STORE_FAST").val(json!("x")),
+            instruction("JUMP_FORWARD").val(json!(offset_of(7))),
+            instruction("LOAD_CONST").val(json!("s")),
+            instruction("STORE_FAST").val(json!("x")),
+            instruction("LOAD_FAST").val(json!("x")),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["c"]);
+    assert_eq!(returned_tag(&unit), Tag::Top);
+}
+
+#[test]
+fn an_int_written_on_both_paths_survives_the_merge() {
+    // The same shape, but agreeing -- this is the case the lattice exists to
+    // keep, and the one a merge must not throw away.
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_FAST").val(json!("c")),
+            instruction("POP_JUMP_IF_FALSE").val(json!(offset_of(5))),
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("STORE_FAST").val(json!("x")),
+            instruction("JUMP_FORWARD").val(json!(offset_of(7))),
+            instruction("LOAD_CONST").val(json!(2)),
+            instruction("STORE_FAST").val(json!("x")),
+            instruction("LOAD_FAST").val(json!("x")),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["c"]);
+    assert_eq!(returned_tag(&unit), Tag::Int);
+
+    // An int on one path and a float on the other is still numeric.
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_FAST").val(json!("c")),
+            instruction("POP_JUMP_IF_FALSE").val(json!(offset_of(5))),
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("STORE_FAST").val(json!("x")),
+            instruction("JUMP_FORWARD").val(json!(offset_of(7))),
+            instruction("LOAD_CONST").val(json!(2.5)),
+            instruction("STORE_FAST").val(json!("x")),
+            instruction("LOAD_FAST").val(json!("x")),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["c"]);
+    assert_eq!(returned_tag(&unit), Tag::Number);
+}
+
+#[test]
+fn a_block_parameter_takes_the_join_of_its_incoming_edges() {
+    // `(a if c else b) + 1` with both arms constant, so the merge's parameter
+    // is a real join of two edges rather than a single value passed through.
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_FAST").val(json!("c")),
+            instruction("POP_JUMP_IF_FALSE").val(json!(offset_of(4))),
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("JUMP_FORWARD").val(json!(offset_of(5))),
+            instruction("LOAD_CONST").val(json!(2.5)),
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("BINARY_OP").repr("+"),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["c"]);
+
+    let func = lower_unit(&unit, &no_functions()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let tags = infer_tags(&func);
+
+    // One arm is an int, the other a float, so the parameter is numeric but not
+    // either -- and the addition that consumes it is numeric too.
+    let merge = func.block(BlockId(3));
+    assert_eq!(merge.params.len(), 1);
+    assert_eq!(tags.tag(merge.params[0]), Tag::Number);
+    match merge.term {
+        Terminator::Return(value) => assert_eq!(tags.tag(value), Tag::Number),
+        ref other => panic!("expected a return, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_back_edge_widens_what_the_code_after_the_loop_sees() {
+    // total = 0            <- an int before the loop
+    // while c:
+    //     total = total + 0.5   <- a float inside it
+    // return total         <- so numeric, not int
+    //
+    // This is the case that actually needs a fixpoint. In one pass the exit
+    // block is reached from the header while the header still believes `total`
+    // is an int, and the back edge that widens it is processed afterwards -- so
+    // a single-pass version answers `Int`, confidently and wrongly. Written this
+    // way round on purpose: the obvious loop test, where the body agrees with
+    // the initialiser, passes with one pass and proves nothing.
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_CONST").val(json!(0)),
+            instruction("STORE_FAST").val(json!("total")),
+            instruction("LOAD_FAST").val(json!("c")),
+            instruction("POP_JUMP_IF_FALSE").val(json!(offset_of(9))),
+            instruction("LOAD_FAST").val(json!("total")),
+            instruction("LOAD_CONST").val(json!(0.5)),
+            instruction("BINARY_OP").repr("+"),
+            instruction("STORE_FAST").val(json!("total")),
+            instruction("JUMP_BACKWARD").val(json!(offset_of(2))),
+            instruction("LOAD_FAST").val(json!("total")),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["c"]);
+    assert_eq!(returned_tag(&unit), Tag::Number);
+}
+
+#[test]
+fn a_loop_reaches_a_fixpoint_through_its_back_edge() {
+    // total = 0; while c: total = total + 1; return total
+    //
+    // The accumulator's tag has to survive the back edge: on the first pass the
+    // loop body reads a `total` written before the loop, and on the second it
+    // reads one written by the body itself. A single pass would settle for
+    // whichever it saw first.
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_CONST").val(json!(0)),
+            instruction("STORE_FAST").val(json!("total")),
+            instruction("LOAD_FAST").val(json!("c")),
+            instruction("POP_JUMP_IF_FALSE").val(json!(offset_of(9))),
+            instruction("LOAD_FAST").val(json!("total")),
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("BINARY_OP").repr("+"),
+            instruction("STORE_FAST").val(json!("total")),
+            instruction("JUMP_BACKWARD").val(json!(offset_of(2))),
+            instruction("LOAD_FAST").val(json!("total")),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["c"]);
+    assert_eq!(returned_tag(&unit), Tag::Int);
+}
+
+#[test]
+fn a_global_and_a_call_are_not_claimed_to_be_anything() {
+    // Both are facts this pass cannot have: a global is shared between units,
+    // and a call's return type is interprocedural.
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_NAME").val(json!("LIMIT")),
+            instruction("RETURN_VALUE"),
+        ],
+    );
+    let mut module_body = unit.clone();
+    module_body.is_module_body = true;
+    assert_eq!(returned_tag(&module_body), Tag::Top);
+
+    let mut functions = HashSet::new();
+    functions.insert("g".to_owned());
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_GLOBAL").val(json!("g")),
+            instruction("CALL").count(0),
+            instruction("RETURN_VALUE"),
+        ],
+    );
+    let func = lower_unit(&unit, &functions).expect("should lower");
+    let tags = infer_tags(&func);
+    match func.block(BlockId(0)).term {
+        Terminator::Return(value) => assert_eq!(tags.tag(value), Tag::Top),
+        ref other => panic!("expected a return, got {other:?}"),
+    }
 }
 
 // ------------------------------------------------------------- verifier

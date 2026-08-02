@@ -104,7 +104,10 @@ fn write_ir_report(units: &[compiler::CodeUnit], path: &Path) -> io::Result<()> 
                             stale.into_iter().collect::<Vec<_>>().join(" ")
                         ));
                     }
-                    text.push_str(&ir::print_func(&func));
+                    // Tag-annotated, so the lattice is inspectable on real
+                    // programs rather than only in its own tests.
+                    let tags = ir::infer_tags(&func);
+                    text.push_str(&ir::print::print_func_tagged(&func, &tags));
                     text.push('\n');
                 }
                 // A unit that lowers but does not verify is a lowering bug, not
