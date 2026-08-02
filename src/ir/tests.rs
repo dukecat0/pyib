@@ -320,18 +320,23 @@ fn locals_are_interned_so_repeated_names_share_a_slot() {
 }
 
 #[test]
-fn a_construct_outside_the_subset_is_refused_by_name() {
-    // A generator is refused before any lowering, and says so.
+fn an_unknown_opcode_is_refused_by_name_and_offset() {
+    // Deliberately an opcode that cannot ever be supported, rather than one
+    // merely unsupported today. Written the other way round, this test named
+    // whichever construct was next on the list and broke each time that
+    // construct landed -- twice, for `GET_ITER` and then `BUILD_LIST`. What is
+    // worth pinning is the refusal *machinery*: it names the thing and points
+    // at it.
     let unit = function(
         "f",
         vec![
-            instruction("BUILD_LIST").count(0),
+            instruction("NOT_A_REAL_OPCODE"),
             instruction("RETURN_VALUE"),
         ],
     );
     let error = lower_unit(&unit, &no_functions(), &no_classes()).expect_err("should refuse");
     assert!(
-        error.message.contains("BUILD_LIST"),
+        error.message.contains("NOT_A_REAL_OPCODE"),
         "the refusal names the construct, got {error}"
     );
     assert_eq!(error.offset, Some(offset_of(0)));

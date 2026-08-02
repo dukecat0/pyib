@@ -77,6 +77,68 @@ fn placeholder_instruction(name: &str, offset: usize) -> PyInstruction {
     }
 }
 
+/// Which builtin's method table a receiver's tag settles, if any.
+///
+/// The tag-settled arms of `emit_load_attr`, in its order. Only the tags the
+/// lattice can actually produce are here: a Path, a file and an argparser all
+/// arrive as `Top`, so they fall through to the user-method rules exactly as
+/// they do in the emitter when the tag is unknown.
+fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<BuiltinMethod> {
+    use ir::tags::Tag;
+    match tag {
+        Tag::Str if is_string_method(name) || is_shared_string_method(name) => {
+            Some(BuiltinMethod::Str)
+        }
+        Tag::List | Tag::Tuple if is_list_method(name) => Some(BuiltinMethod::List),
+        Tag::Dict if is_dict_method(name) => Some(BuiltinMethod::Dict),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BuiltinMethod {
+    Str,
+    List,
+    Dict,
+}
+
+/// The emitter's compile-time tag for a lattice tag, where there is one.
+///
+/// This is the bridge that lets an emitter helper take the *same* decision it
+/// would have taken on its own path. `emit_binary_subscr` routes on
+/// `known_tag`, falling back to a runtime dispatch when there is none -- so
+/// handing it what the lattice proved is the difference between the IR path
+/// emitting the same code and emitting a slower shape that merely agrees.
+fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
+    use ir::tags::Tag;
+    match tag {
+        Tag::Str => Some(TAG_STRING),
+        Tag::List => Some(TAG_LIST),
+        Tag::Tuple => Some(TAG_TUPLE),
+        Tag::Dict => Some(TAG_DICT),
+        Tag::Object => Some(TAG_OBJECT),
+        Tag::Bool => Some(TAG_BOOL),
+        Tag::Range => Some(TAG_RANGE),
+        Tag::None => Some(TAG_NONE),
+        Tag::Int | Tag::Float | Tag::Number => Some(TAG_NUMBER),
+        Tag::Top | Tag::Bottom => None,
+    }
+}
+
+/// A value carrying whatever the lattice proved about it.
+fn tagged_by<'ctx>(
+    runtime: RuntimeValue<'ctx>,
+    tags: &ir::tags::TagInfo,
+    id: ir::ValueId,
+) -> StackValueInfo<'ctx> {
+    StackValueInfo {
+        runtime,
+        known_string_id: None,
+        known_tag: known_tag_of(tags.tag(id)),
+        known_argparser_id: None,
+    }
+}
+
 fn tagged(runtime: RuntimeValue<'_>) -> StackValueInfo<'_> {
     StackValueInfo {
         runtime,
@@ -102,23 +164,43 @@ fn can_emit(
     for block in &func.blocks {
         for inst in &block.insts {
             match inst {
-                // The guard `emit_load_attr` applies before it settles on a
-                // user method: pyib dispatches methods by *name*, so a name that
-                // is also a builtin list or str method cannot be told apart from
-                // one -- the emitter refuses rather than guessing, and so does
-                // this. The lattice adds the receiver check, which is what rules
-                // out a value already known to be a string.
-                // Iteration lowers but does not emit yet. `emit_get_iter` picks
-                // between a counted range loop, a counted list loop and driving
-                // a generator -- by the iterable's *compile-time tag* -- and
-                // `emit_for_iter` builds its branches from the emitter's own
-                // block map, which codegen here does not share. Reproducing that
-                // is the second half of this piece; until then a `for` loop
-                // keeps taking the emitter path.
-                ir::Inst::GetIter { .. } => {
-                    return Err("iteration is lowered but not emitted yet".to_owned());
+                // A counted loop over a range, sequence, dict or string.
+                //
+                // Generators are refused wholesale. Driving one is not a counted
+                // loop -- there is no length to reach, only "call it again" --
+                // and `emit_get_iter` decides which shape to emit from the
+                // iterable's *compile-time* tag, trapping when a generator
+                // arrives without one. Rather than reproduce that second
+                // decision here, a program defining a generator keeps the
+                // emitter path for its loops.
+                //
+                // A range must have been built in *this* block, so codegen still
+                // holds its bounds. One that crossed an edge arrives carrying
+                // only its stop value -- the emitter's representation -- and the
+                // loop would silently start from zero with a step of one, so
+                // `range(2, 10, 3)` would iterate the wrong numbers rather than
+                // fail. Refusing keeps that unreachable.
+                ir::Inst::GetIter { iterable, .. } => {
+                    if !state.generators.is_empty() {
+                        return Err("this program defines generators".to_owned());
+                    }
+                    if tags.tag(*iterable) == ir::tags::Tag::Range
+                        && !block.insts.iter().any(|earlier| {
+                            matches!(earlier, ir::Inst::MakeRange { dst, .. } if dst == iterable)
+                        })
+                    {
+                        return Err("a range whose bounds were built elsewhere".to_owned());
+                    }
                 }
                 ir::Inst::CallMethod { obj, name, .. } => {
+                    // A settled tag wins over the user-method rules, which is
+                    // the order `emit_load_attr` uses -- and it has to be: a
+                    // known string receiver settles `count` and `index`, which
+                    // would otherwise fall through and index the *list* tables
+                    // with a string id.
+                    if builtin_method_kind(tags.tag(*obj), name).is_some() {
+                        continue;
+                    }
                     if !state.uses_objects() || !state.is_method_name(name) {
                         return Err(format!("'{name}' is not a method of any class here"));
                     }
@@ -260,7 +342,7 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         skipped.push(format!("{}: {reason}", unit.name));
         return Ok(false);
     }
-    emit_func_from_ir(state, &func, spec)?;
+    emit_func_from_ir(state, &func, spec, &tags)?;
     Ok(true)
 }
 
@@ -268,6 +350,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     state: &mut CompilerState<'ctx>,
     func: &ir::Func,
     spec: &SpecializationInfo,
+    tags: &ir::tags::TagInfo,
 ) -> Result<(), String> {
     let function = *state
         .functions
@@ -334,6 +417,20 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // these the 2^53 trap silently does not fire on the IR path.
     scratch.integer_ops = spec.integer_ops.clone();
 
+    // An iterator's state is three allocas, exactly as the emitter keeps it.
+    // Keyed by the IR value naming the iterator, and propagated along edges in
+    // `wire_edge` -- that value crosses a block boundary as a *parameter*, so
+    // the header and the body call the same iterator by different names, and
+    // without the propagation the body would step a fresh unwritten one and
+    // loop forever.
+    let mut iters: HashMap<ir::ValueId, IteratorSlots<'ctx>> = HashMap::new();
+    // A range's real bounds. The emitter keeps `start`/`step` in a compile-time
+    // side channel and lets the runtime value carry only `stop`; the IR names
+    // all three, and this is where they wait for the `GetIter` that consumes
+    // them. `can_emit` has already checked that consumer is in the same block.
+    let mut ranges: HashMap<ir::ValueId, (FloatValue<'ctx>, FloatValue<'ctx>, FloatValue<'ctx>)> =
+        HashMap::new();
+
     // Blocks up front, so a jump can name one that has not been emitted.
     let blocks: Vec<BasicBlock<'ctx>> = (0..func.blocks.len())
         .map(|index| {
@@ -386,15 +483,27 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             );
         }
         for inst in &block.insts {
-            emit_inst(state, &mut scratch, func, inst, &slots, &mut values)?;
+            emit_inst(
+                state,
+                &mut scratch,
+                func,
+                inst,
+                &slots,
+                &mut values,
+                &mut iters,
+                &mut ranges,
+                tags,
+            )?;
         }
         emit_terminator(
             state,
             &mut scratch,
+            func,
             &block.term,
             &blocks,
             &phis,
             &values,
+            &mut iters,
             &func.name,
         )?;
     }
@@ -411,20 +520,30 @@ pub(crate) fn emit_func_from_ir<'ctx>(
 /// different block than it entered.
 fn wire_edge<'ctx>(
     state: &CompilerState<'ctx>,
+    func: &ir::Func,
     phis: &[Vec<(PhiValue<'ctx>, PhiValue<'ctx>)>],
     target: ir::BlockId,
     args: &[ir::ValueId],
     values: &HashMap<ir::ValueId, RuntimeValue<'ctx>>,
+    iters: &mut HashMap<ir::ValueId, IteratorSlots<'ctx>>,
     func_name: &str,
 ) -> Result<(), String> {
     let incoming = state
         .builder
         .get_insert_block()
         .ok_or_else(|| format!("{func_name}: no current block while wiring an edge"))?;
-    for (arg, (value_phi, tag_phi)) in args.iter().zip(&phis[target.0 as usize]) {
+    let params = &func.blocks[target.0 as usize].params;
+    for (index, arg) in args.iter().enumerate() {
+        let (value_phi, tag_phi) = phis[target.0 as usize][index];
         let runtime = lookup(values, *arg, func_name)?;
         value_phi.add_incoming(&[(&runtime.value, incoming)]);
         tag_phi.add_incoming(&[(&runtime.tag, incoming)]);
+        // An iterator arriving as a parameter is the same iterator, so it keeps
+        // the same slots. Without this the body would step a fresh, unwritten
+        // one and loop forever.
+        if let (Some(state_slots), Some(param)) = (iters.get(arg).copied(), params.get(index)) {
+            iters.insert(*param, state_slots);
+        }
     }
     Ok(())
 }
@@ -465,10 +584,13 @@ fn emit_inst<'ctx>(
     inst: &ir::Inst,
     slots: &[Slot<'ctx>],
     values: &mut HashMap<ir::ValueId, RuntimeValue<'ctx>>,
+    iters: &mut HashMap<ir::ValueId, IteratorSlots<'ctx>>,
+    ranges: &mut HashMap<ir::ValueId, (FloatValue<'ctx>, FloatValue<'ctx>, FloatValue<'ctx>)>,
+    tags: &ir::tags::TagInfo,
 ) -> Result<(), String> {
     match inst {
         ir::Inst::Const { dst, value } => {
-            let runtime = emit_const(state, value)?;
+            let runtime = emit_const(state, scratch, value)?;
             values.insert(*dst, runtime);
         }
         ir::Inst::LoadLocal { dst, local } => {
@@ -587,7 +709,22 @@ fn emit_inst<'ctx>(
             let rhs = lookup(values, *rhs, &func.name)?;
             push_value(state, scratch, lhs)?;
             push_value(state, scratch, rhs)?;
-            emit_compare_op(state, scratch, op.symbol())?;
+            // `is` and `in` are not orderings and have their own emitters; the
+            // oparg carries the negation, which is how `is not` and `not in`
+            // reach the same two.
+            match op {
+                ir::CmpOp::Is | ir::CmpOp::IsNot | ir::CmpOp::In | ir::CmpOp::NotIn => {
+                    let negated = matches!(op, ir::CmpOp::IsNot | ir::CmpOp::NotIn);
+                    let mut instruction = placeholder_instruction("IS_OP", 0);
+                    instruction.arg = Some(i64::from(negated));
+                    if matches!(op, ir::CmpOp::Is | ir::CmpOp::IsNot) {
+                        emit_is_op(state, scratch, &instruction)?;
+                    } else {
+                        emit_contains_op(state, scratch, &instruction)?;
+                    }
+                }
+                _ => emit_compare_op(state, scratch, op.symbol())?,
+            }
             let result = pop_value(state, scratch)?;
             values.insert(*dst, result);
         }
@@ -622,9 +759,124 @@ fn emit_inst<'ctx>(
             };
             values.insert(*dst, result);
         }
-        // Unreachable: `can_emit` refuses any unit containing one.
-        ir::Inst::GetIter { .. } => {
-            return Err("GetIter reached codegen despite can_emit".to_owned());
+        // Pushed onto the scratch stack and handed to the emitter's own
+        // builders, so the allocation and growth policy stay in one place.
+        ir::Inst::Subscript { dst, container, index } => {
+            let container_value = lookup(values, *container, &func.name)?;
+            let index_value = lookup(values, *index, &func.name)?;
+            push_value_info(state, scratch, tagged_by(container_value, tags, *container))?;
+            push_value_info(state, scratch, tagged_by(index_value, tags, *index))?;
+            emit_binary_subscr(state, scratch, &placeholder_instruction("BINARY_SUBSCR", 0))?;
+            let result = pop_value(state, scratch)?;
+            values.insert(*dst, result);
+        }
+        ir::Inst::SetSubscript { container, index, value } => {
+            let value_v = lookup(values, *value, &func.name)?;
+            let container_value = lookup(values, *container, &func.name)?;
+            let index_value = lookup(values, *index, &func.name)?;
+            // Value, container, index -- the order `emit_store_subscr` pops.
+            push_value(state, scratch, value_v)?;
+            push_value_info(state, scratch, tagged_by(container_value, tags, *container))?;
+            push_value_info(state, scratch, tagged_by(index_value, tags, *index))?;
+            emit_store_subscr(state, scratch, &placeholder_instruction("STORE_SUBSCR", 0))?;
+        }
+        ir::Inst::BuildConstKeyMap { dst, keys, values: items } => {
+            for item in items {
+                let value = lookup(values, *item, &func.name)?;
+                push_value(state, scratch, value)?;
+            }
+            let keys_value = lookup(values, *keys, &func.name)?;
+            push_value(state, scratch, keys_value)?;
+            let mut instruction = placeholder_instruction("BUILD_CONST_KEY_MAP", 0);
+            instruction.arg = Some(items.len() as i64);
+            emit_build_const_key_map(state, scratch, &instruction)?;
+            let result = pop_value(state, scratch)?;
+            values.insert(*dst, result);
+        }
+        ir::Inst::BuildSeq { dst, items, tuple } => {
+            for item in items {
+                let value = lookup(values, *item, &func.name)?;
+                push_value(state, scratch, value)?;
+            }
+            let mut instruction = placeholder_instruction("BUILD_LIST", 0);
+            instruction.arg = Some(items.len() as i64);
+            let tag = if *tuple { TAG_TUPLE } else { TAG_LIST };
+            emit_build_sequence(state, scratch, &instruction, tag)?;
+            let result = pop_value(state, scratch)?;
+            values.insert(*dst, result);
+        }
+        ir::Inst::BuildMap { dst, pairs } => {
+            for (key, value) in pairs {
+                let key = lookup(values, *key, &func.name)?;
+                let value = lookup(values, *value, &func.name)?;
+                push_value(state, scratch, key)?;
+                push_value(state, scratch, value)?;
+            }
+            let mut instruction = placeholder_instruction("BUILD_MAP", 0);
+            instruction.arg = Some(pairs.len() as i64);
+            emit_build_map(state, scratch, &instruction)?;
+            let result = pop_value(state, scratch)?;
+            values.insert(*dst, result);
+        }
+        ir::Inst::ListExtend { list, source } => {
+            let list = lookup(values, *list, &func.name)?;
+            let source = lookup(values, *source, &func.name)?;
+            emit_list_extend_method(state, scratch, list, source)?;
+        }
+        ir::Inst::MakeRange { dst, start, end, step } => {
+            let start = lookup(values, *start, &func.name)?.value;
+            let end = lookup(values, *end, &func.name)?.value;
+            let step = lookup(values, *step, &func.name)?.value;
+            ranges.insert(*dst, (start, end, step));
+            // The runtime value is the emitter's: the stop bound, tagged RANGE.
+            values.insert(
+                *dst,
+                RuntimeValue {
+                    value: end,
+                    tag: tag_const(state, TAG_RANGE),
+                },
+            );
+        }
+        ir::Inst::GetIter { dst, iterable } => {
+            let value = lookup(values, *iterable, &func.name)?;
+            let current_ptr = state
+                .builder
+                .build_alloca(state.f64_type, "ir_iter_current")
+                .map_err(builder_error)?;
+            let end_ptr = state
+                .builder
+                .build_alloca(state.f64_type, "ir_iter_end")
+                .map_err(builder_error)?;
+            let step_ptr = state
+                .builder
+                .build_alloca(state.f64_type, "ir_iter_step")
+                .map_err(builder_error)?;
+            // A range counts between its own bounds; anything else counts from
+            // zero to a length worked out by the same dispatch `emit_get_iter`
+            // uses -- sequence by length, dict by key count, string by
+            // character count.
+            let (start, end, step) = match ranges.get(iterable).copied() {
+                Some(bounds) => bounds,
+                None => (
+                    state.f64_type.const_float(0.0),
+                    emit_runtime_iter_end(state, scratch, value)?,
+                    state.f64_type.const_float(1.0),
+                ),
+            };
+            state.builder.build_store(current_ptr, start).map_err(builder_error)?;
+            state.builder.build_store(end_ptr, end).map_err(builder_error)?;
+            state.builder.build_store(step_ptr, step).map_err(builder_error)?;
+            iters.insert(
+                *dst,
+                IteratorSlots {
+                    current_ptr,
+                    end_ptr,
+                    step_ptr,
+                },
+            );
+            // The iterator *value* is the iterable itself, which is what the
+            // emitter leaves on the stack and what `emit_iter_item` indexes.
+            values.insert(*dst, value);
         }
         ir::Inst::CallMethod { dst, obj, name, args } => {
             let receiver = lookup(values, *obj, &func.name)?;
@@ -632,11 +884,22 @@ fn emit_inst<'ctx>(
                 .iter()
                 .map(|arg| lookup(values, *arg, &func.name).map(tagged))
                 .collect::<Result<Vec<_>, _>>()?;
-            // `emit_method_call` pops the receiver off the stack and prepends it
-            // as `self`, so it goes on rather than into the argument list.
+            // All four emitters pop the receiver off the stack and push their
+            // result, so the shape is the same whichever one this is.
             push_value(state, scratch, receiver)?;
             let instruction = placeholder_instruction("CALL", 0);
-            emit_method_call(state, scratch, &instruction, name, &bound, None)?;
+            match builtin_method_kind(tags.tag(*obj), name) {
+                Some(BuiltinMethod::Str) => {
+                    emit_string_method(state, scratch, &instruction, name, bound)?
+                }
+                Some(BuiltinMethod::List) => {
+                    emit_list_method(state, scratch, &instruction, name, bound)?
+                }
+                Some(BuiltinMethod::Dict) => {
+                    emit_dict_method(state, scratch, &instruction, name, bound)?
+                }
+                None => emit_method_call(state, scratch, &instruction, name, &bound, None)?,
+            }
             let result = pop_value(state, scratch)?;
             emit_propagation_check(state, scratch, &instruction)?;
             values.insert(*dst, result);
@@ -695,6 +958,39 @@ fn emit_inst<'ctx>(
                     }
                 }
                 ir::Builtin::Str => emit_to_string(state, bound[0])?,
+                ir::Builtin::Sum => {
+                    let sum = emit_list_sum(state, scratch, bound[0].runtime)?;
+                    RuntimeValue {
+                        value: sum,
+                        tag: tag_const(state, TAG_NUMBER),
+                    }
+                }
+                ir::Builtin::Min | ir::Builtin::Max => {
+                    let want_max = matches!(builtin, ir::Builtin::Max);
+                    emit_list_min_max(state, scratch, bound[0].runtime, want_max)?
+                }
+                ir::Builtin::Bool => {
+                    let bit = emit_truthy(state, scratch, bound[0])?;
+                    RuntimeValue {
+                        value: state
+                            .builder
+                            .build_unsigned_int_to_float(bit, state.f64_type, "ir_bool_f64")
+                            .map_err(builder_error)?,
+                        tag: tag_const(state, TAG_BOOL),
+                    }
+                }
+                // One copy for all three; only the tag and the direction differ.
+                // `emit_list_copy` pushes, so the result comes back off the
+                // scratch stack.
+                ir::Builtin::List | ir::Builtin::Tuple | ir::Builtin::Reversed => {
+                    let (reverse, tag) = match builtin {
+                        ir::Builtin::Tuple => (false, TAG_TUPLE),
+                        ir::Builtin::Reversed => (true, TAG_LIST),
+                        _ => (false, TAG_LIST),
+                    };
+                    emit_list_copy(state, scratch, bound[0].runtime, reverse, tag)?;
+                    pop_value(state, scratch)?
+                }
                 ir::Builtin::Int | ir::Builtin::Float => {
                     let want_int = matches!(builtin, ir::Builtin::Int);
                     // Takes an instruction only to build the ValueError a bad
@@ -742,6 +1038,7 @@ fn emit_inst<'ctx>(
 
 fn emit_const<'ctx>(
     state: &mut CompilerState<'ctx>,
+    scratch: &mut UnitState<'ctx>,
     value: &ir::Const,
 ) -> Result<RuntimeValue<'ctx>, String> {
     Ok(match value {
@@ -766,6 +1063,19 @@ fn emit_const<'ctx>(
             value: state.f64_type.const_float(0.0),
             tag: tag_const(state, TAG_NUMBER),
         },
+        // Built element by element rather than carried across as a literal:
+        // the elements are constants themselves, so this is the same work
+        // `BuildSeq` does and reaches the same builder.
+        ir::Const::Tuple(items) => {
+            for item in items {
+                let value = emit_const(state, scratch, item)?;
+                push_value(state, scratch, value)?;
+            }
+            let mut instruction = placeholder_instruction("BUILD_TUPLE", 0);
+            instruction.arg = Some(items.len() as i64);
+            emit_build_sequence(state, scratch, &instruction, TAG_TUPLE)?;
+            pop_value(state, scratch)?
+        }
         ir::Const::Str(text) => {
             // Interned by `collect_string_constants` before any unit compiles,
             // and every string in the IR came from a `LOAD_CONST`, so a miss is
@@ -779,15 +1089,17 @@ fn emit_const<'ctx>(
 fn emit_terminator<'ctx>(
     state: &mut CompilerState<'ctx>,
     scratch: &mut UnitState<'ctx>,
+    func_ir: &ir::Func,
     term: &ir::Terminator,
     blocks: &[BasicBlock<'ctx>],
     phis: &[Vec<(PhiValue<'ctx>, PhiValue<'ctx>)>],
     values: &HashMap<ir::ValueId, RuntimeValue<'ctx>>,
+    iters: &mut HashMap<ir::ValueId, IteratorSlots<'ctx>>,
     func_name: &str,
 ) -> Result<(), String> {
     match term {
         ir::Terminator::Jump { target, args } => {
-            wire_edge(state, phis, *target, args, values, func_name)?;
+            wire_edge(state, func_ir, phis, *target, args, values, iters, func_name)?;
             state
                 .builder
                 .build_unconditional_branch(blocks[target.0 as usize])
@@ -808,8 +1120,8 @@ fn emit_terminator<'ctx>(
             let truthy = emit_truthy(state, scratch, info)?;
             // After `emit_truthy`, which may have split the block -- so both
             // edges are wired from wherever the builder actually is now.
-            wire_edge(state, phis, *then_block, then_args, values, func_name)?;
-            wire_edge(state, phis, *else_block, else_args, values, func_name)?;
+            wire_edge(state, func_ir, phis, *then_block, then_args, values, iters, func_name)?;
+            wire_edge(state, func_ir, phis, *else_block, else_args, values, iters, func_name)?;
             state
                 .builder
                 .build_conditional_branch(
@@ -826,10 +1138,53 @@ fn emit_terminator<'ctx>(
             // the lowerer refusing generators.
             emit_tagged_return(state, runtime)?;
         }
-        // Unreachable for the same reason: a `ForIter` only exists in a unit
-        // that also has the `GetIter` which produced its iterator.
-        ir::Terminator::ForIter { .. } => {
-            return Err(format!("{func_name}: ForIter reached codegen despite can_emit"));
+        ir::Terminator::ForIter {
+            iter,
+            element,
+            body,
+            body_args,
+            exit,
+            exit_args,
+        } => {
+            let slots = *iters
+                .get(iter)
+                .ok_or_else(|| format!("{func_name}: {iter} has no iterator state"))?;
+            let step = emit_iter_step(state, slots)?;
+
+            let function = state
+                .builder
+                .get_insert_block()
+                .and_then(|block| block.get_parent())
+                .ok_or_else(|| format!("{func_name}: no function while stepping an iterator"))?;
+            let yield_bb = state.context.append_basic_block(function, "ir_iter_yield");
+
+            // The exhausted edge leaves from here; the taken one leaves from
+            // `yield_bb`, after the element exists. Wiring each from where it
+            // actually leaves is why `wire_edge` reads the builder's block.
+            wire_edge(state, func_ir, phis, *exit, exit_args, values, iters, func_name)?;
+            state
+                .builder
+                .build_conditional_branch(step.has_next, yield_bb, blocks[exit.0 as usize])
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(yield_bb);
+            state
+                .builder
+                .build_store(slots.current_ptr, step.next)
+                .map_err(builder_error)?;
+            let receiver = lookup(values, *iter, func_name)?;
+            let item = emit_iter_item(state, scratch, tagged(receiver), step.current)?;
+            // The element is the body's last parameter, so it goes on the end of
+            // the edge's arguments -- no edge carries it, the step made it.
+            let mut with_element = values.clone();
+            with_element.insert(*element, item);
+            let mut args = body_args.clone();
+            args.push(*element);
+            wire_edge(state, func_ir, phis, *body, &args, &with_element, iters, func_name)?;
+            state
+                .builder
+                .build_unconditional_branch(blocks[body.0 as usize])
+                .map_err(builder_error)?;
         }
         ir::Terminator::Unset => {
             return Err(format!("{func_name}: the verifier let an unset terminator through"));

@@ -136,6 +136,12 @@ enum Callee {
     Static(String),
     Builtin(Builtin),
     Class(String),
+    /// `LOAD_BUILD_CLASS`. The class was already resolved at compile time, so
+    /// the call it heads only has to drop its arguments and leave a placeholder
+    /// for the `STORE_NAME` that follows.
+    BuildClass,
+    /// `range(...)`, which becomes `MakeRange` rather than a call.
+    Range,
     /// `obj.name(...)`. The receiver stays on the value stack beneath the
     /// arguments, exactly as the emitter leaves it.
     Method(String),
@@ -153,6 +159,14 @@ struct Lowering<'a> {
     /// `None` until then; the entry starts as an empty list because a function
     /// begins with nothing on the stack.
     entry_params: Vec<Option<Vec<ValueId>>>,
+    /// The pending callees at each block's entry.
+    ///
+    /// A callee is compile-time information, not a value, so it cannot ride an
+    /// edge as an argument -- but it still has to survive one. `abs(x if c else
+    /// y)` loads `abs` before the branch and calls it after the merge, so
+    /// clearing this per block lost the callee and the call came out
+    /// unresolved. Propagated exactly like `entry_params`.
+    entry_callees: Vec<Option<Vec<Callee>>>,
 }
 
 impl<'a> Lowering<'a> {
@@ -202,6 +216,21 @@ impl<'a> Lowering<'a> {
             None => {
                 let params: Vec<ValueId> = (0..args.len()).map(|_| self.func.new_value()).collect();
                 self.entry_params[target.0 as usize] = Some(params);
+                Ok(())
+            }
+        }?;
+
+        // The pending callees travel with the edge. CPython leaves the same
+        // call state at a given offset on every path, so a disagreement means
+        // this lowerer has miscounted rather than that the program is odd.
+        match &self.entry_callees[target.0 as usize] {
+            Some(existing) if existing != &self.callees => Err(self.refuse(
+                instruction,
+                format!("bb{} is entered with two different pending calls", target.0),
+            )),
+            Some(_) => Ok(()),
+            None => {
+                self.entry_callees[target.0 as usize] = Some(self.callees.clone());
                 Ok(())
             }
         }
@@ -313,6 +342,16 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "GET_ITER"
             | "END_FOR"
             | "FOR_ITER"
+            | "BUILD_LIST"
+            | "BUILD_TUPLE"
+            | "BUILD_MAP"
+            | "LIST_EXTEND"
+            | "BINARY_SUBSCR"
+            | "STORE_SUBSCR"
+            | "BUILD_CONST_KEY_MAP"
+            | "LOAD_BUILD_CLASS"
+            | "IS_OP"
+            | "CONTAINS_OP"
     )
 }
 
@@ -356,11 +395,6 @@ pub fn blockers(
             continue;
         }
         match opname {
-            "LOAD_CONST" | "RETURN_CONST" => {
-                if matches!(&instruction.argval, JsonValue::Array(_)) {
-                    found.insert("const:tuple".to_owned());
-                }
-            }
             // A name that is not a call target and not a local reaches a
             // module binding, which lowers only where the opcode says it is one
             // -- `LOAD_NAME` outside a module body is a scope this cannot model.
@@ -384,7 +418,7 @@ pub fn blockers(
                     found.insert(format!("binop:{}", instruction.argrepr.trim()));
                 }
             }
-            "COMPARE_OP" => {
+        "COMPARE_OP" => {
                 if CmpOp::from_symbol(&instruction.argrepr).is_none() {
                     found.insert(format!("cmpop:{}", instruction.argrepr.trim()));
                 }
@@ -509,6 +543,8 @@ pub fn lower_unit(
 
     let mut entry_params = vec![None; runs.len()];
     entry_params[0] = Some(Vec::new());
+    let mut entry_callees = vec![None; runs.len()];
+    entry_callees[0] = Some(Vec::new());
     let mut lowering = Lowering {
         unit,
         functions,
@@ -517,6 +553,7 @@ pub fn lower_unit(
         stack: Vec::new(),
         callees: Vec::new(),
         entry_params,
+        entry_callees,
     };
 
     // Reachable blocks in reverse postorder, then anything unreachable. Dead
@@ -544,7 +581,15 @@ pub fn lower_unit(
         };
         lowering.func.block_mut(block).params = params.clone();
         lowering.stack = params;
-        lowering.callees.clear();
+        // Seeded rather than cleared: a call whose arguments contain a branch
+        // has its callee pushed in one block and consumed in another.
+        lowering.callees = match &lowering.entry_callees[index] {
+            Some(existing) => existing.clone(),
+            None => {
+                lowering.entry_callees[index] = Some(Vec::new());
+                Vec::new()
+            }
+        };
         lower_block(
             &mut lowering,
             &runs[index],
@@ -750,6 +795,20 @@ fn const_from(instruction: &PyInstruction) -> Option<Const> {
             Some(Const::CodeObject(name.to_owned()))
         }
         JsonValue::String(text) => Some(Const::Str(text.clone())),
+        // Nests: a tuple constant may hold tuples.
+        JsonValue::Array(items) => items
+            .iter()
+            .map(|item| {
+                const_from(&PyInstruction {
+                    opname: "LOAD_CONST".to_owned(),
+                    arg: None,
+                    argval: item.clone(),
+                    argrepr: String::new(),
+                    offset: 0,
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(Const::Tuple),
         _ => None,
     }
 }
@@ -767,7 +826,6 @@ fn lower_const(
             JsonValue::String(text) if text.starts_with("<code object ") => {
                 "a code object constant (a nested def) is not lowered to IR yet"
             }
-            JsonValue::Array(_) => "a tuple constant is not lowered to IR yet",
             _ => "unsupported constant",
         };
         return Err(lowering.refuse(Some(instruction), what));
@@ -803,6 +861,15 @@ fn lower_inst(
             lowering.push(dst);
         }
         "PUSH_NULL" => lowering.callees.push(Callee::Unresolved),
+        // Through the callee stack, so the `PUSH_NULL` before every class
+        // definition does not leave its marker stranded below this one -- the
+        // matching CALL removes only one entry.
+        "LOAD_BUILD_CLASS" => {
+            if matches!(lowering.callees.last(), Some(Callee::Unresolved)) {
+                lowering.callees.pop();
+            }
+            lowering.callees.push(Callee::BuildClass);
+        }
         "LOAD_FAST" | "LOAD_NAME" | "LOAD_GLOBAL" => {
             let Some(name) = name_of(instruction) else {
                 return Err(lowering.refuse(Some(instruction), "load without a name"));
@@ -814,6 +881,8 @@ fn lower_inst(
                 Some(Callee::Static(name.clone()))
             } else if lowering.classes.contains(&name) {
                 Some(Callee::Class(name.clone()))
+            } else if name == "range" {
+                Some(Callee::Range)
             } else {
                 Builtin::from_name(&name).map(Callee::Builtin)
             };
@@ -913,6 +982,24 @@ fn lower_inst(
             });
             lowering.push(dst);
         }
+        "IS_OP" | "CONTAINS_OP" => {
+            let negated = instruction.arg.unwrap_or(0) == 1;
+            let op = match (instruction.opname.as_str(), negated) {
+                ("IS_OP", false) => CmpOp::Is,
+                ("IS_OP", true) => CmpOp::IsNot,
+                (_, false) => CmpOp::In,
+                (_, true) => CmpOp::NotIn,
+            };
+            let rhs = lowering.pop(instruction)?;
+            let lhs = lowering.pop(instruction)?;
+            let dst = lowering.func.new_value();
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::Cmp { dst, op, lhs, rhs });
+            lowering.push(dst);
+        }
         "COMPARE_OP" => {
             let Some(op) = CmpOp::from_symbol(&instruction.argrepr) else {
                 return Err(lowering.refuse(
@@ -950,6 +1037,101 @@ fn lower_inst(
         }
         "POP_TOP" => {
             lowering.pop(instruction)?;
+        }
+        "BUILD_LIST" | "BUILD_TUPLE" => {
+            let count = instruction
+                .arg
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(0);
+            if lowering.stack.len() < count {
+                return Err(lowering.refuse(Some(instruction), "sequence has too few elements"));
+            }
+            let items = lowering.stack.split_off(lowering.stack.len() - count);
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::BuildSeq {
+                dst,
+                items,
+                tuple: instruction.opname == "BUILD_TUPLE",
+            });
+            lowering.push(dst);
+        }
+        "BUILD_MAP" => {
+            let count = instruction
+                .arg
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(0);
+            if lowering.stack.len() < count * 2 {
+                return Err(lowering.refuse(Some(instruction), "map has too few operands"));
+            }
+            let flat = lowering.stack.split_off(lowering.stack.len() - count * 2);
+            let pairs = flat.chunks(2).map(|pair| (pair[0], pair[1])).collect();
+            let dst = lowering.func.new_value();
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::BuildMap { dst, pairs });
+            lowering.push(dst);
+        }
+        // The list being extended stays where it is, `arg` slots down; only the
+        // iterable is consumed.
+        "LIST_EXTEND" => {
+            let depth = instruction
+                .arg
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(1);
+            let source = lowering.pop(instruction)?;
+            if lowering.stack.len() < depth {
+                return Err(lowering.refuse(Some(instruction), "LIST_EXTEND has no list"));
+            }
+            let list = lowering.stack[lowering.stack.len() - depth];
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::ListExtend { list, source });
+        }
+        "BINARY_SUBSCR" => {
+            let index = lowering.pop(instruction)?;
+            let container = lowering.pop(instruction)?;
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::Subscript {
+                dst,
+                container,
+                index,
+            });
+            lowering.push(dst);
+        }
+        // `[value, container, index]` on the stack, top last.
+        "STORE_SUBSCR" => {
+            let index = lowering.pop(instruction)?;
+            let container = lowering.pop(instruction)?;
+            let value = lowering.pop(instruction)?;
+            lowering.func.block_mut(block).insts.push(Inst::SetSubscript {
+                container,
+                index,
+                value,
+            });
+        }
+        // `{"a": 1, "b": 2}`: the keys arrive as one tuple constant on top of
+        // the values, rather than interleaved as `BUILD_MAP` has them.
+        "BUILD_CONST_KEY_MAP" => {
+            let count = instruction
+                .arg
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(0);
+            let keys = lowering.pop(instruction)?;
+            if lowering.stack.len() < count {
+                return Err(lowering.refuse(Some(instruction), "map has too few values"));
+            }
+            let values = lowering.stack.split_off(lowering.stack.len() - count);
+            let dst = lowering.func.new_value();
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::BuildConstKeyMap { dst, keys, values });
+            lowering.push(dst);
         }
         "GET_ITER" => {
             let iterable = lowering.pop(instruction)?;
@@ -1056,6 +1238,44 @@ fn lower_inst(
             let inst = match callee {
                 Callee::Static(name) => Inst::CallStatic { dst, func: name, args },
                 Callee::Class(class) => Inst::Construct { dst, class, args },
+                // Nothing runs: the class exists already. The placeholder is
+                // the number the emitter pushes, and nothing ever reads it.
+                Callee::BuildClass => Inst::Const {
+                    dst,
+                    value: Const::Int(0),
+                },
+                // `range(stop)`, `range(start, stop)`, `range(start, stop, step)`
+                // -- normalised here so the defaults are ordinary IR values and
+                // nothing downstream has to know they were implicit.
+                Callee::Range => {
+                    let one_of = |lowering: &mut Lowering<'_>, value: i64| {
+                        let id = lowering.func.new_value();
+                        lowering.func.block_mut(block).insts.push(Inst::Const {
+                            dst: id,
+                            value: Const::Int(value),
+                        });
+                        id
+                    };
+                    let (start, end, step) = match args.len() {
+                        1 => {
+                            let start = one_of(lowering, 0);
+                            let step = one_of(lowering, 1);
+                            (start, args[0], step)
+                        }
+                        2 => {
+                            let step = one_of(lowering, 1);
+                            (args[0], args[1], step)
+                        }
+                        3 => (args[0], args[1], args[2]),
+                        other => {
+                            return Err(lowering.refuse(
+                                Some(instruction),
+                                format!("range expects 1 to 3 arguments, got {other}"),
+                            ));
+                        }
+                    };
+                    Inst::MakeRange { dst, start, end, step }
+                }
                 Callee::Method(name) => {
                     let obj = lowering.pop(instruction)?;
                     Inst::CallMethod { dst, obj, name, args }

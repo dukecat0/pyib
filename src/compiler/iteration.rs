@@ -146,53 +146,9 @@ pub(crate) fn emit_get_iter<'ctx>(
             state.f64_type.const_float(1.0),
         )
     } else {
-        // Runtime dispatch on the iterable's tag: a sequence ends at its
-        // length, a dict ends at its key count, a string at its character
-        // count, and anything else falls back to treating the raw value as a
-        // range whose tag wasn't known at compile time (a range not recognised
-        // by the specializer still stores its stop bound directly, as
-        // `is_known_range` does above).
-        //
-        // Each arm is a branch, not a select -- see `emit_tagged_iter_end`.
-        let mut end = iterable.runtime.value;
-        if state.uses_list {
-            end = emit_tagged_iter_end(
-                state,
-                unit,
-                iterable.runtime,
-                end,
-                &[TAG_LIST, TAG_TUPLE],
-                "seq",
-                |state, unit| emit_list_length(state, unit, iterable.runtime),
-            )?;
-        }
-        if state.uses_dict {
-            end = emit_tagged_iter_end(
-                state,
-                unit,
-                iterable.runtime,
-                end,
-                &[TAG_DICT],
-                "dict",
-                |state, unit| emit_dict_length(state, unit, iterable.runtime),
-            )?;
-        }
-        end = emit_tagged_iter_end(
-            state,
-            unit,
-            iterable.runtime,
-            end,
-            &[TAG_STRING],
-            "str",
-            // Characters, matching the compile-time-tag arm above and what
-            // `pyib_str_char_at` indexes by. This arm is the one `yield from`
-            // and a loop over an untagged value take, so a byte count here
-            // yielded one item per *byte* -- five for "aé»" instead of three.
-            |state, _| emit_string_char_count(state, iterable.runtime.value),
-        )?;
         (
             state.f64_type.const_float(0.0),
-            end,
+            emit_runtime_iter_end(state, unit, iterable.runtime)?,
             state.f64_type.const_float(1.0),
         )
     };
@@ -386,15 +342,68 @@ fn iterator_slots<'ctx>(
     })
 }
 
-/// One turn of a counted iterator: where it is now, whether that is still in
-/// range, and where it goes next.
-struct IterStep<'ctx> {
-    has_next: IntValue<'ctx>,
-    current: FloatValue<'ctx>,
-    next: FloatValue<'ctx>,
+/// The end bound for an iterable whose tag is only known at runtime.
+///
+/// A sequence ends at its length, a dict at its key count, a string at its
+/// character count, and anything else falls back to treating the raw payload as
+/// a stop bound -- which is what a range not recognised by the specializer
+/// stores directly.
+///
+/// Extracted so the IR codegen can reach the same dispatch rather than growing
+/// a second copy of it. Each arm is a branch, not a select; see
+/// `emit_tagged_iter_end`.
+pub(crate) fn emit_runtime_iter_end<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    iterable: RuntimeValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    let mut end = iterable.value;
+    if state.uses_list {
+        end = emit_tagged_iter_end(
+            state,
+            unit,
+            iterable,
+            end,
+            &[TAG_LIST, TAG_TUPLE],
+            "seq",
+            |state, unit| emit_list_length(state, unit, iterable),
+        )?;
+    }
+    if state.uses_dict {
+        end = emit_tagged_iter_end(
+            state,
+            unit,
+            iterable,
+            end,
+            &[TAG_DICT],
+            "dict",
+            |state, unit| emit_dict_length(state, unit, iterable),
+        )?;
+    }
+    emit_tagged_iter_end(
+        state,
+        unit,
+        iterable,
+        end,
+        &[TAG_STRING],
+        "str",
+        // Characters, matching the compile-time-tag arm and what
+        // `pyib_str_char_at` indexes by. This arm is the one `yield from` and a
+        // loop over an untagged value take, so a byte count here yielded one
+        // item per *byte*.
+        |state, _| emit_string_char_count(state, iterable.value),
+    )
 }
 
-fn emit_iter_step<'ctx>(
+/// One turn of a counted iterator: where it is now, whether that is still in
+/// range, and where it goes next.
+pub(crate) struct IterStep<'ctx> {
+    pub(crate) has_next: IntValue<'ctx>,
+    pub(crate) current: FloatValue<'ctx>,
+    pub(crate) next: FloatValue<'ctx>,
+}
+
+pub(crate) fn emit_iter_step<'ctx>(
     state: &CompilerState<'ctx>,
     slots: IteratorSlots<'ctx>,
 ) -> Result<IterStep<'ctx>, String> {

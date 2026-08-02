@@ -20,6 +20,10 @@ fn render_const(value: &Const) -> String {
         Const::Float(number) => format!("{number:?}"),
         Const::Str(text) => format!("{text:?}"),
         Const::CodeObject(name) => format!("<code {name}>"),
+        Const::Tuple(items) => format!(
+            "({})",
+            items.iter().map(render_const).collect::<Vec<_>>().join(", ")
+        ),
     }
 }
 
@@ -50,6 +54,29 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::LoadGlobal { dst, name } => format!("{dst} = load global {name}"),
         Inst::GetAttr { dst, obj, name } => format!("{dst} = {obj}.{name}"),
         Inst::GetIter { dst, iterable } => format!("{dst} = getiter {iterable}"),
+        Inst::Subscript { dst, container, index } => format!("{dst} = {container}[{index}]"),
+        Inst::SetSubscript { container, index, value } => {
+            format!("{container}[{index}] = {value}")
+        }
+        Inst::BuildSeq { dst, items, tuple } => {
+            let (open, close) = if *tuple { ("(", ")") } else { ("[", "]") };
+            format!("{dst} = {open}{}{close}", render_args(items))
+        }
+        Inst::BuildConstKeyMap { dst, keys, values } => {
+            format!("{dst} = map {keys} -> ({})", render_args(values))
+        }
+        Inst::BuildMap { dst, pairs } => {
+            let shown = pairs
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{dst} = {{{shown}}}")
+        }
+        Inst::ListExtend { list, source } => format!("extend {list} with {source}"),
+        Inst::MakeRange { dst, start, end, step } => {
+            format!("{dst} = range({start}, {end}, {step})")
+        }
         Inst::SetAttr { obj, name, val } => format!("{obj}.{name} = {val}"),
         Inst::MakeFunction { dst, code } => format!("{dst} = makefunction {code}"),
         Inst::StoreGlobal { name, val } => format!("store global {name} = {val}"),

@@ -1168,16 +1168,168 @@ wrote. The element is now read back out of the body's parameters. Left
 unchecked, it presented as a segfault in the test binary rather than as anything
 resembling its cause.
 
-**Codegen is deliberately not done yet, and `can_emit` refuses iteration.**
-`emit_get_iter` picks between a counted range loop, a counted list loop and
-driving a generator — by the iterable's *compile-time tag* — and `emit_for_iter`
-builds its branches out of the emitter's own block map, which codegen here does
-not share. Reproducing that is the second half. Splitting it this way is what
-the IR itself was built in: the lowering is where the subtle stack reasoning
-lives and is testable with no LLVM context, so it lands and is pinned first.
+**Codegen followed, by extraction rather than reimplementation.** The end-bound
+dispatch inside `emit_get_iter` — sequence by length, dict by key count, string
+by character count — is now `emit_runtime_iter_end`, called by both paths.
+`emit_iter_step` and `emit_iter_item` were already value-level and are reused as
+they are. What codegen writes for itself is only the *control flow*: the three
+slots, the step, the branch, and a block in which to bind the element. That is
+the same discipline the rest of codegen follows, and the reason `@property` was
+the only routing bug rather than one of several.
 
-Coverage: **167 lowered, 148 emitted**. Iteration added five units to the first
-number and none to the second, on purpose.
+Generators are refused wholesale: driving one is not a counted loop, and
+`emit_get_iter` decides which shape to emit from the iterable's compile-time
+tag, trapping when a generator arrives without one. Rather than reproduce that
+second decision, any program defining a generator keeps the emitter path for its
+loops.
+
+**One thing the slot map has to get right.** An iterator's state is keyed by the
+IR value naming it — but that value crosses a block boundary as a *parameter*,
+so the header and the body call the same iterator by different names. `wire_edge`
+propagates the slots along each edge to the target's corresponding parameter.
+Without that the body would step a fresh, unwritten iterator and loop forever.
+
+Coverage went **167 → 175 lowered, 148 → 156 emitted**. Every one of those eight
+came from a test written for the purpose: nothing already in `tests/` reached the
+new code, because its loops are either inside programs that also define
+generators or over literals whose `BUILD_LIST` refuses first.
+`tests/for_loop_ir.py` iterates a parameter instead, and covers nested loops,
+dict and string iteration, empty iterables, and the loop variable surviving the
+loop.
+
+### Builtins, `range`, and the number that had been stuck
+
+Two things landed together, and the second is what mattered.
+
+**A callee has to survive a block boundary.** `abs(x if c else y)` loads `abs`
+before the branch and calls it after the merge, and the lowerer was clearing its
+pending-callee stack per block — so the call came out unresolved. A callee is
+compile-time information rather than a value, so it cannot ride an edge as an
+argument, but it still has to *travel* one; it is now propagated exactly like
+`entry_params`, with the same agreement check. Worth +1 unit and a real defect
+removed. It was found by looking at the *floor* of the blocker scan rather than
+its table: every marginal gain sat on a base of fifteen units the scan could not
+explain, which was larger than any single win in the table.
+
+**Then `sum`, `min`, `max`, `bool`, `list`, `tuple`, `reversed` and `range`.**
+All but the last are the usual reuse — the same value-level helpers the
+emitter's own `CallTarget` arms call.
+
+`range` needed its own instruction. The emitter's range is a **compile-time side
+channel**: the runtime value carries only `stop`, while `start` and `step` ride
+along in `UnitState::range_args` for `emit_get_iter` to pick up. Anything that
+loses that channel falls back to `0` and `1` silently, so `range(2, 10, 3)`
+would iterate the wrong numbers rather than fail. `MakeRange` names all three
+bounds as ordinary IR values, and `can_emit` refuses a range whose bounds were
+built in a different block — where codegen would no longer hold them.
+`tests/range_loop_ir.py` covers the forms that would catch a lost bound:
+explicit starts, explicit steps, negative steps, empty ranges, and bounds
+computed from expressions.
+
+**This is what moved the number that had not moved.** Whole-program coverage sat
+at 8 of 81 for five increments while unit coverage climbed 84 → 157, because a
+program needs *every* unit and almost every module body has a `for i in
+range(...)` in it. With `range` lowering:
+
+| | before | after |
+|---|---|---|
+| units lowered | 176 | **190** |
+| emitted from the IR | 157 | **170** |
+| programs fully on the IR path | 8 of 81 | **15 of 83** |
+
+### Containers, which had to land together
+
+`BUILD_LIST`, `BUILD_TUPLE`, `BUILD_MAP`, `LIST_EXTEND` and tuple constants went
+in as one change, because CPython gives no choice. A plain `[1, 2, 3]` is not
+one instruction:
+
+```
+BUILD_LIST   0          ← an empty list
+LOAD_CONST   (1, 2, 3)  ← a *tuple* constant
+LIST_EXTEND  1          ← poured into it
+```
+
+That is why the scan showed `BUILD_LIST` (63), `const:tuple` (55) and
+`LIST_EXTEND` (41) always together, and why each measured near zero on its own.
+Reading those three as separate items worth three units each would have been
+exactly backwards.
+
+Codegen pushes the operands onto the scratch stack and hands them to
+`emit_build_sequence` / `emit_build_map` — the emitter's own builders — so the
+allocation and growth policy stay in one place. A tuple constant is materialised
+element by element through the same builder rather than carried across as a
+literal.
+
+| | before | after |
+|---|---|---|
+| units lowered | 190 | **204** |
+| emitted from the IR | 170 | **177** |
+| programs fully on the IR path | 15 | **21 of 83** |
+
+**And it moved the next problem into view.** Seven new `can_emit` refusals
+appeared, all of the same kind: `append`, `sort`, `insert`, `count`. Now that
+lists exist, `xs.append(1)` reaches `CallMethod` and is correctly refused,
+because `append` is not a method of any user class. Getting those needs the
+receiver routed by tag — and containers are what finally make `Tag::List`
+*provable*, since `BuildSeq` is its first producer. The lattice could rule a
+receiver out before; now it can confirm one.
+
+### Subscripts, and a helper that already knew how
+
+`xs[0]`, `d[k]`, `s[i]` and `xs[0] = v`, plus `BUILD_CONST_KEY_MAP` for a dict
+literal with constant keys.
+
+Almost no new logic: `emit_binary_subscr` already routes between the list, dict
+and string paths from the container's tag, *and* falls back to a runtime
+dispatch when there is no tag — so it is total, and reusing it means the IR path
+carries no routing of its own.
+
+What is new is the bridge. `known_tag_of` turns a lattice tag into the
+compile-time tag the emitter's helpers read, so a helper takes the *same*
+decision it would have taken on its own path. Without it every subscript would
+have gone down the runtime-dispatch arm: correct, but a slower shape that merely
+agreed with the emitter rather than matching it.
+
+**This was the largest remaining incremental item, and the measurement said so
+while a prose summary had said the opposite.** The previous turn concluded "the
+incremental wins are done" by reading the *mention* column, where exceptions
+dominate at 63. The column that mattered was units blocked by one thing alone,
+where `BINARY_SUBSCR` sat at 7 — the largest single entry left.
+
+| | before | after |
+|---|---|---|
+| units lowered | 210 | **226** |
+| emitted from the IR | 185 | **197** |
+| programs fully on the IR path | 21 | **33 of 84** |
+
+Twelve more whole programs, the biggest jump so far, because subscripting is
+what module bodies do to the containers they build.
+
+### Builtin methods, routed by tag
+
+`xs.append(1)` and `s.upper()` now reach the list and string method tables
+instead of being refused, when the lattice can prove what the receiver is.
+Codegen picks between `emit_string_method`, `emit_list_method`,
+`emit_dict_method` and `emit_method_call` — the same four the emitter picks
+between, in the same order.
+
+**That order is load-bearing rather than incidental.** A settled tag wins over
+the user-method rules, because `count` and `index` are defined by *both* `str`
+and `list`: a known-string receiver must reach the string versions, or it falls
+through to the list arm and indexes the list tables with a string id.
+`tests/builtin_method_ir.py` covers that pair on both a string and a list for
+exactly this reason.
+
+This is also the first thing codegen does that *needs* the lattice rather than
+merely consulting it in `can_emit`, so `TagInfo` is threaded into emission now.
+
+**The gain is small and the reason is worth recording: +8 emitted.** The routing
+only fires where the receiver's tag is *provable*, and most receivers are module
+globals — which are shared between units, so no single function's view of one is
+a fact and the lattice must say `Top`. A list built in the same function is
+provable; `numbers = [1, 2, 3]` at module level is not. Narrowing that needs
+type information about globals, which is interprocedural and a different piece
+of work.
 
 ### Method calls, and where name-based dispatch runs out
 

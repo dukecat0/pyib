@@ -43,6 +43,12 @@ pub enum Const {
     Int(i64),
     Float(f64),
     Str(String),
+    /// A tuple constant, as `(1, 2, 3)` in the bytecode.
+    ///
+    /// Worth having as a constant rather than a construction because that is
+    /// what CPython emits: `[1, 2, 3]` is an empty `BUILD_LIST`, this, and a
+    /// `LIST_EXTEND`. Elements are themselves constants, so it nests.
+    Tuple(Vec<Const>),
     /// A nested `def`'s code object.
     ///
     /// Never a value at runtime: pyib compiles the nested unit separately and
@@ -105,6 +111,12 @@ pub enum CmpOp {
     Le,
     Gt,
     Ge,
+    /// `is` / `is not` -- identity, which for pyib is payload *and* tag.
+    Is,
+    IsNot,
+    /// `in` / `not in` -- membership, which walks the container.
+    In,
+    NotIn,
 }
 
 impl CmpOp {
@@ -116,6 +128,10 @@ impl CmpOp {
             CmpOp::Le => "<=",
             CmpOp::Gt => ">",
             CmpOp::Ge => ">=",
+            CmpOp::Is => "is",
+            CmpOp::IsNot => "is not",
+            CmpOp::In => "in",
+            CmpOp::NotIn => "not in",
         }
     }
 
@@ -227,6 +243,62 @@ pub enum Inst {
         class: String,
         args: Vec<ValueId>,
     },
+    /// `container[index]`.
+    ///
+    /// Which table that reaches -- list, dict, string, or a slice -- is decided
+    /// from the container's tag, and the emitter's own subscript helper already
+    /// does that, at compile time when the tag is settled and at runtime when it
+    /// is not. So this carries no routing of its own.
+    Subscript {
+        dst: ValueId,
+        container: ValueId,
+        index: ValueId,
+    },
+    /// `container[index] = value`.
+    SetSubscript {
+        container: ValueId,
+        index: ValueId,
+        value: ValueId,
+    },
+    /// `[a, b]` or `(a, b)` -- the same allocation, differing only in the tag
+    /// the result wears.
+    BuildSeq {
+        dst: ValueId,
+        items: Vec<ValueId>,
+        tuple: bool,
+    },
+    /// `{"a": 1, "b": 2}` with constant keys: CPython hands the keys over as a
+    /// single tuple sitting on top of the values, rather than interleaved.
+    BuildConstKeyMap {
+        dst: ValueId,
+        keys: ValueId,
+        values: Vec<ValueId>,
+    },
+    /// `{k: v, ...}`.
+    BuildMap {
+        dst: ValueId,
+        pairs: Vec<(ValueId, ValueId)>,
+    },
+    /// `LIST_EXTEND`: append everything in `source` to `list`, in place. The
+    /// list stays where it is on the stack, so this produces no value.
+    ListExtend {
+        list: ValueId,
+        source: ValueId,
+    },
+    /// `range(...)`, with its bounds made explicit.
+    ///
+    /// Not a `CallBuiltin`, because the emitter's range is a *compile-time side
+    /// channel*: the runtime value carries only `stop`, and `start`/`step` ride
+    /// along in `UnitState::range_args` for `emit_get_iter` to pick up. Anything
+    /// that loses that side channel silently falls back to `0` and `1`, so
+    /// `range(2, 5)` would quietly iterate from zero. Naming all three here is
+    /// what stops the IR inheriting that.
+    MakeRange {
+        dst: ValueId,
+        start: ValueId,
+        end: ValueId,
+        step: ValueId,
+    },
     /// Begin iterating `iterable`, yielding an opaque iterator value.
     ///
     /// What an iterator *is* stays codegen's business: the emitter picks between
@@ -269,6 +341,15 @@ pub enum Builtin {
     Int,
     Float,
     Abs,
+    Sum,
+    Min,
+    Max,
+    Bool,
+    /// `list(xs)`, `tuple(xs)`, `reversed(xs)` -- all one copy, differing only
+    /// in the tag the result wears and the direction it is walked.
+    List,
+    Tuple,
+    Reversed,
 }
 
 impl Builtin {
@@ -280,6 +361,13 @@ impl Builtin {
             Builtin::Int => "int",
             Builtin::Float => "float",
             Builtin::Abs => "abs",
+            Builtin::Sum => "sum",
+            Builtin::Min => "min",
+            Builtin::Max => "max",
+            Builtin::Bool => "bool",
+            Builtin::List => "list",
+            Builtin::Tuple => "tuple",
+            Builtin::Reversed => "reversed",
         }
     }
 
@@ -291,6 +379,16 @@ impl Builtin {
             "int" => Some(Builtin::Int),
             "float" => Some(Builtin::Float),
             "abs" => Some(Builtin::Abs),
+            // Safe despite `tests/boolean.py` defining its own `bool`: the
+            // lowerer checks user functions before it reaches here, so a
+            // shadowing definition wins exactly as it does in the emitter.
+            "bool" => Some(Builtin::Bool),
+            "sum" => Some(Builtin::Sum),
+            "min" => Some(Builtin::Min),
+            "max" => Some(Builtin::Max),
+            "list" => Some(Builtin::List),
+            "tuple" => Some(Builtin::Tuple),
+            "reversed" => Some(Builtin::Reversed),
             _ => None,
         }
     }
@@ -309,11 +407,20 @@ impl Inst {
             | Inst::MakeFunction { dst, .. }
             | Inst::GetAttr { dst, .. }
             | Inst::GetIter { dst, .. }
+            | Inst::MakeRange { dst, .. }
+            | Inst::BuildSeq { dst, .. }
+            | Inst::Subscript { dst, .. }
+            | Inst::BuildMap { dst, .. }
+            | Inst::BuildConstKeyMap { dst, .. }
             | Inst::Construct { dst, .. }
             | Inst::CallMethod { dst, .. }
             | Inst::CallStatic { dst, .. }
             | Inst::CallBuiltin { dst, .. } => Some(*dst),
-            Inst::StoreLocal { .. } | Inst::StoreGlobal { .. } | Inst::SetAttr { .. } => None,
+            Inst::StoreLocal { .. }
+            | Inst::StoreGlobal { .. }
+            | Inst::SetAttr { .. }
+            | Inst::ListExtend { .. }
+            | Inst::SetSubscript { .. } => None,
         }
     }
 
@@ -328,6 +435,19 @@ impl Inst {
             Inst::MakeFunction { code, .. } => vec![*code],
             Inst::GetAttr { obj, .. } => vec![*obj],
             Inst::GetIter { iterable, .. } => vec![*iterable],
+            Inst::MakeRange { start, end, step, .. } => vec![*start, *end, *step],
+            Inst::BuildSeq { items, .. } => items.clone(),
+            Inst::Subscript { container, index, .. } => vec![*container, *index],
+            Inst::SetSubscript { container, index, value } => vec![*container, *index, *value],
+            Inst::BuildConstKeyMap { keys, values, .. } => {
+                let mut used = vec![*keys];
+                used.extend_from_slice(values);
+                used
+            }
+            Inst::BuildMap { pairs, .. } => {
+                pairs.iter().flat_map(|(k, v)| [*k, *v]).collect()
+            }
+            Inst::ListExtend { list, source } => vec![*list, *source],
             Inst::SetAttr { obj, val, .. } => vec![*obj, *val],
             Inst::CallStatic { args, .. }
             | Inst::CallBuiltin { args, .. }

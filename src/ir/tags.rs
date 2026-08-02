@@ -43,6 +43,7 @@ pub enum Tag {
     List,
     Tuple,
     Dict,
+    Range,
     None,
     /// An instance of some class. Which class is deliberately not tracked: the
     /// attribute slot table is indexed by class id *at runtime*, so codegen only
@@ -110,6 +111,7 @@ fn const_tag(value: &Const) -> Tag {
         // Consumed by `MakeFunction` and never read; the placeholder it lowers
         // to is a number, so that is what it is.
         Const::CodeObject(_) => Tag::Number,
+        Const::Tuple(_) => Tag::Tuple,
     }
 }
 
@@ -119,8 +121,13 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         Builtin::Len | Builtin::Int => Tag::Int,
         Builtin::Float => Tag::Float,
         Builtin::Str => Tag::Str,
-        // Follows its argument, which is not modelled here.
-        Builtin::Abs => Tag::Number,
+        // Both follow their argument, which is not modelled here.
+        Builtin::Abs | Builtin::Sum => Tag::Number,
+        // `min`/`max` return an element, which may be a string.
+        Builtin::Min | Builtin::Max => Tag::Top,
+        Builtin::Bool => Tag::Bool,
+        Builtin::List | Builtin::Reversed => Tag::List,
+        Builtin::Tuple => Tag::Tuple,
         Builtin::Print => Tag::None,
     }
 }
@@ -244,6 +251,19 @@ pub fn infer_tags(func: &Func) -> TagInfo {
                     // depends on the iterable's tag, and codegen is where that
                     // decision lives.
                     Inst::GetIter { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
+                    Inst::MakeRange { dst, .. } => changed |= widen(&mut values, *dst, Tag::Range),
+                    Inst::BuildSeq { dst, tuple, .. } => {
+                        let tag = if *tuple { Tag::Tuple } else { Tag::List };
+                        changed |= widen(&mut values, *dst, tag)
+                    }
+                    Inst::BuildMap { dst, .. } | Inst::BuildConstKeyMap { dst, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::Dict)
+                    }
+                    // An element holds whatever was put in it; nothing tracks
+                    // what a container's contents are.
+                    Inst::Subscript { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
+                    Inst::SetSubscript { .. } => {}
+                    Inst::ListExtend { .. } => {}
                     Inst::SetAttr { .. } => {}
                     Inst::StoreGlobal { .. } => {}
                     Inst::MakeFunction { dst, .. } => changed |= widen(&mut values, *dst, Tag::Number),
