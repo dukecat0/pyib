@@ -321,8 +321,28 @@ fn locals_are_interned_so_repeated_names_share_a_slot() {
 
 #[test]
 fn a_construct_outside_the_subset_is_refused_by_name() {
-    // A `for` loop keeps its iterator on the stack across the back edge, which
-    // is exactly what the no-block-parameters rule excludes.
+    // A generator is refused before any lowering, and says so.
+    let unit = function(
+        "f",
+        vec![
+            instruction("BUILD_LIST").count(0),
+            instruction("RETURN_VALUE"),
+        ],
+    );
+    let error = lower_unit(&unit, &no_functions(), &no_classes()).expect_err("should refuse");
+    assert!(
+        error.message.contains("BUILD_LIST"),
+        "the refusal names the construct, got {error}"
+    );
+    assert_eq!(error.offset, Some(offset_of(0)));
+}
+
+#[test]
+fn a_for_loop_carries_its_iterator_across_both_edges() {
+    // The shape the `ForIter` terminator exists for. CPython leaves the iterator
+    // on the stack either way -- `END_FOR` pops it on the exhausted path -- and
+    // pushes the element on top of it on the other, so the two edges genuinely
+    // differ in arity.
     let unit = function(
         "f",
         vec![
@@ -331,17 +351,65 @@ fn a_construct_outside_the_subset_is_refused_by_name() {
             instruction("FOR_ITER").val(json!(offset_of(5))),
             instruction("STORE_FAST").val(json!("i")),
             instruction("JUMP_BACKWARD").val(json!(offset_of(2))),
+            instruction("END_FOR"),
             instruction("RETURN_CONST").val(serde_json::Value::Null),
         ],
     )
     .with_params(&["xs"]);
 
-    let error = lower_unit(&unit, &no_functions(), &no_classes()).expect_err("should refuse");
-    assert!(
-        error.message.contains("GET_ITER"),
-        "the refusal names the construct, got {error}"
-    );
-    assert_eq!(error.offset, Some(offset_of(1)));
+    let func = lower_unit(&unit, &no_functions(), &no_classes()).expect("should lower");
+    verify_func(&func).expect("should verify");
+
+    match &func.block(BlockId(1)).term {
+        Terminator::ForIter {
+            element,
+            body,
+            body_args,
+            exit,
+            exit_args,
+            ..
+        } => {
+            assert_eq!(exit_args.len(), 1, "the iterator survives the exhausted edge");
+            assert_eq!(body_args.len(), 1, "and the taken one");
+            // The element is *not* an edge argument -- the step produces it --
+            // so the body takes one parameter more than either edge supplies.
+            let body_params = &func.block(*body).params;
+            assert_eq!(body_params.len(), body_args.len() + 1);
+            assert_eq!(
+                body_params.last(),
+                Some(element),
+                "the element must be the parameter codegen will bind"
+            );
+            assert_eq!(func.block(*exit).params.len(), exit_args.len());
+        }
+        other => panic!("expected a ForIter, got {other:?}"),
+    }
+}
+
+#[test]
+fn the_verifier_catches_an_element_that_is_not_the_bodys_parameter() {
+    // The mistake the rule exists for: minting the element separately leaves it
+    // bound to nothing, and the loop variable reads a parameter no edge writes.
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_FAST").val(json!("xs")),
+            instruction("GET_ITER"),
+            instruction("FOR_ITER").val(json!(offset_of(5))),
+            instruction("STORE_FAST").val(json!("i")),
+            instruction("JUMP_BACKWARD").val(json!(offset_of(2))),
+            instruction("END_FOR"),
+            instruction("RETURN_CONST").val(serde_json::Value::Null),
+        ],
+    )
+    .with_params(&["xs"]);
+    let mut func = lower_unit(&unit, &no_functions(), &no_classes()).expect("lowers");
+    let stray = func.new_value();
+    if let Terminator::ForIter { element, .. } = &mut func.block_mut(BlockId(1)).term {
+        *element = stray;
+    }
+    let error = verify_func(&func).expect_err("should reject");
+    assert!(error.message.contains("last parameter"), "{error}");
 }
 
 #[test]

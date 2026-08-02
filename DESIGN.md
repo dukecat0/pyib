@@ -1141,6 +1141,44 @@ property. That is the whole argument for running the suite both ways: the IR
 path had become a second implementation of a decision the emitter makes in one
 place, and only a differential run finds the arm that was missed.
 
+### Iteration, split in half
+
+`GET_ITER` becomes an instruction yielding an opaque iterator; `FOR_ITER`
+becomes a **terminator**, because it steps the iterator and picks between the
+body and the exit. `END_FOR` is a pop and emits nothing.
+
+This is what the per-edge arguments were built for, and the first thing to
+exercise them. CPython leaves the iterator on the stack on *both* paths — the
+exhausted one has `END_FOR` pop it — and pushes the element on top on the other,
+so the two edges genuinely differ in arity:
+
+```
+  bb0:  %0 = load xs   %1 = getiter %0   jump bb1(%1)
+  bb1(%2):  foriter %2 -> bb2(%2, %6) : bb3(%2)
+  bb2(%5, %6):  store i = %6   jump bb1(%5)
+  bb3(%3):  return %7
+```
+
+The element is produced by the step, so no edge can carry it. It is the body's
+*last parameter*, and the verifier checks precisely that. **That rule caught a
+real bug immediately**: the first version minted the element as a fresh value,
+but `edge` fixes a target's parameter list itself from the arity alone — so the
+minted value was orphaned and the loop variable bound a parameter nothing ever
+wrote. The element is now read back out of the body's parameters. Left
+unchecked, it presented as a segfault in the test binary rather than as anything
+resembling its cause.
+
+**Codegen is deliberately not done yet, and `can_emit` refuses iteration.**
+`emit_get_iter` picks between a counted range loop, a counted list loop and
+driving a generator — by the iterable's *compile-time tag* — and `emit_for_iter`
+builds its branches out of the emitter's own block map, which codegen here does
+not share. Reproducing that is the second half. Splitting it this way is what
+the IR itself was built in: the lowering is where the subtle stack reasoning
+lives and is testable with no LLVM context, so it lands and is pinned first.
+
+Coverage: **167 lowered, 148 emitted**. Iteration added five units to the first
+number and none to the second, on purpose.
+
 ### Method calls, and where name-based dispatch runs out
 
 `obj.name(...)` lowers to `CallMethod`, with the receiver as its own field

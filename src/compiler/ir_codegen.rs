@@ -108,6 +108,16 @@ fn can_emit(
                 // one -- the emitter refuses rather than guessing, and so does
                 // this. The lattice adds the receiver check, which is what rules
                 // out a value already known to be a string.
+                // Iteration lowers but does not emit yet. `emit_get_iter` picks
+                // between a counted range loop, a counted list loop and driving
+                // a generator -- by the iterable's *compile-time tag* -- and
+                // `emit_for_iter` builds its branches from the emitter's own
+                // block map, which codegen here does not share. Reproducing that
+                // is the second half of this piece; until then a `for` loop
+                // keeps taking the emitter path.
+                ir::Inst::GetIter { .. } => {
+                    return Err("iteration is lowered but not emitted yet".to_owned());
+                }
                 ir::Inst::CallMethod { obj, name, .. } => {
                     if !state.uses_objects() || !state.is_method_name(name) {
                         return Err(format!("'{name}' is not a method of any class here"));
@@ -612,6 +622,10 @@ fn emit_inst<'ctx>(
             };
             values.insert(*dst, result);
         }
+        // Unreachable: `can_emit` refuses any unit containing one.
+        ir::Inst::GetIter { .. } => {
+            return Err("GetIter reached codegen despite can_emit".to_owned());
+        }
         ir::Inst::CallMethod { dst, obj, name, args } => {
             let receiver = lookup(values, *obj, &func.name)?;
             let bound: Vec<StackValueInfo<'ctx>> = args
@@ -811,6 +825,11 @@ fn emit_terminator<'ctx>(
             // applies to anything the lowerer accepts, and both are asserted by
             // the lowerer refusing generators.
             emit_tagged_return(state, runtime)?;
+        }
+        // Unreachable for the same reason: a `ForIter` only exists in a unit
+        // that also has the `GetIter` which produced its iterator.
+        ir::Terminator::ForIter { .. } => {
+            return Err(format!("{func_name}: ForIter reached codegen despite can_emit"));
         }
         ir::Terminator::Unset => {
             return Err(format!("{func_name}: the verifier let an unset terminator through"));

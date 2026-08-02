@@ -240,6 +240,10 @@ pub fn infer_tags(func: &Func) -> TagInfo {
                     // An attribute holds whatever was last written to it, from
                     // anywhere; nothing here can narrow that.
                     Inst::GetAttr { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
+                    // An iterator is opaque here on purpose: what it *is*
+                    // depends on the iterable's tag, and codegen is where that
+                    // decision lives.
+                    Inst::GetIter { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
                     Inst::SetAttr { .. } => {}
                     Inst::StoreGlobal { .. } => {}
                     Inst::MakeFunction { dst, .. } => changed |= widen(&mut values, *dst, Tag::Number),
@@ -255,6 +259,13 @@ pub fn infer_tags(func: &Func) -> TagInfo {
                         changed |= widen(&mut values, *dst, builtin_tag(*builtin))
                     }
                 }
+            }
+
+            // The element `ForIter` produces is bound in the body and is not
+            // carried by any edge, so it is seeded here rather than by the loop
+            // below. Nothing tracks what a container holds, so it is `Top`.
+            if let Terminator::ForIter { element, .. } = &block.term {
+                changed |= widen(&mut values, *element, Tag::Top);
             }
 
             // Hand the block's locals and its edge arguments to each successor.

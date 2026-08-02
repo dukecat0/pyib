@@ -165,7 +165,16 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
             // The rule codegen rests on: an edge supplies exactly the values its
             // target declares. Without it a phi would be missing an incoming,
             // which LLVM reports far from the pass that caused it.
-            let expected = func.blocks[successor.0 as usize].params.len();
+            //
+            // `ForIter`'s body is the one exception, and a checked one: the step
+            // produces the element, so the body takes exactly one parameter more
+            // than the edge supplies. That is verified separately below.
+            let mut expected = func.blocks[successor.0 as usize].params.len();
+            if let Terminator::ForIter { body, .. } = &block.term {
+                if *body == successor {
+                    expected = expected.saturating_sub(1);
+                }
+            }
             if args.len() != expected {
                 return Err(error(
                     func,
@@ -175,6 +184,26 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
                         successor.0
                     ),
                 ));
+            }
+        }
+
+        // The element has to be where codegen expects to bind it: the body's
+        // last parameter. Nothing else can supply it, so a body that declares
+        // none, or declares a different one last, would leave the loop variable
+        // reading whatever the edge happened to pass.
+        if let Terminator::ForIter { element, body, .. } = &block.term {
+            let params = &func.blocks[body.0 as usize].params;
+            match params.last() {
+                Some(last) if last == element => {}
+                _ => {
+                    return Err(error(
+                        func,
+                        format!(
+                            "{where_} steps an iterator into bb{}, which does not                              take {element} as its last parameter",
+                            body.0
+                        ),
+                    ));
+                }
             }
         }
 

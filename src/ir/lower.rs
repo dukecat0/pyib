@@ -68,6 +68,12 @@ fn is_unconditional_jump(opname: &str) -> bool {
     )
 }
 
+/// `FOR_ITER` ends its block: it steps the iterator and picks between the body
+/// and the exit, so it is a terminator with two successors like a branch.
+fn is_iteration_step(opname: &str) -> bool {
+    matches!(opname, "FOR_ITER" | "FOR_ITER_LIST" | "FOR_ITER_RANGE")
+}
+
 fn is_return(opname: &str) -> bool {
     matches!(opname, "RETURN_VALUE" | "RETURN_CONST")
 }
@@ -243,9 +249,12 @@ fn leaders(instructions: &[PyInstruction]) -> BTreeSet<usize> {
     }
     for (index, instruction) in instructions.iter().enumerate() {
         let opname = instruction.opname.as_str();
-        let terminates =
-            is_conditional_jump(opname) || is_unconditional_jump(opname) || is_return(opname);
-        if is_conditional_jump(opname) || is_unconditional_jump(opname) {
+        let terminates = is_conditional_jump(opname)
+            || is_unconditional_jump(opname)
+            || is_iteration_step(opname)
+            || is_return(opname);
+        if is_conditional_jump(opname) || is_unconditional_jump(opname) || is_iteration_step(opname)
+        {
             if let Some(target) = jump_target(instruction) {
                 out.insert(target);
             }
@@ -301,6 +310,9 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "LOAD_ATTR"
             | "LOAD_METHOD"
             | "STORE_ATTR"
+            | "GET_ITER"
+            | "END_FOR"
+            | "FOR_ITER"
     )
 }
 
@@ -487,7 +499,7 @@ pub fn lower_unit(
                 Vec::new()
             } else if is_unconditional_jump(opname) {
                 jump.into_iter().collect()
-            } else if is_conditional_jump(opname) {
+            } else if is_conditional_jump(opname) || is_iteration_step(opname) {
                 jump.into_iter().chain(fallthrough).collect()
             } else {
                 fallthrough.into_iter().collect()
@@ -556,7 +568,11 @@ fn lower_block(
         let opname = instruction.opname.as_str();
         let is_last = index + 1 == run.len();
 
-        if is_conditional_jump(opname) || is_unconditional_jump(opname) || is_return(opname) {
+        if is_conditional_jump(opname)
+            || is_unconditional_jump(opname)
+            || is_iteration_step(opname)
+            || is_return(opname)
+        {
             if !is_last {
                 return Err(lowering.refuse(Some(instruction), "a terminator mid-block"));
             }
@@ -599,6 +615,10 @@ fn lower_terminator(
         let value = lower_const(lowering, instruction, block)?;
         lowering.func.block_mut(block).term = Terminator::Return(value);
         return Ok(());
+    }
+
+    if is_iteration_step(opname) {
+        return lower_for_iter(lowering, instruction, block, offset_to_block, next_run);
     }
 
     let Some(target_offset) = jump_target(instruction) else {
@@ -644,6 +664,67 @@ fn lower_terminator(
         then_args: args.clone(),
         else_block,
         else_args: args,
+    };
+    Ok(())
+}
+
+/// `FOR_ITER`: step the iterator, and pick between the body and the exit.
+///
+/// The iterator stays on the stack on *both* edges -- CPython leaves it there
+/// and has `END_FOR` pop it on the exhausted path -- while the body additionally
+/// receives the element. That asymmetry is the reason edge arguments are per
+/// edge, and this is the first thing to use it.
+fn lower_for_iter(
+    lowering: &mut Lowering<'_>,
+    instruction: &PyInstruction,
+    block: BlockId,
+    offset_to_block: &HashMap<usize, BlockId>,
+    next_run: Option<&Vec<PyInstruction>>,
+) -> Result<(), LowerError> {
+    let Some(exit_offset) = jump_target(instruction) else {
+        return Err(lowering.refuse(Some(instruction), "unresolvable FOR_ITER target"));
+    };
+    let Some(&exit) = offset_to_block.get(&exit_offset) else {
+        return Err(lowering.refuse(Some(instruction), "FOR_ITER target is not a block leader"));
+    };
+    let Some(next) = next_run else {
+        return Err(lowering.refuse(Some(instruction), "FOR_ITER has no body"));
+    };
+    let body = *offset_to_block
+        .get(&next[0].offset)
+        .expect("every run starts at a leader");
+
+    // The iterator is on top; it stays there on both paths.
+    let Some(&iter) = lowering.stack.last() else {
+        return Err(lowering.refuse(Some(instruction), "FOR_ITER with no iterator"));
+    };
+    let carried = lowering.stack.clone();
+
+    lowering.edge(exit, &carried, Some(instruction))?;
+
+    // The body takes one more than the edge supplies: the element, which the
+    // step produces and so no edge can carry.
+    //
+    // The element has to be read back *out* of the body's parameters rather
+    // than minted here. `edge` fixes a target's parameter list itself, from the
+    // arity alone -- so a value created here would be orphaned, and the loop
+    // variable would bind a parameter nothing ever writes. The verifier's rule
+    // that `element` is the body's last parameter is what caught that.
+    let mut shape = carried.clone();
+    shape.push(iter); // a placeholder: only the count is read
+    lowering.edge(body, &shape, Some(instruction))?;
+    let element = *lowering.entry_params[body.0 as usize]
+        .as_ref()
+        .and_then(|params| params.last())
+        .expect("the body edge just fixed its parameters");
+
+    lowering.func.block_mut(block).term = Terminator::ForIter {
+        iter,
+        element,
+        body,
+        body_args: carried.clone(),
+        exit,
+        exit_args: carried,
     };
     Ok(())
 }
@@ -868,6 +949,21 @@ fn lower_inst(
             lowering.push(dst);
         }
         "POP_TOP" => {
+            lowering.pop(instruction)?;
+        }
+        "GET_ITER" => {
+            let iterable = lowering.pop(instruction)?;
+            let dst = lowering.func.new_value();
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::GetIter { dst, iterable });
+            lowering.push(dst);
+        }
+        // Pops the iterator the exhausted edge carried through. Purely a stack
+        // effect -- there is nothing to emit.
+        "END_FOR" => {
             lowering.pop(instruction)?;
         }
         // `obj.name`. In 3.12 a *method* call carries the same opcode with bit 0

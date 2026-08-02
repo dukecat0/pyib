@@ -49,6 +49,7 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         }
         Inst::LoadGlobal { dst, name } => format!("{dst} = load global {name}"),
         Inst::GetAttr { dst, obj, name } => format!("{dst} = {obj}.{name}"),
+        Inst::GetIter { dst, iterable } => format!("{dst} = getiter {iterable}"),
         Inst::SetAttr { obj, name, val } => format!("{obj}.{name} = {val}"),
         Inst::MakeFunction { dst, code } => format!("{dst} = makefunction {code}"),
         Inst::StoreGlobal { name, val } => format!("store global {name} = {val}"),
@@ -97,6 +98,24 @@ fn render_terminator(term: &Terminator) -> String {
             render_edge(then_block, then_args),
             render_edge(else_block, else_args)
         ),
+        Terminator::ForIter {
+            iter,
+            element,
+            body,
+            body_args,
+            exit,
+            exit_args,
+        } => {
+            // The element is shown as the body's extra argument, which is where
+            // a reader expects it even though no edge carries it.
+            let mut shown = body_args.clone();
+            shown.push(*element);
+            format!(
+                "foriter {iter} -> {} : {}",
+                render_edge(body, &shown),
+                render_edge(exit, exit_args)
+            )
+        }
         Terminator::Return(value) => format!("return {value}"),
         Terminator::Unset => "<unset>".to_owned(),
     }

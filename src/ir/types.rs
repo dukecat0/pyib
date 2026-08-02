@@ -227,6 +227,16 @@ pub enum Inst {
         class: String,
         args: Vec<ValueId>,
     },
+    /// Begin iterating `iterable`, yielding an opaque iterator value.
+    ///
+    /// What an iterator *is* stays codegen's business: the emitter picks between
+    /// a counted loop over a range, a counted loop over a list, and driving a
+    /// generator, and it picks by the iterable's compile-time tag. The IR just
+    /// names the thing that `ForIter` steps.
+    GetIter {
+        dst: ValueId,
+        iterable: ValueId,
+    },
     /// `obj.name(...)`. The receiver travels separately from the arguments
     /// because the emitter prepends it as `self`.
     CallMethod {
@@ -298,6 +308,7 @@ impl Inst {
             | Inst::LoadGlobal { dst, .. }
             | Inst::MakeFunction { dst, .. }
             | Inst::GetAttr { dst, .. }
+            | Inst::GetIter { dst, .. }
             | Inst::Construct { dst, .. }
             | Inst::CallMethod { dst, .. }
             | Inst::CallStatic { dst, .. }
@@ -316,6 +327,7 @@ impl Inst {
             | Inst::StoreGlobal { val, .. } => vec![*val],
             Inst::MakeFunction { code, .. } => vec![*code],
             Inst::GetAttr { obj, .. } => vec![*obj],
+            Inst::GetIter { iterable, .. } => vec![*iterable],
             Inst::SetAttr { obj, val, .. } => vec![*obj, *val],
             Inst::CallStatic { args, .. }
             | Inst::CallBuiltin { args, .. }
@@ -350,6 +362,25 @@ pub enum Terminator {
         else_block: BlockId,
         else_args: Vec<ValueId>,
     },
+    /// Step `iter`: run `body` with the next element, or `exit` when it is
+    /// exhausted.
+    ///
+    /// The two edges differ in arity, which is the whole reason arguments hang
+    /// off the edge rather than off the terminator. CPython leaves the iterator
+    /// on the stack either way -- `END_FOR` pops it on the exhausted path -- and
+    /// pushes the element *on top* on the other.
+    ///
+    /// `element` is produced by the step itself, so no edge can carry it. It is
+    /// `body`'s last parameter, and the verifier checks exactly that: `body`
+    /// takes one more parameter than `body_args` supplies.
+    ForIter {
+        iter: ValueId,
+        element: ValueId,
+        body: BlockId,
+        body_args: Vec<ValueId>,
+        exit: BlockId,
+        exit_args: Vec<ValueId>,
+    },
     Return(ValueId),
     /// Only while a block is under construction. The verifier rejects it, so it
     /// cannot reach a pass or codegen.
@@ -373,6 +404,13 @@ impl Terminator {
                 (*then_block, then_args.as_slice()),
                 (*else_block, else_args.as_slice()),
             ],
+            Terminator::ForIter {
+                body,
+                body_args,
+                exit,
+                exit_args,
+                ..
+            } => vec![(*body, body_args.as_slice()), (*exit, exit_args.as_slice())],
             Terminator::Return(_) | Terminator::Unset => Vec::new(),
         }
     }
@@ -384,6 +422,7 @@ impl Terminator {
     pub fn used_values(&self) -> Vec<ValueId> {
         let mut used = match self {
             Terminator::Branch { cond, .. } => vec![*cond],
+            Terminator::ForIter { iter, .. } => vec![*iter],
             Terminator::Return(value) => vec![*value],
             Terminator::Jump { .. } | Terminator::Unset => Vec::new(),
         };
