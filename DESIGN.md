@@ -956,12 +956,31 @@ Two deliberate departures from the sketch above:
   that to LLVM's mem2reg, which is what the emitter already relies on and
   produces the same machine code. The *operand stack* is gone either way, and
   that was the part that mattered.
-* **No block parameters yet.** The lowerer's subset is bounded by one rule --
-  the operand stack must be empty at every block boundary -- and with nothing
-  live across an edge there is nothing to pass. CPython leaves the stack empty
-  between statements, so `if`/`while`, arithmetic, calls and returns qualify;
-  `for` carries its iterator across the back edge and does not. Block params are
-  the next thing to add, and are what unblock `for`, comprehensions and `with`.
+* **Block parameters, not phis.** A block declares what it receives and each
+  *edge* says what it brings, which is phi nodes written the other way up. The
+  operand stack that was live across a bytecode edge becomes exactly this, and
+  that is how the IR has a CFG without also having a stack.
+
+  Arguments hang off the edge rather than the terminator as a whole, so the two
+  arms of a branch can carry different values. `FOR_ITER` is why that generality
+  is not overkill: on exhaustion it jumps with the iterator still on the stack,
+  and on a value it falls through with the iterator *and* the value, so its two
+  edges genuinely differ in arity.
+
+  Lowering is a single pass in **reverse postorder**, which is what makes it
+  work without a fixpoint: every block bar a loop header is reached after some
+  predecessor has fixed its parameter list, and a loop header is reached by its
+  forward edge before its back edge. The back edge then only has to agree on
+  arity — and if it does not, that is this lowerer having miscounted, since
+  CPython leaves the same stack depth on every path to a given offset.
+
+  Codegen turns each parameter into a *pair* of phis, value and tag. They are
+  built for every block before any block is filled, because an incoming edge can
+  arrive from a block emitted later — a loop's back edge always does — and phis
+  must be a block's first instructions. Each edge is wired from
+  `builder.get_insert_block()` rather than from the block it started in, because
+  emitting an instruction can split the block: `+` on unknown tags branches to
+  choose between string concatenation and a float add.
 
 The lowerer **refuses by name rather than guessing**, which is what lets units
 move over one construct at a time. The funnel over `tests/` — 363 units:
@@ -987,8 +1006,112 @@ the right direction to be caught in before codegen existed.
 The remaining refusals rank: nested `def` (a code object constant — the module
 body of any program with a function), `LOAD_ATTR`/`STORE_ATTR`, generators,
 exception tables, `BUILD_LIST`, and module globals. Attributes and list literals
-are the cheapest next wins; block params are the one that unlocks a whole class,
-and a global form is what unlocks module bodies.
+are the cheapest next wins; a global form is what unlocks module bodies.
+
+**Block parameters landed without moving that number, and the reason is worth
+recording.** They were expected to unlock `for` loops. They do not on their own:
+a unit refuses at the *first* thing it hits, and a `for` loop hits `GET_ITER`
+before it ever reaches the stack-depth question. The mechanism is a
+prerequisite, not a win on its own — the histogram above is first-hit, so it
+consistently understates coupling and should not be read as independent win
+sizes.
+
+### What actually blocks the units, measured
+
+`lower::blockers` answers the question the histogram cannot: it *scans* a unit
+instead of lowering it, so it reports every reason at once rather than stopping
+at the first. `PYIB_EMIT_IR` prints the set per refused unit, and "how many
+units lower if I support set X" becomes a subset count. Over 370 units, with 61
+lowering today:
+
+| supporting, on top of today | units unlocked |
+|---|---|
+| `LOAD_ATTR` | 31 |
+| module globals | 21 |
+| module globals + `LOAD_ATTR` | **61** |
+| module globals + code-object constants + `MAKE_FUNCTION` | **75** |
+| `GET_ITER` / `FOR_ITER` / `END_FOR` | **0** |
+
+The last row is the point. Iteration looks like the biggest prize in a first-hit
+count — 69 units mention it — and unlocks *nothing* by itself, because every one
+of those units is blocked by something else as well. Two guesses in a row were
+wrong here (`for` loops, then block parameters), which is what the scan is for.
+
+Nested `def` plus module globals is the real next move: it more than doubles
+coverage, and it is what lets a whole *program* run through the IR rather than
+only leaf functions like `fib_recursive`.
+
+**Both landed, and coverage went 61 → 84.** More to the point, **8 of the 81 test
+programs now compile end to end through the IR** with nothing touching the old
+emitter — `fib.py`, `while_loop.py`, `boolean.py` and the rest of the small ones.
+That is the first time bytecode → IR → LLVM has been a *whole pipeline* rather
+than a path some leaf functions take:
+
+```
+func __main__:<module>() {
+  bb0:  ; offset 2
+    %0 = const <code fib_recursive>
+    %1 = makefunction %0
+    store global fib_recursive = %1
+    %2 = const 40
+    %3 = call fib_recursive(%2)
+    %4 = builtin print(%3)
+    %5 = const None
+    return %5
+}
+```
+
+`LoadGlobal`/`StoreGlobal` hold a *name*, not an index: the storage is shared
+between units — a function reads what its module body wrote — so there is no
+per-function table to index into. Codegen resolves through the alias map, which
+is what makes `from m import LIMIT` bind to *m*'s global. A `def` or a class
+binding its own name has no storage at all, because `collect_module_globals`
+excludes those deliberately; the emitter writes them to a dead alloca, so
+codegen drops the store instead.
+
+A code object is its own `Const` variant rather than the placeholder number it
+lowers to, so the IR does not claim it is one — and only the function's name is
+kept, because `dis` renders the address too and a printed IR that changes
+between runs is one no golden file can hold.
+
+**The port found a real divergence, which is the argument for having built the
+funnel.** Emitting `Bin` through `emit_binary_op` rather than
+`emit_binary_op_checked` silently dropped two things the wrapper adds: the 2^53
+integer trap and a division's exception propagation. Nothing noticed while only
+leaf functions lowered; the moment module bodies did, `fuzz_int_overflow` went
+from 16 passing to 4 failing — `2**53 + 1` printed 9007199254740992 with no trap
+at all. Going through the same entry point the emitter uses is what stops that
+recurring, and it is why `Inst::Bin` carries its bytecode offset: the trap is
+keyed by `integer_ops`, which is a set of offsets. Stage 2 should replace that
+lookup with a fact on the value itself.
+
+Three units carry an empty blocker set and still refuse, so every figure above
+has a floor of three to subtract. They are call-shape refusals — an indirect
+call, a callee that is a value, an operand stack that does not balance — which
+depend on the stack simulation and so cannot be seen by a scan. That is a real
+limit of the aid rather than a defect to fix: it is a planning tool, and the
+check that it has not drifted from the lowerer is empirical, reported as
+`LOWERED DESPITE BLOCKERS` when a unit lowers that the scan said could not.
+
+It also meant nothing in `tests/` exercised the new code, which is its own
+hazard. `(a if c else b) + 1` does not do it either: CPython 3.12 duplicates the
+tail into both arms, so there is no merge to carry anything. It takes a larger
+surrounding expression — `total + (x if c else y)` — before the arms must rejoin
+with a value in hand. `tests/conditional_expression.py` pins that, and produces
+a genuine two-parameter merge fed by two edges carrying different values:
+
+```
+  bb1:
+    branch %8 ? bb2(%5) : bb3(%5)
+  bb2(%10):
+    %11 = load i
+    jump bb4(%10, %11)
+  bb3(%9):
+    %14 = const 100
+    jump bb4(%9, %14)
+  bb4(%12, %13):
+    %15 = %12 + %13
+```
 
 `PYIB_EMIT_IR=1` writes `<output>.ir` beside the `.ll`, which is how that table
 was produced. It is an environment variable rather than a flag because the CLI

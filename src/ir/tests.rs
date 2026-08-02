@@ -133,6 +133,104 @@ fn a_backward_jump_closes_a_loop() {
     );
 }
 
+/// `(a if c else b) + 1` — the shape block parameters exist for.
+///
+/// Both arms leave a value on the stack and the merge consumes it, so the
+/// operand stack is *not* empty across those edges. Written out by hand because
+/// no program in `tests/` reaches this yet: the constructs that usually produce
+/// it (`for`, comprehensions) are still refused for opcodes rather than for
+/// stack depth, so without this the mechanism would be untested.
+fn conditional_expression_unit() -> crate::compiler::CodeUnit {
+    function(
+        "f",
+        vec![
+            instruction("LOAD_FAST").val(json!("c")),
+            instruction("POP_JUMP_IF_FALSE").val(json!(offset_of(4))),
+            instruction("LOAD_FAST").val(json!("a")),
+            instruction("JUMP_FORWARD").val(json!(offset_of(5))),
+            instruction("LOAD_FAST").val(json!("b")),
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("BINARY_OP").repr("+"),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["c", "a", "b"])
+}
+
+#[test]
+fn a_value_live_across_a_merge_becomes_a_block_parameter() {
+    let func = lower_unit(&conditional_expression_unit(), &no_functions()).expect("should lower");
+    verify_func(&func).expect("should verify");
+
+    assert_eq!(func.blocks.len(), 4, "entry, both arms, and the merge");
+    assert!(
+        func.block(BlockId(0)).params.is_empty(),
+        "the entry takes nothing"
+    );
+    assert_eq!(
+        func.block(BlockId(3)).params.len(),
+        1,
+        "the merge receives the arm's value"
+    );
+
+    // Both arms reach the merge, each passing its own value.
+    let merge_param = func.block(BlockId(3)).params[0];
+    for arm in [BlockId(1), BlockId(2)] {
+        match &func.block(arm).term {
+            Terminator::Jump { target, args } => {
+                assert_eq!(*target, BlockId(3));
+                assert_eq!(args.len(), 1, "bb{} passes one value", arm.0);
+                assert_ne!(
+                    args[0], merge_param,
+                    "an edge passes its own value, not the parameter it binds"
+                );
+            }
+            other => panic!("expected a jump from bb{}, got {other:?}", arm.0),
+        }
+    }
+}
+
+#[test]
+fn the_printer_shows_parameters_and_edge_arguments() {
+    let func = lower_unit(&conditional_expression_unit(), &no_functions()).expect("should lower");
+    let text = print_func(&func);
+    assert!(
+        text.contains("bb3(%"),
+        "the merge declares its parameter, got:\n{text}"
+    );
+    assert!(
+        text.contains("jump bb3(%"),
+        "the edge carries an argument, got:\n{text}"
+    );
+    // A parameterless block still reads exactly as it did before.
+    assert!(text.contains("bb0:"), "got:\n{text}");
+}
+
+#[test]
+fn the_verifier_catches_an_edge_of_the_wrong_arity() {
+    let mut func = lower_unit(&conditional_expression_unit(), &no_functions()).expect("lowers");
+    // Drop one arm's argument: the merge still declares a parameter, so the phi
+    // it becomes would have no incoming value on this edge.
+    if let Terminator::Jump { args, .. } = &mut func.block_mut(BlockId(1)).term {
+        args.clear();
+    }
+    let error = verify_func(&func).expect_err("should reject");
+    assert!(
+        error.message.contains("passes 0 argument(s)"),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_verifier_rejects_parameters_on_the_entry_block() {
+    // Nothing binds them: the entry is reached from the function, not an edge.
+    let mut func = trivial_func();
+    let stray = func.new_value();
+    func.block_mut(BlockId(0)).params.push(stray);
+    let error = verify_func(&func).expect_err("should reject");
+    assert!(error.message.contains("entry block cannot take parameters"), "{error}");
+}
+
 #[test]
 fn a_call_resolves_to_its_target() {
     // g(2)
@@ -289,7 +387,10 @@ fn the_verifier_catches_an_undefined_use() {
 #[test]
 fn the_verifier_catches_a_branch_to_nowhere() {
     let mut func = trivial_func();
-    func.block_mut(BlockId(0)).term = Terminator::Jump(BlockId(7));
+    func.block_mut(BlockId(0)).term = Terminator::Jump {
+        target: BlockId(7),
+        args: Vec::new(),
+    };
     let error = verify_func(&func).expect_err("should reject");
     assert!(error.message.contains("branches to bb7"), "{error}");
 }

@@ -1,5 +1,6 @@
 use super::*;
 use crate::ir;
+use inkwell::values::PhiValue;
 use std::collections::HashMap;
 
 // Codegen from the IR.
@@ -66,13 +67,13 @@ struct Slot<'ctx> {
 
 /// A synthetic instruction for the emitter helpers that take one only to build
 /// an error message. Nothing reads its operands.
-fn placeholder_instruction(name: &str) -> PyInstruction {
+fn placeholder_instruction(name: &str, offset: usize) -> PyInstruction {
     PyInstruction {
         opname: name.to_owned(),
         arg: None,
         argval: JsonValue::Null,
         argrepr: String::new(),
-        offset: 0,
+        offset,
     }
 }
 
@@ -107,6 +108,22 @@ fn can_emit(state: &CompilerState<'_>, func: &ir::Func, module: &str) -> Result<
                         return Err(format!("'{callee}' is a generator"));
                     }
                 }
+                // A global only has storage if `collect_module_globals` gave it
+                // any -- functions, classes and imported names are deliberately
+                // excluded, because they resolve at their load site instead.
+                // The emitter falls through to a local alloca for those; the IR
+                // has no such fallback, so the unit goes back to the emitter.
+                ir::Inst::LoadGlobal { name, .. } => {
+                    let key = state.resolve_symbol(module, name);
+                    if !state.module_globals.contains_key(&key) {
+                        return Err(format!("'{name}' has no module-global storage"));
+                    }
+                }
+                // A *store* with no storage is a `def` or a class binding its
+                // own name, which codegen drops -- see the arm that does it. A
+                // load of the same name would be a genuine gap, which is why
+                // only the load arm above refuses.
+                ir::Inst::StoreGlobal { .. } => {}
                 ir::Inst::CallBuiltin { builtin, args, .. } => {
                     // `print` is variadic; the rest take exactly one argument.
                     // Checked here rather than at emission because a wrong
@@ -145,6 +162,7 @@ fn can_emit(state: &CompilerState<'_>, func: &ir::Func, module: &str) -> Result<
 pub(crate) fn try_emit_from_ir<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &CodeUnit,
+    spec: &SpecializationInfo,
     function_names: &std::collections::HashSet<String>,
     skipped: &mut Vec<String>,
 ) -> Result<bool, String> {
@@ -163,13 +181,14 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         skipped.push(format!("{}: {reason}", unit.name));
         return Ok(false);
     }
-    emit_func_from_ir(state, &func)?;
+    emit_func_from_ir(state, &func, spec)?;
     Ok(true)
 }
 
 pub(crate) fn emit_func_from_ir<'ctx>(
     state: &mut CompilerState<'ctx>,
     func: &ir::Func,
+    spec: &SpecializationInfo,
 ) -> Result<(), String> {
     let function = *state
         .functions
@@ -232,6 +251,9 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // entry block already had its terminator left the block malformed --
     // "does not have terminator", because the last instruction was an alloca.
     let mut scratch = scratch_unit(state, &func.name)?;
+    // The offsets the specializer proved carry integer arithmetic. Without
+    // these the 2^53 trap silently does not fire on the IR path.
+    scratch.integer_ops = spec.integer_ops.clone();
 
     // Blocks up front, so a jump can name one that has not been emitted.
     let blocks: Vec<BasicBlock<'ctx>> = (0..func.blocks.len())
@@ -245,19 +267,105 @@ pub(crate) fn emit_func_from_ir<'ctx>(
         .builder
         .build_unconditional_branch(blocks[0])
         .map_err(builder_error)?;
+    // Block parameters become phi nodes, one pair each: a value and a tag.
+    //
+    // Created for every block before any is filled, because an incoming edge can
+    // arrive from a block emitted later -- a loop's back edge always does. Phis
+    // must also be the first instructions in their block, and building them all
+    // now is what guarantees it: `position_at_end` below appends after them.
+    let mut phis: Vec<Vec<(PhiValue<'ctx>, PhiValue<'ctx>)>> = Vec::with_capacity(blocks.len());
     for (index, block) in func.blocks.iter().enumerate() {
         state.builder.position_at_end(blocks[index]);
-        // Values do not escape their block in this subset -- that is exactly the
-        // rule the lowerer enforces -- so the map is per block and a stale entry
-        // cannot be reached.
+        let mut block_phis = Vec::with_capacity(block.params.len());
+        for param in &block.params {
+            let value = state
+                .builder
+                .build_phi(state.f64_type, &format!("ir_p{}_value", param.0))
+                .map_err(builder_error)?;
+            let tag = state
+                .builder
+                .build_phi(state.i32_type, &format!("ir_p{}_tag", param.0))
+                .map_err(builder_error)?;
+            block_phis.push((value, tag));
+        }
+        phis.push(block_phis);
+    }
+
+    for (index, block) in func.blocks.iter().enumerate() {
+        state.builder.position_at_end(blocks[index]);
+        // A value never escapes its block: whatever a successor needs arrives as
+        // that successor's parameter. So the map is per block, seeded with the
+        // phis, and a stale entry cannot be reached.
         let mut values: HashMap<ir::ValueId, RuntimeValue<'ctx>> = HashMap::new();
+        for (param, (value, tag)) in block.params.iter().zip(&phis[index]) {
+            values.insert(
+                *param,
+                RuntimeValue {
+                    value: value.as_basic_value().into_float_value(),
+                    tag: tag.as_basic_value().into_int_value(),
+                },
+            );
+        }
         for inst in &block.insts {
             emit_inst(state, &mut scratch, func, inst, &slots, &mut values)?;
         }
-        emit_terminator(state, &mut scratch, &block.term, &blocks, &values, &func.name)?;
+        emit_terminator(
+            state,
+            &mut scratch,
+            &block.term,
+            &blocks,
+            &phis,
+            &values,
+            &func.name,
+        )?;
     }
 
     Ok(())
+}
+
+/// Wire one edge's arguments into its target's phis.
+///
+/// The incoming block is read from the builder rather than assumed to be the
+/// one this started in: emitting an instruction can split the block -- `+` on
+/// unknown tags branches to choose between string concatenation and a float add
+/// -- so by the time the terminator is reached, control may be leaving a
+/// different block than it entered.
+fn wire_edge<'ctx>(
+    state: &CompilerState<'ctx>,
+    phis: &[Vec<(PhiValue<'ctx>, PhiValue<'ctx>)>],
+    target: ir::BlockId,
+    args: &[ir::ValueId],
+    values: &HashMap<ir::ValueId, RuntimeValue<'ctx>>,
+    func_name: &str,
+) -> Result<(), String> {
+    let incoming = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| format!("{func_name}: no current block while wiring an edge"))?;
+    for (arg, (value_phi, tag_phi)) in args.iter().zip(&phis[target.0 as usize]) {
+        let runtime = lookup(values, *arg, func_name)?;
+        value_phi.add_incoming(&[(&runtime.value, incoming)]);
+        tag_phi.add_incoming(&[(&runtime.tag, incoming)]);
+    }
+    Ok(())
+}
+
+/// The shared `(value, tag)` pointers backing a module global.
+///
+/// Resolved through the alias map, so `from m import LIMIT` reaches *m*'s
+/// storage rather than a same-named one here. `can_emit` has already checked
+/// the key exists, which is what makes the miss unreachable.
+fn global_slot<'ctx>(
+    state: &CompilerState<'ctx>,
+    scratch: &UnitState<'ctx>,
+    name: &str,
+) -> Result<(PointerValue<'ctx>, PointerValue<'ctx>), String> {
+    let key = state.resolve_symbol(&scratch.module, name);
+    state
+        .module_globals
+        .get(&key)
+        .copied()
+        .ok_or_else(|| format!("no module global '{key}' after can_emit accepted it"))
 }
 
 fn lookup<'ctx>(
@@ -298,6 +406,52 @@ fn emit_inst<'ctx>(
                 .into_int_value();
             values.insert(*dst, RuntimeValue { value, tag });
         }
+        ir::Inst::LoadGlobal { dst, name } => {
+            let (value_ptr, tag_ptr) = global_slot(state, scratch, name)?;
+            let value = state
+                .builder
+                .build_load(state.f64_type, value_ptr, "ir_load_global")
+                .map_err(builder_error)?
+                .into_float_value();
+            let tag = state
+                .builder
+                .build_load(state.i32_type, tag_ptr, "ir_load_global_tag")
+                .map_err(builder_error)?
+                .into_int_value();
+            values.insert(*dst, RuntimeValue { value, tag });
+        }
+        // Consumes the code object and yields the placeholder the emitter's
+        // `MAKE_FUNCTION` pushes. Nothing reads it: pyib has no first-class
+        // functions, and a call resolves the callee by name.
+        ir::Inst::MakeFunction { dst, .. } => {
+            values.insert(
+                *dst,
+                RuntimeValue {
+                    value: state.f64_type.const_float(0.0),
+                    tag: tag_const(state, TAG_NUMBER),
+                },
+            );
+        }
+        ir::Inst::StoreGlobal { name, val } => {
+            let runtime = lookup(values, *val, &func.name)?;
+            // Binding a `def` or a class: `collect_module_globals` gives those
+            // no storage, because a call resolves them by name at its own site.
+            // The emitter writes them into a local alloca nothing reads, so
+            // dropping the store is the same program with one less store.
+            let key = state.resolve_symbol(&scratch.module, name);
+            if !state.module_globals.contains_key(&key) {
+                return Ok(());
+            }
+            let (value_ptr, tag_ptr) = global_slot(state, scratch, name)?;
+            state
+                .builder
+                .build_store(value_ptr, runtime.value)
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(tag_ptr, runtime.tag)
+                .map_err(builder_error)?;
+        }
         ir::Inst::StoreLocal { local, val } => {
             let runtime = lookup(values, *val, &func.name)?;
             let slot = &slots[local.0 as usize];
@@ -310,12 +464,25 @@ fn emit_inst<'ctx>(
                 .build_store(slot.tag, runtime.tag)
                 .map_err(builder_error)?;
         }
-        ir::Inst::Bin { dst, op, lhs, rhs } => {
+        ir::Inst::Bin {
+            dst,
+            op,
+            lhs,
+            rhs,
+            offset,
+        } => {
             let lhs = lookup(values, *lhs, &func.name)?;
             let rhs = lookup(values, *rhs, &func.name)?;
             push_value(state, scratch, lhs)?;
             push_value(state, scratch, rhs)?;
-            emit_binary_op(state, scratch, op.symbol())?;
+            // The *checked* wrapper, not the bare `emit_binary_op`. It adds two
+            // things keyed by the offset -- the 2^53 integer-range trap, and a
+            // division's propagation check -- and calling the inner one silently
+            // dropped both: `2**53 + 1` came back 9007199254740992 with no trap
+            // as soon as module bodies started lowering. Going through the same
+            // entry point the emitter uses is what stops that recurring.
+            let instruction = placeholder_instruction("BINARY_OP", *offset);
+            emit_binary_op_checked(state, scratch, &instruction, op.symbol().to_owned())?;
             let result = pop_value(state, scratch)?;
             values.insert(*dst, result);
         }
@@ -368,7 +535,7 @@ fn emit_inst<'ctx>(
                 .iter()
                 .map(|arg| lookup(values, *arg, &func.name).map(tagged))
                 .collect::<Result<Vec<_>, _>>()?;
-            let instruction = placeholder_instruction("CALL");
+            let instruction = placeholder_instruction("CALL", 0);
             let result = emit_direct_call(state, scratch, &instruction, &qualname, &bound, None)?;
             // A callee that raised has to redirect here exactly as it would
             // from the emitter, or an exception would be swallowed.
@@ -403,7 +570,7 @@ fn emit_inst<'ctx>(
                     // literal raises. The lowerer refuses any unit with an
                     // exception table, so that raise always propagates to the
                     // caller, which is what the emitter does here too.
-                    let instruction = placeholder_instruction("CALL");
+                    let instruction = placeholder_instruction("CALL", 0);
                     let out =
                         emit_numeric_conversion(state, scratch, &instruction, bound[0], want_int)?;
                     RuntimeValue {
@@ -462,6 +629,12 @@ fn emit_const<'ctx>(
             value: state.f64_type.const_float(*number),
             tag: tag_const(state, TAG_NUMBER),
         },
+        // Never read: `MakeFunction` is the only consumer, and it discards it.
+        // The emitter pushes the same placeholder here.
+        ir::Const::CodeObject(_) => RuntimeValue {
+            value: state.f64_type.const_float(0.0),
+            tag: tag_const(state, TAG_NUMBER),
+        },
         ir::Const::Str(text) => {
             // Interned by `collect_string_constants` before any unit compiles,
             // and every string in the IR came from a `LOAD_CONST`, so a miss is
@@ -477,11 +650,13 @@ fn emit_terminator<'ctx>(
     scratch: &mut UnitState<'ctx>,
     term: &ir::Terminator,
     blocks: &[BasicBlock<'ctx>],
+    phis: &[Vec<(PhiValue<'ctx>, PhiValue<'ctx>)>],
     values: &HashMap<ir::ValueId, RuntimeValue<'ctx>>,
     func_name: &str,
 ) -> Result<(), String> {
     match term {
-        ir::Terminator::Jump(target) => {
+        ir::Terminator::Jump { target, args } => {
+            wire_edge(state, phis, *target, args, values, func_name)?;
             state
                 .builder
                 .build_unconditional_branch(blocks[target.0 as usize])
@@ -490,7 +665,9 @@ fn emit_terminator<'ctx>(
         ir::Terminator::Branch {
             cond,
             then_block,
+            then_args,
             else_block,
+            else_args,
         } => {
             let value = lookup(values, *cond, func_name)?;
             // Truthiness rather than a bare compare: `if xs:` on a list is
@@ -498,6 +675,10 @@ fn emit_terminator<'ctx>(
             push_value(state, scratch, value)?;
             let info = pop_value_info(state, scratch)?;
             let truthy = emit_truthy(state, scratch, info)?;
+            // After `emit_truthy`, which may have split the block -- so both
+            // edges are wired from wherever the builder actually is now.
+            wire_edge(state, phis, *then_block, then_args, values, func_name)?;
+            wire_edge(state, phis, *else_block, else_args, values, func_name)?;
             state
                 .builder
                 .build_conditional_branch(

@@ -788,7 +788,7 @@ fn compile_units_inner(
         // -- so the default build is unaffected and the two can be compared by
         // running the suite twice.
         if use_ir_codegen
-            && try_emit_from_ir(&mut state, unit, &ir_function_names, &mut ir_skipped)?
+            && try_emit_from_ir(&mut state, unit, &spec, &ir_function_names, &mut ir_skipped)?
         {
             ir_emitted += 1;
             continue;

@@ -4,7 +4,7 @@
 //! number at the end of a compiled program, so it is written for a person
 //! reading a `.ir` file next to the `.py` it came from -- not as a `Debug`.
 
-use super::types::{Block, Const, Func, Inst, Program, Terminator};
+use super::types::{Block, Const, Func, Inst, Terminator};
 use std::fmt::Write;
 
 fn render_const(value: &Const) -> String {
@@ -18,13 +18,16 @@ fn render_const(value: &Const) -> String {
         // distinction the runtime cannot make and the IR can.
         Const::Float(number) => format!("{number:?}"),
         Const::Str(text) => format!("{text:?}"),
+        Const::CodeObject(name) => format!("<code {name}>"),
     }
 }
 
 fn render_inst(func: &Func, inst: &Inst) -> String {
     match inst {
         Inst::Const { dst, value } => format!("{dst} = const {}", render_const(value)),
-        Inst::Bin { dst, op, lhs, rhs } => {
+        // The offset is deliberately not printed: it is codegen's business, and
+        // every block already carries the offset it starts at.
+        Inst::Bin { dst, op, lhs, rhs, .. } => {
             format!("{dst} = {lhs} {} {rhs}", op.symbol())
         }
         Inst::Un { dst, op, val } => {
@@ -43,6 +46,9 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::StoreLocal { local, val } => {
             format!("store {} = {val}", func.local_name(*local))
         }
+        Inst::LoadGlobal { dst, name } => format!("{dst} = load global {name}"),
+        Inst::MakeFunction { dst, code } => format!("{dst} = makefunction {code}"),
+        Inst::StoreGlobal { name, val } => format!("store global {name} = {val}"),
         Inst::CallStatic { dst, func: callee, args } => {
             format!("{dst} = call {callee}({})", render_args(args))
         }
@@ -59,14 +65,29 @@ fn render_args(args: &[super::types::ValueId]) -> String {
         .join(", ")
 }
 
+/// `bb2` when the edge carries nothing, `bb2(%3, %4)` when it does -- so a
+/// parameterless CFG reads exactly as it did before block parameters existed.
+fn render_edge(target: &super::types::BlockId, args: &[super::types::ValueId]) -> String {
+    if args.is_empty() {
+        return target.to_string();
+    }
+    format!("{target}({})", render_args(args))
+}
+
 fn render_terminator(term: &Terminator) -> String {
     match term {
-        Terminator::Jump(target) => format!("jump {target}"),
+        Terminator::Jump { target, args } => format!("jump {}", render_edge(target, args)),
         Terminator::Branch {
             cond,
             then_block,
+            then_args,
             else_block,
-        } => format!("branch {cond} ? {then_block} : {else_block}"),
+            else_args,
+        } => format!(
+            "branch {cond} ? {} : {}",
+            render_edge(then_block, then_args),
+            render_edge(else_block, else_args)
+        ),
         Terminator::Return(value) => format!("return {value}"),
         Terminator::Unset => "<unset>".to_owned(),
     }
@@ -74,7 +95,12 @@ fn render_terminator(term: &Terminator) -> String {
 
 fn print_block(out: &mut String, func: &Func, index: usize, block: &Block) {
     let offset = func.block_offsets.get(index).copied().unwrap_or(0);
-    let _ = writeln!(out, "  bb{index}:  ; offset {offset}");
+    let params = if block.params.is_empty() {
+        String::new()
+    } else {
+        format!("({})", render_args(&block.params))
+    };
+    let _ = writeln!(out, "  bb{index}{params}:  ; offset {offset}");
     for inst in &block.insts {
         let _ = writeln!(out, "    {}", render_inst(func, inst));
     }
@@ -94,13 +120,4 @@ pub fn print_func(func: &Func) -> String {
     }
     let _ = writeln!(out, "}}");
     out
-}
-
-pub fn print_program(program: &Program) -> String {
-    program
-        .funcs
-        .iter()
-        .map(print_func)
-        .collect::<Vec<_>>()
-        .join("\n")
 }

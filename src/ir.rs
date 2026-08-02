@@ -34,5 +34,5 @@ mod tests;
 // reachable through the modules above, which are public.
 pub use lower::lower_unit;
 pub use print::print_func;
-pub use types::{Builtin, Const, Func, Inst, Terminator, UnOp, ValueId};
+pub use types::{BlockId, Builtin, Const, Func, Inst, Terminator, UnOp, ValueId};
 pub use verify::verify_func;

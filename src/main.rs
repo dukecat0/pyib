@@ -93,6 +93,17 @@ fn write_ir_report(units: &[compiler::CodeUnit], path: &Path) -> io::Result<()> 
             Ok(func) => match ir::verify_func(&func) {
                 Ok(()) => {
                     lowered += 1;
+                    // A unit that lowers but whose blocker scan says otherwise
+                    // means `blockers` has drifted from the lowerer. It is a
+                    // planning aid, so this reports rather than fails.
+                    let stale = ir::lower::blockers(unit, &names);
+                    if !stale.is_empty() {
+                        text.push_str(&format!(
+                            "; {} LOWERED DESPITE BLOCKERS: {}\n",
+                            unit.name,
+                            stale.into_iter().collect::<Vec<_>>().join(" ")
+                        ));
+                    }
                     text.push_str(&ir::print_func(&func));
                     text.push('\n');
                 }
@@ -103,7 +114,18 @@ fn write_ir_report(units: &[compiler::CodeUnit], path: &Path) -> io::Result<()> 
                 }
             },
             Err(error) => {
-                text.push_str(&format!("; {} not lowered: {}\n\n", unit.name, error.message));
+                // Both the first refusal and the full blocker set: the first is
+                // what a reader wants, the set is what planning wants, and they
+                // answer different questions.
+                let blockers: Vec<String> =
+                    ir::lower::blockers(unit, &names).into_iter().collect();
+                text.push_str(&format!(
+                    "; {} not lowered: {}\n; {} blockers: {}\n\n",
+                    unit.name,
+                    error.message,
+                    unit.name,
+                    blockers.join(" ")
+                ));
             }
         }
     }

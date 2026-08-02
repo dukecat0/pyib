@@ -18,7 +18,9 @@ use crate::python_bridge::PyInstruction;
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use super::types::{BinOp, Builtin, CmpOp, Const, Func, Inst, Terminator, UnOp, ValueId};
+use super::types::{
+    BinOp, BlockId, Builtin, CmpOp, Const, Func, Inst, Terminator, UnOp, ValueId,
+};
 
 /// Why a unit did not lower. Always names the construct, so the message is
 /// usable as a diagnostic rather than only as a fallback signal.
@@ -85,6 +87,20 @@ fn name_of(instruction: &PyInstruction) -> Option<String> {
     instruction.argval.as_str().map(str::to_owned)
 }
 
+/// Whether this opcode reaches a module-level binding rather than a local.
+///
+/// The same rule `collect_unit_global_names` applies, and deliberately the same
+/// shape: CPython has already decided, so the opcode is exact. `*_GLOBAL` always
+/// is one; `*_NAME` is one only in a module body, where there are no locals to
+/// confuse it with. A `LOAD_NAME` anywhere else is a scope this does not model.
+fn binds_a_global(unit: &CodeUnit, opname: &str) -> bool {
+    match opname {
+        "LOAD_GLOBAL" | "STORE_GLOBAL" => true,
+        "LOAD_NAME" | "STORE_NAME" => unit.is_module_body,
+        _ => false,
+    }
+}
+
 /// A pending callee, mirroring the emitter's `call_targets`.
 ///
 /// `PUSH_NULL` marks that a call is coming before the callable is known, and in
@@ -104,6 +120,10 @@ struct Lowering<'a> {
     /// Values live on the operand stack within the current block.
     stack: Vec<ValueId>,
     callees: Vec<Callee>,
+    /// Each block's parameter list, fixed by whichever edge reached it first.
+    /// `None` until then; the entry starts as an empty list because a function
+    /// begins with nothing on the stack.
+    entry_params: Vec<Option<Vec<ValueId>>>,
 }
 
 impl<'a> Lowering<'a> {
@@ -124,6 +144,71 @@ impl<'a> Lowering<'a> {
             .pop()
             .ok_or_else(|| self.refuse(Some(instruction), "operand stack underflowed"))
     }
+
+    /// Record an edge into `target` carrying `args`, fixing the target's
+    /// parameter list if this is the first edge to reach it.
+    ///
+    /// Blocks are lowered in reverse postorder, so a target is only reached
+    /// here before it is lowered, or through a back edge after it already has
+    /// its parameters. Either way the arity has to agree: CPython leaves the
+    /// same stack depth on every path to a given offset, so a disagreement
+    /// means this lowerer has miscounted rather than that the program is odd.
+    fn edge(
+        &mut self,
+        target: BlockId,
+        args: &[ValueId],
+        instruction: Option<&PyInstruction>,
+    ) -> Result<(), LowerError> {
+        match &self.entry_params[target.0 as usize] {
+            Some(existing) if existing.len() != args.len() => Err(self.refuse(
+                instruction,
+                format!(
+                    "bb{} is entered with {} value(s) on one path and {} on another",
+                    target.0,
+                    existing.len(),
+                    args.len()
+                ),
+            )),
+            Some(_) => Ok(()),
+            None => {
+                let params: Vec<ValueId> = (0..args.len()).map(|_| self.func.new_value()).collect();
+                self.entry_params[target.0 as usize] = Some(params);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Blocks in reverse postorder from the entry.
+///
+/// The order is what makes single-pass lowering work: every block except a loop
+/// header is reached after a predecessor has fixed its parameter list, and a
+/// loop header is reached by its forward edge before its back edge. Iterative
+/// rather than recursive, because a long `elif` chain is a deep CFG and this
+/// runs on untrusted input.
+fn reverse_postorder(successors: &[Vec<BlockId>]) -> Vec<BlockId> {
+    let mut visited = vec![false; successors.len()];
+    let mut postorder = Vec::new();
+    if successors.is_empty() {
+        return postorder;
+    }
+    visited[0] = true;
+    let mut stack = vec![(BlockId(0), 0usize)];
+    while let Some((block, next_index)) = stack.pop() {
+        let index = block.0 as usize;
+        if next_index < successors[index].len() {
+            stack.push((block, next_index + 1));
+            let successor = successors[index][next_index];
+            if !visited[successor.0 as usize] {
+                visited[successor.0 as usize] = true;
+                stack.push((successor, 0));
+            }
+        } else {
+            postorder.push(block);
+        }
+    }
+    postorder.reverse();
+    postorder
 }
 
 /// Block leaders: the entry, every jump target, and whatever follows a
@@ -149,6 +234,116 @@ fn leaders(instructions: &[PyInstruction]) -> BTreeSet<usize> {
         }
     }
     out
+}
+
+/// Opcodes `lower_inst` and the terminator handling between them accept.
+///
+/// Kept beside them rather than derived from them, which is a real duplication:
+/// `blockers` below is only a planning aid, and the check that it has not
+/// drifted is empirical -- a unit with no blockers must lower, which the
+/// `PYIB_EMIT_IR` report flags when it does not.
+fn is_supported_opcode(opname: &str) -> bool {
+    if is_ignorable(opname)
+        || is_conditional_jump(opname)
+        || is_unconditional_jump(opname)
+        || is_return(opname)
+    {
+        return true;
+    }
+    matches!(
+        opname,
+        "LOAD_CONST"
+            | "LOAD_SMALL_INT"
+            | "PUSH_NULL"
+            | "LOAD_FAST"
+            | "LOAD_NAME"
+            | "LOAD_GLOBAL"
+            | "STORE_FAST"
+            | "STORE_NAME"
+            | "STORE_GLOBAL"
+            | "BINARY_OP"
+            | "BINARY_ADD"
+            | "BINARY_SUBTRACT"
+            | "BINARY_MULTIPLY"
+            | "BINARY_FLOOR_DIVIDE"
+            | "BINARY_MODULO"
+            | "COMPARE_OP"
+            | "UNARY_NEGATIVE"
+            | "UNARY_NOT"
+            | "POP_TOP"
+            | "CALL"
+            | "CALL_FUNCTION"
+            | "CALL_METHOD"
+            | "MAKE_FUNCTION"
+    )
+}
+
+/// *Every* reason this unit would not lower, rather than the first.
+///
+/// `lower_unit` stops at the first problem, which is right for compiling and
+/// misleading for planning. A `for` loop refuses at `GET_ITER` and never
+/// reaches the question of what is live across its back edge, so a histogram of
+/// first refusals makes blockers look independent when they are stacked behind
+/// each other -- and adding block parameters moved the coverage number by zero
+/// for exactly that reason.
+///
+/// This scans rather than lowers, so it sees all of them at once and "how many
+/// units would lower if I supported set X" becomes answerable.
+pub fn blockers(unit: &CodeUnit, functions: &HashSet<String>) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    if unit.is_generator {
+        found.insert("generator".to_owned());
+    }
+    if !unit.exception_table.is_empty() {
+        found.insert("exceptions".to_owned());
+    }
+    if unit.vararg_name.is_some() {
+        found.insert("varargs".to_owned());
+    }
+
+    for instruction in &unit.instructions {
+        let opname = instruction.opname.as_str();
+        if !is_supported_opcode(opname) {
+            found.insert(format!("opcode:{opname}"));
+            continue;
+        }
+        match opname {
+            "LOAD_CONST" | "RETURN_CONST" => {
+                if matches!(&instruction.argval, JsonValue::Array(_)) {
+                    found.insert("const:tuple".to_owned());
+                }
+            }
+            // A name that is not a call target and not a local reaches a
+            // module binding, which lowers only where the opcode says it is one
+            // -- `LOAD_NAME` outside a module body is a scope this cannot model.
+            "LOAD_NAME" | "LOAD_GLOBAL" => {
+                if let Some(name) = name_of(instruction) {
+                    let callable =
+                        functions.contains(&name) || Builtin::from_name(&name).is_some();
+                    if !callable && !binds_a_global(unit, opname) {
+                        found.insert("scope".to_owned());
+                    }
+                }
+            }
+            "STORE_NAME" | "STORE_GLOBAL" => {
+                if !binds_a_global(unit, opname) {
+                    found.insert("scope".to_owned());
+                }
+            }
+            "BINARY_OP" => {
+                if BinOp::from_symbol(&instruction.argrepr).is_none() {
+                    found.insert(format!("binop:{}", instruction.argrepr.trim()));
+                }
+            }
+            "COMPARE_OP" => {
+                if CmpOp::from_symbol(&instruction.argrepr).is_none() {
+                    found.insert(format!("cmpop:{}", instruction.argrepr.trim()));
+                }
+            }
+            _ => {}
+        }
+    }
+    found
 }
 
 pub fn lower_unit(unit: &CodeUnit, functions: &HashSet<String>) -> Result<Func, LowerError> {
@@ -186,43 +381,93 @@ pub fn lower_unit(unit: &CodeUnit, functions: &HashSet<String>) -> Result<Func, 
     }
     func.param_count = unit.arg_count;
 
-    // One IR block per bytecode block, created up front so a jump can name a
-    // block that has not been lowered yet.
+    // Split into runs, each starting at a leader.
     let heads = leaders(&instructions);
-    let mut offset_to_block = HashMap::new();
-    for offset in &heads {
-        let id = func.new_block(*offset);
-        offset_to_block.insert(*offset, id);
+    let mut runs: Vec<Vec<PyInstruction>> = Vec::new();
+    for instruction in &instructions {
+        if runs.is_empty() || (heads.contains(&instruction.offset) && !runs.is_empty()) {
+            runs.push(Vec::new());
+        }
+        runs.last_mut().expect("a run exists").push(instruction.clone());
     }
 
+    // One IR block per run, created in run order so a block's index *is* its
+    // run's index. Everything below relies on that correspondence.
+    let mut offset_to_block = HashMap::new();
+    for run in &runs {
+        let id = func.new_block(run[0].offset);
+        offset_to_block.insert(run[0].offset, id);
+    }
+
+    // Successors per run, read off the terminator alone. Known before any
+    // lowering, which is what lets the blocks be ordered so that a block is
+    // reached only after some predecessor has fixed its parameter list.
+    let successors: Vec<Vec<BlockId>> = runs
+        .iter()
+        .enumerate()
+        .map(|(index, run)| {
+            let last = run.last().expect("a run is never empty");
+            let opname = last.opname.as_str();
+            let fallthrough = runs
+                .get(index + 1)
+                .and_then(|next| offset_to_block.get(&next[0].offset).copied());
+            let jump = jump_target(last).and_then(|offset| offset_to_block.get(&offset).copied());
+            if is_return(opname) {
+                Vec::new()
+            } else if is_unconditional_jump(opname) {
+                jump.into_iter().collect()
+            } else if is_conditional_jump(opname) {
+                jump.into_iter().chain(fallthrough).collect()
+            } else {
+                fallthrough.into_iter().collect()
+            }
+        })
+        .collect();
+
+    let mut entry_params = vec![None; runs.len()];
+    entry_params[0] = Some(Vec::new());
     let mut lowering = Lowering {
         unit,
         functions,
         func,
         stack: Vec::new(),
         callees: Vec::new(),
+        entry_params,
     };
 
-    // Split into runs, each starting at a leader.
-    let mut runs: Vec<Vec<PyInstruction>> = Vec::new();
-    for instruction in &instructions {
-        if heads.contains(&instruction.offset) && !runs.is_empty() {
-            runs.push(Vec::new());
-        } else if runs.is_empty() {
-            runs.push(Vec::new());
+    // Reachable blocks in reverse postorder, then anything unreachable. Dead
+    // code after a `return` still has to come out with a terminator, or the
+    // verifier rejects the function for a block nothing can run.
+    let order = reverse_postorder(&successors);
+    let mut visit = order.clone();
+    for index in 0..runs.len() {
+        if !order.contains(&BlockId(index as u32)) {
+            visit.push(BlockId(index as u32));
         }
-        runs.last_mut().expect("a run exists").push(instruction.clone());
     }
 
-    for (index, run) in runs.iter().enumerate() {
-        let block = *offset_to_block
-            .get(&run[0].offset)
-            .expect("every run starts at a leader");
-        // Each block starts with an empty stack. That is the subset's rule, and
-        // the terminator below is where it is checked rather than assumed.
-        lowering.stack.clear();
+    for block in visit {
+        let index = block.0 as usize;
+        // Seed the operand stack with the block's parameters. This is where the
+        // bytecode's stack-across-an-edge becomes SSA: whatever a predecessor
+        // left live arrives as a value the block already owns.
+        let params = match &lowering.entry_params[index] {
+            Some(existing) => existing.clone(),
+            None => {
+                lowering.entry_params[index] = Some(Vec::new());
+                Vec::new()
+            }
+        };
+        lowering.func.block_mut(block).params = params.clone();
+        lowering.stack = params;
         lowering.callees.clear();
-        lower_block(&mut lowering, run, block, &offset_to_block, runs.get(index + 1))?;
+        lower_block(
+            &mut lowering,
+            &runs[index],
+            block,
+            &offset_to_block,
+            runs.get(index + 1),
+        )?;
     }
 
     Ok(lowering.func)
@@ -250,20 +495,17 @@ fn lower_block(
         lower_inst(lowering, instruction, block)?;
     }
 
-    // Fell off the end of the run: control continues into the next block.
+    // Fell off the end of the run: control continues into the next block, and
+    // whatever is still on the stack goes with it as edge arguments.
     let Some(next) = next_run else {
         return Err(lowering.refuse(run.last(), "the last block does not end in a terminator"));
     };
-    if !lowering.stack.is_empty() {
-        return Err(lowering.refuse(
-            run.last(),
-            "values are live across a block boundary, which needs block parameters",
-        ));
-    }
     let target = *offset_to_block
         .get(&next[0].offset)
         .expect("every run starts at a leader");
-    lowering.func.block_mut(block).term = Terminator::Jump(target);
+    let args = lowering.stack.clone();
+    lowering.edge(target, &args, run.last())?;
+    lowering.func.block_mut(block).term = Terminator::Jump { target, args };
     Ok(())
 }
 
@@ -295,24 +537,17 @@ fn lower_terminator(
     };
 
     if is_unconditional_jump(opname) {
-        if !lowering.stack.is_empty() {
-            return Err(lowering.refuse(
-                Some(instruction),
-                "values are live across a jump, which needs block parameters",
-            ));
-        }
-        lowering.func.block_mut(block).term = Terminator::Jump(target);
+        let args = lowering.stack.clone();
+        lowering.edge(target, &args, Some(instruction))?;
+        lowering.func.block_mut(block).term = Terminator::Jump { target, args };
         return Ok(());
     }
 
-    // Conditional: the condition is consumed here, and nothing may be left.
+    // Conditional: the condition is consumed here, and what remains goes down
+    // *both* edges -- `POP_JUMP_IF_*` pops only the condition, so the two paths
+    // continue with the same stack.
     let cond = lowering.pop(instruction)?;
-    if !lowering.stack.is_empty() {
-        return Err(lowering.refuse(
-            Some(instruction),
-            "values are live across a branch, which needs block parameters",
-        ));
-    }
+    let args = lowering.stack.clone();
     let Some(next) = next_run else {
         return Err(lowering.refuse(Some(instruction), "a conditional jump ends the unit"));
     };
@@ -320,21 +555,23 @@ fn lower_terminator(
         .get(&next[0].offset)
         .expect("every run starts at a leader");
 
+    lowering.edge(target, &args, Some(instruction))?;
+    lowering.edge(fallthrough, &args, Some(instruction))?;
+
     // `IF_TRUE` jumps when true, `IF_FALSE` when false; the IR has one shape, so
     // the two arms swap rather than the condition being negated.
     let jumps_when_true = opname.contains("IF_TRUE");
-    lowering.func.block_mut(block).term = if jumps_when_true {
-        Terminator::Branch {
-            cond,
-            then_block: target,
-            else_block: fallthrough,
-        }
+    let (then_block, else_block) = if jumps_when_true {
+        (target, fallthrough)
     } else {
-        Terminator::Branch {
-            cond,
-            then_block: fallthrough,
-            else_block: target,
-        }
+        (fallthrough, target)
+    };
+    lowering.func.block_mut(block).term = Terminator::Branch {
+        cond,
+        then_block,
+        then_args: args.clone(),
+        else_block,
+        else_args: args,
     };
     Ok(())
 }
@@ -350,9 +587,16 @@ fn const_from(instruction: &PyInstruction) -> Option<Const> {
                 number.as_i64().map(Const::Int)
             }
         }
-        JsonValue::String(text) if !text.starts_with("<code object ") => {
-            Some(Const::Str(text.clone()))
+        // Just the function's name, not the whole repr. `dis` renders a code
+        // object as `<code object f at 0x7f..., file "...", line 1>`, and the
+        // address changes between runs -- keeping it would make the printed IR
+        // differ every time, which is exactly what a golden file cannot have.
+        JsonValue::String(text) if text.starts_with("<code object ") => {
+            let rest = &text["<code object ".len()..];
+            let name = rest.split(" at ").next().unwrap_or(rest);
+            Some(Const::CodeObject(name.to_owned()))
         }
+        JsonValue::String(text) => Some(Const::Str(text.clone())),
         _ => None,
     }
 }
@@ -427,16 +671,25 @@ fn lower_inst(
                 lowering.callees.push(callee);
                 return Ok(());
             }
-            // `LOAD_FAST` is the only load that certainly names a local.
-            // `LOAD_NAME` / `LOAD_GLOBAL` reaching here is a module global or a
-            // builtin outside the modelled set, and treating either as a local
+            // `LOAD_FAST` is the only load that certainly names a local; the
+            // others reach a module-level binding, and treating one as a local
             // would read a fresh empty slot instead -- silently, and with a
-            // plausible zero. The IR has no global yet, so this refuses.
+            // plausible zero.
             if instruction.opname != "LOAD_FAST" {
-                return Err(lowering.refuse(
-                    Some(instruction),
-                    format!("'{name}' is a module global or an unmodelled builtin"),
-                ));
+                if !binds_a_global(lowering.unit, &instruction.opname) {
+                    return Err(lowering.refuse(
+                        Some(instruction),
+                        format!("'{name}' is neither a local nor a module global"),
+                    ));
+                }
+                let dst = lowering.func.new_value();
+                lowering
+                    .func
+                    .block_mut(block)
+                    .insts
+                    .push(Inst::LoadGlobal { dst, name });
+                lowering.push(dst);
+                return Ok(());
             }
             let local = lowering.func.local(&name);
             let dst = lowering.func.new_value();
@@ -455,10 +708,19 @@ fn lower_inst(
             // a global that other units read, and writing it to a local slot
             // would lose the binding rather than fail.
             if instruction.opname != "STORE_FAST" {
-                return Err(lowering.refuse(
-                    Some(instruction),
-                    format!("'{name}' is a module global, which the IR has no form for yet"),
-                ));
+                if !binds_a_global(lowering.unit, &instruction.opname) {
+                    return Err(lowering.refuse(
+                        Some(instruction),
+                        format!("'{name}' is neither a local nor a module global"),
+                    ));
+                }
+                let val = lowering.pop(instruction)?;
+                lowering
+                    .func
+                    .block_mut(block)
+                    .insts
+                    .push(Inst::StoreGlobal { name, val });
+                return Ok(());
             }
             let val = lowering.pop(instruction)?;
             let local = lowering.func.local(&name);
@@ -487,11 +749,13 @@ fn lower_inst(
             let rhs = lowering.pop(instruction)?;
             let lhs = lowering.pop(instruction)?;
             let dst = lowering.func.new_value();
-            lowering
-                .func
-                .block_mut(block)
-                .insts
-                .push(Inst::Bin { dst, op, lhs, rhs });
+            lowering.func.block_mut(block).insts.push(Inst::Bin {
+                dst,
+                op,
+                lhs,
+                rhs,
+                offset: instruction.offset,
+            });
             lowering.push(dst);
         }
         "COMPARE_OP" => {
@@ -531,6 +795,38 @@ fn lower_inst(
         }
         "POP_TOP" => {
             lowering.pop(instruction)?;
+        }
+        // A `def`. The oparg is a flag set, each bit meaning one more operand
+        // was pushed *below* the code object; the two refused here are the two
+        // the emitter refuses, so a program that compiles one way compiles the
+        // other.
+        "MAKE_FUNCTION" => {
+            let flags = instruction.arg.unwrap_or(0);
+            if flags & 0x02 != 0 {
+                return Err(lowering.refuse(
+                    Some(instruction),
+                    "keyword-only default arguments are not supported",
+                ));
+            }
+            if flags & 0x08 != 0 {
+                return Err(lowering.refuse(Some(instruction), "closures are not supported"));
+            }
+            let code = lowering.pop(instruction)?;
+            // 0x01 defaults, 0x04 annotations. `collect_function_defaults` reads
+            // the defaults separately; annotations are erased. Both just need
+            // taking off the stack.
+            for mask in [0x01, 0x04] {
+                if flags & mask != 0 {
+                    lowering.pop(instruction)?;
+                }
+            }
+            let dst = lowering.func.new_value();
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::MakeFunction { dst, code });
+            lowering.push(dst);
         }
         "CALL" | "CALL_FUNCTION" | "CALL_METHOD" => {
             let argc = instruction

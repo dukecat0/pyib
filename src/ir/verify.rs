@@ -83,6 +83,16 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
     // renumbered) and is cheap enough to run between every pass.
     let mut defined: HashSet<ValueId> = HashSet::new();
     for block in &func.blocks {
+        // A block parameter is a definition, exactly like an instruction's
+        // result -- it is where an incoming edge's argument lands.
+        for param in &block.params {
+            if !defined.insert(*param) {
+                return Err(error(
+                    func,
+                    format!("{param} is a parameter of more than one block"),
+                ));
+            }
+        }
         for inst in &block.insts {
             if let Some(dst) = inst.defined_value() {
                 if !defined.insert(dst) {
@@ -90,6 +100,12 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
                 }
             }
         }
+    }
+
+    // The entry takes its arguments from the function, not from an edge, so a
+    // parameter there would have nothing to bind it.
+    if !func.blocks[0].params.is_empty() {
+        return Err(error(func, "the entry block cannot take parameters"));
     }
 
     for (index, block) in func.blocks.iter().enumerate() {
@@ -139,11 +155,25 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
                 ));
             }
         }
-        for successor in block.term.successors() {
+        for (successor, args) in block.term.edges() {
             if successor.0 >= block_count {
                 return Err(error(
                     func,
                     format!("{where_} branches to bb{} of {block_count}", successor.0),
+                ));
+            }
+            // The rule codegen rests on: an edge supplies exactly the values its
+            // target declares. Without it a phi would be missing an incoming,
+            // which LLVM reports far from the pass that caused it.
+            let expected = func.blocks[successor.0 as usize].params.len();
+            if args.len() != expected {
+                return Err(error(
+                    func,
+                    format!(
+                        "{where_} passes {} argument(s) to bb{}, which takes {expected}",
+                        args.len(),
+                        successor.0
+                    ),
                 ));
             }
         }
@@ -162,12 +192,5 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
         }
     }
 
-    Ok(())
-}
-
-pub fn verify_program(program: &super::types::Program) -> Result<(), VerifyError> {
-    for func in &program.funcs {
-        verify_func(func)?;
-    }
     Ok(())
 }

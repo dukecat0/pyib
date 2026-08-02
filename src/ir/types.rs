@@ -43,6 +43,13 @@ pub enum Const {
     Int(i64),
     Float(f64),
     Str(String),
+    /// A nested `def`'s code object.
+    ///
+    /// Never a value at runtime: pyib compiles the nested unit separately and
+    /// resolves calls to it by name, so this only stands on the stack until
+    /// `MakeFunction` consumes it. Modelled as its own variant rather than as
+    /// the placeholder number it lowers to, so the IR does not claim it is one.
+    CodeObject(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -138,6 +145,16 @@ pub enum Inst {
         op: BinOp,
         lhs: ValueId,
         rhs: ValueId,
+        /// The bytecode offset this came from.
+        ///
+        /// Carried because two checks the emitter applies are keyed by it: the
+        /// 2^53 integer-range trap consults the specializer's `integer_ops`,
+        /// which is a set of offsets, and a division's exception propagation
+        /// wants it for its diagnostic. Stage 2 should replace the lookup with a
+        /// fact on the value itself; until there is a tag lattice over the IR,
+        /// the offset is what ties an instruction back to what was inferred
+        /// about it.
+        offset: usize,
     },
     Un {
         dst: ValueId,
@@ -163,6 +180,26 @@ pub enum Inst {
     StoreLocal {
         local: LocalId,
         val: ValueId,
+    },
+    /// Read a module-level binding. Held by name rather than by index because
+    /// the storage is shared between units -- a function reads the global its
+    /// module body wrote -- so there is no per-function table to index into.
+    /// Codegen resolves the name through the alias map, which is what makes
+    /// `from m import LIMIT` bind to *m*'s global rather than to one of ours.
+    LoadGlobal {
+        dst: ValueId,
+        name: String,
+    },
+    StoreGlobal {
+        name: String,
+        val: ValueId,
+    },
+    /// Bind a nested `def`. Consumes its code object and yields the placeholder
+    /// that stands in for the function value -- pyib has no first-class
+    /// functions, so nothing ever reads it.
+    MakeFunction {
+        dst: ValueId,
+        code: ValueId,
     },
     /// A call to another compiled unit, resolved before the IR exists.
     CallStatic {
@@ -224,18 +261,23 @@ impl Inst {
             | Inst::Un { dst, .. }
             | Inst::Cmp { dst, .. }
             | Inst::LoadLocal { dst, .. }
+            | Inst::LoadGlobal { dst, .. }
+            | Inst::MakeFunction { dst, .. }
             | Inst::CallStatic { dst, .. }
             | Inst::CallBuiltin { dst, .. } => Some(*dst),
-            Inst::StoreLocal { .. } => None,
+            Inst::StoreLocal { .. } | Inst::StoreGlobal { .. } => None,
         }
     }
 
     /// Every value this instruction reads, in operand order.
     pub fn used_values(&self) -> Vec<ValueId> {
         match self {
-            Inst::Const { .. } | Inst::LoadLocal { .. } => Vec::new(),
+            Inst::Const { .. } | Inst::LoadLocal { .. } | Inst::LoadGlobal { .. } => Vec::new(),
             Inst::Bin { lhs, rhs, .. } | Inst::Cmp { lhs, rhs, .. } => vec![*lhs, *rhs],
-            Inst::Un { val, .. } | Inst::StoreLocal { val, .. } => vec![*val],
+            Inst::Un { val, .. }
+            | Inst::StoreLocal { val, .. }
+            | Inst::StoreGlobal { val, .. } => vec![*val],
+            Inst::MakeFunction { code, .. } => vec![*code],
             Inst::CallStatic { args, .. } | Inst::CallBuiltin { args, .. } => args.clone(),
         }
     }
@@ -243,13 +285,24 @@ impl Inst {
 
 /// Where a block hands control on. Every block has exactly one, which is what
 /// makes the CFG explicit rather than implied by fallthrough.
+///
+/// Each edge carries its own arguments, which is what lets the two arms of a
+/// branch hand different values to their targets. `FOR_ITER` is the reason that
+/// generality is not overkill: on exhaustion it jumps with the iterator still on
+/// the stack, and on a value it falls through with the iterator *and* the value,
+/// so its two edges genuinely differ in arity.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Terminator {
-    Jump(BlockId),
+    Jump {
+        target: BlockId,
+        args: Vec<ValueId>,
+    },
     Branch {
         cond: ValueId,
         then_block: BlockId,
+        then_args: Vec<ValueId>,
         else_block: BlockId,
+        else_args: Vec<ValueId>,
     },
     Return(ValueId),
     /// Only while a block is under construction. The verifier rejects it, so it
@@ -258,29 +311,52 @@ pub enum Terminator {
 }
 
 impl Terminator {
-    pub fn successors(&self) -> Vec<BlockId> {
+    /// Each outgoing edge as `(target, arguments)`. The verifier and codegen
+    /// both want the pair rather than the target alone, and deriving it here
+    /// keeps them from disagreeing about edge order.
+    pub fn edges(&self) -> Vec<(BlockId, &[ValueId])> {
         match self {
-            Terminator::Jump(target) => vec![*target],
+            Terminator::Jump { target, args } => vec![(*target, args.as_slice())],
             Terminator::Branch {
                 then_block,
+                then_args,
                 else_block,
+                else_args,
                 ..
-            } => vec![*then_block, *else_block],
+            } => vec![
+                (*then_block, then_args.as_slice()),
+                (*else_block, else_args.as_slice()),
+            ],
             Terminator::Return(_) | Terminator::Unset => Vec::new(),
         }
     }
 
+    pub fn successors(&self) -> Vec<BlockId> {
+        self.edges().into_iter().map(|(target, _)| target).collect()
+    }
+
     pub fn used_values(&self) -> Vec<ValueId> {
-        match self {
+        let mut used = match self {
             Terminator::Branch { cond, .. } => vec![*cond],
             Terminator::Return(value) => vec![*value],
-            Terminator::Jump(_) | Terminator::Unset => Vec::new(),
+            Terminator::Jump { .. } | Terminator::Unset => Vec::new(),
+        };
+        for (_, args) in self.edges() {
+            used.extend_from_slice(args);
         }
+        used
     }
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Block {
+    /// What this block receives from every predecessor, positionally.
+    ///
+    /// These are phi nodes written the other way up: instead of the block
+    /// listing where each value came from, each edge says what it brings. The
+    /// operand stack that was live across a bytecode edge becomes exactly this,
+    /// which is how the IR has a CFG without also having a stack.
+    pub params: Vec<ValueId>,
     pub insts: Vec<Inst>,
     pub term: Terminator,
 }
@@ -288,6 +364,7 @@ pub struct Block {
 impl Block {
     pub fn new() -> Self {
         Self {
+            params: Vec::new(),
             insts: Vec::new(),
             term: Terminator::Unset,
         }
@@ -349,6 +426,8 @@ impl Func {
         id
     }
 
+    /// `allow(dead_code)`: see `predecessors`.
+    #[allow(dead_code)]
     pub fn block(&self, id: BlockId) -> &Block {
         &self.blocks[id.0 as usize]
     }
@@ -372,6 +451,10 @@ impl Func {
 
     /// Predecessors per block, by index. Built on demand rather than stored,
     /// because every edit would have to keep a stored copy honest.
+    ///
+    /// `allow(dead_code)`: used by the tests, and by the passes Stage 2 adds.
+    /// Rust counts a test-only use as dead in the binary.
+    #[allow(dead_code)]
     pub fn predecessors(&self) -> BTreeMap<BlockId, Vec<BlockId>> {
         let mut out: BTreeMap<BlockId, Vec<BlockId>> = BTreeMap::new();
         for (index, block) in self.blocks.iter().enumerate() {
@@ -383,8 +466,7 @@ impl Func {
     }
 }
 
-/// Everything lowered from one script.
-#[derive(Clone, PartialEq, Debug, Default)]
-pub struct Program {
-    pub funcs: Vec<Func>,
-}
+// There is no `Program` type yet. DESIGN.md's sketch has one, but units are
+// lowered and emitted one at a time -- the compile loop drives that, not the IR
+// -- so a program-level wrapper would be a struct with no reader. It costs ten
+// lines to add when something actually lowers a whole script.
