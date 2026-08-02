@@ -1274,6 +1274,36 @@ receiver routed by tag — and containers are what finally make `Tag::List`
 *provable*, since `BuildSeq` is its first producer. The lattice could rule a
 receiver out before; now it can confirm one.
 
+### The long tail, and why the big items are not next
+
+`LOAD_BUILD_CLASS`, `is` / `is not`, `in` / `not in`. Small, cheap, and picked
+over the two obvious candidates for a reason worth recording.
+
+**Exceptions are mentioned by 63 blocked units and generators by 40 — and both
+unlock exactly zero on their own.** Not one unit is blocked *only* by them. They
+are the two largest entries in the mention column and the two emptiest in the
+solo column, so either one done alone would move the number not at all. What was
+actually left was a tail of nine items worth one to four units each, adding to
+about twenty.
+
+That is the same reading error as before, one column over: the mention column
+answers "how many units would still be blocked", the solo column answers "how
+many would be freed". Only the second is a return on the work.
+
+`is` and `in` are not orderings, so they keep their own emitters
+(`emit_is_op`, `emit_contains_op`); the oparg carries the negation, which is how
+`is not` and `not in` reach the same two. `LOAD_BUILD_CLASS` goes through the
+callee stack rather than the value stack, so the `PUSH_NULL` before every class
+definition is not left stranded beneath it — the matching `CALL` removes one
+entry, and the class itself was resolved at compile time, so all that is left is
+a placeholder for the `STORE_NAME` that follows.
+
+| | before | after |
+|---|---|---|
+| units lowered | 226 | **235** |
+| emitted from the IR | 197 | **200** |
+| programs fully on the IR path | 33 | **36 of 84** |
+
 ### Subscripts, and a helper that already knew how
 
 `xs[0]`, `d[k]`, `s[i]` and `xs[0] = v`, plus `BUILD_CONST_KEY_MAP` for a dict
