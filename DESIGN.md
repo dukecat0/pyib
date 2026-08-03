@@ -172,6 +172,29 @@ lines today is that it dispatches on name, arity, tag, and the stdlib registry
 Every pass runs behind a verifier and an IR printer. The printer is what makes
 golden tests possible.
 
+**`Program` exists now, in its first form.** `src/ir/program.rs` holds units by
+name rather than in an `IndexVec<FuncId>`, and it earned its place before the
+denser shape did: the tag passes are interprocedural, so a parameter's tag is a
+fact about the call graph and nothing can be tagged until the whole script is
+lowered. `Program::lower` is that sequence — lower, verify, join the globals,
+mark the hidden callees, join the parameters, then keep each unit's tags — and
+`tags()` is a lookup rather than a computation.
+
+The lesson is worth recording, because it is the argument for the type rather
+than the type's shape. The sequence was written out longhand at both consumers,
+and the two had drifted four ways without anything noticing: `PYIB_EMIT_IR`
+seeded globals but not parameters, skipped `hidden_callees`, did not filter
+class bodies, and ran over the *unpruned* units. So the report — the thing this
+section calls what makes the lattice checkable against a real program — was
+describing a different program from the one being compiled, and printed `Top`
+for exactly the parameters codegen had proved. Name resolution came off
+`CompilerState` into `ir::Symbols` to make it possible, which is a prerequisite
+for `pyib-ir` not depending on the emitter anyway.
+
+`blockers`' drift check came with it: "lowered despite blockers" is a fact the
+`Program` holds, not a comment printed into a file, so a `#[test]` can assert
+it.
+
 ## Tags: one lattice, not fifty rescans
 
 ```

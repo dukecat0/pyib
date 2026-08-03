@@ -1788,40 +1788,10 @@ pub(crate) fn split_blocks(
     blocks
 }
 
-pub(crate) fn extract_name(instruction: &PyInstruction) -> Option<String> {
-    if let Some(name) = instruction.argval.as_str() {
-        if let Some(name) = parse_code_object_name(name) {
-            return Some(name);
-        }
-        return Some(normalize_symbol_name(name));
-    }
-
-    let argrepr = instruction.argrepr.trim();
-    if !argrepr.is_empty() {
-        return Some(normalize_symbol_name(argrepr));
-    }
-    None
-}
-
-pub(crate) fn parse_code_object_name(code_repr: &str) -> Option<String> {
-    let trimmed = code_repr.trim();
-    let prefix = "<code object ";
-    let rest = trimmed.strip_prefix(prefix)?;
-    let end = rest.find(" at ")?;
-    let name = &rest[..end];
-    (!name.is_empty()).then(|| name.to_owned())
-}
-
-pub(crate) fn normalize_symbol_name(name: &str) -> String {
-    let mut out = name.trim().to_owned();
-    if let Some(name) = out.strip_prefix("NULL + ") {
-        out = name.trim().to_owned();
-    }
-    if let Some(name) = out.strip_prefix("NULL|self + ") {
-        out = name.trim().to_owned();
-    }
-    out
-}
+// Reading a name off an instruction lives in `crate::ir::names`, because the IR
+// pipeline needs it and must not reach into the emitter. Re-exported here so the
+// call sites that grew up around it are unchanged.
+pub(crate) use crate::ir::names::extract_name;
 
 pub(crate) fn sanitize_ident(name: &str) -> String {
     let mut out = String::with_capacity(name.len());

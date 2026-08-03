@@ -102,6 +102,16 @@ macro_rules! shared_global {
     }};
 }
 
+/// What a successful compile produced.
+pub struct Compiled {
+    pub llvm_ir: String,
+    /// The `PYIB_EMIT_IR` report, when it was asked for. Produced here rather
+    /// than by the caller because it must describe the units the compile
+    /// actually used -- pruned, and past the retry loop -- and be printed from
+    /// the same `Program` codegen read.
+    pub ir_report: Option<String>,
+}
+
 /// Why a compile attempt stopped.
 enum CompileFailure {
     /// A module body would not lower. The module cannot exist, but the program
@@ -110,7 +120,7 @@ enum CompileFailure {
     Fatal(String),
 }
 
-pub fn compile_units_to_llvm_ir(units: &[CodeUnit], script_path: &Path) -> Result<String, String> {
+pub fn compile_units_to_llvm_ir(units: &[CodeUnit], script_path: &Path) -> Result<Compiled, String> {
     // A module body that will not lower is not necessarily fatal: the module
     // may only be imported from a branch the program never takes.
     // `platformdirs/android.py` is the case in point -- it decorates with
@@ -123,7 +133,7 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], script_path: &Path) -> Resul
     let mut failed: HashSet<String> = HashSet::new();
     loop {
         match compile_once(units, script_path, &failed) {
-            Ok(ir) => return Ok(ir),
+            Ok(compiled) => return Ok(compiled),
             Err(CompileFailure::Fatal(message)) => return Err(message),
             Err(CompileFailure::ModuleBody(module, reason)) => {
                 eprintln!("note: module '{module}' cannot be built ({reason}); importing it will exit(1)");
@@ -137,11 +147,11 @@ fn compile_once(
     units: &[CodeUnit],
     _script_path: &Path,
     already_failed: &HashSet<String>,
-) -> Result<String, CompileFailure> {
+) -> Result<Compiled, CompileFailure> {
     // Reported out of band so the body below can keep using `?` throughout.
     let mut module_failure = None;
     match compile_units_inner(units, already_failed, &mut module_failure) {
-        Ok(ir) => Ok(ir),
+        Ok(compiled) => Ok(compiled),
         Err(message) => Err(match module_failure {
             Some((module, reason)) => CompileFailure::ModuleBody(module, reason),
             None => CompileFailure::Fatal(message),
@@ -153,7 +163,7 @@ fn compile_units_inner(
     units: &[CodeUnit],
     already_failed: &HashSet<String>,
     module_failure: &mut Option<(String, String)>,
-) -> Result<String, String> {
+) -> Result<Compiled, String> {
     // Compiled modules plus the natively provided ones, so both kinds resolve
     // through the same import machinery.
     let mut known_modules: HashSet<String> =
@@ -636,6 +646,19 @@ fn compile_units_inner(
     }
     let unit_specializations = analyze_units(units, &function_names, &function_return_tags);
 
+    // Name resolution moves off the state and into a std-only struct, so the IR
+    // pipeline below can resolve a callee without an LLVM context. The key sets
+    // are what resolution reads; the emitter keeps the tables themselves,
+    // because it reads their values.
+    let symbols = crate::ir::Symbols::new(
+        aliases.clone(),
+        function_names.clone(),
+        classes.keys().cloned().collect(),
+        module_globals.keys().cloned().collect(),
+        generators.keys().cloned().collect(),
+        functions.keys().cloned().collect(),
+    );
+
     let mut state = CompilerState {
         context: &context,
         module,
@@ -738,6 +761,7 @@ fn compile_units_inner(
         uses_argparse: false,
         argparse_defs: Vec::new(),
         next_argparse_id: 0,
+        symbols,
     };
 
     emit_new_exception_function(&mut state)?;
@@ -757,70 +781,22 @@ fn compile_units_inner(
     // default; what it is for now is being *provably equivalent*, by running the
     // suite with and without it.
     let use_ir_codegen = std::env::var_os("PYIB_USE_IR").is_some();
-    // Calls resolve against the bare name the bytecode carries at the call site.
-    let ir_function_names = crate::ir::lower::function_names(units);
-    let ir_class_names = crate::ir::lower::class_names(units);
+    let emit_ir_report = std::env::var_os("PYIB_EMIT_IR").is_some();
     let mut ir_emitted = 0usize;
+    // Why a unit that *lowered* was still not emitted -- the list to work down.
+    // A unit the lowerer refused is already in `Program::refusals`.
     let mut ir_skipped: Vec<String> = Vec::new();
 
-    // A global's type is whatever any unit writes to it, and a parameter's is
-    // whatever any caller passes -- both interprocedural, so both are computed
-    // here, ahead of the per-unit loop, once every unit is lowered, and handed
-    // to each unit's tag inference. Empty when the IR path is off, since the
-    // emitter path never reads them.
-    let (ir_global_tags, ir_param_tags) = if use_ir_codegen {
-        let lowered: Vec<(String, crate::ir::Func)> = units
-            .iter()
-            .filter(|unit| !state.classes.contains_key(&unit.name))
-            .filter_map(|unit| {
-                crate::ir::lower_unit(unit, &ir_function_names, &ir_class_names)
-                    .ok()
-                    .map(|func| (unit.module.clone(), func))
-            })
-            .collect();
-        let globals = crate::ir::infer_global_tags(&lowered);
-        // Parameter inference joins the argument tags at every *visible* call
-        // site. A unit that does not lower is invisible to it, so a function
-        // that unit calls has a caller whose arguments are never counted -- and
-        // seeding its parameters from the calls that *are* visible would specialise
-        // it on a type some hidden caller does not pass. So any function a
-        // non-lowering unit (a module body blocked by an unsupported opcode, a
-        // class body, a helper that itself refuses) even *references* by name is
-        // marked here, and `infer_param_tags` leaves its parameters `Top`.
-        let mut hidden_callees: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let lowered_names: std::collections::HashSet<&str> =
-            lowered.iter().map(|(_, func)| func.name.as_str()).collect();
-        for unit in units {
-            if lowered_names.contains(unit.name.as_str()) {
-                continue;
-            }
-            for instruction in &unit.instructions {
-                // A callee is always loaded as a name -- pyib has no first-class
-                // functions -- so these are the only opcodes that can introduce
-                // a hidden call, and scanning them keeps a constant string that
-                // happens to match a function name from marking it.
-                if !matches!(
-                    instruction.opname.as_str(),
-                    "LOAD_GLOBAL" | "LOAD_NAME" | "LOAD_DEREF"
-                ) {
-                    continue;
-                }
-                if let Some(name) = crate::compiler::analysis::extract_name(instruction) {
-                    let qualname = state.resolve_symbol(&unit.module, &name);
-                    if state.functions.contains_key(&qualname) {
-                        hidden_callees.insert(qualname);
-                    }
-                }
-            }
-        }
-        // Parameters build on globals: an argument may itself be a global load,
-        // and the reverse dependency (a global assigned from a parameter) is
-        // rare enough to leave conservative rather than run a joint fixpoint.
-        let params = infer_param_tags(&state, &lowered, &globals, &hidden_callees);
-        (globals, params)
-    } else {
-        (crate::ir::GlobalTags::new(), crate::ir::ParamTags::new())
-    };
+    // The whole-program lowering and its two interprocedural fixpoints, in one
+    // place -- see `ir::Program`. Built for the report as well as for codegen,
+    // and from the same units the compile uses: the report used to run over the
+    // *unpruned* list and to skip parameter inference entirely, so it described
+    // a different program from the one being built.
+    //
+    // `None` when neither is asked for, since the emitter path reads nothing
+    // from it and lowering the program is not free.
+    let ir_program = (use_ir_codegen || emit_ir_report)
+        .then(|| crate::ir::Program::lower(&units, &state.symbols));
 
     for unit in units {
         // A class body is only a recipe for building the class -- it assigns
@@ -844,10 +820,7 @@ fn compile_units_inner(
                 &mut state,
                 unit,
                 &spec,
-                &ir_function_names,
-                &ir_class_names,
-                &ir_global_tags,
-                &ir_param_tags,
+                ir_program.as_ref().expect("the IR path builds a Program"),
                 &mut ir_skipped,
             )?
         {
@@ -876,7 +849,16 @@ fn compile_units_inner(
     }
 
     if use_ir_codegen {
+        let program = ir_program.as_ref().expect("the IR path builds a Program");
         eprintln!("ir: {ir_emitted} unit(s) emitted from the IR");
+        // A unit that lowered but did not verify is a bug in the lowerer, not an
+        // unsupported construct, so it is called out here rather than counted as
+        // an ordinary refusal.
+        for (name, reason) in program.refusals() {
+            if let crate::ir::program::Refusal::Invalid(_) = reason {
+                eprintln!("ir-skip: {name}: {reason}");
+            }
+        }
         for reason in &ir_skipped {
             eprintln!("ir-skip: {reason}");
         }
@@ -936,7 +918,21 @@ fn compile_units_inner(
         .module
         .verify()
         .map_err(|msg| format!("LLVM verification failed after optimization: {msg}"))?;
-    Ok(state.module.print_to_string().to_string())
+    Ok(Compiled {
+        llvm_ir: state.module.print_to_string().to_string(),
+        // Printed from the `Program` the compile itself used, so the report and
+        // codegen cannot describe different programs.
+        ir_report: ir_program
+            .filter(|_| emit_ir_report)
+            .map(|program| {
+                eprintln!(
+                    "ir: {}/{} units lowered and verified",
+                    program.lowered_count(),
+                    units.len()
+                );
+                crate::ir::print::report(&program)
+            }),
+    })
 }
 
 /// Pull the runtime's bitcode into the generated module, if there is any.

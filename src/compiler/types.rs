@@ -385,6 +385,11 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) argparse_defs: Vec<Vec<ArgparserDef>>,
     /// Next parser id to assign when `ArgumentParser(...)` is compiled.
     pub(crate) next_argparse_id: usize,
+    /// Name resolution, shared with the IR pipeline. The tables above are still
+    /// here because the emitter reads their *values*; this holds the key sets
+    /// name resolution needs, and owns the resolution itself so the pipeline can
+    /// run it without an LLVM context.
+    pub(crate) symbols: crate::ir::Symbols,
 }
 
 pub(crate) enum LocalRepr<'ctx> {
@@ -462,34 +467,15 @@ pub(crate) struct UnitState<'ctx> {
 impl<'ctx> CompilerState<'ctx> {
     /// The key a bare name refers to inside `module`.
     ///
-    /// A definition in the module itself wins over an import of the same name,
-    /// matching the common case where a `def` follows the import and rebinds it.
-    /// pyib resolves names without tracking statement order, so the reverse
-    /// ordering -- importing over an earlier local definition -- is not modelled.
+    /// One implementation, in `ir::Symbols`, because the IR pipeline resolves
+    /// the same names and cannot see a `CompilerState`.
     pub(crate) fn resolve_symbol(&self, module: &str, name: &str) -> String {
-        self.resolve_symbol_key(&qualify(module, name))
+        self.symbols.resolve(module, name)
     }
 
     /// `resolve_symbol` for a key that is already qualified.
     pub(crate) fn resolve_symbol_key(&self, start: &str) -> String {
-        let mut key = start.to_owned();
-        // Aliases chain whenever a package re-exports: the script's `from pkg
-        // import f` reaches `pkg:f`, and the package's own `from .api import f`
-        // carries it the rest of the way to `pkg.api:f`. Bounded by the number
-        // of aliases so a cycle cannot spin.
-        for _ in 0..=self.aliases.len() {
-            if self.function_names.contains(&key)
-                || self.classes.contains_key(&key)
-                || self.module_globals.contains_key(&key)
-            {
-                return key;
-            }
-            match self.aliases.get(&key) {
-                Some(next) => key = next.clone(),
-                None => return key,
-            }
-        }
-        key
+        self.symbols.resolve_key(start)
     }
 
     pub(crate) fn uses_objects(&self) -> bool {

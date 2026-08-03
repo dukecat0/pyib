@@ -194,10 +194,50 @@ fn print_block(
 }
 
 /// `allow(dead_code)`: the tests print without tags, so this has no caller in
-/// the binary -- `write_ir_report` wants the annotated form.
+/// the binary -- the report wants the annotated form.
 #[allow(dead_code)]
 pub fn print_func(func: &Func) -> String {
     print_inner(func, None)
+}
+
+/// The whole `PYIB_EMIT_IR` report: every unit, tagged, and a line per unit the
+/// IR refused.
+///
+/// Derived from the `Program` the compile itself used, which is the point -- the
+/// report exists to make the lattice checkable against a real program, and a
+/// report assembled from a second lowering was checking a different program.
+pub fn report(program: &super::program::Program) -> String {
+    use super::program::Lowered;
+
+    let mut out = String::new();
+    for (name, lowered) in program.units() {
+        match lowered {
+            Lowered::Ok { func, tags, stale_blockers } => {
+                // A unit that lowers but whose blocker scan says otherwise means
+                // `blockers` has drifted from the lowerer. It is a planning aid,
+                // so this reports rather than fails.
+                if !stale_blockers.is_empty() {
+                    let stale: Vec<&str> = stale_blockers.iter().map(String::as_str).collect();
+                    let _ = writeln!(
+                        out,
+                        "; {name} LOWERED DESPITE BLOCKERS: {}",
+                        stale.join(" ")
+                    );
+                }
+                out.push_str(&print_func_tagged(func, tags));
+                out.push('\n');
+            }
+            Lowered::Refused { reason, blockers } => {
+                // Both the refusal and the full blocker set: the first is what a
+                // reader wants, the set is what planning wants, and they answer
+                // different questions.
+                let blockers: Vec<&str> = blockers.iter().map(String::as_str).collect();
+                let _ = writeln!(out, "; {name} not lowered: {reason}");
+                let _ = writeln!(out, "; {name} blockers: {}\n", blockers.join(" "));
+            }
+        }
+    }
+    out
 }
 
 /// The same, with each value's inferred tag beside the instruction that defines

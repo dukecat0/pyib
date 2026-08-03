@@ -23,7 +23,10 @@
 //! crate split buys nothing until there is a second consumer.
 
 pub mod lower;
+pub mod names;
 pub mod print;
+pub mod program;
+pub mod symbols;
 pub mod tags;
 pub mod types;
 pub mod verify;
@@ -33,9 +36,11 @@ mod tests;
 
 // Convenience re-exports for the consumers there are. Everything else stays
 // reachable through the modules above, which are public.
-pub use lower::lower_unit;
-pub use tags::{
-    infer_global_tags, infer_tags_full, infer_tags_with_globals, GlobalTags, ParamTags,
-};
+//
+// The lowering and inference entry points are deliberately *not* here any more:
+// outside `src/ir/` the way in is `Program`, because running those steps in the
+// right order with the right seeds is the thing that was getting done twice and
+// differently.
+pub use program::Program;
+pub use symbols::Symbols;
 pub use types::{BlockId, Builtin, CmpOp, Const, Func, Inst, Terminator, UnOp, ValueId};
-pub use verify::verify_func;

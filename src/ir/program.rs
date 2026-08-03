@@ -1,0 +1,372 @@
+//! The whole program, lowered once.
+//!
+//! This is the first form of the `Program` type DESIGN.md's *The IR* section
+//! describes; it holds units by name rather than in an `IndexVec<FuncId>`, and
+//! grows into that shape when there is a pass that wants it.
+//!
+//! It exists because the sequence "lower every unit, join the globals, join the
+//! parameters, then infer per-unit tags" is not one step -- it is an outer
+//! fixpoint feeding an inner one, and every part of it is a prerequisite for the
+//! next. Written out longhand at a call site it is five stages a reader has to
+//! keep in order, and it *was* written out longhand at two call sites, which
+//! diverged in four ways:
+//!
+//! * the report seeded globals but not parameters, so it printed `Top` for every
+//!   parameter the compile had proved;
+//! * it did not compute `hidden_callees`, the soundness rule that keeps a
+//!   function with an invisible caller at `Top`;
+//! * it did not filter class bodies;
+//! * and it ran over the *unpruned* units, because pruning happens inside the
+//!   compile.
+//!
+//! None of those were noticed, because nothing compared the two. So the fix is
+//! not to fix them: it is to have one implementation and hand out the result.
+//! `tags()` is a lookup, so there is no longer a way for two consumers to
+//! compute a tag differently.
+//!
+//! Like the rest of `src/ir/`, this depends on nothing but `std` and the
+//! bytecode types, so it can be exercised on hand-built units with no LLVM
+//! context.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use super::lower::{self, LowerError};
+use super::names::extract_name;
+use super::symbols::Symbols;
+use super::tags::{self, GlobalTags, ParamTags, Tag, TagInfo};
+use super::types::{Func, Inst};
+use super::verify::{verify_func, VerifyError};
+use crate::compiler::CodeUnit;
+
+/// Why a unit is not in the IR.
+#[derive(Debug)]
+pub enum Refusal {
+    /// The lowerer refused a construct. Ordinary and expected -- the unit takes
+    /// the emitter path instead.
+    NotLowered(LowerError),
+    /// It lowered but did not verify, which is a bug in the lowerer rather than
+    /// an unsupported construct, so it is reported differently.
+    Invalid(VerifyError),
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refusal::NotLowered(error) => write!(f, "{}", error.message),
+            Refusal::Invalid(error) => write!(f, "LOWERED BUT INVALID: {error}"),
+        }
+    }
+}
+
+/// A unit's outcome.
+#[derive(Debug)]
+pub enum Lowered {
+    Ok {
+        func: Func,
+        tags: TagInfo,
+        /// Blockers the scan claims for a unit that lowered anyway, which means
+        /// the scan has drifted from the lowerer. Empty in a healthy program;
+        /// see `Program::scan_drift`.
+        stale_blockers: BTreeSet<String>,
+    },
+    Refused {
+        reason: Refusal,
+        /// *Every* reason it would not lower, not just the first. A planning
+        /// aid: "how many units would lower if I supported X" is only
+        /// answerable with the full set, because refusals stack behind each
+        /// other.
+        blockers: BTreeSet<String>,
+    },
+}
+
+struct Entry {
+    name: String,
+    module: String,
+    lowered: Lowered,
+}
+
+/// Every unit of a program, lowered and tagged together.
+pub struct Program {
+    entries: Vec<Entry>,
+    index: HashMap<String, usize>,
+    globals: GlobalTags,
+    params: ParamTags,
+}
+
+impl Program {
+    /// Lower every unit, then run the interprocedural tag fixpoint over what
+    /// lowered and keep each unit's tags.
+    ///
+    /// `units` must already be pruned -- this is the program as it will be
+    /// compiled, not as it was parsed.
+    pub fn lower(units: &[CodeUnit], symbols: &Symbols) -> Program {
+        // Calls resolve against the bare name the bytecode carries at the call
+        // site, which is what these two sets are keyed on -- not the qualified
+        // names `Symbols` holds.
+        let function_names = lower::function_names(units);
+        let class_names = lower::class_names(units);
+
+        let mut entries: Vec<Entry> = Vec::with_capacity(units.len());
+        for unit in units {
+            let blockers = lower::blockers(unit, &function_names, &class_names);
+            let lowered = match lower::lower_unit(unit, &function_names, &class_names) {
+                Ok(func) => match verify_func(&func) {
+                    Ok(()) => Lowered::Ok {
+                        func,
+                        tags: TagInfo::default(),
+                        stale_blockers: blockers,
+                    },
+                    Err(error) => Lowered::Refused {
+                        reason: Refusal::Invalid(error),
+                        blockers,
+                    },
+                },
+                Err(error) => Lowered::Refused {
+                    reason: Refusal::NotLowered(error),
+                    blockers,
+                },
+            };
+            entries.push(Entry {
+                name: unit.name.clone(),
+                module: unit.module.clone(),
+                lowered,
+            });
+        }
+
+        let index = entries
+            .iter()
+            .enumerate()
+            .map(|(position, entry)| (entry.name.clone(), position))
+            .collect();
+
+        let mut program = Program {
+            entries,
+            index,
+            globals: GlobalTags::new(),
+            params: ParamTags::new(),
+        };
+
+        // A global's type is whatever any unit writes to it, and a parameter's
+        // is whatever any caller passes -- both interprocedural, so both are
+        // established over the whole lowered program before any unit's own tags
+        // can be. Parameters build on globals rather than jointly, since an
+        // argument is often a global load and the reverse -- a global assigned
+        // from a parameter -- is rare enough to leave conservative.
+        let lowered = program.lowered_pairs();
+        program.globals = tags::infer_global_tags(&lowered);
+        let hidden = program.hidden_callees(units, symbols);
+        program.params = infer_param_tags(&lowered, &program.globals, &hidden, symbols);
+
+        // The per-unit pass again, this time kept. The parameter fixpoint ran it
+        // once per round and discarded the results; the last round's answer is
+        // exactly what a consumer wants, so it is computed once more here rather
+        // than by every consumer separately.
+        for position in 0..program.entries.len() {
+            let module = program.entries[position].module.clone();
+            let Lowered::Ok { func, .. } = &program.entries[position].lowered else {
+                continue;
+            };
+            let inferred = tags::infer_tags_full(func, &module, &program.globals, &program.params);
+            if let Lowered::Ok { tags, .. } = &mut program.entries[position].lowered {
+                *tags = inferred;
+            }
+        }
+
+        program
+    }
+
+    /// `(module, func)` for every unit that lowered, which is what the
+    /// whole-program passes join over.
+    fn lowered_pairs(&self) -> Vec<(String, Func)> {
+        self.entries
+            .iter()
+            .filter_map(|entry| match &entry.lowered {
+                Lowered::Ok { func, .. } => Some((entry.module.clone(), func.clone())),
+                Lowered::Refused { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Functions a unit that did *not* lower even references by name.
+    ///
+    /// Parameter inference joins the argument tags at every *visible* call site.
+    /// A unit that does not lower is invisible to it, so a function that unit
+    /// calls has a caller whose arguments are never counted -- and seeding its
+    /// parameters from the calls that *are* visible would specialise it on a
+    /// type some hidden caller does not pass. So any function a non-lowering
+    /// unit (a module body blocked by an unsupported opcode, a class body, a
+    /// helper that itself refused) even references by name is marked here, and
+    /// `infer_param_tags` leaves its parameters `Top`.
+    fn hidden_callees(&self, units: &[CodeUnit], symbols: &Symbols) -> HashSet<String> {
+        let mut hidden = HashSet::new();
+        for unit in units {
+            if matches!(self.get(&unit.name), Some(Lowered::Ok { .. })) {
+                continue;
+            }
+            for instruction in &unit.instructions {
+                // A callee is always loaded as a name -- pyib has no
+                // first-class functions -- so these are the only opcodes that
+                // can introduce a hidden call, and scanning them keeps a
+                // constant string that happens to match a function name from
+                // marking it.
+                if !matches!(
+                    instruction.opname.as_str(),
+                    "LOAD_GLOBAL" | "LOAD_NAME" | "LOAD_DEREF"
+                ) {
+                    continue;
+                }
+                if let Some(name) = extract_name(instruction) {
+                    let qualname = symbols.resolve(&unit.module, &name);
+                    if symbols.is_static_callee(&qualname) {
+                        hidden.insert(qualname);
+                    }
+                }
+            }
+        }
+        hidden
+    }
+
+    fn get(&self, unit: &str) -> Option<&Lowered> {
+        self.index.get(unit).map(|position| &self.entries[*position].lowered)
+    }
+
+    /// The IR for `unit`, or `None` if it refused.
+    pub fn func(&self, unit: &str) -> Option<&Func> {
+        match self.get(unit)? {
+            Lowered::Ok { func, .. } => Some(func),
+            Lowered::Refused { .. } => None,
+        }
+    }
+
+    /// `unit`'s tags, seeded with the whole-program view of its module's globals
+    /// and its own parameters.
+    ///
+    /// A lookup, not a computation: every consumer sees the same answer because
+    /// there is only one.
+    pub fn tags(&self, unit: &str) -> Option<&TagInfo> {
+        match self.get(unit)? {
+            Lowered::Ok { tags, .. } => Some(tags),
+            Lowered::Refused { .. } => None,
+        }
+    }
+
+    /// Every unit and its outcome, in the order the units arrived.
+    pub fn units(&self) -> impl Iterator<Item = (&str, &Lowered)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.name.as_str(), &entry.lowered))
+    }
+
+    /// Why each unit that is not in the IR is not in it.
+    pub fn refusals(&self) -> impl Iterator<Item = (&str, &Refusal)> {
+        self.entries.iter().filter_map(|entry| match &entry.lowered {
+            Lowered::Refused { reason, .. } => Some((entry.name.as_str(), reason)),
+            Lowered::Ok { .. } => None,
+        })
+    }
+
+    pub fn lowered_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| matches!(entry.lowered, Lowered::Ok { .. }))
+            .count()
+    }
+
+    /// Units the blocker scan and the lowerer disagree about.
+    ///
+    /// `blockers` is a hand-maintained duplicate of what `lower_inst` accepts,
+    /// kept because it answers a question the lowerer cannot ("every reason, not
+    /// the first"). A unit that lowers while the scan claims a blocker means the
+    /// two have drifted. This is the check -- empty in a healthy program, and
+    /// assertable rather than only printable.
+    ///
+    /// `allow(dead_code)`: the binary reports drift per unit inside the
+    /// `PYIB_EMIT_IR` report, where a reader sees it beside the unit it is about.
+    /// This is the whole-program form, and it exists so a test can assert on it,
+    /// which is the point -- the check used to be a printed comment.
+    #[allow(dead_code)]
+    pub fn scan_drift(&self) -> impl Iterator<Item = (&str, &BTreeSet<String>)> {
+        self.entries.iter().filter_map(|entry| match &entry.lowered {
+            Lowered::Ok { stale_blockers, .. } if !stale_blockers.is_empty() => {
+                Some((entry.name.as_str(), stale_blockers))
+            }
+            _ => None,
+        })
+    }
+}
+
+/// Join the argument tags at every visible static call site, to fixpoint.
+///
+/// Seeded `Bottom`, not `Top`. `Top` is the safe default everywhere else ("could
+/// be anything") but wrong here: a chain `a -> b -> c` would, on the first round
+/// before `b`'s parameter was seeded, read it as `Top` and pass `Top` on to `c`,
+/// and since the join only ever widens *up*, `Top` is a ceiling nothing comes
+/// back down from. Starting at `Bottom` lets a real tag propagate hop by hop.
+/// The `Bottom` entries -- parameters no static call reaches -- are stripped at
+/// the end, so codegen sees them missing and falls back to `Top` as before.
+fn infer_param_tags(
+    lowered: &[(String, Func)],
+    globals: &GlobalTags,
+    hidden_callees: &HashSet<String>,
+    symbols: &Symbols,
+) -> ParamTags {
+    // The lattice has finite height; the bound only stops a malformed graph
+    // spinning, matching the inner pass's `MAX_PASSES`.
+    const MAX_PASSES: usize = 64;
+    // Seed each parameter `Bottom` -- "no caller seen yet" -- so a lookup never
+    // misses to `Top` mid-fixpoint, *except* a function some non-lowering unit
+    // calls: its hidden caller can pass anything, so it starts and stays `Top`.
+    // The join only widens, so `Top` here is a ceiling nothing narrows below, and
+    // a hidden-caller function that itself lowers then passes `Top` on to
+    // everything it calls -- which is what keeps the whole result sound.
+    let mut params = ParamTags::new();
+    for (_, func) in lowered {
+        let seed = if hidden_callees.contains(&func.name) {
+            Tag::Top
+        } else {
+            Tag::Bottom
+        };
+        for index in 0..func.param_count {
+            params.insert((func.name.clone(), index), seed);
+        }
+    }
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        for (module, func) in lowered {
+            let tags = tags::infer_tags_full(func, module, globals, &params);
+            for block in &func.blocks {
+                for inst in &block.insts {
+                    let Inst::CallStatic { func: callee, args, .. } = inst else {
+                        continue;
+                    };
+                    let qualname = symbols.resolve(module, callee);
+                    if !symbols.is_static_callee(&qualname) {
+                        continue;
+                    }
+                    for (index, arg) in args.iter().enumerate() {
+                        let tag = tags.tag(*arg);
+                        // A value with no tag yet claims nothing: joining it in
+                        // is a no-op, and it is revisited next round.
+                        if tag == Tag::Bottom {
+                            continue;
+                        }
+                        let key = (qualname.clone(), index);
+                        let existing = params.get(&key).copied().unwrap_or(Tag::Bottom);
+                        let joined = existing.join(tag);
+                        if joined != existing {
+                            params.insert(key, joined);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // A parameter still `Bottom` is one no static call site reaches. Drop it, so
+    // codegen's `Top` default applies rather than a spurious "unreachable".
+    params.retain(|_, tag| *tag != Tag::Bottom);
+    params
+}

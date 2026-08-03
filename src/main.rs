@@ -46,15 +46,20 @@ fn run() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    let llvm_ir = compiler::compile_units_to_llvm_ir(&code_units, &script_path).map_err(|msg| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Bytecode to LLVM IR translation failed: {msg}"),
-        )
-    })?;
+    let compiler::Compiled { llvm_ir, ir_report } =
+        compiler::compile_units_to_llvm_ir(&code_units, &script_path).map_err(|msg| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Bytecode to LLVM IR translation failed: {msg}"),
+            )
+        })?;
 
-    if env::var_os("PYIB_EMIT_IR").is_some() {
-        write_ir_report(&code_units, &output_path.with_extension("ir"))?;
+    // The report is produced by the compile rather than assembled here, because
+    // it has to describe the units the compile used: pruned, past the retry
+    // loop, and tagged by the same `ir::Program` codegen read. Assembled here it
+    // described a different program -- see the note on `ir::Program`.
+    if let Some(report) = ir_report {
+        fs::write(output_path.with_extension("ir"), report)?;
     }
 
     let ir_path = output_path.with_extension("ll");
@@ -64,82 +69,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     println!("Generated LLVM IR: {}", ir_path.display());
     println!("Generated executable: {}", output_path.display());
     Ok(())
-}
-
-/// Lower every unit and write the result, plus a line per unit the IR refused.
-///
-/// Behind `PYIB_EMIT_IR` because nothing consumes the IR yet -- Stage 1 is not
-/// finished until codegen reads it. Until then this is how the lowerer's
-/// coverage is measured against real programs rather than against the hand-built
-/// units in its own tests, which is the only way to tell whether the subset was
-/// drawn in a useful place.
-fn write_ir_report(units: &[compiler::CodeUnit], path: &Path) -> io::Result<()> {
-    // A call resolves against bare names, which is what the bytecode carries at
-    // the call site; the qualname's last segment is that name.
-    let names = ir::lower::function_names(units);
-
-    let classes = ir::lower::class_names(units);
-    // The whole-program global tags, so the report's per-unit annotations show
-    // the same specialisation codegen sees rather than every global as `Top`.
-    let lowered_units: Vec<(String, ir::Func)> = units
-        .iter()
-        .filter_map(|unit| {
-            ir::lower_unit(unit, &names, &classes).ok().map(|func| (unit.module.clone(), func))
-        })
-        .collect();
-    let global_tags = ir::infer_global_tags(&lowered_units);
-    let mut text = String::new();
-    let mut lowered = 0usize;
-    for unit in units {
-        match ir::lower_unit(unit, &names, &classes) {
-            Ok(func) => match ir::verify_func(&func) {
-                Ok(()) => {
-                    lowered += 1;
-                    // A unit that lowers but whose blocker scan says otherwise
-                    // means `blockers` has drifted from the lowerer. It is a
-                    // planning aid, so this reports rather than fails.
-                    let stale = ir::lower::blockers(unit, &names, &classes);
-                    if !stale.is_empty() {
-                        text.push_str(&format!(
-                            "; {} LOWERED DESPITE BLOCKERS: {}\n",
-                            unit.name,
-                            stale.into_iter().collect::<Vec<_>>().join(" ")
-                        ));
-                    }
-                    // Tag-annotated, so the lattice is inspectable on real
-                    // programs rather than only in its own tests.
-                    let tags = ir::infer_tags_with_globals(&func, &unit.module, &global_tags);
-                    text.push_str(&ir::print::print_func_tagged(&func, &tags));
-                    text.push('\n');
-                }
-                // A unit that lowers but does not verify is a lowering bug, not
-                // an unsupported construct, so it is called out differently.
-                Err(error) => {
-                    text.push_str(&format!("; {} LOWERED BUT INVALID: {error}\n\n", unit.name));
-                }
-            },
-            Err(error) => {
-                // Both the first refusal and the full blocker set: the first is
-                // what a reader wants, the set is what planning wants, and they
-                // answer different questions.
-                let blockers: Vec<String> =
-                    ir::lower::blockers(unit, &names, &classes).into_iter().collect();
-                text.push_str(&format!(
-                    "; {} not lowered: {}\n; {} blockers: {}\n\n",
-                    unit.name,
-                    error.message,
-                    unit.name,
-                    blockers.join(" ")
-                ));
-            }
-        }
-    }
-
-    eprintln!(
-        "ir: {lowered}/{} units lowered and verified",
-        units.len()
-    );
-    fs::write(path, text)
 }
 
 fn prompt_line(prompt: &str) -> io::Result<String> {

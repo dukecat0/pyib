@@ -681,7 +681,9 @@ impl Func {
     }
 }
 
-// There is no `Program` type yet. DESIGN.md's sketch has one, but units are
-// lowered and emitted one at a time -- the compile loop drives that, not the IR
-// -- so a program-level wrapper would be a struct with no reader. It costs ten
-// lines to add when something actually lowers a whole script.
+// `Program` lives in `program.rs`, and holds units by name rather than in the
+// `IndexVec<FuncId>` DESIGN.md's sketch has. It exists because the tag passes
+// are interprocedural -- a parameter's type is a fact about the call graph, not
+// about the unit that reads it -- so something has to lower the whole script
+// before any unit can be tagged. It grows toward the sketch when a pass wants
+// the denser shape.

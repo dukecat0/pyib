@@ -60,7 +60,7 @@ mod strings;
 pub(crate) mod testing;
 mod types;
 
-pub use entry::compile_units_to_llvm_ir;
+pub use entry::{compile_units_to_llvm_ir, Compiled};
 use entry::*;
 pub use types::CodeUnit;
 
