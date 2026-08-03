@@ -24,6 +24,15 @@ use std::collections::HashMap;
 /// specialisation -- the read falls back to `Top`, never to a wrong tag.
 pub type GlobalTags = HashMap<(String, String), Tag>;
 
+/// A parameter's inferred tag, keyed by `(function qualname, parameter index)`.
+///
+/// A parameter arrives holding whatever the callers pass, so its type is only
+/// knowable with every call site in hand -- the same interprocedural shape as
+/// globals, joined over arguments rather than stores. A function nothing calls,
+/// or one reached only through method dispatch, never appears here and keeps
+/// `Top`, which is exactly the conservative answer.
+pub type ParamTags = HashMap<(String, usize), Tag>;
+
 /// What a value is known to be.
 ///
 /// `Int` and `Float` sit under `Number` because pyib has one runtime number
@@ -180,22 +189,37 @@ fn widen(values: &mut HashMap<ValueId, Tag>, id: ValueId, tag: Tag) -> bool {
 ///
 /// Every `LoadGlobal` widens to `Top`. This is the pre-interprocedural view.
 ///
-/// `allow(dead_code)`: the binary now always has a global env to hand, so this
-/// convenience form is reached only from the tests -- which is exactly where a
-/// hand-built `Func` with no module has no globals to seed from.
+/// `allow(dead_code)`: the binary now always has an interprocedural env to
+/// hand, so this convenience form is reached only from the tests -- which is
+/// exactly where a hand-built `Func` has no module or callers to seed from.
 #[allow(dead_code)]
 pub fn infer_tags(func: &Func) -> TagInfo {
     infer_tags_with_globals(func, "", &GlobalTags::new())
 }
 
+/// Infer a tag for every value in `func`, seeding globals but not parameters.
+///
+/// `allow(dead_code)`: same as `infer_tags` -- kept for the tests that have a
+/// global env but no call graph. The binary reaches `infer_tags_full`.
+#[allow(dead_code)]
+pub fn infer_tags_with_globals(func: &Func, module: &str, globals: &GlobalTags) -> TagInfo {
+    infer_tags_full(func, module, globals, &ParamTags::new())
+}
+
 /// Infer a tag for every value in `func`, seeding each `LoadGlobal` from
-/// `globals` under `func`'s module.
+/// `globals` under `func`'s module and each parameter from `params` under
+/// `func`'s name.
 ///
 /// A fixpoint rather than a single pass, for two reasons: a loop header's
 /// parameters take their tag from a back edge whose values are computed later,
 /// and locals are slots rather than SSA, so a `LoadLocal` sees the join of every
 /// store that reaches it.
-pub fn infer_tags_with_globals(func: &Func, module: &str, globals: &GlobalTags) -> TagInfo {
+pub fn infer_tags_full(
+    func: &Func,
+    module: &str,
+    globals: &GlobalTags,
+    params: &ParamTags,
+) -> TagInfo {
     let mut values: HashMap<ValueId, Tag> = HashMap::new();
     // Entry locals per block. `None` until an edge reaches the block, which is
     // what keeps unreachable code from seeding facts into live code.
@@ -204,11 +228,13 @@ pub fn infer_tags_with_globals(func: &Func, module: &str, globals: &GlobalTags) 
         return TagInfo { values };
     }
 
-    // A parameter arrives holding anything; every other local holds nothing
-    // until something stores to it.
+    // A parameter arrives holding whatever the callers pass -- `Top` unless the
+    // interprocedural pass proved every call site agrees on one type. Every
+    // other local holds nothing until something stores to it.
     let mut start: HashMap<LocalId, Tag> = HashMap::new();
     for index in 0..func.param_count {
-        start.insert(LocalId(index as u32), Tag::Top);
+        let tag = params.get(&(func.name.clone(), index)).copied().unwrap_or(Tag::Top);
+        start.insert(LocalId(index as u32), tag);
     }
     entry_locals[0] = Some(start);
 

@@ -318,6 +318,90 @@ fn can_emit(
 /// those are worth reporting: a unit the lowerer refused is already accounted
 /// for by `PYIB_EMIT_IR`, while one that got past it and failed here is the
 /// list to work down.
+/// Infer one tag per function parameter, joined over every static call site.
+///
+/// The interprocedural half the per-function pass cannot do for parameters: a
+/// parameter's type is whatever any caller passes, so it is only knowable with
+/// the whole call graph in hand. Resolution lives here rather than in `src/ir/`
+/// because which unit a bare call name refers to is the emitter's knowledge --
+/// `resolve_symbol` walks the alias map the IR has no access to.
+///
+/// A fixpoint, because an argument's tag may itself come from a parameter. Only
+/// `CallStatic` contributes: a method call dispatches on a runtime class the
+/// call graph does not pin down, so a method's parameters stay `Top`.
+///
+/// The iteration is *optimistic*: every parameter starts `Bottom` -- "no caller
+/// seen yet" -- rather than the `Top` the per-function pass defaults an unseeded
+/// parameter to. That default is right for codegen (an unknown parameter could
+/// be anything) but wrong here: a chain `a -> b -> c` would, on the first round
+/// before `b`'s parameter is seeded, read it as `Top` and pass `Top` on to `c`,
+/// and since the join only ever widens *up*, `Top` is a ceiling nothing comes
+/// back down from. Starting at `Bottom` lets a real tag propagate hop by hop.
+/// The `Bottom` entries -- parameters no static call reaches -- are stripped at
+/// the end, so codegen sees them missing and falls back to `Top` as before.
+pub(crate) fn infer_param_tags(
+    state: &CompilerState<'_>,
+    lowered: &[(String, ir::Func)],
+    globals: &ir::GlobalTags,
+) -> ir::ParamTags {
+    // The lattice has finite height; the bound only stops a malformed graph
+    // spinning, matching the inner pass's `MAX_PASSES`.
+    const MAX_PASSES: usize = 64;
+    // Seed every parameter `Bottom` so a lookup never misses to `Top` mid-fixpoint.
+    let mut params = ir::ParamTags::new();
+    for (_, func) in lowered {
+        for index in 0..func.param_count {
+            params.insert((func.name.clone(), index), ir::tags::Tag::Bottom);
+        }
+    }
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        for (module, func) in lowered {
+            let tags = ir::infer_tags_full(func, module, globals, &params);
+            for block in &func.blocks {
+                for inst in &block.insts {
+                    let ir::Inst::CallStatic { func: callee, args, .. } = inst else {
+                        continue;
+                    };
+                    let qualname = state.resolve_symbol(module, callee);
+                    // Only a compiled, non-generator function has parameters to
+                    // seed. A generator is built with a different shape and the
+                    // IR path refuses it, so seeding it would claim a fact about
+                    // a unit this path never emits.
+                    if !state.functions.contains_key(&qualname)
+                        || state.generators.contains_key(&qualname)
+                    {
+                        continue;
+                    }
+                    for (index, arg) in args.iter().enumerate() {
+                        let tag = tags.tag(*arg);
+                        // A value with no tag yet claims nothing: joining it in
+                        // is a no-op, and it is revisited next round.
+                        if tag == ir::tags::Tag::Bottom {
+                            continue;
+                        }
+                        let key = (qualname.clone(), index);
+                        let existing =
+                            params.get(&key).copied().unwrap_or(ir::tags::Tag::Bottom);
+                        let joined = existing.join(tag);
+                        if joined != existing {
+                            params.insert(key, joined);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // A parameter still `Bottom` is one no static call site reaches. Drop it, so
+    // codegen's `Top` default applies rather than a spurious "unreachable".
+    params.retain(|_, tag| *tag != ir::tags::Tag::Bottom);
+    params
+}
+
 pub(crate) fn try_emit_from_ir<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &CodeUnit,
@@ -325,6 +409,7 @@ pub(crate) fn try_emit_from_ir<'ctx>(
     function_names: &std::collections::HashSet<String>,
     class_names: &std::collections::HashSet<String>,
     global_tags: &ir::GlobalTags,
+    param_tags: &ir::ParamTags,
     skipped: &mut Vec<String>,
 ) -> Result<bool, String> {
     let Ok(func) = ir::lower_unit(unit, function_names, class_names) else {
@@ -338,9 +423,10 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         return Ok(false);
     }
     let module = unit.module.clone();
-    // Seeded with the whole-program view of the module's globals, so a receiver
-    // loaded from a global settles its method routing instead of arriving `Top`.
-    let tags = ir::infer_tags_with_globals(&func, &module, global_tags);
+    // Seeded with the whole-program view of the module's globals and this
+    // function's parameters, so a receiver loaded from a global or passed in as
+    // an argument settles its method routing instead of arriving `Top`.
+    let tags = ir::infer_tags_full(&func, &module, global_tags, param_tags);
     if let Err(reason) = can_emit(state, &func, &module, &tags) {
         skipped.push(format!("{}: {reason}", unit.name));
         return Ok(false);

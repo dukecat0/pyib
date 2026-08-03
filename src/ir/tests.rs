@@ -428,7 +428,9 @@ fn a_generator_is_refused_before_any_lowering() {
 
 // ----------------------------------------------------------- tag lattice
 
-use super::tags::{infer_global_tags, infer_tags, infer_tags_with_globals, Tag};
+use super::tags::{
+    infer_global_tags, infer_tags, infer_tags_full, infer_tags_with_globals, ParamTags, Tag,
+};
 
 /// The tag of the value a single-block function returns.
 fn returned_tag(unit: &crate::compiler::CodeUnit) -> Tag {
@@ -887,6 +889,35 @@ fn a_globals_type_does_not_leak_across_modules() {
 
     let tags = infer_tags_with_globals(&reader, "mod_b", &globals);
     assert_eq!(tags.tag(loaded), Tag::Top);
+}
+
+/// A one-block function `def f(p): return p`, paired with the value the return
+/// reads, so a test can seed `p`'s tag and see it reach a use.
+fn returns_its_param(fn_name: &str, param: &str) -> (Func, ValueId) {
+    let mut func = Func::new(fn_name);
+    func.param_count = 1;
+    func.local(param);
+    let entry = func.new_block(0);
+    let dst = func.new_value();
+    func.block_mut(entry).insts.push(Inst::LoadLocal { dst, local: LocalId(0) });
+    func.block_mut(entry).term = Terminator::Return(dst);
+    (func, dst)
+}
+
+#[test]
+fn a_parameter_takes_the_tag_its_callers_agree_on() {
+    // With no call-site fact a parameter is `Top`; seeded with one, the tag
+    // reaches every use of the parameter, which is what lets a receiver passed
+    // in as an argument settle its method routing.
+    let (func, returned) = returns_its_param("f", "p");
+
+    let bare = infer_tags_full(&func, "__main__", &Default::default(), &ParamTags::new());
+    assert_eq!(bare.tag(returned), Tag::Top);
+
+    let mut params = ParamTags::new();
+    params.insert(("f".to_owned(), 0), Tag::Str);
+    let seeded = infer_tags_full(&func, "__main__", &Default::default(), &params);
+    assert_eq!(seeded.tag(returned), Tag::Str);
 }
 
 // ------------------------------------------------------------- verifier

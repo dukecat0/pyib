@@ -34,6 +34,8 @@ mod tests;
 // Convenience re-exports for the consumers there are. Everything else stays
 // reachable through the modules above, which are public.
 pub use lower::lower_unit;
-pub use tags::{infer_global_tags, infer_tags_with_globals, GlobalTags};
+pub use tags::{
+    infer_global_tags, infer_tags_full, infer_tags_with_globals, GlobalTags, ParamTags,
+};
 pub use types::{BlockId, Builtin, CmpOp, Const, Func, Inst, Terminator, UnOp, ValueId};
 pub use verify::verify_func;

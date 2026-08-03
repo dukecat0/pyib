@@ -763,11 +763,12 @@ fn compile_units_inner(
     let mut ir_emitted = 0usize;
     let mut ir_skipped: Vec<String> = Vec::new();
 
-    // A global's type is whatever any unit writes to it, so it is only knowable
-    // with every unit lowered at once -- computed here, ahead of the per-unit
-    // loop, and handed to each unit's tag inference. Empty when the IR path is
-    // off, since the emitter path never reads it.
-    let ir_global_tags = if use_ir_codegen {
+    // A global's type is whatever any unit writes to it, and a parameter's is
+    // whatever any caller passes -- both interprocedural, so both are computed
+    // here, ahead of the per-unit loop, once every unit is lowered, and handed
+    // to each unit's tag inference. Empty when the IR path is off, since the
+    // emitter path never reads them.
+    let (ir_global_tags, ir_param_tags) = if use_ir_codegen {
         let lowered: Vec<(String, crate::ir::Func)> = units
             .iter()
             .filter(|unit| !state.classes.contains_key(&unit.name))
@@ -777,9 +778,14 @@ fn compile_units_inner(
                     .map(|func| (unit.module.clone(), func))
             })
             .collect();
-        crate::ir::infer_global_tags(&lowered)
+        let globals = crate::ir::infer_global_tags(&lowered);
+        // Parameters build on globals: an argument may itself be a global load,
+        // and the reverse dependency (a global assigned from a parameter) is
+        // rare enough to leave conservative rather than run a joint fixpoint.
+        let params = infer_param_tags(&state, &lowered, &globals);
+        (globals, params)
     } else {
-        crate::ir::GlobalTags::new()
+        (crate::ir::GlobalTags::new(), crate::ir::ParamTags::new())
     };
 
     for unit in units {
@@ -807,6 +813,7 @@ fn compile_units_inner(
                 &ir_function_names,
                 &ir_class_names,
                 &ir_global_tags,
+                &ir_param_tags,
                 &mut ir_skipped,
             )?
         {
