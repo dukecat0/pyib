@@ -990,3 +990,166 @@ fn the_verifier_catches_a_local_out_of_range() {
     let error = verify_func(&func).expect_err("should reject");
     assert!(error.message.contains("names local #3"), "{error}");
 }
+
+#[test]
+fn copy_and_swap_are_stack_shape_and_emit_nothing() {
+    // `a, b = b, a` in miniature: two loads, a SWAP, two stores. In SSA a
+    // value is immutable, so both opcodes only move ids around -- the emitter
+    // has to move runtime slots because its stack is memory.
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_FAST").val(json!("a")),
+            instruction("LOAD_FAST").val(json!("b")),
+            instruction("SWAP").count(2),
+            instruction("COPY").count(2),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["a", "b"]);
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    assert_eq!(
+        print_func(&func),
+        "\
+func f(a, b) {
+  bb0:  ; offset 0
+    %0 = load a
+    %1 = load b
+    return %1
+}
+"
+    );
+}
+
+#[test]
+fn unpack_sequence_becomes_one_subscript_per_target() {
+    // Every index is a constant, which is the whole difference from UNPACK_EX,
+    // so this needs no instruction of its own.
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_FAST").val(json!("pair")),
+            instruction("UNPACK_SEQUENCE").count(2),
+            instruction("STORE_FAST").val(json!("a")),
+            instruction("STORE_FAST").val(json!("b")),
+            instruction("LOAD_FAST").val(json!("a")),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["pair"]);
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let text = print_func(&func);
+    // Right to left, so the first element ends up on top and the STORE_FASTs
+    // that follow bind in source order.
+    assert!(text.contains("%1 = const 1"), "got {text}");
+    assert!(text.contains("%2 = %0[%1]"), "got {text}");
+    assert!(text.contains("%3 = const 0"), "got {text}");
+    assert!(text.contains("%4 = %0[%3]"), "got {text}");
+    assert!(text.contains("store a = %4"), "got {text}");
+    assert!(text.contains("store b = %2"), "got {text}");
+}
+
+#[test]
+fn a_none_jump_builds_the_comparison_the_opcode_folded_in() {
+    // CPython emits POP_JUMP_IF_NOT_NONE rather than IS_OP + a branch whenever
+    // the operand is the literal None, so `if x is None` never reaches IS_OP.
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_FAST").val(json!("x")),
+            instruction("POP_JUMP_IF_NOT_NONE").val(json!(offset_of(4))),
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("RETURN_VALUE"),
+            instruction("LOAD_FAST").val(json!("x")),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["x"]);
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let text = print_func(&func);
+    assert!(text.contains("%1 = const None"), "got {text}");
+    assert!(text.contains("%2 = %0 is not %1"), "got {text}");
+    // The negation went into the comparison, so the branch takes the jump when
+    // its condition holds -- unlike POP_JUMP_IF_FALSE, where the arms swap.
+    match &func.block(BlockId(0)).term {
+        Terminator::Branch { then_block, else_block, .. } => {
+            assert_eq!(*then_block, BlockId(2), "not-None jumps away");
+            assert_eq!(*else_block, BlockId(1), "None falls through");
+        }
+        other => panic!("expected a branch, got {other:?}"),
+    }
+}
+
+#[test]
+fn keyword_names_ride_the_call_rather_than_the_stack() {
+    // KW_NAMES names the *trailing* arguments of the call that follows; which
+    // parameter each fills is `bind_call_arguments`' answer, not the IR's.
+    let mut functions = HashSet::new();
+    functions.insert("g".to_owned());
+    let unit = function(
+        "f",
+        vec![
+            instruction("PUSH_NULL"),
+            instruction("LOAD_GLOBAL").val(json!("g")),
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("LOAD_CONST").val(json!(2)),
+            instruction("KW_NAMES").val(json!(["step"])),
+            instruction("CALL").count(2),
+            instruction("RETURN_VALUE"),
+        ],
+    );
+
+    let func = lower_unit(&unit, &functions, &no_classes()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    assert!(
+        print_func(&func).contains("call g(%0, step=%1)"),
+        "got {}",
+        print_func(&func)
+    );
+}
+
+#[test]
+fn keyword_names_with_no_call_after_them_are_refused() {
+    // They are not propagated along edges, because CPython puts the call
+    // immediately after. If that ever stopped holding, the names would drift
+    // onto some later call and bind the wrong argument -- so it refuses instead.
+    let unit = function(
+        "f",
+        vec![
+            instruction("KW_NAMES").val(json!(["step"])),
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("RETURN_VALUE"),
+        ],
+    );
+
+    let error = lower_unit(&unit, &no_functions(), &no_classes()).expect_err("should refuse");
+    assert!(error.message.contains("KW_NAMES with no call"), "{error}");
+}
+
+#[test]
+fn keywords_on_a_builtin_are_refused_rather_than_dropped() {
+    // `print(x, sep="")`: the emitter refuses it too, and dropping the names
+    // silently would print with the default separator.
+    let unit = function(
+        "f",
+        vec![
+            instruction("PUSH_NULL"),
+            instruction("LOAD_GLOBAL").val(json!("print")),
+            instruction("LOAD_FAST").val(json!("x")),
+            instruction("LOAD_CONST").val(json!("")),
+            instruction("KW_NAMES").val(json!(["sep"])),
+            instruction("CALL").count(2),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["x"]);
+
+    let error = lower_unit(&unit, &no_functions(), &no_classes()).expect_err("should refuse");
+    assert!(error.message.contains("keyword arguments"), "{error}");
+}

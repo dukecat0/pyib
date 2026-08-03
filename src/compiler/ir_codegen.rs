@@ -65,6 +65,30 @@ struct Slot<'ctx> {
     tag: PointerValue<'ctx>,
 }
 
+/// The first keyword naming no parameter of `qualname`, if there is one.
+///
+/// `None` when they all match, and also when the function has no recorded
+/// parameter list -- there is nothing to check against, and the same call
+/// through the emitter would report it.
+fn unknown_keyword<'a>(
+    state: &CompilerState<'_>,
+    qualname: &str,
+    kwnames: &'a [String],
+) -> Option<&'a String> {
+    let params = state.function_params.get(qualname)?;
+    kwnames.iter().find(|keyword| !params.contains(keyword))
+}
+
+/// The keyword names in the shape `bind_call_arguments` wants: `None` where
+/// there were none, so a call with no keywords takes exactly the path it took
+/// before this existed.
+fn keywords(kwnames: &[String]) -> Option<&[String]> {
+    match kwnames.is_empty() {
+        true => None,
+        false => Some(kwnames),
+    }
+}
+
 /// A synthetic instruction for the emitter helpers that take one only to build
 /// an error message. Nothing reads its operands.
 fn placeholder_instruction(name: &str, offset: usize) -> PyInstruction {
@@ -192,13 +216,19 @@ fn can_emit(
                         return Err("a range whose bounds were built elsewhere".to_owned());
                     }
                 }
-                ir::Inst::CallMethod { obj, name, .. } => {
+                ir::Inst::CallMethod { obj, name, kwnames, .. } => {
                     // A settled tag wins over the user-method rules, which is
                     // the order `emit_load_attr` uses -- and it has to be: a
                     // known string receiver settles `count` and `index`, which
                     // would otherwise fall through and index the *list* tables
                     // with a string id.
                     if builtin_method_kind(tags.tag(*obj), name).is_some() {
+                        // Only a user method reaches `bind_call_arguments`; a
+                        // builtin method's emitter takes its arguments
+                        // positionally and would drop the names silently.
+                        if !kwnames.is_empty() {
+                            return Err(format!("'{name}' is a builtin method with keywords"));
+                        }
                         continue;
                     }
                     if !state.uses_objects() || !state.is_method_name(name) {
@@ -216,16 +246,35 @@ fn can_emit(
                         ));
                     }
                 }
-                ir::Inst::Construct { class, .. } => {
+                ir::Inst::Construct { class, kwnames, .. } => {
                     let qualname = state.resolve_symbol(module, class);
                     if !state.classes.contains_key(&qualname) {
                         return Err(format!("'{class}' is not a class this program defines"));
                     }
+                    // The keywords have to name `__init__`'s parameters, and
+                    // `__init__` may be inherited -- so through the MRO, the
+                    // same way `emit_instantiate` finds it.
+                    if let Some(initializer) = state.resolve_member(&qualname, "__init__", false) {
+                        if let Some(unknown) = unknown_keyword(state, &initializer, kwnames) {
+                            return Err(format!(
+                                "'{class}.__init__' has no parameter named '{unknown}'"
+                            ));
+                        }
+                    }
                 }
-                ir::Inst::CallStatic { func: callee, .. } => {
+                ir::Inst::CallStatic { func: callee, kwnames, .. } => {
                     let qualname = state.resolve_symbol(module, callee);
                     if !state.functions.contains_key(&qualname) {
                         return Err(format!("call target '{callee}' is not a compiled unit"));
+                    }
+                    // A keyword naming no parameter is an error
+                    // `bind_call_arguments` raises at emission -- which is past
+                    // the point of no return here, where the emitter would still
+                    // have fallen back to a stub. Cheaper to catch the same case
+                    // early than to leave the two paths disagreeing about which
+                    // programs build.
+                    if let Some(unknown) = unknown_keyword(state, &qualname, kwnames) {
+                        return Err(format!("'{callee}' has no parameter named '{unknown}'"));
                     }
                     // A generator is *built* rather than called, with a
                     // different signature; the IR has no form for that yet.
@@ -978,7 +1027,7 @@ fn emit_inst<'ctx>(
             // emitter leaves on the stack and what `emit_iter_item` indexes.
             values.insert(*dst, value);
         }
-        ir::Inst::CallMethod { dst, obj, name, args } => {
+        ir::Inst::CallMethod { dst, obj, name, args, kwnames } => {
             let receiver = lookup(values, *obj, &func.name)?;
             let bound: Vec<StackValueInfo<'ctx>> = args
                 .iter()
@@ -998,13 +1047,20 @@ fn emit_inst<'ctx>(
                 Some(BuiltinMethod::Dict) => {
                     emit_dict_method(state, scratch, &instruction, name, bound)?
                 }
-                None => emit_method_call(state, scratch, &instruction, name, &bound, None)?,
+                None => emit_method_call(
+                    state,
+                    scratch,
+                    &instruction,
+                    name,
+                    &bound,
+                    keywords(kwnames),
+                )?,
             }
             let result = pop_value(state, scratch)?;
             emit_propagation_check(state, scratch, &instruction)?;
             values.insert(*dst, result);
         }
-        ir::Inst::Construct { dst, class, args } => {
+        ir::Inst::Construct { dst, class, args, kwnames } => {
             let qualname = state.resolve_symbol(&scratch.module, class);
             let bound: Vec<StackValueInfo<'ctx>> = args
                 .iter()
@@ -1013,14 +1069,21 @@ fn emit_inst<'ctx>(
             let instruction = placeholder_instruction("CALL", 0);
             // Pushes the instance rather than returning it, so it comes back off
             // the scratch stack.
-            emit_instantiate(state, scratch, &instruction, &qualname, &bound, None)?;
+            emit_instantiate(
+                state,
+                scratch,
+                &instruction,
+                &qualname,
+                &bound,
+                keywords(kwnames),
+            )?;
             let result = pop_value(state, scratch)?;
             // `__init__` can raise, and a callee that did has to redirect here
             // exactly as it would from the emitter.
             emit_propagation_check(state, scratch, &instruction)?;
             values.insert(*dst, result);
         }
-        ir::Inst::CallStatic { dst, func: callee, args } => {
+        ir::Inst::CallStatic { dst, func: callee, args, kwnames } => {
             let qualname = state.resolve_symbol(&scratch.module, callee);
             if !state.functions.contains_key(&qualname) {
                 return Err(format!("IR call target '{callee}' is not a compiled unit"));
@@ -1030,7 +1093,14 @@ fn emit_inst<'ctx>(
                 .map(|arg| lookup(values, *arg, &func.name).map(tagged))
                 .collect::<Result<Vec<_>, _>>()?;
             let instruction = placeholder_instruction("CALL", 0);
-            let result = emit_direct_call(state, scratch, &instruction, &qualname, &bound, None)?;
+            let result = emit_direct_call(
+                state,
+                scratch,
+                &instruction,
+                &qualname,
+                &bound,
+                keywords(kwnames),
+            )?;
             // A callee that raised has to redirect here exactly as it would
             // from the emitter, or an exception would be swallowed.
             emit_propagation_check(state, scratch, &instruction)?;

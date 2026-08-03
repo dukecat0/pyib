@@ -58,7 +58,18 @@ fn is_conditional_jump(opname: &str) -> bool {
             | "POP_JUMP_IF_TRUE"
             | "POP_JUMP_FORWARD_IF_TRUE"
             | "POP_JUMP_BACKWARD_IF_TRUE"
+            // `x is None` folded into the branch. CPython emits these instead
+            // of `IS_OP` + `POP_JUMP_IF_*` whenever the operand is the literal
+            // `None`, so a program that never writes `is` still reaches them --
+            // `if x is None` is the ordinary spelling.
+            | "POP_JUMP_IF_NONE"
+            | "POP_JUMP_IF_NOT_NONE"
     )
+}
+
+/// Whether this conditional jump tests against `None` rather than truthiness.
+fn tests_none(opname: &str) -> bool {
+    matches!(opname, "POP_JUMP_IF_NONE" | "POP_JUMP_IF_NOT_NONE")
 }
 
 fn is_unconditional_jump(opname: &str) -> bool {
@@ -167,6 +178,14 @@ struct Lowering<'a> {
     /// clearing this per block lost the callee and the call came out
     /// unresolved. Propagated exactly like `entry_params`.
     entry_callees: Vec<Option<Vec<Callee>>>,
+    /// Names set by a `KW_NAMES`, waiting for the `CALL` they belong to.
+    ///
+    /// Not propagated along edges the way callees are, because CPython emits
+    /// `KW_NAMES` immediately before its call -- nothing can come between them,
+    /// let alone a branch. Anything still pending when the block ends means
+    /// that assumption was wrong, and the block refuses rather than letting the
+    /// names drift onto a later call.
+    pending_kwnames: Option<Vec<String>>,
 }
 
 impl<'a> Lowering<'a> {
@@ -332,6 +351,10 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "UNARY_NEGATIVE"
             | "UNARY_NOT"
             | "POP_TOP"
+            | "KW_NAMES"
+            | "COPY"
+            | "SWAP"
+            | "UNPACK_SEQUENCE"
             | "CALL"
             | "CALL_FUNCTION"
             | "CALL_METHOD"
@@ -554,6 +577,7 @@ pub fn lower_unit(
         callees: Vec::new(),
         entry_params,
         entry_callees,
+        pending_kwnames: None,
     };
 
     // Reachable blocks in reverse postorder, then anything unreachable. Dead
@@ -581,6 +605,9 @@ pub fn lower_unit(
         };
         lowering.func.block_mut(block).params = params.clone();
         lowering.stack = params;
+        // Cleared, unlike the callees below: a `KW_NAMES` never survives its
+        // block, and one that tried to would be refused before reaching here.
+        lowering.pending_kwnames = None;
         // Seeded rather than cleared: a call whose arguments contain a branch
         // has its callee pushed in one block and consumed in another.
         lowering.callees = match &lowering.entry_callees[index] {
@@ -621,6 +648,9 @@ fn lower_block(
             if !is_last {
                 return Err(lowering.refuse(Some(instruction), "a terminator mid-block"));
             }
+            if lowering.pending_kwnames.is_some() {
+                return Err(lowering.refuse(Some(instruction), "KW_NAMES with no call after it"));
+            }
             lower_terminator(lowering, instruction, block, offset_to_block, next_run)?;
             return Ok(());
         }
@@ -628,6 +658,9 @@ fn lower_block(
         lower_inst(lowering, instruction, block)?;
     }
 
+    if lowering.pending_kwnames.is_some() {
+        return Err(lowering.refuse(run.last(), "KW_NAMES with no call after it"));
+    }
     // Fell off the end of the run: control continues into the next block, and
     // whatever is still on the stack goes with it as edge arguments.
     let Some(next) = next_run else {
@@ -683,7 +716,34 @@ fn lower_terminator(
     // Conditional: the condition is consumed here, and what remains goes down
     // *both* edges -- `POP_JUMP_IF_*` pops only the condition, so the two paths
     // continue with the same stack.
-    let cond = lowering.pop(instruction)?;
+    //
+    // The `_NONE` forms carry their comparison in the opcode, so the branch
+    // needs a condition built for it: an identity test against a `None`
+    // constant, which is exactly what `IS_OP` would have produced had CPython
+    // not folded the two together.
+    let cond = if tests_none(opname) {
+        let value = lowering.pop(instruction)?;
+        let none = lowering.func.new_value();
+        lowering.func.block_mut(block).insts.push(Inst::Const {
+            dst: none,
+            value: Const::None,
+        });
+        let dst = lowering.func.new_value();
+        let op = if opname == "POP_JUMP_IF_NONE" {
+            CmpOp::Is
+        } else {
+            CmpOp::IsNot
+        };
+        lowering.func.block_mut(block).insts.push(Inst::Cmp {
+            dst,
+            op,
+            lhs: value,
+            rhs: none,
+        });
+        dst
+    } else {
+        lowering.pop(instruction)?
+    };
     let args = lowering.stack.clone();
     let Some(next) = next_run else {
         return Err(lowering.refuse(Some(instruction), "a conditional jump ends the unit"));
@@ -696,8 +756,10 @@ fn lower_terminator(
     lowering.edge(fallthrough, &args, Some(instruction))?;
 
     // `IF_TRUE` jumps when true, `IF_FALSE` when false; the IR has one shape, so
-    // the two arms swap rather than the condition being negated.
-    let jumps_when_true = opname.contains("IF_TRUE");
+    // the two arms swap rather than the condition being negated. The `_NONE`
+    // forms always jump when their condition holds, because the negation went
+    // into the comparison above rather than into the branch.
+    let jumps_when_true = opname.contains("IF_TRUE") || tests_none(opname);
     let (then_block, else_block) = if jumps_when_true {
         (target, fallthrough)
     } else {
@@ -1038,6 +1100,61 @@ fn lower_inst(
         "POP_TOP" => {
             lowering.pop(instruction)?;
         }
+        // Both are pure stack shape, and in SSA that is all they are: a value
+        // is immutable, so duplicating its id is a duplicate of the value.
+        // The emitter has to move the runtime slots around (`emit_copy`,
+        // `emit_swap`) because its stack is memory.
+        "COPY" => {
+            let depth = instruction
+                .arg
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|value| *value >= 1)
+                .ok_or_else(|| lowering.refuse(Some(instruction), "COPY has an invalid depth"))?;
+            if lowering.stack.len() < depth {
+                return Err(lowering.refuse(Some(instruction), "COPY reaches below the stack"));
+            }
+            let value = lowering.stack[lowering.stack.len() - depth];
+            lowering.push(value);
+        }
+        "SWAP" => {
+            let depth = instruction
+                .arg
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|value| *value >= 2)
+                .ok_or_else(|| lowering.refuse(Some(instruction), "SWAP has an invalid depth"))?;
+            if lowering.stack.len() < depth {
+                return Err(lowering.refuse(Some(instruction), "SWAP reaches below the stack"));
+            }
+            let top = lowering.stack.len() - 1;
+            lowering.stack.swap(top, top + 1 - depth);
+        }
+        // `a, b = seq`. Every index is a constant here -- that is the whole
+        // difference from `UNPACK_EX` -- so this is n subscripts and no new
+        // instruction. Elements are pushed right to left, so the first lands on
+        // top, which is what the `STORE_FAST`s that follow expect.
+        "UNPACK_SEQUENCE" => {
+            let count = instruction
+                .arg
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or_else(|| {
+                    lowering.refuse(Some(instruction), "UNPACK_SEQUENCE missing element count")
+                })?;
+            let sequence = lowering.pop(instruction)?;
+            for index in (0..count).rev() {
+                let position = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Const {
+                    dst: position,
+                    value: Const::Int(index as i64),
+                });
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Subscript {
+                    dst,
+                    container: sequence,
+                    index: position,
+                });
+                lowering.push(dst);
+            }
+        }
         "BUILD_LIST" | "BUILD_TUPLE" => {
             let count = instruction
                 .arg
@@ -1222,6 +1339,24 @@ fn lower_inst(
                 .push(Inst::MakeFunction { dst, code });
             lowering.push(dst);
         }
+        // Names the trailing arguments of the next `CALL`, with no stack
+        // effect of its own.
+        "KW_NAMES" => {
+            let names = instruction
+                .argval
+                .as_array()
+                .ok_or_else(|| {
+                    lowering.refuse(Some(instruction), "KW_NAMES operand is not a tuple")
+                })?
+                .iter()
+                .map(|value| {
+                    value.as_str().map(str::to_owned).ok_or_else(|| {
+                        lowering.refuse(Some(instruction), "KW_NAMES entry is not a string")
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            lowering.pending_kwnames = Some(names);
+        }
         "CALL" | "CALL_FUNCTION" | "CALL_METHOD" => {
             let argc = instruction
                 .arg
@@ -1231,13 +1366,28 @@ fn lower_inst(
                 return Err(lowering.refuse(Some(instruction), "call has too few arguments"));
             }
             let args = lowering.stack.split_off(lowering.stack.len() - argc);
+            let kwnames = lowering.pending_kwnames.take().unwrap_or_default();
+            if kwnames.len() > args.len() {
+                return Err(lowering.refuse(Some(instruction), "more keyword names than arguments"));
+            }
             let Some(callee) = lowering.callees.pop() else {
                 return Err(lowering.refuse(Some(instruction), "call with no resolved callee"));
             };
+            // Only the three call shapes that reach `bind_call_arguments` can
+            // take names. A builtin with keywords (`print(x, sep="")`) is what
+            // the emitter refuses too, and `range` has no named parameters.
+            if !kwnames.is_empty()
+                && !matches!(callee, Callee::Static(_) | Callee::Class(_) | Callee::Method(_))
+            {
+                return Err(lowering.refuse(
+                    Some(instruction),
+                    "keyword arguments are only supported on user functions, classes and methods",
+                ));
+            }
             let dst = lowering.func.new_value();
             let inst = match callee {
-                Callee::Static(name) => Inst::CallStatic { dst, func: name, args },
-                Callee::Class(class) => Inst::Construct { dst, class, args },
+                Callee::Static(name) => Inst::CallStatic { dst, func: name, args, kwnames },
+                Callee::Class(class) => Inst::Construct { dst, class, args, kwnames },
                 // Nothing runs: the class exists already. The placeholder is
                 // the number the emitter pushes, and nothing ever reads it.
                 Callee::BuildClass => Inst::Const {
@@ -1278,7 +1428,7 @@ fn lower_inst(
                 }
                 Callee::Method(name) => {
                     let obj = lowering.pop(instruction)?;
-                    Inst::CallMethod { dst, obj, name, args }
+                    Inst::CallMethod { dst, obj, name, args, kwnames }
                 }
                 Callee::Builtin(builtin) => Inst::CallBuiltin { dst, builtin, args },
                 Callee::Unresolved => {

@@ -242,6 +242,8 @@ pub enum Inst {
         dst: ValueId,
         class: String,
         args: Vec<ValueId>,
+        /// Names for the trailing `args`, from a preceding `KW_NAMES`.
+        kwnames: Vec<String>,
     },
     /// `container[index]`.
     ///
@@ -316,12 +318,20 @@ pub enum Inst {
         obj: ValueId,
         name: String,
         args: Vec<ValueId>,
+        kwnames: Vec<String>,
     },
     /// A call to another compiled unit, resolved before the IR exists.
     CallStatic {
         dst: ValueId,
         func: String,
         args: Vec<ValueId>,
+        /// Names for the trailing `args`, from a preceding `KW_NAMES`.
+        ///
+        /// Carried as names rather than resolved to positions here: which
+        /// parameter each one fills, and which of the rest take defaults, is
+        /// `bind_call_arguments`' job, and it is the same answer the emitter
+        /// gets because it is the same function.
+        kwnames: Vec<String>,
     },
     /// `print(...)` and friends: a builtin the codegen knows how to emit.
     CallBuiltin {

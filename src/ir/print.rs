@@ -80,19 +80,34 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::SetAttr { obj, name, val } => format!("{obj}.{name} = {val}"),
         Inst::MakeFunction { dst, code } => format!("{dst} = makefunction {code}"),
         Inst::StoreGlobal { name, val } => format!("store global {name} = {val}"),
-        Inst::CallMethod { dst, obj, name, args } => {
-            format!("{dst} = {obj}.{name}({})", render_args(args))
+        Inst::CallMethod { dst, obj, name, args, kwnames } => {
+            format!("{dst} = {obj}.{name}({})", render_call_args(args, kwnames))
         }
-        Inst::Construct { dst, class, args } => {
-            format!("{dst} = new {class}({})", render_args(args))
+        Inst::Construct { dst, class, args, kwnames } => {
+            format!("{dst} = new {class}({})", render_call_args(args, kwnames))
         }
-        Inst::CallStatic { dst, func: callee, args } => {
-            format!("{dst} = call {callee}({})", render_args(args))
+        Inst::CallStatic { dst, func: callee, args, kwnames } => {
+            format!("{dst} = call {callee}({})", render_call_args(args, kwnames))
         }
         Inst::CallBuiltin { dst, builtin, args } => {
             format!("{dst} = builtin {}({})", builtin.name(), render_args(args))
         }
     }
+}
+
+/// Call arguments, with the trailing ones named where `KW_NAMES` named them:
+/// `f(%1, n=%2)`. The names sit on the *last* `kwnames.len()` arguments, which
+/// is the shape CPython leaves on the stack.
+fn render_call_args(args: &[super::types::ValueId], kwnames: &[String]) -> String {
+    let first_named = args.len().saturating_sub(kwnames.len());
+    args.iter()
+        .enumerate()
+        .map(|(index, arg)| match index.checked_sub(first_named) {
+            Some(named) if named < kwnames.len() => format!("{}={arg}", kwnames[named]),
+            _ => arg.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn render_args(args: &[super::types::ValueId]) -> String {

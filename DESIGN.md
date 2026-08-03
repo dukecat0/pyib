@@ -1442,6 +1442,87 @@ a genuine two-parameter merge fed by two edges carrying different values:
 was produced. It is an environment variable rather than a flag because the CLI
 is still two positional arguments — see *Loose ends*.
 
+### Counting programs instead of units
+
+Every blocker table above counts *units*, and that is the wrong denominator for
+the question the stage is actually answering. A unit emitted from the IR is
+worth nothing on its own: the flag is per program, so what "runs through the IR"
+means is that **every** unit of a program did. One refusal anywhere puts the
+whole program back on the emitter.
+
+Re-running the blocker scan with the sets unioned per program rather than per
+unit reorders the work list, because the two columns disagree about size:
+
+| | units blocked by this alone | programs blocked by this alone |
+|---|---|---|
+| `KW_NAMES` | 4 | **3** |
+| `UNPACK_SEQUENCE` | 2 | 2 |
+| `COPY` / `SWAP` | 1 | 2 |
+| `BINARY_SLICE` | 1 | 1 |
+| exceptions | 0 | 0 |
+
+Four units of `KW_NAMES` reads as a rounding error next to the 65 units that
+mention exceptions. But those four sit in three *different* programs — one of
+them `classes.py` — so one opcode was the last thing standing between three
+whole programs and the IR, while exceptions remain the last thing standing
+between none. A cheap item concentrated one-per-program is worth more than an
+expensive one spread thin, and only the program-level count can see that.
+
+### The cheap tail, measured that way
+
+`COPY`, `SWAP`, `UNPACK_SEQUENCE`, `POP_JUMP_IF_NONE` / `POP_JUMP_IF_NOT_NONE`,
+and `KW_NAMES`. Nothing here is deep; what picked them was the table above.
+
+* **`COPY` and `SWAP` cost nothing in SSA.** A value is immutable, so
+  duplicating its id *is* duplicating the value and swapping two ids is the
+  whole of `SWAP`. The emitter needs `emit_copy` and `emit_swap` because its
+  stack is memory; the IR needs no instruction at all. This is the first place
+  the SSA form has paid for itself in deleted work rather than in analysis.
+* **`UNPACK_SEQUENCE` is n subscripts.** Every index is a constant — that is
+  exactly what distinguishes it from `UNPACK_EX`, whose star slice has a runtime
+  length — so it lowers to `Subscript` against `Const` indices and reuses the
+  routing `emit_binary_subscr` already does. Elements are pushed right to left,
+  so the first lands on top for the `STORE_FAST`s that follow.
+* **The `_NONE` jumps carry their comparison in the opcode.** CPython emits
+  these instead of `IS_OP` plus a branch whenever the operand is the literal
+  `None`, so `if x is None` — the ordinary spelling — never reaches the `IS_OP`
+  that landed earlier. The lowerer builds the comparison the opcode folded in:
+  a `None` constant and a `Cmp`, which is what `IS_OP` would have produced. The
+  negation goes into the comparison rather than into the branch, so unlike
+  `POP_JUMP_IF_FALSE` these do *not* swap the arms.
+* **`KW_NAMES` rides the call.** `CallStatic`, `Construct` and `CallMethod` each
+  carry a `kwnames` list naming their trailing arguments, and codegen hands it
+  to `bind_call_arguments` — the same function the emitter uses, so which
+  parameter each name fills and which of the rest take defaults is one answer
+  rather than two. The names are deliberately *not* propagated along edges the
+  way callees are: CPython puts the call immediately after, and a block that
+  ends with names still pending refuses rather than letting them drift onto a
+  later call. A builtin with keywords (`print(x, sep="")`) is refused, which is
+  what the emitter does too, and a builtin *method* with keywords is refused in
+  `can_emit`, because those emitters take their arguments positionally and would
+  drop the names silently. A keyword naming no parameter is refused there as
+  well: `bind_call_arguments` would raise it at emission, which on this path is
+  past the point of no return, where the emitter would still have fallen back to
+  a stub — so the two paths would have disagreed about which programs build.
+
+| | before | after |
+|---|---|---|
+| units lowered | 257 | **267** |
+| emitted from the IR | 232 | **240** |
+| programs fully on the IR path | 36 | **43 of 88** |
+
+Ten units' worth of first-hit refusals bought seven programs, which is the
+ratio the unit table cannot predict: a refusal only costs a program if it is the
+*last* one that program has. For scale, the whole-program tag inference that
+preceded this (see Stage 2) was worth 218 → 232 emitted units and 26 → 36
+programs — nearly twice the units for barely more programs.
+
+`string_methods.py` is the one program that gained all of `KW_NAMES` and still
+did not move: it lowers completely now and `can_emit` refuses it, because
+`s.upper()` needs the lattice to *prove* `Tag::Str` and its receivers are module
+globals. That is the ceiling recorded under *Method calls*, not a gap in this
+work.
+
 ### Codegen from the IR
 
 `src/compiler/ir_codegen.rs`, not `src/ir/`: the IR must not know about
@@ -1522,6 +1603,33 @@ afterwards. A single-pass version answers `Int`, confidently and wrongly.
 `a_back_edge_widens_what_the_code_after_the_loop_sees` pins exactly that, and
 was written after checking that every other test still passed with the iteration
 bound set to one.
+
+**Globals and parameters are inferred whole-program**, because neither is a
+fact any single unit can establish. A global's type is whatever *some* unit
+stores into it and a parameter's is whatever *some* caller passes, so both are
+an outer fixpoint over the lowered program feeding the per-unit pass:
+`infer_global_tags` joins over every `StoreGlobal` and `infer_param_tags` over
+the arguments of every `CallStatic`, and the per-unit pass then seeds
+`LoadGlobal` and the parameter list from them. Parameters build on globals
+rather than jointly, since an argument is often a global load and the reverse —
+a global assigned from a parameter — is rare enough to leave conservative.
+
+Two things make it sound rather than merely optimistic:
+
+* The parameter fixpoint seeds `Bottom`, not `Top`. `Top` is a ceiling the join
+  never comes back down from, so a chain `a → b → c` read on the first round,
+  before `b`'s parameter was seeded, would poison `c` permanently. `Bottom`
+  means "no caller seen yet" and lets a real tag propagate hop by hop; the
+  entries still `Bottom` at the end are parameters no static call reaches, and
+  are stripped so codegen falls back to `Top` as before.
+* **A function some non-lowering unit calls keeps `Top` parameters.** Joining
+  over *visible* call sites only is exactly the way to specialise a function on
+  a type a hidden caller does not pass. Any function named by a unit that did
+  not lower — a module body blocked on an opcode, a class body, a helper that
+  refused — is marked and left alone.
+
+This is what makes a receiver provable often enough to matter: it was worth
+218 → 232 units emitted from the IR, and 26 → 36 whole programs.
 
 Everything here depends on nothing but `std`, so the tests build `Func`s by hand
 and assert on inferred tags **without constructing an LLVM context**. That is
