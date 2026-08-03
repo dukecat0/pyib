@@ -343,15 +343,26 @@ pub(crate) fn infer_param_tags(
     state: &CompilerState<'_>,
     lowered: &[(String, ir::Func)],
     globals: &ir::GlobalTags,
+    hidden_callees: &std::collections::HashSet<String>,
 ) -> ir::ParamTags {
     // The lattice has finite height; the bound only stops a malformed graph
     // spinning, matching the inner pass's `MAX_PASSES`.
     const MAX_PASSES: usize = 64;
-    // Seed every parameter `Bottom` so a lookup never misses to `Top` mid-fixpoint.
+    // Seed each parameter `Bottom` -- "no caller seen yet" -- so a lookup never
+    // misses to `Top` mid-fixpoint, *except* a function some non-lowering unit
+    // calls: its hidden caller can pass anything, so it starts and stays `Top`.
+    // The join only widens, so `Top` here is a ceiling nothing narrows below, and
+    // a hidden-caller function that itself lowers then passes `Top` on to
+    // everything it calls -- which is what keeps the whole result sound.
     let mut params = ir::ParamTags::new();
     for (_, func) in lowered {
+        let seed = if hidden_callees.contains(&func.name) {
+            ir::tags::Tag::Top
+        } else {
+            ir::tags::Tag::Bottom
+        };
         for index in 0..func.param_count {
-            params.insert((func.name.clone(), index), ir::tags::Tag::Bottom);
+            params.insert((func.name.clone(), index), seed);
         }
     }
     for _ in 0..MAX_PASSES {

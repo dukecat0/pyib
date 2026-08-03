@@ -779,10 +779,44 @@ fn compile_units_inner(
             })
             .collect();
         let globals = crate::ir::infer_global_tags(&lowered);
+        // Parameter inference joins the argument tags at every *visible* call
+        // site. A unit that does not lower is invisible to it, so a function
+        // that unit calls has a caller whose arguments are never counted -- and
+        // seeding its parameters from the calls that *are* visible would specialise
+        // it on a type some hidden caller does not pass. So any function a
+        // non-lowering unit (a module body blocked by an unsupported opcode, a
+        // class body, a helper that itself refuses) even *references* by name is
+        // marked here, and `infer_param_tags` leaves its parameters `Top`.
+        let mut hidden_callees: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let lowered_names: std::collections::HashSet<&str> =
+            lowered.iter().map(|(_, func)| func.name.as_str()).collect();
+        for unit in units {
+            if lowered_names.contains(unit.name.as_str()) {
+                continue;
+            }
+            for instruction in &unit.instructions {
+                // A callee is always loaded as a name -- pyib has no first-class
+                // functions -- so these are the only opcodes that can introduce
+                // a hidden call, and scanning them keeps a constant string that
+                // happens to match a function name from marking it.
+                if !matches!(
+                    instruction.opname.as_str(),
+                    "LOAD_GLOBAL" | "LOAD_NAME" | "LOAD_DEREF"
+                ) {
+                    continue;
+                }
+                if let Some(name) = crate::compiler::analysis::extract_name(instruction) {
+                    let qualname = state.resolve_symbol(&unit.module, &name);
+                    if state.functions.contains_key(&qualname) {
+                        hidden_callees.insert(qualname);
+                    }
+                }
+            }
+        }
         // Parameters build on globals: an argument may itself be a global load,
         // and the reverse dependency (a global assigned from a parameter) is
         // rare enough to leave conservative rather than run a joint fixpoint.
-        let params = infer_param_tags(&state, &lowered, &globals);
+        let params = infer_param_tags(&state, &lowered, &globals, &hidden_callees);
         (globals, params)
     } else {
         (crate::ir::GlobalTags::new(), crate::ir::ParamTags::new())
