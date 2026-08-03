@@ -324,6 +324,7 @@ pub(crate) fn try_emit_from_ir<'ctx>(
     spec: &SpecializationInfo,
     function_names: &std::collections::HashSet<String>,
     class_names: &std::collections::HashSet<String>,
+    global_tags: &ir::GlobalTags,
     skipped: &mut Vec<String>,
 ) -> Result<bool, String> {
     let Ok(func) = ir::lower_unit(unit, function_names, class_names) else {
@@ -337,7 +338,9 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         return Ok(false);
     }
     let module = unit.module.clone();
-    let tags = ir::infer_tags(&func);
+    // Seeded with the whole-program view of the module's globals, so a receiver
+    // loaded from a global settles its method routing instead of arriving `Top`.
+    let tags = ir::infer_tags_with_globals(&func, &module, global_tags);
     if let Err(reason) = can_emit(state, &func, &module, &tags) {
         skipped.push(format!("{}: {reason}", unit.name));
         return Ok(false);

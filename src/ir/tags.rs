@@ -16,6 +16,14 @@
 use super::types::{BinOp, Builtin, Const, Func, Inst, LocalId, Terminator, UnOp, ValueId};
 use std::collections::HashMap;
 
+/// A module-level binding's inferred tag, keyed by `(module, bare name)`.
+///
+/// The pair is the key because a global's name is module-local: two modules may
+/// each define `x`, and joining their stores would invent a type neither has.
+/// Imported names alias across modules and so miss here, which only costs a
+/// specialisation -- the read falls back to `Top`, never to a wrong tag.
+pub type GlobalTags = HashMap<(String, String), Tag>;
+
 /// What a value is known to be.
 ///
 /// `Int` and `Float` sit under `Number` because pyib has one runtime number
@@ -168,13 +176,26 @@ fn widen(values: &mut HashMap<ValueId, Tag>, id: ValueId, tag: Tag) -> bool {
     true
 }
 
-/// Infer a tag for every value in `func`.
+/// Infer a tag for every value in `func`, with no knowledge of globals.
+///
+/// Every `LoadGlobal` widens to `Top`. This is the pre-interprocedural view.
+///
+/// `allow(dead_code)`: the binary now always has a global env to hand, so this
+/// convenience form is reached only from the tests -- which is exactly where a
+/// hand-built `Func` with no module has no globals to seed from.
+#[allow(dead_code)]
+pub fn infer_tags(func: &Func) -> TagInfo {
+    infer_tags_with_globals(func, "", &GlobalTags::new())
+}
+
+/// Infer a tag for every value in `func`, seeding each `LoadGlobal` from
+/// `globals` under `func`'s module.
 ///
 /// A fixpoint rather than a single pass, for two reasons: a loop header's
 /// parameters take their tag from a back edge whose values are computed later,
 /// and locals are slots rather than SSA, so a `LoadLocal` sees the join of every
 /// store that reaches it.
-pub fn infer_tags(func: &Func) -> TagInfo {
+pub fn infer_tags_with_globals(func: &Func, module: &str, globals: &GlobalTags) -> TagInfo {
     let mut values: HashMap<ValueId, Tag> = HashMap::new();
     // Entry locals per block. `None` until an edge reaches the block, which is
     // what keeps unreachable code from seeding facts into live code.
@@ -242,8 +263,18 @@ pub fn infer_tags(func: &Func) -> TagInfo {
                         locals.insert(*local, tag);
                     }
                     // Shared between units and written by any of them, so no
-                    // single function's view of one is a fact.
-                    Inst::LoadGlobal { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
+                    // single function's view is a fact -- but the whole-program
+                    // pass (`infer_global_tags`) joins every store to the name
+                    // across every unit, and that join is a fact this can seed
+                    // from. Absent from the map means `Top`: an imported alias,
+                    // or a name nothing stores.
+                    Inst::LoadGlobal { dst, name } => {
+                        let tag = globals
+                            .get(&(module.to_owned(), name.clone()))
+                            .copied()
+                            .unwrap_or(Tag::Top);
+                        changed |= widen(&mut values, *dst, tag)
+                    }
                     // An attribute holds whatever was last written to it, from
                     // anywhere; nothing here can narrow that.
                     Inst::GetAttr { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
@@ -325,4 +356,49 @@ pub fn infer_tags(func: &Func) -> TagInfo {
     }
 
     TagInfo { values }
+}
+
+/// Infer one tag per module global, joined over every store in every unit.
+///
+/// This is the interprocedural half the per-function pass cannot do: a global's
+/// type is whatever *any* unit writes to it, so it is only knowable with all the
+/// units in hand. A store's value tag may itself depend on a global load, so
+/// this is a fixpoint too -- each round re-infers every function against the
+/// globals learned so far, then widens each global by the stores that produced.
+///
+/// Only ever widens, so it terminates for the same reason the inner pass does:
+/// the lattice has finite height. `units` pairs each function with its module,
+/// because a global's key is `(module, name)`.
+pub fn infer_global_tags(units: &[(String, Func)]) -> GlobalTags {
+    let mut globals = GlobalTags::new();
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        for (module, func) in units {
+            let tags = infer_tags_with_globals(func, module, &globals);
+            for block in &func.blocks {
+                for inst in &block.insts {
+                    if let Inst::StoreGlobal { name, val } = inst {
+                        let tag = tags.tag(*val);
+                        // A store whose value the pass has no tag for yet
+                        // (`Bottom`) claims nothing: joining it in would be a
+                        // no-op, and it will be revisited next round once the
+                        // value has one.
+                        if tag != Tag::Bottom {
+                            let key = (module.clone(), name.clone());
+                            let existing = globals.get(&key).copied().unwrap_or(Tag::Bottom);
+                            let joined = existing.join(tag);
+                            if joined != existing {
+                                globals.insert(key, joined);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    globals
 }

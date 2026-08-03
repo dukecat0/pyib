@@ -428,7 +428,7 @@ fn a_generator_is_refused_before_any_lowering() {
 
 // ----------------------------------------------------------- tag lattice
 
-use super::tags::{infer_tags, Tag};
+use super::tags::{infer_global_tags, infer_tags, infer_tags_with_globals, Tag};
 
 /// The tag of the value a single-block function returns.
 fn returned_tag(unit: &crate::compiler::CodeUnit) -> Tag {
@@ -807,6 +807,86 @@ fn a_global_and_a_call_are_not_claimed_to_be_anything() {
         Terminator::Return(value) => assert_eq!(tags.tag(value), Tag::Top),
         ref other => panic!("expected a return, got {other:?}"),
     }
+}
+
+/// A one-block function that stores `value` to module global `name`.
+fn stores_global(fn_name: &str, name: &str, value: Const) -> Func {
+    let mut func = Func::new(fn_name);
+    let entry = func.new_block(0);
+    let dst = func.new_value();
+    func.block_mut(entry).insts.push(Inst::Const { dst, value });
+    func.block_mut(entry).insts.push(Inst::StoreGlobal {
+        name: name.to_owned(),
+        val: dst,
+    });
+    func.block_mut(entry).term = Terminator::Return(dst);
+    func
+}
+
+/// A one-block function that loads module global `name` and returns it, paired
+/// with the value the load defines.
+fn loads_global(fn_name: &str, name: &str) -> (Func, ValueId) {
+    let mut func = Func::new(fn_name);
+    let entry = func.new_block(0);
+    let dst = func.new_value();
+    func.block_mut(entry).insts.push(Inst::LoadGlobal {
+        dst,
+        name: name.to_owned(),
+    });
+    func.block_mut(entry).term = Terminator::Return(dst);
+    (func, dst)
+}
+
+#[test]
+fn a_global_settles_to_what_the_program_stores_to_it() {
+    // One unit writes the global a string, another reads it. The reader alone
+    // cannot know the type -- see `a_global_and_a_call_are_not_claimed_to_be
+    // _anything` -- but the whole-program pass joins the store into it.
+    let writer = stores_global("m", "greeting", Const::Str("hi".to_owned()));
+    let (reader, loaded) = loads_global("f", "greeting");
+    let globals = infer_global_tags(&[
+        ("__main__".to_owned(), writer),
+        ("__main__".to_owned(), reader.clone()),
+    ]);
+    assert_eq!(globals.get(&("__main__".to_owned(), "greeting".to_owned())), Some(&Tag::Str));
+
+    let tags = infer_tags_with_globals(&reader, "__main__", &globals);
+    assert_eq!(tags.tag(loaded), Tag::Str);
+}
+
+#[test]
+fn a_global_written_two_types_widens_to_top() {
+    // Conservative by construction: a name assigned a string in one place and an
+    // int in another cannot be specialised, so the join must be `Top` and the
+    // reader must get no fact it would be wrong to trust.
+    let as_str = stores_global("m", "x", Const::Str("s".to_owned()));
+    let as_int = stores_global("g", "x", Const::Int(1));
+    let (reader, loaded) = loads_global("f", "x");
+    let globals = infer_global_tags(&[
+        ("__main__".to_owned(), as_str),
+        ("__main__".to_owned(), as_int),
+    ]);
+    assert_eq!(globals.get(&("__main__".to_owned(), "x".to_owned())), Some(&Tag::Top));
+
+    let tags = infer_tags_with_globals(&reader, "__main__", &globals);
+    assert_eq!(tags.tag(loaded), Tag::Top);
+}
+
+#[test]
+fn a_globals_type_does_not_leak_across_modules() {
+    // The key is `(module, name)`, so `x` being a string in one module says
+    // nothing about `x` in another -- reading the second still yields `Top`.
+    let writer = stores_global("a", "x", Const::Str("s".to_owned()));
+    let (reader, loaded) = loads_global("b", "x");
+    let globals = infer_global_tags(&[
+        ("mod_a".to_owned(), writer),
+        ("mod_b".to_owned(), reader.clone()),
+    ]);
+    assert_eq!(globals.get(&("mod_a".to_owned(), "x".to_owned())), Some(&Tag::Str));
+    assert_eq!(globals.get(&("mod_b".to_owned(), "x".to_owned())), None);
+
+    let tags = infer_tags_with_globals(&reader, "mod_b", &globals);
+    assert_eq!(tags.tag(loaded), Tag::Top);
 }
 
 // ------------------------------------------------------------- verifier

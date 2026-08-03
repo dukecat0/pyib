@@ -79,6 +79,15 @@ fn write_ir_report(units: &[compiler::CodeUnit], path: &Path) -> io::Result<()> 
     let names = ir::lower::function_names(units);
 
     let classes = ir::lower::class_names(units);
+    // The whole-program global tags, so the report's per-unit annotations show
+    // the same specialisation codegen sees rather than every global as `Top`.
+    let lowered_units: Vec<(String, ir::Func)> = units
+        .iter()
+        .filter_map(|unit| {
+            ir::lower_unit(unit, &names, &classes).ok().map(|func| (unit.module.clone(), func))
+        })
+        .collect();
+    let global_tags = ir::infer_global_tags(&lowered_units);
     let mut text = String::new();
     let mut lowered = 0usize;
     for unit in units {
@@ -99,7 +108,7 @@ fn write_ir_report(units: &[compiler::CodeUnit], path: &Path) -> io::Result<()> 
                     }
                     // Tag-annotated, so the lattice is inspectable on real
                     // programs rather than only in its own tests.
-                    let tags = ir::infer_tags(&func);
+                    let tags = ir::infer_tags_with_globals(&func, &unit.module, &global_tags);
                     text.push_str(&ir::print::print_func_tagged(&func, &tags));
                     text.push('\n');
                 }
