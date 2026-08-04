@@ -92,6 +92,8 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::CallBuiltin { dst, builtin, args } => {
             format!("{dst} = builtin {}({})", builtin.name(), render_args(args))
         }
+        Inst::Import { dst, module, .. } => format!("{dst} = import {module}"),
+        Inst::ImportFrom { dst, name, .. } => format!("{dst} = import from {name}"),
         Inst::FormatValue { dst, val } => format!("{dst} = format {val}"),
         Inst::BuildString { dst, parts } => {
             format!("{dst} = concat {}", render_args(parts))

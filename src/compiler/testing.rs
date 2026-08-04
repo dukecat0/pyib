@@ -74,6 +74,13 @@ impl CodeUnit {
         self.arg_count = names.len();
         self
     }
+
+    /// Marks the unit a module body, where `STORE_NAME` binds a global and an
+    /// import binding resolves through the alias map.
+    pub(crate) fn as_module_body(mut self) -> Self {
+        self.is_module_body = true;
+        self
+    }
 }
 
 /// The offset a jump lands on to reach instruction `index`.

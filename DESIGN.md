@@ -1586,15 +1586,63 @@ now.
 |---|---|---|
 | units lowered | 267 | **271** |
 | emitted from the IR | 240 | **243** |
-| programs fully on the IR path | 47 | **50 of 88** |
-
-The program figures count a class-body refusal as free, since the compile loop
-never emits one either way, and so read higher than the 43 recorded above.
+| programs fully on the IR path | 43 | **46 of 88** |
 
 Three of the four programs went all the way; `string_01.py` lowers completely
 and `can_emit` refuses it for `"{}".format(x)` — the same name-based method
 dispatch ceiling `string_methods.py` sits behind, one more program waiting on the
 lattice proving `Tag::Str` for a module global.
+
+### Imports, and a blocker that was hiding five others
+
+`IMPORT_NAME` and `IMPORT_FROM`, picked because they were the entire remaining
+blocker set for six programs. Both are compile-time only — pyib has no module
+object at runtime — so the lowering is stack discipline plus enough to find the
+resolution codegen needs: `Import` carries the name as *written* and the bytecode
+offset, because `collect_import_names` already resolved `from .api import X`
+against its package and the offset is the key into that answer. Reproducing the
+package rules in the lowerer would have been a second answer to a question that
+already has one.
+
+`STORE_NAME` after an `ImportFrom` had to learn the emitter's guard, and this is
+the part that would have been a wrong program rather than a refusal. The name
+resolves through the alias map to the *exporting* module's global, so storing the
+placeholder there overwrites the real value with a zero — a module body reading
+`LIMIT` after `from m import LIMIT` would have printed 0. The emitter has always
+skipped that store; codegen skips it now, which is what `Func::is_module_body`
+was added for, since inside a function the same name is an ordinary local.
+
+**Six programs unblocked, and none of them moved.** Every one of them hit the
+next refusal immediately:
+
+```text
+; __main__:<module> not lowered: the callee is a value, which needs an indirect call
+```
+
+`string.ascii_lowercase.upper()` loads `string` as a *value* and then calls a
+method on what comes back, and the same shape is behind `parser.add_argument(...)`
+and `shapes.plane.square.area(...)`. That is what a module reference is: the
+emitter resolves it at compile time through a marker on its stack, and the IR has
+no form for one, so the callee arrives as an ordinary SSA value with nothing
+resolvable about it.
+
+| | before | after |
+|---|---|---|
+| units lowered | 271 | **276** |
+| emitted from the IR | 243 | **247** |
+| programs fully on the IR path | 46 | **46 of 88** |
+
+Five units for zero programs is the *inverse* of what `KW_NAMES` bought, and the
+program-level blocker table is what predicted neither: it can only see the
+refusals a unit reaches, and a unit that stops at `IMPORT_NAME` never reaches the
+call it cannot resolve. So the table ranks by *first* refusal per program, which
+is exactly the "stacked behind each other" error it was built to avoid at the
+unit level. The fix is not a better table — it is to read a two-blocker program
+as two items of work rather than one, and to expect the second only after the
+first lands.
+
+Worth keeping regardless: module references are the next item, and they cannot be
+done without this one.
 
 ### Codegen from the IR
 

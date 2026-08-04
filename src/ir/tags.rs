@@ -339,6 +339,13 @@ pub fn infer_tags_full(
                     Inst::FormatValue { dst, .. } | Inst::BuildString { dst, .. } => {
                         changed |= widen(&mut values, *dst, Tag::Str)
                     }
+                    // A placeholder in every case but one -- an imported class
+                    // is carried as a real `TAG_CLASS` value -- and which it is
+                    // depends on the compile's symbol table rather than on
+                    // anything here.
+                    Inst::Import { dst, .. } | Inst::ImportFrom { dst, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::Top)
+                    }
                 }
             }
 

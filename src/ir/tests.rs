@@ -1187,6 +1187,35 @@ fn unpack_sequence_becomes_one_subscript_per_target() {
 }
 
 #[test]
+fn an_import_consumes_its_constants_and_leaves_a_placeholder() {
+    // `from m import f`: CPython pushes the level and the fromlist for
+    // `IMPORT_NAME`, and `IMPORT_FROM` reads a member off the module *without*
+    // consuming it -- the `POP_TOP` at the end of the statement does that. Get
+    // either half wrong and every stack depth after the import is off by one.
+    let unit = function(
+        "m",
+        vec![
+            instruction("LOAD_CONST").val(json!(0)),
+            instruction("LOAD_CONST").val(json!("f")),
+            instruction("IMPORT_NAME").val(json!("m")),
+            instruction("IMPORT_FROM").val(json!("f")),
+            instruction("STORE_NAME").val(json!("f")),
+            instruction("POP_TOP"),
+            instruction("RETURN_CONST").val(serde_json::Value::Null),
+        ],
+    )
+    .as_module_body();
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let text = print_func(&func);
+    assert!(text.contains("%2 = import m"), "got {text}");
+    assert!(text.contains("%3 = import from f"), "got {text}");
+    assert!(text.contains("store global f = %3"), "got {text}");
+    assert!(func.is_module_body, "the alias rules turn on this");
+}
+
+#[test]
 fn an_f_string_drops_its_format_spec_and_concatenates_the_rest() {
     // `f"n={x:>3}"`: a literal chunk, then the substitution, whose spec sits
     // *above* the value on the stack. Bit 2 of the oparg is what says so, and

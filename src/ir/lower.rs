@@ -377,6 +377,8 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "CONTAINS_OP"
             | "FORMAT_VALUE"
             | "BUILD_STRING"
+            | "IMPORT_NAME"
+            | "IMPORT_FROM"
     )
 }
 
@@ -516,6 +518,7 @@ pub fn lower_unit(
     }
 
     let mut func = Func::new(unit.name.clone());
+    func.is_module_body = unit.is_module_body;
     // Parameters first, so `LocalId` 0..param_count are exactly the parameters
     // and codegen can bind them positionally.
     for name in unit.varnames.iter().take(unit.arg_count) {
@@ -1156,6 +1159,34 @@ fn lower_inst(
                 });
                 lowering.push(dst);
             }
+        }
+        // `import m` / `from m import x`. Both are compile-time only here, so
+        // the lowering is stack discipline plus enough to find the resolution
+        // codegen needs: `IMPORT_NAME` consumes the level and fromlist
+        // constants CPython pushed for it, and `IMPORT_FROM` reads a member off
+        // the module *without* consuming it, because the `POP_TOP` at the end of
+        // the statement is what removes it.
+        "IMPORT_NAME" => {
+            let module = name_of(instruction).unwrap_or_default();
+            lowering.pop(instruction)?; // fromlist
+            lowering.pop(instruction)?; // level
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::Import {
+                dst,
+                module,
+                offset: instruction.offset,
+            });
+            lowering.push(dst);
+        }
+        "IMPORT_FROM" => {
+            let name = name_of(instruction).unwrap_or_default();
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::ImportFrom {
+                dst,
+                name,
+                offset: instruction.offset,
+            });
+            lowering.push(dst);
         }
         // `f"a{x}b"`: one `FORMAT_VALUE` per substitution, then a `BUILD_STRING`
         // over the whole thing -- literal chunks included, as ordinary string

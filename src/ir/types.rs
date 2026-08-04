@@ -350,6 +350,31 @@ pub enum Inst {
         dst: ValueId,
         val: ValueId,
     },
+    /// `IMPORT_NAME`. pyib has no module objects at runtime -- an import is
+    /// resolved entirely at compile time, and what reaches here only has to
+    /// produce the placeholder the `STORE_NAME` or `IMPORT_FROM` after it
+    /// expects.
+    ///
+    /// `module` is the name as *written*, which for `from .api import X` is only
+    /// `api`; `offset` is what lets codegen find the absolute name that
+    /// `collect_import_names` already resolved for this site. Neither the
+    /// package rules nor the module availability check belong in the IR: both
+    /// need the whole compile's view of which modules exist.
+    Import {
+        dst: ValueId,
+        module: String,
+        offset: usize,
+    },
+    /// `IMPORT_FROM`: one member off the module `Import` left on the stack,
+    /// which it does *not* consume.
+    ///
+    /// Also a placeholder, with one exception codegen handles: a class is the
+    /// one imported thing pyib can carry as a value.
+    ImportFrom {
+        dst: ValueId,
+        name: String,
+        offset: usize,
+    },
     /// `BUILD_STRING`: the parts of an f-string, concatenated left to right.
     ///
     /// A part is either a literal chunk or a `FormatValue` result, so they are
@@ -447,7 +472,9 @@ impl Inst {
             | Inst::CallStatic { dst, .. }
             | Inst::CallBuiltin { dst, .. }
             | Inst::FormatValue { dst, .. }
-            | Inst::BuildString { dst, .. } => Some(*dst),
+            | Inst::BuildString { dst, .. }
+            | Inst::Import { dst, .. }
+            | Inst::ImportFrom { dst, .. } => Some(*dst),
             Inst::StoreLocal { .. }
             | Inst::StoreGlobal { .. }
             | Inst::SetAttr { .. }
@@ -459,7 +486,14 @@ impl Inst {
     /// Every value this instruction reads, in operand order.
     pub fn used_values(&self) -> Vec<ValueId> {
         match self {
-            Inst::Const { .. } | Inst::LoadLocal { .. } | Inst::LoadGlobal { .. } => Vec::new(),
+            // An import reads nothing: the module it names is a compile-time
+            // fact, and `ImportFrom` leaves the module value it reads from
+            // untouched on the stack rather than consuming it.
+            Inst::Const { .. }
+            | Inst::LoadLocal { .. }
+            | Inst::LoadGlobal { .. }
+            | Inst::Import { .. }
+            | Inst::ImportFrom { .. } => Vec::new(),
             Inst::Bin { lhs, rhs, .. } | Inst::Cmp { lhs, rhs, .. } => vec![*lhs, *rhs],
             Inst::Un { val, .. }
             | Inst::StoreLocal { val, .. }
@@ -633,6 +667,13 @@ pub struct Func {
     /// Bytecode offset each block starts at, for the printer and for mapping a
     /// jump target back to a block during lowering.
     pub block_offsets: Vec<usize>,
+    /// Whether this unit is a module body.
+    ///
+    /// Carried because two rules turn on it and neither can be recovered from
+    /// the IR: `STORE_NAME` binds a global only here, and an import binding is
+    /// resolved through the alias map only here -- inside a function the same
+    /// name is an ordinary local.
+    pub is_module_body: bool,
     next_value: u32,
 }
 
@@ -644,6 +685,7 @@ impl Func {
             locals: Vec::new(),
             blocks: Vec::new(),
             block_offsets: Vec::new(),
+            is_module_body: false,
             next_value: 0,
         }
     }

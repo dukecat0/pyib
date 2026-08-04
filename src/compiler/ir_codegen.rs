@@ -149,6 +149,21 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
     }
 }
 
+/// The absolute module an `IMPORT_NAME` names.
+///
+/// `collect_import_names` resolved it once, against the importing module, and
+/// everything else reads that map -- which is what stops the alias pass and the
+/// lowering from disagreeing about which module `from .api import X` means. The
+/// written name is the fallback for an import the map does not carry, exactly as
+/// in the emitter.
+fn import_source(state: &CompilerState<'_>, unit_name: &str, module: &str, offset: usize) -> String {
+    state
+        .import_names
+        .get(&(unit_name.to_owned(), offset))
+        .cloned()
+        .unwrap_or_else(|| module.to_owned())
+}
+
 /// Whether `emit_to_string` has an answer for a value the lattice settled.
 ///
 /// Its known-tag arms, read the other way round. `None` from `known_tag_of` is a
@@ -344,6 +359,20 @@ fn can_emit(
                     // and one can arrive with no compile-time tag at all.
                     if state.uses_paths && is_path_attribute(name) {
                         return Err(format!("'{name}' is also a Path attribute"));
+                    }
+                }
+                // A module pyib cannot build binds nothing, and reading one of
+                // its names traps where it is used -- that much the emitter
+                // does too. A module it has never heard of is a compile error
+                // there, and this has to *refuse* rather than reproduce it: a
+                // failure here is fatal, while the same failure on the emitter's
+                // path leaves a non-`__main__` module droppable.
+                ir::Inst::Import { module, offset, .. } => {
+                    let source = import_source(state, &func.name, module, *offset);
+                    if !state.unavailable_modules.contains(&source)
+                        && !state.known_modules.contains(&source)
+                    {
+                        return Err(format!("'{source}' is not a module pyib can build"));
                     }
                 }
                 // Both render with `str()`, which has no answer for a container
@@ -731,6 +760,18 @@ fn emit_inst<'ctx>(
         }
         ir::Inst::StoreGlobal { name, val } => {
             let runtime = lookup(values, *val, &func.name)?;
+            // `from m import x` ends in a `STORE_NAME x` whose value is the
+            // placeholder `ImportFrom` left behind, and the name resolves
+            // through the alias map to *m*'s global -- so storing here would
+            // overwrite the exporting module's real value with a zero. Only at
+            // module level: inside a function the same name is an ordinary
+            // local, which the lowerer would have made a `StoreLocal` anyway.
+            let bound = qualify(&scratch.module, name);
+            if func.is_module_body
+                && (state.aliases.contains_key(&bound) || state.module_refs.contains_key(&bound))
+            {
+                return Ok(());
+            }
             // Binding a `def` or a class: `collect_module_globals` gives those
             // no storage, because a call resolves them by name at its own site.
             // The emitter writes them into a local alloca nothing reads, so
@@ -1131,6 +1172,37 @@ fn emit_inst<'ctx>(
                 }
             };
             values.insert(*dst, result);
+        }
+        // Nothing to emit: the binding was resolved at compile time, and what
+        // the stack wants is the placeholder the `STORE_NAME` or `IMPORT_FROM`
+        // after it consumes. Availability was settled by `can_emit`.
+        ir::Inst::Import { dst, .. } => {
+            values.insert(
+                *dst,
+                RuntimeValue {
+                    value: state.f64_type.const_float(0.0),
+                    tag: tag_const(state, TAG_NUMBER),
+                },
+            );
+        }
+        // A class is the one imported thing pyib can carry as a value, and
+        // `class_values.py` is why it must: a name bound this way can be called.
+        ir::Inst::ImportFrom { dst, offset, .. } => {
+            let resolved = state
+                .import_from_symbols
+                .get(&(func.name.clone(), *offset))
+                .map(|target| state.resolve_symbol_key(target));
+            let value = match resolved.and_then(|key| state.classes.get(&key)) {
+                Some(info) => RuntimeValue {
+                    value: state.f64_type.const_float(info.index as f64),
+                    tag: tag_const(state, TAG_CLASS),
+                },
+                None => RuntimeValue {
+                    value: state.f64_type.const_float(0.0),
+                    tag: tag_const(state, TAG_NUMBER),
+                },
+            };
+            values.insert(*dst, value);
         }
         // The same helper `str()` reaches, which is what makes an f-string
         // substitution and an explicit `str(x)` render identically here as they
