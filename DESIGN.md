@@ -2397,6 +2397,76 @@ is what makes the lattice checkable against a real program:
 **Stage 3 — `degen`.** Generator lowering as a pass; delete `gen_frame` from the
 unit state.
 
+*Design note, measured before any code, in the shape the exceptions one took.*
+
+**What a generator is here.** Every other unit keeps its frame in allocas,
+because the frame dies when the function returns. A generator's does not, so it
+gets a heap frame and its body becomes a state machine: the entry switches on a
+resume index, `YIELD_VALUE` records the next one and returns, and falling off
+the end reports done. `UnitState` already reaches its frame through pointers, so
+pointing them at heap memory left every other emitter unchanged — which is why
+this fits in 482 lines today and why the IR has to be careful not to lose that.
+
+**The measurement that decides the pass.** Over the 50 generator units in
+`tests/`: 31 have one `yield`, 11 have two, 6 have three. None contains a `try`.
+None returns a value. And the number that matters — **what is on the operand
+stack across a suspension, besides the value being yielded: nothing at 67 of the
+72 sites, one value at 3, two at 5.** Locals need no attention at all, because a
+generator's already live in the frame.
+
+So the spilling this needs is tiny, and there is a way to do it with no new
+instruction: **a spill becomes an ordinary local.** The pass allocates
+`$spill0`-style locals, stores the live values before the yield and reloads them
+after, and codegen's existing frame machinery carries them because a generator's
+locals *are* frame slots. `GeneratorInfo::local_count` grows to match.
+
+**The shape.** `Terminator::Yield { value, resume }`, which the top-level sketch
+already has, erased by `degen` before codegen. The entry switch stays in codegen
+rather than becoming IR: it is keyed on resume points, and turning those into IR
+blocks and a `Switch` terminator buys nothing over the `resume_offsets` list
+codegen already dispatches on — only now the list holds block ids.
+
+`yield from` needs no construct of its own. `SEND` steps a sub-iterator and
+branches on done, which is exactly `ForIter`'s two edges, with the body yielding
+what it stepped: `GET_YIELD_FROM_ITER`, `SEND`, `YIELD_VALUE`,
+`JUMP_BACKWARD_NO_INTERRUPT` is a loop, and lowering it as one is the whole
+translation. `CLEANUP_THROW` and `INTRINSIC_STOPITERATION_ERROR` are reachable
+only through `throw()` and an escaping `StopIteration`, neither of which pyib
+models, so both become the `Trap` terminator the sketch has and the emitter
+already emits.
+
+**Three parts, in order, because the first is worth having on its own.**
+
+1. **Build a generator from IR-emitted code.** A generator is *built* at its
+   call site rather than called, so it is its own instruction —
+   `MakeGenerator` — which gives the lattice somewhere to say `Tag::Generator`
+   and codegen a one-line arm onto `emit_make_generator`, through
+   `bind_call_arguments` like any call, because the frame's parameter slots are
+   where `LOAD_FAST` will look and a defaulted parameter left unfilled reads
+   whatever `malloc` returned. No generator body is lowered by this step.
+
+   *Landed, and one thing was learned by getting it wrong first.* The tag looked
+   like enough to let `GetIter` accept a generator too — it is not.
+   `Terminator::ForIter` is a *counted* loop and nothing else: it computes
+   `has_next` from a length and fetches by index, so pointing it at a generator
+   id read a garbage length and the loop exited immediately, silently, with the
+   right exit code. Driving a generator needs the second loop shape, which is
+   step 3's business. What the guard says now is narrower than what it said
+   before — a loop over a provable list or range in a program that happens to
+   define a generator elsewhere is a counted loop like any other, and emits like
+   one — and the call-site refusals are gone.
+2. **Lower a generator body**: skip the `RETURN_GENERATOR` prologue the entry
+   switch skips anyway, `Yield` as a terminator, `SEND` as a loop, the two traps.
+3. **The `degen` pass**: split at each `Yield`, spill what crosses it into
+   locals, hand codegen the resume blocks, and delete `gen_frame` from
+   `UnitState`.
+
+**What it is worth.** 41 units in six programs, and generator support alone
+completes three of them (`generators`, `iter_table_dispatch`, `yield_from`); the
+other three are held by the comprehension-in-a-call refusal above and by an
+unrelated import blocker. `send()` with a value, `throw()`, `close()` and
+generator expressions stay unmodelled, exactly as they are today.
+
 **Stage 4 — NaN boxing.** Runtime ABI and codegen only, because the IR is
 representation agnostic. This is the payoff for having done 0–1 first.
 

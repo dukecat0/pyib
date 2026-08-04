@@ -2126,6 +2126,16 @@ fn lower_inst(
             }
             let dst = lowering.func.new_value();
             let inst = match callee {
+                // Calling a generator function runs none of it: it reserves a
+                // frame and leaves it suspended, so it is its own instruction
+                // rather than a call whose callee happens to be one.
+                Callee::Static(name)
+                    if lowering
+                        .symbols
+                        .is_generator(&lowering.symbols.resolve(&lowering.unit.module, &name)) =>
+                {
+                    Inst::MakeGenerator { dst, func: name, args, kwnames }
+                }
                 Callee::Static(name) => Inst::CallStatic { dst, func: name, args, kwnames },
                 // The class was pushed as a value, so it comes back off the
                 // stack beneath the arguments that were just taken.

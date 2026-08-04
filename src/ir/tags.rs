@@ -75,6 +75,13 @@ pub enum Tag {
     /// stays untracked -- the code lives in the instance and the handler's match
     /// walks the parent chain at runtime.
     Exception,
+    /// A suspended generator: what calling a generator function leaves behind.
+    ///
+    /// Iterating one is not a counted loop -- there is no length to reach, only
+    /// "step it again" -- so this is the tag `GetIter` reads to tell the two
+    /// apart, and the reason a program that merely *defines* a generator no
+    /// longer has to keep every loop on the emitter path.
+    Generator,
     /// An exception *class* named in the source: `ValueError`, or a subclass.
     ///
     /// A separate tag because the two are not interchangeable anywhere they are
@@ -414,6 +421,12 @@ pub fn infer_tags_full(
                     // `function_return_tags` for this and the IR has no
                     // equivalent yet.
                     Inst::CallStatic { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
+                    // Building one is the only way to get a generator, so this
+                    // is where the tag comes from -- and `GetIter` needs it to
+                    // tell a counted loop from driving a generator.
+                    Inst::MakeGenerator { dst, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::Generator)
+                    }
                     // A method on a receiver the lattice settled is a *builtin*
                     // method, and those have fixed result types.
                     Inst::CallMethod { dst, obj, name, .. } => {

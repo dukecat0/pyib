@@ -209,6 +209,8 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         // these two tags.
         Tag::Exception => Some(TAG_EXCEPTION),
         Tag::ExcClass => Some(TAG_EXC_CLASS),
+        // What `emit_get_iter` reads to drive a generator rather than count.
+        Tag::Generator => Some(TAG_GENERATOR),
         Tag::Top | Tag::Bottom => None,
     }
 }
@@ -310,15 +312,19 @@ fn can_emit(
                         return Err(format!("'{name}' is not an exception class here"));
                     }
                 }
-                // A counted loop over a range, sequence, dict or string.
+                // A counted loop over a range, sequence, dict or string -- or a
+                // generator, which is none of those.
                 //
-                // Generators are refused wholesale. Driving one is not a counted
-                // loop -- there is no length to reach, only "call it again" --
-                // and `emit_get_iter` decides which shape to emit from the
-                // iterable's *compile-time* tag, trapping when a generator
-                // arrives without one. Rather than reproduce that second
-                // decision here, a program defining a generator keeps the
-                // emitter path for its loops.
+                // Driving a generator is not a counted loop: there is no length
+                // to reach, only "step it again". `Terminator::ForIter` is the
+                // counted shape and nothing else, so a generator is refused
+                // here -- and so is an iterable the lattice cannot settle, in a
+                // program where one *could* arrive.
+                //
+                // Narrower than "this program defines generators", which is
+                // what it used to say: a loop over a provable list or range in
+                // a program that happens to define a generator elsewhere is a
+                // counted loop like any other, and now emits like one.
                 //
                 // A range must have been built in *this* block, so codegen still
                 // holds its bounds. One that crossed an edge arrives carrying
@@ -327,8 +333,12 @@ fn can_emit(
                 // `range(2, 10, 3)` would iterate the wrong numbers rather than
                 // fail. Refusing keeps that unreachable.
                 ir::Inst::GetIter { iterable, .. } => {
-                    if !state.generators.is_empty() {
-                        return Err("this program defines generators".to_owned());
+                    let tag = tags.tag(*iterable);
+                    if tag == ir::tags::Tag::Generator {
+                        return Err("a loop that drives a generator".to_owned());
+                    }
+                    if !state.generators.is_empty() && tag == ir::tags::Tag::Top {
+                        return Err("an iterable that may be a generator".to_owned());
                     }
                     if tags.tag(*iterable) == ir::tags::Tag::Range
                         && !block.insts.iter().any(|earlier| {
@@ -413,10 +423,11 @@ fn can_emit(
                     if let Some(unknown) = unknown_keyword(state, &qualname, kwnames) {
                         return Err(format!("'{callee}' has no parameter named '{unknown}'"));
                     }
-                    // A generator is *built* rather than called, with a
-                    // different signature; the IR has no form for that yet.
+                    // A generator is *built* rather than called, and the lowerer
+                    // says so with `MakeGenerator`. One reaching here means the
+                    // two disagree about which units are generators.
                     if state.generators.contains_key(&qualname) {
-                        return Err(format!("'{callee}' is a generator"));
+                        return Err(format!("'{callee}' is a generator lowered as a call"));
                     }
                 }
                 // A global only has storage if `collect_module_globals` gave it
@@ -1325,6 +1336,33 @@ fn emit_inst<'ctx>(
             // from the emitter, or an exception would be swallowed.
             emit_propagation_check(state, scratch, &instruction)?;
             values.insert(*dst, result);
+        }
+        // Building one runs none of the body, so there is no propagation check
+        // after it: nothing can have raised yet.
+        ir::Inst::MakeGenerator { dst, func: callee, args, kwnames } => {
+            let qualname = resolve_ir_name(state, &scratch.module, callee);
+            if !kwnames.is_empty() {
+                return Err(format!("'{callee}' is a generator taking keyword arguments"));
+            }
+            let supplied: Vec<StackValueInfo<'ctx>> = args
+                .iter()
+                .map(|arg| lookup(values, *arg, &func.name).map(|v| tagged_by(v, tags, *arg)))
+                .collect::<Result<Vec<_>, _>>()?;
+            // Through `bind_call_arguments`, exactly as an ordinary call is:
+            // the frame's parameter slots are where `LOAD_FAST` will look, so a
+            // parameter left to its default has to be filled in here or the
+            // body reads whatever `malloc` returned.
+            let instruction = placeholder_instruction("CALL", 0);
+            let bound = bind_call_arguments(
+                state,
+                scratch,
+                &instruction,
+                &qualname,
+                &supplied,
+                keywords(kwnames),
+            )?;
+            let generator = emit_make_generator(state, scratch, &qualname, &bound)?;
+            values.insert(*dst, generator);
         }
         ir::Inst::CallBuiltin { dst, builtin, args } => {
             let bound: Vec<StackValueInfo<'ctx>> = args

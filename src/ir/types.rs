@@ -366,6 +366,19 @@ pub enum Inst {
         /// gets because it is the same function.
         kwnames: Vec<String>,
     },
+    /// `gen(...)` where `gen` is a generator function: reserve a frame and
+    /// leave it suspended at its first resume point.
+    ///
+    /// Its own instruction rather than a `CallStatic`, because calling is not
+    /// what happens: nothing of the body runs until something iterates it. That
+    /// distinction is also what gives the lattice somewhere to say
+    /// `Tag::Generator`, which is what a `GetIter` on the result needs.
+    MakeGenerator {
+        dst: ValueId,
+        func: String,
+        args: Vec<ValueId>,
+        kwnames: Vec<String>,
+    },
     /// `print(...)` and friends: a builtin the codegen knows how to emit.
     CallBuiltin {
         dst: ValueId,
@@ -592,6 +605,7 @@ impl Inst {
             | Inst::Construct { dst, .. }
             | Inst::CallMethod { dst, .. }
             | Inst::CallStatic { dst, .. }
+            | Inst::MakeGenerator { dst, .. }
             | Inst::CallBuiltin { dst, .. }
             | Inst::FormatValue { dst, .. }
             | Inst::BuildString { dst, .. }
@@ -706,6 +720,7 @@ impl Inst {
             Inst::SetAttr { obj, val, .. } => vec![*obj, *val],
             Inst::CallStatic { args, .. }
             | Inst::CallBuiltin { args, .. }
+            | Inst::MakeGenerator { args, .. }
             | Inst::Construct { args, .. } => args.clone(),
             Inst::CallMethod { obj, args, .. } => {
                 let mut used = vec![*obj];

@@ -1732,6 +1732,41 @@ fn a_raise_with_no_handler_leaves_the_function() {
 }
 
 #[test]
+fn calling_a_generator_function_builds_one_rather_than_calling_it() {
+    // None of the body runs at the call site: it reserves a frame and leaves it
+    // suspended. That is a different instruction, not a call whose callee
+    // happens to be a generator -- and it is where `Tag::Generator` comes from,
+    // which is what tells a counted loop from driving one.
+    let unit = function(
+        "m",
+        vec![
+            instruction("PUSH_NULL"),
+            instruction("LOAD_NAME").val(json!("gen")),
+            instruction("CALL").count(0),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .as_module_body();
+
+    let mut functions = no_functions();
+    functions.insert("gen".to_owned());
+    let symbols = Symbols::new(
+        HashMap::new(),
+        ["__main__:gen".to_owned()].into_iter().collect(),
+        HashSet::new(),
+        HashSet::new(),
+        ["__main__:gen".to_owned()].into_iter().collect(),
+        ["__main__:gen".to_owned()].into_iter().collect(),
+    );
+
+    let func = lower_unit(&unit, &functions, &no_classes(), &symbols).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let text = print_func(&func);
+    assert!(text.contains("%0 = generator gen()"), "got {text}");
+    assert_eq!(infer_tags(&func).tag(ValueId(0)), Tag::Generator);
+}
+
+#[test]
 fn a_comprehension_appends_past_the_values_between_it_and_its_list() {
     // 3.12 inlines a comprehension, so the list it is filling sits *under* the
     // iterator and the element while the loop runs -- `LIST_APPEND 2` here. The

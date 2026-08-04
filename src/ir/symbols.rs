@@ -148,6 +148,12 @@ impl Symbols {
         self.class_names.contains(qualname)
     }
 
+    /// Whether `qualname` is a generator function, which is *built* at its call
+    /// site rather than called.
+    pub fn is_generator(&self, qualname: &str) -> bool {
+        self.generators.contains(qualname)
+    }
+
     /// The key a bare name refers to inside `module`.
     ///
     /// A definition in the module itself wins over an import of the same name,

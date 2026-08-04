@@ -101,6 +101,9 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::CallStatic { dst, func: callee, args, kwnames } => {
             format!("{dst} = call {callee}({})", render_call_args(args, kwnames))
         }
+        Inst::MakeGenerator { dst, func: callee, args, kwnames } => {
+            format!("{dst} = generator {callee}({})", render_call_args(args, kwnames))
+        }
         Inst::CallBuiltin { dst, builtin, args } => {
             format!("{dst} = builtin {}({})", builtin.name(), render_args(args))
         }
