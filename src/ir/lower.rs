@@ -499,6 +499,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "BUILD_STRING"
             | "IMPORT_NAME"
             | "IMPORT_FROM"
+            | "BINARY_SLICE"
     )
 }
 
@@ -1067,6 +1068,22 @@ fn lower_inst(
             // A name that resolves to something callable becomes a pending
             // callee rather than a value: pyib has no first-class functions in
             // this subset, so it can never be anything else.
+            // Between `LOAD_BUILD_CLASS` and its `CALL`, a name is a *base
+            // class* being passed as an argument rather than something to call.
+            // Resolving it to a callee left the argument off the value stack and
+            // the class definition refused for "too few arguments" -- which is
+            // every program that subclasses anything. The emitter pushes a
+            // placeholder here for the same reason, and nothing reads it: the
+            // bases were resolved by `collect_classes` before this ran.
+            if matches!(lowering.callees.last(), Some(Callee::BuildClass)) {
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Const {
+                    dst,
+                    value: Const::Int(0),
+                });
+                lowering.push(dst);
+                return Ok(());
+            }
             // A module reference is checked first and only for the loads that
             // can carry one -- `LOAD_FAST` never names a module -- which is the
             // order `emit_load` uses.
@@ -1102,11 +1119,47 @@ fn lower_inst(
                 lowering.callees.push(callee);
                 return Ok(());
             }
+            // The name resolved to nothing callable, so it is a value -- but a
+            // `LOAD_GLOBAL` with bit 0 set folded a `PUSH_NULL` into itself, and
+            // that marker still has to exist. Without it `sep.join(parts)` --
+            // where 3.12 spells the marker this way and the attribute load
+            // carries no method bit -- reached its `CALL` with nothing pending
+            // and refused for a callee it had simply dropped.
+            if instruction.opname == "LOAD_GLOBAL" && instruction.arg.is_some_and(|arg| arg & 1 == 1)
+            {
+                lowering.callees.push(Callee::Unresolved);
+            }
             // `LOAD_FAST` is the only load that certainly names a local; the
             // others reach a module-level binding, and treating one as a local
             // would read a fresh empty slot instead -- silently, and with a
             // plausible zero.
             if instruction.opname != "LOAD_FAST" {
+                // `from os import sep` binds a *builtin* member, which has no
+                // storage to load: the alias map reaches `os:sep` and the
+                // registry answers for it, the way the emitter resolves such an
+                // alias eagerly at its load site.
+                let qualified = lowering.symbols.resolve(&lowering.unit.module, &name);
+                let dotted = qualified.replace(':', ".");
+                match lowering.symbols.builtin_member(&dotted) {
+                    Some(MemberShape::Value(tag)) => {
+                        let dst = lowering.func.new_value();
+                        lowering.func.block_mut(block).insts.push(Inst::ModuleMember {
+                            dst,
+                            qualified: dotted,
+                            tag,
+                        });
+                        lowering.push(dst);
+                        return Ok(());
+                    }
+                    Some(MemberShape::Callable(_)) => {
+                        if matches!(lowering.callees.last(), Some(Callee::Unresolved)) {
+                            lowering.callees.pop();
+                        }
+                        lowering.callees.push(Callee::Stdlib(dotted));
+                        return Ok(());
+                    }
+                    None => {}
+                }
                 if !binds_a_global(lowering.unit, &instruction.opname) {
                     return Err(lowering.refuse(
                         Some(instruction),
@@ -1420,6 +1473,34 @@ fn lower_inst(
                 .block_mut(block)
                 .insts
                 .push(Inst::ListExtend { list, source });
+        }
+        // `xs[a:b]`, with an omitted bound spelled as a `None` on the stack.
+        // Which bound was omitted is read off the operand's *definition* rather
+        // than from the lattice: the emitter's `none_stack` is set only by a
+        // direct `LOAD_CONST None`, and a `None` reaching here through a
+        // variable is not an omitted bound to it. Reading it any other way would
+        // make the two paths disagree about what `xs[x:]` means.
+        "BINARY_SLICE" => {
+            let end = lowering.pop(instruction)?;
+            let start = lowering.pop(instruction)?;
+            let container = lowering.pop(instruction)?;
+            let is_none = |lowering: &Lowering<'_>, value: ValueId| {
+                lowering.func.block(block).insts.iter().any(|inst| {
+                    matches!(inst, Inst::Const { dst, value: Const::None } if *dst == value)
+                })
+            };
+            let start_none = is_none(lowering, start);
+            let end_none = is_none(lowering, end);
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::Slice {
+                dst,
+                container,
+                start,
+                end,
+                start_none,
+                end_none,
+            });
+            lowering.push(dst);
         }
         "BINARY_SUBSCR" => {
             let index = lowering.pop(instruction)?;

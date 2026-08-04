@@ -264,6 +264,22 @@ pub enum Inst {
         container: ValueId,
         index: ValueId,
     },
+    /// `container[start:end]`.
+    ///
+    /// An omitted bound is a `None` on the stack, and the flags say which -- the
+    /// emitter reads the same fact off its `none_stack`, which is set only by a
+    /// direct `LOAD_CONST None`. Deliberately *not* taken from the lattice: a
+    /// `None` arriving through a variable would be provable there and is not
+    /// what the emitter treats as an omitted bound, so reading it that way would
+    /// make the two paths disagree.
+    Slice {
+        dst: ValueId,
+        container: ValueId,
+        start: ValueId,
+        end: ValueId,
+        start_none: bool,
+        end_none: bool,
+    },
     /// `container[index] = value`.
     SetSubscript {
         container: ValueId,
@@ -497,6 +513,7 @@ impl Inst {
             | Inst::MakeRange { dst, .. }
             | Inst::BuildSeq { dst, .. }
             | Inst::Subscript { dst, .. }
+            | Inst::Slice { dst, .. }
             | Inst::BuildMap { dst, .. }
             | Inst::BuildConstKeyMap { dst, .. }
             | Inst::Construct { dst, .. }
@@ -542,6 +559,7 @@ impl Inst {
             Inst::MakeRange { start, end, step, .. } => vec![*start, *end, *step],
             Inst::BuildSeq { items, .. } => items.clone(),
             Inst::Subscript { container, index, .. } => vec![*container, *index],
+            Inst::Slice { container, start, end, .. } => vec![*container, *start, *end],
             Inst::SetSubscript { container, index, value } => vec![*container, *index, *value],
             Inst::BuildConstKeyMap { keys, values, .. } => {
                 let mut used = vec![*keys];

@@ -162,6 +162,8 @@ fn builtin_tag(builtin: Builtin) -> Tag {
 /// back over a method the first call already proved was a string's.
 fn method_result(receiver: Tag, name: &str) -> Tag {
     match receiver {
+        // No receiver tag yet, so no answer yet -- not "could be anything".
+        Tag::Bottom => Tag::Bottom,
         Tag::Str => match name {
             "lower" | "upper" | "strip" | "lstrip" | "rstrip" | "replace" | "join" => Tag::Str,
             "startswith" | "endswith" => Tag::Bool,
@@ -186,6 +188,13 @@ fn method_result(receiver: Tag, name: &str) -> Tag {
 }
 
 fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
+    // An operand with no tag *yet* is not an operand that could be anything.
+    // Answering `Top` here would be a ceiling the join never comes back down
+    // from, and the interprocedural fixpoints below run exactly this pass on a
+    // half-seeded map -- see `infer_global_tags`.
+    if lhs == Tag::Bottom || rhs == Tag::Bottom {
+        return Tag::Bottom;
+    }
     match op {
         // `+` is the only operator that is not arithmetic: two strings
         // concatenate. Mixed is a TypeError in Python, which pyib does not
@@ -355,6 +364,20 @@ pub fn infer_tags_full(
                     // An element holds whatever was put in it; nothing tracks
                     // what a container's contents are.
                     Inst::Subscript { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
+                    // A slice of a list is a list and of a tuple a tuple --
+                    // `BINARY_SLICE` selects the result tag from the source at
+                    // runtime, which is what keeps `args[1:]` a tuple. Anything
+                    // else, a string included, is left alone.
+                    Inst::Slice { dst, container, .. } => {
+                        let tag = match values.get(container).copied().unwrap_or(Tag::Bottom) {
+                            Tag::List => Tag::List,
+                            Tag::Tuple => Tag::Tuple,
+                            // Not yet known rather than unknowable.
+                            Tag::Bottom => Tag::Bottom,
+                            _ => Tag::Top,
+                        };
+                        changed |= widen(&mut values, *dst, tag)
+                    }
                     Inst::SetSubscript { .. } => {}
                     Inst::ListExtend { .. } => {}
                     Inst::SetAttr { .. } => {}
@@ -454,6 +477,21 @@ pub fn infer_tags_full(
 /// because a global's key is `(module, name)`.
 pub fn infer_global_tags(units: &[(String, Func)]) -> GlobalTags {
     let mut globals = GlobalTags::new();
+    // Seed every name any unit stores with `Bottom`, for the reason
+    // `infer_param_tags` seeds parameters that way: a missing entry reads `Top`,
+    // and a global whose value depends on *another* global would be joined at
+    // `Top` on the first round, before that other one was inferred -- a ceiling
+    // the join never comes back down from. `b = a[1:]` is exactly that shape,
+    // and it left `b` unknown in `table_growth.py` however many rounds ran.
+    for (module, func) in units {
+        for block in &func.blocks {
+            for inst in &block.insts {
+                if let Inst::StoreGlobal { name, .. } = inst {
+                    globals.insert((module.clone(), name.clone()), Tag::Bottom);
+                }
+            }
+        }
+    }
     for _ in 0..MAX_PASSES {
         let mut changed = false;
         for (module, func) in units {

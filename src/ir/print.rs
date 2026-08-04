@@ -55,6 +55,17 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::GetAttr { dst, obj, name } => format!("{dst} = {obj}.{name}"),
         Inst::GetIter { dst, iterable } => format!("{dst} = getiter {iterable}"),
         Inst::Subscript { dst, container, index } => format!("{dst} = {container}[{index}]"),
+        Inst::Slice { dst, container, start, end, start_none, end_none } => {
+            let bound = |value: &super::types::ValueId, omitted: &bool| match omitted {
+                true => String::new(),
+                false => value.to_string(),
+            };
+            format!(
+                "{dst} = {container}[{}:{}]",
+                bound(start, start_none),
+                bound(end, end_none)
+            )
+        }
         Inst::SetSubscript { container, index, value } => {
             format!("{container}[{index}] = {value}")
         }

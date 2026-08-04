@@ -1412,3 +1412,81 @@ fn a_method_on_a_string_result_keeps_its_tag() {
         ref other => panic!("expected a return, got {other:?}"),
     }
 }
+
+#[test]
+fn a_base_class_is_an_argument_rather_than_a_callee() {
+    // `class B(A)`: between LOAD_BUILD_CLASS and its CALL a name is a base, not
+    // something to call. Resolving it to a callee left the argument off the
+    // stack and refused every subclassing program for "too few arguments".
+    let classes = HashSet::from(["A".to_owned()]);
+    let unit = function(
+        "m",
+        vec![
+            instruction("PUSH_NULL"),
+            instruction("LOAD_BUILD_CLASS"),
+            instruction("LOAD_CONST").val(json!("<code B>")),
+            instruction("MAKE_FUNCTION").count(0),
+            instruction("LOAD_CONST").val(json!("B")),
+            instruction("LOAD_NAME").val(json!("A")),
+            instruction("CALL").count(3),
+            instruction("STORE_NAME").val(json!("B")),
+            instruction("RETURN_CONST").val(serde_json::Value::Null),
+        ],
+    )
+    .as_module_body();
+
+    lower_unit(&unit, &no_functions(), &classes, &symbols()).expect("should lower");
+}
+
+#[test]
+fn a_global_with_the_null_bit_still_marks_its_call() {
+    // `sep.join(parts)`: 3.12 folds the PUSH_NULL into LOAD_GLOBAL's bit 0 and
+    // leaves the attribute load *without* the method bit. Dropping the marker
+    // left the CALL with no callee at all.
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_GLOBAL").count(1).val(json!("sep")),
+            instruction("LOAD_ATTR").count(2).val(json!("join")),
+            instruction("LOAD_FAST").val(json!("parts")),
+            instruction("CALL").count(1),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["parts"]);
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    assert!(print_func(&func).contains(".join("), "got {}", print_func(&func));
+}
+
+#[test]
+fn a_global_fixpoint_does_not_poison_a_name_that_depends_on_another() {
+    // `a = [1]` then `b = a[1:]`. On the first round `a` has no tag yet, and
+    // answering `Top` for the slice would join `b` at `Top` -- a ceiling the
+    // join never comes back down from, so `b.append(...)` could never route.
+    let unit = function(
+        "m",
+        vec![
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("BUILD_LIST").count(1),
+            instruction("STORE_NAME").val(json!("a")),
+            instruction("LOAD_NAME").val(json!("a")),
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("LOAD_CONST").val(serde_json::Value::Null),
+            instruction("BINARY_SLICE"),
+            instruction("STORE_NAME").val(json!("b")),
+            instruction("RETURN_CONST").val(serde_json::Value::Null),
+        ],
+    )
+    .as_module_body();
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
+    let globals = infer_global_tags(&[("__main__".to_owned(), func)]);
+    assert_eq!(globals[&("__main__".to_owned(), "a".to_owned())], Tag::List);
+    assert_eq!(
+        globals[&("__main__".to_owned(), "b".to_owned())],
+        Tag::List,
+        "a slice of a list is a list, once the list is known"
+    );
+}

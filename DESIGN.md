@@ -1707,9 +1707,65 @@ the ones recorded under *Method calls* as the ceiling of name-based dispatch —
 reached, in the end, by the lattice proving `Tag::Str` exactly as that note
 predicted it would have to.
 
-The work list from here, by programs blocked: exceptions (16), an indirect call
-(9), generators (6), `BINARY_SLICE`/`BUILD_SLICE`/`UNPACK_EX` (5), and a method
-on a receiver the lattice still cannot settle (5).
+### Four call-shape defects the module-reference work uncovered
+
+Nothing here was a missing feature. Each was the lowerer modelling a bytecode
+shape wrongly and refusing a unit it should have accepted, and each was found by
+reading the refusal for one specific program rather than by scanning:
+
+* **A base class is an argument.** `class B(A)` is `LOAD_BUILD_CLASS`, the code
+  object, the name, then `LOAD_NAME A`, then `CALL 3`. `A` resolved to a *callee*
+  and never reached the value stack, so every subclassing program refused with
+  "call has too few arguments". Between `LOAD_BUILD_CLASS` and its `CALL` a name
+  is a base and lowers to the placeholder the emitter pushes there.
+* **`LOAD_GLOBAL` folds `PUSH_NULL` into bit 0.** A name that resolved to a
+  callee already replaced the marker; a name that resolved to a *value* dropped
+  it, and `sep.join(parts)` — where the attribute load carries no method bit
+  either — reached its `CALL` with nothing pending.
+* **An alias can bind a builtin member.** `from os import sep` reaches `os:sep`,
+  which has no storage to load. It resolves through the registry now, as the
+  emitter has always resolved such an alias eagerly.
+* **`BINARY_SLICE`.** Two bounds and a step of one. Which bound was omitted comes
+  from the operand's *definition* being a `None` constant, not from the lattice:
+  the emitter's `none_stack` is set only by a direct `LOAD_CONST None`, and a
+  `None` reaching a bound through a variable is not an omitted bound to it.
+
+**And the global fixpoint was poisoning itself.** `b = a[1:]` left `b` at `Top`
+however many rounds ran: a global with no entry reads `Top`, so on the first
+round — before `a` was inferred — the slice answered `Top`, `b` was joined at
+`Top`, and the join never comes back down. That is the same ceiling
+`infer_param_tags` documents and avoids by seeding `Bottom`, so `infer_global_tags`
+now seeds every stored name the same way, and the derived rules answer `Bottom`
+for a `Bottom` input rather than `Top` — *not yet known* is not *could be
+anything*. `table_growth.py` is the program that turned on it.
+
+| | before | after |
+|---|---|---|
+| units lowered | 280 | **291** |
+| emitted from the IR | 261 | **270** |
+| programs fully on the IR path | 48 | **52 of 88** |
+
+### Exceptions: why they are not the next cheap item
+
+They are the largest remaining blocker — 16 programs, 9 of them blocked by
+nothing else — and they are not a lowering gap but a design question the IR does
+not yet have an answer to.
+
+pyib does not unwind. A raising operation sets `pyib_exc_type` and the *next*
+propagation check branches to the enclosing handler's landing pad, which resets
+the operand-stack pointer to the depth the exception table records and pushes the
+exception. That works because the emitter's operand stack is memory. In SSA there
+is no stack to reset: the values live across the range are ordinary values, and
+every raising instruction inside the range is an edge into the handler carrying
+them. So the handler block needs parameters, every call becomes a terminator, and
+the exception table's ranges have to align with block boundaries.
+
+Measuring the tables in `tests/` says the easy subset does not exist: of 130
+entries, 30 are `depth 0`, and every `try`/`except` also generates a
+`depth 1, lasti` cleanup entry covering its own handler. So "handlers whose entry
+depth is zero" would cover no whole program. It is a real piece of work — the
+first that changes the IR's shape rather than adding to it — and it wants its own
+design note before any code.
 
 ### Codegen from the IR
 

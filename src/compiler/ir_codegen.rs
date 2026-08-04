@@ -1197,6 +1197,26 @@ fn emit_inst<'ctx>(
             };
             values.insert(*dst, result);
         }
+        // `xs[a:b]`. Step is always 1 and never omitted: `BINARY_SLICE` is the
+        // two-bound form, and a third bound comes through `BUILD_SLICE`, which
+        // the lowerer does not accept.
+        ir::Inst::Slice { dst, container, start, end, start_none, end_none } => {
+            let source = lookup(values, *container, &func.name)?;
+            let start_value = lookup(values, *start, &func.name)?;
+            let end_value = lookup(values, *end, &func.name)?;
+            let flag = |omitted: &bool| state.i32_type.const_int(u64::from(*omitted), false);
+            let operands = SliceOperands {
+                start_val: start_value.value,
+                start_none: flag(start_none),
+                end_val: end_value.value,
+                end_none: flag(end_none),
+                step_val: state.f64_type.const_float(1.0),
+                step_none: state.i32_type.const_int(1, false),
+            };
+            let instruction = placeholder_instruction("BINARY_SLICE", 0);
+            let result = emit_list_slice_operands(state, scratch, &instruction, source, operands)?;
+            values.insert(*dst, result);
+        }
         // `os.sep`, `string.digits`, `os.environ`. Through the registry's own
         // dispatcher, so a constant is interned the same way and a value member
         // gets the table check it declares. It pushes, so the result comes back
