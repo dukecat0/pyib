@@ -1644,6 +1644,73 @@ first lands.
 Worth keeping regardless: module references are the next item, and they cannot be
 done without this one.
 
+### Module references
+
+`os.sep`, `string.digits`, `os.path.join(a, b)`, `pkg.sub.f()`. A module is not a
+value pyib can carry, so the emitter keeps a *marker* on its call-target stack
+and lets the `LOAD_ATTR` that follows resolve the member. The IR now does the
+same: `Callee::ModuleRef` rides the callee stack, and `lower_module_member`
+resolves in the order `emit_load_attr` resolves in — a submodule first, then a
+member of a local module through the alias map, then a member of a builtin one.
+Two new instructions come out of it, `ModuleMember` for a value and `CallStdlib`
+for a call.
+
+**The registry is exported as data rather than consulted.** `src/ir/` may not
+reach into the compiler, so `stdlib.rs` derives `member_shapes()` from the
+registry — one row per available member, saying whether it is a value or a
+callable and what tag it carries. Adding a stdlib function is still adding a row.
+Availability filters the map, so a member this target does not have simply does
+not resolve, and the emitter's own error (which knows *why*) is what the fallback
+reports.
+
+Three things this needed that were not module references at all:
+
+* **A qualified-name convention.** `m.LIMIT` resolves to `m:LIMIT`, and handing
+  that to `resolve_symbol` would qualify it again into `__main__:m:LIMIT`. A name
+  containing `:` is now already qualified, and `resolve_ir_name` is the one place
+  that knows.
+* **Jump targets had to settle onto surviving instructions.** `pruning.rs`
+  rewrites a dead branch to `NOP` *in place* so offsets keep meaning what they
+  meant; this lowerer drops `NOP`s, so a jump landing on one resolved to no block
+  and refused the unit with "jump target is not a block leader". Falling through
+  a run of `NOP`s is what the emitter does, so the settled target is the first
+  surviving instruction at or after the original. `truthiness.py` was refused for
+  this and nothing else.
+* **The other spelling of a method call.** 3.12 sets the method bit for
+  `xs.count(1)` but *not* for `sep.join(parts)` or a method on a global: those
+  get a `PUSH_NULL` and a plain `LOAD_ATTR`. The lowerer read the plain one as an
+  attribute *read*, pushed a value, and then refused the call as indirect. A
+  `PUSH_NULL` directly below means the load is the callee — CPython emits the
+  marker nowhere else, and any load that resolved a callable would have replaced
+  it — so that shape is now a method call too. Five programs were behind it.
+
+**And one gap the tags exposed.** `path.strip().upper()` chains, and
+`CallMethod` was `Top` unconditionally, so the second call saw an unknown
+receiver and fell back over a method the first had already proved was a string's.
+`method_result` gives a settled receiver's builtin methods their fixed result
+types. It has to agree with the emitters in `string_methods.rs` and `dicts.rs`,
+because a wrong claim here is a wrong compile-time route rather than a missed
+optimisation, so it lists only what those functions visibly return and answers
+`Top` for everything else. `os.environ`'s dict tag moved into the registry row
+for the same reason: the lowerer needs it to route `.get`, and inventing it in
+`member_shapes` would have been a second source of truth for a fact the row can
+carry.
+
+| | before | after |
+|---|---|---|
+| units lowered | 276 | **280** |
+| emitted from the IR | 247 | **261** |
+| programs fully on the IR path | 46 | **48 of 88** |
+
+`string_methods.py` and `string_contains.py` are the two that moved, and they are
+the ones recorded under *Method calls* as the ceiling of name-based dispatch —
+reached, in the end, by the lattice proving `Tag::Str` exactly as that note
+predicted it would have to.
+
+The work list from here, by programs blocked: exceptions (16), an indirect call
+(9), generators (6), `BINARY_SLICE`/`BUILD_SLICE`/`UNPACK_EX` (5), and a method
+on a receiver the lattice still cannot settle (5).
+
 ### Codegen from the IR
 
 `src/compiler/ir_codegen.rs`, not `src/ir/`: the IR must not know about

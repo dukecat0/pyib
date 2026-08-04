@@ -42,5 +42,5 @@ mod tests;
 // right order with the right seeds is the thing that was getting done twice and
 // differently.
 pub use program::Program;
-pub use symbols::Symbols;
+pub use symbols::{MemberShape, Symbols};
 pub use types::{BlockId, Builtin, CmpOp, Const, Func, Inst, Terminator, UnOp, ValueId};

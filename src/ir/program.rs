@@ -109,7 +109,7 @@ impl Program {
         let mut entries: Vec<Entry> = Vec::with_capacity(units.len());
         for unit in units {
             let blockers = lower::blockers(unit, &function_names, &class_names);
-            let lowered = match lower::lower_unit(unit, &function_names, &class_names) {
+            let lowered = match lower::lower_unit(unit, &function_names, &class_names, symbols) {
                 Ok(func) => match verify_func(&func) {
                     Ok(()) => Lowered::Ok {
                         func,

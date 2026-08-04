@@ -657,6 +657,15 @@ fn compile_units_inner(
         module_globals.keys().cloned().collect(),
         generators.keys().cloned().collect(),
         functions.keys().cloned().collect(),
+    )
+    // Which names are modules, and what a builtin module's members are. Kept
+    // apart from the resolution tables above because they answer a different
+    // question, and because the member shapes are derived from the registry
+    // rather than from anything this compile discovered.
+    .with_modules(
+        module_refs.clone(),
+        known_modules.clone(),
+        member_shapes(),
     );
 
     let mut state = CompilerState {

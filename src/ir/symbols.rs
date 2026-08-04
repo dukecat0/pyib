@@ -9,7 +9,23 @@
 //! `CompilerState::resolve_symbol` now delegates here, so there is one
 //! implementation rather than one per consumer.
 
+use super::tags::Tag;
 use std::collections::{HashMap, HashSet};
+
+/// What a member of a *builtin* module is, as far as lowering has to care.
+///
+/// The registry in `src/compiler/stdlib.rs` is the authority and keeps the
+/// emitters, the arities and the availability rules; this is the shape of the
+/// answer, carried here so the lowerer can decide whether `os.path.join` is a
+/// callable without an LLVM context in reach.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MemberShape {
+    /// A constant or a value built where it is read: `os.sep`, `os.environ`.
+    Value(Tag),
+    /// A callable, with the tag every call yields, or `Top` where it depends on
+    /// the arguments.
+    Callable(Tag),
+}
 
 /// The program's name bindings, as the tag pipeline needs to see them.
 ///
@@ -30,6 +46,16 @@ pub struct Symbols {
     /// Qualified names of every unit that gets an emitted function -- which is
     /// every unit except a class body, plus the synthesised main body.
     emitted_units: HashSet<String>,
+    /// `import m` bindings: `importer:m` -> the module `m` names. Distinct from
+    /// `aliases`, which binds a *member*; this binds the module itself, and the
+    /// `LOAD_ATTR` that follows is what picks a member out of it.
+    module_refs: HashMap<String, String>,
+    /// Every module a reference can name: the local ones compiled alongside the
+    /// script, and pyib's builtin ones.
+    known_modules: HashSet<String>,
+    /// Members of the builtin modules, keyed `os.path.join`. Only the available
+    /// ones: a member this target does not have must not resolve.
+    builtin_members: HashMap<String, MemberShape>,
 }
 
 impl Symbols {
@@ -48,7 +74,48 @@ impl Symbols {
             module_globals,
             generators,
             emitted_units,
+            module_refs: HashMap::new(),
+            known_modules: HashSet::new(),
+            builtin_members: HashMap::new(),
         }
+    }
+
+    /// The module tables, added separately because they answer a different
+    /// question from the rest: not "what does this name mean" but "which names
+    /// are modules at all".
+    pub fn with_modules(
+        mut self,
+        module_refs: HashMap<String, String>,
+        known_modules: HashSet<String>,
+        builtin_members: HashMap<String, MemberShape>,
+    ) -> Self {
+        self.module_refs = module_refs;
+        self.known_modules = known_modules;
+        self.builtin_members = builtin_members;
+        self
+    }
+
+    /// The module `name` refers to inside `module`, for `import m` and friends.
+    pub fn module_ref(&self, module: &str, name: &str) -> Option<&str> {
+        self.module_refs.get(&qualify(module, name)).map(String::as_str)
+    }
+
+    pub fn is_module(&self, name: &str) -> bool {
+        self.known_modules.contains(name)
+    }
+
+    /// `os.path.join`, if this target provides it.
+    pub fn builtin_member(&self, qualified: &str) -> Option<MemberShape> {
+        self.builtin_members.get(qualified).copied()
+    }
+
+    /// Whether `qualname` names a module-level variable with storage.
+    pub fn is_module_global(&self, qualname: &str) -> bool {
+        self.module_globals.contains(qualname)
+    }
+
+    pub fn is_class(&self, qualname: &str) -> bool {
+        self.class_names.contains(qualname)
     }
 
     /// The key a bare name refers to inside `module`.

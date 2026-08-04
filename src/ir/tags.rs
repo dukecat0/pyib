@@ -149,6 +149,42 @@ fn builtin_tag(builtin: Builtin) -> Tag {
     }
 }
 
+/// What `receiver.name(...)` evaluates to, where the receiver's type is settled.
+///
+/// A settled receiver means a *builtin* method, and those have fixed result
+/// types -- the emitters in `string_methods.rs` and `dicts.rs` are where each
+/// one is written, and this table has to agree with them: a wrong claim here is
+/// a wrong compile-time route, not a missed optimisation. Anything not listed is
+/// `Top`, which costs nothing but a fallback.
+///
+/// The reason it is worth having: `path.strip().upper()` chains, and without a
+/// result tag the second call sees an unknown receiver and the whole unit falls
+/// back over a method the first call already proved was a string's.
+fn method_result(receiver: Tag, name: &str) -> Tag {
+    match receiver {
+        Tag::Str => match name {
+            "lower" | "upper" | "strip" | "lstrip" | "rstrip" | "replace" | "join" => Tag::Str,
+            "startswith" | "endswith" => Tag::Bool,
+            "count" | "index" => Tag::Number,
+            "split" => Tag::List,
+            _ => Tag::Top,
+        },
+        // A list method either mutates in place or returns an element, and an
+        // element's type is not tracked. Only the two counting ones are fixed.
+        Tag::List | Tag::Tuple => match name {
+            "count" | "index" => Tag::Number,
+            _ => Tag::Top,
+        },
+        // `.get` returns a *value*, which is not tracked; the views are lists,
+        // built fresh by `emit_dict_keys_or_values` and `emit_dict_items`.
+        Tag::Dict => match name {
+            "keys" | "values" | "items" => Tag::List,
+            _ => Tag::Top,
+        },
+        _ => Tag::Top,
+    }
+}
+
 fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
     match op {
         // `+` is the only operator that is not arithmetic: two strings
@@ -327,8 +363,12 @@ pub fn infer_tags_full(
                     // Interprocedural, and not modelled: the emitter has
                     // `function_return_tags` for this and the IR has no
                     // equivalent yet.
-                    Inst::CallStatic { dst, .. } | Inst::CallMethod { dst, .. } => {
-                        changed |= widen(&mut values, *dst, Tag::Top)
+                    Inst::CallStatic { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
+                    // A method on a receiver the lattice settled is a *builtin*
+                    // method, and those have fixed result types.
+                    Inst::CallMethod { dst, obj, name, .. } => {
+                        let receiver = values.get(obj).copied().unwrap_or(Tag::Bottom);
+                        changed |= widen(&mut values, *dst, method_result(receiver, name))
                     }
                     // The one call whose result type is known.
                     Inst::Construct { dst, .. } => changed |= widen(&mut values, *dst, Tag::Object),
@@ -345,6 +385,12 @@ pub fn infer_tags_full(
                     // anything here.
                     Inst::Import { dst, .. } | Inst::ImportFrom { dst, .. } => {
                         changed |= widen(&mut values, *dst, Tag::Top)
+                    }
+                    // The registry declared these where the lowerer read them,
+                    // so the fact travels on the instruction rather than needing
+                    // a view of the registry here.
+                    Inst::ModuleMember { dst, tag, .. } | Inst::CallStdlib { dst, tag, .. } => {
+                        changed |= widen(&mut values, *dst, *tag)
                     }
                 }
             }

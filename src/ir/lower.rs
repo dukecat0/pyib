@@ -18,6 +18,7 @@ use crate::python_bridge::PyInstruction;
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use super::symbols::{MemberShape, Symbols};
 use super::types::{
     BinOp, BlockId, Builtin, CmpOp, Const, Func, Inst, Terminator, UnOp, ValueId,
 };
@@ -156,12 +157,25 @@ enum Callee {
     /// `obj.name(...)`. The receiver stays on the value stack beneath the
     /// arguments, exactly as the emitter leaves it.
     Method(String),
+    /// A module named by `import m`, waiting for the `LOAD_ATTR` that picks a
+    /// member out of it.
+    ///
+    /// It rides the callee stack rather than the value stack for the reason the
+    /// emitter puts it there: a module is not a value pyib can carry, and the
+    /// attribute load that follows resolves to whatever the member *is* -- a
+    /// function, a class, a global, or a constant.
+    ModuleRef(String),
+    /// `os.path.join(...)`: a builtin module's function, named qualified.
+    Stdlib(String),
 }
 
 struct Lowering<'a> {
     unit: &'a CodeUnit,
     functions: &'a HashSet<String>,
     classes: &'a HashSet<String>,
+    /// Whole-program name resolution, for the questions a bare-name set cannot
+    /// answer: which names are modules, and what a member of one is.
+    symbols: &'a Symbols,
     func: Func,
     /// Values live on the operand stack within the current block.
     stack: Vec<ValueId>,
@@ -286,6 +300,112 @@ fn reverse_postorder(successors: &[Vec<BlockId>]) -> Vec<BlockId> {
     }
     postorder.reverse();
     postorder
+}
+
+/// Resolve `source.name`, where `source` is a module a `LOAD_ATTR` reached
+/// through a module reference.
+///
+/// The same order `emit_load_attr` resolves in, and it has to be the same: a
+/// submodule first (`os.path`, `pkg.sub`), then a member of a *local* module
+/// through the alias map, then a member of a builtin one from the registry. A
+/// member the two paths would answer differently is a program that compiles two
+/// ways.
+fn lower_module_member(
+    lowering: &mut Lowering<'_>,
+    instruction: &PyInstruction,
+    block: BlockId,
+    source: &str,
+    name: &str,
+) -> Result<(), LowerError> {
+    // `pkg.sub.thing`: `import pkg.sub` binds only `pkg`, so the submodule is
+    // reached by attribute access. Leave a fresh marker and let the next load
+    // resolve the member, which is how `os.path.join` chains too.
+    let nested = format!("{source}.{name}");
+    if lowering.symbols.is_module(&nested) {
+        lowering.callees.push(Callee::ModuleRef(nested));
+        return Ok(());
+    }
+
+    // Through `resolve`, not a bare qualification: the member may be one the
+    // module imported rather than defined, and reading `pkg.f` where `pkg` did
+    // `from .impl import f` has to follow that alias.
+    let qualified = lowering.symbols.resolve(source, name);
+    let bare = qualified.rsplit(':').next().unwrap_or(name).to_owned();
+    if lowering.functions.contains(&bare) && lowering.symbols.is_static_callee(&qualified) {
+        lowering.callees.push(Callee::Static(qualified));
+        return Ok(());
+    }
+    if lowering.symbols.is_class(&qualified) {
+        lowering.callees.push(Callee::Class(qualified));
+        return Ok(());
+    }
+    if lowering.symbols.is_module_global(&qualified) {
+        let dst = lowering.func.new_value();
+        lowering
+            .func
+            .block_mut(block)
+            .insts
+            .push(Inst::LoadGlobal { dst, name: qualified });
+        lowering.push(dst);
+        return Ok(());
+    }
+    match lowering.symbols.builtin_member(&nested) {
+        // A callable resolves at its load site, exactly as `print` does.
+        Some(MemberShape::Callable(_)) => {
+            lowering.callees.push(Callee::Stdlib(nested));
+            Ok(())
+        }
+        Some(MemberShape::Value(tag)) => {
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::ModuleMember {
+                dst,
+                qualified: nested,
+                tag,
+            });
+            lowering.push(dst);
+            Ok(())
+        }
+        // Everything the registry does not carry, including a member of a
+        // module pyib could not build. The emitter reports the same thing, and
+        // reports it better -- it knows whether the module exists.
+        None => Err(lowering.refuse(
+            Some(instruction),
+            format!("module '{source}' has no member '{name}' this can resolve"),
+        )),
+    }
+}
+
+/// Move every jump target forward onto an instruction that survived the filter
+/// above.
+///
+/// The filter drops `NOP`, and `pruning.rs` rewrites a provably-dead branch to
+/// `NOP` *in place* precisely so that offsets keep meaning what they meant --
+/// the emitter walks the padded stream and falls through them. This lowerer does
+/// not keep them, so a jump landing on one resolved to no block at all and the
+/// whole unit was refused with "jump target is not a block leader". Falling
+/// through a run of `NOP`s is what the emitter does, so the settled target is
+/// the first surviving instruction at or after the original.
+///
+/// A target past the last surviving instruction is left alone, and lowering
+/// refuses it: there is no fallthrough to name.
+fn settle_jump_targets(instructions: &mut [PyInstruction]) {
+    let surviving: BTreeSet<usize> = instructions
+        .iter()
+        .map(|instruction| instruction.offset)
+        .collect();
+    for instruction in instructions.iter_mut() {
+        let opname = instruction.opname.as_str();
+        if !is_conditional_jump(opname) && !is_unconditional_jump(opname) && !is_iteration_step(opname)
+        {
+            continue;
+        }
+        let Some(target) = jump_target(instruction) else {
+            continue;
+        };
+        if let Some(&settled) = surviving.range(target..).next() {
+            instruction.argval = JsonValue::from(settled as u64);
+        }
+    }
 }
 
 /// Block leaders: the entry, every jump target, and whatever follows a
@@ -487,6 +607,7 @@ pub fn lower_unit(
     unit: &CodeUnit,
     functions: &HashSet<String>,
     classes: &HashSet<String>,
+    symbols: &Symbols,
 ) -> Result<Func, LowerError> {
     let refuse_unit = |message: &str| LowerError {
         unit: unit.name.clone(),
@@ -507,7 +628,7 @@ pub fn lower_unit(
         return Err(refuse_unit("*args is not lowered to IR yet"));
     }
 
-    let instructions: Vec<PyInstruction> = unit
+    let mut instructions: Vec<PyInstruction> = unit
         .instructions
         .iter()
         .filter(|instruction| !is_ignorable(&instruction.opname))
@@ -516,6 +637,7 @@ pub fn lower_unit(
     if instructions.is_empty() {
         return Err(refuse_unit("no instructions"));
     }
+    settle_jump_targets(&mut instructions);
 
     let mut func = Func::new(unit.name.clone());
     func.is_module_body = unit.is_module_body;
@@ -577,6 +699,7 @@ pub fn lower_unit(
         unit,
         functions,
         classes,
+        symbols,
         func,
         stack: Vec::new(),
         callees: Vec::new(),
@@ -944,7 +1067,16 @@ fn lower_inst(
             // A name that resolves to something callable becomes a pending
             // callee rather than a value: pyib has no first-class functions in
             // this subset, so it can never be anything else.
-            let callee = if lowering.functions.contains(&name) {
+            // A module reference is checked first and only for the loads that
+            // can carry one -- `LOAD_FAST` never names a module -- which is the
+            // order `emit_load` uses.
+            let module_ref = (instruction.opname != "LOAD_FAST")
+                .then(|| lowering.symbols.module_ref(&lowering.unit.module, &name))
+                .flatten()
+                .map(|source| Callee::ModuleRef(source.to_owned()));
+            let callee = if let Some(module_ref) = module_ref {
+                Some(module_ref)
+            } else if lowering.functions.contains(&name) {
                 Some(Callee::Static(name.clone()))
             } else if lowering.classes.contains(&name) {
                 Some(Callee::Class(name.clone()))
@@ -956,7 +1088,15 @@ fn lower_inst(
             if let Some(callee) = callee {
                 // Replace the marker `PUSH_NULL` (or the NULL bit on this very
                 // instruction) left behind, rather than stacking a second one.
-                if matches!(lowering.callees.last(), Some(Callee::Unresolved)) {
+                //
+                // A module reference is the exception, and the emitter makes it
+                // for the same reason: the module is not the callable, the
+                // member the next `LOAD_ATTR` resolves is, and that member may
+                // itself be a value -- `platformdirs.PlatformDirs(...)` reads a
+                // class out of a global, so the marker still has to be there for
+                // the CALL when the attribute load pushes a value.
+                let is_module = matches!(callee, Callee::ModuleRef(_));
+                if !is_module && matches!(lowering.callees.last(), Some(Callee::Unresolved)) {
                     lowering.callees.pop();
                 }
                 lowering.callees.push(callee);
@@ -1351,11 +1491,31 @@ fn lower_inst(
             let Some(name) = name_of(instruction) else {
                 return Err(lowering.refuse(Some(instruction), "attribute without a name"));
             };
-            if is_method {
+            // `m.thing`: the load that named the module left a marker instead of
+            // a value, so this resolves the member and binds it as if it had
+            // been named directly. Before the method-bit check, because
+            // `os.path.join(...)` sets that bit and is not a method call.
+            if let Some(Callee::ModuleRef(source)) = lowering.callees.last().cloned() {
+                lowering.callees.pop();
+                return lower_module_member(lowering, instruction, block, &source, &name);
+            }
+            // A `PUSH_NULL` directly below means this load *is* the callee of
+            // the call that follows: CPython emits the marker only where a
+            // callable is about to be loaded, and any load that resolved one
+            // would have replaced it. That is the other spelling of a method
+            // call -- 3.12 sets the method bit for `xs.count(1)` but not for
+            // `sep.join(parts)` or a method on a global -- and without it those
+            // reached `CALL` with the marker still pending and the unit was
+            // refused for an indirect call it does not have.
+            let heads_a_call = matches!(lowering.callees.last(), Some(Callee::Unresolved));
+            if is_method || heads_a_call {
                 // The receiver goes back on the stack under the arguments the
                 // following `CALL` will push, and the name becomes the pending
                 // callee -- the shape the emitter uses, so `CALL` can pop the
                 // arguments and then the receiver.
+                if heads_a_call && !is_method {
+                    lowering.callees.pop();
+                }
                 lowering.callees.push(Callee::Method(name));
                 return Ok(());
             }
@@ -1504,6 +1664,23 @@ fn lower_inst(
                     Inst::CallMethod { dst, obj, name, args, kwnames }
                 }
                 Callee::Builtin(builtin) => Inst::CallBuiltin { dst, builtin, args },
+                Callee::Stdlib(member) => {
+                    // The registry declared the tag; arity and availability are
+                    // checked by codegen, which owns the registry.
+                    let tag = match lowering.symbols.builtin_member(&member) {
+                        Some(MemberShape::Callable(tag)) => tag,
+                        _ => super::tags::Tag::Top,
+                    };
+                    Inst::CallStdlib { dst, member, args, tag }
+                }
+                // A module used as a value -- passed to a function, or stored --
+                // which pyib has nothing to carry. The emitter refuses it too.
+                Callee::ModuleRef(source) => {
+                    return Err(lowering.refuse(
+                        Some(instruction),
+                        format!("module '{source}' is not callable"),
+                    ));
+                }
                 Callee::Unresolved => {
                     return Err(lowering.refuse(
                         Some(instruction),

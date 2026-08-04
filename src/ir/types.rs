@@ -197,7 +197,15 @@ pub enum Inst {
         local: LocalId,
         val: ValueId,
     },
-    /// Read a module-level binding. Held by name rather than by index because
+    /// Read a module-level binding.
+    ///
+    /// A name containing `:` is already qualified — `m:LIMIT`, which is what
+    /// `m.LIMIT` through a module reference produces — and codegen resolves it
+    /// as a key rather than against the reading unit's module. Every other name
+    /// is bare and resolves the ordinary way. The same convention applies to
+    /// `CallStatic::func` and `Construct::class`.
+    ///
+    /// Held by name rather than by index because
     /// the storage is shared between units -- a function reads the global its
     /// module body wrote -- so there is no per-function table to index into.
     /// Codegen resolves the name through the alias map, which is what makes
@@ -365,6 +373,30 @@ pub enum Inst {
         module: String,
         offset: usize,
     },
+    /// `os.sep`, `string.digits`: a member of a builtin module that is a value
+    /// rather than a callable.
+    ///
+    /// The name is fully qualified with dots (`os.path`, never `os:path`),
+    /// because a builtin module is not a compiled unit and has no `module:name`
+    /// key. `tag` is what the registry declares the member to be, carried on the
+    /// instruction so the lattice needs no view of the registry.
+    ModuleMember {
+        dst: ValueId,
+        qualified: String,
+        tag: super::tags::Tag,
+    },
+    /// `os.path.join(a, b)`: a call to a builtin module's function.
+    ///
+    /// Distinct from `CallBuiltin`, which is the *global* builtins (`print`,
+    /// `len`), and from `CallStatic`, which is a unit pyib compiled. Arity and
+    /// availability are the registry's to check, and codegen does it before a
+    /// block is appended.
+    CallStdlib {
+        dst: ValueId,
+        member: String,
+        args: Vec<ValueId>,
+        tag: super::tags::Tag,
+    },
     /// `IMPORT_FROM`: one member off the module `Import` left on the stack,
     /// which it does *not* consume.
     ///
@@ -474,7 +506,9 @@ impl Inst {
             | Inst::FormatValue { dst, .. }
             | Inst::BuildString { dst, .. }
             | Inst::Import { dst, .. }
-            | Inst::ImportFrom { dst, .. } => Some(*dst),
+            | Inst::ImportFrom { dst, .. }
+            | Inst::ModuleMember { dst, .. }
+            | Inst::CallStdlib { dst, .. } => Some(*dst),
             Inst::StoreLocal { .. }
             | Inst::StoreGlobal { .. }
             | Inst::SetAttr { .. }
@@ -493,7 +527,9 @@ impl Inst {
             | Inst::LoadLocal { .. }
             | Inst::LoadGlobal { .. }
             | Inst::Import { .. }
-            | Inst::ImportFrom { .. } => Vec::new(),
+            | Inst::ImportFrom { .. }
+            | Inst::ModuleMember { .. } => Vec::new(),
+            Inst::CallStdlib { args, .. } => args.clone(),
             Inst::Bin { lhs, rhs, .. } | Inst::Cmp { lhs, rhs, .. } => vec![*lhs, *rhs],
             Inst::Un { val, .. }
             | Inst::StoreLocal { val, .. }

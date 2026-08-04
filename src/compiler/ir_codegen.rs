@@ -149,6 +149,20 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
     }
 }
 
+/// Resolve a name the IR carries, honouring the qualified-name convention.
+///
+/// A name containing `:` came from a module reference and already names its
+/// module (`shapes.base:Rect`); anything else is bare and resolves against the
+/// unit reading it. Without the split, `resolve_symbol` would qualify an
+/// already-qualified name and produce `__main__:shapes.base:Rect`, which matches
+/// nothing and would fall back for every cross-module reference.
+fn resolve_ir_name(state: &CompilerState<'_>, module: &str, name: &str) -> String {
+    match name.contains(':') {
+        true => state.resolve_symbol_key(name),
+        false => state.resolve_symbol(module, name),
+    }
+}
+
 /// The absolute module an `IMPORT_NAME` names.
 ///
 /// `collect_import_names` resolved it once, against the importing module, and
@@ -276,7 +290,7 @@ fn can_emit(
                     }
                 }
                 ir::Inst::Construct { class, kwnames, .. } => {
-                    let qualname = state.resolve_symbol(module, class);
+                    let qualname = resolve_ir_name(state, module, class);
                     if !state.classes.contains_key(&qualname) {
                         return Err(format!("'{class}' is not a class this program defines"));
                     }
@@ -292,7 +306,7 @@ fn can_emit(
                     }
                 }
                 ir::Inst::CallStatic { func: callee, kwnames, .. } => {
-                    let qualname = state.resolve_symbol(module, callee);
+                    let qualname = resolve_ir_name(state, module, callee);
                     if !state.functions.contains_key(&qualname) {
                         return Err(format!("call target '{callee}' is not a compiled unit"));
                     }
@@ -317,7 +331,7 @@ fn can_emit(
                 // The emitter falls through to a local alloca for those; the IR
                 // has no such fallback, so the unit goes back to the emitter.
                 ir::Inst::LoadGlobal { name, .. } => {
-                    let key = state.resolve_symbol(module, name);
+                    let key = resolve_ir_name(state, module, name);
                     if !state.module_globals.contains_key(&key) {
                         return Err(format!("'{name}' has no module-global storage"));
                     }
@@ -360,6 +374,16 @@ fn can_emit(
                     if state.uses_paths && is_path_attribute(name) {
                         return Err(format!("'{name}' is also a Path attribute"));
                     }
+                }
+                // The registry's own refusals -- an unavailable member, a wrong
+                // arity, a table the program did not switch on -- asked here,
+                // because reaching them at emission would be past the point of
+                // no return where the emitter would still have fallen back.
+                ir::Inst::ModuleMember { qualified, .. } => {
+                    check_member(state, qualified, None)?;
+                }
+                ir::Inst::CallStdlib { member, args, .. } => {
+                    check_member(state, member, Some(args.len()))?;
                 }
                 // A module pyib cannot build binds nothing, and reading one of
                 // its names traps where it is used -- that much the emitter
@@ -666,7 +690,7 @@ fn global_slot<'ctx>(
     scratch: &UnitState<'ctx>,
     name: &str,
 ) -> Result<(PointerValue<'ctx>, PointerValue<'ctx>), String> {
-    let key = state.resolve_symbol(&scratch.module, name);
+    let key = resolve_ir_name(state, &scratch.module, name);
     state
         .module_globals
         .get(&key)
@@ -776,7 +800,7 @@ fn emit_inst<'ctx>(
             // no storage, because a call resolves them by name at its own site.
             // The emitter writes them into a local alloca nothing reads, so
             // dropping the store is the same program with one less store.
-            let key = state.resolve_symbol(&scratch.module, name);
+            let key = resolve_ir_name(state, &scratch.module, name);
             if !state.module_globals.contains_key(&key) {
                 return Ok(());
             }
@@ -1032,7 +1056,7 @@ fn emit_inst<'ctx>(
             values.insert(*dst, result);
         }
         ir::Inst::Construct { dst, class, args, kwnames } => {
-            let qualname = state.resolve_symbol(&scratch.module, class);
+            let qualname = resolve_ir_name(state, &scratch.module, class);
             let bound: Vec<StackValueInfo<'ctx>> = args
                 .iter()
                 .map(|arg| lookup(values, *arg, &func.name).map(tagged))
@@ -1055,7 +1079,7 @@ fn emit_inst<'ctx>(
             values.insert(*dst, result);
         }
         ir::Inst::CallStatic { dst, func: callee, args, kwnames } => {
-            let qualname = state.resolve_symbol(&scratch.module, callee);
+            let qualname = resolve_ir_name(state, &scratch.module, callee);
             if !state.functions.contains_key(&qualname) {
                 return Err(format!("IR call target '{callee}' is not a compiled unit"));
             }
@@ -1171,6 +1195,26 @@ fn emit_inst<'ctx>(
                     }
                 }
             };
+            values.insert(*dst, result);
+        }
+        // `os.sep`, `string.digits`, `os.environ`. Through the registry's own
+        // dispatcher, so a constant is interned the same way and a value member
+        // gets the table check it declares. It pushes, so the result comes back
+        // off the scratch stack.
+        ir::Inst::ModuleMember { dst, qualified, .. } => {
+            let (module, member) = split_builtin_member(qualified);
+            let instruction = placeholder_instruction("LOAD_ATTR", 0);
+            emit_builtin_member(state, scratch, &instruction, module, member)?;
+            let value = pop_value(state, scratch)?;
+            values.insert(*dst, value);
+        }
+        ir::Inst::CallStdlib { dst, member, args, .. } => {
+            let bound: Vec<StackValueInfo<'ctx>> = args
+                .iter()
+                .map(|arg| lookup(values, *arg, &func.name).map(tagged))
+                .collect::<Result<Vec<_>, _>>()?;
+            let instruction = placeholder_instruction("CALL", 0);
+            let result = emit_builtin_call(state, scratch, &instruction, member, &bound)?;
             values.insert(*dst, result);
         }
         // Nothing to emit: the binding was resolved at compile time, and what

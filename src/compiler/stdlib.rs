@@ -104,8 +104,14 @@ pub(crate) enum MemberKind {
     Text(&'static str),
     /// A boolean constant. `typing.TYPE_CHECKING` is why this exists.
     Bool(bool),
-    /// A value built where it is read, rather than a constant.
-    Value(StdlibValueEmitter),
+    /// A value built where it is read, rather than a constant. `tag` is what it
+    /// evaluates to, which the lattice needs in order to route a method call on
+    /// it -- `os.environ.get(...)` is a dict method, and without the tag it is
+    /// indistinguishable from a call on an unknown receiver.
+    Value {
+        tag: Option<u64>,
+        emit: StdlibValueEmitter,
+    },
     /// A callable. `returns` is the tag every call yields, or `None` when it
     /// depends on the arguments -- `os.getenv` gives back its default, which
     /// may be anything.
@@ -184,8 +190,8 @@ fn boolean(name: &'static str, value: bool) -> StdlibMember {
 }
 
 /// A value built where it is read: `os.environ`.
-fn value(name: &'static str, emit: StdlibValueEmitter) -> StdlibMember {
-    member(name, MemberKind::Value(emit))
+fn value(name: &'static str, tag: u64, emit: StdlibValueEmitter) -> StdlibMember {
+    member(name, MemberKind::Value { tag: Some(tag), emit })
 }
 
 /// A function whose result tag is the same for every call.
@@ -256,7 +262,7 @@ fn build_registry() -> Vec<StdlibModule> {
                 text("name", if windows { "nt" } else { "posix" }),
                 // A real pyib dict, filled from libc's `environ` in `main`
                 // before any module body runs.
-                value("environ", emit_environ_member).with_dicts(),
+                value("environ", TAG_DICT, emit_environ_member).with_dicts(),
                 // Reads that same dict rather than libc, so a program that
                 // assigns to `os.environ` sees its own write -- as it does in
                 // CPython, where the assignment calls `setenv`. Returns the
@@ -513,6 +519,56 @@ pub(crate) fn builtin_module_names() -> Vec<&'static str> {
     registry().iter().map(|module| module.name).collect()
 }
 
+/// Every available member of every builtin module, in the shape the IR's
+/// lowerer reads: `("os.path.join", Callable(Tag::Str))`.
+///
+/// Derived from the registry rather than listed a second time -- the whole point
+/// of the registry is that adding a member is adding a row. The lowerer has to
+/// decide whether `os.path.join` is a callable before it can lower the call, and
+/// it may not reach into the compiler, so the answer is exported as data.
+///
+/// Unavailable members are left out rather than reported: on a Windows build
+/// `os.path.join` must not resolve at all, and the emitter's own error names the
+/// platform when the fallback path reaches it.
+pub(crate) fn member_shapes() -> HashMap<String, crate::ir::MemberShape> {
+    use crate::ir::MemberShape;
+    let mut shapes = HashMap::new();
+    for module in registry() {
+        for member in &module.members {
+            if !member.is_available() {
+                continue;
+            }
+            let shape = match member.kind {
+                MemberKind::Text(_) => MemberShape::Value(crate::ir::tags::Tag::Str),
+                MemberKind::Bool(_) => MemberShape::Value(crate::ir::tags::Tag::Bool),
+                MemberKind::Value { tag, .. } => MemberShape::Value(lattice_tag(tag)),
+                MemberKind::Function { returns, .. } => {
+                    MemberShape::Callable(lattice_tag(returns))
+                }
+            };
+            shapes.insert(format!("{}.{}", module.name, member.name), shape);
+        }
+    }
+    shapes
+}
+
+/// The lattice tag for a runtime tag the registry declares. `None` -- a return
+/// that depends on the arguments, as `os.getenv`'s does -- is `Top`.
+fn lattice_tag(returns: Option<u64>) -> crate::ir::tags::Tag {
+    use crate::ir::tags::Tag;
+    match returns {
+        Some(TAG_STRING) => Tag::Str,
+        Some(TAG_BOOL) => Tag::Bool,
+        Some(TAG_NUMBER) => Tag::Number,
+        Some(TAG_LIST) => Tag::List,
+        Some(TAG_TUPLE) => Tag::Tuple,
+        Some(TAG_DICT) => Tag::Dict,
+        // A Path has no lattice tag: the lattice models what codegen routes on,
+        // and a Path reaches its methods through the emitter's own dispatch.
+        _ => Tag::Top,
+    }
+}
+
 /// The value of `module.member`, when it is a builtin string constant.
 pub(crate) fn builtin_string_constant(module: &str, member: &str) -> Option<&'static str> {
     match available_member(module, member)?.kind {
@@ -639,7 +695,7 @@ pub(crate) fn emit_builtin_member<'ctx>(
             unit,
             state.f64_type.const_float(if value { 1.0 } else { 0.0 }),
         ),
-        MemberKind::Value(emit) => {
+        MemberKind::Value { emit, .. } => {
             check_needs(state, instruction, &nested, found)?;
             let value = emit(state)?;
             push_value(state, unit, value)
@@ -686,6 +742,50 @@ pub(crate) fn emit_builtin_call<'ctx>(
     }
     check_needs(state, instruction, qualified, found)?;
     emit(state, unit, instruction, args)
+}
+
+/// Everything `emit_builtin_member` and `emit_builtin_call` would refuse, asked
+/// *before* anything is emitted.
+///
+/// The IR path cannot abandon emission halfway -- the blocks are already on the
+/// LLVM function -- so `can_emit` has to reach the same answer this dispatcher
+/// would, without emitting. `argc` is `None` for a member being read rather than
+/// called.
+pub(crate) fn check_member(
+    state: &CompilerState<'_>,
+    qualified: &str,
+    argc: Option<usize>,
+) -> Result<(), String> {
+    let (module, name) = split_qualified(qualified);
+    let found = lookup_member(module, name)
+        .ok_or_else(|| format!("builtin '{qualified}' is not implemented"))?;
+    if !found.is_available() {
+        return Err(format!("'{qualified}' is not provided on this target"));
+    }
+    match (argc, found.kind) {
+        (Some(count), MemberKind::Function { arity, .. }) if !arity.accepts(count) => {
+            return Err(format!("{qualified}() {}, got {count}", arity.describe()));
+        }
+        (Some(_), MemberKind::Function { .. }) => {}
+        (Some(_), _) => return Err(format!("'{qualified}' is not callable")),
+        (None, MemberKind::Function { .. }) => {
+            return Err(format!("'{qualified}' is a function, not a value"));
+        }
+        (None, _) => {}
+    }
+    if found.needs_lists && !state.uses_list {
+        return Err(format!("{qualified} needs list support, which this program does not enable"));
+    }
+    if found.needs_dicts && !state.uses_dict {
+        return Err(format!("{qualified} needs dict support, which this program does not enable"));
+    }
+    Ok(())
+}
+
+/// Split `"os.path.join"` into `("os.path", "join")`, for a caller that has the
+/// qualified name and needs the pair the emitters take.
+pub(crate) fn split_builtin_member(qualified: &str) -> (&str, &str) {
+    split_qualified(qualified)
 }
 
 /// The tables a member needs are switched on by `scan_list_dict_usage`, which
