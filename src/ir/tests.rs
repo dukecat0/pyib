@@ -1187,6 +1187,32 @@ fn unpack_sequence_becomes_one_subscript_per_target() {
 }
 
 #[test]
+fn an_f_string_drops_its_format_spec_and_concatenates_the_rest() {
+    // `f"n={x:>3}"`: a literal chunk, then the substitution, whose spec sits
+    // *above* the value on the stack. Bit 2 of the oparg is what says so, and
+    // leaving the spec on the stack would put it in the concatenation -- so the
+    // check that matters is that `concat` has two parts and not three.
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_CONST").val(json!("n=")),
+            instruction("LOAD_FAST").val(json!("x")),
+            instruction("LOAD_CONST").val(json!(">3")),
+            instruction("FORMAT_VALUE").count(0x04),
+            instruction("BUILD_STRING").count(2),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["x"]);
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let text = print_func(&func);
+    assert!(text.contains("%3 = format %1"), "got {text}");
+    assert!(text.contains("%4 = concat %0, %3"), "got {text}");
+}
+
+#[test]
 fn a_none_jump_builds_the_comparison_the_opcode_folded_in() {
     // CPython emits POP_JUMP_IF_NOT_NONE rather than IS_OP + a branch whenever
     // the operand is the literal None, so `if x is None` never reaches IS_OP.

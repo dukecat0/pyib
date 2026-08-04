@@ -149,6 +149,20 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
     }
 }
 
+/// Whether `emit_to_string` has an answer for a value the lattice settled.
+///
+/// Its known-tag arms, read the other way round. `None` from `known_tag_of` is a
+/// tag it does not carry, which routes to the runtime dispatch -- and that
+/// handles every tag, so it is safe rather than merely unproven.
+fn can_stringify(tag: ir::tags::Tag) -> bool {
+    match known_tag_of(tag) {
+        Some(TAG_STRING) | Some(TAG_PATH) | Some(TAG_BOOL) | Some(TAG_NUMBER) | Some(TAG_NONE)
+        | Some(TAG_EXCEPTION) => true,
+        Some(_) => false,
+        None => true,
+    }
+}
+
 /// A value carrying whatever the lattice proved about it.
 fn tagged_by<'ctx>(
     runtime: RuntimeValue<'ctx>,
@@ -332,6 +346,23 @@ fn can_emit(
                         return Err(format!("'{name}' is also a Path attribute"));
                     }
                 }
+                // Both render with `str()`, which has no answer for a container
+                // -- printing one needs the recursive runtime printer, and the
+                // emitter's own `str()` refuses it too. A refusal has to be
+                // caught here or it becomes a hard compile error where the
+                // emitter would have fallen back to a stub.
+                ir::Inst::FormatValue { val, .. } => {
+                    if !can_stringify(tags.tag(*val)) {
+                        return Err(format!("str() of a {:?}", tags.tag(*val)));
+                    }
+                }
+                ir::Inst::BuildString { parts, .. } => {
+                    for part in parts {
+                        if !can_stringify(tags.tag(*part)) {
+                            return Err(format!("an f-string part inferred as {:?}", tags.tag(*part)));
+                        }
+                    }
+                }
                 ir::Inst::CallBuiltin { builtin, args, .. } => {
                     // `print` is variadic; the rest take exactly one argument.
                     // Checked here rather than at emission because a wrong
@@ -342,6 +373,11 @@ fn can_emit(
                             builtin.name(),
                             args.len()
                         ));
+                    }
+                    // `str(xs)` refuses a container for the same reason the
+                    // f-string arms above do.
+                    if matches!(builtin, ir::Builtin::Str) && !can_stringify(tags.tag(args[0])) {
+                        return Err(format!("str() of a {:?}", tags.tag(args[0])));
                     }
                     // A generator can only be driven by a `for` loop, so the
                     // builtins that would otherwise consume one are refused --
@@ -1095,6 +1131,22 @@ fn emit_inst<'ctx>(
                 }
             };
             values.insert(*dst, result);
+        }
+        // The same helper `str()` reaches, which is what makes an f-string
+        // substitution and an explicit `str(x)` render identically here as they
+        // already do on the emitter's path.
+        ir::Inst::FormatValue { dst, val } => {
+            let value = lookup(values, *val, &func.name)?;
+            let rendered = emit_to_string(state, tagged_by(value, tags, *val))?;
+            values.insert(*dst, rendered);
+        }
+        ir::Inst::BuildString { dst, parts } => {
+            let bound: Vec<StackValueInfo<'ctx>> = parts
+                .iter()
+                .map(|part| lookup(values, *part, &func.name).map(|v| tagged_by(v, tags, *part)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let joined = emit_string_parts(state, bound)?;
+            values.insert(*dst, joined);
         }
     }
     Ok(())

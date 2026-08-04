@@ -1546,6 +1546,56 @@ did not move: it lowers completely now and `can_emit` refuses it, because
 globals. That is the ceiling recorded under *Method calls*, not a gap in this
 work.
 
+### f-strings
+
+`FORMAT_VALUE` and `BUILD_STRING`, picked the same way: seven units across seven
+programs, and the *whole* remaining blocker set for four of them.
+
+`FormatValue` renders one `{...}` substitution and `BuildString` concatenates the
+parts, literal chunks included — CPython leaves those on the stack as ordinary
+string constants, so they need no form of their own. `FormatValue` is kept apart
+from `CallBuiltin(Builtin::Str)`, which it renders identically today, because the
+opcode is not a call — no callee was ever pushed — and a format spec belongs on
+the instruction that has one.
+
+Two things worth recording:
+
+* **The spec is dropped, deliberately.** Bit 2 of the oparg says a spec string
+  was pushed above the value, and the emitter has always discarded it, so
+  `f"{x:.2f}"` renders as `str(x)` there. Lowering refuses nothing and drops it
+  too. Matching a *limitation* is the point of the stage — the two paths have to
+  agree about every program before either can replace the other, and a refusal
+  here would have been a divergence dressed up as caution.
+* **The constant fold had to be shared, not reimplemented.** Whether an f-string
+  folds to one constant depends on the combination having been interned before
+  the string table froze (`interned_fold_id`), and getting that wrong is a
+  compile error on one path and a silently different string on the other. So
+  `emit_build_string`'s body became `emit_string_parts`, taking the parts as
+  values; the emitter pops them off its stack, codegen looks them up. The IR path
+  reaches the fold as often as the emitter does, because a string constant is a
+  constant float id either way and `const_string_id` recovers it.
+
+`can_emit` grew the matching guard: `emit_to_string` has no answer for a
+container — rendering one needs the recursive runtime printer — so a part the
+lattice settled as a list, tuple, dict, object or range is refused before a block
+is appended. `str(xs)` had the same hazard and no guard, which would have been a
+hard compile error where the emitter falls back to a stub; it shares the check
+now.
+
+| | before | after |
+|---|---|---|
+| units lowered | 267 | **271** |
+| emitted from the IR | 240 | **243** |
+| programs fully on the IR path | 47 | **50 of 88** |
+
+The program figures count a class-body refusal as free, since the compile loop
+never emits one either way, and so read higher than the 43 recorded above.
+
+Three of the four programs went all the way; `string_01.py` lowers completely
+and `can_emit` refuses it for `"{}".format(x)` — the same name-based method
+dispatch ceiling `string_methods.py` sits behind, one more program waiting on the
+lattice proving `Tag::Str` for a module global.
+
 ### Codegen from the IR
 
 `src/compiler/ir_codegen.rs`, not `src/ir/`: the IR must not know about

@@ -339,6 +339,26 @@ pub enum Inst {
         builtin: Builtin,
         args: Vec<ValueId>,
     },
+    /// One `{...}` substitution of an f-string, rendered with `str()`.
+    ///
+    /// Kept apart from `CallBuiltin(Builtin::Str)`, which it renders identically
+    /// today, because the opcode is not a call -- no callee was ever pushed --
+    /// and a format spec (`{x:.2f}`) belongs on this instruction rather than on
+    /// the builtin. The spec is dropped at lowering for now, exactly as the
+    /// emitter drops it.
+    FormatValue {
+        dst: ValueId,
+        val: ValueId,
+    },
+    /// `BUILD_STRING`: the parts of an f-string, concatenated left to right.
+    ///
+    /// A part is either a literal chunk or a `FormatValue` result, so they are
+    /// all strings by construction; codegen folds the whole thing to a constant
+    /// when every part is one and builds it on the heap otherwise.
+    BuildString {
+        dst: ValueId,
+        parts: Vec<ValueId>,
+    },
 }
 
 /// The builtins this slice of the lowerer resolves. Deliberately a closed set:
@@ -425,7 +445,9 @@ impl Inst {
             | Inst::Construct { dst, .. }
             | Inst::CallMethod { dst, .. }
             | Inst::CallStatic { dst, .. }
-            | Inst::CallBuiltin { dst, .. } => Some(*dst),
+            | Inst::CallBuiltin { dst, .. }
+            | Inst::FormatValue { dst, .. }
+            | Inst::BuildString { dst, .. } => Some(*dst),
             Inst::StoreLocal { .. }
             | Inst::StoreGlobal { .. }
             | Inst::SetAttr { .. }
@@ -441,7 +463,9 @@ impl Inst {
             Inst::Bin { lhs, rhs, .. } | Inst::Cmp { lhs, rhs, .. } => vec![*lhs, *rhs],
             Inst::Un { val, .. }
             | Inst::StoreLocal { val, .. }
-            | Inst::StoreGlobal { val, .. } => vec![*val],
+            | Inst::StoreGlobal { val, .. }
+            | Inst::FormatValue { val, .. } => vec![*val],
+            Inst::BuildString { parts, .. } => parts.clone(),
             Inst::MakeFunction { code, .. } => vec![*code],
             Inst::GetAttr { obj, .. } => vec![*obj],
             Inst::GetIter { iterable, .. } => vec![*iterable],

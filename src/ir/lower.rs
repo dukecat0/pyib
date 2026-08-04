@@ -375,6 +375,8 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "LOAD_BUILD_CLASS"
             | "IS_OP"
             | "CONTAINS_OP"
+            | "FORMAT_VALUE"
+            | "BUILD_STRING"
     )
 }
 
@@ -1154,6 +1156,46 @@ fn lower_inst(
                 });
                 lowering.push(dst);
             }
+        }
+        // `f"a{x}b"`: one `FORMAT_VALUE` per substitution, then a `BUILD_STRING`
+        // over the whole thing -- literal chunks included, as ordinary string
+        // constants already on the stack.
+        //
+        // Bit 2 of the oparg says a format spec was pushed above the value.
+        // Dropping it renders `{x:.2f}` as `str(x)`, which is what the emitter
+        // does; matching that is deliberate, since the two paths have to agree
+        // about every program before either can replace the other. Conversions
+        // (`!r`/`!s`, bits 0-1) are ignored on both paths for the same reason.
+        "FORMAT_VALUE" => {
+            let flags = instruction.arg.unwrap_or(0);
+            if flags & 0x04 != 0 {
+                lowering.pop(instruction)?;
+            }
+            let val = lowering.pop(instruction)?;
+            let dst = lowering.func.new_value();
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::FormatValue { dst, val });
+            lowering.push(dst);
+        }
+        "BUILD_STRING" => {
+            let count = instruction
+                .arg
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(0);
+            if lowering.stack.len() < count {
+                return Err(lowering.refuse(Some(instruction), "BUILD_STRING has too few parts"));
+            }
+            let parts = lowering.stack.split_off(lowering.stack.len() - count);
+            let dst = lowering.func.new_value();
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::BuildString { dst, parts });
+            lowering.push(dst);
         }
         "BUILD_LIST" | "BUILD_TUPLE" => {
             let count = instruction

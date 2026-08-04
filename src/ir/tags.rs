@@ -335,6 +335,10 @@ pub fn infer_tags_full(
                     Inst::CallBuiltin { dst, builtin, .. } => {
                         changed |= widen(&mut values, *dst, builtin_tag(*builtin))
                     }
+                    // Both render text, whatever they were handed.
+                    Inst::FormatValue { dst, .. } | Inst::BuildString { dst, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::Str)
+                    }
                 }
             }
 
