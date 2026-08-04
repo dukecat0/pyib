@@ -2457,6 +2457,24 @@ already emits.
    one — and the call-site refusals are gone.
 2. **Lower a generator body**: skip the `RETURN_GENERATOR` prologue the entry
    switch skips anyway, `Yield` as a terminator, `SEND` as a loop, the two traps.
+
+   *Landed, `SEND` excepted.* A suspension ends its block, so the resume point
+   is a block of its own — the same points the emitter's entry switch dispatches
+   on, now named as block ids rather than offsets. `Terminator::Trap` carries
+   the message the emitter already emits, and it ends a block **mid-run**: a
+   generator's epilogue is the intrinsic followed by a `RERAISE` that nothing
+   can reach, and requiring the trap to be the last instruction of its run was
+   the one thing that refused every generator on the first attempt. The `None` a
+   `send()` would deliver is materialised by the resume block rather than
+   carried by the edge, because pyib does not model sending a value — which
+   keeps the resume edge an ordinary edge and the verifier's arity rule
+   unchanged.
+
+   `yield from` stays refused by opcode (`SEND`, `END_SEND`,
+   `GET_YIELD_FROM_ITER`), which is 21 of the 41 units. It wants the same second
+   loop shape driving a generator does, so it belongs with step 3 rather than
+   here. **315 units lower before this, 335 after**, and `can_emit` refuses
+   every generator body by name until `degen` exists.
 3. **The `degen` pass**: split at each `Yield`, spill what crosses it into
    locals, hand codegen the resume blocks, and delete `gen_frame` from
    `UnitState`.

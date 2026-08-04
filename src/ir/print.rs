@@ -194,6 +194,10 @@ fn render_terminator(term: &Terminator) -> String {
             )
         }
         Terminator::Return(value) => format!("return {value}"),
+        Terminator::Yield { value, resume, resume_args } => {
+            format!("yield {value} -> {}", render_edge(resume, resume_args))
+        }
+        Terminator::Trap(reason) => format!("trap {reason:?}"),
         Terminator::Propagate => "propagate".to_owned(),
         Terminator::Unset => "<unset>".to_owned(),
     }

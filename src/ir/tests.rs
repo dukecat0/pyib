@@ -426,12 +426,62 @@ fn the_verifier_catches_an_element_that_is_not_the_bodys_parameter() {
 }
 
 #[test]
-fn a_generator_is_refused_before_any_lowering() {
-    let mut unit = add_unit();
+fn a_yield_suspends_into_the_block_that_resumes() {
+    // `yield 1` then `yield 2`: each suspension ends its block, and what
+    // follows is where the next step resumes -- the same points the emitter's
+    // entry switch dispatches on. The `None` a `send()` would deliver is
+    // materialised by the resume block rather than carried by the edge, because
+    // pyib does not model sending a value.
+    //
+    // The `RETURN_GENERATOR` prologue is dropped: building the generator
+    // happens at the call site, and the entry switch resumes past it.
+    let mut unit = function(
+        "g",
+        vec![
+            instruction("RETURN_GENERATOR"),
+            instruction("POP_TOP"),
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("YIELD_VALUE"),
+            instruction("POP_TOP"),
+            instruction("LOAD_CONST").val(json!(2)),
+            instruction("YIELD_VALUE"),
+            instruction("POP_TOP"),
+            instruction("RETURN_CONST").val(serde_json::Value::Null),
+        ],
+    );
     unit.is_generator = true;
-    let error = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect_err("should refuse");
-    assert!(error.message.contains("generators"));
-    assert_eq!(error.offset, None, "a whole-unit refusal has no offset");
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    assert!(func.is_generator, "degen reads this");
+    let text = print_func(&func);
+    assert!(text.contains("yield %0 -> bb1(%1)"), "got {text}");
+    assert!(text.contains("yield %3 -> bb2(%4)"), "got {text}");
+    assert!(!text.contains("makefunction"), "the prologue is dropped: {text}");
+    // Three blocks, not one: a suspension is a terminator, so the resume point
+    // is a block of its own.
+    assert_eq!(func.blocks.len(), 3, "got {text}");
+}
+
+#[test]
+fn a_generator_epilogue_becomes_a_trap() {
+    // The intrinsic CPython uses to turn an escaping StopIteration into a
+    // RuntimeError, which pyib has no equivalent for. It ends its block even
+    // though a RERAISE follows it in the same run: nothing after a trap runs.
+    let mut unit = function(
+        "g",
+        vec![
+            instruction("CALL_INTRINSIC_1").repr("INTRINSIC_STOPITERATION_ERROR"),
+            instruction("RERAISE"),
+        ],
+    );
+    unit.is_generator = true;
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let text = print_func(&func);
+    assert!(text.contains("trap \"pyib: StopIteration escaped"), "got {text}");
+    assert!(!text.contains("reraise"), "the tail is unreachable: {text}");
 }
 
 // ----------------------------------------------------------- tag lattice

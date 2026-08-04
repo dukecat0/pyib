@@ -295,6 +295,13 @@ fn can_emit(
     tags: &ir::tags::TagInfo,
 ) -> Result<(), String> {
     for block in &func.blocks {
+        // A generator body is a state machine with a heap frame, and neither
+        // exists until `degen` builds them: the resume switch, the spills that
+        // carry the operand stack across a suspension, and the frame-backed
+        // locals. Refused here, so the lowering half can land on its own.
+        if func.is_generator {
+            return Err("a generator body, which degen does not lower yet".to_owned());
+        }
         // A raise reaches its handler through `pyib_exc_type`, and that flag is
         // only tested in a program that uses exception constructs somewhere --
         // `uses_exceptions` is what gates every check the emitter emits. A
@@ -1763,6 +1770,13 @@ fn emit_terminator<'ctx>(
         // check to find. No cleanup runs: a list the caller might catch and read
         // has to stay alive.
         ir::Terminator::Propagate => emit_exc_return(state)?,
+        ir::Terminator::Trap(reason) => emit_trap(state, reason)?,
+        // `degen` is what erases these, and until it exists `can_emit` refuses
+        // every function containing one -- a suspension needs the resume switch
+        // and the spills the pass builds, neither of which is here.
+        ir::Terminator::Yield { .. } => {
+            return Err(format!("{func_name}: a suspension needs the degen pass"));
+        }
         ir::Terminator::Unset => {
             return Err(format!("{func_name}: the verifier let an unset terminator through"));
         }

@@ -772,6 +772,29 @@ pub enum Terminator {
         exit_args: Vec<ValueId>,
     },
     Return(ValueId),
+    /// Suspend: hand `value` to whoever stepped this generator, and continue at
+    /// `resume` when it is stepped again.
+    ///
+    /// The only terminator whose edge does not transfer control now -- the
+    /// function returns here and comes back later -- so `resume_args` are not
+    /// values that travel. They are what has to *survive*, and the `degen` pass
+    /// is what makes them: it spills each into a frame-backed local before the
+    /// suspension and reloads it in `resume`, after which this terminator is
+    /// gone. Codegen never sees one.
+    ///
+    /// Measured over `tests/`, `resume_args` is empty at 67 of the 72
+    /// suspensions and never longer than two: a generator's locals already live
+    /// in its frame, so only the operand stack can cross a yield.
+    Yield {
+        value: ValueId,
+        resume: BlockId,
+        resume_args: Vec<ValueId>,
+    },
+    /// Stop the program with a message. Reached only by constructs pyib does not
+    /// model -- `throw()` resumed into a `yield from`, a `StopIteration` escaping
+    /// a generator body -- where CPython would raise something pyib has no
+    /// equivalent for, and the emitter already emits exactly this.
+    Trap(String),
     /// Leave the function with an exception in flight, for the caller's own
     /// propagation check to find.
     ///
@@ -809,7 +832,17 @@ impl Terminator {
                 exit_args,
                 ..
             } => vec![(*body, body_args.as_slice()), (*exit, exit_args.as_slice())],
-            Terminator::Return(_) | Terminator::Propagate | Terminator::Unset => Vec::new(),
+            // The resume edge, which is an edge in the CFG even though control
+            // reaches it only on a later step -- passes that ask what follows a
+            // block have to see it, or the resume half of a generator looks
+            // like dead code.
+            Terminator::Yield { resume, resume_args, .. } => {
+                vec![(*resume, resume_args.as_slice())]
+            }
+            Terminator::Return(_)
+            | Terminator::Trap(_)
+            | Terminator::Propagate
+            | Terminator::Unset => Vec::new(),
         }
     }
 
@@ -822,9 +855,13 @@ impl Terminator {
             Terminator::Branch { cond, .. } => vec![*cond],
             Terminator::ForIter { iter, .. } => vec![*iter],
             Terminator::Return(value) => vec![*value],
+            Terminator::Yield { value, .. } => vec![*value],
             // The exception `Propagate` leaves with is in flight rather than
             // named, so it reads nothing here.
-            Terminator::Jump { .. } | Terminator::Propagate | Terminator::Unset => Vec::new(),
+            Terminator::Jump { .. }
+            | Terminator::Trap(_)
+            | Terminator::Propagate
+            | Terminator::Unset => Vec::new(),
         };
         for (_, args) in self.edges() {
             used.extend_from_slice(args);
@@ -913,6 +950,9 @@ pub struct Func {
     /// Bytecode offset each block starts at, for the printer and for mapping a
     /// jump target back to a block during lowering.
     pub block_offsets: Vec<usize>,
+    /// Whether this unit is a generator, whose frame outlives each call and so
+    /// cannot live in allocas. `degen` reads it; nothing else may.
+    pub is_generator: bool,
     /// Whether this unit is a module body.
     ///
     /// Carried because two rules turn on it and neither can be recovered from
@@ -932,6 +972,7 @@ impl Func {
             blocks: Vec::new(),
             block_offsets: Vec::new(),
             is_module_body: false,
+            is_generator: false,
             next_value: 0,
         }
     }

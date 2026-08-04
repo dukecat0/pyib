@@ -93,6 +93,28 @@ fn is_raise(opname: &str) -> bool {
     matches!(opname, "RAISE_VARARGS" | "RERAISE")
 }
 
+/// Suspending a generator. A terminator because the function *returns* here:
+/// what follows is where the next step resumes, which is a block of its own --
+/// exactly the resume points the emitter's entry switch dispatches on.
+fn is_suspend(opname: &str) -> bool {
+    opname == "YIELD_VALUE"
+}
+
+/// The two constructs a generator's bytecode carries that pyib does not model,
+/// both reachable only through `throw()` or a `StopIteration` escaping the body.
+/// The emitter emits a trap for each; so does this.
+fn trap_reason(instruction: &PyInstruction) -> Option<&'static str> {
+    match instruction.opname.as_str() {
+        "CLEANUP_THROW" => Some("pyib: generator.throw() is not supported"),
+        "CALL_INTRINSIC_1"
+            if instruction.argrepr.trim() == "INTRINSIC_STOPITERATION_ERROR" =>
+        {
+            Some("pyib: StopIteration escaped a generator")
+        }
+        _ => None,
+    }
+}
+
 fn jump_target(instruction: &PyInstruction) -> Option<usize> {
     if let Some(target) = instruction.argval.as_u64() {
         return usize::try_from(target).ok();
@@ -447,7 +469,8 @@ pub(crate) fn leaders(
             || is_unconditional_jump(opname)
             || is_iteration_step(opname)
             || is_return(opname)
-            || is_raise(opname);
+            || is_raise(opname)
+            || is_suspend(opname);
         if is_conditional_jump(opname) || is_unconditional_jump(opname) || is_iteration_step(opname)
         {
             if let Some(target) = jump_target(instruction) {
@@ -540,6 +563,10 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "POP_TOP"
             | "DELETE_NAME"
             | "DELETE_FAST"
+            | "YIELD_VALUE"
+            | "CLEANUP_THROW"
+            | "CALL_INTRINSIC_1"
+            | "RETURN_GENERATOR"
             | "PUSH_EXC_INFO"
             | "POP_EXCEPT"
             | "CHECK_EXC_MATCH"
@@ -603,9 +630,6 @@ pub fn blockers(
         found.insert("class-body".to_owned());
         return found;
     }
-    if unit.is_generator {
-        found.insert("generator".to_owned());
-    }
     if unit.vararg_name.is_some() {
         found.insert("varargs".to_owned());
     }
@@ -633,6 +657,14 @@ pub fn blockers(
             "STORE_NAME" | "STORE_GLOBAL" => {
                 if !binds_a_global(unit, opname) {
                     found.insert("scope".to_owned());
+                }
+            }
+            // Only the one a generator's epilogue carries, which becomes a
+            // trap. `INTRINSIC_LIST_TO_TUPLE` belongs to `*args`, and claiming
+            // it here would make the scan promise a unit the lowerer refuses.
+            "CALL_INTRINSIC_1" => {
+                if trap_reason(instruction).is_none() {
+                    found.insert(format!("intrinsic:{}", instruction.argrepr.trim()));
                 }
             }
             "BINARY_OP" => {
@@ -693,9 +725,6 @@ pub fn lower_unit(
     if is_class_body(unit) {
         return Err(refuse_unit("a class body, which the compile loop never emits"));
     }
-    if unit.is_generator {
-        return Err(refuse_unit("generators are not lowered to IR yet"));
-    }
     if unit.vararg_name.is_some() {
         return Err(refuse_unit("*args is not lowered to IR yet"));
     }
@@ -710,9 +739,23 @@ pub fn lower_unit(
         return Err(refuse_unit("no instructions"));
     }
     settle_jump_targets(&mut instructions);
+    // `RETURN_GENERATOR` and the `POP_TOP` after it never run inside the
+    // function: building the generator happens at the call site, and the entry
+    // switch resumes past them. Dropping them here is what makes the first block
+    // the body proper -- `collect_generators` computes the same `body_start`.
+    if unit.is_generator {
+        if let Some(index) = instructions
+            .iter()
+            .position(|instruction| instruction.opname == "RETURN_GENERATOR")
+        {
+            let after = (index + 2).min(instructions.len());
+            instructions.drain(index..after);
+        }
+    }
 
     let mut func = Func::new(unit.name.clone());
     func.is_module_body = unit.is_module_body;
+    func.is_generator = unit.is_generator;
     // Parameters first, so `LocalId` 0..param_count are exactly the parameters
     // and codegen can bind them positionally.
     for name in unit.varnames.iter().take(unit.arg_count) {
@@ -757,7 +800,16 @@ pub fn lower_unit(
             // handler among the unreachable blocks.
             let handler = covering_entry(&unit.exception_table, run[0].offset)
                 .and_then(|entry| offset_to_block.get(&entry.target).copied());
-            let mut out = if is_return(opname) || is_raise(opname) {
+            let mut out = if run.iter().any(|i| trap_reason(i).is_some()) {
+                // Nothing after a trap runs, so it ends the block wherever in
+                // the run it sits -- and what follows it in the same run is
+                // unreachable rather than a block of its own.
+                Vec::new()
+            } else if is_suspend(opname) {
+                // The resume point, which is an ordinary successor here even
+                // though control reaches it only on a later step.
+                fallthrough.into_iter().collect()
+            } else if is_return(opname) || is_raise(opname) {
                 Vec::new()
             } else if is_unconditional_jump(opname) {
                 jump.into_iter().collect()
@@ -973,11 +1025,22 @@ fn lower_block(
         let opname = instruction.opname.as_str();
         let is_last = index + 1 == run.len();
 
+        // A trap does not fall through, so it ends the block even mid-run --
+        // the instructions after it in the same run cannot be reached. A
+        // generator's epilogue is exactly this shape: the intrinsic that would
+        // turn an escaping StopIteration into a RuntimeError, then a RERAISE
+        // nothing reaches.
+        if let Some(reason) = trap_reason(instruction) {
+            lowering.func.block_mut(block).term = Terminator::Trap(reason.to_owned());
+            return Ok(());
+        }
+
         if is_conditional_jump(opname)
             || is_unconditional_jump(opname)
             || is_iteration_step(opname)
             || is_return(opname)
             || is_raise(opname)
+            || is_suspend(opname)
         {
             if !is_last {
                 return Err(lowering.refuse(Some(instruction), "a terminator mid-block"));
@@ -1106,6 +1169,43 @@ fn lower_terminator(
     if opname == "RETURN_CONST" {
         let value = lower_const(lowering, instruction, block)?;
         lowering.func.block_mut(block).term = Terminator::Return(value);
+        return Ok(());
+    }
+
+    if let Some(reason) = trap_reason(instruction) {
+        lowering.func.block_mut(block).term = Terminator::Trap(reason.to_owned());
+        return Ok(());
+    }
+
+    // Suspend. What is left on the stack after the yielded value is what has to
+    // survive the suspension, and it goes on the resume edge for `degen` to turn
+    // into spills -- nothing travels through a return.
+    //
+    // The value a `send()` would deliver is always `None` here, so the resume
+    // block materialises it rather than receiving it from a transfer: pyib does
+    // not model `send()` with a value, and a constant keeps the resume edge an
+    // ordinary edge.
+    if is_suspend(opname) {
+        let value = lowering.pop(instruction)?;
+        let Some(next) = next_run else {
+            return Err(lowering.refuse(Some(instruction), "a yield ends the unit"));
+        };
+        let resume = *offset_to_block
+            .get(&next[0].offset)
+            .expect("every run starts at a leader");
+        let sent = lowering.func.new_value();
+        lowering.func.block_mut(block).insts.push(Inst::Const {
+            dst: sent,
+            value: Const::None,
+        });
+        let mut resume_args = lowering.stack.clone();
+        resume_args.push(sent);
+        lowering.edge(resume, &resume_args, Some(instruction))?;
+        lowering.func.block_mut(block).term = Terminator::Yield {
+            value,
+            resume,
+            resume_args,
+        };
         return Ok(());
     }
 
