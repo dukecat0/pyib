@@ -329,13 +329,27 @@ fn lower_module_member(
     // Through `resolve`, not a bare qualification: the member may be one the
     // module imported rather than defined, and reading `pkg.f` where `pkg` did
     // `from .impl import f` has to follow that alias.
+    // A member that *is* the callable consumes the `PUSH_NULL` marker under the
+    // module reference, the way any resolving load does. Leaving it stranded
+    // made the enclosing call pop it instead of its own callee, so
+    // `print(os.getenv("HOME"))` refused for an indirect call it does not have.
+    // A member that is only a *value* leaves the marker alone -- the call it
+    // heads is genuinely indirect, and that is what the refusal is for.
+    let mut take_marker = |lowering: &mut Lowering<'_>| {
+        if matches!(lowering.callees.last(), Some(Callee::Unresolved)) {
+            lowering.callees.pop();
+        }
+    };
+
     let qualified = lowering.symbols.resolve(source, name);
     let bare = qualified.rsplit(':').next().unwrap_or(name).to_owned();
     if lowering.functions.contains(&bare) && lowering.symbols.is_static_callee(&qualified) {
+        take_marker(lowering);
         lowering.callees.push(Callee::Static(qualified));
         return Ok(());
     }
     if lowering.symbols.is_class(&qualified) {
+        take_marker(lowering);
         lowering.callees.push(Callee::Class(qualified));
         return Ok(());
     }
@@ -352,6 +366,7 @@ fn lower_module_member(
     match lowering.symbols.builtin_member(&nested) {
         // A callable resolves at its load site, exactly as `print` does.
         Some(MemberShape::Callable(_)) => {
+            take_marker(lowering);
             lowering.callees.push(Callee::Stdlib(nested));
             Ok(())
         }

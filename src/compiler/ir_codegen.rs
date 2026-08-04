@@ -124,6 +124,64 @@ enum BuiltinMethod {
     Str,
     List,
     Dict,
+    /// `count`/`index`, which both `str` and `list` define: the emitter defers
+    /// the choice to a runtime tag test rather than assuming list.
+    Shared,
+    /// `"{}".format(x)`. Not a string method in pyib's sense -- it substitutes
+    /// into a template that must be a compile-time constant -- so the emitter
+    /// gives it its own call target and so does this.
+    Format,
+}
+
+/// Where `receiver.name(...)` goes when the lattice did *not* settle the
+/// receiver -- `emit_load_attr`'s tail, in its order.
+///
+/// The receiver's tag is unknown here but known at *runtime*, which is the whole
+/// reason the emitter has these arms: `def hits(x, n): return x.count(n)` serves
+/// a string and a list alike. Reproducing the order matters, because a name a
+/// class also defines must not be routed to a builtin.
+///
+/// `None` means no rule applies and the call is a user method (or a refusal,
+/// which `can_emit` decides).
+fn dynamic_method_kind(state: &CompilerState<'_>, name: &str) -> Option<BuiltinMethod> {
+    if state.uses_objects() && state.is_method_name(name) {
+        return None;
+    }
+    if name == "format" {
+        return Some(BuiltinMethod::Format);
+    }
+    if is_shared_string_method(name) {
+        return Some(BuiltinMethod::Shared);
+    }
+    if is_list_method(name) {
+        return Some(BuiltinMethod::List);
+    }
+    if is_string_method(name) {
+        return Some(BuiltinMethod::Str);
+    }
+    None
+}
+
+/// Which emitter a method call reaches: the tag-settled arms first, then the
+/// runtime-dispatch ones. One function so `can_emit` and emission cannot
+/// disagree about a call they both have to classify.
+fn method_kind(
+    state: &CompilerState<'_>,
+    tag: ir::tags::Tag,
+    name: &str,
+) -> Option<BuiltinMethod> {
+    // `format` is reached whatever the receiver's tag says, because the emitter
+    // reaches it after every tag-settled arm has declined -- a string receiver
+    // included, since `format` is not in `is_string_method`.
+    if name == "format" && !(state.uses_objects() && state.is_method_name(name)) {
+        return Some(BuiltinMethod::Format);
+    }
+    builtin_method_kind(tag, name).or_else(|| match known_tag_of(tag) {
+        // A settled tag that reached no arm above is not a builtin receiver at
+        // all -- an object, a number -- so the runtime rules must not apply.
+        Some(_) => None,
+        None => dynamic_method_kind(state, name),
+    })
 }
 
 /// The emitter's compile-time tag for a lattice tag, where there is one.
@@ -259,13 +317,28 @@ fn can_emit(
                         return Err("a range whose bounds were built elsewhere".to_owned());
                     }
                 }
-                ir::Inst::CallMethod { obj, name, kwnames, .. } => {
+                ir::Inst::CallMethod { obj, name, args, kwnames, .. } => {
+                    // `format` substitutes into a template that has to be a
+                    // compile-time constant, and takes exactly one argument.
+                    // Both are `emit_string_format`'s errors, which on this path
+                    // would be fatal rather than a fallback.
+                    if matches!(method_kind(state, tags.tag(*obj), name), Some(BuiltinMethod::Format))
+                    {
+                        if args.len() != 1 {
+                            return Err(format!("format takes one argument, got {}", args.len()));
+                        }
+                        if !block.insts.iter().any(|earlier| {
+                            matches!(earlier, ir::Inst::Const { dst, value: ir::Const::Str(_) } if dst == obj)
+                        }) {
+                            return Err("format on a template that is not a constant".to_owned());
+                        }
+                    }
                     // A settled tag wins over the user-method rules, which is
                     // the order `emit_load_attr` uses -- and it has to be: a
                     // known string receiver settles `count` and `index`, which
                     // would otherwise fall through and index the *list* tables
                     // with a string id.
-                    if builtin_method_kind(tags.tag(*obj), name).is_some() {
+                    if method_kind(state, tags.tag(*obj), name).is_some() {
                         // Only a user method reaches `bind_call_arguments`; a
                         // builtin method's emitter takes its arguments
                         // positionally and would drop the names silently.
@@ -363,8 +436,14 @@ fn can_emit(
                     // like a data load and *runs a body*, and going to the
                     // attribute dict instead finds no slot and traps. That is
                     // what `stdlib_stubs.py` caught.
-                    if state.is_property_name(name) {
-                        return Err(format!("'{name}' is a @property, which runs a getter"));
+                    // A `@property` read looks exactly like a data load and
+                    // *runs a body*, so it is emitted as the call it is (see the
+                    // `GetAttr` arm) rather than sent to the attribute dict,
+                    // where it would find no slot and trap. Only a *read*: the
+                    // emitter refuses assigning to one, and so does the
+                    // `SetAttr` arm below.
+                    if state.is_property_name(name) && matches!(inst, ir::Inst::SetAttr { .. }) {
+                        return Err(format!("'{name}' is a @property, which cannot be assigned"));
                     }
                     if let Some(class_name) = state.unsupported_member(name) {
                         return Err(format!("'{class_name}.{name}' is not a plain attribute"));
@@ -767,6 +846,17 @@ fn emit_inst<'ctx>(
         }
         ir::Inst::GetAttr { dst, obj, name } => {
             let receiver = lookup(values, *obj, &func.name)?;
+            // A `@property` is a method body wearing an attribute's clothes, so
+            // it is dispatched over the classes implementing it and called.
+            // `emit_property_load` pushes, so the result comes back off the
+            // scratch stack.
+            if state.is_property_name(name) {
+                let instruction = placeholder_instruction("LOAD_ATTR", 0);
+                emit_property_load(state, scratch, &instruction, name, receiver)?;
+                let result = pop_value(state, scratch)?;
+                values.insert(*dst, result);
+                return Ok(());
+            }
             let result = emit_object_load_attr(state, scratch, name, receiver)?;
             values.insert(*dst, result);
         }
@@ -1032,9 +1122,22 @@ fn emit_inst<'ctx>(
             // result, so the shape is the same whichever one this is.
             push_value(state, scratch, receiver)?;
             let instruction = placeholder_instruction("CALL", 0);
-            match builtin_method_kind(tags.tag(*obj), name) {
+            match method_kind(state, tags.tag(*obj), name) {
                 Some(BuiltinMethod::Str) => {
                     emit_string_method(state, scratch, &instruction, name, bound)?
+                }
+                // `count`/`index` on a receiver whose type only the runtime
+                // knows: one emitter, branching on the tag.
+                Some(BuiltinMethod::Shared) => {
+                    emit_shared_method(state, scratch, &instruction, name, bound)?
+                }
+                // The template is the receiver and has to be a constant, which
+                // `can_emit` already checked; the emitter pops both itself.
+                Some(BuiltinMethod::Format) => {
+                    let template = pop_value_info(state, scratch)?;
+                    let formatted =
+                        emit_string_format(state, &instruction, template, bound[0])?;
+                    push_value(state, scratch, formatted)?
                 }
                 Some(BuiltinMethod::List) => {
                     emit_list_method(state, scratch, &instruction, name, bound)?

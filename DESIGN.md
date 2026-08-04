@@ -1745,6 +1745,47 @@ anything*. `table_growth.py` is the program that turned on it.
 | emitted from the IR | 261 | **270** |
 | programs fully on the IR path | 48 | **52 of 88** |
 
+### Where `can_emit` was stricter than the emitter
+
+Once the module-reference work landed, most refusals were no longer lowering
+gaps: the unit reached codegen and `can_emit` turned it away over a decision the
+emitter makes happily. Three of them, and one more marker bug found on the way:
+
+* **A resolving module member takes the marker.** `print(os.getenv("HOME"))`
+  refused for an indirect call it does not have. `LOAD_NAME os` pushes the module
+  marker *above* the `PUSH_NULL` one, deliberately -- but a member that turns out
+  to be the callable has to consume the `PUSH_NULL` the way any resolving load
+  does, or the enclosing call pops it instead of its own callee. A member that is
+  only a *value* still leaves it, because the call it heads is genuinely
+  indirect.
+* **A receiver the lattice cannot settle still has a runtime tag.**
+  `emit_load_attr`'s tail routes `count`/`index` to a runtime tag test and the
+  rest to the list or string tables by name, which is what makes
+  `def hits(x, n): return x.count(n)` serve both. `can_emit` had only the
+  tag-settled arms, so it refused every method on a `Top` receiver.
+  `method_kind` is now the one function both paths classify a call with.
+* **`@property` is a call, not an attribute.** It was refused rather than
+  emitted; it now dispatches over the classes implementing it, exactly as
+  `emit_property_load` does for the emitter. Assignment stays refused, which is
+  what the emitter does too.
+* **`"{}".format(x)`** is not a string method in pyib's sense -- it substitutes
+  into a template that has to be a compile-time constant -- so it has its own
+  target. `can_emit` checks the template *is* a `Const::Str` in the same block,
+  because on this path `emit_string_format`'s error would be fatal rather than a
+  fallback.
+
+| | before | after |
+|---|---|---|
+| units lowered | 291 | **295** |
+| emitted from the IR | 270 | **282** |
+| programs fully on the IR path | 52 | **60 of 88** |
+
+Eight programs, and the pattern behind all of them is worth naming: **the
+refusals that remained after a lowering gap closed were mostly `can_emit` being
+stricter than the code it stands in for.** The guard exists so a half-built
+function is never left behind, not to re-litigate what the emitter supports, and
+every arm it lacks is a program that pays for the guard twice.
+
 ### Exceptions: why they are not the next cheap item
 
 They are the largest remaining blocker — 16 programs, 9 of them blocked by
