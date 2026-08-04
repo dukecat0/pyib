@@ -666,6 +666,13 @@ fn compile_units_inner(
         module_refs.clone(),
         known_modules.clone(),
         member_shapes(),
+    )
+    // Which names are exception classes, so the lowerer can tell `except
+    // ValueError` from a load of an ordinary global. The codes stay here: they
+    // are assigned over the whole compile and only codegen reads them.
+    .with_exceptions(
+        builtin_exception_names(),
+        exc_classes.custom.keys().cloned().collect(),
     );
 
     let mut state = CompilerState {

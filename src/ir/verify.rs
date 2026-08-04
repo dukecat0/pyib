@@ -46,6 +46,12 @@ fn reachable(func: &Func) -> HashSet<BlockId> {
         for successor in block.term.successors() {
             pending.push(successor);
         }
+        // The exceptional edge counts: a handler is reached only this way, and
+        // treating it as unreachable would make the rule below fire on every
+        // program that catches anything.
+        if let Some(handler) = &block.handler {
+            pending.push(handler.block);
+        }
     }
     seen
 }
@@ -75,6 +81,26 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
     let value_count = func.value_count();
     let local_count = func.locals.len() as u32;
     let live = reachable(func);
+    let handlers: HashSet<BlockId> = func
+        .blocks
+        .iter()
+        .filter_map(|block| block.handler.as_ref().map(|handler| handler.block))
+        .collect();
+    // Blocks that can only be entered with an exception in flight: the handlers
+    // above, plus wherever an explicit `raise` jumps. The second case is not
+    // always also the first -- CPython's cleanup entry for a bare `raise`
+    // covers nothing that raises implicitly, so its handler is reached by that
+    // jump alone.
+    let mut in_flight = handlers.clone();
+    for block in &func.blocks {
+        let raises = matches!(
+            block.insts.last(),
+            Some(super::types::Inst::Raise { .. }) | Some(super::types::Inst::Reraise)
+        );
+        if raises {
+            in_flight.extend(block.term.successors());
+        }
+    }
 
     // Defined *anywhere*, not per block. A stricter rule -- a use must be
     // dominated by its definition -- is the one that actually licenses codegen,
@@ -204,6 +230,103 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
                         ),
                     ));
                 }
+            }
+        }
+
+        // The exceptional edge, which no terminator names and so none of the
+        // rules above reach.
+        if let Some(handler) = &block.handler {
+            if handler.block.0 >= block_count {
+                return Err(error(
+                    func,
+                    format!(
+                        "{where_} raises into bb{} of {block_count}",
+                        handler.block.0
+                    ),
+                ));
+            }
+            let expected = func.blocks[handler.block.0 as usize].params.len();
+            if handler.args.len() != expected {
+                return Err(error(
+                    func,
+                    format!(
+                        "{where_} raises into bb{} with {} argument(s), which takes {expected}",
+                        handler.block.0,
+                        handler.args.len()
+                    ),
+                ));
+            }
+
+            // The rule the exceptional edge needs and no ordinary edge does: it
+            // can be taken at *any* raising instruction in the block, so an
+            // argument defined after the first of them is not available where
+            // the transfer happens. LLVM would reject the phi far from here.
+            //
+            // Only values defined in *this* block are checked, because that is
+            // the hazard this edge introduces. A value from another block is as
+            // weakly checked as any ordinary use is, pending a dominator tree.
+            let cut = block.first_raising().unwrap_or(block.insts.len());
+            let too_late: HashSet<ValueId> = block.insts[cut..]
+                .iter()
+                .filter_map(|inst| inst.defined_value())
+                .collect();
+            for arg in &handler.args {
+                if too_late.contains(arg) {
+                    return Err(error(
+                        func,
+                        format!(
+                            "{where_} hands {arg} to its handler, but defines it after the \
+                             first instruction that can raise"
+                        ),
+                    ));
+                }
+                if !defined.contains(arg) {
+                    return Err(error(func, format!("{where_} hands over undefined {arg}")));
+                }
+            }
+        }
+
+        // A handler runs on an exception, so one has to be in flight when the
+        // block is entered. The exceptional edge guarantees that by
+        // construction; an ordinary edge into a handler is legitimate only from
+        // an explicit `raise`, which is a jump preceded by `Raise` or `Reraise`.
+        // Anything else would reach `Catch` with a stale exception -- or none.
+        for (successor, _) in block.term.edges() {
+            if successor.0 < block_count && handlers.contains(&successor) {
+                let raises = matches!(
+                    block.insts.last(),
+                    Some(super::types::Inst::Raise { .. }) | Some(super::types::Inst::Reraise)
+                );
+                if !raises {
+                    return Err(error(
+                        func,
+                        format!(
+                            "{where_} jumps into handler bb{} with nothing in flight",
+                            successor.0
+                        ),
+                    ));
+                }
+            }
+        }
+
+        // `Catch` is the landing pad's body, so it belongs at the top of a block
+        // that is one. Anywhere else it would take an exception that is not in
+        // flight, and a second one in the same block would take it twice.
+        for (position, inst) in block.insts.iter().enumerate() {
+            if !matches!(inst, super::types::Inst::Catch { .. }) {
+                continue;
+            }
+            if position != 0 {
+                return Err(error(
+                    func,
+                    format!("{where_} catches at instruction {position} rather than first"),
+                ));
+            }
+            if !in_flight.contains(&id) {
+                return Err(error(
+                    func,
+                    format!("{where_} catches, but nothing reaches it with an exception"),
+                ));
             }
         }
 

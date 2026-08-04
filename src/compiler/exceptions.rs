@@ -56,6 +56,19 @@ static BUILTIN_EXCEPTIONS: &[(&str, u64)] = &[
     ("LookupError", EXC_CODE_EXCEPTION),
 ];
 
+/// The names a program can write for a builtin exception class, `BaseException`
+/// included -- which has no row of its own because it shares `Exception`'s code.
+///
+/// For `Symbols`, so the lowerer can tell `except ValueError` from a global
+/// load without knowing what a class code is.
+pub(crate) fn builtin_exception_names() -> HashSet<String> {
+    BUILTIN_EXCEPTIONS
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .chain(std::iter::once("BaseException".to_owned()))
+        .collect()
+}
+
 /// Fixed strings the exception machinery needs interned before unit
 /// compilation freezes the string table: the messages pyib raises with, the
 /// empty message an argument-less exception carries, and KeyError's quote.
@@ -214,12 +227,12 @@ pub(crate) fn uses_exceptions(units: &[CodeUnit]) -> bool {
 }
 
 /// Innermost exception-table entry whose range contains `offset`.
+///
+/// The rule itself lives in `ir::lower`, where the lowerer also needs it to
+/// decide where a block ends: both paths have to agree about which handler an
+/// offset belongs to, and a second copy here is exactly how they would stop.
 pub(crate) fn covering_entry(unit: &UnitState<'_>, offset: usize) -> Option<ExceptionEntry> {
-    unit.exc_table
-        .iter()
-        .filter(|entry| offset >= entry.start && offset < entry.end)
-        .min_by_key(|entry| entry.end - entry.start)
-        .cloned()
+    crate::ir::lower::covering_entry(&unit.exc_table, offset).cloned()
 }
 
 pub(crate) fn store_exc_type<'ctx>(
@@ -1440,6 +1453,103 @@ pub(crate) fn emit_raise_varargs<'ctx>(
     emit_raise_transfer(state, unit, instruction)
 }
 
+/// Put `raised` in flight, without transferring: the instance is built if a
+/// class was named, its class code is read back, and both globals are set.
+///
+/// `emit_raise_varargs` is this plus the stack and the transfer. The IR splits
+/// them because there the transfer is the block's terminator.
+pub(crate) fn emit_raise_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    raised: StackValueInfo<'ctx>,
+) -> Result<(), String> {
+    let instance = emit_exception_instance(state, unit, raised)?;
+    let code = emit_exc_field(state, state.exc_codes_ptr, instance, "raise_code")?;
+    store_raised(state, code, instance)
+}
+
+/// `raise X from Y`: record `cause` as `X.__cause__`.
+pub(crate) fn emit_set_cause<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    raised: StackValueInfo<'ctx>,
+    cause: StackValueInfo<'ctx>,
+) -> Result<(), String> {
+    let instance = emit_exception_instance(state, unit, raised)?;
+    let cause_id = emit_cause_id(state, unit, cause)?;
+    let slot = emit_exc_field_ptr(state, state.exc_causes_ptr, instance, "raise_cause_slot")?;
+    state
+        .builder
+        .build_store(slot, cause_id)
+        .map_err(builder_error)?;
+    Ok(())
+}
+
+/// Put the exception *being handled* back in flight, without transferring.
+pub(crate) fn emit_reraise_current<'ctx>(state: &CompilerState<'ctx>) -> Result<(), String> {
+    let code = state
+        .builder
+        .build_load(state.i32_type, state.exc_current_ptr, "reraise_code")
+        .map_err(builder_error)?
+        .into_int_value();
+    let instance = state
+        .builder
+        .build_load(state.i32_type, state.exc_current_value_ptr, "reraise_value")
+        .map_err(builder_error)?
+        .into_int_value();
+    store_raised(state, code, instance)
+}
+
+/// The landing pad's body without the stack: record the exception in flight as
+/// the one being handled, clear the flag, and hand back the instance.
+///
+/// This is `emit_landing_pads` minus the two things SSA removes -- the `sp`
+/// rewind and the pushes -- and it is what `Inst::Catch` emits.
+pub(crate) fn emit_catch_current<'ctx>(
+    state: &CompilerState<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let code = state
+        .builder
+        .build_load(state.i32_type, state.exc_type_ptr, "catch_code")
+        .map_err(builder_error)?
+        .into_int_value();
+    let instance = state
+        .builder
+        .build_load(state.i32_type, state.exc_value_ptr, "catch_value")
+        .map_err(builder_error)?
+        .into_int_value();
+    state
+        .builder
+        .build_store(state.exc_current_ptr, code)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(state.exc_current_value_ptr, instance)
+        .map_err(builder_error)?;
+    store_exc_type(state, state.i32_type.const_zero())?;
+    Ok(RuntimeValue {
+        value: state
+            .builder
+            .build_unsigned_int_to_float(instance, state.f64_type, "catch_value_f64")
+            .map_err(builder_error)?,
+        tag: tag_const(state, TAG_EXCEPTION),
+    })
+}
+
+/// The class code a name resolves to, builtin or user-defined, or `None` when
+/// the name is not an exception class here.
+pub(crate) fn exception_class_code(
+    state: &CompilerState<'_>,
+    module: &str,
+    name: &str,
+) -> Option<u64> {
+    let resolved = state.resolve_symbol(module, name);
+    state
+        .exc_classes
+        .custom_code(&resolved)
+        .or_else(|| state.exc_classes.builtin_code(name))
+}
+
 /// The instance id to record as `__cause__`. `raise X from None` clears it,
 /// which is exactly the sentinel a plain `raise X` starts with.
 fn emit_cause_id<'ctx>(
@@ -1519,6 +1629,26 @@ pub(crate) fn emit_check_exc_match<'ctx>(
 ) -> Result<(), String> {
     let cls = pop_value_info(state, unit)?;
     let exc = pop_value_info(state, unit)?;
+    let matched = emit_exc_match_info(state, unit, exc, cls)?;
+
+    push_value_info(state, unit, exc)?;
+    let matched_f64 = state
+        .builder
+        .build_unsigned_int_to_float(matched, state.f64_type, "exc_matched_f64")
+        .map_err(builder_error)?;
+    push_bool(state, unit, matched_f64)
+}
+
+/// Whether `exc` is caught by a handler for `cls`, where `cls` may be a tuple.
+///
+/// The stack-shuffling half of `CHECK_EXC_MATCH` lives in the caller, because
+/// the IR path has the two values already and no stack to take them off.
+pub(crate) fn emit_exc_match_info<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    exc: StackValueInfo<'ctx>,
+    cls: StackValueInfo<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
     // Both values were loaded from the runtime stack, so the match is computed
     // at runtime. `Exception` (code 1) catches everything we model; the base
     // classes ArithmeticError/LookupError additionally catch their subclasses.
@@ -1569,13 +1699,7 @@ pub(crate) fn emit_check_exc_match<'ctx>(
     } else {
         emit_exc_match_value(state, exc.runtime.value, cls.runtime.value)?
     };
-
-    push_value_info(state, unit, exc)?;
-    let matched_f64 = state
-        .builder
-        .build_unsigned_int_to_float(matched, state.f64_type, "exc_matched_f64")
-        .map_err(builder_error)?;
-    push_bool(state, unit, matched_f64)
+    Ok(matched)
 }
 
 /// POP_EXCEPT: the handler finished normally; discard the saved exception info

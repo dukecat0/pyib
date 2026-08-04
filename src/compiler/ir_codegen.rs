@@ -203,6 +203,12 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         Tag::Range => Some(TAG_RANGE),
         Tag::None => Some(TAG_NONE),
         Tag::Int | Tag::Float | Tag::Number => Some(TAG_NUMBER),
+        // What routes `e.args` to the exception tables rather than to an
+        // attribute slot, and what makes a `CALL` on a class build an exception
+        // rather than an object -- both decisions the emitter takes off exactly
+        // these two tags.
+        Tag::Exception => Some(TAG_EXCEPTION),
+        Tag::ExcClass => Some(TAG_EXC_CLASS),
         Tag::Top | Tag::Bottom => None,
     }
 }
@@ -287,8 +293,23 @@ fn can_emit(
     tags: &ir::tags::TagInfo,
 ) -> Result<(), String> {
     for block in &func.blocks {
+        // A raise reaches its handler through `pyib_exc_type`, and that flag is
+        // only tested in a program that uses exception constructs somewhere --
+        // `uses_exceptions` is what gates every check the emitter emits. A
+        // handler in a program without it would never be entered.
+        if block.handler.is_some() && !state.uses_exceptions {
+            return Err("a handler in a program with no exception constructs".to_owned());
+        }
         for inst in &block.insts {
             match inst {
+                // The class code is assigned over the whole compile, and a name
+                // that reaches none is a compile error rather than a fallback --
+                // so it is decided here, before a block is appended.
+                ir::Inst::ExcClass { name, .. } => {
+                    if exception_class_code(state, module, name).is_none() {
+                        return Err(format!("'{name}' is not an exception class here"));
+                    }
+                }
                 // A counted loop over a range, sequence, dict or string.
                 //
                 // Generators are refused wholesale. Driving one is not a counted
@@ -420,6 +441,26 @@ fn can_emit(
                 // lattice can rule one out, and a receiver known to be a string
                 // or a list must not get that far.
                 ir::Inst::GetAttr { obj, name, .. } | ir::Inst::SetAttr { obj, name, .. } => {
+                    // The two an exception carries, which live in the exception
+                    // tables rather than in an attribute dict.
+                    let exception_attr = matches!(name.as_str(), "args" | "__cause__");
+                    if tags.tag(*obj) == ir::tags::Tag::Exception {
+                        if exception_attr && matches!(inst, ir::Inst::GetAttr { .. }) {
+                            continue;
+                        }
+                        return Err(format!("'{name}' on an exception"));
+                    }
+                    // An unsettled receiver *could* be an exception, and the two
+                    // paths are not interchangeable: one reads a table, the
+                    // other an attribute slot. The emitter has a flow-sensitive
+                    // tag here where the lattice has a whole-program join -- at
+                    // module level `except E as e` also stores `None` to `e` in
+                    // its cleanup, so the join is `Top` where the emitter knows
+                    // `Exception`. Refusing keeps that unit on the emitter path
+                    // rather than trapping in the attribute dict.
+                    if exception_attr && state.uses_exceptions {
+                        return Err(format!("'{name}' on a receiver that may be an exception"));
+                    }
                     if !state.uses_objects() {
                         return Err(format!("'{name}' on a program with no classes"));
                     }
@@ -678,8 +719,51 @@ pub(crate) fn emit_func_from_ir<'ctx>(
         phis.push(block_phis);
     }
 
+    // One landing pad per block that has a handler -- not per raise site and not
+    // per exception-table target, which is what the emitter keys them on.
+    //
+    // The pad is the single LLVM predecessor of the handler for this block, so
+    // the handler's phis take exactly one incoming per raising block however
+    // many raises it contains. It is created here and filled below, because a
+    // raise can be emitted from inside a helper long before the block ends.
+    let pads: Vec<Option<BasicBlock<'ctx>>> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(index, block)| {
+            block
+                .handler
+                .as_ref()
+                .map(|_| state.context.append_basic_block(function, &format!("ir_pad{index}")))
+        })
+        .collect();
+
     for (index, block) in func.blocks.iter().enumerate() {
         state.builder.position_at_end(blocks[index]);
+        // The emitter's raise machinery finds its landing pad through the unit's
+        // exception table, so this block's pad is installed as a table of one
+        // covering every offset. Every propagation check and every transfer the
+        // helpers emit while this block is being built then lands there, without
+        // any of them knowing about the IR.
+        //
+        // An empty table for a block with no handler is exactly right: that is
+        // what makes `covering_entry` answer `None`, and the helpers return out
+        // of the function with the exception still in flight.
+        scratch.exc_table.clear();
+        scratch.exc_landing_pads.clear();
+        scratch.exc_handler_info.clear();
+        if let (Some(handler), Some(pad)) = (block.handler.as_ref(), pads[index]) {
+            scratch.exc_table.push(ExceptionEntry {
+                start: 0,
+                end: usize::MAX,
+                target: handler.block.0 as usize,
+                depth: 0,
+                lasti: false,
+            });
+            scratch
+                .exc_landing_pads
+                .insert(handler.block.0 as usize, pad);
+        }
         // A value never escapes its block: whatever a successor needs arrives as
         // that successor's parameter. So the map is per block, seeded with the
         // phis, and a stale entry cannot be reached.
@@ -717,6 +801,28 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             &mut iters,
             &func.name,
         )?;
+
+        // The pad, once the block that raises into it is complete: it hands the
+        // handler what the exception table said it inherits and branches there.
+        // Filled last because its arguments are this block's values, and the
+        // values map is only complete now.
+        if let (Some(handler), Some(pad)) = (block.handler.as_ref(), pads[index]) {
+            state.builder.position_at_end(pad);
+            wire_edge(
+                state,
+                func,
+                &phis,
+                handler.block,
+                &handler.args,
+                &values,
+                &mut iters,
+                &func.name,
+            )?;
+            state
+                .builder
+                .build_unconditional_branch(blocks[handler.block.0 as usize])
+                .map_err(builder_error)?;
+        }
     }
 
     Ok(())
@@ -846,6 +952,17 @@ fn emit_inst<'ctx>(
         }
         ir::Inst::GetAttr { dst, obj, name } => {
             let receiver = lookup(values, *obj, &func.name)?;
+            // An exception carries `args` and `__cause__` in the exception
+            // tables rather than in an attribute dict, and the emitter routes
+            // them off exactly this tag. Sending them to the instance path
+            // instead finds no slot and traps -- which is what `e.__cause__` did
+            // before this arm existed.
+            if tags.tag(*obj) == ir::tags::Tag::Exception {
+                let instruction = placeholder_instruction("LOAD_ATTR", 0);
+                let value = emit_exception_attribute(state, &instruction, name, receiver)?;
+                values.insert(*dst, value);
+                return Ok(());
+            }
             // A `@property` is a method body wearing an attribute's clothes, so
             // it is dispatched over the classes implementing it and called.
             // `emit_property_load` pushes, so the result comes back off the
@@ -1387,6 +1504,64 @@ fn emit_inst<'ctx>(
             let joined = emit_string_parts(state, bound)?;
             values.insert(*dst, joined);
         }
+        // The landing pad's body, minus the two things SSA removes: there is no
+        // `sp` to rewind, and what the pad pushed is a block parameter now.
+        ir::Inst::Catch { dst } => {
+            values.insert(*dst, emit_catch_current(state)?);
+        }
+        // A class is a compile-time code, and keeping it a *constant* matters
+        // downstream: the message rendering asks whether the code is KeyError,
+        // which only a constant can answer.
+        ir::Inst::ExcClass { dst, name } => {
+            let code = exception_class_code(state, &scratch.module, name)
+                .ok_or_else(|| format!("'{name}' is not an exception class"))?;
+            values.insert(
+                *dst,
+                RuntimeValue {
+                    value: state.f64_type.const_float(code as f64),
+                    tag: tag_const(state, TAG_EXC_CLASS),
+                },
+            );
+        }
+        ir::Inst::MakeExc { dst, cls, args } => {
+            let class = lookup(values, *cls, &func.name)?;
+            let code = exception_code_value(state, class.value, "exc_class_code")?;
+            let bound: Vec<StackValueInfo<'ctx>> = args
+                .iter()
+                .map(|arg| lookup(values, *arg, &func.name).map(|v| tagged_by(v, tags, *arg)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let instance = emit_construct_exception(state, scratch, code, &bound)?;
+            values.insert(*dst, instance);
+        }
+        ir::Inst::SetCause { exc, cause } => {
+            let raised = tagged_by(lookup(values, *exc, &func.name)?, tags, *exc);
+            let from = tagged_by(lookup(values, *cause, &func.name)?, tags, *cause);
+            emit_set_cause(state, scratch, raised, from)?;
+        }
+        // Put it in flight and stop: the transfer is the terminator, which is
+        // either a jump into the handler or `Propagate`.
+        ir::Inst::Raise { exc } => {
+            let raised = tagged_by(lookup(values, *exc, &func.name)?, tags, *exc);
+            emit_raise_value(state, scratch, raised)?;
+        }
+        ir::Inst::Reraise => emit_reraise_current(state)?,
+        ir::Inst::ExcMatches { dst, exc, cls } => {
+            let exception = tagged_by(lookup(values, *exc, &func.name)?, tags, *exc);
+            let class = tagged_by(lookup(values, *cls, &func.name)?, tags, *cls);
+            let matched = emit_exc_match_info(state, scratch, exception, class)?;
+            let as_float = state
+                .builder
+                .build_unsigned_int_to_float(matched, state.f64_type, "exc_matched_f64")
+                .map_err(builder_error)?;
+            values.insert(
+                *dst,
+                RuntimeValue {
+                    value: as_float,
+                    tag: tag_const(state, TAG_BOOL),
+                },
+            );
+        }
+        ir::Inst::ExcHandled => store_exc_type(state, state.i32_type.const_zero())?,
     }
     Ok(())
 }
@@ -1541,6 +1716,10 @@ fn emit_terminator<'ctx>(
                 .build_unconditional_branch(blocks[body.0 as usize])
                 .map_err(builder_error)?;
         }
+        // Leave with the exception in flight, for the caller's own propagation
+        // check to find. No cleanup runs: a list the caller might catch and read
+        // has to stay alive.
+        ir::Terminator::Propagate => emit_exc_return(state)?,
         ir::Terminator::Unset => {
             return Err(format!("{func_name}: the verifier let an unset terminator through"));
         }

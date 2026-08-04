@@ -4,11 +4,12 @@
 //! IR existing: the same facts were previously only checkable by compiling a
 //! program and diffing its stdout.
 
-use super::lower::lower_unit;
+use super::lower::{blockers, covering_entry, leaders, lower_unit};
 use super::types::*;
 use super::print::print_func;
 use super::verify::verify_func;
 use crate::compiler::testing::{function, instruction, offset_of};
+use crate::python_bridge::ExceptionEntry;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
@@ -461,6 +462,66 @@ fn binary_of(lhs: serde_json::Value, symbol: &str, rhs: serde_json::Value) -> Ta
             instruction("RETURN_VALUE"),
         ],
     ))
+}
+
+#[test]
+fn an_exception_keeps_its_own_tag_through_a_handler() {
+    // The point of `Tag::Exception`: what `catch` binds is provably an
+    // exception, so `e.args` reaches the exception tables and `str(e)` the
+    // renderer -- and without it every handler body falls back to a runtime
+    // dispatch over a receiver the compiler had already proved.
+    let mut func = Func::new("t");
+    let entry = func.new_block(0);
+    let handler = func.new_block(10);
+
+    let called = func.new_value();
+    func.block_mut(entry).insts.push(Inst::CallStatic {
+        dst: called,
+        func: "f".to_owned(),
+        args: Vec::new(),
+        kwnames: Vec::new(),
+    });
+    func.block_mut(entry).term = Terminator::Return(called);
+    func.block_mut(entry).handler = Some(Handler {
+        block: handler,
+        args: Vec::new(),
+    });
+
+    let caught = func.new_value();
+    let cls = func.new_value();
+    let matched = func.new_value();
+    let args = func.new_value();
+    func.block_mut(handler).insts.push(Inst::Catch { dst: caught });
+    func.block_mut(handler).insts.push(Inst::ExcClass {
+        dst: cls,
+        name: "ValueError".to_owned(),
+    });
+    func.block_mut(handler).insts.push(Inst::ExcMatches {
+        dst: matched,
+        exc: caught,
+        cls,
+    });
+    func.block_mut(handler).insts.push(Inst::GetAttr {
+        dst: args,
+        obj: caught,
+        name: "args".to_owned(),
+    });
+    func.block_mut(handler).term = Terminator::Return(args);
+    verify_func(&func).expect("should verify");
+
+    let tags = infer_tags(&func);
+    assert_eq!(tags.tag(caught), Tag::Exception);
+    assert_eq!(tags.tag(cls), Tag::ExcClass);
+    assert_eq!(tags.tag(matched), Tag::Bool);
+    // The args tuple is built when the instance is, so this one attribute is
+    // known where no other attribute is.
+    assert_eq!(tags.tag(args), Tag::Tuple);
+
+    // An instance and a class are not interchangeable anywhere they are used,
+    // and neither is an object: an exception has no attribute slots.
+    assert_eq!(Tag::Exception.join(Tag::ExcClass), Tag::Top);
+    assert_eq!(Tag::Exception.join(Tag::Object), Tag::Top);
+    assert!(!Tag::Exception.could_be_object());
 }
 
 #[test]
@@ -1219,6 +1280,489 @@ fn an_import_consumes_its_constants_and_leaves_a_placeholder() {
     assert!(text.contains("%3 = import from f"), "got {text}");
     assert!(text.contains("store global f = %3"), "got {text}");
     assert!(func.is_module_body, "the alias rules turn on this");
+}
+
+/// A function whose entry block raises into a handler that inherits one value:
+/// the shape every covered block has. `%0` is live across the range, `%1` is
+/// the call that can raise, and the handler takes `%0` as its parameter.
+fn func_with_a_handler() -> Func {
+    let mut func = Func::new("t");
+    let entry = func.new_block(0);
+    let handler = func.new_block(20);
+
+    let live = func.new_value();
+    func.block_mut(entry).insts.push(Inst::Const {
+        dst: live,
+        value: Const::Int(1),
+    });
+    let called = func.new_value();
+    func.block_mut(entry).insts.push(Inst::CallStatic {
+        dst: called,
+        func: "f".to_owned(),
+        args: Vec::new(),
+        kwnames: Vec::new(),
+    });
+    func.block_mut(entry).term = Terminator::Return(called);
+    func.block_mut(entry).handler = Some(Handler {
+        block: handler,
+        args: vec![live],
+    });
+
+    let inherited = func.new_value();
+    func.block_mut(handler).params = vec![inherited];
+    func.block_mut(handler).term = Terminator::Return(inherited);
+    func
+}
+
+#[test]
+fn the_verifier_accepts_a_handler_edge() {
+    verify_func(&func_with_a_handler()).expect("should verify");
+}
+
+#[test]
+fn the_verifier_catches_a_handler_edge_of_the_wrong_arity() {
+    // The handler's parameters are the operand-stack values the table says it
+    // inherits, so an edge that supplies fewer is a phi with a missing incoming.
+    let mut func = func_with_a_handler();
+    func.block_mut(BlockId(0)).handler.as_mut().expect("has one").args.clear();
+    let error = verify_func(&func).expect_err("should reject");
+    assert!(error.message.contains("with 0 argument(s)"), "{error}");
+}
+
+#[test]
+fn the_verifier_catches_a_handler_argument_defined_too_late() {
+    // The rule the exceptional edge needs and no ordinary edge does: it can be
+    // taken at the call, so a value defined *after* the call is not available
+    // where the transfer happens -- however well-defined it looks in the block.
+    let mut func = func_with_a_handler();
+    let late = func.new_value();
+    func.block_mut(BlockId(0)).insts.push(Inst::Const {
+        dst: late,
+        value: Const::Int(2),
+    });
+    func.block_mut(BlockId(0)).handler.as_mut().expect("has one").args = vec![late];
+
+    let error = verify_func(&func).expect_err("should reject");
+    assert!(error.message.contains("after the first instruction that can raise"), "{error}");
+}
+
+#[test]
+fn a_value_before_the_first_raise_is_a_legal_handler_argument() {
+    // The other side of the same rule, and the one the lowerer relies on:
+    // `PUSH_EXC_INFO`'s placeholder is built at the top of a handler block and
+    // handed to that block's own cleanup handler.
+    let mut func = func_with_a_handler();
+    let early = func.new_value();
+    func.block_mut(BlockId(0)).insts.insert(
+        0,
+        Inst::Const {
+            dst: early,
+            value: Const::Int(2),
+        },
+    );
+    func.block_mut(BlockId(0)).handler.as_mut().expect("has one").args = vec![early];
+    verify_func(&func).expect("should verify");
+}
+
+#[test]
+fn the_verifier_catches_a_jump_into_a_handler_with_nothing_in_flight() {
+    // A handler runs on an exception, so entering it without one would reach
+    // `catch` with whatever was raised last -- or nothing at all. CPython never
+    // emits such an edge: no handler target in `tests/` is also a jump target.
+    let mut func = func_with_a_handler();
+    let handler = BlockId(1);
+    let args = vec![func.block(BlockId(0)).insts[0].defined_value().expect("a const")];
+    func.block_mut(BlockId(0)).term = Terminator::Jump { target: handler, args };
+
+    let error = verify_func(&func).expect_err("should reject");
+    assert!(error.message.contains("with nothing in flight"), "{error}");
+}
+
+#[test]
+fn an_explicit_raise_may_jump_into_its_handler() {
+    // `raise X` inside a `try` is the one ordinary edge into a handler, and it
+    // is legitimate because the `Raise` before it puts the exception in flight
+    // -- so the handler's `catch` finds the same state an implicit raise leaves.
+    let mut func = func_with_a_handler();
+    let handler = BlockId(1);
+    let exc = func.block(BlockId(0)).insts[0].defined_value().expect("a const");
+    func.block_mut(BlockId(0)).insts.push(Inst::Raise { exc });
+    func.block_mut(BlockId(0)).term = Terminator::Jump {
+        target: handler,
+        args: vec![exc],
+    };
+    verify_func(&func).expect("should verify");
+}
+
+#[test]
+fn the_verifier_catches_a_catch_that_is_not_at_the_top() {
+    let mut func = func_with_a_handler();
+    let first = func.new_value();
+    func.block_mut(BlockId(1)).insts.push(Inst::Const {
+        dst: first,
+        value: Const::Int(0),
+    });
+    let caught = func.new_value();
+    func.block_mut(BlockId(1)).insts.push(Inst::Catch { dst: caught });
+    let error = verify_func(&func).expect_err("should reject");
+    assert!(error.message.contains("rather than first"), "{error}");
+
+    // And one outside a handler entirely: nothing raises into bb0, so there is
+    // no exception for it to take.
+    let mut func = func_with_a_handler();
+    let caught = func.new_value();
+    func.block_mut(BlockId(0)).insts.insert(0, Inst::Catch { dst: caught });
+    let error = verify_func(&func).expect_err("should reject");
+    assert!(error.message.contains("nothing reaches it with an exception"), "{error}");
+}
+
+#[test]
+fn the_printer_shows_the_handler_on_the_block_header() {
+    // On the header rather than among the instructions, because it is the
+    // block's property and a reader wants it before the calls that can take it.
+    let text = print_func(&func_with_a_handler());
+    assert!(text.contains("bb0:  ; offset 0  handler bb1(%0)"), "got {text}");
+    assert!(text.contains("bb1(%2):  ; offset 20\n"), "got {text}");
+}
+
+#[test]
+fn only_the_operations_pyib_raises_from_carry_a_handler() {
+    // pyib's set, not CPython's: a name load has no NameError here, and `+`
+    // cannot raise while `//` can. Getting this wrong in the widening direction
+    // costs blocks; in the narrowing direction it loses an exception.
+    let raises = |inst: Inst| inst.can_raise();
+    assert!(raises(Inst::Bin {
+        dst: ValueId(0),
+        op: BinOp::FloorDiv,
+        lhs: ValueId(1),
+        rhs: ValueId(2),
+        offset: 0,
+    }));
+    assert!(!raises(Inst::Bin {
+        dst: ValueId(0),
+        op: BinOp::Add,
+        lhs: ValueId(1),
+        rhs: ValueId(2),
+        offset: 0,
+    }));
+    assert!(raises(Inst::Subscript {
+        dst: ValueId(0),
+        container: ValueId(1),
+        index: ValueId(2),
+    }));
+    assert!(!raises(Inst::LoadGlobal {
+        dst: ValueId(0),
+        name: "x".to_owned(),
+    }));
+}
+
+/// One exception-table entry, in the offsets `function` assigns.
+fn entry(start: usize, end: usize, target: usize, depth: usize) -> ExceptionEntry {
+    ExceptionEntry { start, end, target, depth, lasti: false }
+}
+
+#[test]
+fn a_handler_target_is_a_leader_even_though_nothing_jumps_to_it() {
+    // A handler is entered from the table, not from a jump, so none of the
+    // ordinary leader rules would start a block there -- and measured over
+    // `tests/`, no handler target is also a jump target, so this rule is the
+    // only thing that makes the handler a block at all.
+    let instructions: Vec<_> = (0..6).map(|_| instruction("POP_TOP")).collect();
+    let unit = function("m", instructions);
+    let table = vec![entry(offset_of(0), offset_of(3), offset_of(4), 0)];
+
+    let heads = leaders(&unit.instructions, &table);
+    assert!(heads.contains(&offset_of(4)), "the target starts a block: {heads:?}");
+}
+
+#[test]
+fn a_block_ends_where_the_covering_entry_changes() {
+    // The handler a raise reaches hangs off the block, so a block whose halves
+    // sit under different entries would need two of them. Three changes here --
+    // into the outer range, into the nested one, and back out -- and each has to
+    // start a block, even though nothing jumps to any of those offsets.
+    let instructions: Vec<_> = (0..8).map(|_| instruction("POP_TOP")).collect();
+    let unit = function("m", instructions);
+    let table = vec![
+        entry(offset_of(1), offset_of(6), offset_of(7), 0),
+        entry(offset_of(3), offset_of(5), offset_of(7), 1),
+    ];
+
+    let heads = leaders(&unit.instructions, &table);
+    assert!(heads.contains(&offset_of(1)), "range start: {heads:?}");
+    assert!(heads.contains(&offset_of(3)), "the nested range takes over: {heads:?}");
+    assert!(heads.contains(&offset_of(5)), "and hands back: {heads:?}");
+    assert!(heads.contains(&offset_of(6)), "range end: {heads:?}");
+    assert!(!heads.contains(&offset_of(2)), "nothing changes here: {heads:?}");
+    assert!(!heads.contains(&offset_of(4)), "nor here: {heads:?}");
+}
+
+#[test]
+fn the_innermost_entry_is_the_one_that_covers() {
+    // Nested `try`s: the inner handler's range sits inside the outer one's, so
+    // the shorter range is the nearer handler. Getting this backwards sends a
+    // raise past the handler that should catch it.
+    let table = vec![
+        entry(offset_of(0), offset_of(9), offset_of(9), 0),
+        entry(offset_of(3), offset_of(5), offset_of(7), 1),
+    ];
+    assert_eq!(covering_entry(&table, offset_of(4)), Some(&table[1]));
+    assert_eq!(covering_entry(&table, offset_of(6)), Some(&table[0]));
+    assert_eq!(covering_entry(&table, offset_of(9)), None, "end is exclusive");
+    assert_eq!(covering_entry(&[], offset_of(0)), None);
+}
+
+/// `try: x = a // b` / `except: ...`, as CPython lays it out: the body, the
+/// handler at the target, and the cleanup entry covering the handler itself.
+fn try_except_unit() -> crate::compiler::CodeUnit {
+    let mut unit = function(
+        "m",
+        vec![
+            // 0..6: the try body. `//` can raise, which is what gives the block
+            // its handler edge.
+            instruction("LOAD_FAST").val(json!("a")),
+            instruction("LOAD_FAST").val(json!("b")),
+            instruction("BINARY_OP").repr("//"),
+            instruction("STORE_FAST").val(json!("x")),
+            // 8: past the range, where both paths meet.
+            instruction("LOAD_FAST").val(json!("x")),
+            instruction("RETURN_VALUE"),
+            // 12: the handler. It divides too, so it is a block that both
+            // catches and can raise -- which is the case the handover rule is
+            // about.
+            instruction("PUSH_EXC_INFO"),
+            instruction("POP_TOP"),
+            instruction("LOAD_FAST").val(json!("a")),
+            instruction("LOAD_FAST").val(json!("b")),
+            instruction("BINARY_OP").repr("//"),
+            instruction("POP_TOP"),
+            instruction("POP_EXCEPT"),
+            instruction("LOAD_CONST").val(json!(0)),
+            instruction("RETURN_VALUE"),
+            // 30: the handler's own cleanup, which re-raises.
+            instruction("RERAISE"),
+        ],
+    )
+    .with_params(&["a", "b"]);
+    unit.exception_table = vec![
+        entry(offset_of(0), offset_of(4), offset_of(6), 0),
+        ExceptionEntry {
+            start: offset_of(6),
+            end: offset_of(12),
+            target: offset_of(15),
+            depth: 1,
+            lasti: true,
+        },
+    ];
+    unit
+}
+
+#[test]
+fn a_try_block_hands_the_handler_what_the_table_says_it_inherits() {
+    let unit = try_except_unit();
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let text = print_func(&func);
+
+    // The body's block raises into the handler with nothing to hand over: the
+    // entry's depth is zero, so the handler takes no parameters.
+    assert!(text.contains("bb0:  ; offset 0  handler bb2\n"), "got {text}");
+    // The handler takes the exception from `catch` rather than from the edge,
+    // and `PUSH_EXC_INFO`'s dead slot becomes the constant below it.
+    assert!(text.contains("%4 = catch"), "got {text}");
+    // Its own cleanup entry is `depth 1`, so what it hands over is that slot.
+    assert!(text.contains("handler bb4(%5)"), "got {text}");
+    // The cleanup handler: one inherited value, a `lasti` slot, and a re-raise
+    // that leaves the function because nothing covers it.
+    assert!(text.contains("bb4(%0):"), "got {text}");
+    assert!(text.contains("reraise"), "got {text}");
+    assert!(text.contains("propagate"), "got {text}");
+}
+
+#[test]
+fn a_handler_target_is_a_leader_and_its_depth_becomes_its_parameters() {
+    // The two facts a handler block cannot get from an edge: that it is a block
+    // at all, and how many values it takes. Both come from the table.
+    let unit = try_except_unit();
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
+    let cleanup = func
+        .blocks
+        .iter()
+        .position(|block| matches!(block.insts.first(), Some(Inst::Catch { .. })) && !block.params.is_empty())
+        .expect("the cleanup handler exists");
+    assert_eq!(func.blocks[cleanup].params.len(), 1, "depth 1 means one parameter");
+    assert_eq!(func.block_offsets[cleanup], offset_of(15));
+}
+
+#[test]
+fn a_body_that_cannot_raise_still_names_its_handler() {
+    // `try: z = 42 // 2` folds to a constant before pyib sees it, so the body
+    // has nothing that can raise -- and the handler is still live code the
+    // statement after the `try` is reached from. Dropping the edge would leave
+    // an unreachable block branching into live code.
+    let mut unit = function(
+        "m",
+        vec![
+            instruction("LOAD_CONST").val(json!(21)),
+            instruction("STORE_FAST").val(json!("z")),
+            instruction("LOAD_FAST").val(json!("z")),
+            instruction("RETURN_VALUE"),
+            instruction("PUSH_EXC_INFO"),
+            instruction("POP_TOP"),
+            instruction("POP_EXCEPT"),
+            instruction("LOAD_CONST").val(json!(0)),
+            instruction("RETURN_VALUE"),
+        ],
+    );
+    unit.exception_table = vec![entry(offset_of(0), offset_of(2), offset_of(4), 0)];
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    assert!(
+        func.blocks[0].handler.is_some(),
+        "the table says where a raise goes, whether or not this compiler can get there"
+    );
+}
+
+#[test]
+fn an_explicit_raise_transfers_through_the_same_edge() {
+    // `raise ValueError("x")` inside a `try`: the class is a value, the call
+    // that follows builds the instance, and the transfer is an ordinary jump
+    // into the handler carrying what an implicit raise there would carry.
+    let mut unit = function(
+        "m",
+        vec![
+            instruction("PUSH_NULL"),
+            instruction("LOAD_NAME").val(json!("ValueError")),
+            instruction("LOAD_CONST").val(json!("x")),
+            instruction("CALL").count(1),
+            instruction("RAISE_VARARGS").count(1),
+            instruction("PUSH_EXC_INFO"),
+            instruction("POP_TOP"),
+            instruction("POP_EXCEPT"),
+            instruction("RETURN_CONST").val(serde_json::Value::Null),
+        ],
+    )
+    .as_module_body();
+    unit.exception_table = vec![entry(offset_of(0), offset_of(5), offset_of(5), 0)];
+
+    let symbols = super::symbols::Symbols::default()
+        .with_exceptions(HashSet::from(["ValueError".to_owned()]), HashSet::new());
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let text = print_func(&func);
+    assert!(text.contains("exception ValueError"), "got {text}");
+    assert!(text.contains("raise-value"), "the call builds an instance: {text}");
+    assert!(text.contains("raise %"), "got {text}");
+}
+
+#[test]
+fn the_three_ways_an_exception_class_reaches_its_call() {
+    // The marker that says "a call is coming" is spelled three ways for an
+    // exception class, and each one was a bug before it was a test:
+    //
+    // * a separate `PUSH_NULL` -- covered above;
+    // * bit 0 of `LOAD_GLOBAL`, which is what `raise ValueError("x")` inside a
+    //   function compiles to;
+    // * nothing at all, for `LOAD_ASSERTION_ERROR`, which pushes the class and
+    //   leaves the marker to be invented here -- and dropped again when a
+    //   message-less `assert` never calls it.
+    let excs = || {
+        super::symbols::Symbols::default()
+            .with_exceptions(HashSet::from(["ValueError".to_owned()]), HashSet::new())
+    };
+
+    let folded = function(
+        "f",
+        vec![
+            instruction("LOAD_GLOBAL").val(json!("ValueError")).count(1),
+            instruction("LOAD_CONST").val(json!("x")),
+            instruction("CALL").count(1),
+            instruction("RAISE_VARARGS").count(1),
+        ],
+    );
+    let func = lower_unit(&folded, &no_functions(), &no_classes(), &excs()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    assert!(print_func(&func).contains("raise-value"), "{}", print_func(&func));
+
+    let with_message = function(
+        "f",
+        vec![
+            instruction("LOAD_ASSERTION_ERROR"),
+            instruction("LOAD_CONST").val(json!("not equal")),
+            instruction("CALL").count(1),
+            instruction("RAISE_VARARGS").count(1),
+        ],
+    );
+    let func =
+        lower_unit(&with_message, &no_functions(), &no_classes(), &excs()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let text = print_func(&func);
+    assert!(text.contains("exception AssertionError"), "got {text}");
+    assert!(text.contains("raise-value"), "got {text}");
+
+    let bare = function(
+        "f",
+        vec![
+            instruction("LOAD_ASSERTION_ERROR"),
+            instruction("RAISE_VARARGS").count(1),
+        ],
+    );
+    let func = lower_unit(&bare, &no_functions(), &no_classes(), &excs()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let text = print_func(&func);
+    assert!(!text.contains("raise-value"), "nothing called it: {text}");
+    assert!(text.contains("propagate"), "got {text}");
+}
+
+#[test]
+fn a_raise_with_no_handler_leaves_the_function() {
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_NAME").val(json!("ValueError")),
+            instruction("RAISE_VARARGS").count(1),
+        ],
+    );
+    let symbols = super::symbols::Symbols::default()
+        .with_exceptions(HashSet::from(["ValueError".to_owned()]), HashSet::new());
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols).expect("should lower");
+    verify_func(&func).expect("should verify");
+    assert!(matches!(func.blocks[0].term, Terminator::Propagate), "{}", print_func(&func));
+}
+
+#[test]
+fn a_delete_lowers_to_nothing_and_leaves_the_stack_alone() {
+    // `except E as e:` ends with an implicit `finally: del e`, which is where
+    // DELETE_NAME comes from in every unit that has one -- so this arm exists
+    // for the exception work rather than for `del` (DESIGN.md, *Exceptions in
+    // the IR*). It emits nothing, matching the emitter's own arm: pyib has no
+    // unbound binding to leave behind.
+    //
+    // The check that matters is the second one. A delete that popped would
+    // shift every stack position after it, and in a handler that is the
+    // exception itself.
+    let unit = function(
+        "m",
+        vec![
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("STORE_NAME").val(json!("e")),
+            instruction("LOAD_CONST").val(json!(2)),
+            instruction("DELETE_NAME").val(json!("e")),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .as_module_body();
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let text = print_func(&func);
+    assert!(!text.contains("delete"), "the delete emits nothing: {text}");
+    assert!(text.contains("return %1"), "the stack is untouched: {text}");
+    assert!(
+        !blockers(&unit, &no_functions(), &no_classes()).contains("opcode:DELETE_NAME"),
+        "the scan has to agree with the lowerer"
+    );
 }
 
 #[test]

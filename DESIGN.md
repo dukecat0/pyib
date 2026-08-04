@@ -1788,6 +1788,10 @@ every arm it lacks is a program that pays for the guard twice.
 
 ### Exceptions: why they are not the next cheap item
 
+*Written before the work, and kept as written. The design note after it revises
+two of the three consequences claimed below, and the work has since landed — see
+the end of that section.*
+
 They are the largest remaining blocker — 16 programs, 9 of them blocked by
 nothing else — and they are not a lowering gap but a design question the IR does
 not yet have an answer to.
@@ -1801,12 +1805,448 @@ every raising instruction inside the range is an edge into the handler carrying
 them. So the handler block needs parameters, every call becomes a terminator, and
 the exception table's ranges have to align with block boundaries.
 
-Measuring the tables in `tests/` says the easy subset does not exist: of 130
-entries, 30 are `depth 0`, and every `try`/`except` also generates a
-`depth 1, lasti` cleanup entry covering its own handler. So "handlers whose entry
-depth is zero" would cover no whole program. It is a real piece of work — the
-first that changes the IR's shape rather than adding to it — and it wants its own
-design note before any code.
+Measuring the tables in `tests/` says the easy subset does not exist. Across the
+16 non-generator units that contain a real `try`, only 78 of 296 entries are
+`depth 0`, and every `try`/`except` also generates a `depth 1, lasti` cleanup
+entry covering its own handler — 210 of the 296. So "handlers whose entry depth
+is zero" would cover no whole program. It is a real piece of work — the first
+that changes the IR's shape rather than adding to it — and it wants its own
+design note before any code. That note is the section below, and it revises two
+of the three consequences claimed above.
+
+### Exceptions in the IR: the shape, settled before the code
+
+Three consequences closed the section above: the handler block needs parameters,
+every call becomes a terminator, and the exception table's ranges have to align
+with block boundaries. Measured against the tables the suite actually compiles,
+**the first holds, the second is avoidable and costs more than it buys, and the
+third is real but weaker than it sounded** — the alignment is to the entry
+*covering* each instruction, not to the ranges themselves. Every number below is
+over the 88 programs the suite compiles, at this commit.
+
+**Where a raise comes from today.** Three places, and the third is what decides
+the shape:
+
+1. **A callee that raised.** `emit_propagation_check` reads `pyib_exc_type` after
+   the call and branches to the pad or to a fresh continuation block.
+2. **`RAISE_VARARGS` / `RERAISE`.** Always transfers; `emit_raise_transfer`
+   terminates the block outright.
+3. **An operation pyib raises from inside its own emitted code.**
+   `emit_index_bounds_check`, `emit_missing_key_check`, `emit_zero_division_check`
+   compare, branch, build the instance in the taken arm, and jump straight at the
+   pad — all *within* one bytecode instruction's emission.
+
+The third is the constraint. A design in which the raising *IR instruction* is
+itself the transfer has nothing to offer these: they raise from inside a helper
+that runs while a single `Subscript` is being emitted, and a helper cannot be a
+terminator. Whatever the IR says, the landing target has to be reachable from
+arbitrarily deep inside one instruction's codegen — which means it is a property
+of the block, not of the instruction.
+
+**What the pad does, and which parts survive.** Per distinct table target, today:
+set `sp` to `entry.depth`; load `pyib_exc_type`/`pyib_exc_value` and copy them
+into `exc_current`; push a placeholder if the entry records `lasti`, then push the
+instance as `TAG_EXCEPTION`; clear the in-flight flag; branch to the handler's
+first block. Only the first line fails to survive SSA. There is no `sp` to
+rewind: the values live across the range are ordinary SSA values, so "unwind to
+`depth`" becomes "hand the bottom `depth` values to the handler", which is an
+edge with arguments. The rest is a landing pad's ordinary body and becomes one
+instruction.
+
+**The shape.**
+
+```rust
+pub struct Block {
+    pub params: Vec<ValueId>,
+    pub insts: Vec<Inst>,
+    pub term: Terminator,
+    /// Where a raise *anywhere in this block* lands, and what the handler
+    /// inherits from the operand stack. `None` means it leaves the function.
+    pub handler: Option<Handler>,
+}
+
+/// The one edge no terminator names: taken from wherever in the block the
+/// raise happened, which is why it hangs off the block.
+pub struct Handler {
+    pub block: BlockId,
+    pub args: Vec<ValueId>,
+}
+```
+
+`handler` on the block is what the top-level *The IR* sketch already chose over
+invoke-per-call. What that sketch lacks is `args`, and without them the choice
+does not work at all: block parameters are the only way a value crosses an edge
+in this IR, so an argument-less exceptional edge cannot hand the handler the
+`depth` values the table says it inherits. The sketch's own soundness rule — "a
+value defined in a block is not live into that block's handler unless passed as a
+handler block parameter" — is exactly this field; it was written before there was
+anything to pass it with.
+
+Seven instructions and one terminator:
+
+```rust
+Catch      { dst }                  // the pad's body, as an instruction
+ExcMatches { dst, exc, cls }        // CHECK_EXC_MATCH
+ExcHandled                          // POP_EXCEPT: nothing is in flight now
+ExcClass   { dst, name }            // `except ValueError`, LOAD_ASSERTION_ERROR
+MakeExc    { dst, cls, args }       // the instance a `raise` transfers with
+SetCause   { exc, cause }           // `raise X from Y`
+Raise      { exc }                  // put it in flight; the terminator transfers
+Reraise                             // RERAISE, and the bare `raise`
+
+Terminator::Propagate               // leave the function with one in flight
+```
+
+`Reraise` takes no operand because pyib keeps the exception being handled in a
+global pair rather than on the stack. It is the same instruction for `RERAISE` —
+which CPython emits at the end of every handler's cleanup — and for a bare
+`raise`, because the emitter reaches `emit_reraise` for both.
+
+**`Catch` is an instruction, not a block parameter.** The exception is produced by
+the transfer, so no edge can carry it — the same situation as `ForIter`'s
+element, which is a block parameter the verifier exempts from the arity rule.
+Doing that twice would mean a second arity exception and a second "produced by
+the terminator" case in codegen, for a value that no edge carries either way. As
+a first instruction it is an ordinary `dst`: the lattice tags it `Exception`, the
+printer needs no special case, and `Handler::args` matches the target's `params`
+exactly.
+
+**`Raise` is not a terminator either.** `raise ValueError(x)` lowers to
+`ExcClass`, `MakeExc`, `Raise`, and then an ordinary `Jump` to `handler.block`
+with `handler.args` — or `Propagate` where the block has no handler. So the
+explicit raise and the implicit one leave through the same edge with the same
+arguments, and `Propagate` is the only terminator this adds. An *implicit* raise
+in a block with `handler: None` needs nothing at all, because leaving the
+function on a set flag is already what the IR path emits today (`ir_codegen.rs`
+calls `emit_propagation_check` after every call, and every unit it can lower has
+an empty table, so the check always propagates).
+
+**Three verifier rules, all local:**
+
+1. A handler's `args` supply the target block's `params` one for one — the same
+   rule every other edge obeys, with no arity exception of the kind `ForIter`
+   needs, because `Catch` rather than the edge produces the exception.
+2. Every handler argument is either a parameter of the raising block or is
+   defined before that block's first possibly-raising instruction. This is the
+   dominance obligation the exceptional edge carries, in a form that needs no
+   dominator tree: the edge can be taken at *any* raising point in the block, so
+   an argument defined after the first of them does not dominate the transfer.
+   LLVM would reject the resulting phi somewhere far away; this rejects it at the
+   pass that built it.
+3. A handler block is entered only with an exception in flight, and `Catch`
+   appears only at the top of such a block. The exceptional edge guarantees it
+   by construction; an ordinary edge into a handler is legitimate from exactly
+   one place, an explicit `raise`, whose block ends in `Raise` or `Reraise`
+   before it jumps. Anything else would reach `Catch` with the last exception
+   raised anywhere, or with none — and CPython never emits it: of the 301
+   distinct handler targets in `tests/`, **none** is also the target of a jump.
+
+**What the lowerer does.**
+
+* `leaders` takes the exception table, as `build_cfg_leaders` already does for
+  the emitter: every `target` is a leader, and so is every point where the
+  *covering* entry changes. `covering_entry` stays the one implementation both
+  paths call.
+* A block's `handler` is read off the covering entry of its first instruction:
+  `Handler { block: target, args: stack[..depth] }`, with the stack taken where
+  the last bullet below says.
+* A handler block's own prologue: its `params` are the `depth` inherited values;
+  then a `Const` placeholder is pushed if the entry records `lasti`; then `Catch`
+  pushes the exception. Nothing about `lasti` reaches the IR types or codegen —
+  it is a stack slot, and the IR has stack slots only as values.
+* `PUSH_EXC_INFO` emits nothing: it pushes a `Const::None` placeholder *below*
+  the exception, in the lowerer's simulated stack. What CPython puts there is the
+  previous exception info, which pyib keeps in the `exc_current` globals, so the
+  value is dead. Its *slot* is not — it is precisely what a `depth 1` cleanup
+  entry counts, which is why 210 of 296 entries are `depth 1` rather than 0.
+* `POP_EXCEPT` pops that placeholder and emits `ExcHandled`. `CHECK_EXC_MATCH`
+  becomes `ExcMatches`. `DELETE_NAME`/`DELETE_FAST` emit nothing at all, which is
+  what the emitter's arm already does (`Ok(())`) — and `except E as e` generates
+  one, which is why they belong in this change and not a later one.
+* An exception class is a **value**, not a pending callee, because that is what
+  the emitter makes it: it pushes a `TAG_EXC_CLASS` payload and lets the `CALL`
+  read its callee off the stack. Both shapes need it — `except ValueError` never
+  calls anything and `raise ValueError(x)` does — so a `PUSH_NULL` marker in
+  front of one is converted rather than dropped, and the call that finds it
+  builds a `MakeExc` from the class beneath its arguments.
+* The arguments are read at the block's **first possibly-raising instruction**,
+  not at its entry. `PUSH_EXC_INFO` is why the distinction exists: it replaces
+  the very slot a `depth 1` cleanup entry inherits, so an edge taken before it
+  and one taken after it would carry different values. In practice it never
+  forces anything — all 79 of them in `tests/` sit *at* a handler target, so the
+  replacement happens at the top of a block, before anything there can raise —
+  so the lowerer *refuses* a block whose handover changes mid-block rather than
+  splitting it there. Refusing costs a unit the emitter still compiles; the
+  refusal is the signal that a program has finally needed the split. The only
+  other candidates are three `SWAP`s in `strings_utf8.py`.
+* A covered block that cannot raise **still carries the edge**. `42 // 2` is
+  folded to a constant before pyib sees it, so `try: z = 42 // 2` contains
+  nothing that can raise — and its handler is still live code that the statement
+  after the `try` is reached from, so a CFG without the edge would have an
+  unreachable block branching into live code. The handler is what the table says
+  it is, whether or not this compiler can get there.
+* Refuse when `entry.depth` exceeds the simulated stack: that is a miscount, not
+  a program to compile.
+
+**What codegen does.** One landing pad per block that has a handler — not per
+raise site, and not per table target as today. The pad is then the single LLVM
+predecessor of the handler block for that raising block, so the handler's phis
+take exactly one incoming per raising block and `wire_edge` needs no change
+beyond being called from the pad. `emit_raise_transfer` also needs no change:
+helpers that raise from inside an instruction jump at the block's pad exactly as
+they jump at the table's pad today. `Catch` emits the pad's current body minus
+the `sp` store. `uses_exceptions` still gates everything, so a program with no
+handlers anywhere emits no checks and no pads, and `fib.py` stays byte-identical.
+
+**The measurements this rests on.** Over the 63 refused units that carry a table
+(402 entries), and separately over the 16 non-generator units that contain a real
+`try` (296 entries), which is the population the work is actually for:
+
+| | all 63 units | the 16 `try` units |
+|---|---|---|
+| entries | 402 | 296 |
+| `depth 0` | 141 | 78 |
+| `depth 1` | 210 | 210 |
+| `depth ≥ 2` | 51 | 8 |
+| `lasti` | 276 | 213 |
+| distinct handler targets | 301 | 220 |
+| targets themselves inside another range | — | 142 of 220 |
+| targets named with two different depths | 0 | 0 |
+| targets named with two different `lasti` | 0 | 0 |
+
+The two zeroes are what make a handler block well-defined: one target, one
+parameter list. Had a target been reachable at two depths it would have needed a
+copy per depth, and the design would be a different one.
+
+The other 47 units are generators and inlined comprehensions, whose tables are
+pure cleanup — `LOAD_FAST_AND_CLEAR` restoring a shadowed local, or a generator's
+close path — with no `try` in the source at all. Worth knowing before starting:
+**an exception table is not evidence of a `try`,** and comprehension support and
+exception support are the same machinery.
+
+Inside those 16 units, of 1,736 instructions covered by some range: **376 can
+raise in pyib**, 514 can raise in CPython but not in pyib (`LOAD_NAME` has no
+`NameError` here, `LOAD_ATTR` no `AttributeError`), and 846 cannot raise at all.
+The IR must inherit pyib's set, not CPython's, or the two paths diverge on a
+program the differential suite cannot distinguish — the emitter's set is exactly
+the call sites of `emit_propagation_check` plus the three checks named at the
+top. That set is `Inst::can_raise`: a call of any shape, a division, a subscript
+load or store, and an attribute read (which reaches `emit_property_load`, and so
+a call). It errs wide where the emitter's check is conditional, because a
+handler edge that is never taken costs a block and a missing one loses an
+exception.
+
+And the alignment claim, which is the one that changed:
+
+| | blocks |
+|---|---|
+| those 16 units today | 404 |
+| aligned to the covering entry | 635 |
+| plus any `stack[..depth]` split | 635, and at most 638 |
+| invoke-per-call instead | ~780, and every call result becomes a block parameter |
+
+Before alignment, 375 of the 376 raising sites already inherit their handler's
+slots as values live at block entry; the single exception is the body of the
+`with` in `file_reading.py`, where `BEFORE_WITH` pushes the `__exit__` the
+`depth 1` entry inherits *inside* the same run. After alignment it is 376 of 376,
+because splitting at the range start is exactly what turns that value into a
+block parameter. That one counterexample is the argument for rule 2 being
+checked rather than assumed.
+
+**Why not invoke-per-call.** The block count is the least of it — 635 against
+780 is not an argument. The two that are: a helper that raises from inside one
+instruction's emission has no terminator to be (above), and `Invoke` would make
+every call's result a value produced by a terminator, so every call result
+becomes the successor's trailing block parameter. The tag lattice would then
+recover each call's tag by joining edges instead of reading the instruction that
+defines it, and codegen would build a phi where it now builds a value. That is a
+large change to three passes to express something the `handler` field expresses
+by doing nothing.
+
+**What it buys, measured.** Today 60 of the 88 programs are emitted entirely from
+the IR and 135 units are refused, 51 of them class bodies. Counting a unit as
+solved when *every* blocker it has falls inside the scenario:
+
+| scenario | units | programs touched | fully IR-emitted |
+|---|---|---|---|
+| handler opcodes + the table | +7 | 5 | **+3** |
+| ... plus `DELETE_NAME`/`DELETE_FAST` | +14 | 10 | **+8** |
+| ... plus the comprehension cleanup pair | +22 | 14 | **+10** |
+| ... plus `with` | +24 | 16 | **+11** |
+
+The second row is why `DELETE_NAME` is in this change: two arms that return
+`Ok(())` double what the exception work is worth. `except E as e` emits one —
+CPython deletes the bound name in an implicit `finally` — so seven further units
+have it as their only remaining blocker. The three programs the first
+row completes are `exceptions_basic`, `exceptions_control` and
+`branch_tag_merge` — and `exceptions_control` is `finally`, `else`, nested
+handlers and a raise inside a loop, none of which needs anything beyond what is
+described here. `finally` in particular is not a separate feature: CPython
+compiles it to a duplicated body plus a handler that runs the cleanup and
+re-raises.
+
+**What this deliberately does not do.** `with` (`BEFORE_WITH`,
+`WITH_EXCEPT_START`) and generators stay out; `except*` is not modelled at all.
+Tracebacks stay a single stderr line. And `exc_current` stays a global pair,
+which means the exception a bare `raise` re-raises is the most recent one caught
+anywhere rather than the one this handler caught — an inaccuracy the emitter
+already has, inherited here deliberately so the IR path and the emitter can be
+compared by running both.
+
+**The order of work.** Each step is testable on its own, and the first four need
+no LLVM context:
+
+1. `DELETE_NAME`/`DELETE_FAST` as no-ops in the lowerer, and out of `blockers`.
+   Independent of everything else here.
+2. `leaders` takes the table: handler targets, and every covering-entry change.
+   A unit with a table is still refused after it, so nothing that lowers reaches
+   the new rules and the change is inert — checkable only by unit-testing
+   `leaders` and `covering_entry` on hand-built tables, which is the right place
+   for it anyway. (The `stack[..depth]` split needs the handler arguments and so
+   belongs with step 4.)
+3. `Block::handler`, `Handler`, the three verifier rules, printer support. Hand-built
+   `Func`s assert each rule rejects.
+4. Lowering: the raise side (handler edges, `Raise`, `Propagate`) and then the
+   handler side (`Catch`, `ExcMatches`, `ExcHandled`, `ExcClass`, `MakeExc`,
+   `SetCause`).
+5. `Tag::Exception` and `Tag::ExcClass` in the lattice — what makes `except E as
+   e:` bind something whose `e.args` and `str(e)` resolve, which is the same
+   reason the emitter gives the pad's push a known tag. Neither sits under
+   `Object`: an exception has no attribute slots, and its own runtime tag is
+   what routes `e.args` to the exception tables instead.
+6. Codegen: the per-block pad, `Catch`'s body, and the `can_emit` arms. Last,
+   and the only step that can be checked only by running the suite both ways.
+
+*Step 6 has landed, and with it the whole thing.* **68 of the 88 programs are
+now emitted entirely from the IR, against 60 before** — every `try`/`except`
+program in the suite included, and the differential suite passes with the flag
+on. `.text` comes out within noise of the emitter's on the programs that moved:
+5,523 against 5,523 on `exceptions_basic`, 8,857 against 8,889 on
+`exceptions_control`, 19,381 against 19,349 on `exceptions_raising_ops`.
+
+The trick that made the pad cheap is worth recording. The emitter's raise
+machinery — `emit_propagation_check`, `emit_raise_transfer`, and the three checks
+that raise from inside an instruction — finds its landing pad by asking the
+*unit's exception table* which entry covers the current offset. So codegen
+installs, per IR block, a **table of one** covering every offset and pointing at
+that block's pad. Every check and every transfer those helpers emit then lands in
+the right place without any of them knowing an IR exists; a block with no handler
+gets an empty table, which is exactly what makes `covering_entry` answer `None`
+and the helpers return with the exception still in flight. `Catch` is the pad's
+old body minus the `sp` rewind and the pushes.
+
+Two `can_emit` arms are new, and both are the same shape as the ones the
+`can_emit` section below describes. An attribute named `args` or `__cause__` is
+read out of the exception tables when the receiver is provably an `Exception`,
+and **refused when it is not** — the emitter has a flow-sensitive tag where the
+lattice has a whole-program join, so at module level, where `except E as e` also
+stores `None` to `e` in its cleanup, the join is `Top` where the emitter knows
+`Exception`. Sending that to the instance-attribute path finds no slot and traps,
+which is exactly what `e.__cause__` did before the arm existed. Those two reads
+are the only `ir-skip:` lines left in the whole suite that mention exceptions.
+
+*Steps 1 to 3 have landed.* `DELETE_NAME`/`DELETE_FAST` took
+`opcode:DELETE_NAME` out of the blocker census (8 units to 0, none of which
+lowers yet — every one of them also has a table). `leaders` now takes the table,
+and `covering_entry` moved into `ir::lower` with `exceptions.rs` delegating to
+it, so the rule that decides which handler owns an offset has one implementation
+rather than one per back end. `Block::handler`, `Handler`, `Inst::can_raise` and
+`Block::first_raising` exist, with the arity, availability and
+no-ordinary-predecessors rules in the verifier and the handler on the printer's
+block header.
+
+One thing was added that the plan above does not list, and it is what made step
+4 landable on its own: **`can_emit` refuses any function that raises** — a
+handler on any block, a `Propagate`, or any of the eight instructions. Until step
+6 there is no per-block pad, so a raise would branch nowhere; with the guard, a
+unit whose handlers the lowerer builds simply keeps the emitter path and shows up
+as an `ir-skip:` line.
+
+*Step 4 has landed too.* Every exception blocker is gone from the census —
+`exceptions` 65 units to 0, `RERAISE` 65 to 0, `PUSH_EXC_INFO` and `POP_EXCEPT`
+17 each to 0, `CHECK_EXC_MATCH` 14, `RAISE_VARARGS` 8,
+`LOAD_ASSERTION_ERROR` 1 — and 16 more units lower: 295 to 311, in 1,537 blocks
+against 909. All 16 then stop at the guard, so `ir-skip:` names the handler and
+nothing reaches codegen: both suites still pass either side of the flag and the
+emitted binaries are unchanged. What is new is that the verifier now sees every
+one of those functions, and accepts them.
+
+*Step 5 has landed.* `Tag::Exception` and `Tag::ExcClass` are leaves of the
+lattice, produced by `Catch`/`MakeExc` and `ExcClass`, and `known_tag_of` maps
+them to `TAG_EXCEPTION` and `TAG_EXC_CLASS` so an emitter helper on the IR path
+takes the same decision it would have taken on its own. `e.args` is the one
+attribute the lattice can answer — the args tuple is built when the instance is
+— so a `GetAttr` on an `Exception` is `Tuple` where every other attribute is
+`Top`. In a function it all chains:
+
+```
+    %17 = load e                                 ; Exception
+    %18 = %17.args                               ; Tuple
+    %21 = builtin str(%20)                       ; Str
+```
+
+At module level the same `e` comes out `Top`, and the reason is worth recording
+because it looks like a missing rule and is not: `except E as e` ends with an
+implicit `e = None; del e`, so the *global* is joined over an `Exception` store
+and a `None` store. The per-unit pass is flow-sensitive and reads the load before
+the store; the whole-program global join cannot be. Binding a handler's exception
+to a module-level name is the case that stays unspecialised.
+
+Three things the plan did not anticipate. Two are above: a covered block that
+cannot raise still needs its edge, and a handler reached only by an explicit
+`raise` still needs `Catch` — so "is a handler" is *entered with an exception in
+flight*, not *named by some block's `handler` field*. The third is the marker
+that says a call is coming, which for an exception class is spelled three ways
+and cost two refusals before it was right: a separate `PUSH_NULL`, bit 0 of
+`LOAD_GLOBAL` (which is how `raise ValueError("x")` inside a function is
+written), and *nothing at all* for `LOAD_ASSERTION_ERROR` — which pushes the
+class, so the marker has to be invented at the load and dropped again by the
+raise when a message-less `assert` never calls it. The emitter carries the same
+special case as `CallTarget::AssertionError`; the lowerer now carries it too, and
+a test pins all three.
+
+**A worked example**, printed by `PYIB_EMIT_IR` rather than written by hand. The
+first `try` in `tests/exceptions_basic.py` — a bare handler over a division —
+has two entries, `4..30 -> 106 [depth 0]` and `106..126 -> 130 [depth 1] lasti`:
+
+```
+  bb0:  ; offset 4  handler bb7
+    %10 = const 10                               ; Int
+    %11 = const 0                                ; Int
+    %12 = %10 // %11                             ; Int
+    store global x = %12
+    %13 = load global x                          ; Int
+    %14 = builtin print(%13)                     ; None
+    jump bb1
+
+  bb7:  ; offset 106  handler bb9(%16)
+    %15 = catch                                  ; Top
+    %16 = const None                             ; None
+    %17 = const 1                                ; Int
+    %18 = builtin print(%17)                     ; None
+    jump bb8(%16)
+  bb8(%19):  ; offset 126
+    handled
+    jump bb1
+
+  bb9(%0):  ; offset 130
+    %20 = catch                                  ; Top
+    %21 = const None                             ; None
+    handled
+    reraise
+    propagate
+```
+
+`bb7` inherits nothing (`depth 0`), and takes its exception from `catch` rather
+than from the edge. `bb9` inherits one value, and it is `%16` — the placeholder
+`PUSH_EXC_INFO` left where the previous exception info would be. Nothing reads
+it. It is a block parameter anyway, because the table counts its slot; it is
+defined before `print`, the block's first raising instruction, which is what rule
+2 is for; and `%21` beside it is the `lasti` slot, a constant that exists so the
+handler's stack positions line up. That is the whole design in three blocks.
+
+`bb8` is where the covering entry changes — `POP_EXCEPT` is outside the cleanup
+range — and it is the block split that "align to the covering entry" means.
 
 ### Codegen from the IR
 
@@ -1821,6 +2261,11 @@ emitted entirely from the IR, `.text` comes out **byte-identical** at 1,573 and
 the runtime is within noise of the emitter's (288ms against 285ms). That
 equivalence is the point of the stage; the flag stays off only because coverage
 is partial, and widening it is now purely a lowerer problem.
+
+*Since then: 311 units lower and 68 of 88 programs are emitted entirely from the
+IR, exceptions included. The eleven `ir-skip:` lines left in the whole suite are
+generators, two Path-method names, and the two exception attributes named at the
+end of the exceptions section.*
 
 `can_emit` decides every refusal *before* a block is appended, and has to:
 emission cannot be abandoned halfway, because the blocks are already on the LLVM

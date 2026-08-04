@@ -66,6 +66,22 @@ pub enum Tag {
     /// attribute slot table is indexed by class id *at runtime*, so codegen only
     /// needs to know it is an instance at all.
     Object,
+    /// An exception instance: what `except E as e` binds, and what a `raise`
+    /// transfers with.
+    ///
+    /// Not under `Object`, for the same reason `Bool` is not under `Int`: pyib
+    /// gives it its own runtime tag, and that tag is what routes `e.args` to the
+    /// exception tables rather than to an attribute slot. Which *class* it is
+    /// stays untracked -- the code lives in the instance and the handler's match
+    /// walks the parent chain at runtime.
+    Exception,
+    /// An exception *class* named in the source: `ValueError`, or a subclass.
+    ///
+    /// A separate tag because the two are not interchangeable anywhere they are
+    /// used: `raise` constructs from a class and re-raises an instance, and a
+    /// call whose callee wears this tag builds an exception rather than an
+    /// object.
+    ExcClass,
     Top,
 }
 
@@ -347,8 +363,19 @@ pub fn infer_tags_full(
                         changed |= widen(&mut values, *dst, tag)
                     }
                     // An attribute holds whatever was last written to it, from
-                    // anywhere; nothing here can narrow that.
-                    Inst::GetAttr { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
+                    // anywhere; nothing here can narrow that -- except on an
+                    // exception, which has exactly two and both are fixed. The
+                    // args tuple is built when the instance is, and `__cause__`
+                    // is an instance or `None`, which join to nothing useful.
+                    Inst::GetAttr { dst, obj, name } => {
+                        let receiver = values.get(obj).copied().unwrap_or(Tag::Bottom);
+                        let tag = match (receiver, name.as_str()) {
+                            (Tag::Bottom, _) => Tag::Bottom,
+                            (Tag::Exception, "args") => Tag::Tuple,
+                            _ => Tag::Top,
+                        };
+                        changed |= widen(&mut values, *dst, tag)
+                    }
                     // An iterator is opaque here on purpose: what it *is*
                     // depends on the iterable's tag, and codegen is where that
                     // decision lives.
@@ -415,6 +442,21 @@ pub fn infer_tags_full(
                     Inst::ModuleMember { dst, tag, .. } | Inst::CallStdlib { dst, tag, .. } => {
                         changed |= widen(&mut values, *dst, *tag)
                     }
+                    // What makes `except E as e:` bind something whose `e.args`
+                    // and `str(e)` resolve: the emitter reaches those through
+                    // the exception tables on a known tag, and without one here
+                    // the IR path would fall back on every handler body.
+                    Inst::Catch { dst } | Inst::MakeExc { dst, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::Exception)
+                    }
+                    Inst::ExcClass { dst, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::ExcClass)
+                    }
+                    Inst::ExcMatches { dst, .. } => changed |= widen(&mut values, *dst, Tag::Bool),
+                    Inst::SetCause { .. }
+                    | Inst::Raise { .. }
+                    | Inst::Reraise
+                    | Inst::ExcHandled => {}
                 }
             }
 
@@ -425,8 +467,15 @@ pub fn infer_tags_full(
                 changed |= widen(&mut values, *element, Tag::Top);
             }
 
-            // Hand the block's locals and its edge arguments to each successor.
-            for (target, args) in block.term.edges() {
+            // Hand the block's locals and its edge arguments to each successor,
+            // the exceptional edge included: a handler's parameters arrive from
+            // whichever block raised, so leaving that edge out would leave them
+            // `Bottom` -- which reads as unreachable rather than as unknown.
+            let mut outgoing = block.term.edges();
+            if let Some(handler) = &block.handler {
+                outgoing.push((handler.block, handler.args.as_slice()));
+            }
+            for (target, args) in outgoing {
                 let successor = target.0 as usize;
                 for (arg, param) in args.iter().zip(&func.blocks[successor].params) {
                     let tag = values.get(arg).copied().unwrap_or(Tag::Bottom);

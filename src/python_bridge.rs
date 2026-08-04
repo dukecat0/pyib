@@ -15,7 +15,7 @@ pub struct PyInstruction {
     pub offset: usize,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 pub struct ExceptionEntry {
     pub start: usize,
     pub end: usize,

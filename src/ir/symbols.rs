@@ -56,6 +56,10 @@ pub struct Symbols {
     /// Members of the builtin modules, keyed `os.path.join`. Only the available
     /// ones: a member this target does not have must not resolve.
     builtin_members: HashMap<String, MemberShape>,
+    /// Bare names of the builtin exception classes.
+    builtin_exceptions: HashSet<String>,
+    /// Qualified names of user-defined exception classes.
+    custom_exceptions: HashSet<String>,
 }
 
 impl Symbols {
@@ -77,6 +81,8 @@ impl Symbols {
             module_refs: HashMap::new(),
             known_modules: HashSet::new(),
             builtin_members: HashMap::new(),
+            builtin_exceptions: HashSet::new(),
+            custom_exceptions: HashSet::new(),
         }
     }
 
@@ -93,6 +99,30 @@ impl Symbols {
         self.known_modules = known_modules;
         self.builtin_members = builtin_members;
         self
+    }
+
+    /// Which names are exception classes.
+    ///
+    /// Two sets because they are keyed differently, exactly as the emitter's
+    /// lookup is: a builtin is written bare (`ValueError`) and a user-defined
+    /// subclass is qualified (`mymod:BadInput`). The emitter keeps the table
+    /// itself, because what it reads out of it is the class *code*, which is
+    /// assigned over the whole compile; this only has to answer whether a name
+    /// is one at all.
+    pub fn with_exceptions(
+        mut self,
+        builtin_exceptions: HashSet<String>,
+        custom_exceptions: HashSet<String>,
+    ) -> Self {
+        self.builtin_exceptions = builtin_exceptions;
+        self.custom_exceptions = custom_exceptions;
+        self
+    }
+
+    /// Whether the bare `name`, read inside `module`, is an exception class.
+    pub fn is_exception_class(&self, module: &str, name: &str) -> bool {
+        self.builtin_exceptions.contains(name)
+            || self.custom_exceptions.contains(&self.resolve(module, name))
     }
 
     /// The module `name` refers to inside `module`, for `import m` and friends.

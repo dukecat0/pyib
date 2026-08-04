@@ -5,22 +5,19 @@
 //! the existing emitter path, so the pipeline can move over one construct at a
 //! time with the suite green throughout.
 //!
-//! The subset is bounded by one rule -- **the operand stack must be empty at
-//! every block boundary**. CPython leaves it that way between statements, so
-//! `if`/`while`, arithmetic, calls and returns all qualify, while `for` (which
-//! carries its iterator across the back edge), comprehensions, generators and
-//! `try` do not. That rule is what lets this skip block parameters entirely for
-//! now: with nothing live across an edge there is nothing to pass. Block params
-//! are the next thing to add here, and the IR already has room for them.
+//! What is live across an edge becomes the target block's parameters, which is
+//! how the bytecode's operand stack disappears: `edge` fixes a block's parameter
+//! list the first time something reaches it, and every later edge has to agree
+//! with it. Generators, `*args` and `try` are what remains outside the subset.
 
 use crate::compiler::CodeUnit;
-use crate::python_bridge::PyInstruction;
+use crate::python_bridge::{ExceptionEntry, PyInstruction};
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::symbols::{MemberShape, Symbols};
 use super::types::{
-    BinOp, BlockId, Builtin, CmpOp, Const, Func, Inst, Terminator, UnOp, ValueId,
+    BinOp, BlockId, Builtin, CmpOp, Const, Func, Handler, Inst, Terminator, UnOp, ValueId,
 };
 
 /// Why a unit did not lower. Always names the construct, so the message is
@@ -88,6 +85,12 @@ fn is_iteration_step(opname: &str) -> bool {
 
 fn is_return(opname: &str) -> bool {
     matches!(opname, "RETURN_VALUE" | "RETURN_CONST")
+}
+
+/// The opcodes that always transfer to a handler. Terminators like the returns:
+/// control never falls out of them, so whatever follows starts a block.
+fn is_raise(opname: &str) -> bool {
+    matches!(opname, "RAISE_VARARGS" | "RERAISE")
 }
 
 fn jump_target(instruction: &PyInstruction) -> Option<usize> {
@@ -167,6 +170,10 @@ enum Callee {
     ModuleRef(String),
     /// `os.path.join(...)`: a builtin module's function, named qualified.
     Stdlib(String),
+    /// An exception class already pushed as a value: the callee sits on the
+    /// value stack beneath the arguments, which is where the emitter leaves it
+    /// too. `ValueError("x")` reaches its `CALL` this way.
+    ExcClassValue,
 }
 
 struct Lowering<'a> {
@@ -423,9 +430,13 @@ fn settle_jump_targets(instructions: &mut [PyInstruction]) {
     }
 }
 
-/// Block leaders: the entry, every jump target, and whatever follows a
-/// terminator.
-fn leaders(instructions: &[PyInstruction]) -> BTreeSet<usize> {
+/// Block leaders: the entry, every jump target, whatever follows a terminator,
+/// every handler target, and every offset where the covering exception entry
+/// changes.
+pub(crate) fn leaders(
+    instructions: &[PyInstruction],
+    exception_table: &[ExceptionEntry],
+) -> BTreeSet<usize> {
     let mut out = BTreeSet::new();
     if let Some(first) = instructions.first() {
         out.insert(first.offset);
@@ -435,7 +446,8 @@ fn leaders(instructions: &[PyInstruction]) -> BTreeSet<usize> {
         let terminates = is_conditional_jump(opname)
             || is_unconditional_jump(opname)
             || is_iteration_step(opname)
-            || is_return(opname);
+            || is_return(opname)
+            || is_raise(opname);
         if is_conditional_jump(opname) || is_unconditional_jump(opname) || is_iteration_step(opname)
         {
             if let Some(target) = jump_target(instruction) {
@@ -447,8 +459,48 @@ fn leaders(instructions: &[PyInstruction]) -> BTreeSet<usize> {
                 out.insert(next.offset);
             }
         }
+        // Where the covering entry changes, a block ends -- because the handler
+        // a raise transfers to hangs off the *block*, so a block whose halves
+        // are covered by different entries would have two of them.
+        //
+        // This is the whole of what "the ranges have to align with block
+        // boundaries" turns out to require: not that a range *be* a block, only
+        // that no block straddle a change. Measured over the tables in `tests/`
+        // it splits 404 runs into 635 (DESIGN.md, *Exceptions in the IR*).
+        if index > 0 {
+            let previous = covering_entry(exception_table, instructions[index - 1].offset);
+            if covering_entry(exception_table, instruction.offset) != previous {
+                out.insert(instruction.offset);
+            }
+        }
+    }
+    // A handler is entered from the table rather than from a jump, so nothing
+    // above would make it a leader -- and measured over `tests/`, no handler
+    // target is *also* a jump target, so this is the only thing that does.
+    for entry in exception_table {
+        out.insert(entry.target);
     }
     out
+}
+
+/// The innermost exception-table entry covering `offset`: the handler a raise
+/// there transfers to, and the one whose `depth` says what that handler
+/// inherits.
+///
+/// Innermost by range width, which is how CPython orders nested `try`s: an
+/// inner handler's range is contained in the outer one's, so the shorter range
+/// is the nearer handler.
+///
+/// The emitter's `covering_entry` delegates here. Which entry covers an offset
+/// is a fact about the bytecode rather than about either back end, and the two
+/// paths answering it differently would put a raise in the wrong handler --
+/// a difference no differential test could see, because both paths would run
+/// *some* handler.
+pub fn covering_entry(table: &[ExceptionEntry], offset: usize) -> Option<&ExceptionEntry> {
+    table
+        .iter()
+        .filter(|entry| offset >= entry.start && offset < entry.end)
+        .min_by_key(|entry| entry.end - entry.start)
 }
 
 /// Opcodes `lower_inst` and the terminator handling between them accept.
@@ -486,6 +538,14 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "UNARY_NEGATIVE"
             | "UNARY_NOT"
             | "POP_TOP"
+            | "DELETE_NAME"
+            | "DELETE_FAST"
+            | "PUSH_EXC_INFO"
+            | "POP_EXCEPT"
+            | "CHECK_EXC_MATCH"
+            | "LOAD_ASSERTION_ERROR"
+            | "RAISE_VARARGS"
+            | "RERAISE"
             | "KW_NAMES"
             | "COPY"
             | "SWAP"
@@ -543,9 +603,6 @@ pub fn blockers(
     }
     if unit.is_generator {
         found.insert("generator".to_owned());
-    }
-    if !unit.exception_table.is_empty() {
-        found.insert("exceptions".to_owned());
     }
     if unit.vararg_name.is_some() {
         found.insert("varargs".to_owned());
@@ -637,9 +694,6 @@ pub fn lower_unit(
     if unit.is_generator {
         return Err(refuse_unit("generators are not lowered to IR yet"));
     }
-    if !unit.exception_table.is_empty() {
-        return Err(refuse_unit("exception handlers are not lowered to IR yet"));
-    }
     if unit.vararg_name.is_some() {
         return Err(refuse_unit("*args is not lowered to IR yet"));
     }
@@ -665,7 +719,7 @@ pub fn lower_unit(
     func.param_count = unit.arg_count;
 
     // Split into runs, each starting at a leader.
-    let heads = leaders(&instructions);
+    let heads = leaders(&instructions, &unit.exception_table);
     let mut runs: Vec<Vec<PyInstruction>> = Vec::new();
     for instruction in &instructions {
         if runs.is_empty() || (heads.contains(&instruction.offset) && !runs.is_empty()) {
@@ -695,7 +749,13 @@ pub fn lower_unit(
                 .get(index + 1)
                 .and_then(|next| offset_to_block.get(&next[0].offset).copied());
             let jump = jump_target(last).and_then(|offset| offset_to_block.get(&offset).copied());
-            if is_return(opname) {
+            // A raise inside this run leaves through the covering entry's
+            // handler, which is an edge no terminator names -- and for a handler
+            // it is the *only* way in, so leaving it out here would order the
+            // handler among the unreachable blocks.
+            let handler = covering_entry(&unit.exception_table, run[0].offset)
+                .and_then(|entry| offset_to_block.get(&entry.target).copied());
+            let mut out = if is_return(opname) || is_raise(opname) {
                 Vec::new()
             } else if is_unconditional_jump(opname) {
                 jump.into_iter().collect()
@@ -703,7 +763,9 @@ pub fn lower_unit(
                 jump.into_iter().chain(fallthrough).collect()
             } else {
                 fallthrough.into_iter().collect()
-            }
+            };
+            out.extend(handler);
+            out
         })
         .collect();
 
@@ -711,6 +773,33 @@ pub fn lower_unit(
     entry_params[0] = Some(Vec::new());
     let mut entry_callees = vec![None; runs.len()];
     entry_callees[0] = Some(Vec::new());
+    // A handler's parameters come from the table rather than from an edge: the
+    // entry's `depth` says how many operand-stack values outlive the raise, and
+    // every raising block hands over exactly that many. Seeding them here rather
+    // than at the first edge keeps them independent of visitation order, which
+    // matters because a handler can be reached from a block lowered later.
+    //
+    // Its callees are empty for the same reason CPython's handler starts clean:
+    // an unfinished call is not resumed after an exception.
+    for entry in &unit.exception_table {
+        let Some(target) = offset_to_block.get(&entry.target).copied() else {
+            return Err(refuse_unit("an exception handler target is not a block leader"));
+        };
+        let index = target.0 as usize;
+        let params: Vec<ValueId> = (0..entry.depth).map(|_| func.new_value()).collect();
+        match &mut entry_params[index] {
+            // Two entries naming one target must agree about its depth, and in
+            // every table measured they do -- no handler in `tests/` is named at
+            // two depths. A program that broke that would need one handler per
+            // depth, so refusing is the honest answer.
+            Some(existing) if existing.len() != params.len() => {
+                return Err(refuse_unit("one handler is entered at two different depths"));
+            }
+            Some(_) => {}
+            slot @ None => *slot = Some(params),
+        }
+        entry_callees[index] = Some(Vec::new());
+    }
     let mut lowering = Lowering {
         unit,
         functions,
@@ -773,6 +862,52 @@ pub fn lower_unit(
     Ok(lowering.func)
 }
 
+/// The table entry a handler block at `offset` is the target of.
+///
+/// Two entries can name one target -- a `try` and its own cleanup often do --
+/// and the pad they share is the same either way, because no target in any table
+/// measured is named at two depths.
+fn handler_entry(unit: &CodeUnit, offset: usize) -> Option<&ExceptionEntry> {
+    unit.exception_table.iter().find(|entry| entry.target == offset)
+}
+
+/// Record where a raise in `block` lands, with the operand-stack values the
+/// entry's `depth` says the handler inherits.
+///
+/// Called at every raising instruction rather than only the first, so that the
+/// second one can be *checked*: `PUSH_EXC_INFO` replaces the bottom slot a
+/// `depth 1` cleanup entry inherits, and a block whose two halves handed over
+/// different values would need splitting there. Measured over `tests/` it never
+/// happens -- every `PUSH_EXC_INFO` sits at the top of a handler block, before
+/// anything that can raise -- so this refuses rather than splits, and the
+/// refusal is the signal that a program finally needs it.
+fn set_handler(
+    lowering: &mut Lowering<'_>,
+    block: BlockId,
+    entry: &ExceptionEntry,
+    stack: &[ValueId],
+    offset_to_block: &HashMap<usize, BlockId>,
+    at: Option<&PyInstruction>,
+) -> Result<(), LowerError> {
+    if stack.len() < entry.depth {
+        return Err(lowering.refuse(at, "a handler inherits more values than the stack holds"));
+    }
+    let Some(target) = offset_to_block.get(&entry.target).copied() else {
+        return Err(lowering.refuse(at, "an exception handler target is not a block leader"));
+    };
+    let args = stack[..entry.depth].to_vec();
+    match &lowering.func.block(block).handler {
+        Some(existing) if existing.args != args => {
+            Err(lowering.refuse(at, "the values this block hands its handler change mid-block"))
+        }
+        Some(_) => Ok(()),
+        None => {
+            lowering.func.block_mut(block).handler = Some(Handler { block: target, args });
+            Ok(())
+        }
+    }
+}
+
 fn lower_block(
     lowering: &mut Lowering<'_>,
     run: &[PyInstruction],
@@ -780,6 +915,44 @@ fn lower_block(
     offset_to_block: &HashMap<usize, super::types::BlockId>,
     next_run: Option<&Vec<PyInstruction>>,
 ) -> Result<(), LowerError> {
+    // A handler block starts where the landing pad left off: the values the
+    // table says it inherits are already its parameters, and on top of them go
+    // the slot a `lasti` entry reserves and the exception itself.
+    //
+    // The `lasti` slot holds the offset CPython would resume at, which pyib has
+    // no use for -- but the handler's bytecode counts stack positions, so the
+    // slot has to be there. A constant costs nothing and keeps `lasti` out of
+    // the IR types entirely.
+    if let Some(entry) = handler_entry(lowering.unit, run[0].offset) {
+        let lasti = entry.lasti;
+        // `Catch` is emitted first because it is the pad's body and the verifier
+        // wants it at the top; the slot below it is pushed first, because that
+        // is where the *stack* wants it. Instruction order and stack order are
+        // independent here, which is one of the things SSA buys.
+        let caught = lowering.func.new_value();
+        lowering.func.block_mut(block).insts.push(Inst::Catch { dst: caught });
+        if lasti {
+            let slot = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::Const {
+                dst: slot,
+                value: Const::None,
+            });
+            lowering.push(slot);
+        }
+        lowering.push(caught);
+    }
+
+    // Where a raise in this block lands, and what it hands over. The arguments
+    // are read at the first instruction that can raise, because the edge can be
+    // taken there -- anything defined later is not available at the transfer.
+    let covering = covering_entry(&lowering.unit.exception_table, run[0].offset).cloned();
+    // The stack the block starts with, for a covered block that turns out to
+    // raise from nowhere. `42 // 2` is folded to a constant before pyib sees it,
+    // so the `try` around it contains nothing that can raise -- and its handler
+    // still has to be part of the CFG, because the code after the handler is
+    // live and a block nothing reaches cannot branch into live code.
+    let initial = lowering.stack.clone();
+
     for (index, instruction) in run.iter().enumerate() {
         let opname = instruction.opname.as_str();
         let is_last = index + 1 == run.len();
@@ -788,6 +961,7 @@ fn lower_block(
             || is_unconditional_jump(opname)
             || is_iteration_step(opname)
             || is_return(opname)
+            || is_raise(opname)
         {
             if !is_last {
                 return Err(lowering.refuse(Some(instruction), "a terminator mid-block"));
@@ -795,15 +969,35 @@ fn lower_block(
             if lowering.pending_kwnames.is_some() {
                 return Err(lowering.refuse(Some(instruction), "KW_NAMES with no call after it"));
             }
+            if let Some(entry) = &covering {
+                if lowering.func.block(block).handler.is_none() {
+                    set_handler(lowering, block, entry, &initial, offset_to_block, Some(instruction))?;
+                }
+            }
             lower_terminator(lowering, instruction, block, offset_to_block, next_run)?;
             return Ok(());
         }
 
+        let before = lowering.stack.clone();
+        let emitted = lowering.func.block(block).insts.len();
         lower_inst(lowering, instruction, block)?;
+        if let Some(entry) = &covering {
+            let raises = lowering.func.block(block).insts[emitted..]
+                .iter()
+                .any(Inst::can_raise);
+            if raises {
+                set_handler(lowering, block, entry, &before, offset_to_block, Some(instruction))?;
+            }
+        }
     }
 
     if lowering.pending_kwnames.is_some() {
         return Err(lowering.refuse(run.last(), "KW_NAMES with no call after it"));
+    }
+    if let Some(entry) = &covering {
+        if lowering.func.block(block).handler.is_none() {
+            set_handler(lowering, block, entry, &initial, offset_to_block, run.last())?;
+        }
     }
     // Fell off the end of the run: control continues into the next block, and
     // whatever is still on the stack goes with it as edge arguments.
@@ -815,6 +1009,66 @@ fn lower_block(
         .expect("every run starts at a leader");
     let args = lowering.stack.clone();
     lowering.edge(target, &args, run.last())?;
+    lowering.func.block_mut(block).term = Terminator::Jump { target, args };
+    Ok(())
+}
+
+/// `RAISE_VARARGS` and `RERAISE`: put an exception in flight, then transfer.
+///
+/// The transfer is an ordinary `Jump` into the enclosing handler, with the same
+/// arguments an implicit raise there would carry -- so the explicit and the
+/// implicit path enter the handler identically, and `Catch` at the top does not
+/// have to know which one arrived. With no enclosing handler it is `Propagate`.
+fn lower_raise(
+    lowering: &mut Lowering<'_>,
+    instruction: &PyInstruction,
+    block: BlockId,
+    offset_to_block: &HashMap<usize, BlockId>,
+) -> Result<(), LowerError> {
+    // A message-less `assert` raises the class `LOAD_ASSERTION_ERROR` pushed
+    // without ever calling it, leaving its marker for this raise to drop.
+    if matches!(lowering.callees.last(), Some(Callee::ExcClassValue)) {
+        lowering.callees.pop();
+    }
+    let argc = match instruction.opname.as_str() {
+        // RERAISE's operand is how far down the stack the exception sits, which
+        // matters only to CPython: pyib re-raises the one it recorded as being
+        // handled, so the operand is not read.
+        "RERAISE" => 0,
+        _ => instruction.arg.unwrap_or(0),
+    };
+    match argc {
+        0 => lowering.func.block_mut(block).insts.push(Inst::Reraise),
+        1 | 2 => {
+            // `raise X from Y` leaves the cause on top.
+            let cause = if argc == 2 { Some(lowering.pop(instruction)?) } else { None };
+            let exc = lowering.pop(instruction)?;
+            if let Some(cause) = cause {
+                lowering.func.block_mut(block).insts.push(Inst::SetCause { exc, cause });
+            }
+            lowering.func.block_mut(block).insts.push(Inst::Raise { exc });
+        }
+        other => {
+            return Err(lowering.refuse(
+                Some(instruction),
+                format!("RAISE_VARARGS with {other} operands"),
+            ));
+        }
+    }
+
+    let covering = covering_entry(&lowering.unit.exception_table, instruction.offset).cloned();
+    let Some(entry) = covering else {
+        lowering.func.block_mut(block).term = Terminator::Propagate;
+        return Ok(());
+    };
+    if lowering.stack.len() < entry.depth {
+        return Err(lowering.refuse(Some(instruction), "a raise leaves fewer values than the handler inherits"));
+    }
+    let Some(target) = offset_to_block.get(&entry.target).copied() else {
+        return Err(lowering.refuse(Some(instruction), "an exception handler target is not a block leader"));
+    };
+    let args = lowering.stack[..entry.depth].to_vec();
+    lowering.edge(target, &args, Some(instruction))?;
     lowering.func.block_mut(block).term = Terminator::Jump { target, args };
     Ok(())
 }
@@ -837,6 +1091,10 @@ fn lower_terminator(
         let value = lower_const(lowering, instruction, block)?;
         lowering.func.block_mut(block).term = Terminator::Return(value);
         return Ok(());
+    }
+
+    if is_raise(opname) {
+        return lower_raise(lowering, instruction, block, offset_to_block);
     }
 
     if is_iteration_step(opname) {
@@ -1099,6 +1357,37 @@ fn lower_inst(
                 lowering.push(dst);
                 return Ok(());
             }
+            // An exception class is a *value*, not a pending callee, and the
+            // emitter agrees: it pushes a `TAG_EXC_CLASS` payload and lets the
+            // `CALL` read the callee off the stack. Both shapes need that --
+            // `except ValueError` never calls anything, and `raise ValueError(x)`
+            // does -- so the marker a `PUSH_NULL` left is converted rather than
+            // dropped, and the `CALL` finds `ExcClassValue` where it looks.
+            if instruction.opname != "LOAD_FAST"
+                && lowering.symbols.is_exception_class(&lowering.unit.module, &name)
+            {
+                // The marker is spelled two ways: a separate `PUSH_NULL`, or bit
+                // 0 of this very `LOAD_GLOBAL`. `raise ValueError("x")` from
+                // inside a function takes the second, so handling only the first
+                // left its `CALL` with no callee at all.
+                let pushed = matches!(lowering.callees.last(), Some(Callee::Unresolved));
+                let folded = instruction.opname == "LOAD_GLOBAL"
+                    && instruction.arg.is_some_and(|arg| arg & 1 == 1);
+                if pushed {
+                    lowering.callees.pop();
+                }
+                if pushed || folded {
+                    lowering.callees.push(Callee::ExcClassValue);
+                }
+                let dst = lowering.func.new_value();
+                lowering
+                    .func
+                    .block_mut(block)
+                    .insts
+                    .push(Inst::ExcClass { dst, name });
+                lowering.push(dst);
+                return Ok(());
+            }
             // A module reference is checked first and only for the loads that
             // can carry one -- `LOAD_FAST` never names a module -- which is the
             // order `emit_load` uses.
@@ -1313,6 +1602,67 @@ fn lower_inst(
         "POP_TOP" => {
             lowering.pop(instruction)?;
         }
+        // `[.., exc]` becomes `[.., prev, exc]`. What CPython saves in the new
+        // slot is the exception that was being handled before this one; pyib
+        // keeps that in a global pair, so the value is dead and a constant
+        // stands in for it. The *slot* is not dead: it is what a `depth 1`
+        // cleanup entry inherits, and so what that handler's parameter is.
+        "PUSH_EXC_INFO" => {
+            let exc = lowering.pop(instruction)?;
+            let previous = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::Const {
+                dst: previous,
+                value: Const::None,
+            });
+            lowering.push(previous);
+            lowering.push(exc);
+        }
+        // The saved slot goes away with the handler that owned it, and nothing
+        // is in flight any more.
+        "POP_EXCEPT" => {
+            lowering.pop(instruction)?;
+            lowering.func.block_mut(block).insts.push(Inst::ExcHandled);
+        }
+        // `[.., exc, cls]` becomes `[.., exc, matched]`: the exception stays,
+        // because the clause that matches binds it and the one that does not
+        // leaves it for the next `CHECK_EXC_MATCH`.
+        "CHECK_EXC_MATCH" => {
+            let cls = lowering.pop(instruction)?;
+            let exc = lowering.pop(instruction)?;
+            let dst = lowering.func.new_value();
+            lowering.push(exc);
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::ExcMatches { dst, exc, cls });
+            lowering.push(dst);
+        }
+        // `assert x, "why"` calls the class this pushes; a message-less
+        // `assert x` raises it without ever calling it. CPython leaves no
+        // `PUSH_NULL` for either, so the marker is pushed here and dropped by
+        // the raise when no call turned up -- which is exactly what the emitter
+        // does with its own `CallTarget::AssertionError`.
+        "LOAD_ASSERTION_ERROR" => {
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::ExcClass {
+                dst,
+                name: "AssertionError".to_owned(),
+            });
+            lowering.push(dst);
+            lowering.callees.push(Callee::ExcClassValue);
+        }
+        // Nothing, which is exactly what the emitter's arm does. pyib has no
+        // unbound binding to leave behind: a name is a slot, and reading a
+        // deleted one reads what was there. That inaccuracy is shared rather
+        // than introduced here, and matching it is what keeps the two paths
+        // comparable.
+        //
+        // Worth having despite being empty: `except E as e` compiles to a
+        // `DELETE_NAME e` in an implicit `finally`, so this is a blocker on
+        // seven units that have no other one (DESIGN.md, *Exceptions in the
+        // IR*).
+        "DELETE_NAME" | "DELETE_FAST" => {}
         // Both are pure stack shape, and in SSA that is all they are: a value
         // is immutable, so duplicating its id is a duplicate of the value.
         // The emitter has to move the runtime slots around (`emit_copy`,
@@ -1716,6 +2066,12 @@ fn lower_inst(
             let dst = lowering.func.new_value();
             let inst = match callee {
                 Callee::Static(name) => Inst::CallStatic { dst, func: name, args, kwnames },
+                // The class was pushed as a value, so it comes back off the
+                // stack beneath the arguments that were just taken.
+                Callee::ExcClassValue => {
+                    let cls = lowering.pop(instruction)?;
+                    Inst::MakeExc { dst, cls, args }
+                }
                 Callee::Class(class) => Inst::Construct { dst, class, args, kwnames },
                 // Nothing runs: the class exists already. The placeholder is
                 // the number the emitter pushes, and nothing ever reads it.

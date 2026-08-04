@@ -423,6 +423,70 @@ pub enum Inst {
         name: String,
         offset: usize,
     },
+    /// The landing pad's body, as an instruction: take the exception in flight,
+    /// record it as the one being handled, and clear the in-flight flag.
+    ///
+    /// Only ever a handler block's first instruction. It is an instruction
+    /// rather than a block parameter no edge supplies -- the shape `ForIter`'s
+    /// element needs -- because that would mean a second arity exception in the
+    /// verifier and a second "produced by the transfer" case in codegen, for a
+    /// value no edge carries either way.
+    Catch {
+        dst: ValueId,
+    },
+    /// A named exception class as a value: `except ValueError`, the
+    /// `AssertionError` a bare `assert` raises, a user-defined subclass.
+    ///
+    /// By name, like `LoadGlobal` and `CallStatic`, because the class *code* is
+    /// assigned by a table built over the whole compile. Codegen resolves it;
+    /// the IR only has to say which name was written.
+    ExcClass {
+        dst: ValueId,
+        name: String,
+    },
+    /// `ValueError("x")` in raise position: build an instance from a class and
+    /// the arguments it was called with.
+    ///
+    /// Distinct from `Construct`, which allocates an object with an attribute
+    /// dict and runs `__init__`. An exception is a class code, a message and an
+    /// args tuple, and nothing else -- `collect_exception_classes` refuses a
+    /// subclass that defines members precisely so this stays true.
+    MakeExc {
+        dst: ValueId,
+        cls: ValueId,
+        args: Vec<ValueId>,
+    },
+    /// `raise X from Y`: record `cause` as `X.__cause__`.
+    SetCause {
+        exc: ValueId,
+        cause: ValueId,
+    },
+    /// Put an exception in flight. The transfer is the terminator that follows:
+    /// a `Jump` to the enclosing handler, or `Propagate`.
+    ///
+    /// `exc` is an instance *or* a class, which is what `raise ValueError` with
+    /// no call leaves on the stack; codegen constructs from a class exactly as
+    /// `emit_exception_instance` does.
+    Raise {
+        exc: ValueId,
+    },
+    /// `RERAISE`, and the bare `raise` inside a handler: put the exception
+    /// *currently being handled* back in flight. It takes no operand because
+    /// pyib keeps that exception in a global pair rather than on the stack --
+    /// see DESIGN.md on what this deliberately does not fix.
+    Reraise,
+    /// `CHECK_EXC_MATCH`: whether `exc` is caught by a handler for `cls`, which
+    /// walks the class's parent chain at runtime. `cls` may be a tuple, which is
+    /// how `except (A, B)` is written.
+    ExcMatches {
+        dst: ValueId,
+        exc: ValueId,
+        cls: ValueId,
+    },
+    /// `POP_EXCEPT`: the handler finished normally, so nothing is in flight any
+    /// more. The saved-exception slot it pops is stack shape, and in SSA that is
+    /// nothing at all -- this is only the state change.
+    ExcHandled,
     /// `BUILD_STRING`: the parts of an f-string, concatenated left to right.
     ///
     /// A part is either a literal chunk or a `FormatValue` result, so they are
@@ -525,12 +589,56 @@ impl Inst {
             | Inst::Import { dst, .. }
             | Inst::ImportFrom { dst, .. }
             | Inst::ModuleMember { dst, .. }
+            | Inst::Catch { dst, .. }
+            | Inst::ExcClass { dst, .. }
+            | Inst::MakeExc { dst, .. }
+            | Inst::ExcMatches { dst, .. }
             | Inst::CallStdlib { dst, .. } => Some(*dst),
             Inst::StoreLocal { .. }
             | Inst::StoreGlobal { .. }
             | Inst::SetAttr { .. }
             | Inst::ListExtend { .. }
-            | Inst::SetSubscript { .. } => None,
+            | Inst::SetSubscript { .. }
+            | Inst::SetCause { .. }
+            | Inst::Raise { .. }
+            | Inst::Reraise
+            | Inst::ExcHandled => None,
+        }
+    }
+
+    /// Whether a raise can come out of this instruction.
+    ///
+    /// **pyib's set, not CPython's.** `LOAD_NAME` has no `NameError` here and an
+    /// attribute miss is a compile error rather than an `AttributeError`, so of
+    /// the 1,736 instructions inside a handler's range across `tests/`, 376 can
+    /// raise here against 890 in CPython. Answering this with CPython's set
+    /// would put handler edges on instructions that never take them; answering
+    /// it with less than the emitter's would drop a raise on the floor, which no
+    /// differential test can see because both paths would still *run*.
+    ///
+    /// It is the emitter's set, read off the checks it emits: a call of any
+    /// shape (`emit_propagation_check` after each), a division (
+    /// `emit_binary_op_checked` — `ZeroDivisionError`), a subscript load or
+    /// store (`emit_index_bounds_check`, `emit_missing_key_check`), and an
+    /// attribute read, which reaches `emit_property_load` and so a call.
+    ///
+    /// Deliberately a superset where the emitter's check is conditional: it
+    /// tests `uses_exceptions` and the operator, and a handler edge that is
+    /// never taken costs a block, while a missing one loses an exception.
+    pub fn can_raise(&self) -> bool {
+        match self {
+            Inst::CallStatic { .. }
+            | Inst::CallMethod { .. }
+            | Inst::CallBuiltin { .. }
+            | Inst::CallStdlib { .. }
+            | Inst::Construct { .. }
+            | Inst::GetAttr { .. }
+            | Inst::Subscript { .. }
+            | Inst::SetSubscript { .. } => true,
+            Inst::Bin { op, .. } => {
+                matches!(op, BinOp::TrueDiv | BinOp::FloorDiv | BinOp::Mod)
+            }
+            _ => false,
         }
     }
 
@@ -545,7 +653,21 @@ impl Inst {
             | Inst::LoadGlobal { .. }
             | Inst::Import { .. }
             | Inst::ImportFrom { .. }
-            | Inst::ModuleMember { .. } => Vec::new(),
+            | Inst::ModuleMember { .. }
+            // The exception these read is the one in flight, which is state
+            // rather than a value: nothing on the stack names it.
+            | Inst::Catch { .. }
+            | Inst::ExcClass { .. }
+            | Inst::Reraise
+            | Inst::ExcHandled => Vec::new(),
+            Inst::Raise { exc } => vec![*exc],
+            Inst::SetCause { exc, cause } => vec![*exc, *cause],
+            Inst::ExcMatches { exc, cls, .. } => vec![*exc, *cls],
+            Inst::MakeExc { cls, args, .. } => {
+                let mut used = vec![*cls];
+                used.extend_from_slice(args);
+                used
+            }
             Inst::CallStdlib { args, .. } => args.clone(),
             Inst::Bin { lhs, rhs, .. } | Inst::Cmp { lhs, rhs, .. } => vec![*lhs, *rhs],
             Inst::Un { val, .. }
@@ -624,6 +746,14 @@ pub enum Terminator {
         exit_args: Vec<ValueId>,
     },
     Return(ValueId),
+    /// Leave the function with an exception in flight, for the caller's own
+    /// propagation check to find.
+    ///
+    /// Only needed for an *explicit* raise that no handler covers: an implicit
+    /// one in a block with no handler needs nothing, because codegen already
+    /// emits that check-and-return after every call. No cleanup runs -- a list
+    /// the caller might catch and read has to stay alive.
+    Propagate,
     /// Only while a block is under construction. The verifier rejects it, so it
     /// cannot reach a pass or codegen.
     Unset,
@@ -653,7 +783,7 @@ impl Terminator {
                 exit_args,
                 ..
             } => vec![(*body, body_args.as_slice()), (*exit, exit_args.as_slice())],
-            Terminator::Return(_) | Terminator::Unset => Vec::new(),
+            Terminator::Return(_) | Terminator::Propagate | Terminator::Unset => Vec::new(),
         }
     }
 
@@ -666,13 +796,36 @@ impl Terminator {
             Terminator::Branch { cond, .. } => vec![*cond],
             Terminator::ForIter { iter, .. } => vec![*iter],
             Terminator::Return(value) => vec![*value],
-            Terminator::Jump { .. } | Terminator::Unset => Vec::new(),
+            // The exception `Propagate` leaves with is in flight rather than
+            // named, so it reads nothing here.
+            Terminator::Jump { .. } | Terminator::Propagate | Terminator::Unset => Vec::new(),
         };
         for (_, args) in self.edges() {
             used.extend_from_slice(args);
         }
         used
     }
+}
+
+/// The exceptional edge: where a raise *anywhere in a block* lands, and what it
+/// hands the handler.
+///
+/// It hangs off the block rather than off a terminator because pyib raises from
+/// inside an instruction's emission — a bad index branches, builds the
+/// instance and transfers from within the subscript being emitted — so the
+/// landing target has to be reachable from arbitrarily deep in one
+/// instruction's codegen. Making every raising call a terminator instead would
+/// also make every call result a block parameter, for no gain (DESIGN.md,
+/// *Exceptions in the IR*).
+///
+/// `args` is what the exception table's `depth` counts: the operand-stack
+/// values that outlive the raise. The exception itself is not among them — it
+/// is produced by `Inst::Catch` at the top of the handler, so this edge obeys
+/// the same arity rule as every other one.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Handler {
+    pub block: BlockId,
+    pub args: Vec<ValueId>,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -686,6 +839,9 @@ pub struct Block {
     pub params: Vec<ValueId>,
     pub insts: Vec<Inst>,
     pub term: Terminator,
+    /// Where a raise in this block goes. `None` means it leaves the function,
+    /// which is what an uncovered block does today on both paths.
+    pub handler: Option<Handler>,
 }
 
 impl Block {
@@ -694,7 +850,17 @@ impl Block {
             params: Vec::new(),
             insts: Vec::new(),
             term: Terminator::Unset,
+            handler: None,
         }
+    }
+
+    /// The first instruction a raise can come out of, by index.
+    ///
+    /// What licenses `Handler::args`: the edge can be taken at *any* raising
+    /// point, so an argument has to be available at the earliest of them. The
+    /// verifier turns that into a rule and the lowerer reads the stack there.
+    pub fn first_raising(&self) -> Option<usize> {
+        self.insts.iter().position(Inst::can_raise)
     }
 }
 

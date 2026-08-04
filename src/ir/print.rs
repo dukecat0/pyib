@@ -113,6 +113,16 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::BuildString { dst, parts } => {
             format!("{dst} = concat {}", render_args(parts))
         }
+        Inst::Catch { dst } => format!("{dst} = catch"),
+        Inst::ExcClass { dst, name } => format!("{dst} = exception {name}"),
+        Inst::MakeExc { dst, cls, args } => {
+            format!("{dst} = raise-value {cls}({})", render_args(args))
+        }
+        Inst::SetCause { exc, cause } => format!("{exc}.__cause__ = {cause}"),
+        Inst::Raise { exc } => format!("raise {exc}"),
+        Inst::Reraise => "reraise".to_owned(),
+        Inst::ExcMatches { dst, exc, cls } => format!("{dst} = {exc} matches {cls}"),
+        Inst::ExcHandled => "handled".to_owned(),
     }
 }
 
@@ -180,6 +190,7 @@ fn render_terminator(term: &Terminator) -> String {
             )
         }
         Terminator::Return(value) => format!("return {value}"),
+        Terminator::Propagate => "propagate".to_owned(),
         Terminator::Unset => "<unset>".to_owned(),
     }
 }
@@ -197,7 +208,17 @@ fn print_block(
     } else {
         format!("({})", render_args(&block.params))
     };
-    let _ = writeln!(out, "  bb{index}{params}:  ; offset {offset}");
+    // The handler goes on the header, not among the instructions: it is the
+    // block's own property, and a reader wants to know where a raise lands
+    // *before* reading the calls that could take it.
+    let handler = match &block.handler {
+        Some(handler) => format!(
+            "  handler {}",
+            render_edge(&handler.block, &handler.args)
+        ),
+        None => String::new(),
+    };
+    let _ = writeln!(out, "  bb{index}{params}:  ; offset {offset}{handler}");
     for inst in &block.insts {
         let rendered = render_inst(func, inst);
         // The inferred tag as a trailing comment on the line that defines the
