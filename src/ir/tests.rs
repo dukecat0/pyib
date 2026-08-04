@@ -1732,6 +1732,51 @@ fn a_raise_with_no_handler_leaves_the_function() {
 }
 
 #[test]
+fn a_comprehension_appends_past_the_values_between_it_and_its_list() {
+    // 3.12 inlines a comprehension, so the list it is filling sits *under* the
+    // iterator and the element while the loop runs -- `LIST_APPEND 2` here. The
+    // check that matters is the second one: reaching down must not disturb what
+    // is above, or the `FOR_ITER` after it steps something that is not the
+    // iterator.
+    let unit = function(
+        "f",
+        vec![
+            instruction("BUILD_LIST").count(0),
+            instruction("LOAD_FAST").val(json!("it")),
+            instruction("LOAD_FAST").val(json!("x")),
+            instruction("LIST_APPEND").count(2),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["it", "x"]);
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let text = print_func(&func);
+    assert!(text.contains("append %2 to %0"), "got {text}");
+    assert!(text.contains("return %1"), "the iterator is still on top: {text}");
+}
+
+#[test]
+fn a_borrowed_comprehension_slot_is_an_ordinary_load() {
+    // `LOAD_FAST_AND_CLEAR` saves whatever the loop variable's slot held so the
+    // `STORE_FAST` after the comprehension can put it back. pyib has no unbound
+    // locals, so there is nothing to clear -- and the saved value is only ever
+    // stored back, never read. The emitter's arm reduces to the same load.
+    let unit = function(
+        "f",
+        vec![
+            instruction("LOAD_FAST_AND_CLEAR").val(json!("n")),
+            instruction("RETURN_VALUE"),
+        ],
+    );
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    assert!(print_func(&func).contains("%0 = load n"), "{}", print_func(&func));
+}
+
+#[test]
 fn a_delete_lowers_to_nothing_and_leaves_the_stack_alone() {
     // `except E as e:` ends with an implicit `finally: del e`, which is where
     // DELETE_NAME comes from in every unit that has one -- so this arm exists

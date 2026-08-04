@@ -544,6 +544,8 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "POP_EXCEPT"
             | "CHECK_EXC_MATCH"
             | "LOAD_ASSERTION_ERROR"
+            | "LOAD_FAST_AND_CLEAR"
+            | "LIST_APPEND"
             | "RAISE_VARARGS"
             | "RERAISE"
             | "KW_NAMES"
@@ -889,8 +891,22 @@ fn set_handler(
     offset_to_block: &HashMap<usize, BlockId>,
     at: Option<&PyInstruction>,
 ) -> Result<(), LowerError> {
+    // `entry.depth` counts *CPython's* stack slots, and this stack is shallower
+    // wherever a call is pending: the `NULL` marker and the callable ride the
+    // callee stack here rather than the value stack. An inlined comprehension
+    // inside a call is the shape that reaches it -- `print([f(n) for n in ns])`
+    // has a `depth 4` entry over an IR stack two deep -- and mapping one to the
+    // other means knowing how many slots each pending callee stands for, which
+    // is per-variant bookkeeping this refuses to guess at. The emitter has the
+    // same asymmetry and papers over it: its pad sets `sp` to a depth its own
+    // stack never had, which is only harmless because a comprehension body that
+    // raises is a path the tests never take.
     if stack.len() < entry.depth {
-        return Err(lowering.refuse(at, "a handler inherits more values than the stack holds"));
+        return Err(lowering.refuse(
+            at,
+            "a handler's depth counts stack slots the IR does not have \
+             (a comprehension inside a call)",
+        ));
     }
     let Some(target) = offset_to_block.get(&entry.target).copied() else {
         return Err(lowering.refuse(at, "an exception handler target is not a block leader"));
@@ -1637,6 +1653,51 @@ fn lower_inst(
                 .insts
                 .push(Inst::ExcMatches { dst, exc, cls });
             lowering.push(dst);
+        }
+        // 3.12 inlines a comprehension into the enclosing frame, so it borrows
+        // the loop variable's slot: this saves what was there and the
+        // `STORE_FAST` after `END_FOR` puts it back. pyib has no unbound locals
+        // -- every slot always holds something -- so there is nothing to clear,
+        // and the saved value is only ever stored back, never read. That leaves
+        // an ordinary load, which is what the emitter's arm reduces to as well.
+        "LOAD_FAST_AND_CLEAR" => {
+            let Some(name) = name_of(instruction) else {
+                return Err(lowering.refuse(Some(instruction), "load without a name"));
+            };
+            let local = lowering.func.local(&name);
+            let dst = lowering.func.new_value();
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::LoadLocal { dst, local });
+            lowering.push(dst);
+        }
+        // `LIST_APPEND(n)`: the element is on top and the list sits `n` slots
+        // down, because it stays put while the loop fills it. Reaching past the
+        // values between them is free here -- the stack is a list of names
+        // rather than memory -- so only the append survives into the IR, and
+        // the element is the only thing popped.
+        "LIST_APPEND" => {
+            let depth = instruction
+                .arg
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|value| *value >= 1)
+                .ok_or_else(|| {
+                    lowering.refuse(Some(instruction), "LIST_APPEND has an invalid depth")
+                })?;
+            let value = lowering.pop(instruction)?;
+            if lowering.stack.len() < depth {
+                return Err(
+                    lowering.refuse(Some(instruction), "LIST_APPEND reaches below the stack")
+                );
+            }
+            let list = lowering.stack[lowering.stack.len() - depth];
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::ListAppend { list, value });
         }
         // `assert x, "why"` calls the class this pushes; a message-less
         // `assert x` raises it without ever calling it. CPython leaves no

@@ -1174,6 +1174,11 @@ fn emit_inst<'ctx>(
             let source = lookup(values, *source, &func.name)?;
             emit_list_extend_method(state, scratch, list, source)?;
         }
+        ir::Inst::ListAppend { list, value } => {
+            let list = lookup(values, *list, &func.name)?;
+            let element = lookup(values, *value, &func.name)?;
+            emit_list_append_value(state, scratch, list, element)?;
+        }
         ir::Inst::MakeRange { dst, start, end, step } => {
             let start = lookup(values, *start, &func.name)?.value;
             let end = lookup(values, *end, &func.name)?.value;

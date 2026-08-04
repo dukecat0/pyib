@@ -406,7 +406,7 @@ pub fn infer_tags_full(
                         changed |= widen(&mut values, *dst, tag)
                     }
                     Inst::SetSubscript { .. } => {}
-                    Inst::ListExtend { .. } => {}
+                    Inst::ListExtend { .. } | Inst::ListAppend { .. } => {}
                     Inst::SetAttr { .. } => {}
                     Inst::StoreGlobal { .. } => {}
                     Inst::MakeFunction { dst, .. } => changed |= widen(&mut values, *dst, Tag::Number),

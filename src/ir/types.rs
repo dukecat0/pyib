@@ -311,6 +311,15 @@ pub enum Inst {
         list: ValueId,
         source: ValueId,
     },
+    /// `LIST_APPEND`: one element onto the list a comprehension is filling.
+    ///
+    /// The opcode's operand is how far down the stack the list sits, because
+    /// the list stays put while the loop runs -- and in SSA that reach is
+    /// nothing at all, so only the two values survive here.
+    ListAppend {
+        list: ValueId,
+        value: ValueId,
+    },
     /// `range(...)`, with its bounds made explicit.
     ///
     /// Not a `CallBuiltin`, because the emitter's range is a *compile-time side
@@ -598,6 +607,7 @@ impl Inst {
             | Inst::StoreGlobal { .. }
             | Inst::SetAttr { .. }
             | Inst::ListExtend { .. }
+            | Inst::ListAppend { .. }
             | Inst::SetSubscript { .. }
             | Inst::SetCause { .. }
             | Inst::Raise { .. }
@@ -692,6 +702,7 @@ impl Inst {
                 pairs.iter().flat_map(|(k, v)| [*k, *v]).collect()
             }
             Inst::ListExtend { list, source } => vec![*list, *source],
+            Inst::ListAppend { list, value } => vec![*list, *value],
             Inst::SetAttr { obj, val, .. } => vec![*obj, *val],
             Inst::CallStatic { args, .. }
             | Inst::CallBuiltin { args, .. }

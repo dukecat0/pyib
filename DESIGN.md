@@ -2085,6 +2085,23 @@ described here. `finally` in particular is not a separate feature: CPython
 compiles it to a duplicated body plus a handler that runs the cleanup and
 re-raises.
 
+**One case the depth rule refuses, and why it is not a bug to fix cheaply.**
+`entry.depth` counts *CPython's* stack slots. pyib's operand stack is shallower
+wherever a call is pending, because a call's `NULL` marker and its callable ride
+the callee stack rather than the value stack — so `print([f(n) for n in ns])`,
+where 3.12 inlines the comprehension into the enclosing frame, carries a
+`depth 4` entry over an IR stack two deep. Mapping one onto the other means
+knowing how many slots each pending callee stands for, which differs per callee
+shape (a method leaves `method, self`; a module reference leaves the module; an
+exception class leaves the class as an ordinary value under its marker), and
+guessing it wrong would hand a handler the wrong values on a path no test takes.
+So the lowerer refuses, and four module bodies keep the emitter path.
+
+Worth recording that the emitter has the same asymmetry and papers over it: its
+landing pad sets `sp` to a depth its own stack never had. That is harmless only
+because a comprehension body that raises is a path nothing exercises. Neither
+back end is right here; one of them says so.
+
 **What this deliberately does not do.** `with` (`BEFORE_WITH`,
 `WITH_EXCEPT_START`) and generators stay out; `except*` is not modelled at all.
 Tracebacks stay a single stderr line. And `exc_current` stays a global pair,
@@ -2262,10 +2279,10 @@ the runtime is within noise of the emitter's (288ms against 285ms). That
 equivalence is the point of the stage; the flag stays off only because coverage
 is partial, and widening it is now purely a lowerer problem.
 
-*Since then: 311 units lower and 68 of 88 programs are emitted entirely from the
-IR, exceptions included. The eleven `ir-skip:` lines left in the whole suite are
-generators, two Path-method names, and the two exception attributes named at the
-end of the exceptions section.*
+*Since then: 315 units lower and 68 of 88 programs are emitted entirely from the
+IR, exceptions and inlined comprehensions included. The eleven `ir-skip:` lines
+left in the whole suite are generators, two Path-method names, and the two
+exception attributes named at the end of the exceptions section.*
 
 `can_emit` decides every refusal *before* a block is appended, and has to:
 emission cannot be abandoned halfway, because the blocks are already on the LLVM

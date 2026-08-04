@@ -85,6 +85,7 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
             format!("{dst} = {{{shown}}}")
         }
         Inst::ListExtend { list, source } => format!("extend {list} with {source}"),
+        Inst::ListAppend { list, value } => format!("append {value} to {list}"),
         Inst::MakeRange { dst, start, end, step } => {
             format!("{dst} = range({start}, {end}, {step})")
         }
