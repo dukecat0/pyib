@@ -2282,6 +2282,21 @@ is partial, and widening it is now purely a lowerer problem.
 *Since then: 357 units lower and 73 of 88 programs are emitted entirely from the
 IR — exceptions, inlined comprehensions, generators and `with` included.*
 
+**`add_argument` is the one that did not fall to the same pattern, and the
+reason is worth knowing.** Paths and files needed a tag and an extraction; an
+argparser needs a *compile-time id*. Its payload indexes a registry of argument
+definitions built while compiling, and the methods are emitted from that
+registry rather than called — so the tag says the payload is an id, and the id
+itself only survives while the payload is still an LLVM constant.
+`parser = ArgumentParser()` at module level round-trips through a global, and by
+the load it is a memory read. The emitter keeps `known_argparser_id_locals`, a
+per-local side map, for exactly this; the IR path has no equivalent, so
+`can_emit` refuses with that reason rather than letting emission fail. What did
+land is the groundwork: `Tag::Argparser`, `emit_argparser_method` extracted the
+way `emit_path_method` was, and the id recovered off the constant where there
+is one. What is missing is a side channel that survives a global, which is the
+same shape as `MakeRange`'s bounds and wants the same treatment.
+
 **`with` is stack shape and one instruction.** pyib models no
 `__enter__`/`__exit__`, so its only context manager is a file that
 `Path.open()` has already read in full: leaving the block releases nothing and

@@ -565,6 +565,7 @@ fn lattice_tag(returns: Option<u64>) -> crate::ir::tags::Tag {
         Some(TAG_DICT) => Tag::Dict,
         Some(TAG_PATH) => Tag::Path,
         Some(TAG_FILE) => Tag::File,
+        Some(TAG_ARGPARSER) => Tag::Argparser,
         _ => Tag::Top,
     }
 }

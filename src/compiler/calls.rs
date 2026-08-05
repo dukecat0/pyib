@@ -472,6 +472,35 @@ pub(crate) fn emit_path_method<'ctx>(
     }
 }
 
+/// `parser.add_argument(...)` or `parser.parse_args()`.
+///
+/// Extracted from `emit_call`'s arm so the IR path can reach it, the way
+/// `emit_path_method` was. Both need the parser's *compile-time* id rather than
+/// only its tag: an argparser's payload indexes a registry of argument
+/// definitions built while compiling, and the methods are emitted from that
+/// registry rather than called.
+pub(crate) fn emit_argparser_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    receiver_info: StackValueInfo<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let parser_id = receiver_info
+        .known_argparser_id
+        .ok_or_else(|| error_at(instruction, "argparser: cannot determine parser ID"))?;
+    match name {
+        "add_argument" => emit_argparser_add_argument(state, instruction, parser_id, args),
+        "parse_args" => emit_argparser_parse_args(state, unit, instruction, parser_id, args),
+        _ => Err(error_at(
+            instruction,
+            format!("'ArgumentParser.{name}' is not supported"),
+        )),
+    }
+}
+
+
 pub(crate) fn emit_call<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -727,23 +756,7 @@ pub(crate) fn emit_call<'ctx>(
         }
         Some(CallTarget::ArgparserMethod(name)) => {
             let receiver_info = pop_value_info(state, unit)?;
-            let parser_id = receiver_info.known_argparser_id.ok_or_else(|| {
-                error_at(instruction, "argparser: cannot determine parser ID")
-            })?;
-            let value = match name.as_str() {
-                "add_argument" => {
-                    emit_argparser_add_argument(state, instruction, parser_id, &args)?
-                }
-                "parse_args" => {
-                    emit_argparser_parse_args(state, unit, instruction, parser_id, &args)?
-                }
-                _ => {
-                    return Err(error_at(
-                        instruction,
-                        format!("'ArgumentParser.{name}' is not supported"),
-                    ));
-                }
-            };
+            let value = emit_argparser_method(state, unit, instruction, &name, receiver_info, &args)?;
             push_value(state, unit, value)
         }
         Some(CallTarget::FileMethod(name)) => {

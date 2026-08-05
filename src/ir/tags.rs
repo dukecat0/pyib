@@ -89,6 +89,11 @@ pub enum Tag {
     /// An open file, which for pyib is a snapshot of its contents: what
     /// `Path.open()` returns, and the only thing `with` accepts.
     File,
+    /// `argparse.ArgumentParser`. The payload is a *compile-time* id indexing a
+    /// registry of argument definitions, so this tag is what tells codegen the
+    /// payload is one -- and its methods are emitted from that registry rather
+    /// than called.
+    Argparser,
     /// A suspended generator: what calling a generator function leaves behind.
     ///
     /// Iterating one is not a counted loop -- there is no length to reach, only

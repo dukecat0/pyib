@@ -121,6 +121,9 @@ fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<BuiltinMethod> 
         // A file is its contents: `.read()` is a retag and `.close()` has
         // nothing to release.
         Tag::File if matches!(name, "read" | "close") => Some(BuiltinMethod::File),
+        Tag::Argparser if matches!(name, "add_argument" | "parse_args") => {
+            Some(BuiltinMethod::Argparser)
+        }
         _ => None,
     }
 }
@@ -137,6 +140,8 @@ enum BuiltinMethod {
     Path,
     /// `file.read`, `file.close`.
     File,
+    /// `parser.add_argument`, `parser.parse_args`.
+    Argparser,
     /// `"{}".format(x)`. Not a string method in pyib's sense -- it substitutes
     /// into a template that must be a compile-time constant -- so the emitter
     /// gives it its own call target and so does this.
@@ -225,6 +230,7 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         // slot, and what lets `with` see the file it requires.
         Tag::Path => Some(TAG_PATH),
         Tag::File => Some(TAG_FILE),
+        Tag::Argparser => Some(TAG_ARGPARSER),
         Tag::Top | Tag::Bottom => None,
     }
 }
@@ -282,7 +288,14 @@ fn tagged_by<'ctx>(
         runtime,
         known_string_id: None,
         known_tag: known_tag_of(tags.tag(id)),
-        known_argparser_id: None,
+        // An argparser's payload is a compile-time id, and the methods are
+        // emitted from the registry it indexes -- so it has to survive the trip
+        // through an SSA value the same way it survives the emitter's stack,
+        // which is by reading it back off the constant.
+        known_argparser_id: match known_tag_of(tags.tag(id)) {
+            Some(TAG_ARGPARSER) => runtime.payload().get_constant().map(|(raw, _)| raw as usize),
+            _ => None,
+        },
     }
 }
 
@@ -382,6 +395,18 @@ fn can_emit(
                     // known string receiver settles `count` and `index`, which
                     // would otherwise fall through and index the *list* tables
                     // with a string id.
+                    // An argparser's methods are emitted from a compile-time
+                    // registry indexed by the parser's *id*, not from its tag,
+                    // and that id only survives while the payload is still an
+                    // LLVM constant. `parser = ArgumentParser()` at module level
+                    // round-trips through a global, so by the load it is a
+                    // memory read and the id is gone -- the emitter keeps a
+                    // per-local side map (`known_argparser_id_locals`) for
+                    // exactly this, and the IR path has no equivalent yet.
+                    // Refused here rather than left to fail during emission.
+                    if tags.tag(*obj) == ir::tags::Tag::Argparser {
+                        return Err(format!("'{name}' on an argparser whose id is not constant"));
+                    }
                     if let Some(kind) = method_kind(state, tags.tag(*obj), name) {
                         // Only a user method reaches `bind_call_arguments`; a
                         // builtin method's emitter takes its arguments
@@ -389,7 +414,9 @@ fn can_emit(
                         // one exception is a path method, whose helper reads the
                         // names itself -- `mkdir(parents=True, exist_ok=True)`
                         // *only* takes them that way.
-                        if !kwnames.is_empty() && !matches!(kind, BuiltinMethod::Path) {
+                        if !kwnames.is_empty()
+                            && !matches!(kind, BuiltinMethod::Path | BuiltinMethod::Argparser)
+                        {
                             return Err(format!("'{name}' is a builtin method with keywords"));
                         }
                         continue;
@@ -1478,6 +1505,22 @@ fn emit_inst<'ctx>(
                 // The file was read in full at `open`, so `read` is a retag
                 // and `close` has nothing to do -- the same two answers the
                 // emitter's `CallTarget::FileMethod` arm gives.
+                // `add_argument(...)` takes its arguments by keyword, and the
+                // registry reads the names off the instruction, so the receiver
+                // has to arrive as the full `StackValueInfo` -- the parser id
+                // rides on it, not on the tag.
+                Some(BuiltinMethod::Argparser) => {
+                    let receiver_info = pop_value_info(state, scratch)?;
+                    let value = emit_argparser_method(
+                        state,
+                        scratch,
+                        &instruction,
+                        name,
+                        receiver_info,
+                        &bound,
+                    )?;
+                    push_value(state, scratch, value)?
+                }
                 Some(BuiltinMethod::File) => {
                     let receiver = pop_value(state, scratch)?;
                     if !bound.is_empty() {
