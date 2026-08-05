@@ -2557,6 +2557,51 @@ generator expressions stay unmodelled, exactly as they are today.
 **Stage 4 — NaN boxing.** Runtime ABI and codegen only, because the IR is
 representation agnostic. This is the payoff for having done 0–1 first.
 
+*Staging note, measured before any code. The representation itself is designed
+under [Values](#values-nan-boxed-u64); this is what changing to it costs and in
+what order.*
+
+**It fits, with room.** `0xFFF8_0000_0000_0000` claims the top 13 bits (sign,
+eleven exponent bits, the quiet bit), which leaves **5 bits of tag and 46 of
+payload**. There are 18 tags today, so 14 slots are spare — enough for the `Int`
+split this buys and for whatever `Path`, `File` and `Argparser` grow into. Every
+id pyib stores is an `i32`: strings, lists, dicts, exception instances,
+generators. All of them fit in 46 bits with 14 bits to spare, and the
+`float_to_i32` round trip that gets them in and out of a double today
+disappears rather than being ported.
+
+**The blast radius, counted:** 125 sites construct a `RuntimeValue`, 99 convert
+between a payload and an `f64`, 62 pack or unpack the `{double, i32}` struct a
+call returns, 11 index an id table, and 21 of the runtime's 57 functions take a
+value and a tag as two arguments. Two parallel operand stacks become one. None
+of it is subtle; all of it is wide, which is what the staging is for.
+
+1. **A seam, with the old representation behind it.** `RuntimeValue` stops being
+   a pair anyone may take apart and becomes a type with `payload()`, `tag()` and
+   a constructor, still holding the two LLVM values. Mechanical, and the check
+   is that every test binary comes out **byte-identical** — the same equivalence
+   that licensed the IR path against the emitter.
+2. **Flip it.** One `i64` behind the seam: the tag stack disappears, a function
+   returns a plain `i64` rather than a struct, and the 99 conversions collapse
+   into shifts and masks in one place. Differential suite as the check, both
+   sides of the IR flag.
+3. **Split `Int` from `Float`.** The correctness payoff and the reason the rest
+   is worth doing: `emit_integer_range_check`'s compare-and-branch becomes
+   `llvm.sadd.with.overflow`, exact rather than conservative, and the 35% that
+   check costs `benchmark_n_queens` should go with it. `pyib_format_number`
+   stops needing to guess whether `42` came from an int.
+4. **The runtime ABI.** The 21 pair-taking functions take one `i64`. Last,
+   because until step 2 lands there is nothing to hand them.
+
+**The one behavioural regression, and where it lands.** The trap moves *in*,
+from 2^53 to 2^45 — a 46-bit signed payload is ±3.5e13 against the double's
+9.0e15 — so a program that computes between the two works today and traps
+after. Measured over the corpus: of 1,671 integer literals, three sit in
+`[2^45, 2^53)`, and all three are in `int_overflow_*` fuzz cases written to
+probe the 2^53 boundary itself. Nothing else in the suite goes near it. Those
+cases move with the limit; a bigint behind a runtime call is what would move it
+back out, and it stays out of scope here.
+
 **Stage 5 — regions.** Escape analysis, `RegionEnter`/`RegionExit`, the
 escapes-the-loop diagnostic.
 
