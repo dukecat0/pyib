@@ -563,8 +563,8 @@ fn lattice_tag(returns: Option<u64>) -> crate::ir::tags::Tag {
         Some(TAG_LIST) => Tag::List,
         Some(TAG_TUPLE) => Tag::Tuple,
         Some(TAG_DICT) => Tag::Dict,
-        // A Path has no lattice tag: the lattice models what codegen routes on,
-        // and a Path reaches its methods through the emitter's own dispatch.
+        Some(TAG_PATH) => Tag::Path,
+        Some(TAG_FILE) => Tag::File,
         _ => Tag::Top,
     }
 }

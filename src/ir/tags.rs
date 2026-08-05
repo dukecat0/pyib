@@ -75,6 +75,14 @@ pub enum Tag {
     /// stays untracked -- the code lives in the instance and the handler's match
     /// walks the parent chain at runtime.
     Exception,
+    /// `pathlib.Path`. Its attributes and methods live nowhere near an object's
+    /// attribute dict, so the lattice has to be able to tell one from an
+    /// instance -- without this tag, `p.name` and any *class* attribute called
+    /// `name` are indistinguishable and both have to be refused.
+    Path,
+    /// An open file, which for pyib is a snapshot of its contents: what
+    /// `Path.open()` returns, and the only thing `with` accepts.
+    File,
     /// A suspended generator: what calling a generator function leaves behind.
     ///
     /// Iterating one is not a counted loop -- there is no length to reach, only
@@ -206,6 +214,20 @@ fn method_result(receiver: Tag, name: &str) -> Tag {
             "keys" | "values" | "items" => Tag::List,
             _ => Tag::Top,
         },
+        // A path's three methods, from `pathlib_builtins.rs`. `open` is what
+        // gives `with` the file it insists on -- pyib reads the whole file
+        // there, so what comes back is a snapshot rather than a handle.
+        Tag::Path => match name {
+            "open" => Tag::File,
+            "exists" => Tag::Bool,
+            _ => Tag::Top,
+        },
+        // A file is its contents: `.read()` is a retag, `.close()` has nothing
+        // to release.
+        Tag::File => match name {
+            "read" => Tag::Str,
+            _ => Tag::Top,
+        },
         _ => Tag::Top,
     }
 }
@@ -223,6 +245,10 @@ fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
         // concatenate. Mixed is a TypeError in Python, which pyib does not
         // raise, so nothing is claimed about it.
         BinOp::Add if lhs == Tag::Str && rhs == Tag::Str => Tag::Str,
+        // `Path("a") / "b"` joins, and the result is a path -- which is what
+        // keeps `deep.mkdir()` on the path emitter after two joins. Only with
+        // the path on the left, exactly as `emit_binary_op` routes it.
+        BinOp::TrueDiv if lhs == Tag::Path => Tag::Path,
         // True division is float even when it divides evenly: `4 / 2` is `2.0`.
         BinOp::TrueDiv if lhs.is_number() && rhs.is_number() => Tag::Float,
         _ if lhs == Tag::Int && rhs == Tag::Int => Tag::Int,
@@ -379,6 +405,12 @@ pub fn infer_tags_full(
                         let tag = match (receiver, name.as_str()) {
                             (Tag::Bottom, _) => Tag::Bottom,
                             (Tag::Exception, "args") => Tag::Tuple,
+                            // A path's two attributes, and `parent` chains:
+                            // `p.parent.parent` stays a path all the way down,
+                            // which is what keeps the second read off the
+                            // instance-attribute path.
+                            (Tag::Path, "parent") => Tag::Path,
+                            (Tag::Path, "name") => Tag::Str,
                             _ => Tag::Top,
                         };
                         changed |= widen(&mut values, *dst, tag)

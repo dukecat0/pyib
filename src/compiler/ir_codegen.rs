@@ -211,6 +211,10 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         Tag::ExcClass => Some(TAG_EXC_CLASS),
         // What `emit_get_iter` reads to drive a generator rather than count.
         Tag::Generator => Some(TAG_GENERATOR),
+        // What routes `p.name` to the path emitters rather than to an attribute
+        // slot, and what lets `with` see the file it requires.
+        Tag::Path => Some(TAG_PATH),
+        Tag::File => Some(TAG_FILE),
         Tag::Top | Tag::Bottom => None,
     }
 }
@@ -365,6 +369,15 @@ fn can_emit(
                         }
                         continue;
                     }
+                    // A path's own methods reach the path emitters through
+                    // `emit_load_attr`'s runtime-tag arm, which the lattice can
+                    // now settle up front.
+                    if state.uses_paths
+                        && is_path_method(name)
+                        && tags.tag(*obj) == ir::tags::Tag::Path
+                    {
+                        continue;
+                    }
                     if !state.uses_objects() || !state.is_method_name(name) {
                         return Err(format!("'{name}' is not a method of any class here"));
                     }
@@ -459,6 +472,17 @@ fn can_emit(
                     if exception_attr && state.uses_exceptions {
                         return Err(format!("'{name}' on a receiver that may be an exception"));
                     }
+                    // A proven path reads its attributes through the path
+                    // emitter, so it never reaches the instance rules below --
+                    // it has to be let through *before* them, because a Path is
+                    // deliberately not an object.
+                    if state.uses_paths
+                        && is_path_attribute(name)
+                        && tags.tag(*obj) == ir::tags::Tag::Path
+                        && matches!(inst, ir::Inst::GetAttr { .. })
+                    {
+                        continue;
+                    }
                     if !state.uses_objects() {
                         return Err(format!("'{name}' on a program with no classes"));
                     }
@@ -487,10 +511,26 @@ fn can_emit(
                     if let Some(class_name) = state.unsupported_member(name) {
                         return Err(format!("'{class_name}.{name}' is not a plain attribute"));
                     }
-                    // A Path's attributes live nowhere near an attribute dict,
-                    // and one can arrive with no compile-time tag at all.
+                    // A Path's attributes live nowhere near an attribute
+                    // dict. With `Tag::Path` in the lattice this is a question
+                    // about the *receiver* rather than about the name: a proven
+                    // path takes the path emitter, a receiver that could still
+                    // be one is refused, and a class attribute that merely
+                    // shares a name with `parent` now emits.
                     if state.uses_paths && is_path_attribute(name) {
-                        return Err(format!("'{name}' is also a Path attribute"));
+                        // A proven path goes to the path emitter, which
+                        // `emit_load_attr` reaches on exactly this tag.
+                        if tags.tag(*obj) == ir::tags::Tag::Path
+                            && matches!(inst, ir::Inst::GetAttr { .. })
+                        {
+                            continue;
+                        }
+                        // Only an unsettled receiver is ambiguous now. A class
+                        // attribute that merely shares a name with `parent` is
+                        // an instance attribute like any other.
+                        if !matches!(tags.tag(*obj), ir::tags::Tag::Object) {
+                            return Err(format!("'{name}' on a receiver that may be a Path"));
+                        }
                     }
                 }
                 // The registry's own refusals -- an unavailable member, a wrong

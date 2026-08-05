@@ -2279,10 +2279,26 @@ the runtime is within noise of the emitter's (288ms against 285ms). That
 equivalence is the point of the stage; the flag stays off only because coverage
 is partial, and widening it is now purely a lowerer problem.
 
-*Since then: 315 units lower and 68 of 88 programs are emitted entirely from the
-IR, exceptions and inlined comprehensions included. The eleven `ir-skip:` lines
-left in the whole suite are generators, two Path-method names, and the two
-exception attributes named at the end of the exceptions section.*
+*Since then: 356 units lower and 71 of 88 programs are emitted entirely from the
+IR — exceptions, inlined comprehensions and generators included.*
+
+**`Tag::Path` and `Tag::File` closed a whole class of refusal, and left the
+class behind it visible.** A path's attributes and methods live nowhere near an
+attribute dict, so without a tag for one, `can_emit` had to refuse on the
+*name*: `p.name` and a class attribute that merely happens to be called `name`
+were indistinguishable, and both went back to the emitter. With the tag the
+guard asks about the receiver instead — a proven path takes the path emitter,
+`Path("a") / "b"` stays a path so `deep.mkdir()` does too, `p.parent.parent`
+chains, and `p.open()` gives `with` the file it insists on.
+
+What it did *not* do is move the count, and that is the useful half of the
+result. Every unit it unblocked hits a second unsettled receiver immediately —
+`child_of(root, "a").exists()`, where the receiver is a user function's result
+and `CallStatic` is `Top` by construction. Globals and parameters are inferred
+whole-program; **returns are not**, and that is the missing fourth pass. It has
+to be a real join, `Top` the moment any `return` is unknown, because the
+emitter's optimistic `function_return_tags` is precisely the inference that
+failed eight programs when Stage 4 tried to decode a boxed value with it.
 
 `can_emit` decides every refusal *before* a block is appended, and has to:
 emission cannot be abandoned halfway, because the blocks are already on the LLVM
