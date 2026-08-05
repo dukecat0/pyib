@@ -464,6 +464,79 @@ fn a_yield_suspends_into_the_block_that_resumes() {
 }
 
 #[test]
+fn yield_from_is_a_loop_whose_exhausted_edge_carries_the_result() {
+    // 3.12 lowers `yield from x` to a two-instruction loop: `SEND` steps the
+    // sub-iterator and either falls through to the `YIELD_VALUE` that re-yields
+    // the item, or jumps to `END_SEND` carrying the sub-iterator's *result*. So
+    // it is `ForIter` with both edges one deeper, and the result obeys the same
+    // rule the element does: the step produces it, so no edge can carry it.
+    let mut unit = function(
+        "g",
+        vec![
+            instruction("RETURN_GENERATOR"),
+            instruction("POP_TOP"),
+            instruction("LOAD_FAST").val(json!("items")),
+            instruction("GET_YIELD_FROM_ITER"),
+            instruction("LOAD_CONST").val(serde_json::Value::Null),
+            instruction("SEND").val(json!(offset_of(8))),
+            instruction("YIELD_VALUE"),
+            instruction("JUMP_BACKWARD").val(json!(offset_of(5))),
+            instruction("END_SEND"),
+            instruction("POP_TOP"),
+            instruction("RETURN_CONST").val(serde_json::Value::Null),
+        ],
+    )
+    .with_params(&["items"]);
+    unit.is_generator = true;
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let text = print_func(&func);
+    assert!(text.contains("sendto "), "got {text}");
+    let (exit, exhausted) = func
+        .blocks
+        .iter()
+        .find_map(|block| match &block.term {
+            Terminator::ForIter { exit, exhausted: Some(exhausted), .. } => {
+                Some((*exit, *exhausted))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("expected a delegating loop: {text}"));
+    assert_eq!(
+        func.block(exit).params.last(),
+        Some(&exhausted),
+        "the result is the exit's last parameter: {text}"
+    );
+}
+
+#[test]
+fn dead_code_traps_rather_than_lowering() {
+    // A block nothing reaches is not lowered at all: its arithmetic on the
+    // operand stack is fiction, and an edge out of it is an edge the verifier is
+    // right to reject. `yield from` is what forced this -- the `JUMP_BACKWARD`
+    // after its `CLEANUP_THROW` is a block of its own, unreachable, and jumping
+    // into the middle of a live loop with an empty stack.
+    let unit = function(
+        "f",
+        vec![
+            instruction("RETURN_CONST").val(json!(1)),
+            // Never reached, and not lowerable either -- which is the point:
+            // dead code cannot refuse a unit it cannot affect.
+            instruction("BINARY_OP").repr("@"),
+            instruction("RETURN_VALUE"),
+        ],
+    );
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    assert!(
+        matches!(func.block(BlockId(1)).term, Terminator::Trap(_)),
+        "got {}",
+        print_func(&func)
+    );
+}
+
+#[test]
 fn a_generator_epilogue_becomes_a_trap() {
     // The intrinsic CPython uses to turn an escaping StopIteration into a
     // RuntimeError, which pyib has no equivalent for. It ends its block even

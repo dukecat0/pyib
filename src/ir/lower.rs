@@ -79,8 +79,25 @@ fn is_unconditional_jump(opname: &str) -> bool {
 
 /// `FOR_ITER` ends its block: it steps the iterator and picks between the body
 /// and the exit, so it is a terminator with two successors like a branch.
+///
+/// `SEND` is the same terminator with a deeper stack -- see `is_delegation` --
+/// so it belongs here too: everything that reads this is asking "does this
+/// opcode end a block with two successors", and the answer is the same.
 fn is_iteration_step(opname: &str) -> bool {
-    matches!(opname, "FOR_ITER" | "FOR_ITER_LIST" | "FOR_ITER_RANGE")
+    matches!(
+        opname,
+        "FOR_ITER" | "FOR_ITER_LIST" | "FOR_ITER_RANGE" | "SEND"
+    )
+}
+
+/// `yield from`, which 3.12 lowers to a two-instruction loop: `SEND` steps the
+/// sub-iterator and either falls through to a `YIELD_VALUE` that re-yields the
+/// item, or jumps to `END_SEND` carrying the sub-iterator's *result*.
+///
+/// So both of its edges are one deeper than a `for` loop's: the exhausted side
+/// leaves a value behind where a `for` leaves nothing.
+fn is_delegation(opname: &str) -> bool {
+    opname == "SEND"
 }
 
 fn is_return(opname: &str) -> bool {
@@ -587,8 +604,11 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "LOAD_METHOD"
             | "STORE_ATTR"
             | "GET_ITER"
+            | "GET_YIELD_FROM_ITER"
             | "END_FOR"
             | "FOR_ITER"
+            | "SEND"
+            | "END_SEND"
             | "BUILD_LIST"
             | "BUILD_TUPLE"
             | "BUILD_MAP"
@@ -867,18 +887,30 @@ pub fn lower_unit(
         pending_kwnames: None,
     };
 
-    // Reachable blocks in reverse postorder, then anything unreachable. Dead
-    // code after a `return` still has to come out with a terminator, or the
-    // verifier rejects the function for a block nothing can run.
+    // Reachable blocks in reverse postorder. Anything else is dead code, and
+    // still has to come out with a terminator, or the verifier rejects the
+    // function for a block nothing can run -- but it is not *lowered*, because
+    // nothing it does can happen and the arithmetic it does with the operand
+    // stack is fiction. A trap is the honest terminator: it goes nowhere, which
+    // is the other rule dead code has to satisfy.
+    //
+    // What forced this was `yield from`. Its `CLEANUP_THROW` becomes a trap and
+    // the `JUMP_BACKWARD` after it is a block of its own -- the exception table
+    // stops covering it, and a block cannot straddle that change -- so the
+    // lowerer met a jump into the middle of a live loop from a block nothing
+    // reaches, carrying an operand stack that was empty rather than two deep.
+    // Lowering it produced an edge the verifier was right to reject.
     let order = reverse_postorder(&successors);
-    let mut visit = order.clone();
     for index in 0..runs.len() {
-        if !order.contains(&BlockId(index as u32)) {
-            visit.push(BlockId(index as u32));
+        let block = BlockId(index as u32);
+        if order.contains(&block) {
+            continue;
         }
+        lowering.func.block_mut(block).term =
+            Terminator::Trap("pyib: reached unreachable code".to_owned());
     }
 
-    for block in visit {
+    for block in order {
         let index = block.0 as usize;
         // Seed the operand stack with the block's parameters. This is where the
         // bytecode's stack-across-an-edge becomes SSA: whatever a predecessor
@@ -1319,13 +1351,38 @@ fn lower_for_iter(
         .get(&next[0].offset)
         .expect("every run starts at a leader");
 
+    // `SEND` arrives holding the value to send, on top of the sub-iterator. It
+    // is always `None` -- pyib does not model `send()` with a value, and a
+    // nested `yield from` passes `None` along -- so it is dropped rather than
+    // carried, exactly as the emitter drops it.
+    let delegating = is_delegation(instruction.opname.as_str());
+    if delegating {
+        lowering.pop(instruction)?;
+    }
+
     // The iterator is on top; it stays there on both paths.
     let Some(&iter) = lowering.stack.last() else {
         return Err(lowering.refuse(Some(instruction), "FOR_ITER with no iterator"));
     };
     let carried = lowering.stack.clone();
 
-    lowering.edge(exit, &carried, Some(instruction))?;
+    // The exhausted edge takes one more than it supplies for a `yield from`:
+    // the sub-iterator's return value, which the step produces. Read back out
+    // of the exit's parameters for the reason the element is -- `edge` fixes a
+    // target's parameter list from the arity alone, so a value minted here
+    // would be orphaned and `yield from` would evaluate to a parameter nothing
+    // writes.
+    let mut done_shape = carried.clone();
+    if delegating {
+        done_shape.push(iter); // a placeholder: only the count is read
+    }
+    lowering.edge(exit, &done_shape, Some(instruction))?;
+    let exhausted = delegating.then(|| {
+        *lowering.entry_params[exit.0 as usize]
+            .as_ref()
+            .and_then(|params| params.last())
+            .expect("the exit edge just fixed its parameters")
+    });
 
     // The body takes one more than the edge supplies: the element, which the
     // step produces and so no edge can carry.
@@ -1350,6 +1407,7 @@ fn lower_for_iter(
         body_args: carried.clone(),
         exit,
         exit_args: carried,
+        exhausted,
     };
     Ok(())
 }
@@ -2070,7 +2128,11 @@ fn lower_inst(
                 .push(Inst::BuildConstKeyMap { dst, keys, values });
             lowering.push(dst);
         }
-        "GET_ITER" => {
+        // `GET_YIELD_FROM_ITER` is the same instruction: a generator is already
+        // its own iterator and passes through, which is what the lattice says
+        // about `GetIter` too, so `yield from` sets its sub-iterator up exactly
+        // the way a `for` loop does.
+        "GET_ITER" | "GET_YIELD_FROM_ITER" => {
             let iterable = lowering.pop(instruction)?;
             let dst = lowering.func.new_value();
             lowering
@@ -2084,6 +2146,16 @@ fn lower_inst(
         // effect -- there is nothing to emit.
         "END_FOR" => {
             lowering.pop(instruction)?;
+        }
+        // The end of a `yield from`: the exhausted edge arrived carrying the
+        // sub-iterator with the result on top of it, and this drops the
+        // sub-iterator, leaving the result as the expression's value. Also
+        // purely a stack effect -- reaching *under* the top, which in SSA is
+        // a removal rather than any code.
+        "END_SEND" => {
+            let result = lowering.pop(instruction)?;
+            lowering.pop(instruction)?;
+            lowering.push(result);
         }
         // `obj.name`. In 3.12 a *method* call carries the same opcode with bit 0
         // set on the oparg, and that case is refused rather than lowered: the

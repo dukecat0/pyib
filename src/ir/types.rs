@@ -801,6 +801,19 @@ pub enum Terminator {
         body_args: Vec<ValueId>,
         exit: BlockId,
         exit_args: Vec<ValueId>,
+        /// What the *exhausted* edge leaves behind, for a `yield from` rather
+        /// than a `for`.
+        ///
+        /// `SEND` is this terminator with one difference: its two edges are both
+        /// one deeper, because the exhausted one carries the sub-iterator's
+        /// **return value** where a `for` carries nothing. Over a sequence that
+        /// value is always `None` -- a list has no return value -- and codegen
+        /// materialises it, which is why it is defined by the step and not by an
+        /// edge, exactly like `element`.
+        ///
+        /// `None` for an ordinary `for`, where nothing at all comes out the
+        /// exhausted side.
+        exhausted: Option<ValueId>,
     },
     /// Step a generator: run `body` with the value it yielded, or `exit` once it
     /// reports it is done.
@@ -825,6 +838,10 @@ pub enum Terminator {
         body_args: Vec<ValueId>,
         exit: BlockId,
         exit_args: Vec<ValueId>,
+        /// The sub-generator's return value, for `yield from`. Here it is a real
+        /// value rather than a `None`: the step that reports "done" returns it,
+        /// which is precisely what `result = yield from g()` evaluates to.
+        exhausted: Option<ValueId>,
     },
     Return(ValueId),
     /// Suspend: hand `value` to whoever stepped this generator, and continue at

@@ -283,6 +283,7 @@ pub fn drive(func: &mut Func, tags: &super::tags::TagInfo) -> usize {
             body_args,
             exit,
             exit_args,
+            exhausted,
         } = &block.term
         else {
             continue;
@@ -297,6 +298,7 @@ pub fn drive(func: &mut Func, tags: &super::tags::TagInfo) -> usize {
             body_args: body_args.clone(),
             exit: *exit,
             exit_args: exit_args.clone(),
+            exhausted: *exhausted,
         };
         driven += 1;
     }

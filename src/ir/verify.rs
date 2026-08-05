@@ -196,10 +196,15 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
             // produces the element, so the body takes exactly one parameter more
             // than the edge supplies. That is verified separately below.
             let mut expected = func.blocks[successor.0 as usize].params.len();
-            if let Terminator::ForIter { body, .. } | Terminator::StepGen { body, .. } =
-                &block.term
+            if let Terminator::ForIter { body, exit, exhausted, .. }
+            | Terminator::StepGen { body, exit, exhausted, .. } = &block.term
             {
                 if *body == successor {
+                    expected = expected.saturating_sub(1);
+                }
+                // And the same again on the other side for a `yield from`,
+                // whose exhausted edge leaves the sub-iterator's result behind.
+                if *exit == successor && exhausted.is_some() {
                     expected = expected.saturating_sub(1);
                 }
             }
@@ -219,8 +224,8 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
         // last parameter. Nothing else can supply it, so a body that declares
         // none, or declares a different one last, would leave the loop variable
         // reading whatever the edge happened to pass.
-        if let Terminator::ForIter { element, body, .. }
-        | Terminator::StepGen { item: element, body, .. } = &block.term
+        if let Terminator::ForIter { element, body, exit, exhausted, .. }
+        | Terminator::StepGen { item: element, body, exit, exhausted, .. } = &block.term
         {
             let params = &func.blocks[body.0 as usize].params;
             match params.last() {
@@ -233,6 +238,26 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
                             body.0
                         ),
                     ));
+                }
+            }
+            // The same rule for the result a `yield from` leaves on its
+            // exhausted edge, and it needs saying separately because the two
+            // sides of the loop are different blocks: nothing else can supply
+            // it, so `yield from` would evaluate to a parameter no edge writes.
+            if let Some(exhausted) = exhausted {
+                let params = &func.blocks[exit.0 as usize].params;
+                match params.last() {
+                    Some(last) if last == exhausted => {}
+                    _ => {
+                        return Err(error(
+                            func,
+                            format!(
+                                "{where_} exhausts into bb{}, which does not take {exhausted} \
+                                 as its last parameter",
+                                exit.0
+                            ),
+                        ));
+                    }
                 }
             }
         }

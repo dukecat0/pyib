@@ -1874,6 +1874,7 @@ fn emit_terminator<'ctx>(
             body_args,
             exit,
             exit_args,
+            exhausted,
         } => {
             let slots = *iters
                 .get(iter)
@@ -1887,10 +1888,19 @@ fn emit_terminator<'ctx>(
                 .ok_or_else(|| format!("{func_name}: no function while stepping an iterator"))?;
             let yield_bb = state.context.append_basic_block(function, "ir_iter_yield");
 
+            // A `yield from` over a sequence evaluates to `None`: a list has no
+            // return value, and this is the whole of what the exhausted edge
+            // leaves behind. `for` leaves nothing, so there is nothing to add.
+            let mut done_values = values.clone();
+            let mut done_args = exit_args.clone();
+            if let Some(exhausted) = exhausted {
+                done_values.insert(*exhausted, none_value(state));
+                done_args.push(*exhausted);
+            }
             // The exhausted edge leaves from here; the taken one leaves from
             // `yield_bb`, after the element exists. Wiring each from where it
             // actually leaves is why `wire_edge` reads the builder's block.
-            wire_edge(state, func_ir, phis, *exit, exit_args, values, iters, func_name)?;
+            wire_edge(state, func_ir, phis, *exit, &done_args, &done_values, iters, func_name)?;
             state
                 .builder
                 .build_conditional_branch(step.has_next, yield_bb, blocks[exit.0 as usize])
@@ -1926,6 +1936,7 @@ fn emit_terminator<'ctx>(
             body_args,
             exit,
             exit_args,
+            exhausted,
         } => {
             let generator = lookup(values, *gen, func_name)?;
             let stepped = emit_generator_step(state, generator)?;
@@ -1938,10 +1949,20 @@ fn emit_terminator<'ctx>(
                 .ok_or_else(|| format!("{func_name}: no function while stepping a generator"))?;
             let yield_bb = state.context.append_basic_block(function, "ir_gen_yield");
 
+            // The step that reports "done" returns the sub-generator's *return
+            // value*, which is exactly what `result = yield from g()` evaluates
+            // to -- so the same value is the item on one edge and the result on
+            // the other, and which one it is is what `done` says.
+            let mut done_values = values.clone();
+            let mut done_args = exit_args.clone();
+            if let Some(exhausted) = exhausted {
+                done_values.insert(*exhausted, stepped);
+                done_args.push(*exhausted);
+            }
             // Wired from wherever the step left the builder: dispatching on the
             // generator's kind is a switch, so this is not the block the
             // terminator started in.
-            wire_edge(state, func_ir, phis, *exit, exit_args, values, iters, func_name)?;
+            wire_edge(state, func_ir, phis, *exit, &done_args, &done_values, iters, func_name)?;
             state
                 .builder
                 .build_conditional_branch(finished, blocks[exit.0 as usize], yield_bb)

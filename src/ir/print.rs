@@ -186,15 +186,20 @@ fn render_terminator(term: &Terminator) -> String {
             body_args,
             exit,
             exit_args,
+            exhausted,
         } => {
             // The element is shown as the body's extra argument, which is where
-            // a reader expects it even though no edge carries it.
+            // a reader expects it even though no edge carries it. Same for the
+            // result on the exhausted side, when there is one.
             let mut shown = body_args.clone();
             shown.push(*element);
+            let mut done = exit_args.clone();
+            done.extend(exhausted);
             format!(
-                "foriter {iter} -> {} : {}",
+                "{} {iter} -> {} : {}",
+                if exhausted.is_some() { "sendto" } else { "foriter" },
                 render_edge(body, &shown),
-                render_edge(exit, exit_args)
+                render_edge(exit, &done)
             )
         }
         Terminator::StepGen {
@@ -204,13 +209,16 @@ fn render_terminator(term: &Terminator) -> String {
             body_args,
             exit,
             exit_args,
+            exhausted,
         } => {
             let mut shown = body_args.clone();
             shown.push(*item);
+            let mut done = exit_args.clone();
+            done.extend(exhausted);
             format!(
                 "stepgen {gen} -> {} : {}",
                 render_edge(body, &shown),
-                render_edge(exit, exit_args)
+                render_edge(exit, &done)
             )
         }
         Terminator::Return(value) => format!("return {value}"),

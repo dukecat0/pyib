@@ -2474,12 +2474,13 @@ already emits.
    `GET_YIELD_FROM_ITER`), which is 21 of the 41 units. It wants the same second
    loop shape driving a generator does, so it belongs with step 3 rather than
    here. **315 units lower before this, 335 after**, and `can_emit` refuses
-   every generator body by name until `degen` exists.
+   every generator body by name until `degen` exists. *(Step 3 lowered it: see
+   below.)*
 3. **The `degen` pass**: split at each `Yield`, spill what crosses it into
    locals, hand codegen the resume blocks, and delete `gen_frame` from
    `UnitState`.
 
-   *Landed, `yield from` and the `gen_frame` deletion excepted.* The pass is
+   *Landed, the `gen_frame` deletion excepted.* The pass is
    what the measurement said it would be: 67 of 72 suspensions carry nothing, so
    it mostly *deletes*. A value no instruction in the resume block reads costs no
    slot, which is what keeps the `None` a `send()` would deliver out of every
@@ -2517,13 +2518,35 @@ already emits.
      lattice cannot settle keeps the emitter's runtime guard: check the tag, and
      stop rather than read a generator id as a list id.
 
-   **274 units emitted before this, 302 after**, and `generators`,
-   `iter_table_dispatch` and `yield_from` now emit every unit that lowers. What
-   is left is `yield from` itself, still refused by opcode: `SEND`'s two edges
-   are `StepGen`'s, but its exhausted edge carries the sub-iterator's *return
-   value* where `ForIter`'s carries nothing, so the exit needs a defined value
-   the way the body needs its element. `gen_frame` stays on `UnitState` until
-   that lands, because the emitter is still the path for those 21 units.
+   **`yield from` needed no construct of its own, as predicted, but it did need
+   the exit edge to define a value.** `SEND` is `ForIter` with both edges one
+   deeper: the exhausted one carries the sub-iterator's *return value* where a
+   `for` carries nothing. That value is produced by the step rather than by an
+   edge — exactly like the element — so it is `exhausted`, the exit's last
+   parameter, verified by the same rule. Over a sequence it is `None`, because a
+   list has no return value; over a generator it is what the step that reported
+   "done" returned, which is what `result = yield from g()` evaluates to. Both
+   loop shapes carry it, so `drive` rewrites a delegation to a generator with no
+   special case.
+
+   One thing had to change outside generators to get there: **dead code is no
+   longer lowered.** `CLEANUP_THROW` becomes a trap and the `JUMP_BACKWARD`
+   after it is a block of its own — the exception table stops covering it, and a
+   block cannot straddle that change — so the lowerer met a jump into the middle
+   of a live loop from a block nothing reaches, carrying an empty operand stack
+   where the loop's own edges carried two values. An unreachable block now gets
+   a `Trap` and is not lowered at all: its stack arithmetic is fiction, and a
+   trap satisfies both rules dead code has to satisfy (it has a terminator, and
+   it branches nowhere). It also stops dead code refusing a unit it cannot
+   affect, which is worth 21 units on its own.
+
+   **274 units emitted before this, 323 after; 308 lowered before, 329 after.**
+   `generators`, `iter_table_dispatch` and `yield_from` now emit every unit that
+   lowers — every unit in all three, but for a class body, which is never
+   emitted either way. `gen_frame` stays on `UnitState`, and stays until the IR
+   path is the default rather than opt-in: the emitter still lowers every
+   generator in an ordinary build, and its frame is reached through those
+   pointers.
 
 **What it is worth.** 41 units in six programs, and generator support alone
 completes three of them (`generators`, `iter_table_dispatch`, `yield_from`); the
