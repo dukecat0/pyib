@@ -203,44 +203,20 @@ fn builtin_tag(builtin: Builtin) -> Tag {
 /// result tag the second call sees an unknown receiver and the whole unit falls
 /// back over a method the first call already proved was a string's.
 fn method_result(receiver: Tag, name: &str) -> Tag {
-    match receiver {
-        // No receiver tag yet, so no answer yet -- not "could be anything".
-        Tag::Bottom => Tag::Bottom,
-        Tag::Str => match name {
-            "lower" | "upper" | "strip" | "lstrip" | "rstrip" | "replace" | "join" => Tag::Str,
-            "startswith" | "endswith" => Tag::Bool,
-            "count" | "index" => Tag::Number,
-            "split" => Tag::List,
-            _ => Tag::Top,
-        },
-        // A list method either mutates in place or returns an element, and an
-        // element's type is not tracked. Only the two counting ones are fixed.
-        Tag::List | Tag::Tuple => match name {
-            "count" | "index" => Tag::Number,
-            _ => Tag::Top,
-        },
-        // `.get` returns a *value*, which is not tracked; the views are lists,
-        // built fresh by `emit_dict_keys_or_values` and `emit_dict_items`.
-        Tag::Dict => match name {
-            "keys" | "values" | "items" => Tag::List,
-            _ => Tag::Top,
-        },
-        // A path's three methods, from `pathlib_builtins.rs`. `open` is what
-        // gives `with` the file it insists on -- pyib reads the whole file
-        // there, so what comes back is a snapshot rather than a handle.
-        Tag::Path => match name {
-            "open" => Tag::File,
-            "exists" => Tag::Bool,
-            _ => Tag::Top,
-        },
-        // A file is its contents: `.read()` is a retag, `.close()` has nothing
-        // to release.
-        Tag::File => match name {
-            "read" => Tag::Str,
-            _ => Tag::Top,
-        },
-        _ => Tag::Top,
+    // No receiver tag yet, so no answer yet -- not "could be anything".
+    if receiver == Tag::Bottom {
+        return Tag::Bottom;
     }
+    // One table, read here and by codegen's routing and its guard. A wrong
+    // claim here is a wrong compile-time route rather than a missed
+    // optimisation, which is why it is not written down twice.
+    //
+    // The reason it is worth having at all: `path.strip().upper()` chains, and
+    // without a result tag the second call sees an unknown receiver and the
+    // whole unit falls back over a method the first call already proved.
+    super::builtins::method_of(receiver, name)
+        .map(|method| method.returns)
+        .unwrap_or(Tag::Top)
 }
 
 /// The key a `CallStatic` looks its callee up under.
@@ -428,16 +404,13 @@ pub fn infer_tags_full(
                     // is an instance or `None`, which join to nothing useful.
                     Inst::GetAttr { dst, obj, name } => {
                         let receiver = values.get(obj).copied().unwrap_or(Tag::Bottom);
-                        let tag = match (receiver, name.as_str()) {
-                            (Tag::Bottom, _) => Tag::Bottom,
-                            (Tag::Exception, "args") => Tag::Tuple,
-                            // A path's two attributes, and `parent` chains:
-                            // `p.parent.parent` stays a path all the way down,
-                            // which is what keeps the second read off the
-                            // instance-attribute path.
-                            (Tag::Path, "parent") => Tag::Path,
-                            (Tag::Path, "name") => Tag::Str,
-                            _ => Tag::Top,
+                        // A builtin's attributes are fixed and known; a class
+                        // instance's hold whatever was last written from
+                        // anywhere, which nothing here can narrow.
+                        let tag = match receiver {
+                            Tag::Bottom => Tag::Bottom,
+                            settled => super::builtins::attribute_of(settled, name)
+                                .unwrap_or(Tag::Top),
                         };
                         changed |= widen(&mut values, *dst, tag)
                     }

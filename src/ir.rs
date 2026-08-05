@@ -23,6 +23,7 @@
 //! crate split buys nothing until there is a second consumer.
 
 pub mod degen;
+pub mod builtins;
 pub mod lower;
 pub mod names;
 pub mod print;

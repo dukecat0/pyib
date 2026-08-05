@@ -2282,6 +2282,34 @@ is partial, and widening it is now purely a lowerer problem.
 *Since then: 357 units lower and 73 of 88 programs are emitted entirely from the
 IR — exceptions, inlined comprehensions, generators and `with` included.*
 
+**One table, three readers.** Adding a builtin type meant editing it into every
+place that asks a question about one — `Path` measured 38 sites across 12 files
+— and three of those sites ask the *same* question in different words: which
+code handles `(receiver tag, member name)`. The emitter's routing, `can_emit`'s
+guard, and the lattice's result tags each carried their own copy, and every time
+they disagreed the compiler broke in one of two ways: a chained call falling
+back over a receiver the first call had proved, or a guard relaxed further than
+the emitter reached, which is how a proven path reached `emit_method_call` and
+failed *during emission* with "no class defines a method named 'mkdir'".
+
+`src/ir/builtins.rs` is that answer written once. It sits in the IR for the
+reason everything there does: what members a type has is a fact about the
+language, it depends on nothing but `std`, and the emitter is a consumer of
+facts rather than their owner. What it deliberately does not hold is how to emit
+any of it — the table says a `Path` has `mkdir` and that `open` evaluates to a
+`File`; `emit_path_method` says what `mkdir` does. Names and types are the
+language's; code generation is the back end's.
+
+The split that matters is in `builtin_method_kind`: *which type has the method*
+is the table's answer, *which emitter handles it* is codegen's. That is what
+keeps the table free of `inkwell` and keeps codegen from carrying a second copy
+of every method name — the copy that drifted. Two attribute guards collapsed
+into one rule with it, and the one piece of knowledge that could not move is
+named as such: only the compile knows which builtins a program can actually
+produce, so `ambiguous_builtin_member` asks the table which types claim a name
+and the compile which of those are present. Refactor only — same 73 of 88
+programs, same five refusals, one new test pinning the table.
+
 **`add_argument` is the one that did not fall to the same pattern, and the
 reason is worth knowing.** Paths and files needed a tag and an extraction; an
 argparser needs a *compile-time id*. Its payload indexes a registry of argument

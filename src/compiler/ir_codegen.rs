@@ -107,23 +107,42 @@ fn placeholder_instruction(name: &str, offset: usize) -> PyInstruction {
 /// lattice can actually produce are here: a Path, a file and an argparser all
 /// arrive as `Top`, so they fall through to the user-method rules exactly as
 /// they do in the emitter when the tag is unknown.
+/// Whether some builtin type *this program uses* has a member of this name.
+///
+/// The table knows which types claim a name; only the compile knows which of
+/// those types the program can actually produce. Without the second half, a
+/// class attribute called `name` would be refused in a program that never
+/// touches `pathlib`.
+fn ambiguous_builtin_member(state: &CompilerState<'_>, name: &str) -> Option<ir::tags::Tag> {
+    use ir::tags::Tag;
+    [
+        (Tag::Path, state.uses_paths),
+        (Tag::File, state.uses_paths),
+        (Tag::Exception, state.uses_exceptions),
+    ]
+    .into_iter()
+    .find(|(tag, present)| {
+        *present && ir::builtins::attribute_of(*tag, name).is_some()
+    })
+    .map(|(tag, _)| tag)
+}
+
 fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<BuiltinMethod> {
     use ir::tags::Tag;
+    // Which *type* has the method is the table's answer; which emitter handles
+    // it is this function's. Splitting it that way is what keeps the table free
+    // of codegen and keeps this from carrying a second copy of every method
+    // name -- the copy that drifted and cost `mkdir` an emission failure.
+    if !ir::builtins::has_method(tag, name) {
+        return None;
+    }
     match tag {
-        Tag::Str if is_string_method(name) || is_shared_string_method(name) => {
-            Some(BuiltinMethod::Str)
-        }
-        Tag::List | Tag::Tuple if is_list_method(name) => Some(BuiltinMethod::List),
-        Tag::Dict if is_dict_method(name) => Some(BuiltinMethod::Dict),
-        // A path's methods now have a helper to reach, so the lattice proving
-        // the receiver is enough to route them.
-        Tag::Path if is_path_method(name) => Some(BuiltinMethod::Path),
-        // A file is its contents: `.read()` is a retag and `.close()` has
-        // nothing to release.
-        Tag::File if matches!(name, "read" | "close") => Some(BuiltinMethod::File),
-        Tag::Argparser if matches!(name, "add_argument" | "parse_args") => {
-            Some(BuiltinMethod::Argparser)
-        }
+        Tag::Str => Some(BuiltinMethod::Str),
+        Tag::List | Tag::Tuple => Some(BuiltinMethod::List),
+        Tag::Dict => Some(BuiltinMethod::Dict),
+        Tag::Path => Some(BuiltinMethod::Path),
+        Tag::File => Some(BuiltinMethod::File),
+        Tag::Argparser => Some(BuiltinMethod::Argparser),
         _ => None,
     }
 }
@@ -495,85 +514,49 @@ fn can_emit(
                 // lattice can rule one out, and a receiver known to be a string
                 // or a list must not get that far.
                 ir::Inst::GetAttr { obj, name, .. } | ir::Inst::SetAttr { obj, name, .. } => {
-                    // The two an exception carries, which live in the exception
-                    // tables rather than in an attribute dict.
-                    let exception_attr = matches!(name.as_str(), "args" | "__cause__");
-                    if tags.tag(*obj) == ir::tags::Tag::Exception {
-                        if exception_attr && matches!(inst, ir::Inst::GetAttr { .. }) {
+                    let receiver = tags.tag(*obj);
+                    let is_read = matches!(inst, ir::Inst::GetAttr { .. });
+                    // A builtin's attributes live in that builtin's own tables
+                    // -- an exception's in the exception tables, a path's in its
+                    // string id -- nowhere near an attribute dict. Read through
+                    // the emitter that owns them; never written, which is what
+                    // the emitter refuses too.
+                    if ir::builtins::attribute_of(receiver, name).is_some() {
+                        if is_read {
                             continue;
                         }
-                        return Err(format!("'{name}' on an exception"));
+                        return Err(format!("'{name}' on a {receiver:?} cannot be assigned"));
                     }
-                    // An unsettled receiver *could* be an exception, and the two
-                    // paths are not interchangeable: one reads a table, the
-                    // other an attribute slot. The emitter has a flow-sensitive
-                    // tag here where the lattice has a whole-program join -- at
-                    // module level `except E as e` also stores `None` to `e` in
-                    // its cleanup, so the join is `Top` where the emitter knows
-                    // `Exception`. Refusing keeps that unit on the emitter path
-                    // rather than trapping in the attribute dict.
-                    if exception_attr && state.uses_exceptions {
-                        return Err(format!("'{name}' on a receiver that may be an exception"));
+                    // A settled builtin receiver that has no such member at all.
+                    if ir::builtins::type_of(receiver).is_some() {
+                        return Err(format!("'{name}' on a {receiver:?}"));
                     }
-                    // A proven path reads its attributes through the path
-                    // emitter, so it never reaches the instance rules below --
-                    // it has to be let through *before* them, because a Path is
-                    // deliberately not an object.
-                    if state.uses_paths
-                        && is_path_attribute(name)
-                        && tags.tag(*obj) == ir::tags::Tag::Path
-                        && matches!(inst, ir::Inst::GetAttr { .. })
-                    {
-                        continue;
+                    // Unsettled, and some builtin in this program claims the
+                    // name: the two paths are not interchangeable, so guessing
+                    // either way is a wrong answer rather than a slow one. This
+                    // is where the lattice's whole-program join is weaker than
+                    // the emitter's flow-sensitive tag -- at module level
+                    // `except E as e` also stores `None` to `e` in its cleanup,
+                    // so the join is `Top` where the emitter knows `Exception`.
+                    if let Some(claimed) = ambiguous_builtin_member(state, name) {
+                        return Err(format!("'{name}' on a receiver that may be a {claimed:?}"));
                     }
                     if !state.uses_objects() {
                         return Err(format!("'{name}' on a program with no classes"));
                     }
-                    if !tags.tag(*obj).could_be_object() {
-                        return Err(format!(
-                            "'{name}' on a receiver inferred as {:?}",
-                            tags.tag(*obj)
-                        ));
+                    if !receiver.could_be_object() {
+                        return Err(format!("'{name}' on a receiver inferred as {receiver:?}"));
                     }
-                    // The three guards `emit_load_attr` applies before it
-                    // reaches the instance path. Codegen calls that path
-                    // directly, so skipping them is not a missing optimisation
-                    // but a wrong answer -- a `@property` read looks exactly
-                    // like a data load and *runs a body*, and going to the
-                    // attribute dict instead finds no slot and traps. That is
-                    // what `stdlib_stubs.py` caught.
                     // A `@property` read looks exactly like a data load and
-                    // *runs a body*, so it is emitted as the call it is (see the
-                    // `GetAttr` arm) rather than sent to the attribute dict,
-                    // where it would find no slot and trap. Only a *read*: the
-                    // emitter refuses assigning to one, and so does the
-                    // `SetAttr` arm below.
-                    if state.is_property_name(name) && matches!(inst, ir::Inst::SetAttr { .. }) {
+                    // *runs a body*, so it is emitted as the call it is rather
+                    // than sent to the attribute dict, where it would find no
+                    // slot and trap. Only a *read*: the emitter refuses
+                    // assigning to one, and so does this.
+                    if state.is_property_name(name) && !is_read {
                         return Err(format!("'{name}' is a @property, which cannot be assigned"));
                     }
                     if let Some(class_name) = state.unsupported_member(name) {
                         return Err(format!("'{class_name}.{name}' is not a plain attribute"));
-                    }
-                    // A Path's attributes live nowhere near an attribute
-                    // dict. With `Tag::Path` in the lattice this is a question
-                    // about the *receiver* rather than about the name: a proven
-                    // path takes the path emitter, a receiver that could still
-                    // be one is refused, and a class attribute that merely
-                    // shares a name with `parent` now emits.
-                    if state.uses_paths && is_path_attribute(name) {
-                        // A proven path goes to the path emitter, which
-                        // `emit_load_attr` reaches on exactly this tag.
-                        if tags.tag(*obj) == ir::tags::Tag::Path
-                            && matches!(inst, ir::Inst::GetAttr { .. })
-                        {
-                            continue;
-                        }
-                        // Only an unsettled receiver is ambiguous now. A class
-                        // attribute that merely shares a name with `parent` is
-                        // an instance attribute like any other.
-                        if !matches!(tags.tag(*obj), ir::tags::Tag::Object) {
-                            return Err(format!("'{name}' on a receiver that may be a Path"));
-                        }
                     }
                 }
                 // The registry's own refusals -- an unavailable member, a wrong

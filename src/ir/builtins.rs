@@ -1,0 +1,190 @@
+//! What each builtin type's methods and attributes are, in one table.
+//!
+//! Adding a builtin type used to mean editing it into every place that asks a
+//! question about one, and `Path` is the measurement: 38 sites across 12 files.
+//! Three of those sites ask the *same* question in different words -- which code
+//! handles `(receiver tag, member name)` -- and when they disagreed the compiler
+//! broke in the two ways this file exists to prevent:
+//!
+//! * the lattice and the emitter disagreeing about a result type, so a chained
+//!   call falls back over a receiver the first call had already proved;
+//! * `can_emit` and the emitter disagreeing about coverage. Relaxed too far, a
+//!   proven path reached `emit_method_call` and failed with "no class defines a
+//!   method named 'mkdir'" -- during emission, where refusing is no longer an
+//!   option. Left too strict, whole units keep the emitter path for a method the
+//!   emitter handles perfectly well.
+//!
+//! So the answer lives once, here, and the three consumers read it. It sits in
+//! `src/ir/` rather than beside the emitters for the reason everything here
+//! does: this is a fact about the language, it depends on nothing but `std`, and
+//! the emitter is a consumer of facts rather than their owner.
+//!
+//! What is deliberately *not* here: how to emit any of it. The table says a
+//! `Path` has `mkdir` and that it evaluates to `Top`; `emit_path_method` says
+//! what `mkdir` does. Names and types are the language's; code generation is the
+//! back end's.
+
+use super::tags::Tag;
+
+/// One method of a builtin type.
+pub struct Method {
+    pub name: &'static str,
+    /// What a call to it evaluates to. `Top` where the answer depends on the
+    /// receiver's contents -- `list.pop` returns an element, and nothing tracks
+    /// what a list holds.
+    pub returns: Tag,
+}
+
+/// One builtin type's members.
+pub struct BuiltinType {
+    pub tag: Tag,
+    pub methods: &'static [Method],
+    /// Attributes read rather than called, with what they evaluate to.
+    pub attributes: &'static [(&'static str, Tag)],
+}
+
+const fn method(name: &'static str, returns: Tag) -> Method {
+    Method { name, returns }
+}
+
+/// `str`. `count` and `index` are shared with `list`: a receiver whose tag is
+/// settled reaches the string versions, and one that is not stays on the list
+/// path, which is where an unknown receiver has always gone.
+static STR: BuiltinType = BuiltinType {
+    tag: Tag::Str,
+    methods: &[
+        method("startswith", Tag::Bool),
+        method("endswith", Tag::Bool),
+        method("lower", Tag::Str),
+        method("upper", Tag::Str),
+        method("strip", Tag::Str),
+        method("lstrip", Tag::Str),
+        method("rstrip", Tag::Str),
+        method("split", Tag::List),
+        method("join", Tag::Str),
+        method("replace", Tag::Str),
+        method("count", Tag::Number),
+        method("index", Tag::Number),
+    ],
+    attributes: &[],
+};
+
+/// `list`, and `tuple`, which shares its two counting methods. A method that
+/// mutates in place or returns an element answers `Top`: nothing tracks what a
+/// container holds.
+static LIST: BuiltinType = BuiltinType {
+    tag: Tag::List,
+    methods: &[
+        method("append", Tag::Top),
+        method("pop", Tag::Top),
+        method("count", Tag::Number),
+        method("index", Tag::Number),
+        method("sort", Tag::Top),
+        method("reverse", Tag::Top),
+        method("insert", Tag::Top),
+        method("remove", Tag::Top),
+        method("clear", Tag::Top),
+        method("extend", Tag::Top),
+    ],
+    attributes: &[],
+};
+
+static DICT: BuiltinType = BuiltinType {
+    tag: Tag::Dict,
+    methods: &[
+        // `.get` returns a *value*, which is not tracked; the views are lists,
+        // built fresh by `emit_dict_keys_or_values` and `emit_dict_items`.
+        method("get", Tag::Top),
+        method("keys", Tag::List),
+        method("values", Tag::List),
+        method("items", Tag::List),
+    ],
+    attributes: &[],
+};
+
+/// `pathlib.Path`. `open` reads the file in full, so what comes back is a
+/// snapshot rather than a handle -- and it is the only thing `with` accepts.
+static PATH: BuiltinType = BuiltinType {
+    tag: Tag::Path,
+    methods: &[
+        method("mkdir", Tag::Top),
+        method("exists", Tag::Bool),
+        method("open", Tag::File),
+    ],
+    // `parent` chains: `p.parent.parent` stays a path all the way down, which is
+    // what keeps the second read off the instance-attribute path.
+    attributes: &[("parent", Tag::Path), ("name", Tag::Str)],
+};
+
+/// An open file, which for pyib is its contents: `.read()` is a retag and
+/// `.close()` has nothing to release.
+static FILE: BuiltinType = BuiltinType {
+    tag: Tag::File,
+    methods: &[method("read", Tag::Str), method("close", Tag::None)],
+    attributes: &[],
+};
+
+/// `argparse.ArgumentParser`. Both methods are emitted from a compile-time
+/// registry indexed by the parser's id rather than called, which is why the tag
+/// alone is not enough to route them -- see `can_emit`.
+static ARGPARSER: BuiltinType = BuiltinType {
+    tag: Tag::Argparser,
+    methods: &[
+        method("add_argument", Tag::None),
+        method("parse_args", Tag::Top),
+    ],
+    attributes: &[],
+};
+
+/// An exception instance. Two attributes, both fixed: the args tuple is built
+/// when the instance is, and `__cause__` is an instance or `None`.
+static EXCEPTION: BuiltinType = BuiltinType {
+    tag: Tag::Exception,
+    methods: &[],
+    attributes: &[("args", Tag::Tuple), ("__cause__", Tag::Top)],
+};
+
+static TYPES: &[&BuiltinType] = &[&STR, &LIST, &DICT, &PATH, &FILE, &ARGPARSER, &EXCEPTION];
+
+/// The table for a settled receiver tag, if it names a builtin type.
+///
+/// `Tuple` reads `list`'s: the two share storage and every method a tuple
+/// supports is one of the counting pair.
+pub fn type_of(tag: Tag) -> Option<&'static BuiltinType> {
+    let tag = match tag {
+        Tag::Tuple => Tag::List,
+        other => other,
+    };
+    TYPES.iter().copied().find(|builtin| builtin.tag == tag)
+}
+
+/// The method `receiver.name(...)` resolves to, where the receiver is settled.
+pub fn method_of(receiver: Tag, name: &str) -> Option<&'static Method> {
+    type_of(receiver)?.methods.iter().find(|method| method.name == name)
+}
+
+/// What `receiver.name` evaluates to, for an attribute rather than a method.
+pub fn attribute_of(receiver: Tag, name: &str) -> Option<Tag> {
+    type_of(receiver)?
+        .attributes
+        .iter()
+        .find(|(attribute, _)| *attribute == name)
+        .map(|(_, tag)| *tag)
+}
+
+/// Whether any builtin type has a member of this name.
+///
+/// The question a guard asks about an *unsettled* receiver: a name that some
+/// builtin claims cannot be sent to the instance-attribute path on a receiver
+/// the lattice could not settle, because the two are not interchangeable.
+pub fn any_type_has_member(name: &str) -> bool {
+    TYPES.iter().any(|builtin| {
+        builtin.methods.iter().any(|method| method.name == name)
+            || builtin.attributes.iter().any(|(attribute, _)| *attribute == name)
+    })
+}
+
+/// Method names of one builtin type, for the emitter's own predicates.
+pub fn has_method(tag: Tag, name: &str) -> bool {
+    method_of(tag, name).is_some()
+}

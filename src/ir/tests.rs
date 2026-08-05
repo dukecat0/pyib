@@ -1369,6 +1369,34 @@ fn a_parameter_takes_the_tag_its_callers_agree_on() {
 }
 
 #[test]
+fn one_table_answers_what_a_builtin_has() {
+    use super::builtins;
+
+    // The result tags the lattice used to carry itself.
+    assert_eq!(builtins::method_of(Tag::Str, "upper").map(|m| m.returns), Some(Tag::Str));
+    assert_eq!(builtins::method_of(Tag::Str, "split").map(|m| m.returns), Some(Tag::List));
+    assert_eq!(builtins::method_of(Tag::Dict, "keys").map(|m| m.returns), Some(Tag::List));
+    assert_eq!(builtins::method_of(Tag::Path, "open").map(|m| m.returns), Some(Tag::File));
+    assert_eq!(builtins::method_of(Tag::File, "read").map(|m| m.returns), Some(Tag::Str));
+    assert!(builtins::method_of(Tag::Str, "mkdir").is_none());
+
+    // A tuple shares list's storage and its two counting methods.
+    assert_eq!(builtins::method_of(Tag::Tuple, "count").map(|m| m.returns), Some(Tag::Number));
+    assert!(builtins::method_of(Tag::Tuple, "append").is_some());
+
+    // Attributes, including the chaining one.
+    assert_eq!(builtins::attribute_of(Tag::Path, "parent"), Some(Tag::Path));
+    assert_eq!(builtins::attribute_of(Tag::Path, "name"), Some(Tag::Str));
+    assert_eq!(builtins::attribute_of(Tag::Exception, "args"), Some(Tag::Tuple));
+    assert_eq!(builtins::attribute_of(Tag::Object, "args"), None);
+
+    // What a guard asks about an unsettled receiver.
+    assert!(builtins::any_type_has_member("parent"));
+    assert!(builtins::any_type_has_member("read"));
+    assert!(!builtins::any_type_has_member("no_builtin_has_this"));
+}
+
+#[test]
 fn a_call_takes_the_tag_its_callee_returns() {
     // The fourth whole-program fact. Without it every `CallStatic` is `Top`, so
     // `child_of(root, "a").exists()` cannot reach the path emitter however well
