@@ -2594,6 +2594,33 @@ of it is subtle; all of it is wide, which is what the staging is for.
    returns a plain `i64` rather than a struct, and the 99 conversions collapse
    into shifts and masks in one place. Differential suite as the check, both
    sides of the IR flag.
+
+   **Tried as a half — the return ABI alone — and backed out, because half of
+   this change measures worse than none of it.** `boxed`, `from_boxed` and the
+   layout constants stay in the seam, without a caller, because they are right
+   and the next attempt needs them. Three things were learned by building it:
+
+   * **A real NaN collides.** `0xFFF8_0000_0000_0000` is not a pattern nothing
+     produces: it is exactly x86's "QNaN floating-point indefinite", what
+     `inf - inf` returns, and `inf` is reachable by overflow. Boxing a number
+     therefore compares against the signature and moves a colliding NaN to
+     `0x7FF8_0000_0000_0000`, which is quiet, prints as `nan`, and cannot be
+     read back as a tagged value. Any version of this change that skips that
+     compare is quietly wrong on a program that overflows.
+   * **The static return tag cannot decode a boxed value.** `fib` returns a
+     number on every path and `function_return_tags` says so, so unboxing with
+     it folds to a bitcast and the benchmark goes 0.43s → 0.36s. It is also
+     **unsound**: that inference is optimistic, which is why the call site had
+     already demoted it to a `known_tag` hint, and using it to decode failed
+     eight programs in the emitter suite and three on the IR path. The runtime
+     tag in the bits is the only truth.
+   * **So the ABI half is a permanent ~18% on `fib`** (0.33s → 0.39s), because
+     every call boxes on return and unboxes at the caller while the operand
+     stack and locals still want the pair. That round trip is what the rest of
+     the flip removes, and `fib` barely touches the stack, so *this* benchmark
+     only stops paying when step 3 hands it something the old representation
+     could not do. Landing the pieces separately buys a regression and no win,
+     which is the argument for landing the flip whole.
 3. **Split `Int` from `Float`.** The correctness payoff and the reason the rest
    is worth doing: `emit_integer_range_check`'s compare-and-branch becomes
    `llvm.sadd.with.overflow`, exact rather than conservative, and the 35% that

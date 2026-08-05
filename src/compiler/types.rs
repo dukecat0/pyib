@@ -55,6 +55,21 @@ pub(crate) const TAG_ARGPARSER: u64 = 16;
 /// failed dict probe. It never reaches the printer or `pyib_deep_equal`, because
 /// the read traps first.
 pub(crate) const TAG_UNSET: u64 = 17;
+
+/// The NaN-box layout (DESIGN.md, *Values*).
+///
+/// `0xFFF8...` is a quiet NaN with the sign bit set, which no arithmetic pyib
+/// performs produces on its own -- `canonical_number_bits` moves the one case
+/// that could out of the way. It claims the top 13 bits, leaving 5 of tag and
+/// 46 of payload: 32 tags against the 18 that exist, and 46 bits against the 32
+/// an id ever needs.
+pub(crate) const NAN_BOX_SIGNATURE: u64 = 0xFFF8_0000_0000_0000;
+pub(crate) const NAN_BOX_TAG_SHIFT: u64 = 46;
+pub(crate) const NAN_BOX_TAG_MASK: u64 = 0x1F;
+pub(crate) const NAN_BOX_PAYLOAD_MASK: u64 = (1 << NAN_BOX_TAG_SHIFT) - 1;
+/// Where a colliding NaN goes: quiet, sign bit clear, so it cannot be mistaken
+/// for a tagged value and still prints as `nan`.
+pub(crate) const CANONICAL_NAN: u64 = 0x7FF8_0000_0000_0000;
 /// A compile-time description of one argument registered via
 /// `parser.add_argument(...)`. The name is interned; the flag byte is `b'f'`
 /// for flags (names starting with `-`) and `b'p'` for positional arguments.
@@ -576,6 +591,9 @@ pub(crate) struct RuntimeValue<'ctx> {
 }
 
 impl<'ctx> RuntimeValue<'ctx> {
+    // `boxed`/`from_boxed` have no caller yet: the flip they are for has to
+    // land whole (see DESIGN.md, *Stage 4*, step 2), and half of it measured
+    // worse than none of it.
     pub(crate) fn new(value: FloatValue<'ctx>, tag: IntValue<'ctx>) -> Self {
         Self { value, tag }
     }
@@ -588,6 +606,241 @@ impl<'ctx> RuntimeValue<'ctx> {
     pub(crate) fn tag(&self) -> IntValue<'ctx> {
         self.tag
     }
+
+    /// The NaN-boxed form: one `i64` carrying both halves.
+    ///
+    /// ```text
+    /// double:  any bit pattern that is not the signature below
+    /// tagged:  0xFFF8_0000_0000_0000 | (tag << 46) | payload46
+    /// ```
+    ///
+    /// A number *is* its double, bit for bit, which is what keeps float
+    /// arithmetic free. Everything else is an id, and every id pyib mints is an
+    /// `i32`, so 46 bits is room to spare.
+    ///
+    /// Where the tag is a constant -- which is most places, because
+    /// `tag_const` is how a tag is usually written -- this folds to no
+    /// instructions at all in the number case and to a single `or` otherwise.
+    #[allow(dead_code)]
+    pub(crate) fn boxed(&self, state: &CompilerState<'ctx>) -> Result<IntValue<'ctx>, String> {
+        let i64_type = state.context.i64_type();
+        if let Some(tag) = self.tag.get_zero_extended_constant() {
+            if tag == TAG_NUMBER {
+                return canonical_number_bits(state, self.value);
+            }
+            let id = state
+                .builder
+                .build_float_to_unsigned_int(self.value, i64_type, "box_id")
+                .map_err(builder_error)?;
+            let header = i64_type.const_int(NAN_BOX_SIGNATURE | (tag << NAN_BOX_TAG_SHIFT), false);
+            return state.builder.build_or(header, id, "box_tagged").map_err(builder_error);
+        }
+
+        // An unsettled tag: both arms, then a select. Branchless on purpose --
+        // this sits on every push of a value whose tag only the runtime knows,
+        // and a branch there would be a pipeline bubble per stack slot.
+        let number = canonical_number_bits(state, self.value)?;
+        let id = state
+            .builder
+            .build_float_to_unsigned_int(self.value, i64_type, "box_id")
+            .map_err(builder_error)?;
+        let tag_bits = state
+            .builder
+            .build_int_z_extend(self.tag, i64_type, "box_tag")
+            .map_err(builder_error)?;
+        let shifted = state
+            .builder
+            .build_left_shift(
+                tag_bits,
+                i64_type.const_int(NAN_BOX_TAG_SHIFT, false),
+                "box_tag_shifted",
+            )
+            .map_err(builder_error)?;
+        let header = state
+            .builder
+            .build_or(
+                i64_type.const_int(NAN_BOX_SIGNATURE, false),
+                shifted,
+                "box_header",
+            )
+            .map_err(builder_error)?;
+        let tagged = state.builder.build_or(header, id, "box_tagged").map_err(builder_error)?;
+        let is_number = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                self.tag,
+                state.i32_type.const_int(TAG_NUMBER, false),
+                "box_is_number",
+            )
+            .map_err(builder_error)?;
+        Ok(state
+            .builder
+            .build_select(is_number, number, tagged, "box_select")
+            .map_err(builder_error)?
+            .into_int_value())
+    }
+
+    /// The inverse where the tag is already proved: no select, no compare.
+    ///
+    /// Worth having rather than leaving to LLVM, because LLVM cannot know it.
+    /// `fib` returns a number on every path and `function_return_tags` says so,
+    /// but the callee's boxed `i64` is opaque at the call site, so the general
+    /// unbox keeps a compare and two selects in the hot loop -- measured, that
+    /// is the whole of the 15% a boxed ABI costs a recursive call. With the tag
+    /// supplied this is a bitcast, which is free.
+    #[allow(dead_code)]
+    pub(crate) fn from_boxed_tagged(
+        state: &CompilerState<'ctx>,
+        bits: IntValue<'ctx>,
+        tag: u64,
+    ) -> Result<Self, String> {
+        let value = if tag == TAG_NUMBER {
+            state
+                .builder
+                .build_bit_cast(bits, state.f64_type, "unbox_known_double")
+                .map_err(builder_error)?
+                .into_float_value()
+        } else {
+            let i64_type = state.context.i64_type();
+            let id_bits = state
+                .builder
+                .build_and(
+                    bits,
+                    i64_type.const_int(NAN_BOX_PAYLOAD_MASK, false),
+                    "unbox_known_id_bits",
+                )
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_unsigned_int_to_float(id_bits, state.f64_type, "unbox_known_id")
+                .map_err(builder_error)?
+        };
+        Ok(Self::new(value, state.i32_type.const_int(tag, false)))
+    }
+
+    /// The inverse: recover the pair from the boxed form.
+    ///
+    /// Branchless for the same reason `boxed` is. Whether the bits are a number
+    /// is one masked compare, and both halves are computed either way -- a
+    /// `uitofp` and a bitcast are each a single instruction, and neither can
+    /// fault on the other's bit pattern.
+    #[allow(dead_code)]
+    pub(crate) fn from_boxed(
+        state: &CompilerState<'ctx>,
+        bits: IntValue<'ctx>,
+    ) -> Result<Self, String> {
+        let i64_type = state.context.i64_type();
+        let masked = state
+            .builder
+            .build_and(
+                bits,
+                i64_type.const_int(NAN_BOX_SIGNATURE, false),
+                "unbox_masked",
+            )
+            .map_err(builder_error)?;
+        let is_tagged = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                masked,
+                i64_type.const_int(NAN_BOX_SIGNATURE, false),
+                "unbox_is_tagged",
+            )
+            .map_err(builder_error)?;
+
+        let as_double = state
+            .builder
+            .build_bit_cast(bits, state.f64_type, "unbox_double")
+            .map_err(builder_error)?
+            .into_float_value();
+        let id_bits = state
+            .builder
+            .build_and(bits, i64_type.const_int(NAN_BOX_PAYLOAD_MASK, false), "unbox_id_bits")
+            .map_err(builder_error)?;
+        let as_id = state
+            .builder
+            .build_unsigned_int_to_float(id_bits, state.f64_type, "unbox_id")
+            .map_err(builder_error)?;
+        let value = state
+            .builder
+            .build_select(is_tagged, as_id, as_double, "unbox_value")
+            .map_err(builder_error)?
+            .into_float_value();
+
+        let tag_bits = state
+            .builder
+            .build_right_shift(
+                bits,
+                i64_type.const_int(NAN_BOX_TAG_SHIFT, false),
+                false,
+                "unbox_tag_shifted",
+            )
+            .map_err(builder_error)?;
+        let tag_masked = state
+            .builder
+            .build_and(tag_bits, i64_type.const_int(NAN_BOX_TAG_MASK, false), "unbox_tag_bits")
+            .map_err(builder_error)?;
+        let tag_narrow = state
+            .builder
+            .build_int_truncate(tag_masked, state.i32_type, "unbox_tag")
+            .map_err(builder_error)?;
+        let tag = state
+            .builder
+            .build_select(
+                is_tagged,
+                tag_narrow,
+                state.i32_type.const_int(TAG_NUMBER, false),
+                "unbox_tag_select",
+            )
+            .map_err(builder_error)?
+            .into_int_value();
+        Ok(Self::new(value, tag))
+    }
+}
+
+/// A double's bits, with a NaN that would collide with the box signature moved
+/// out of the way.
+///
+/// pyib can reach a NaN -- `1e308 * 10` is `inf` and `inf - inf` is `nan` -- and
+/// a quiet NaN with the sign bit set has exactly the signature a tagged value
+/// uses. Left alone it would come back out of the box as a string id or worse,
+/// which is the quiet wrong answer this project refuses. One compare and a
+/// select per boxed number buys the whole representation its soundness.
+#[allow(dead_code)]
+fn canonical_number_bits<'ctx>(
+    state: &CompilerState<'ctx>,
+    value: FloatValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let i64_type = state.context.i64_type();
+    let bits = state
+        .builder
+        .build_bit_cast(value, i64_type, "box_number_bits")
+        .map_err(builder_error)?
+        .into_int_value();
+    let masked = state
+        .builder
+        .build_and(bits, i64_type.const_int(NAN_BOX_SIGNATURE, false), "box_nan_masked")
+        .map_err(builder_error)?;
+    let collides = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            masked,
+            i64_type.const_int(NAN_BOX_SIGNATURE, false),
+            "box_nan_collides",
+        )
+        .map_err(builder_error)?;
+    Ok(state
+        .builder
+        .build_select(
+            collides,
+            i64_type.const_int(CANONICAL_NAN, false),
+            bits,
+            "box_number",
+        )
+        .map_err(builder_error)?
+        .into_int_value())
 }
 
 #[derive(Copy, Clone)]
