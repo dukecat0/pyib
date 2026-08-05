@@ -43,6 +43,14 @@ pub struct Symbols {
     module_globals: HashSet<String>,
     /// Qualified names of every generator function.
     generators: HashSet<String>,
+    /// Bare method names whose *every* implementation is a generator.
+    ///
+    /// A method call cannot be resolved to one unit -- that is what dispatch is
+    /// -- so "does this build a generator" is only answerable for the name as a
+    /// whole. It matters because the answer decides which loop shape drives the
+    /// result, and dispatch otherwise merges its branches into an untagged
+    /// value: the emitter puts the tag back for exactly this reason.
+    generator_methods: HashSet<String>,
     /// Qualified names of every unit that gets an emitted function -- which is
     /// every unit except a class body, plus the synthesised main body.
     emitted_units: HashSet<String>,
@@ -78,6 +86,7 @@ impl Symbols {
             module_globals,
             generators,
             emitted_units,
+            generator_methods: HashSet::new(),
             module_refs: HashMap::new(),
             known_modules: HashSet::new(),
             builtin_members: HashMap::new(),
@@ -152,6 +161,21 @@ impl Symbols {
     /// site rather than called.
     pub fn is_generator(&self, qualname: &str) -> bool {
         self.generators.contains(qualname)
+    }
+
+    /// Method names every class implements with a generator.
+    pub fn with_generator_methods(mut self, names: HashSet<String>) -> Self {
+        self.generator_methods = names;
+        self
+    }
+
+    /// Whether `obj.name(...)` builds a generator whichever class `obj` is.
+    ///
+    /// Deliberately all-or-nothing: one non-generator implementation and the
+    /// result is a value whose kind the receiver decides, which no compile-time
+    /// tag can stand for.
+    pub fn is_generator_method(&self, name: &str) -> bool {
+        self.generator_methods.contains(name)
     }
 
     /// The key a bare name refers to inside `module`.

@@ -320,20 +320,6 @@ fn can_emit(
                         return Err(format!("'{name}' is not an exception class here"));
                     }
                 }
-                // A counted loop over a range, sequence, dict or string -- or a
-                // generator, which is none of those.
-                //
-                // Driving a generator is not a counted loop: there is no length
-                // to reach, only "step it again". `Terminator::ForIter` is the
-                // counted shape and nothing else, so a generator is refused
-                // here -- and so is an iterable the lattice cannot settle, in a
-                // program where one *could* arrive.
-                //
-                // Narrower than "this program defines generators", which is
-                // what it used to say: a loop over a provable list or range in
-                // a program that happens to define a generator elsewhere is a
-                // counted loop like any other, and now emits like one.
-                //
                 // A range must have been built in *this* block, so codegen still
                 // holds its bounds. One that crossed an edge arrives carrying
                 // only its stop value -- the emitter's representation -- and the
@@ -341,13 +327,6 @@ fn can_emit(
                 // `range(2, 10, 3)` would iterate the wrong numbers rather than
                 // fail. Refusing keeps that unreachable.
                 ir::Inst::GetIter { iterable, .. } => {
-                    let tag = tags.tag(*iterable);
-                    if tag == ir::tags::Tag::Generator {
-                        return Err("a loop that drives a generator".to_owned());
-                    }
-                    if !state.generators.is_empty() && tag == ir::tags::Tag::Top {
-                        return Err("an iterable that may be a generator".to_owned());
-                    }
                     if tags.tag(*iterable) == ir::tags::Tag::Range
                         && !block.insts.iter().any(|earlier| {
                             matches!(earlier, ir::Inst::MakeRange { dst, .. } if dst == iterable)
@@ -1310,6 +1289,53 @@ fn emit_inst<'ctx>(
         }
         ir::Inst::GetIter { dst, iterable } => {
             let value = lookup(values, *iterable, &func.name)?;
+            // A generator is already its own iterator: there is no length to
+            // count to and no position to keep, only "step it again", which is
+            // what `StepGen` does with the value this passes through. The
+            // counted setup below would read its id as a list id.
+            if tags.tag(*iterable) == ir::tags::Tag::Generator {
+                values.insert(*dst, value);
+                return Ok(());
+            }
+            // An iterable the lattice could not settle, in a program where a
+            // generator could arrive: the counted loop would read the generator
+            // id as a list id and quietly iterate nothing, so the tag is checked
+            // at runtime and the program stops instead. `emit_get_iter` emits
+            // exactly this guard, and only for this one tag -- every other
+            // unknown iterable still reaches the ordinary dispatch.
+            if !state.generators.is_empty() && known_tag_of(tags.tag(*iterable)).is_none() {
+                let function = state
+                    .builder
+                    .get_insert_block()
+                    .and_then(|block| block.get_parent())
+                    .ok_or_else(|| format!("{}: no function while starting a loop", func.name))?;
+                let is_generator = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        value.tag,
+                        tag_const(state, TAG_GENERATOR),
+                        "ir_iter_is_generator",
+                    )
+                    .map_err(builder_error)?;
+                let trap_bb = state
+                    .context
+                    .append_basic_block(function, "ir_iter_gen_untyped");
+                let ok_bb = state
+                    .context
+                    .append_basic_block(function, "ir_iter_not_generator");
+                state
+                    .builder
+                    .build_conditional_branch(is_generator, trap_bb, ok_bb)
+                    .map_err(builder_error)?;
+                state.builder.position_at_end(trap_bb);
+                emit_trap(
+                    state,
+                    "pyib: this generator reached a loop without a compile-time tag; \
+                     iterate the call directly or hold it in a local",
+                )?;
+                state.builder.position_at_end(ok_bb);
+            }
             // A loop in a generator keeps its place in the frame. An alloca is
             // fresh on every resume, so a loop spanning a `yield` would start
             // over -- `degen` reserved three locals for exactly this, and a
@@ -1361,7 +1387,10 @@ fn emit_inst<'ctx>(
             // emitter leaves on the stack and what `emit_iter_item` indexes.
             values.insert(*dst, value);
         }
-        ir::Inst::CallMethod { dst, obj, name, args, kwnames } => {
+        // `generator` is the lattice's business rather than this one's: the
+        // emitters below already build a generator when the callee is one, and
+        // the tag comes back on the value.
+        ir::Inst::CallMethod { dst, obj, name, args, kwnames, .. } => {
             let receiver = lookup(values, *obj, &func.name)?;
             let bound: Vec<StackValueInfo<'ctx>> = args
                 .iter()
@@ -1881,6 +1910,49 @@ fn emit_terminator<'ctx>(
             let mut args = body_args.clone();
             args.push(*element);
             wire_edge(state, func_ir, phis, *body, &args, &with_element, iters, func_name)?;
+            state
+                .builder
+                .build_unconditional_branch(blocks[body.0 as usize])
+                .map_err(builder_error)?;
+        }
+        // The other loop shape: step the generator, and let the `done` flag it
+        // sets decide whether what came back is an item or the end. No position
+        // to keep and no length to reach -- the generator's own frame is its
+        // place, which is what `degen` built.
+        ir::Terminator::StepGen {
+            gen,
+            item,
+            body,
+            body_args,
+            exit,
+            exit_args,
+        } => {
+            let generator = lookup(values, *gen, func_name)?;
+            let stepped = emit_generator_step(state, generator)?;
+            let finished = emit_generator_done(state)?;
+
+            let function = state
+                .builder
+                .get_insert_block()
+                .and_then(|block| block.get_parent())
+                .ok_or_else(|| format!("{func_name}: no function while stepping a generator"))?;
+            let yield_bb = state.context.append_basic_block(function, "ir_gen_yield");
+
+            // Wired from wherever the step left the builder: dispatching on the
+            // generator's kind is a switch, so this is not the block the
+            // terminator started in.
+            wire_edge(state, func_ir, phis, *exit, exit_args, values, iters, func_name)?;
+            state
+                .builder
+                .build_conditional_branch(finished, blocks[exit.0 as usize], yield_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(yield_bb);
+            let mut with_item = values.clone();
+            with_item.insert(*item, stepped);
+            let mut args = body_args.clone();
+            args.push(*item);
+            wire_edge(state, func_ir, phis, *body, &args, &with_item, iters, func_name)?;
             state
                 .builder
                 .build_unconditional_branch(blocks[body.0 as usize])

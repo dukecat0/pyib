@@ -352,6 +352,15 @@ pub enum Inst {
         name: String,
         args: Vec<ValueId>,
         kwnames: Vec<String>,
+        /// Whether every class implementing `name` is a generator, so this
+        /// *builds* one rather than running anything.
+        ///
+        /// Carried on the instruction rather than looked up, exactly as
+        /// `CallStdlib` carries its tag: the fact is about the whole program's
+        /// classes, and the lattice has no view of them. A static call to a
+        /// generator is `MakeGenerator` instead, because there the callee is
+        /// known -- here it is dispatch, and the name is all there is to go on.
+        generator: bool,
     },
     /// A call to another compiled unit, resolved before the IR exists.
     CallStatic {
@@ -793,6 +802,30 @@ pub enum Terminator {
         exit: BlockId,
         exit_args: Vec<ValueId>,
     },
+    /// Step a generator: run `body` with the value it yielded, or `exit` once it
+    /// reports it is done.
+    ///
+    /// The second loop shape, and the reason `ForIter` could not be it. A
+    /// counted loop computes `has_next` from a length and fetches by index, and
+    /// a generator has neither -- pointing `ForIter` at a generator id read a
+    /// garbage length and left the loop exiting immediately, silently, with the
+    /// right exit code. What a generator has is "step it again", and a flag that
+    /// comes back beside the value.
+    ///
+    /// `item` obeys `ForIter`'s rule and for the same reason: the step produces
+    /// it, so no edge can carry it, and it is `body`'s last parameter.
+    ///
+    /// Which loop a `for` is cannot be read off the bytecode -- it is the
+    /// iterable's *tag* -- so the lowerer emits `ForIter` for both and the
+    /// `drive` pass rewrites the ones the lattice proves are generators.
+    StepGen {
+        gen: ValueId,
+        item: ValueId,
+        body: BlockId,
+        body_args: Vec<ValueId>,
+        exit: BlockId,
+        exit_args: Vec<ValueId>,
+    },
     Return(ValueId),
     /// Suspend: hand `value` to whoever stepped this generator, and continue at
     /// `resume` when it is stepped again.
@@ -869,6 +902,13 @@ impl Terminator {
                 exit,
                 exit_args,
                 ..
+            }
+            | Terminator::StepGen {
+                body,
+                body_args,
+                exit,
+                exit_args,
+                ..
             } => vec![(*body, body_args.as_slice()), (*exit, exit_args.as_slice())],
             // The resume edge, which is an edge in the CFG even though control
             // reaches it only on a later step -- passes that ask what follows a
@@ -920,8 +960,9 @@ impl Terminator {
                 used.extend(else_args.iter_mut());
                 used
             }
-            Terminator::ForIter { iter, body_args, exit_args, .. } => {
-                let mut used = vec![iter];
+            Terminator::ForIter { iter: stepped, body_args, exit_args, .. }
+            | Terminator::StepGen { gen: stepped, body_args, exit_args, .. } => {
+                let mut used = vec![stepped];
                 used.extend(body_args.iter_mut());
                 used.extend(exit_args.iter_mut());
                 used

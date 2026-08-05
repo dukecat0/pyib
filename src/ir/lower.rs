@@ -2284,7 +2284,12 @@ fn lower_inst(
                 }
                 Callee::Method(name) => {
                     let obj = lowering.pop(instruction)?;
-                    Inst::CallMethod { dst, obj, name, args, kwnames }
+                    // A method every class implements with a generator builds
+                    // one rather than running anything, and the lattice has to
+                    // be told: dispatch merges its branches, so the tag has no
+                    // other way through.
+                    let generator = lowering.symbols.is_generator_method(&name);
+                    Inst::CallMethod { dst, obj, name, args, kwnames, generator }
                 }
                 Callee::Builtin(builtin) => Inst::CallBuiltin { dst, builtin, args },
                 Callee::Stdlib(member) => {

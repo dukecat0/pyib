@@ -92,8 +92,12 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::SetAttr { obj, name, val } => format!("{obj}.{name} = {val}"),
         Inst::MakeFunction { dst, code } => format!("{dst} = makefunction {code}"),
         Inst::StoreGlobal { name, val } => format!("store global {name} = {val}"),
-        Inst::CallMethod { dst, obj, name, args, kwnames } => {
-            format!("{dst} = {obj}.{name}({})", render_call_args(args, kwnames))
+        Inst::CallMethod { dst, obj, name, args, kwnames, generator } => {
+            let built = if *generator { "generator " } else { "" };
+            format!(
+                "{dst} = {built}{obj}.{name}({})",
+                render_call_args(args, kwnames)
+            )
         }
         Inst::Construct { dst, class, args, kwnames } => {
             format!("{dst} = new {class}({})", render_call_args(args, kwnames))
@@ -189,6 +193,22 @@ fn render_terminator(term: &Terminator) -> String {
             shown.push(*element);
             format!(
                 "foriter {iter} -> {} : {}",
+                render_edge(body, &shown),
+                render_edge(exit, exit_args)
+            )
+        }
+        Terminator::StepGen {
+            gen,
+            item,
+            body,
+            body_args,
+            exit,
+            exit_args,
+        } => {
+            let mut shown = body_args.clone();
+            shown.push(*item);
+            format!(
+                "stepgen {gen} -> {} : {}",
                 render_edge(body, &shown),
                 render_edge(exit, exit_args)
             )

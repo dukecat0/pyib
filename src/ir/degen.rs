@@ -257,3 +257,48 @@ pub fn degen(func: &mut Func) -> Result<Degen, DegenError> {
         iter_locals,
     })
 }
+
+/// The other half of a generator: give every loop that drives one the shape
+/// that can.
+///
+/// Which loop a `for` is cannot be read off the bytecode, because `FOR_ITER` is
+/// the same opcode either way -- it is a fact about the *iterable*, and the
+/// lattice is where that fact lives. So the lowerer emits `ForIter` for both and
+/// this rewrites the ones the tags settle, which is also why it runs after tag
+/// inference rather than beside `degen`.
+///
+/// Only a tag the lattice *proved*. A generator that arrives without one -- read
+/// back from a module global, where the tag is dropped at the block boundary --
+/// stays a counted loop and is caught by codegen's runtime guard, exactly as on
+/// the emitter's path.
+///
+/// Returns how many loops changed, which is what a test asserts on.
+pub fn drive(func: &mut Func, tags: &super::tags::TagInfo) -> usize {
+    let mut driven = 0;
+    for block in &mut func.blocks {
+        let Terminator::ForIter {
+            iter,
+            element,
+            body,
+            body_args,
+            exit,
+            exit_args,
+        } = &block.term
+        else {
+            continue;
+        };
+        if tags.tag(*iter) != super::tags::Tag::Generator {
+            continue;
+        }
+        block.term = Terminator::StepGen {
+            gen: *iter,
+            item: *element,
+            body: *body,
+            body_args: body_args.clone(),
+            exit: *exit,
+            exit_args: exit_args.clone(),
+        };
+        driven += 1;
+    }
+    driven
+}

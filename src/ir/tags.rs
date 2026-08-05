@@ -386,7 +386,29 @@ pub fn infer_tags_full(
                     // An iterator is opaque here on purpose: what it *is*
                     // depends on the iterable's tag, and codegen is where that
                     // decision lives.
-                    Inst::GetIter { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
+                    //
+                    // With one exception, and it is not a special case: a
+                    // generator *is* its own iterator, and `iter(g) is g`. The
+                    // tag has to survive the step or the loop that reads it back
+                    // -- from a block parameter, which is where every loop reads
+                    // its iterator -- would see `Top` and count it. That is the
+                    // shape `drive` looks for, so losing the tag here means
+                    // losing the second loop shape entirely.
+                    //
+                    // Nothing is claimed until the iterable itself has a tag,
+                    // for the reason the arithmetic arms give: `Top` is a
+                    // ceiling the join never comes back down from, so answering
+                    // it while the operand is still `Bottom` would make every
+                    // loop over a generator in a cycle a counted one.
+                    Inst::GetIter { dst, iterable } => {
+                        match values.get(iterable).copied() {
+                            None | Some(Tag::Bottom) => {}
+                            Some(Tag::Generator) => {
+                                changed |= widen(&mut values, *dst, Tag::Generator)
+                            }
+                            Some(_) => changed |= widen(&mut values, *dst, Tag::Top),
+                        }
+                    }
                     Inst::MakeRange { dst, .. } => changed |= widen(&mut values, *dst, Tag::Range),
                     Inst::BuildSeq { dst, tuple, .. } => {
                         let tag = if *tuple { Tag::Tuple } else { Tag::List };
@@ -428,10 +450,20 @@ pub fn infer_tags_full(
                         changed |= widen(&mut values, *dst, Tag::Generator)
                     }
                     // A method on a receiver the lattice settled is a *builtin*
-                    // method, and those have fixed result types.
-                    Inst::CallMethod { dst, obj, name, .. } => {
-                        let receiver = values.get(obj).copied().unwrap_or(Tag::Bottom);
-                        changed |= widen(&mut values, *dst, method_result(receiver, name))
+                    // method, and those have fixed result types. A user method
+                    // is `Top` -- except the one fact the receiver cannot
+                    // decide, which the lowerer put on the instruction: a name
+                    // every class implements with a generator builds one
+                    // whichever class it turns out to be.
+                    Inst::CallMethod { dst, obj, name, generator, .. } => {
+                        let tag = match generator {
+                            true => Tag::Generator,
+                            false => {
+                                let receiver = values.get(obj).copied().unwrap_or(Tag::Bottom);
+                                method_result(receiver, name)
+                            }
+                        };
+                        changed |= widen(&mut values, *dst, tag)
                     }
                     // The one call whose result type is known.
                     Inst::Construct { dst, .. } => changed |= widen(&mut values, *dst, Tag::Object),

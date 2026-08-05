@@ -196,7 +196,9 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
             // produces the element, so the body takes exactly one parameter more
             // than the edge supplies. That is verified separately below.
             let mut expected = func.blocks[successor.0 as usize].params.len();
-            if let Terminator::ForIter { body, .. } = &block.term {
+            if let Terminator::ForIter { body, .. } | Terminator::StepGen { body, .. } =
+                &block.term
+            {
                 if *body == successor {
                     expected = expected.saturating_sub(1);
                 }
@@ -217,7 +219,9 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
         // last parameter. Nothing else can supply it, so a body that declares
         // none, or declares a different one last, would leave the loop variable
         // reading whatever the edge happened to pass.
-        if let Terminator::ForIter { element, body, .. } = &block.term {
+        if let Terminator::ForIter { element, body, .. }
+        | Terminator::StepGen { item: element, body, .. } = &block.term
+        {
             let params = &func.blocks[body.0 as usize].params;
             match params.last() {
                 Some(last) if last == element => {}

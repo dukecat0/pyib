@@ -627,6 +627,97 @@ fn degen_refuses_a_resume_block_reached_any_other_way() {
     assert!(error.message.contains("reaches resume block bb1"), "{error}");
 }
 
+/// `for v in gen(): pass` at module level, with `gen` a generator function.
+fn loop_over_a_generator() -> (crate::compiler::CodeUnit, HashSet<String>, super::symbols::Symbols)
+{
+    let unit = function(
+        "m",
+        vec![
+            instruction("PUSH_NULL"),
+            instruction("LOAD_NAME").val(json!("gen")),
+            instruction("CALL").count(0),
+            instruction("GET_ITER"),
+            instruction("FOR_ITER").val(json!(offset_of(7))),
+            instruction("STORE_NAME").val(json!("v")),
+            instruction("JUMP_BACKWARD").val(json!(offset_of(4))),
+            instruction("END_FOR"),
+            instruction("RETURN_CONST").val(serde_json::Value::Null),
+        ],
+    )
+    .as_module_body();
+    let functions: HashSet<String> = ["gen".to_owned()].into_iter().collect();
+    let symbols = super::symbols::Symbols::new(
+        HashMap::new(),
+        ["__main__:gen".to_owned()].into_iter().collect(),
+        HashSet::new(),
+        HashSet::new(),
+        ["__main__:gen".to_owned()].into_iter().collect(),
+        ["__main__:gen".to_owned()].into_iter().collect(),
+    );
+    (unit, functions, symbols)
+}
+
+#[test]
+fn an_iterator_over_a_generator_is_the_generator() {
+    // `iter(g) is g`, and the tag has to say so. Every loop reads its iterator
+    // back from a block parameter, so a tag dropped at `GetIter` is a tag the
+    // loop never sees -- and the loop would count a generator id as a list id.
+    let (unit, functions, symbols) = loop_over_a_generator();
+    let func = lower_unit(&unit, &functions, &no_classes(), &symbols).expect("lowers");
+    let tags = infer_tags(&func);
+    let iterator = match func.block(BlockId(0)).insts.last() {
+        Some(Inst::GetIter { dst, .. }) => *dst,
+        other => panic!("expected a getiter, got {other:?}"),
+    };
+    assert_eq!(tags.tag(iterator), Tag::Generator);
+}
+
+#[test]
+fn a_loop_the_lattice_proves_is_a_generator_gets_the_second_shape() {
+    // Which loop a `for` is cannot be read off the bytecode: `FOR_ITER` is the
+    // same opcode either way, and the answer is a fact about the iterable. So
+    // the lowerer emits the counted shape and `drive` rewrites what the tags
+    // settle.
+    let (unit, functions, symbols) = loop_over_a_generator();
+    let mut func = lower_unit(&unit, &functions, &no_classes(), &symbols).expect("lowers");
+    assert!(
+        matches!(func.block(BlockId(1)).term, Terminator::ForIter { .. }),
+        "the lowerer emits one shape: {}",
+        print_func(&func)
+    );
+
+    let tags = infer_tags(&func);
+    assert_eq!(super::degen::drive(&mut func, &tags), 1);
+    verify_func(&func).expect("should verify after drive");
+    assert!(
+        print_func(&func).contains("stepgen "),
+        "got {}",
+        print_func(&func)
+    );
+}
+
+#[test]
+fn a_loop_over_anything_else_stays_counted() {
+    // The rewrite is not "this program has generators": a loop over a provable
+    // list in a program that defines one elsewhere is a counted loop like any
+    // other, and counting it is the whole point of having tags.
+    let unit = function(
+        "f",
+        vec![
+            instruction("BUILD_LIST").count(0),
+            instruction("GET_ITER"),
+            instruction("FOR_ITER").val(json!(offset_of(5))),
+            instruction("STORE_FAST").val(json!("i")),
+            instruction("JUMP_BACKWARD").val(json!(offset_of(2))),
+            instruction("END_FOR"),
+            instruction("RETURN_CONST").val(serde_json::Value::Null),
+        ],
+    );
+    let mut func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("lowers");
+    let tags = infer_tags(&func);
+    assert_eq!(super::degen::drive(&mut func, &tags), 0);
+}
+
 #[test]
 fn degen_leaves_everything_that_is_not_a_generator_alone() {
     let mut func = lower_unit(&add_unit(), &no_functions(), &no_classes(), &symbols())

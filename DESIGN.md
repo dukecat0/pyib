@@ -2479,6 +2479,52 @@ already emits.
    locals, hand codegen the resume blocks, and delete `gen_frame` from
    `UnitState`.
 
+   *Landed, `yield from` and the `gen_frame` deletion excepted.* The pass is
+   what the measurement said it would be: 67 of 72 suspensions carry nothing, so
+   it mostly *deletes*. A value no instruction in the resume block reads costs no
+   slot, which is what keeps the `None` a `send()` would deliver out of every
+   frame in the program — the lowerer pushes it because CPython's `POP_TOP`
+   expects it, and the pop is gone by the time the IR exists.
+
+   `Yield` becomes `Suspend`, which names a value and a resume point and nothing
+   else, so the invariant "nothing crosses a suspension" is in the type rather
+   than asserted. Its resume edge stays an edge: a pass that could not see it
+   would call the resume half of every generator dead code, and the tag lattice
+   would lose every fact that crosses a suspension — which matters, because
+   losing the iterable's tag is exactly how the counted loop gets chosen wrongly.
+
+   Three things the sketch above did not have, all of them forced:
+
+   * **The frame has to be sized before the call site is emitted.** A spill is an
+     ordinary local, so it is a frame slot, and the frame is allocated where the
+     generator is *built*. `GeneratorInfo::local_count` grows from the IR before
+     the compile loop starts, and grows even for a body that ends up on the
+     emitter's path, where a larger frame is only a larger frame.
+   * **Every loop gets three locals for its position**, whether or not it spans a
+     suspension. An alloca is fresh on every resume, so a loop that does span one
+     would silently start over; which loops do is a liveness question that costs
+     more than the slots.
+   * **The second loop shape is `Terminator::StepGen`**, and *which* loop a `for`
+     is cannot be read off the bytecode — `FOR_ITER` is the same opcode either
+     way, and the answer is a fact about the iterable. So the lowerer emits the
+     counted shape and a `drive` pass rewrites what the lattice settles, after
+     tag inference rather than beside `degen`. Two facts had to be added to the
+     lattice for that to be worth anything: `iter(g) is g`, so a generator's tag
+     survives `GetIter` into the block parameter every loop reads it back from;
+     and a method name whose *every* implementation is a generator, carried on
+     `CallMethod` the way `CallStdlib` carries its tag, because dispatch merges
+     its branches and the receiver cannot decide the answer. An iterable the
+     lattice cannot settle keeps the emitter's runtime guard: check the tag, and
+     stop rather than read a generator id as a list id.
+
+   **274 units emitted before this, 302 after**, and `generators`,
+   `iter_table_dispatch` and `yield_from` now emit every unit that lowers. What
+   is left is `yield from` itself, still refused by opcode: `SEND`'s two edges
+   are `StepGen`'s, but its exhausted edge carries the sub-iterator's *return
+   value* where `ForIter`'s carries nothing, so the exit needs a defined value
+   the way the body needs its element. `gen_frame` stays on `UnitState` until
+   that lands, because the emitter is still the path for those 21 units.
+
 **What it is worth.** 41 units in six programs, and generator support alone
 completes three of them (`generators`, `iter_table_dispatch`, `yield_from`); the
 other three are held by the comprehension-in-a-call refusal above and by an

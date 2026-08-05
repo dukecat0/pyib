@@ -673,7 +673,31 @@ fn compile_units_inner(
     .with_exceptions(
         builtin_exception_names(),
         exc_classes.custom.keys().cloned().collect(),
-    );
+    )
+    // Which method names always build a generator. The same predicate
+    // `emit_dispatched_call` applies -- every implementation, or none -- and the
+    // same reason: dispatch merges its branches into one value, so unless the
+    // whole name agrees there is no tag to put back, and the loop driving the
+    // result cannot tell a generator from a sequence.
+    //
+    // Own methods only, which is not a simplification: a class that inherits one
+    // resolves to the *base's* qualname, so walking the bases would only count
+    // the same implementation twice.
+    .with_generator_methods({
+        let mut per_name: HashMap<&str, (usize, usize)> = HashMap::new();
+        for info in classes.values() {
+            for (member, qualname) in &info.methods {
+                let seen = per_name.entry(member.as_str()).or_insert((0, 0));
+                seen.0 += 1;
+                seen.1 += usize::from(generators.contains_key(qualname));
+            }
+        }
+        per_name
+            .into_iter()
+            .filter(|(_, (total, generators))| *total == *generators)
+            .map(|(name, _)| name.to_owned())
+            .collect()
+    });
 
     let mut state = CompilerState {
         context: &context,

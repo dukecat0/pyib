@@ -213,7 +213,12 @@ impl Program {
                 continue;
             };
             let inferred = tags::infer_tags_full(func, &module, &program.globals, &program.params);
-            if let Lowered::Ok { tags, .. } = &mut program.entries[position].lowered {
+            if let Lowered::Ok { func, tags, .. } = &mut program.entries[position].lowered {
+                // Which loops drive a generator is a fact about the iterable, so
+                // it is only answerable now -- the lowerer sees one `FOR_ITER`
+                // opcode for both shapes. The rewrite renames nothing, so the
+                // tags just computed still describe the function afterwards.
+                degen::drive(func, &inferred);
                 *tags = inferred;
             }
         }
