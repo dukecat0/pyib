@@ -197,6 +197,8 @@ fn render_terminator(term: &Terminator) -> String {
         Terminator::Yield { value, resume, resume_args } => {
             format!("yield {value} -> {}", render_edge(resume, resume_args))
         }
+        // No arguments, ever -- that is what tells a reader `degen` has run.
+        Terminator::Suspend { value, resume } => format!("suspend {value} -> {resume}"),
         Terminator::Trap(reason) => format!("trap {reason:?}"),
         Terminator::Propagate => "propagate".to_owned(),
         Terminator::Unset => "<unset>".to_owned(),
@@ -262,7 +264,7 @@ pub fn report(program: &super::program::Program) -> String {
     let mut out = String::new();
     for (name, lowered) in program.units() {
         match lowered {
-            Lowered::Ok { func, tags, stale_blockers } => {
+            Lowered::Ok { func, tags, degen, stale_blockers } => {
                 // A unit that lowers but whose blocker scan says otherwise means
                 // `blockers` has drifted from the lowerer. It is a planning aid,
                 // so this reports rather than fails.
@@ -275,6 +277,18 @@ pub fn report(program: &super::program::Program) -> String {
                     );
                 }
                 out.push_str(&print_func_tagged(func, tags));
+                // Where a resume lands, which is the one thing about a
+                // post-`degen` body that is not visible in the blocks: the
+                // suspensions name their resume block, but the *index* the
+                // frame records is this list's position.
+                if let Some(degen) = degen {
+                    let blocks: Vec<String> = degen
+                        .resume_blocks
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
+                    let _ = writeln!(out, "; resumes at: {}", blocks.join(", "));
+                }
                 out.push('\n');
             }
             Lowered::Refused { reason, blockers } => {

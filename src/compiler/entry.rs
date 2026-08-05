@@ -814,6 +814,22 @@ fn compile_units_inner(
     let ir_program = (use_ir_codegen || emit_ir_report)
         .then(|| crate::ir::Program::lower(&units, &state.symbols));
 
+    // `degen` gives a generator locals the bytecode has no name for -- the
+    // spills that carry the operand stack across a suspension, and three per
+    // loop for its position. They are frame slots like any other local, so the
+    // frame has to be big enough for them, and it is *allocated at the call
+    // site*: whichever path emits the caller reads this table. Grown before the
+    // loop below for that reason, and grown even when the body ends up on the
+    // emitter's path, where a larger frame is only a larger frame -- every
+    // offset in it is derived from this count.
+    if let Some(program) = &ir_program {
+        for (name, info) in state.generators.iter_mut() {
+            if let Some(func) = program.func(name) {
+                info.local_count = info.local_count.max(func.locals.len());
+            }
+        }
+    }
+
     for unit in units {
         // A class body is only a recipe for building the class -- it assigns
         // __module__/__qualname__ and the methods. `collect_classes` already

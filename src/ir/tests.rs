@@ -484,6 +484,159 @@ fn a_generator_epilogue_becomes_a_trap() {
     assert!(!text.contains("reraise"), "the tail is unreachable: {text}");
 }
 
+// ----------------------------------------------------------------- degen
+
+use super::degen::degen;
+
+/// `def g(): yield 1; yield 2` -- two suspensions, nothing crossing either.
+fn two_yield_generator() -> crate::compiler::CodeUnit {
+    let mut unit = function(
+        "g",
+        vec![
+            instruction("RETURN_GENERATOR"),
+            instruction("POP_TOP"),
+            instruction("LOAD_CONST").val(json!(1)),
+            instruction("YIELD_VALUE"),
+            instruction("POP_TOP"),
+            instruction("LOAD_CONST").val(json!(2)),
+            instruction("YIELD_VALUE"),
+            instruction("POP_TOP"),
+            instruction("RETURN_CONST").val(serde_json::Value::Null),
+        ],
+    );
+    unit.is_generator = true;
+    unit
+}
+
+/// `def g(items): for v in items: yield v` -- the shape that spills, because
+/// the loop's iterator is on the operand stack across the suspension.
+fn yielding_loop_generator() -> crate::compiler::CodeUnit {
+    let mut unit = function(
+        "g",
+        vec![
+            instruction("RETURN_GENERATOR"),
+            instruction("POP_TOP"),
+            instruction("LOAD_FAST").val(json!("items")),
+            instruction("GET_ITER"),
+            instruction("FOR_ITER").val(json!(offset_of(10))),
+            instruction("STORE_FAST").val(json!("v")),
+            instruction("LOAD_FAST").val(json!("v")),
+            instruction("YIELD_VALUE"),
+            instruction("POP_TOP"),
+            instruction("JUMP_BACKWARD").val(json!(offset_of(4))),
+            instruction("END_FOR"),
+            instruction("RETURN_CONST").val(serde_json::Value::Null),
+        ],
+    )
+    .with_params(&["items"]);
+    unit.is_generator = true;
+    unit
+}
+
+fn degenerated(unit: &crate::compiler::CodeUnit) -> (Func, super::degen::Degen) {
+    let mut func = lower_unit(unit, &no_functions(), &no_classes(), &symbols()).expect("lowers");
+    verify_func(&func).expect("should verify before degen");
+    let info = degen(&mut func).expect("should degen");
+    // The second verify is the point of the pass having one: it empties
+    // parameter lists and renames uses, which is exactly what the arity rule
+    // exists to catch.
+    verify_func(&func).expect("should verify after degen");
+    (func, info)
+}
+
+#[test]
+fn degen_numbers_the_resume_points_from_the_entry_block() {
+    // Resume 0 is where a generator nothing has stepped starts, because that is
+    // the state `emit_make_generator` writes into the frame. The rest follow the
+    // suspensions in block order.
+    let (func, info) = degenerated(&two_yield_generator());
+    assert_eq!(info.resume_blocks, vec![BlockId(0), BlockId(1), BlockId(2)]);
+    let text = print_func(&func);
+    assert!(!text.contains("yield "), "degen erases every yield: {text}");
+    assert!(text.contains("suspend %0 -> bb1"), "got {text}");
+    assert!(text.contains("suspend %3 -> bb2"), "got {text}");
+}
+
+#[test]
+fn a_dead_value_on_the_resume_edge_costs_no_frame_slot() {
+    // The `None` a `send()` would deliver is on every resume edge, and read by
+    // nothing: CPython's `POP_TOP` discarded it and the pop is gone by the time
+    // the IR exists. Spilling it anyway would cost a frame slot per suspension
+    // in every generator there is.
+    let (func, _) = degenerated(&two_yield_generator());
+    assert!(
+        !func.locals.iter().any(|name| name.starts_with("$spill")),
+        "nothing here has to survive: {:?}",
+        func.locals
+    );
+}
+
+#[test]
+fn a_value_that_crosses_a_suspension_becomes_a_local() {
+    // The loop's iterator is on the operand stack when the body yields, so it
+    // arrives at the resume block as a parameter -- and a parameter is a phi
+    // incoming from a block that *returned*. It has to travel through the frame
+    // instead, which for a generator means an ordinary local.
+    let (func, _) = degenerated(&yielding_loop_generator());
+    let text = print_func(&func);
+    assert!(text.contains("store $spill0 = "), "got {text}");
+    assert!(text.contains("= load $spill0"), "got {text}");
+    // And the resume block takes nothing, which is what makes `Suspend` a
+    // terminator codegen can emit without wiring a phi it cannot reach.
+    for block in &func.blocks {
+        if let Terminator::Suspend { resume, .. } = block.term {
+            assert!(
+                func.block(resume).params.is_empty(),
+                "bb{} still takes parameters: {text}",
+                resume.0
+            );
+        }
+    }
+}
+
+#[test]
+fn every_loop_in_a_generator_gets_frame_backed_iterator_slots() {
+    // An alloca is fresh on every resume, so a loop spanning a `yield` would
+    // start over -- silently, with the right exit code. Three locals per
+    // iterator is what codegen puts its current/end/step in instead.
+    let (func, info) = degenerated(&yielding_loop_generator());
+    assert_eq!(info.iter_locals.len(), 1, "one loop, one set of slots");
+    let slots = info.iter_locals.values().next().expect("one iterator");
+    let names: Vec<&str> = slots.iter().map(|local| func.local_name(*local)).collect();
+    assert_eq!(names, vec!["$iter0.current", "$iter0.end", "$iter0.step"]);
+}
+
+#[test]
+fn degen_refuses_a_resume_block_reached_any_other_way() {
+    // The reloads go in at the top of the resume block, so every way in has to
+    // have stored the spills first. An ordinary jump into one would arrive with
+    // the locals holding whatever the last suspension left.
+    let mut func = lower_unit(
+        &two_yield_generator(),
+        &no_functions(),
+        &no_classes(),
+        &symbols(),
+    )
+    .expect("lowers");
+    let stray = func.block(BlockId(1)).params.clone();
+    func.block_mut(BlockId(2)).term = Terminator::Jump {
+        target: BlockId(1),
+        args: stray,
+    };
+    let error = degen(&mut func).expect_err("should refuse");
+    assert!(error.message.contains("reaches resume block bb1"), "{error}");
+}
+
+#[test]
+fn degen_leaves_everything_that_is_not_a_generator_alone() {
+    let mut func = lower_unit(&add_unit(), &no_functions(), &no_classes(), &symbols())
+        .expect("lowers");
+    let before = func.clone();
+    let error = degen(&mut func).expect_err("should refuse");
+    assert!(error.message.contains("not a generator"), "{error}");
+    assert_eq!(func, before, "a refusal must not have edited anything");
+}
+
 // ----------------------------------------------------------- tag lattice
 
 use super::tags::{

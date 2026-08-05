@@ -22,6 +22,7 @@
 //! This will become the `pyib-ir` crate; it is a module for now because the
 //! crate split buys nothing until there is a second consumer.
 
+pub mod degen;
 pub mod lower;
 pub mod names;
 pub mod print;

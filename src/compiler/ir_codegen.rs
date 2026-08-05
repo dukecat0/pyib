@@ -294,14 +294,15 @@ fn can_emit(
     module: &str,
     tags: &ir::tags::TagInfo,
 ) -> Result<(), String> {
+    // A generator body reaches its frame through the id it was called with, and
+    // the layout it reads has to be the one the *call site* built -- which is
+    // `state.generators`, filled from the bytecode before any of this. A unit the
+    // IR calls a generator and that table does not is the two disagreeing, and
+    // the body would read a frame nobody allocated.
+    if func.is_generator && !state.generators.contains_key(&func.name) {
+        return Err("a generator body with no frame layout".to_owned());
+    }
     for block in &func.blocks {
-        // A generator body is a state machine with a heap frame, and neither
-        // exists until `degen` builds them: the resume switch, the spills that
-        // carry the operand stack across a suspension, and the frame-backed
-        // locals. Refused here, so the lowering half can land on its own.
-        if func.is_generator {
-            return Err("a generator body, which degen does not lower yet".to_owned());
-        }
         // A raise reaches its handler through `pyib_exc_type`, and that flag is
         // only tested in a program that uses exception constructs somewhere --
         // `uses_exceptions` is what gates every check the emitter emits. A
@@ -612,7 +613,7 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         skipped.push(format!("{}: {reason}", unit.name));
         return Ok(false);
     }
-    emit_func_from_ir(state, func, spec, tags)?;
+    emit_func_from_ir(state, func, spec, tags, program.degen(&unit.name))?;
     Ok(true)
 }
 
@@ -621,6 +622,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     func: &ir::Func,
     spec: &SpecializationInfo,
     tags: &ir::tags::TagInfo,
+    degen: Option<&ir::degen::Degen>,
 ) -> Result<(), String> {
     let function = *state
         .functions
@@ -630,11 +632,58 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     let entry = state.context.append_basic_block(function, "ir_entry");
     state.builder.position_at_end(entry);
 
+    // A generator's frame outlives the call, so it is heap memory reached
+    // through the id this step was called with -- the only parameter it has.
+    // `degen` is what makes a body emittable at all, so the two travel together.
+    let (generator, degen) = match func.is_generator {
+        true => {
+            let info = state
+                .generators
+                .get(&func.name)
+                .cloned()
+                .ok_or_else(|| format!("{} is a generator with no frame layout", func.name))?;
+            let id = function
+                .get_nth_param(0)
+                .ok_or_else(|| format!("generator {} has no id parameter", func.name))?
+                .into_int_value();
+            let degen =
+                degen.ok_or_else(|| format!("{} suspends but degen did not run", func.name))?;
+            (Some((info, emit_generator_frame(state, id)?)), Some(degen))
+        }
+        false => (None, None),
+    };
+
     // Every local gets a pair of allocas in the entry block, which is what lets
     // mem2reg promote them. This is the SSA construction the lowerer skipped.
+    //
+    // Except in a generator, where the whole point is that the locals *survive*:
+    // they are slots in the heap frame, at their `LocalId` -- which is also
+    // where the call site stored the arguments, since the parameters are the
+    // first locals. `degen`'s spills and iterator slots are locals like any
+    // other, so they land in the frame for free, which is the entire reason a
+    // spill was made an ordinary local rather than a construct of its own.
     let mut slots: Vec<Slot<'ctx>> = Vec::with_capacity(func.locals.len());
-    for name in &func.locals {
+    for (index, name) in func.locals.iter().enumerate() {
         let ident = sanitize_ident(name);
+        if let Some((_, frame)) = &generator {
+            slots.push(Slot {
+                value: emit_frame_slot(
+                    state,
+                    frame.values,
+                    state.f64_type.into(),
+                    index,
+                    &format!("{ident}_slot"),
+                )?,
+                tag: emit_frame_slot(
+                    state,
+                    frame.tags,
+                    state.i32_type.into(),
+                    index,
+                    &format!("{ident}_tag_slot"),
+                )?,
+            });
+            continue;
+        }
         let value = state
             .builder
             .build_alloca(state.f64_type, &format!("{ident}_value"))
@@ -647,6 +696,11 @@ pub(crate) fn emit_func_from_ir<'ctx>(
         // `0`/TAG_NUMBER rather than whatever the frame held. CPython raises
         // UnboundLocalError; pyib has no unbound locals anywhere, so this
         // matches the emitter rather than improving on it.
+        //
+        // A generator's cannot be zeroed here, and are not zeroed anywhere: this
+        // block runs again on every resume, so zeroing would wipe the state the
+        // frame exists to keep. What a never-stored local holds is whatever
+        // `malloc` returned -- exactly as on the emitter's generator path.
         state
             .builder
             .build_store(value, state.f64_type.const_zero())
@@ -658,24 +712,29 @@ pub(crate) fn emit_func_from_ir<'ctx>(
         slots.push(Slot { value, tag });
     }
 
-    // Parameters arrive as one `(value, tag)` pair each, in declaration order.
-    for index in 0..func.param_count {
-        let value = function
-            .get_nth_param((index * 2) as u32)
-            .ok_or_else(|| format!("{} is missing parameter {index}", func.name))?
-            .into_float_value();
-        let tag = function
-            .get_nth_param((index * 2 + 1) as u32)
-            .ok_or_else(|| format!("{} is missing parameter tag {index}", func.name))?
-            .into_int_value();
-        state
-            .builder
-            .build_store(slots[index].value, value)
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(slots[index].tag, tag)
-            .map_err(builder_error)?;
+    // Parameters arrive as one `(value, tag)` pair each, in declaration order --
+    // but not for a generator, which has none. Its arguments were written into
+    // the frame's first slots when it was *built*, which is where the loop above
+    // just pointed the parameter locals.
+    if generator.is_none() {
+        for index in 0..func.param_count {
+            let value = function
+                .get_nth_param((index * 2) as u32)
+                .ok_or_else(|| format!("{} is missing parameter {index}", func.name))?
+                .into_float_value();
+            let tag = function
+                .get_nth_param((index * 2 + 1) as u32)
+                .ok_or_else(|| format!("{} is missing parameter tag {index}", func.name))?
+                .into_int_value();
+            state
+                .builder
+                .build_store(slots[index].value, value)
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(slots[index].tag, tag)
+                .map_err(builder_error)?;
+        }
     }
 
     // Before the branch below, not after: `helper_unit_state` builds its
@@ -709,10 +768,44 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 .append_basic_block(function, &format!("ir_bb{index}"))
         })
         .collect();
-    state
-        .builder
-        .build_unconditional_branch(blocks[0])
-        .map_err(builder_error)?;
+    // A generator re-enters where it left off, which is the one thing `degen`
+    // deliberately did *not* turn into IR: the switch is keyed on resume points
+    // rather than on values, so a `Switch` terminator over blocks would say the
+    // same thing as this list and cost a construct. Every resume block takes no
+    // parameters -- the pass emptied them -- so the switch lands at the top of
+    // one with nothing to supply.
+    match (&generator, degen) {
+        (Some((_, frame)), Some(degen)) if degen.resume_blocks.len() > 1 => {
+            let resume = state
+                .builder
+                .build_load(state.i32_type, frame.state_ptr, "ir_gen_resume")
+                .map_err(builder_error)?
+                .into_int_value();
+            let cases: Vec<(IntValue<'ctx>, BasicBlock<'ctx>)> = degen
+                .resume_blocks
+                .iter()
+                .enumerate()
+                .map(|(index, block)| {
+                    (
+                        state.i32_type.const_int(index as u64, false),
+                        blocks[block.0 as usize],
+                    )
+                })
+                .collect();
+            state
+                .builder
+                .build_switch(resume, blocks[0], &cases)
+                .map_err(builder_error)?;
+        }
+        // A generator with no suspension at all -- `if False: yield 1` is one --
+        // has a single resume point, and a switch of one case is a branch.
+        _ => {
+            state
+                .builder
+                .build_unconditional_branch(blocks[0])
+                .map_err(builder_error)?;
+        }
+    }
     // Block parameters become phi nodes, one pair each: a value and a tag.
     //
     // Created for every block before any is filled, because an incoming edge can
@@ -806,6 +899,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 &mut iters,
                 &mut ranges,
                 tags,
+                degen,
             )?;
         }
         emit_terminator(
@@ -818,6 +912,8 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             &values,
             &mut iters,
             &func.name,
+            generator.as_ref().map(|(_, frame)| frame.state_ptr),
+            degen,
         )?;
 
         // The pad, once the block that raises into it is complete: it hands the
@@ -922,6 +1018,7 @@ fn emit_inst<'ctx>(
     iters: &mut HashMap<ir::ValueId, IteratorSlots<'ctx>>,
     ranges: &mut HashMap<ir::ValueId, (FloatValue<'ctx>, FloatValue<'ctx>, FloatValue<'ctx>)>,
     tags: &ir::tags::TagInfo,
+    degen: Option<&ir::degen::Degen>,
 ) -> Result<(), String> {
     match inst {
         ir::Inst::Const { dst, value } => {
@@ -1213,18 +1310,30 @@ fn emit_inst<'ctx>(
         }
         ir::Inst::GetIter { dst, iterable } => {
             let value = lookup(values, *iterable, &func.name)?;
-            let current_ptr = state
-                .builder
-                .build_alloca(state.f64_type, "ir_iter_current")
-                .map_err(builder_error)?;
-            let end_ptr = state
-                .builder
-                .build_alloca(state.f64_type, "ir_iter_end")
-                .map_err(builder_error)?;
-            let step_ptr = state
-                .builder
-                .build_alloca(state.f64_type, "ir_iter_step")
-                .map_err(builder_error)?;
+            // A loop in a generator keeps its place in the frame. An alloca is
+            // fresh on every resume, so a loop spanning a `yield` would start
+            // over -- `degen` reserved three locals for exactly this, and a
+            // generator's locals are frame slots.
+            let frame_slots = degen
+                .and_then(|degen| degen.iter_locals.get(dst))
+                .map(|locals| locals.map(|local| slots[local.0 as usize].value));
+            let (current_ptr, end_ptr, step_ptr) = match frame_slots {
+                Some([current, end, step]) => (current, end, step),
+                None => (
+                    state
+                        .builder
+                        .build_alloca(state.f64_type, "ir_iter_current")
+                        .map_err(builder_error)?,
+                    state
+                        .builder
+                        .build_alloca(state.f64_type, "ir_iter_end")
+                        .map_err(builder_error)?,
+                    state
+                        .builder
+                        .build_alloca(state.f64_type, "ir_iter_step")
+                        .map_err(builder_error)?,
+                ),
+            };
             // A range counts between its own bounds; anything else counts from
             // zero to a length worked out by the same dispatch `emit_get_iter`
             // uses -- sequence by length, dict by key count, string by
@@ -1676,6 +1785,8 @@ fn emit_terminator<'ctx>(
     values: &HashMap<ir::ValueId, RuntimeValue<'ctx>>,
     iters: &mut HashMap<ir::ValueId, IteratorSlots<'ctx>>,
     func_name: &str,
+    gen_state_ptr: Option<PointerValue<'ctx>>,
+    degen: Option<&ir::degen::Degen>,
 ) -> Result<(), String> {
     match term {
         ir::Terminator::Jump { target, args } => {
@@ -1713,9 +1824,18 @@ fn emit_terminator<'ctx>(
         }
         ir::Terminator::Return(value) => {
             let runtime = lookup(values, *value, func_name)?;
-            // `emit_unit_return`'s non-generator, no-cleanup path. Neither
-            // applies to anything the lowerer accepts, and both are asserted by
-            // the lowerer refusing generators.
+            // A generator returning means it is *exhausted*, not that it
+            // produced a value, and the flag is what the driving loop reads to
+            // stop -- `emit_unit_return`'s generator path, which this cannot
+            // call because the rest of it runs the end-of-program cleanup.
+            if gen_state_ptr.is_some() {
+                state
+                    .builder
+                    .build_store(state.gen_done_ptr, state.i32_type.const_int(1, false))
+                    .map_err(builder_error)?;
+            }
+            // Otherwise `emit_unit_return`'s non-generator, no-cleanup path:
+            // neither applies to anything the lowerer accepts.
             emit_tagged_return(state, runtime)?;
         }
         ir::Terminator::ForIter {
@@ -1771,9 +1891,37 @@ fn emit_terminator<'ctx>(
         // has to stay alive.
         ir::Terminator::Propagate => emit_exc_return(state)?,
         ir::Terminator::Trap(reason) => emit_trap(state, reason)?,
-        // `degen` is what erases these, and until it exists `can_emit` refuses
-        // every function containing one -- a suspension needs the resume switch
-        // and the spills the pass builds, neither of which is here.
+        // Record where to come back to, then return the value with `done` clear.
+        // Nothing else: `degen` put everything that has to survive into
+        // frame-backed locals, so this is the whole of a suspension.
+        ir::Terminator::Suspend { value, resume } => {
+            let runtime = lookup(values, *value, func_name)?;
+            let state_ptr = gen_state_ptr
+                .ok_or_else(|| format!("{func_name}: a suspension outside a generator"))?;
+            // The index is the resume list's position, which is what the entry
+            // switch above was built from -- one list, so the switch and the
+            // suspension cannot disagree about which point is which.
+            let index = degen
+                .and_then(|degen| {
+                    degen
+                        .resume_blocks
+                        .iter()
+                        .position(|block| block == resume)
+                })
+                .ok_or_else(|| format!("{func_name}: bb{} is not a resume point", resume.0))?;
+            state
+                .builder
+                .build_store(state_ptr, state.i32_type.const_int(index as u64, false))
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(state.gen_done_ptr, state.i32_type.const_zero())
+                .map_err(builder_error)?;
+            emit_tagged_return(state, runtime)?;
+        }
+        // `degen` is what erases these, and it runs on every generator before
+        // codegen sees one -- so this is the pass having been skipped rather
+        // than an unsupported construct.
         ir::Terminator::Yield { .. } => {
             return Err(format!("{func_name}: a suspension needs the degen pass"));
         }

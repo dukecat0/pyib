@@ -30,6 +30,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use super::degen::{self, Degen, DegenError};
 use super::lower::{self, LowerError};
 use super::names::extract_name;
 use super::symbols::Symbols;
@@ -47,6 +48,9 @@ pub enum Refusal {
     /// It lowered but did not verify, which is a bug in the lowerer rather than
     /// an unsupported construct, so it is reported differently.
     Invalid(VerifyError),
+    /// A generator body `degen` would not rewrite. Ordinary like a lowering
+    /// refusal: the emitter has always lowered generators its own way.
+    NotDegenerated(DegenError),
 }
 
 impl std::fmt::Display for Refusal {
@@ -60,6 +64,7 @@ impl std::fmt::Display for Refusal {
                 None => write!(f, "{}", error.message),
             },
             Refusal::Invalid(error) => write!(f, "LOWERED BUT INVALID: {error}"),
+            Refusal::NotDegenerated(error) => write!(f, "{error}"),
         }
     }
 }
@@ -70,6 +75,9 @@ pub enum Lowered {
     Ok {
         func: Func,
         tags: TagInfo,
+        /// The resume points and iterator slots `degen` left behind, for a
+        /// generator. `None` for everything else, which is most things.
+        degen: Option<Degen>,
         /// Blockers the scan claims for a unit that lowered anyway, which means
         /// the scan has drifted from the lowerer. Empty in a healthy program;
         /// see `Program::scan_drift`.
@@ -89,6 +97,48 @@ struct Entry {
     name: String,
     module: String,
     lowered: Lowered,
+}
+
+/// Verify, then `degen`, then verify again.
+///
+/// Twice on purpose. The first run says the lowerer produced a well-formed
+/// function; the second says the pass kept it one, and it is the only thing
+/// standing between a spill the pass got wrong and an LLVM phi with a missing
+/// incoming, reported from a block whose name says nothing about which pass
+/// built it. `degen` empties parameter lists and renames uses, which is exactly
+/// the kind of edit the arity rule exists to catch.
+fn lower_one(mut func: Func, blockers: BTreeSet<String>) -> Lowered {
+    if let Err(error) = verify_func(&func) {
+        return Lowered::Refused {
+            reason: Refusal::Invalid(error),
+            blockers,
+        };
+    }
+    let degen = if func.is_generator {
+        match degen::degen(&mut func) {
+            Ok(info) => Some(info),
+            Err(error) => {
+                return Lowered::Refused {
+                    reason: Refusal::NotDegenerated(error),
+                    blockers,
+                }
+            }
+        }
+    } else {
+        None
+    };
+    if let Err(error) = verify_func(&func) {
+        return Lowered::Refused {
+            reason: Refusal::Invalid(error),
+            blockers,
+        };
+    }
+    Lowered::Ok {
+        func,
+        tags: TagInfo::default(),
+        degen,
+        stale_blockers: blockers,
+    }
 }
 
 /// Every unit of a program, lowered and tagged together.
@@ -116,17 +166,7 @@ impl Program {
         for unit in units {
             let blockers = lower::blockers(unit, &function_names, &class_names);
             let lowered = match lower::lower_unit(unit, &function_names, &class_names, symbols) {
-                Ok(func) => match verify_func(&func) {
-                    Ok(()) => Lowered::Ok {
-                        func,
-                        tags: TagInfo::default(),
-                        stale_blockers: blockers,
-                    },
-                    Err(error) => Lowered::Refused {
-                        reason: Refusal::Invalid(error),
-                        blockers,
-                    },
-                },
+                Ok(func) => lower_one(func, blockers),
                 Err(error) => Lowered::Refused {
                     reason: Refusal::NotLowered(error),
                     blockers,
@@ -252,6 +292,15 @@ impl Program {
     pub fn tags(&self, unit: &str) -> Option<&TagInfo> {
         match self.get(unit)? {
             Lowered::Ok { tags, .. } => Some(tags),
+            Lowered::Refused { .. } => None,
+        }
+    }
+
+    /// `unit`'s resume points and iterator slots, if it is a generator that
+    /// `degen` rewrote.
+    pub fn degen(&self, unit: &str) -> Option<&Degen> {
+        match self.get(unit)? {
+            Lowered::Ok { degen, .. } => degen.as_ref(),
             Lowered::Refused { .. } => None,
         }
     }

@@ -668,6 +668,27 @@ impl Inst {
 
     /// Every value this instruction reads, in operand order.
     pub fn used_values(&self) -> Vec<ValueId> {
+        // Through a clone rather than a second match. Thirty-odd variants
+        // written out twice is thirty-odd chances for a pass that renames a
+        // value to miss one the reading half remembered -- and the result would
+        // be IR the verifier calls well formed, because every value involved is
+        // defined somewhere. One match, read two ways, cannot drift.
+        let mut copy = self.clone();
+        copy.used_values_mut().into_iter().map(|id| *id).collect()
+    }
+
+    /// Rename what this instruction reads. Values not in `map` are left alone.
+    pub fn replace_uses(&mut self, map: &BTreeMap<ValueId, ValueId>) {
+        for slot in self.used_values_mut() {
+            if let Some(replacement) = map.get(slot) {
+                *slot = *replacement;
+            }
+        }
+    }
+
+    /// Every value this instruction reads, in operand order, by mutable
+    /// reference -- the single definition of "what does this use".
+    pub fn used_values_mut(&mut self) -> Vec<&mut ValueId> {
         match self {
             // An import reads nothing: the module it names is a compile-time
             // fact, and `ImportFrom` leaves the module value it reads from
@@ -684,47 +705,48 @@ impl Inst {
             | Inst::ExcClass { .. }
             | Inst::Reraise
             | Inst::ExcHandled => Vec::new(),
-            Inst::Raise { exc } => vec![*exc],
-            Inst::SetCause { exc, cause } => vec![*exc, *cause],
-            Inst::ExcMatches { exc, cls, .. } => vec![*exc, *cls],
+            Inst::Raise { exc } => vec![exc],
+            Inst::SetCause { exc, cause } => vec![exc, cause],
+            Inst::ExcMatches { exc, cls, .. } => vec![exc, cls],
             Inst::MakeExc { cls, args, .. } => {
-                let mut used = vec![*cls];
-                used.extend_from_slice(args);
+                let mut used = vec![cls];
+                used.extend(args.iter_mut());
                 used
             }
-            Inst::CallStdlib { args, .. } => args.clone(),
-            Inst::Bin { lhs, rhs, .. } | Inst::Cmp { lhs, rhs, .. } => vec![*lhs, *rhs],
+            Inst::CallStdlib { args, .. } => args.iter_mut().collect(),
+            Inst::Bin { lhs, rhs, .. } | Inst::Cmp { lhs, rhs, .. } => vec![lhs, rhs],
             Inst::Un { val, .. }
             | Inst::StoreLocal { val, .. }
             | Inst::StoreGlobal { val, .. }
-            | Inst::FormatValue { val, .. } => vec![*val],
-            Inst::BuildString { parts, .. } => parts.clone(),
-            Inst::MakeFunction { code, .. } => vec![*code],
-            Inst::GetAttr { obj, .. } => vec![*obj],
-            Inst::GetIter { iterable, .. } => vec![*iterable],
-            Inst::MakeRange { start, end, step, .. } => vec![*start, *end, *step],
-            Inst::BuildSeq { items, .. } => items.clone(),
-            Inst::Subscript { container, index, .. } => vec![*container, *index],
-            Inst::Slice { container, start, end, .. } => vec![*container, *start, *end],
-            Inst::SetSubscript { container, index, value } => vec![*container, *index, *value],
+            | Inst::FormatValue { val, .. } => vec![val],
+            Inst::BuildString { parts, .. } => parts.iter_mut().collect(),
+            Inst::MakeFunction { code, .. } => vec![code],
+            Inst::GetAttr { obj, .. } => vec![obj],
+            Inst::GetIter { iterable, .. } => vec![iterable],
+            Inst::MakeRange { start, end, step, .. } => vec![start, end, step],
+            Inst::BuildSeq { items, .. } => items.iter_mut().collect(),
+            Inst::Subscript { container, index, .. } => vec![container, index],
+            Inst::Slice { container, start, end, .. } => vec![container, start, end],
+            Inst::SetSubscript { container, index, value } => vec![container, index, value],
             Inst::BuildConstKeyMap { keys, values, .. } => {
-                let mut used = vec![*keys];
-                used.extend_from_slice(values);
+                let mut used = vec![keys];
+                used.extend(values.iter_mut());
                 used
             }
-            Inst::BuildMap { pairs, .. } => {
-                pairs.iter().flat_map(|(k, v)| [*k, *v]).collect()
-            }
-            Inst::ListExtend { list, source } => vec![*list, *source],
-            Inst::ListAppend { list, value } => vec![*list, *value],
-            Inst::SetAttr { obj, val, .. } => vec![*obj, *val],
+            Inst::BuildMap { pairs, .. } => pairs
+                .iter_mut()
+                .flat_map(|(key, value)| [key, value])
+                .collect(),
+            Inst::ListExtend { list, source } => vec![list, source],
+            Inst::ListAppend { list, value } => vec![list, value],
+            Inst::SetAttr { obj, val, .. } => vec![obj, val],
             Inst::CallStatic { args, .. }
             | Inst::CallBuiltin { args, .. }
             | Inst::MakeGenerator { args, .. }
-            | Inst::Construct { args, .. } => args.clone(),
+            | Inst::Construct { args, .. } => args.iter_mut().collect(),
             Inst::CallMethod { obj, args, .. } => {
-                let mut used = vec![*obj];
-                used.extend_from_slice(args);
+                let mut used = vec![obj];
+                used.extend(args.iter_mut());
                 used
             }
         }
@@ -790,6 +812,22 @@ pub enum Terminator {
         resume: BlockId,
         resume_args: Vec<ValueId>,
     },
+    /// What `degen` leaves where a `Yield` was: suspend with *nothing* crossing.
+    ///
+    /// The difference is the whole pass. `Yield` names values that have to
+    /// survive; by the time this exists they live in frame-backed locals, so the
+    /// only thing left to say is which value goes back to the caller and where
+    /// the entry switch has to land on the next step. Codegen's arm is
+    /// correspondingly total: record the resume point, clear `done`, return.
+    ///
+    /// `resume` is still an edge -- control does reach that block, only later --
+    /// because a pass that could not see it would call the resume half of every
+    /// generator dead code, and the tag lattice would lose every fact that
+    /// crosses a suspension.
+    Suspend {
+        value: ValueId,
+        resume: BlockId,
+    },
     /// Stop the program with a message. Reached only by constructs pyib does not
     /// model -- `throw()` resumed into a `yield from`, a `StopIteration` escaping
     /// a generator body -- where CPython would raise something pyib has no
@@ -839,6 +877,9 @@ impl Terminator {
             Terminator::Yield { resume, resume_args, .. } => {
                 vec![(*resume, resume_args.as_slice())]
             }
+            // Nothing travels: `degen` put it all in locals. The edge remains so
+            // the resume half stays reachable -- see the variant's note.
+            Terminator::Suspend { resume, .. } => vec![(*resume, &[])],
             Terminator::Return(_)
             | Terminator::Trap(_)
             | Terminator::Propagate
@@ -851,22 +892,51 @@ impl Terminator {
     }
 
     pub fn used_values(&self) -> Vec<ValueId> {
-        let mut used = match self {
-            Terminator::Branch { cond, .. } => vec![*cond],
-            Terminator::ForIter { iter, .. } => vec![*iter],
-            Terminator::Return(value) => vec![*value],
-            Terminator::Yield { value, .. } => vec![*value],
+        // A clone rather than a second match, for the reason `Inst::used_values`
+        // gives: one definition of "what does this read", read two ways.
+        let mut copy = self.clone();
+        copy.used_values_mut().into_iter().map(|id| *id).collect()
+    }
+
+    /// Rename what this terminator reads, edge arguments included.
+    pub fn replace_uses(&mut self, map: &BTreeMap<ValueId, ValueId>) {
+        for slot in self.used_values_mut() {
+            if let Some(replacement) = map.get(slot) {
+                *slot = *replacement;
+            }
+        }
+    }
+
+    /// Every value this terminator reads, by mutable reference: the operands
+    /// first, then each edge's arguments in edge order.
+    ///
+    /// `ForIter`'s element is missing on purpose -- the step *defines* it.
+    pub fn used_values_mut(&mut self) -> Vec<&mut ValueId> {
+        match self {
+            Terminator::Jump { args, .. } => args.iter_mut().collect(),
+            Terminator::Branch { cond, then_args, else_args, .. } => {
+                let mut used = vec![cond];
+                used.extend(then_args.iter_mut());
+                used.extend(else_args.iter_mut());
+                used
+            }
+            Terminator::ForIter { iter, body_args, exit_args, .. } => {
+                let mut used = vec![iter];
+                used.extend(body_args.iter_mut());
+                used.extend(exit_args.iter_mut());
+                used
+            }
+            Terminator::Return(value) => vec![value],
+            Terminator::Yield { value, resume_args, .. } => {
+                let mut used = vec![value];
+                used.extend(resume_args.iter_mut());
+                used
+            }
+            Terminator::Suspend { value, .. } => vec![value],
             // The exception `Propagate` leaves with is in flight rather than
             // named, so it reads nothing here.
-            Terminator::Jump { .. }
-            | Terminator::Trap(_)
-            | Terminator::Propagate
-            | Terminator::Unset => Vec::new(),
-        };
-        for (_, args) in self.edges() {
-            used.extend_from_slice(args);
+            Terminator::Trap(_) | Terminator::Propagate | Terminator::Unset => Vec::new(),
         }
-        used
     }
 }
 
