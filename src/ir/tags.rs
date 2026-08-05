@@ -32,6 +32,12 @@ pub type GlobalTags = HashMap<(String, String), Tag>;
 /// or one reached only through method dispatch, never appears here and keeps
 /// `Top`, which is exactly the conservative answer.
 pub type ParamTags = HashMap<(String, usize), Tag>;
+/// What each function returns, by qualified name. Joined over every `Return` in
+/// the function, so a callee that returns a string on one path and a number on
+/// another is `Top` -- the join is the whole point, because the *optimistic*
+/// version of this fact is what the emitter carries and what cannot be trusted
+/// to decide anything (see DESIGN.md, *Stage 4*).
+pub type ReturnTags = HashMap<String, Tag>;
 
 /// What a value is known to be.
 ///
@@ -232,6 +238,20 @@ fn method_result(receiver: Tag, name: &str) -> Tag {
     }
 }
 
+/// The key a `CallStatic` looks its callee up under.
+///
+/// `Func::name` is already `module:qualname`, and a call site usually carries
+/// the bare name, so this is the same qualification `Symbols` would do for the
+/// common case. An aliased cross-module call resolves differently there and
+/// misses here, which reads as `Top` -- imprecise rather than wrong, and the
+/// same answer this pass gave before it could look anything up at all.
+fn qualify(module: &str, name: &str) -> String {
+    match name.contains(':') {
+        true => name.to_owned(),
+        false => format!("{module}:{name}"),
+    }
+}
+
 fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
     // An operand with no tag *yet* is not an operand that could be anything.
     // Answering `Top` here would be a ceiling the join never comes back down
@@ -297,7 +317,7 @@ pub fn infer_tags(func: &Func) -> TagInfo {
 /// global env but no call graph. The binary reaches `infer_tags_full`.
 #[allow(dead_code)]
 pub fn infer_tags_with_globals(func: &Func, module: &str, globals: &GlobalTags) -> TagInfo {
-    infer_tags_full(func, module, globals, &ParamTags::new())
+    infer_tags_full(func, module, globals, &ParamTags::new(), &ReturnTags::new())
 }
 
 /// Infer a tag for every value in `func`, seeding each `LoadGlobal` from
@@ -313,6 +333,7 @@ pub fn infer_tags_full(
     module: &str,
     globals: &GlobalTags,
     params: &ParamTags,
+    returns: &ReturnTags,
 ) -> TagInfo {
     let mut values: HashMap<ValueId, Tag> = HashMap::new();
     // Entry locals per block. `None` until an edge reaches the block, which is
@@ -474,7 +495,18 @@ pub fn infer_tags_full(
                     // Interprocedural, and not modelled: the emitter has
                     // `function_return_tags` for this and the IR has no
                     // equivalent yet.
-                    Inst::CallStatic { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
+                    // What the callee was proved to return, where the whole
+                    // program agrees. This is what lets `child_of(root, \"a\")`
+                    // come back a path rather than `Top`, and so what keeps the
+                    // `.exists()` after it on the path emitter.
+                    Inst::CallStatic { dst, func: callee, .. } => {
+                        let qualname = qualify(module, callee);
+                        let tag = returns
+                            .get(&qualname)
+                            .copied()
+                            .unwrap_or(Tag::Top);
+                        changed |= widen(&mut values, *dst, tag)
+                    }
                     // Building one is the only way to get a generator, so this
                     // is where the tag comes from -- and `GetIter` needs it to
                     // tell a counted loop from driving a generator.

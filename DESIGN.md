@@ -2279,7 +2279,7 @@ the runtime is within noise of the emitter's (288ms against 285ms). That
 equivalence is the point of the stage; the flag stays off only because coverage
 is partial, and widening it is now purely a lowerer problem.
 
-*Since then: 356 units lower and 71 of 88 programs are emitted entirely from the
+*Since then: 356 units lower and 72 of 88 programs are emitted entirely from the
 IR — exceptions, inlined comprehensions and generators included.*
 
 **`Tag::Path` and `Tag::File` closed a whole class of refusal, and left the
@@ -2291,14 +2291,47 @@ guard asks about the receiver instead — a proven path takes the path emitter,
 `Path("a") / "b"` stays a path so `deep.mkdir()` does too, `p.parent.parent`
 chains, and `p.open()` gives `with` the file it insists on.
 
-What it did *not* do is move the count, and that is the useful half of the
-result. Every unit it unblocked hits a second unsettled receiver immediately —
+What it did *not* do is move the count, and that is what named the next pass.
+Every unit it unblocked hit a second unsettled receiver immediately —
 `child_of(root, "a").exists()`, where the receiver is a user function's result
-and `CallStatic` is `Top` by construction. Globals and parameters are inferred
-whole-program; **returns are not**, and that is the missing fourth pass. It has
-to be a real join, `Top` the moment any `return` is unknown, because the
-emitter's optimistic `function_return_tags` is precisely the inference that
-failed eight programs when Stage 4 tried to decode a boxed value with it.
+and `CallStatic` was `Top` by construction.
+
+**So returns are inferred whole-program too, and they had to be solved *with*
+parameters rather than after them.** `def child_of(p, name): return p / name`
+returns a path only once `p` is known to be one, and `p` is known only from the
+call sites — either fixpoint run first reads the other's answer as `Top`. The
+two now alternate until neither moves, and the returns map is **rebuilt from
+scratch each round rather than joined onto the last**: the first round has no
+parameters yet, so it answers `Top`, and `Top` is a ceiling a join never comes
+back down from. Seeding the next round with it froze the wrong answer — the
+symptom was `child_of` staying `Top` while the very same body printed `Path` in
+the final report, which is what made the cause obvious.
+
+It is a real join — `Top` the moment any `return` disagrees, no entry at all
+when a function's returns are not all visible — because the emitter's optimistic
+`function_return_tags` is precisely the inference that failed eight programs
+when Stage 4 tried to decode a boxed value with it. Three terminators are
+deliberately not joined in: `Propagate`, whose packed `None` the caller's
+propagation check redirects past before reading; `Yield`, which belongs to a
+generator and is tagged where it is built; and `Trap`, which does not return.
+
+**A better tag exposed a hole behind the guard it relaxed, which is worth
+recording as a pattern.** With returns inferred, `child_of(root, "a").mkdir()`
+became a *proven* path — so `can_emit` let it through, and emission promptly
+failed with "no class defines a method named 'mkdir'". A path's methods were
+emitted by an arm written inline inside `emit_call`, not by a helper the IR path
+could call the way it calls `emit_string_method` and `emit_list_method`. The
+guard knew about paths; the routing behind it did not. That is the failure
+`can_emit` exists to prevent, arriving from the unusual direction: not a guard
+stricter than the emitter, but one relaxed further than the emitter reaches.
+
+The fix is the extraction the diagnosis named — `emit_path_method`, called by
+both paths, so `CallTarget::PathMethod` and the IR's `BuiltinMethod::Path` arm
+run the same code. One guard had to move with it: a builtin method with keywords
+is refused because those emitters take their arguments positionally and would
+drop the names, but `mkdir(parents=True, exist_ok=True)` *only* takes them by
+keyword and its helper reads them, so paths are the exception. **72 of 88
+programs**, and `pathlib_fs` is one of them.
 
 `can_emit` decides every refusal *before* a block is appended, and has to:
 emission cannot be abandoned halfway, because the blocks are already on the LLVM

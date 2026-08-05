@@ -804,7 +804,8 @@ fn degen_leaves_everything_that_is_not_a_generator_alone() {
 // ----------------------------------------------------------- tag lattice
 
 use super::tags::{
-    infer_global_tags, infer_tags, infer_tags_full, infer_tags_with_globals, ParamTags, Tag,
+    infer_global_tags, infer_tags, infer_tags_full, infer_tags_with_globals, ParamTags,
+    ReturnTags, Tag,
 };
 
 /// The tag of the value a single-block function returns.
@@ -1346,13 +1347,67 @@ fn a_parameter_takes_the_tag_its_callers_agree_on() {
     // in as an argument settle its method routing.
     let (func, returned) = returns_its_param("f", "p");
 
-    let bare = infer_tags_full(&func, "__main__", &Default::default(), &ParamTags::new());
+    let bare = infer_tags_full(
+        &func,
+        "__main__",
+        &Default::default(),
+        &ParamTags::new(),
+        &ReturnTags::new(),
+    );
     assert_eq!(bare.tag(returned), Tag::Top);
 
     let mut params = ParamTags::new();
     params.insert(("f".to_owned(), 0), Tag::Str);
-    let seeded = infer_tags_full(&func, "__main__", &Default::default(), &params);
+    let seeded = infer_tags_full(
+        &func,
+        "__main__",
+        &Default::default(),
+        &params,
+        &ReturnTags::new(),
+    );
     assert_eq!(seeded.tag(returned), Tag::Str);
+}
+
+#[test]
+fn a_call_takes_the_tag_its_callee_returns() {
+    // The fourth whole-program fact. Without it every `CallStatic` is `Top`, so
+    // `child_of(root, "a").exists()` cannot reach the path emitter however well
+    // the argument is known -- which is the case that asked for this pass.
+    let (func, returned) = returns_its_param("f", "p");
+    let mut caller = Func::new("g");
+    let call = caller.new_value();
+    let entry = caller.new_block(0);
+    caller.block_mut(entry).insts.push(Inst::CallStatic {
+        dst: call,
+        func: "f".to_owned(),
+        args: Vec::new(),
+        kwnames: Vec::new(),
+    });
+    caller.block_mut(entry).term = Terminator::Return(call);
+    let _ = returned;
+
+    let bare = infer_tags_full(
+        &caller,
+        "__main__",
+        &Default::default(),
+        &ParamTags::new(),
+        &ReturnTags::new(),
+    );
+    assert_eq!(bare.tag(call), Tag::Top, "no fact, no claim");
+
+    // The callee is keyed by qualname, which is what a bare call site qualifies
+    // to inside its own module.
+    let mut returns = ReturnTags::new();
+    returns.insert("__main__:f".to_owned(), Tag::Path);
+    let seeded = infer_tags_full(
+        &caller,
+        "__main__",
+        &Default::default(),
+        &ParamTags::new(),
+        &returns,
+    );
+    assert_eq!(seeded.tag(call), Tag::Path);
+    let _ = func;
 }
 
 // ------------------------------------------------------------- whole program

@@ -115,6 +115,9 @@ fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<BuiltinMethod> 
         }
         Tag::List | Tag::Tuple if is_list_method(name) => Some(BuiltinMethod::List),
         Tag::Dict if is_dict_method(name) => Some(BuiltinMethod::Dict),
+        // A path's methods now have a helper to reach, so the lattice proving
+        // the receiver is enough to route them.
+        Tag::Path if is_path_method(name) => Some(BuiltinMethod::Path),
         _ => None,
     }
 }
@@ -127,6 +130,8 @@ enum BuiltinMethod {
     /// `count`/`index`, which both `str` and `list` define: the emitter defers
     /// the choice to a runtime tag test rather than assuming list.
     Shared,
+    /// `Path.exists`, `Path.open`, `Path.mkdir`.
+    Path,
     /// `"{}".format(x)`. Not a string method in pyib's sense -- it substitutes
     /// into a template that must be a compile-time constant -- so the emitter
     /// gives it its own call target and so does this.
@@ -360,22 +365,16 @@ fn can_emit(
                     // known string receiver settles `count` and `index`, which
                     // would otherwise fall through and index the *list* tables
                     // with a string id.
-                    if method_kind(state, tags.tag(*obj), name).is_some() {
+                    if let Some(kind) = method_kind(state, tags.tag(*obj), name) {
                         // Only a user method reaches `bind_call_arguments`; a
                         // builtin method's emitter takes its arguments
-                        // positionally and would drop the names silently.
-                        if !kwnames.is_empty() {
+                        // positionally and would drop the names silently. The
+                        // one exception is a path method, whose helper reads the
+                        // names itself -- `mkdir(parents=True, exist_ok=True)`
+                        // *only* takes them that way.
+                        if !kwnames.is_empty() && !matches!(kind, BuiltinMethod::Path) {
                             return Err(format!("'{name}' is a builtin method with keywords"));
                         }
-                        continue;
-                    }
-                    // A path's own methods reach the path emitters through
-                    // `emit_load_attr`'s runtime-tag arm, which the lattice can
-                    // now settle up front.
-                    if state.uses_paths
-                        && is_path_method(name)
-                        && tags.tag(*obj) == ir::tags::Tag::Path
-                    {
                         continue;
                     }
                     if !state.uses_objects() || !state.is_method_name(name) {
@@ -1456,6 +1455,21 @@ fn emit_inst<'ctx>(
                 }
                 Some(BuiltinMethod::Dict) => {
                     emit_dict_method(state, scratch, &instruction, name, bound)?
+                }
+                // The receiver comes off the scratch stack the way every other
+                // builtin method's does, and the helper takes it explicitly.
+                Some(BuiltinMethod::Path) => {
+                    let receiver = pop_value(state, scratch)?;
+                    let value = emit_path_method(
+                        state,
+                        scratch,
+                        &instruction,
+                        name,
+                        receiver,
+                        &bound,
+                        keywords(kwnames).unwrap_or(&[]),
+                    )?;
+                    push_value(state, scratch, value)?
                 }
                 None => emit_method_call(
                     state,

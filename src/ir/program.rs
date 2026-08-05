@@ -34,8 +34,8 @@ use super::degen::{self, Degen, DegenError};
 use super::lower::{self, LowerError};
 use super::names::extract_name;
 use super::symbols::Symbols;
-use super::tags::{self, GlobalTags, ParamTags, Tag, TagInfo};
-use super::types::{Func, Inst};
+use super::tags::{self, GlobalTags, ParamTags, Tag, TagInfo, ReturnTags};
+use super::types::{Func, Inst, Terminator};
 use super::verify::{verify_func, VerifyError};
 use crate::compiler::CodeUnit;
 
@@ -147,6 +147,7 @@ pub struct Program {
     index: HashMap<String, usize>,
     globals: GlobalTags,
     params: ParamTags,
+    returns: ReturnTags,
 }
 
 impl Program {
@@ -190,6 +191,7 @@ impl Program {
             index,
             globals: GlobalTags::new(),
             params: ParamTags::new(),
+            returns: ReturnTags::new(),
         };
 
         // A global's type is whatever any unit writes to it, and a parameter's
@@ -201,7 +203,40 @@ impl Program {
         let lowered = program.lowered_pairs();
         program.globals = tags::infer_global_tags(&lowered);
         let hidden = program.hidden_callees(units, symbols);
-        program.params = infer_param_tags(&lowered, &program.globals, &hidden, symbols);
+        // Returns and parameters are mutually dependent and have to be solved
+        // together, not in sequence. `def child_of(p, name): return p / name`
+        // returns a path only once `p` is known to be one, and `p` is known only
+        // from the call sites -- run either fixpoint first and it reads the
+        // other's answer as `Top`, which is a ceiling neither comes back down
+        // from. Alternating until neither moves costs two extra rounds on the
+        // whole corpus and is what makes `child_of(root, "a").exists()` resolve.
+        for _ in 0..8 {
+            // Recomputed from scratch each round rather than joined onto the
+            // last one. On the first round no parameter is known yet, so a
+            // function returning `p / name` reads `Top` -- and `Top` is a
+            // ceiling a join never comes back down from, which would freeze the
+            // wrong answer for good. Rebuilding lets the better parameters this
+            // round supplies produce a better result.
+            let returns = infer_return_tags(
+                &lowered,
+                &program.globals,
+                &program.params,
+                &hidden,
+                &ReturnTags::new(),
+            );
+            let params = infer_param_tags(
+                &lowered,
+                &program.globals,
+                &returns,
+                &hidden,
+                symbols,
+            );
+            if returns == program.returns && params == program.params {
+                break;
+            }
+            program.returns = returns;
+            program.params = params;
+        }
 
         // The per-unit pass again, this time kept. The parameter fixpoint ran it
         // once per round and discarded the results; the last round's answer is
@@ -212,7 +247,13 @@ impl Program {
             let Lowered::Ok { func, .. } = &program.entries[position].lowered else {
                 continue;
             };
-            let inferred = tags::infer_tags_full(func, &module, &program.globals, &program.params);
+            let inferred = tags::infer_tags_full(
+                func,
+                &module,
+                &program.globals,
+                &program.params,
+                &program.returns,
+            );
             if let Lowered::Ok { func, tags, .. } = &mut program.entries[position].lowered {
                 // Which loops drive a generator is a fact about the iterable, so
                 // it is only answerable now -- the lowerer sees one `FOR_ITER`
@@ -364,9 +405,89 @@ impl Program {
 /// back down from. Starting at `Bottom` lets a real tag propagate hop by hop.
 /// The `Bottom` entries -- parameters no static call reaches -- are stripped at
 /// the end, so codegen sees them missing and falls back to `Top` as before.
+/// What each function returns, joined over every `Return` in it.
+///
+/// The fourth whole-program fact, and the one the emitter has an *unsound*
+/// version of: `function_return_tags` is optimistic, which is why the emitter
+/// demoted it to a hint and why decoding a NaN-boxed value with it failed eight
+/// programs. This one is a join -- a function returning a string on one path and
+/// a number on another is `Top`, and a function whose returns are not all
+/// visible never gets an entry at all.
+///
+/// Three kinds of terminator are deliberately not joined in:
+///
+/// * `Propagate` leaves with an exception in flight, and the caller's
+///   propagation check redirects before it reads the value. The packed `None`
+///   it returns is never observed, so counting it would make almost every
+///   function `Top` for a path nothing takes.
+/// * `Yield` belongs to a generator, whose call site is `MakeGenerator` rather
+///   than `CallStatic` -- it is tagged `Generator` where it is built.
+/// * `Trap` does not return.
+fn infer_return_tags(
+    lowered: &[(String, Func)],
+    globals: &GlobalTags,
+    params: &ParamTags,
+    hidden_callees: &HashSet<String>,
+    seed: &ReturnTags,
+) -> ReturnTags {
+    const MAX_PASSES: usize = 64;
+    let mut returns = seed.clone();
+    // Seeded `Bottom` for the same reason parameters are: a missing entry reads
+    // `Top`, and a function returning the result of another would be joined at
+    // the ceiling on the first round, before that other one was inferred.
+    // A generator is skipped outright -- nothing calls it with `CallStatic`.
+    for (_, func) in lowered {
+        if func.is_generator {
+            continue;
+        }
+        if returns.contains_key(&func.name) {
+            continue;
+        }
+        let start = if hidden_callees.contains(&func.name) {
+            Tag::Top
+        } else {
+            Tag::Bottom
+        };
+        returns.insert(func.name.clone(), start);
+    }
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        for (module, func) in lowered {
+            if func.is_generator {
+                continue;
+            }
+            let tags = tags::infer_tags_full(func, module, globals, params, &returns);
+            for block in &func.blocks {
+                let Terminator::Return(value) = &block.term else {
+                    continue;
+                };
+                let tag = tags.tag(*value);
+                if tag == Tag::Bottom {
+                    continue;
+                }
+                let existing = returns.get(&func.name).copied().unwrap_or(Tag::Bottom);
+                let joined = existing.join(tag);
+                if joined != existing {
+                    returns.insert(func.name.clone(), joined);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    // A function still `Bottom` returns from nowhere the pass could see -- every
+    // path propagates, or the returns were all unreachable. `Top` is what a
+    // missing entry means, and it is what such a function has to be.
+    returns.retain(|_, tag| *tag != Tag::Bottom);
+    returns
+}
+
 fn infer_param_tags(
     lowered: &[(String, Func)],
     globals: &GlobalTags,
+    returns: &ReturnTags,
     hidden_callees: &HashSet<String>,
     symbols: &Symbols,
 ) -> ParamTags {
@@ -393,7 +514,7 @@ fn infer_param_tags(
     for _ in 0..MAX_PASSES {
         let mut changed = false;
         for (module, func) in lowered {
-            let tags = tags::infer_tags_full(func, module, globals, &params);
+            let tags = tags::infer_tags_full(func, module, globals, &params, returns);
             for block in &func.blocks {
                 for inst in &block.insts {
                     let Inst::CallStatic { func: callee, args, .. } = inst else {

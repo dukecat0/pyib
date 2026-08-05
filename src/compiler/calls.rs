@@ -397,6 +397,81 @@ pub(crate) fn emit_build_tuple_value<'ctx>(
     Ok(tuple)
 }
 
+/// One of `Path`'s three methods, given its receiver and arguments.
+///
+/// Extracted from `emit_call`'s `CallTarget::PathMethod` arm so the IR path can
+/// reach it the way it reaches `emit_string_method` and `emit_list_method`. It
+/// was inline, and that is exactly why a proven path failed with "no class
+/// defines a method named 'mkdir'": `can_emit` could tell the receiver was a
+/// path, and codegen had nowhere to send it.
+pub(crate) fn emit_path_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    receiver: RuntimeValue<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    match name {
+        "exists" => {
+            if !args.is_empty() {
+                return Err(error_at(
+                    instruction,
+                    format!("Path.exists takes no arguments, got {}", args.len()),
+                ));
+            }
+            emit_path_exists(state, receiver)
+        }
+        "open" => {
+            if !args.is_empty() {
+                return Err(error_at(
+                    instruction,
+                    "Path.open() takes no arguments; mode and encoding are not modelled",
+                ));
+            }
+            emit_path_open(state, instruction, receiver)
+        }
+        "mkdir" => {
+            if let Some(unknown) = names
+                .iter()
+                .find(|name| !matches!(name.as_str(), "parents" | "exist_ok"))
+            {
+                return Err(error_at(
+                    instruction,
+                    format!("Path.mkdir does not support the '{unknown}' argument"),
+                ));
+            }
+            if args.len() != names.len() {
+                return Err(error_at(
+                    instruction,
+                    "Path.mkdir takes its arguments by keyword",
+                ));
+            }
+            // Absent means false, matching pathlib's defaults; present
+            // means whatever the value is truthy as, decided at
+            // runtime.
+            let flag = |state: &mut CompilerState<'ctx>,
+                            key: &str|
+             -> Result<IntValue<'ctx>, String> {
+                match names.iter().position(|name| name == key) {
+                    Some(position) => emit_truthy(state, unit, args[position]),
+                    None => Ok(state.context.bool_type().const_zero()),
+                }
+            };
+            let parents = flag(state, "parents")?;
+            let exist_ok = flag(state, "exist_ok")?;
+            emit_path_mkdir(state, instruction, receiver, parents, exist_ok)
+        }
+        _ => {
+            return Err(error_at(
+                instruction,
+                format!("'Path.{name}' is not supported"),
+            ))
+        }
+    }
+}
+
 pub(crate) fn emit_call<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -702,64 +777,15 @@ pub(crate) fn emit_call<'ctx>(
             // The receiver sits below the explicit arguments, the same way it
             // does for a list or string method.
             let receiver = pop_value(state, unit)?;
-            let names = kw_names.as_deref().unwrap_or(&[]);
-            let value = match name.as_str() {
-                "exists" => {
-                    if !args.is_empty() {
-                        return Err(error_at(
-                            instruction,
-                            format!("Path.exists takes no arguments, got {}", args.len()),
-                        ));
-                    }
-                    emit_path_exists(state, receiver)?
-                }
-                "open" => {
-                    if !args.is_empty() {
-                        return Err(error_at(
-                            instruction,
-                            "Path.open() takes no arguments; mode and encoding are not modelled",
-                        ));
-                    }
-                    emit_path_open(state, instruction, receiver)?
-                }
-                "mkdir" => {
-                    if let Some(unknown) = names
-                        .iter()
-                        .find(|name| !matches!(name.as_str(), "parents" | "exist_ok"))
-                    {
-                        return Err(error_at(
-                            instruction,
-                            format!("Path.mkdir does not support the '{unknown}' argument"),
-                        ));
-                    }
-                    if args.len() != names.len() {
-                        return Err(error_at(
-                            instruction,
-                            "Path.mkdir takes its arguments by keyword",
-                        ));
-                    }
-                    // Absent means false, matching pathlib's defaults; present
-                    // means whatever the value is truthy as, decided at
-                    // runtime.
-                    let flag = |state: &mut CompilerState<'ctx>,
-                                    key: &str|
-                     -> Result<IntValue<'ctx>, String> {
-                        match names.iter().position(|name| name == key) {
-                            Some(position) => emit_truthy(state, unit, args[position]),
-                            None => Ok(state.context.bool_type().const_zero()),
-                        }
-                    };
-                    let parents = flag(state, "parents")?;
-                    let exist_ok = flag(state, "exist_ok")?;
-                    emit_path_mkdir(state, instruction, receiver, parents, exist_ok)?
-                }
-                _ => {
-                    return Err(error_at(
-                        instruction,
-                        format!("'Path.{name}' is not supported"),
-                    ))
-                }
-            };
+            let value = emit_path_method(
+                state,
+                unit,
+                instruction,
+                &name,
+                receiver,
+                &args,
+                kw_names.as_deref().unwrap_or(&[]),
+            )?;
             push_value(state, unit, value)
         }
         // `assert cond, msg`: the message rides in the self slot, so it is
