@@ -561,6 +561,11 @@ pub fn infer_tags_full(
                     Inst::ExcClass { dst, .. } => {
                         changed |= widen(&mut values, *dst, Tag::ExcClass)
                     }
+                    // `__exit__` returning false is what re-raises an exception
+                    // from the body, and pyib's always does.
+                    Inst::ContextExit { dst, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::Bool)
+                    }
                     Inst::ExcMatches { dst, .. } => changed |= widen(&mut values, *dst, Tag::Bool),
                     Inst::SetCause { .. }
                     | Inst::Raise { .. }

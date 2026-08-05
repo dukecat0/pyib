@@ -375,6 +375,18 @@ pub enum Inst {
         /// gets because it is the same function.
         kwnames: Vec<String>,
     },
+    /// Leaving a `with` block: `__exit__(None, None, None)`.
+    ///
+    /// pyib's only context manager is a file, and `Path.open()` has already read
+    /// it in full, so there is nothing to release and the call evaluates to
+    /// `False` -- an exception in the body is re-raised. It is an instruction
+    /// rather than the constant it lowers to so the requirement stays checkable:
+    /// codegen refuses a manager it cannot prove is a file, which is what the
+    /// emitter refuses at `BEFORE_WITH`.
+    ContextExit {
+        dst: ValueId,
+        manager: ValueId,
+    },
     /// `gen(...)` where `gen` is a generator function: reserve a frame and
     /// leave it suspended at its first resume point.
     ///
@@ -615,6 +627,7 @@ impl Inst {
             | Inst::CallMethod { dst, .. }
             | Inst::CallStatic { dst, .. }
             | Inst::MakeGenerator { dst, .. }
+            | Inst::ContextExit { dst, .. }
             | Inst::CallBuiltin { dst, .. }
             | Inst::FormatValue { dst, .. }
             | Inst::BuildString { dst, .. }
@@ -731,6 +744,7 @@ impl Inst {
             Inst::BuildString { parts, .. } => parts.iter_mut().collect(),
             Inst::MakeFunction { code, .. } => vec![code],
             Inst::GetAttr { obj, .. } => vec![obj],
+            Inst::ContextExit { manager, .. } => vec![manager],
             Inst::GetIter { iterable, .. } => vec![iterable],
             Inst::MakeRange { start, end, step, .. } => vec![start, end, step],
             Inst::BuildSeq { items, .. } => items.iter_mut().collect(),

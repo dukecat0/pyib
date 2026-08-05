@@ -118,6 +118,9 @@ fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<BuiltinMethod> 
         // A path's methods now have a helper to reach, so the lattice proving
         // the receiver is enough to route them.
         Tag::Path if is_path_method(name) => Some(BuiltinMethod::Path),
+        // A file is its contents: `.read()` is a retag and `.close()` has
+        // nothing to release.
+        Tag::File if matches!(name, "read" | "close") => Some(BuiltinMethod::File),
         _ => None,
     }
 }
@@ -132,6 +135,8 @@ enum BuiltinMethod {
     Shared,
     /// `Path.exists`, `Path.open`, `Path.mkdir`.
     Path,
+    /// `file.read`, `file.close`.
+    File,
     /// `"{}".format(x)`. Not a string method in pyib's sense -- it substitutes
     /// into a template that must be a compile-time constant -- so the emitter
     /// gives it its own call target and so does this.
@@ -321,6 +326,18 @@ fn can_emit(
         }
         for inst in &block.insts {
             match inst {
+                // pyib models no `__enter__`/`__exit__`, so its only context
+                // manager is a file -- what `BEFORE_WITH` checks in the emitter.
+                // The lowerer runs before the lattice, so the check lands here,
+                // on the tag `Path.open()` carries.
+                ir::Inst::ContextExit { manager, .. } => {
+                    if tags.tag(*manager) != ir::tags::Tag::File {
+                        return Err(format!(
+                            "`with` on a {:?}, which has no __exit__",
+                            tags.tag(*manager)
+                        ));
+                    }
+                }
                 // The class code is assigned over the whole compile, and a name
                 // that reaches none is a compile error rather than a fallback --
                 // so it is decided here, before a block is appended.
@@ -1458,6 +1475,23 @@ fn emit_inst<'ctx>(
                 }
                 // The receiver comes off the scratch stack the way every other
                 // builtin method's does, and the helper takes it explicitly.
+                // The file was read in full at `open`, so `read` is a retag
+                // and `close` has nothing to do -- the same two answers the
+                // emitter's `CallTarget::FileMethod` arm gives.
+                Some(BuiltinMethod::File) => {
+                    let receiver = pop_value(state, scratch)?;
+                    if !bound.is_empty() {
+                        return Err(format!("file.{name}() takes no arguments"));
+                    }
+                    let value = match name.as_str() {
+                        "close" => none_value(state),
+                        _ => RuntimeValue::new(
+                            receiver.payload(),
+                            tag_const(state, TAG_STRING),
+                        ),
+                    };
+                    push_value(state, scratch, value)?
+                }
                 Some(BuiltinMethod::Path) => {
                     let receiver = pop_value(state, scratch)?;
                     let value = emit_path_method(
@@ -1730,6 +1764,16 @@ fn emit_inst<'ctx>(
         }
         // The landing pad's body, minus the two things SSA removes: there is no
         // `sp` to rewind, and what the pad pushed is a block parameter now.
+        // Nothing to release: the file was read in full at open. `False` is
+        // what re-raises an exception from the body, and `can_emit` has checked
+        // the manager really is a file.
+        ir::Inst::ContextExit { dst, manager } => {
+            let _ = lookup(values, *manager, &func.name)?;
+            values.insert(
+                *dst,
+                RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_BOOL)),
+            );
+        }
         ir::Inst::Catch { dst } => {
             values.insert(*dst, emit_catch_current(state)?);
         }

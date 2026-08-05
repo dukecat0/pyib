@@ -209,6 +209,9 @@ enum Callee {
     ModuleRef(String),
     /// `os.path.join(...)`: a builtin module's function, named qualified.
     Stdlib(String),
+    /// The `__exit__` call a `with` block ends with. The manager sits on the
+    /// value stack under the three `None`s CPython passes it.
+    ContextExit,
     /// An exception class already pushed as a value: the callee sits on the
     /// value stack beneath the arguments, which is where the emitter leaves it
     /// too. `ValueError("x")` reaches its `CALL` this way.
@@ -584,6 +587,8 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "CLEANUP_THROW"
             | "CALL_INTRINSIC_1"
             | "RETURN_GENERATOR"
+            | "BEFORE_WITH"
+            | "WITH_EXCEPT_START"
             | "PUSH_EXC_INFO"
             | "POP_EXCEPT"
             | "CHECK_EXC_MATCH"
@@ -1862,6 +1867,26 @@ fn lower_inst(
         // `PUSH_NULL` for either, so the marker is pushed here and dropped by
         // the raise when no call turned up -- which is exactly what the emitter
         // does with its own `CallTarget::AssertionError`.
+        // `with cm as name:`. CPython pops the manager and pushes its bound
+        // `__exit__` followed by `__enter__()`'s result; pyib has no objects
+        // with those methods -- only a file, which is its own `__enter__` -- so
+        // both slots get the manager itself.
+        "BEFORE_WITH" => {
+            let manager = lowering.pop(instruction)?;
+            lowering.callees.push(Callee::ContextExit);
+            lowering.push(manager);
+            lowering.push(manager);
+        }
+        // The exception path's `__exit__`: same answer, and it pushes without
+        // consuming the exception triple below it.
+        "WITH_EXCEPT_START" => {
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::Const {
+                dst,
+                value: Const::Bool(false),
+            });
+            lowering.push(dst);
+        }
         "LOAD_ASSERTION_ERROR" => {
             let dst = lowering.func.new_value();
             lowering.func.block_mut(block).insts.push(Inst::ExcClass {
@@ -2309,6 +2334,16 @@ fn lower_inst(
                     Inst::MakeGenerator { dst, func: name, args, kwnames }
                 }
                 Callee::Static(name) => Inst::CallStatic { dst, func: name, args, kwnames },
+                // `__exit__(None, None, None)` comes out as `CALL 2`, not
+                // `CALL 3`: 3.12 counts arguments *after* the callable and its
+                // self slot, and here the first `None` sits in the self slot.
+                // So two more values come off beyond the counted arguments --
+                // that `None`, and the manager standing in for `__exit__`.
+                Callee::ContextExit => {
+                    let _self_slot = lowering.pop(instruction)?;
+                    let manager = lowering.pop(instruction)?;
+                    Inst::ContextExit { dst, manager }
+                }
                 // The class was pushed as a value, so it comes back off the
                 // stack beneath the arguments that were just taken.
                 Callee::ExcClassValue => {

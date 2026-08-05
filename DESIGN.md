@@ -2279,8 +2279,27 @@ the runtime is within noise of the emitter's (288ms against 285ms). That
 equivalence is the point of the stage; the flag stays off only because coverage
 is partial, and widening it is now purely a lowerer problem.
 
-*Since then: 356 units lower and 72 of 88 programs are emitted entirely from the
-IR — exceptions, inlined comprehensions and generators included.*
+*Since then: 357 units lower and 73 of 88 programs are emitted entirely from the
+IR — exceptions, inlined comprehensions, generators and `with` included.*
+
+**`with` is stack shape and one instruction.** pyib models no
+`__enter__`/`__exit__`, so its only context manager is a file that
+`Path.open()` has already read in full: leaving the block releases nothing and
+evaluates to `False`, which is what re-raises an exception from the body.
+`ContextExit` exists as an instruction rather than the constant it lowers to so
+that the requirement stays checkable — codegen refuses a manager it cannot prove
+is a `File`, which is the check the emitter makes at `BEFORE_WITH` and which
+only became possible once `Tag::File` existed.
+
+The bug worth recording is the arithmetic. `__exit__(None, None, None)` comes
+out of 3.12 as **`CALL 2`, not `CALL 3`**: the count is of arguments *after* the
+callable and its self slot, and here the first `None` sits in the self slot. The
+lowerer took the counted arguments and stopped, so the manager stayed on the
+stack and the block after the `with` was entered with one value on the normal
+path and none on the exception path — reported, precisely, as
+`bb3 is entered with 0 value(s) on one path and 1 on another`. Two more values
+come off beyond the counted arguments: that `None`, and the manager standing in
+for `__exit__`.
 
 **`Tag::Path` and `Tag::File` closed a whole class of refusal, and left the
 class behind it visible.** A path's attributes and methods live nowhere near an

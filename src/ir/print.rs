@@ -121,6 +121,7 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::BuildString { dst, parts } => {
             format!("{dst} = concat {}", render_args(parts))
         }
+        Inst::ContextExit { dst, manager } => format!("{dst} = exit {manager}"),
         Inst::Catch { dst } => format!("{dst} = catch"),
         Inst::ExcClass { dst, name } => format!("{dst} = exception {name}"),
         Inst::MakeExc { dst, cls, args } => {
