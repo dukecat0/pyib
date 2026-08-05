@@ -601,6 +601,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "COPY"
             | "SWAP"
             | "UNPACK_SEQUENCE"
+            | "UNPACK_EX"
             | "CALL"
             | "CALL_FUNCTION"
             | "CALL_METHOD"
@@ -1953,6 +1954,124 @@ fn lower_inst(
                     dst: position,
                     value: Const::Int(index as i64),
                 });
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Subscript {
+                    dst,
+                    container: sequence,
+                    index: position,
+                });
+                lowering.push(dst);
+            }
+        }
+        // `a, *rest = xs`, and the two other shapes it comes in. CPython
+        // builds the starred list with a loop; here it is a *slice*, and the
+        // fixed targets are subscripts -- which is the same trick
+        // `UNPACK_SEQUENCE` uses and needs no instruction of its own.
+        //
+        // The counts are the two halves of the oparg: how many targets before
+        // the star, and how many after. Everything between them is the star's,
+        // and where that starts and ends depends on the length, so `len` becomes
+        // an ordinary value and the arithmetic ordinary instructions.
+        //
+        // Pushed in reverse, because the `STORE`s that follow take them off the
+        // stack in source order.
+        "UNPACK_EX" => {
+            let Some(arg) = instruction.arg.and_then(|value| usize::try_from(value).ok()) else {
+                return Err(lowering.refuse(Some(instruction), "UNPACK_EX missing its counts"));
+            };
+            let before = arg & 0xFF;
+            let after = (arg >> 8) & 0xFF;
+            let sequence = lowering.pop(instruction)?;
+
+            let mut constant = |lowering: &mut Lowering<'_>, value: i64| {
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Const {
+                    dst,
+                    value: Const::Int(value),
+                });
+                dst
+            };
+            // `len(xs) - after`, where the star stops and the trailing targets
+            // begin. Only built when something needs it.
+            let tail_start = if after > 0 {
+                let length = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::CallBuiltin {
+                    dst: length,
+                    builtin: Builtin::Len,
+                    args: vec![sequence],
+                });
+                let count = constant(lowering, after as i64);
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Bin {
+                    dst,
+                    op: BinOp::Sub,
+                    lhs: length,
+                    rhs: count,
+                    offset: instruction.offset,
+                });
+                Some(dst)
+            } else {
+                None
+            };
+
+            // Trailing targets first: `xs[len - after + k]`.
+            for index in (0..after).rev() {
+                let base = tail_start.expect("a trailing target implies a tail start");
+                let position = match index {
+                    0 => base,
+                    _ => {
+                        let step = constant(lowering, index as i64);
+                        let dst = lowering.func.new_value();
+                        lowering.func.block_mut(block).insts.push(Inst::Bin {
+                            dst,
+                            op: BinOp::Add,
+                            lhs: base,
+                            rhs: step,
+                            offset: instruction.offset,
+                        });
+                        dst
+                    }
+                };
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Subscript {
+                    dst,
+                    container: sequence,
+                    index: position,
+                });
+                lowering.push(dst);
+            }
+
+            // Then the star: everything from `before` up to where the tail
+            // begins, which is the end when there is no tail.
+            let start = constant(lowering, before as i64);
+            let end = match tail_start {
+                Some(end) => end,
+                None => constant(lowering, 0),
+            };
+            let sliced = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::Slice {
+                dst: sliced,
+                container: sequence,
+                start,
+                end,
+                start_none: false,
+                end_none: tail_start.is_none(),
+            });
+            // A star target is always a *list*, whatever it unpacked: slicing a
+            // tuple gives a tuple, and `a, *rest = (1, 2, 3)` binds `rest` to a
+            // list in CPython. The emitter allocates a fresh list here too, so
+            // the copy is what both paths do rather than an extra one.
+            let star = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::CallBuiltin {
+                dst: star,
+                builtin: Builtin::List,
+                args: vec![sliced],
+            });
+            lowering.push(star);
+
+            // And the leading targets, `xs[0..before]`.
+            for index in (0..before).rev() {
+                let position = constant(lowering, index as i64);
                 let dst = lowering.func.new_value();
                 lowering.func.block_mut(block).insts.push(Inst::Subscript {
                     dst,

@@ -2282,6 +2282,21 @@ is partial, and widening it is now purely a lowerer problem.
 *Since then: 357 units lower and 73 of 88 programs are emitted entirely from the
 IR — exceptions, inlined comprehensions, generators and `with` included.*
 
+**`UNPACK_EX` needed no instruction, which is the second time that answer has
+come up.** `head, *middle, tail = xs` looks like it wants one — the emitter
+builds the starred list with a loop of its own — but the star is a *slice* and
+the fixed targets are subscripts, and where the slice stops depends on the
+length, so `len` becomes an ordinary value and `len - after` ordinary
+arithmetic. That is the same shape `UNPACK_SEQUENCE` already had, and the same
+answer `with` gave: the construct is stack discipline over instructions that
+exist.
+
+One correction the differential suite made, and it is the sort only running the
+code finds: slicing a tuple gives a tuple, but **a star target is a list
+whatever it unpacked** — `a, *rest = (1, 2, 3)` binds a list in CPython. So the
+slice is copied through `list()`, which is what the emitter's own allocation
+does anyway. 74 of 88 programs.
+
 **One table, three readers.** Adding a builtin type meant editing it into every
 place that asks a question about one — `Path` measured 38 sites across 12 files
 — and three of those sites ask the *same* question in different words: which

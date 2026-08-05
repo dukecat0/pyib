@@ -1369,6 +1369,35 @@ fn a_parameter_takes_the_tag_its_callers_agree_on() {
 }
 
 #[test]
+fn star_unpacking_is_subscripts_and_a_slice() {
+    // `head, *middle, tail = xs`. The star's bounds depend on the length, so
+    // `len` becomes an ordinary value and the arithmetic ordinary instructions
+    // -- no instruction of its own, the same way `UNPACK_SEQUENCE` needs none.
+    let unit = function(
+        "m",
+        vec![
+            instruction("LOAD_NAME").val(json!("xs")),
+            // one before the star, one after: 1 | (1 << 8)
+            instruction("UNPACK_EX").count(1 + (1 << 8)),
+            instruction("STORE_NAME").val(json!("head")),
+            instruction("STORE_NAME").val(json!("middle")),
+            instruction("STORE_NAME").val(json!("tail")),
+            instruction("RETURN_CONST").val(serde_json::Value::Null),
+        ],
+    )
+    .as_module_body();
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let text = print_func(&func);
+    assert!(text.contains("builtin len("), "the tail is found from the length: {text}");
+    assert!(text.contains(" - "), "and `len - after` is a subtraction: {text}");
+    // The star is a slice, then copied: a star target is a list even when what
+    // it unpacked was a tuple.
+    assert!(text.contains("builtin list("), "got {text}");
+}
+
+#[test]
 fn one_table_answers_what_a_builtin_has() {
     use super::builtins;
 
