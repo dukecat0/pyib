@@ -26,7 +26,7 @@ pub(crate) fn emit_get_iter<'ctx>(
     // local both keep their tag and are unaffected.
     if !state.generators.is_empty()
         && iterable.known_tag.is_none()
-        && iterable.runtime.tag.get_zero_extended_constant().is_none()
+        && iterable.runtime.tag().get_zero_extended_constant().is_none()
     {
         // The counted loop below would read the generator id as a list id and
         // quietly iterate nothing, so check at runtime and stop instead. Only
@@ -41,7 +41,7 @@ pub(crate) fn emit_get_iter<'ctx>(
             .builder
             .build_int_compare(
                 inkwell::IntPredicate::EQ,
-                iterable.runtime.tag,
+                iterable.runtime.tag(),
                 tag_const(state, TAG_GENERATOR),
                 "iter_is_generator",
             )
@@ -127,7 +127,7 @@ pub(crate) fn emit_get_iter<'ctx>(
         } else {
             (
                 state.f64_type.const_float(0.0),
-                iterable.runtime.value,
+                iterable.runtime.payload(),
                 state.f64_type.const_float(1.0),
             )
         }
@@ -135,7 +135,7 @@ pub(crate) fn emit_get_iter<'ctx>(
         // A string is counted like a sequence and ends at its length. Reading
         // that from the compile-time tag also keeps a string id away from the
         // list and dict length tables below, which are indexed by the payload.
-        let length = emit_string_char_count(state, iterable.runtime.value)?;
+        let length = emit_string_char_count(state, iterable.runtime.payload())?;
         let length_f64 = state
             .builder
             .build_unsigned_int_to_float(length, state.f64_type, "string_iter_len_f64")
@@ -245,7 +245,7 @@ fn emit_tagged_iter_end<'ctx>(
             .builder
             .build_int_compare(
                 inkwell::IntPredicate::EQ,
-                iterable.tag,
+                iterable.tag(),
                 tag_const(state, *tag),
                 &format!("iterable_is_{tag}"),
             )
@@ -357,7 +357,7 @@ pub(crate) fn emit_runtime_iter_end<'ctx>(
     unit: &mut UnitState<'ctx>,
     iterable: RuntimeValue<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
-    let mut end = iterable.value;
+    let mut end = iterable.payload();
     if state.uses_list {
         end = emit_tagged_iter_end(
             state,
@@ -391,7 +391,7 @@ pub(crate) fn emit_runtime_iter_end<'ctx>(
         // `pyib_str_char_at` indexes by. This arm is the one `yield from` and a
         // loop over an untagged value take, so a byte count here yielded one
         // item per *byte*.
-        |state, _| emit_string_char_count(state, iterable.value),
+        |state, _| emit_string_char_count(state, iterable.payload()),
     )
 }
 
@@ -530,10 +530,7 @@ pub(crate) fn emit_for_iter<'ctx>(
             state,
             unit,
             StackValueInfo {
-                runtime: RuntimeValue {
-                    value: current,
-                    tag: tag_const(state, TAG_NUMBER),
-                },
+                runtime: RuntimeValue::new(current, tag_const(state, TAG_NUMBER)),
                 known_string_id: None,
                 known_tag: Some(TAG_NUMBER),
                 known_argparser_id: None,
@@ -643,11 +640,11 @@ pub(crate) fn emit_send<'ctx>(
     let item = emit_iter_item(state, unit, sub_info, step.current)?;
     state
         .builder
-        .build_store(value_ptr, item.value)
+        .build_store(value_ptr, item.payload())
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(tag_ptr, item.tag)
+        .build_store(tag_ptr, item.tag())
         .map_err(builder_error)?;
     state
         .builder
@@ -660,11 +657,11 @@ pub(crate) fn emit_send<'ctx>(
     let none = none_value(state);
     state
         .builder
-        .build_store(value_ptr, none.value)
+        .build_store(value_ptr, none.payload())
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(tag_ptr, none.tag)
+        .build_store(tag_ptr, none.tag())
         .map_err(builder_error)?;
     state
         .builder
@@ -684,7 +681,7 @@ pub(crate) fn emit_send<'ctx>(
         .build_load(state.i32_type, tag_ptr, "send_tag_load")
         .map_err(builder_error)?
         .into_int_value();
-    push_value(state, unit, RuntimeValue { value, tag })?;
+    push_value(state, unit, RuntimeValue::new(value, tag))?;
     state
         .builder
         .build_conditional_branch(step.has_next, yield_bb, end_bb)

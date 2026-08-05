@@ -41,7 +41,7 @@ pub(crate) fn emit_string_parts<'ctx>(
         .iter()
         .map(|part| {
             part.known_string_id
-                .or_else(|| const_string_id(state, part.runtime.value))
+                .or_else(|| const_string_id(state, part.runtime.payload()))
         })
         .collect::<Option<Vec<_>>>();
 

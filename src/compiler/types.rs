@@ -561,10 +561,33 @@ impl<'ctx> CompilerState<'ctx> {
     }
 }
 
+/// One Python value, as codegen carries it.
+///
+/// The fields are private on purpose: this is the seam the NaN-boxed
+/// representation goes in behind (DESIGN.md, *Stage 4*). Today it is the pair it
+/// always was — an `f64` payload and a tag beside it — and tomorrow it is one
+/// `i64` with the tag in the exponent bits. Nothing outside this file may take
+/// it apart, so "how is a value represented" has exactly one answer and one
+/// place to change it.
 #[derive(Copy, Clone)]
 pub(crate) struct RuntimeValue<'ctx> {
-    pub(crate) value: FloatValue<'ctx>,
-    pub(crate) tag: IntValue<'ctx>,
+    value: FloatValue<'ctx>,
+    tag: IntValue<'ctx>,
+}
+
+impl<'ctx> RuntimeValue<'ctx> {
+    pub(crate) fn new(value: FloatValue<'ctx>, tag: IntValue<'ctx>) -> Self {
+        Self { value, tag }
+    }
+
+    /// The payload: a number, or the id of whatever the tag says this is.
+    pub(crate) fn payload(&self) -> FloatValue<'ctx> {
+        self.value
+    }
+
+    pub(crate) fn tag(&self) -> IntValue<'ctx> {
+        self.tag
+    }
 }
 
 #[derive(Copy, Clone)]

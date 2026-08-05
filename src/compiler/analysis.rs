@@ -64,17 +64,17 @@ pub(crate) fn const_runtime_value<'ctx>(
             let id = *state.string_ids.get(value).ok_or_else(|| {
                 error_at(instruction, "string constant missing from string table")
             })?;
-            return Ok(RuntimeValue {
-                value: state.f64_type.const_float(id as f64),
-                tag: tag_const(state, TAG_STRING),
-            });
+            return Ok(RuntimeValue::new(
+                state.f64_type.const_float(id as f64),
+                tag_const(state, TAG_STRING)),
+            );
         }
     }
 
-    Ok(RuntimeValue {
-        value: state.f64_type.const_float(const_number(instruction)?),
-        tag: tag_const(state, const_tag(instruction)),
-    })
+    Ok(RuntimeValue::new(
+        state.f64_type.const_float(const_number(instruction)?),
+        tag_const(state, const_tag(instruction)),
+    ))
 }
 
 pub(crate) fn const_array_values<'ctx>(
@@ -98,21 +98,21 @@ pub(crate) fn const_json_runtime_value<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     match value {
         JsonValue::Number(number) => {
-            Ok(RuntimeValue {
-                value: state.f64_type.const_float(number.as_f64().ok_or_else(|| {
-                    error_at(instruction, "numeric list constant is not supported")
+            Ok(RuntimeValue::new(
+                state.f64_type.const_float(number.as_f64().ok_or_else(|| {
+                error_at(instruction, "numeric list constant is not supported")
                 })?),
-                tag: tag_const(state, TAG_NUMBER),
-            })
+                tag_const(state, TAG_NUMBER),
+            ))
         }
-        JsonValue::Bool(value) => Ok(RuntimeValue {
-            value: state.f64_type.const_float(if *value { 1.0 } else { 0.0 }),
-            tag: tag_const(state, TAG_BOOL),
-        }),
-        JsonValue::Null => Ok(RuntimeValue {
-            value: state.f64_type.const_float(0.0),
-            tag: tag_const(state, TAG_NONE),
-        }),
+        JsonValue::Bool(value) => Ok(RuntimeValue::new(
+            state.f64_type.const_float(if *value { 1.0 } else { 0.0 }),
+            tag_const(state, TAG_BOOL),
+        )),
+        JsonValue::Null => Ok(RuntimeValue::new(
+            state.f64_type.const_float(0.0),
+            tag_const(state, TAG_NONE)),
+        ),
         JsonValue::String(text) => {
             let id = *state.string_ids.get(text).ok_or_else(|| {
                 error_at(
@@ -120,10 +120,10 @@ pub(crate) fn const_json_runtime_value<'ctx>(
                     "string list constant missing from string table",
                 )
             })?;
-            Ok(RuntimeValue {
-                value: state.f64_type.const_float(id as f64),
-                tag: tag_const(state, TAG_STRING),
-            })
+            Ok(RuntimeValue::new(
+                state.f64_type.const_float(id as f64),
+                tag_const(state, TAG_STRING)),
+            )
         }
         JsonValue::Array(_) | JsonValue::Object(_) => Err(error_at(
             instruction,
@@ -146,10 +146,7 @@ pub(crate) fn tag_const<'ctx>(state: &CompilerState<'ctx>, tag: u64) -> IntValue
 }
 
 pub(crate) fn none_value<'ctx>(state: &CompilerState<'ctx>) -> RuntimeValue<'ctx> {
-    RuntimeValue {
-        value: state.f64_type.const_float(0.0),
-        tag: tag_const(state, TAG_NONE),
-    }
+    RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_NONE))
 }
 
 /// Return tag per function, or `None` where the returns disagree.

@@ -8,10 +8,7 @@ pub(crate) fn push_bool<'ctx>(
     push_value(
         state,
         unit,
-        RuntimeValue {
-            value,
-            tag: tag_const(state, TAG_BOOL),
-        },
+        RuntimeValue::new(value, tag_const(state, TAG_BOOL)),
     )
 }
 
@@ -20,14 +17,14 @@ pub(crate) fn push_value<'ctx>(
     unit: &mut UnitState<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let known_string_id = if is_const_string_tag(state, value.tag) {
-        const_string_id(state, value.value)
+    let known_string_id = if is_const_string_tag(state, value.tag()) {
+        const_string_id(state, value.payload())
     } else {
         None
     };
-    let known_tag = value.tag.get_zero_extended_constant();
+    let known_tag = value.tag().get_zero_extended_constant();
     let known_argparser_id = if known_tag == Some(TAG_ARGPARSER) {
-        value.value.get_constant().map(|(raw, _)| raw as usize)
+        value.payload().get_constant().map(|(raw, _)| raw as usize)
     } else {
         None
     };
@@ -63,7 +60,7 @@ pub(crate) fn push_value_info<'ctx>(
     };
     state
         .builder
-        .build_store(slot, value.value)
+        .build_store(slot, value.payload())
         .map_err(builder_error)?;
     let tag_slot = unsafe {
         state
@@ -78,7 +75,7 @@ pub(crate) fn push_value_info<'ctx>(
     };
     state
         .builder
-        .build_store(tag_slot, value.tag)
+        .build_store(tag_slot, value.tag())
         .map_err(builder_error)?;
     let next_sp = state
         .builder
@@ -180,7 +177,7 @@ pub(crate) fn pop_value_info<'ctx>(
         .map_err(builder_error)?
         .into_int_value();
     Ok(StackValueInfo {
-        runtime: RuntimeValue { value, tag },
+        runtime: RuntimeValue::new(value, tag),
         known_string_id,
         known_tag,
         known_argparser_id,

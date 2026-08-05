@@ -18,13 +18,13 @@ pub(crate) fn emit_environ_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result
         .builder
         .build_store(state.env_dict_ptr, dict_id)
         .map_err(builder_error)?;
-    let dict = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(dict_id, state.f64_type, "env_dict_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_DICT),
-    };
+    let dict = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(dict_id, state.f64_type, "env_dict_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_DICT),
+    );
 
     let index_ptr = state
         .builder
@@ -213,13 +213,13 @@ pub(crate) fn emit_environ_value<'ctx>(
         .build_load(state.i32_type, state.env_dict_ptr, "env_dict_id")
         .map_err(builder_error)?
         .into_int_value();
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(id, state.f64_type, "env_dict_value")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_DICT),
-    })
+    Ok(RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(id, state.f64_type, "env_dict_value")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_DICT),
+    ))
 }
 
 /// Look up `name` in the environment, returning `(found, value)`.
@@ -235,7 +235,7 @@ pub(crate) fn emit_getenv_raw<'ctx>(
     name: RuntimeValue<'ctx>,
 ) -> Result<(IntValue<'ctx>, RuntimeValue<'ctx>), String> {
     let dict = emit_environ_value(state)?;
-    let id = float_to_i32(state, dict.value, "getenv_dict_id")?;
+    let id = float_to_i32(state, dict.payload(), "getenv_dict_id")?;
     let len = emit_dict_length(state, unit, dict)?;
     let index = emit_dict_find_index(state, unit, id, name)?;
     // A miss is reported as u32::MAX, so the bounds check must be unsigned.
@@ -256,10 +256,7 @@ pub(crate) fn emit_getenv_raw<'ctx>(
         .into_float_value();
     Ok((
         found,
-        RuntimeValue {
-            value,
-            tag: tag_const(state, TAG_STRING),
-        },
+        RuntimeValue::new(value, tag_const(state, TAG_STRING)),
     ))
 }
 
@@ -283,18 +280,15 @@ pub(crate) fn emit_getenv<'ctx>(
     let (found, value) = emit_getenv_raw(state, unit, args[0].runtime)?;
     let selected = state
         .builder
-        .build_select(found, value.value, fallback.value, "getenv_select")
+        .build_select(found, value.payload(), fallback.payload(), "getenv_select")
         .map_err(builder_error)?
         .into_float_value();
     let tag = state
         .builder
-        .build_select(found, value.tag, fallback.tag, "getenv_select_tag")
+        .build_select(found, value.tag(), fallback.tag(), "getenv_select_tag")
         .map_err(builder_error)?
         .into_int_value();
-    Ok(RuntimeValue {
-        value: selected,
-        tag,
-    })
+    Ok(RuntimeValue::new(selected, tag))
 }
 
 /// `os.path.expanduser(path)`.
@@ -327,7 +321,7 @@ pub(crate) fn emit_path_expanduser<'ctx>(
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(result_ptr, path.value)
+        .build_store(result_ptr, path.payload())
         .map_err(builder_error)?;
 
     let nonempty = state
@@ -536,7 +530,7 @@ pub(crate) fn emit_path_expanduser<'ctx>(
     let root = runtime_string_value(state, string_id(state, "/")?)?;
     let final_value = state
         .builder
-        .build_select(blank, root.value, combined.value, "expand_final")
+        .build_select(blank, root.payload(), combined.payload(), "expand_final")
         .map_err(builder_error)?
         .into_float_value();
     state
@@ -549,14 +543,14 @@ pub(crate) fn emit_path_expanduser<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(done_bb);
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_load(state.f64_type, result_ptr, "expand_result_load")
-            .map_err(builder_error)?
-            .into_float_value(),
-        tag: tag_const(state, TAG_STRING),
-    })
+    Ok(RuntimeValue::new(
+        state
+        .builder
+        .build_load(state.f64_type, result_ptr, "expand_result_load")
+        .map_err(builder_error)?
+        .into_float_value(),
+        tag_const(state, TAG_STRING),
+    ))
 }
 
 /// Dict methods reachable by name.
@@ -589,7 +583,7 @@ pub(crate) fn emit_dict_method<'ctx>(
                 .get(1)
                 .map(|arg| arg.runtime)
                 .unwrap_or_else(|| none_value(state));
-            let id = float_to_i32(state, receiver.value, "get_dict_id")?;
+            let id = float_to_i32(state, receiver.payload(), "get_dict_id")?;
             let len = emit_dict_length(state, unit, receiver)?;
             let index = emit_dict_find_index(state, unit, id, args[0].runtime)?;
             // `emit_dict_find_index` reports a miss as u32::MAX, so the bounds
@@ -617,21 +611,18 @@ pub(crate) fn emit_dict_method<'ctx>(
                 .into_int_value();
             let selected = state
                 .builder
-                .build_select(found, value, fallback.value, "get_select")
+                .build_select(found, value, fallback.payload(), "get_select")
                 .map_err(builder_error)?
                 .into_float_value();
             let selected_tag = state
                 .builder
-                .build_select(found, tag, fallback.tag, "get_select_tag")
+                .build_select(found, tag, fallback.tag(), "get_select_tag")
                 .map_err(builder_error)?
                 .into_int_value();
             push_value(
                 state,
                 unit,
-                RuntimeValue {
-                    value: selected,
-                    tag: selected_tag,
-                },
+                RuntimeValue::new(selected, selected_tag),
             )
         }
         "keys" | "values" => {

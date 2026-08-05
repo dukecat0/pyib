@@ -959,10 +959,7 @@ pub(crate) fn emit_load_local<'ctx>(
                 state,
                 unit,
                 StackValueInfo {
-                    runtime: RuntimeValue {
-                        value: loaded,
-                        tag: tag_const(state, TAG_NUMBER),
-                    },
+                    runtime: RuntimeValue::new(loaded, tag_const(state, TAG_NUMBER)),
                     known_string_id: None,
                     known_tag: Some(TAG_NUMBER),
                     known_argparser_id: None,
@@ -994,10 +991,7 @@ pub(crate) fn emit_load_local<'ctx>(
                 state,
                 unit,
                 StackValueInfo {
-                    runtime: RuntimeValue {
-                        value: loaded,
-                        tag: loaded_tag,
-                    },
+                    runtime: RuntimeValue::new(loaded, loaded_tag),
                     known_string_id: None,
                     known_tag,
                     known_argparser_id,
@@ -1024,7 +1018,7 @@ pub(crate) fn emit_store_local<'ctx>(
             emit_guard_number(state, value_info)?;
             state
                 .builder
-                .build_store(*value, value_info.runtime.value)
+                .build_store(*value, value_info.runtime.payload())
                 .map_err(builder_error)?;
             unit.known_string_locals.remove(name);
             unit.known_tag_locals.insert(name.to_owned(), TAG_NUMBER);
@@ -1032,17 +1026,17 @@ pub(crate) fn emit_store_local<'ctx>(
         LocalRepr::Tagged { value, tag } => {
             state
                 .builder
-                .build_store(*value, value_info.runtime.value)
+                .build_store(*value, value_info.runtime.payload())
                 .map_err(builder_error)?;
             state
                 .builder
-                .build_store(*tag, value_info.runtime.tag)
+                .build_store(*tag, value_info.runtime.tag())
                 .map_err(builder_error)?;
             if let Some(id) = value_info
                 .known_string_id
-                .or_else(|| const_string_id(state, value_info.runtime.value))
+                .or_else(|| const_string_id(state, value_info.runtime.payload()))
             {
-                if is_const_string_tag(state, value_info.runtime.tag)
+                if is_const_string_tag(state, value_info.runtime.tag())
                     || state.string_values.get(id).is_some()
                 {
                     unit.known_string_locals.insert(name.to_owned(), id);
@@ -1054,7 +1048,7 @@ pub(crate) fn emit_store_local<'ctx>(
             }
             if let Some(tag_value) = value_info
                 .known_tag
-                .or_else(|| value_info.runtime.tag.get_zero_extended_constant())
+                .or_else(|| value_info.runtime.tag().get_zero_extended_constant())
             {
                 unit.known_tag_locals.insert(name.to_owned(), tag_value);
                 if tag_value == TAG_ARGPARSER {
@@ -1062,7 +1056,7 @@ pub(crate) fn emit_store_local<'ctx>(
                         name.to_owned(),
                         value_info
                             .known_argparser_id
-                            .or_else(|| value_info.runtime.value.get_constant().map(|(raw, _)| raw as usize)),
+                            .or_else(|| value_info.runtime.payload().get_constant().map(|(raw, _)| raw as usize)),
                     );
                 } else {
                     unit.known_argparser_id_locals.remove(name);
@@ -1083,7 +1077,7 @@ pub(crate) fn emit_guard_number<'ctx>(
     if value_info.known_tag == Some(TAG_NUMBER) {
         return Ok(());
     }
-    if value_info.runtime.tag.get_zero_extended_constant() == Some(TAG_NUMBER) {
+    if value_info.runtime.tag().get_zero_extended_constant() == Some(TAG_NUMBER) {
         return Ok(());
     }
 
@@ -1101,7 +1095,7 @@ pub(crate) fn emit_guard_number<'ctx>(
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
-            value_info.runtime.tag,
+            value_info.runtime.tag(),
             tag_const(state, TAG_NUMBER),
             "is_number_tag",
         )

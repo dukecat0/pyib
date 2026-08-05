@@ -18,13 +18,13 @@ pub(crate) fn emit_build_map<'ctx>(
     items.reverse();
 
     let id = allocate_dict(state, unit)?;
-    let dict = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(id, state.f64_type, "dict_id_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_DICT),
-    };
+    let dict = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(id, state.f64_type, "dict_id_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_DICT),
+    );
     for (key, value) in items {
         emit_dict_store_key(state, unit, dict, key, value)?;
     }
@@ -49,13 +49,13 @@ pub(crate) fn emit_build_const_key_map<'ctx>(
     values.reverse();
 
     let id = allocate_dict(state, unit)?;
-    let dict = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(id, state.f64_type, "const_key_dict_id_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_DICT),
-    };
+    let dict = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(id, state.f64_type, "const_key_dict_id_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_DICT),
+    );
     for (idx, value) in values.into_iter().enumerate() {
         let key = emit_list_load_index(
             state,
@@ -89,7 +89,7 @@ pub(crate) fn emit_dict_length<'ctx>(
     unit: &UnitState<'ctx>,
     dict: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let id = float_to_i32(state, dict.value, "dict_len_id")?;
+    let id = float_to_i32(state, dict.payload(), "dict_len_id")?;
     let ptr = emit_dict_length_ptr(state, unit, id)?;
     Ok(state
         .builder
@@ -108,7 +108,7 @@ pub(crate) fn emit_dict_load_key<'ctx>(
     key: RuntimeValue<'ctx>,
     missing: Option<&PyInstruction>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let id = float_to_i32(state, dict.value, "dict_load_id")?;
+    let id = float_to_i32(state, dict.payload(), "dict_load_id")?;
     let index = emit_dict_find_index(state, unit, id, key)?;
     if let Some(instruction) = missing {
         emit_missing_key_check(state, unit, instruction, index, key)?;
@@ -125,7 +125,7 @@ pub(crate) fn emit_dict_load_key<'ctx>(
         .build_load(state.i32_type, tag_ptr, "dict_value_tag")
         .map_err(builder_error)?
         .into_int_value();
-    Ok(RuntimeValue { value, tag })
+    Ok(RuntimeValue::new(value, tag))
 }
 
 /// `d[k] = v`. `pyib_dict_store` in runtime/containers.c.
@@ -150,11 +150,11 @@ pub(crate) fn emit_dict_store_key<'ctx>(
         .build_call(
             state.rt.get("pyib_dict_store"),
             &[
-                dict.value.into(),
-                key.value.into(),
-                key.tag.into(),
-                value.value.into(),
-                value.tag.into(),
+                dict.payload().into(),
+                key.payload().into(),
+                key.tag().into(),
+                value.payload().into(),
+                value.tag().into(),
             ],
             "dict_store",
         )
@@ -183,7 +183,7 @@ pub(crate) fn emit_dict_find_index<'ctx>(
         .builder
         .build_call(
             state.rt.get("pyib_dict_find"),
-            &[id_value.into(), key.value.into(), key.tag.into()],
+            &[id_value.into(), key.payload().into(), key.tag().into()],
             "dict_find",
         )
         .map_err(builder_error)?
@@ -212,7 +212,7 @@ pub(crate) fn emit_dict_keys_or_values<'ctx>(
         .build_call(
             state.rt.get("pyib_dict_keys_or_values"),
             &[
-                dict.value.into(),
+                dict.payload().into(),
                 state.context.bool_type().const_int(want_keys as u64, false).into(),
             ],
             "dict_keys_values",
@@ -222,13 +222,13 @@ pub(crate) fn emit_dict_keys_or_values<'ctx>(
         .basic()
         .ok_or_else(|| "pyib_dict_keys_or_values returned void".to_owned())?
         .into_int_value();
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(out_id, state.f64_type, "dict_keys_values_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_LIST),
-    })
+    Ok(RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(out_id, state.f64_type, "dict_keys_values_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_LIST),
+    ))
 }
 
 /// `.items()` as a fresh list of `(key, value)` tuples, in the same insertion
@@ -242,7 +242,7 @@ pub(crate) fn emit_dict_items<'ctx>(
         .builder
         .build_call(
             state.rt.get("pyib_dict_items"),
-            &[dict.value.into()],
+            &[dict.payload().into()],
             "dict_items",
         )
         .map_err(builder_error)?
@@ -250,13 +250,13 @@ pub(crate) fn emit_dict_items<'ctx>(
         .basic()
         .ok_or_else(|| "pyib_dict_items returned void".to_owned())?
         .into_int_value();
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(out_id, state.f64_type, "dict_items_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_LIST),
-    })
+    Ok(RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(out_id, state.f64_type, "dict_items_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_LIST),
+    ))
 }
 
 pub(crate) fn emit_free_dicts<'ctx>(

@@ -227,10 +227,7 @@ pub(crate) fn emit_number_to_string<'ctx>(
         .basic()
         .ok_or_else(|| "pyib_str_from_number returned void".to_owned())?
         .into_float_value();
-    Ok(RuntimeValue {
-        value: id,
-        tag: tag_const(state, TAG_STRING),
-    })
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_STRING)))
 }
 
 /// `int(s)` / `float(s)`: parse a string's bytes into a number.
@@ -259,7 +256,7 @@ pub(crate) fn emit_string_to_number<'ctx>(
         .build_call(
             state.rt.get("pyib_str_parse_number"),
             &[
-                subject.value.into(),
+                subject.payload().into(),
                 state
                     .context
                     .bool_type()
@@ -323,7 +320,7 @@ pub(crate) fn emit_string_to_number<'ctx>(
                 known_argparser_id: None,
             }],
         )?;
-        let instance_id = float_to_i32(state, instance.value, "parse_error_instance")?;
+        let instance_id = float_to_i32(state, instance.payload(), "parse_error_instance")?;
         store_raised(state, code, instance_id)?;
         emit_raise_transfer(state, unit, instruction)?;
     } else {
@@ -351,36 +348,36 @@ pub(crate) fn emit_to_string<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     let known = value
         .known_tag
-        .or_else(|| value.runtime.tag.get_zero_extended_constant());
+        .or_else(|| value.runtime.tag().get_zero_extended_constant());
     match known {
         // A Path's payload is a string id, so its text is the value itself.
-        Some(TAG_STRING) | Some(TAG_PATH) => Ok(RuntimeValue {
-            value: value.runtime.value,
-            tag: tag_const(state, TAG_STRING),
-        }),
-        Some(TAG_BOOL) => Ok(RuntimeValue {
-            value: emit_bool_string_id(state, value.runtime.value)?,
-            tag: tag_const(state, TAG_STRING),
-        }),
-        Some(TAG_NUMBER) => emit_number_to_string(state, value.runtime.value),
-        Some(TAG_NONE) => Ok(RuntimeValue {
-            value: state.f64_type.const_float(state.none_string_id as f64),
-            tag: tag_const(state, TAG_STRING),
-        }),
+        Some(TAG_STRING) | Some(TAG_PATH) => Ok(RuntimeValue::new(
+            value.runtime.payload(),
+            tag_const(state, TAG_STRING)),
+        ),
+        Some(TAG_BOOL) => Ok(RuntimeValue::new(
+            emit_bool_string_id(state, value.runtime.payload())?,
+            tag_const(state, TAG_STRING),
+        )),
+        Some(TAG_NUMBER) => emit_number_to_string(state, value.runtime.payload()),
+        Some(TAG_NONE) => Ok(RuntimeValue::new(
+            state.f64_type.const_float(state.none_string_id as f64),
+            tag_const(state, TAG_STRING),
+        )),
         // An exception renders as its message, which was built when the
         // instance was. Several constructor arguments render as the args tuple
         // in CPython, which needs a list to format: those keep an empty
         // message here, and only `print(e)` shows them.
         Some(TAG_EXCEPTION) => {
-            let id = float_to_i32(state, value.runtime.value, "str_exc_id")?;
+            let id = float_to_i32(state, value.runtime.payload(), "str_exc_id")?;
             let message = emit_exc_field(state, state.exc_messages_ptr, id, "str_exc_message")?;
-            Ok(RuntimeValue {
-                value: state
-                    .builder
-                    .build_unsigned_int_to_float(message, state.f64_type, "str_exc_message_f64")
-                    .map_err(builder_error)?,
-                tag: tag_const(state, TAG_STRING),
-            })
+            Ok(RuntimeValue::new(
+                state
+                .builder
+                .build_unsigned_int_to_float(message, state.f64_type, "str_exc_message_f64")
+                .map_err(builder_error)?,
+                tag_const(state, TAG_STRING),
+            ))
         }
         Some(other) => Err(format!(
             "str() of a value with tag {other} is not supported"
@@ -427,7 +424,7 @@ pub(crate) fn emit_to_string_runtime<'ctx>(
         .builder
         .build_call(
             state.rt.get("pyib_str_of"),
-            &[value.value.into(), value.tag.into()],
+            &[value.payload().into(), value.tag().into()],
             "str_of",
         )
         .map_err(builder_error)?
@@ -435,10 +432,7 @@ pub(crate) fn emit_to_string_runtime<'ctx>(
         .basic()
         .ok_or_else(|| "pyib_str_of returned void".to_owned())?
         .into_float_value();
-    Ok(RuntimeValue {
-        value: id,
-        tag: tag_const(state, TAG_STRING),
-    })
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_STRING)))
 }
 
 /// Build a string by substituting `arg` (converted with `str()`) into a
@@ -488,7 +482,7 @@ pub(crate) fn emit_format_substitute<'ctx>(
             &[
                 prefix_ptr.into(),
                 state.i32_type.const_int(prefix.len() as u64, false).into(),
-                arg_string.value.into(),
+                arg_string.payload().into(),
                 suffix_ptr.into(),
                 state.i32_type.const_int(suffix.len() as u64, false).into(),
                 state.i32_type.const_int(extra_chars, false).into(),
@@ -500,10 +494,7 @@ pub(crate) fn emit_format_substitute<'ctx>(
         .basic()
         .ok_or_else(|| "pyib_str_format returned void".to_owned())?
         .into_float_value();
-    Ok(RuntimeValue {
-        value,
-        tag: tag_const(state, TAG_STRING),
-    })
+    Ok(RuntimeValue::new(value, tag_const(state, TAG_STRING)))
 }
 
 /// `a + b` on two strings. `pyib_str_concat` in runtime/strings.c.
@@ -520,7 +511,7 @@ pub(crate) fn emit_runtime_concat<'ctx>(
         .builder
         .build_call(
             state.rt.get("pyib_str_concat"),
-            &[lhs.value.into(), rhs.value.into()],
+            &[lhs.payload().into(), rhs.payload().into()],
             "str_concat",
         )
         .map_err(builder_error)?
@@ -528,8 +519,5 @@ pub(crate) fn emit_runtime_concat<'ctx>(
         .basic()
         .ok_or_else(|| "pyib_str_concat returned void".to_owned())?
         .into_float_value();
-    Ok(RuntimeValue {
-        value,
-        tag: tag_const(state, TAG_STRING),
-    })
+    Ok(RuntimeValue::new(value, tag_const(state, TAG_STRING)))
 }

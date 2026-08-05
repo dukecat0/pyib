@@ -2581,6 +2581,15 @@ of it is subtle; all of it is wide, which is what the staging is for.
    a constructor, still holding the two LLVM values. Mechanical, and the check
    is that every test binary comes out **byte-identical** — the same equivalence
    that licensed the IR path against the emitter.
+
+   *Landed.* 125 struct literals became `RuntimeValue::new`, and privatising the
+   fields turned the compiler into the worklist for the rest: 380 field reads
+   across 21 files, each fixed at the exact line and column `rustc` named, which
+   is what makes this safe to do at that scale — a textual `.value` → `.payload()`
+   would have caught iterator slots and `LocalRepr::Number` too. All 176 test
+   binaries (88 programs, both sides of the IR flag) are byte-identical to the
+   baseline, so the differential suite cannot say anything the hashes have not
+   already said.
 2. **Flip it.** One `i64` behind the seam: the tag stack disappears, a function
    returns a plain `i64` rather than a struct, and the 99 conversions collapse
    into shifts and masks in one place. Differential suite as the check, both

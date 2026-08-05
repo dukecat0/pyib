@@ -56,8 +56,8 @@ pub(crate) fn emit_print_value_call<'ctx>(
         .build_call(
             state.print_value_fn,
             &[
-                value.value.into(),
-                value.tag.into(),
+                value.payload().into(),
+                value.tag().into(),
                 state.i32_type.const_int(repr as u64, false).into(),
             ],
             "print_value_call",
@@ -151,10 +151,10 @@ pub(crate) fn const_concat_text(
 ) -> Option<String> {
     let lhs_id = lhs
         .known_string_id
-        .or_else(|| const_string_id(state, lhs.runtime.value))?;
+        .or_else(|| const_string_id(state, lhs.runtime.payload()))?;
     let rhs_id = rhs
         .known_string_id
-        .or_else(|| const_string_id(state, rhs.runtime.value))?;
+        .or_else(|| const_string_id(state, rhs.runtime.payload()))?;
     Some(format!(
         "{}{}",
         state.string_values[lhs_id], state.string_values[rhs_id]
@@ -168,13 +168,13 @@ pub(crate) fn emit_percent_string_format<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     let Some(template_id) = template
         .known_string_id
-        .or_else(|| const_string_id(state, template.runtime.value))
+        .or_else(|| const_string_id(state, template.runtime.payload()))
     else {
         return Err("format template must be a known string constant".to_owned());
     };
     if let Some(arg_id) = arg
         .known_string_id
-        .or_else(|| const_string_id(state, arg.runtime.value))
+        .or_else(|| const_string_id(state, arg.runtime.payload()))
     {
         let rendered = state.string_values[template_id].replace("%s", &state.string_values[arg_id]);
         return runtime_string_value(state, string_id(state, &rendered)?);
@@ -192,7 +192,7 @@ pub(crate) fn emit_string_format<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     let Some(template_id) = template
         .known_string_id
-        .or_else(|| const_string_id(state, template.runtime.value))
+        .or_else(|| const_string_id(state, template.runtime.payload()))
     else {
         return Err(error_at(
             instruction,
@@ -201,7 +201,7 @@ pub(crate) fn emit_string_format<'ctx>(
     };
     if let Some(arg_id) = arg
         .known_string_id
-        .or_else(|| const_string_id(state, arg.runtime.value))
+        .or_else(|| const_string_id(state, arg.runtime.payload()))
     {
         let rendered =
             state.string_values[template_id].replacen("{}", &state.string_values[arg_id], 1);
@@ -224,10 +224,7 @@ pub(crate) fn runtime_string_value<'ctx>(
     state: &CompilerState<'ctx>,
     id: usize,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    Ok(RuntimeValue {
-        value: state.f64_type.const_float(id as f64),
-        tag: tag_const(state, TAG_STRING),
-    })
+    Ok(RuntimeValue::new(state.f64_type.const_float(id as f64), tag_const(state, TAG_STRING)))
 }
 
 pub(crate) fn string_id(state: &CompilerState<'_>, value: &str) -> Result<usize, String> {

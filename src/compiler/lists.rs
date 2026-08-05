@@ -44,11 +44,11 @@ pub(crate) fn emit_unit_return<'ctx>(
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(ret_ptr, value.value)
+        .build_store(ret_ptr, value.payload())
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(ret_tag_ptr, value.tag)
+        .build_store(ret_tag_ptr, value.tag())
         .map_err(builder_error)?;
     if unit.cleanup_runtime_on_return {
         if state.uses_list {
@@ -124,7 +124,7 @@ pub(crate) fn emit_list_copy<'ctx>(
         .build_call(
             state.rt.get("pyib_list_copy"),
             &[
-                source.value.into(),
+                source.payload().into(),
                 state.context.bool_type().const_int(reverse as u64, false).into(),
             ],
             "list_copy",
@@ -134,13 +134,13 @@ pub(crate) fn emit_list_copy<'ctx>(
         .basic()
         .ok_or_else(|| "pyib_list_copy returned void".to_owned())?
         .into_int_value();
-    let target = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(target_id, state.f64_type, "copy_list_id_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, target_tag),
-    };
+    let target = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(target_id, state.f64_type, "copy_list_id_f64")
+        .map_err(builder_error)?,
+        tag_const(state, target_tag),
+    );
     push_value(state, unit, target)
 }
 
@@ -174,7 +174,7 @@ pub(crate) fn emit_iter_item<'ctx>(
     // allocating one.
     let known_tag = iter_marker
         .known_tag
-        .or_else(|| iter_marker.runtime.tag.get_zero_extended_constant());
+        .or_else(|| iter_marker.runtime.tag().get_zero_extended_constant());
     if known_tag == Some(TAG_STRING) {
         let index = float_to_i32(state, current, "string_iter_index")?;
         return emit_string_char_at(state, iter_marker.runtime, index);
@@ -220,7 +220,7 @@ fn emit_maybe_string_iter_item<'ctx>(
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
-            iter_marker.tag,
+            iter_marker.tag(),
             tag_const(state, TAG_STRING),
             "iter_marker_is_string",
         )
@@ -235,11 +235,11 @@ fn emit_maybe_string_iter_item<'ctx>(
      -> Result<(), String> {
         state
             .builder
-            .build_store(value_ptr, item.value)
+            .build_store(value_ptr, item.payload())
             .map_err(builder_error)?;
         state
             .builder
-            .build_store(tag_ptr, item.tag)
+            .build_store(tag_ptr, item.tag())
             .map_err(builder_error)?;
         state
             .builder
@@ -268,7 +268,7 @@ fn emit_maybe_string_iter_item<'ctx>(
         .build_load(state.i32_type, tag_ptr, "iter_string_item_tag_load")
         .map_err(builder_error)?
         .into_int_value();
-    Ok(RuntimeValue { value, tag })
+    Ok(RuntimeValue::new(value, tag))
 }
 
 /// The element of a range, list, tuple, or dict at position `current`.
@@ -279,10 +279,7 @@ fn emit_sequence_iter_item<'ctx>(
     current: FloatValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     if !state.uses_list && !state.uses_dict {
-        return Ok(RuntimeValue {
-            value: current,
-            tag: tag_const(state, TAG_NUMBER),
-        });
+        return Ok(RuntimeValue::new(current, tag_const(state, TAG_NUMBER)));
     }
 
     let current_block = state
@@ -314,7 +311,7 @@ fn emit_sequence_iter_item<'ctx>(
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
-            iter_marker.tag,
+            iter_marker.tag(),
             tag_const(state, TAG_RANGE),
             "iter_marker_is_range",
         )
@@ -335,7 +332,7 @@ fn emit_sequence_iter_item<'ctx>(
                 .builder
                 .build_int_compare(
                     inkwell::IntPredicate::EQ,
-                    iter_marker.tag,
+                    iter_marker.tag(),
                     tag_const(state, TAG_DICT),
                     "iter_marker_is_dict",
                 )
@@ -356,11 +353,11 @@ fn emit_sequence_iter_item<'ctx>(
             let item = emit_list_load_index(state, unit, iter_marker, index)?;
             state
                 .builder
-                .build_store(value_ptr, item.value)
+                .build_store(value_ptr, item.payload())
                 .map_err(builder_error)?;
             state
                 .builder
-                .build_store(tag_ptr, item.tag)
+                .build_store(tag_ptr, item.tag())
                 .map_err(builder_error)?;
             state
                 .builder
@@ -375,7 +372,7 @@ fn emit_sequence_iter_item<'ctx>(
 
         state.builder.position_at_end(dict_bb);
         let index = float_to_i32(state, current, "dict_iter_index")?;
-        let dict_id = float_to_i32(state, iter_marker.value, "dict_iter_id")?;
+        let dict_id = float_to_i32(state, iter_marker.payload(), "dict_iter_id")?;
         let key_value = state
             .builder
             .build_load(
@@ -422,11 +419,11 @@ fn emit_sequence_iter_item<'ctx>(
         let item = emit_list_load_index(state, unit, iter_marker, index)?;
         state
             .builder
-            .build_store(value_ptr, item.value)
+            .build_store(value_ptr, item.payload())
             .map_err(builder_error)?;
         state
             .builder
-            .build_store(tag_ptr, item.tag)
+            .build_store(tag_ptr, item.tag())
             .map_err(builder_error)?;
         state
             .builder
@@ -459,7 +456,7 @@ fn emit_sequence_iter_item<'ctx>(
         .build_load(state.i32_type, tag_ptr, "iter_item_tag_load")
         .map_err(builder_error)?
         .into_int_value();
-    Ok(RuntimeValue { value, tag })
+    Ok(RuntimeValue::new(value, tag))
 }
 
 pub(crate) fn emit_list_append_value<'ctx>(
@@ -472,7 +469,7 @@ pub(crate) fn emit_list_append_value<'ctx>(
         .builder
         .build_call(
             state.rt.get("pyib_list_append"),
-            &[list.value.into(), value.value.into(), value.tag.into()],
+            &[list.payload().into(), value.payload().into(), value.tag().into()],
             "list_append",
         )
         .map_err(builder_error)?;
@@ -510,7 +507,7 @@ pub(crate) fn emit_list_pop_value<'ctx>(
         .builder
         .build_call(
             state.rt.get("pyib_list_delete_at"),
-            &[list.value.into(), index.into()],
+            &[list.payload().into(), index.into()],
             "list_pop_delete",
         )
         .map_err(builder_error)?;
@@ -530,16 +527,16 @@ pub(crate) fn emit_list_insert<'ctx>(
     index: RuntimeValue<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let insert_pos = float_to_i32(state, index.value, "insert_index")?;
+    let insert_pos = float_to_i32(state, index.payload(), "insert_index")?;
     state
         .builder
         .build_call(
             state.rt.get("pyib_list_insert_at"),
             &[
-                list.value.into(),
+                list.payload().into(),
                 insert_pos.into(),
-                value.value.into(),
-                value.tag.into(),
+                value.payload().into(),
+                value.tag().into(),
             ],
             "list_insert_at",
         )
@@ -561,7 +558,7 @@ pub(crate) fn emit_list_remove<'ctx>(
         .builder
         .build_call(
             state.rt.get("pyib_list_find"),
-            &[list.value.into(), needle.value.into(), needle.tag.into()],
+            &[list.payload().into(), needle.payload().into(), needle.tag().into()],
             "remove_find",
         )
         .map_err(builder_error)?
@@ -625,7 +622,7 @@ pub(crate) fn emit_list_remove<'ctx>(
         .builder
         .build_call(
             state.rt.get("pyib_list_delete_at"),
-            &[list.value.into(), index.into()],
+            &[list.payload().into(), index.into()],
             "list_delete_at",
         )
         .map_err(builder_error)?;
@@ -642,7 +639,7 @@ pub(crate) fn emit_list_clear<'ctx>(
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let id = float_to_i32(state, list.value, "clear_list_id")?;
+    let id = float_to_i32(state, list.payload(), "clear_list_id")?;
     let len_ptr = emit_list_length_ptr(state, unit, id)?;
     state
         .builder
@@ -662,7 +659,7 @@ pub(crate) fn emit_list_extend_method<'ctx>(
         .builder
         .build_call(
             state.rt.get("pyib_list_extend"),
-            &[list.value.into(), source.value.into()],
+            &[list.payload().into(), source.payload().into()],
             "list_extend",
         )
         .map_err(builder_error)?;
@@ -675,8 +672,8 @@ pub(crate) fn emit_list_pop_at_index<'ctx>(
     list: RuntimeValue<'ctx>,
     index: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let id = float_to_i32(state, list.value, "pop_idx_list_id")?;
-    let pop_idx = float_to_i32(state, index.value, "pop_idx_index")?;
+    let id = float_to_i32(state, list.payload(), "pop_idx_list_id")?;
+    let pop_idx = float_to_i32(state, index.payload(), "pop_idx_index")?;
     let len_ptr = emit_list_length_ptr(state, unit, id)?;
     let len = state
         .builder
@@ -773,13 +770,13 @@ pub(crate) fn emit_unpack_ex<'ctx>(
     let length = emit_list_length(state, unit, sequence)?;
 
     let star_id = allocate_list(state, unit)?;
-    let star = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(star_id, state.f64_type, "unpack_star_id_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_LIST),
-    };
+    let star = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(star_id, state.f64_type, "unpack_star_id_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_LIST),
+    );
     // `len - before - after`, floored at zero so a short sequence cannot turn
     // into a huge unsigned loop count.
     let fixed = state.i32_type.const_int(before + after, false);
@@ -876,7 +873,7 @@ pub(crate) fn emit_list_count_value<'ctx>(
         .builder
         .build_call(
             state.rt.get("pyib_list_count"),
-            &[list.value.into(), needle.value.into(), needle.tag.into()],
+            &[list.payload().into(), needle.payload().into(), needle.tag().into()],
             "list_count",
         )
         .map_err(builder_error)?
@@ -969,7 +966,7 @@ pub(crate) fn emit_list_sort<'ctx>(
 ) -> Result<(), String> {
     state
         .builder
-        .build_call(state.rt.get("pyib_list_sort"), &[list.value.into()], "list_sort")
+        .build_call(state.rt.get("pyib_list_sort"), &[list.payload().into()], "list_sort")
         .map_err(builder_error)?;
     Ok(())
 }
@@ -984,7 +981,7 @@ pub(crate) fn emit_list_reverse_in_place<'ctx>(
         .builder
         .build_call(
             state.rt.get("pyib_list_reverse"),
-            &[list.value.into()],
+            &[list.payload().into()],
             "list_reverse",
         )
         .map_err(builder_error)?;
@@ -996,7 +993,7 @@ pub(crate) fn emit_list_length<'ctx>(
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let id = float_to_i32(state, list.value, "list_len_id")?;
+    let id = float_to_i32(state, list.payload(), "list_len_id")?;
     let ptr = emit_list_length_ptr(state, unit, id)?;
     Ok(state
         .builder
@@ -1057,7 +1054,7 @@ pub(crate) fn emit_list_load_index<'ctx>(
     list: RuntimeValue<'ctx>,
     index: IntValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let id = float_to_i32(state, list.value, "list_load_id")?;
+    let id = float_to_i32(state, list.payload(), "list_load_id")?;
     let value_ptr = emit_list_value_ptr(state, unit, id, index)?;
     let tag_ptr = emit_list_tag_ptr(state, unit, id, index)?;
     let value = state
@@ -1070,7 +1067,7 @@ pub(crate) fn emit_list_load_index<'ctx>(
         .build_load(state.i32_type, tag_ptr, "list_tag")
         .map_err(builder_error)?
         .into_int_value();
-    Ok(RuntimeValue { value, tag })
+    Ok(RuntimeValue::new(value, tag))
 }
 
 pub(crate) fn emit_list_store_index<'ctx>(
@@ -1080,16 +1077,16 @@ pub(crate) fn emit_list_store_index<'ctx>(
     index: IntValue<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let id = float_to_i32(state, list.value, "list_store_id")?;
+    let id = float_to_i32(state, list.payload(), "list_store_id")?;
     let value_ptr = emit_list_value_ptr(state, unit, id, index)?;
     let tag_ptr = emit_list_tag_ptr(state, unit, id, index)?;
     state
         .builder
-        .build_store(value_ptr, value.value)
+        .build_store(value_ptr, value.payload())
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(tag_ptr, value.tag)
+        .build_store(tag_ptr, value.tag())
         .map_err(builder_error)?;
     Ok(())
 }
@@ -1229,7 +1226,7 @@ pub(crate) fn resolve_slice_slots<'ctx>(
     known_slice_id: Option<u32>,
 ) -> Option<SliceSlots<'ctx>> {
     slice_marker
-        .value
+        .payload()
         .get_constant()
         .map(|(value, _)| value as u32)
         .or(known_slice_id)
@@ -1292,9 +1289,9 @@ pub(crate) fn emit_binary_slice<'ctx>(
     let container = pop_value_info(state, unit)?;
 
     let operands = SliceOperands {
-        start_val: start.runtime.value,
+        start_val: start.runtime.payload(),
         start_none: state.i32_type.const_int(start_none as u64, false),
-        end_val: end.runtime.value,
+        end_val: end.runtime.payload(),
         end_none: state.i32_type.const_int(end_none as u64, false),
         step_val: state.f64_type.const_float(1.0),
         step_none: state.i32_type.const_int(1, false),
@@ -1559,7 +1556,7 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
-            list.tag,
+            list.tag(),
             tag_const(state, TAG_TUPLE),
             "slice_source_is_tuple",
         )
@@ -1574,13 +1571,13 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
         )
         .map_err(builder_error)?
         .into_int_value();
-    let target = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(target_id, state.f64_type, "slice_list_id_f64")
-            .map_err(builder_error)?,
-        tag: target_tag,
-    };
+    let target = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(target_id, state.f64_type, "slice_list_id_f64")
+        .map_err(builder_error)?,
+        target_tag,
+    );
 
     let step_i32 = state
         .builder

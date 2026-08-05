@@ -26,10 +26,10 @@ pub(crate) fn emit_deep_equal_call<'ctx>(
         .build_call(
             state.deep_equal_fn,
             &[
-                lhs.value.into(),
-                lhs.tag.into(),
-                rhs.value.into(),
-                rhs.tag.into(),
+                lhs.payload().into(),
+                lhs.tag().into(),
+                rhs.payload().into(),
+                rhs.tag().into(),
             ],
             "deep_equal",
         )

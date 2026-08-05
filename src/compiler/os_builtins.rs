@@ -23,13 +23,13 @@ pub(crate) fn emit_getuid<'ctx>(
         .basic()
         .ok_or_else(|| error_at(instruction, "getuid returned void"))?
         .into_int_value();
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(uid, state.f64_type, "getuid_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_NUMBER),
-    })
+    Ok(RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(uid, state.f64_type, "getuid_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_NUMBER),
+    ))
 }
 
 /// `os.getcwd()`.
@@ -104,8 +104,5 @@ pub(crate) fn emit_getcwd<'ctx>(
         .ok_or_else(|| error_at(instruction, "strlen returned void"))?
         .into_int_value();
     let id = emit_register_string(state, buffer, length)?;
-    Ok(RuntimeValue {
-        value: id,
-        tag: tag_const(state, TAG_STRING),
-    })
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_STRING)))
 }

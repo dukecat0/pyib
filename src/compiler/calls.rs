@@ -76,10 +76,10 @@ pub(crate) fn emit_load<'ctx>(
             return push_value(
                 state,
                 unit,
-                RuntimeValue {
-                    value: state.f64_type.const_float(code as f64),
-                    tag: tag_const(state, TAG_EXC_CLASS),
-                },
+                RuntimeValue::new(
+                    state.f64_type.const_float(code as f64),
+                    tag_const(state, TAG_EXC_CLASS),
+                ),
             );
         }
     }
@@ -107,10 +107,10 @@ pub(crate) fn emit_load<'ctx>(
             return push_value(
                 state,
                 unit,
-                RuntimeValue {
-                    value: state.f64_type.const_float(index as f64),
-                    tag: tag_const(state, TAG_CLASS),
-                },
+                RuntimeValue::new(
+                    state.f64_type.const_float(index as f64),
+                    tag_const(state, TAG_CLASS),
+                ),
             );
         }
     }
@@ -384,13 +384,13 @@ pub(crate) fn emit_build_tuple_value<'ctx>(
     items: &[RuntimeValue<'ctx>],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let id = allocate_list(state, unit)?;
-    let tuple = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(id, state.f64_type, "vararg_tuple_id")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_TUPLE),
-    };
+    let tuple = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(id, state.f64_type, "vararg_tuple_id")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_TUPLE),
+    );
     for item in items {
         emit_list_append_value(state, unit, tuple, *item)?;
     }
@@ -481,18 +481,18 @@ pub(crate) fn emit_call<'ctx>(
             let (start, stop, step) = match args.len() {
                 1 => (
                     state.f64_type.const_float(0.0),
-                    args[0].runtime.value,
+                    args[0].runtime.payload(),
                     state.f64_type.const_float(1.0),
                 ),
                 2 => (
-                    args[0].runtime.value,
-                    args[1].runtime.value,
+                    args[0].runtime.payload(),
+                    args[1].runtime.payload(),
                     state.f64_type.const_float(1.0),
                 ),
                 3 => (
-                    args[0].runtime.value,
-                    args[1].runtime.value,
-                    args[2].runtime.value,
+                    args[0].runtime.payload(),
+                    args[1].runtime.payload(),
+                    args[2].runtime.payload(),
                 ),
                 _ => unreachable!(),
             };
@@ -500,10 +500,7 @@ pub(crate) fn emit_call<'ctx>(
             push_value(
                 state,
                 unit,
-                RuntimeValue {
-                    value: stop,
-                    tag: tag_const(state, TAG_RANGE),
-                },
+                RuntimeValue::new(stop, tag_const(state, TAG_RANGE)),
             )
         }
         Some(CallTarget::Len) => {
@@ -567,7 +564,7 @@ pub(crate) fn emit_call<'ctx>(
                     format!("abs expects one argument, got {argc}"),
                 ));
             }
-            let value = args[0].runtime.value;
+            let value = args[0].runtime.payload();
             let zero = state.f64_type.const_float(0.0);
             let neg = state
                 .builder
@@ -690,10 +687,7 @@ pub(crate) fn emit_call<'ctx>(
             push_value(
                 state,
                 unit,
-                RuntimeValue {
-                    value: receiver.value,
-                    tag: tag_const(state, TAG_STRING),
-                },
+                RuntimeValue::new(receiver.payload(), tag_const(state, TAG_STRING)),
             )
         }
         // `__exit__(None, None, None)` on the way out of a `with`. The three
@@ -777,7 +771,7 @@ pub(crate) fn emit_call<'ctx>(
                 args.push(pop_value_info(state, unit)?);
             }
             let cls = pop_value(state, unit)?;
-            let code = exception_code_value(state, cls.value, "assert_class_code")?;
+            let code = exception_code_value(state, cls.payload(), "assert_class_code")?;
             let instance = emit_construct_exception(state, unit, code, &args)?;
             push_value(state, unit, instance)
         }
@@ -808,7 +802,7 @@ pub(crate) fn emit_call<'ctx>(
             } else if args.len() == 1 {
                 state
                     .builder
-                    .build_float_to_signed_int(args[0].runtime.value, state.i32_type, "exit_code")
+                    .build_float_to_signed_int(args[0].runtime.payload(), state.i32_type, "exit_code")
                     .map_err(builder_error)?
             } else {
                 return Err(error_at(
@@ -857,8 +851,8 @@ pub(crate) fn emit_call<'ctx>(
                 .ok_or_else(|| error_at(instruction, format!("function '{name}' is undefined")))?;
             let mut call_args = Vec::with_capacity(bound.len() * 2);
             for arg in &bound {
-                call_args.push(arg.value.into());
-                call_args.push(arg.tag.into());
+                call_args.push(arg.payload().into());
+                call_args.push(arg.tag().into());
             }
             let ret = state
                 .builder
@@ -887,7 +881,7 @@ pub(crate) fn emit_call<'ctx>(
                 state,
                 unit,
                 StackValueInfo {
-                    runtime: RuntimeValue { value, tag },
+                    runtime: RuntimeValue::new(value, tag),
                     known_string_id: None,
                     known_tag,
                     known_argparser_id: None,
@@ -947,7 +941,7 @@ pub(crate) fn emit_call_function_ex<'ctx>(
                 .builder
                 .build_call(
                     callee,
-                    &[sequence.runtime.value.into(), sequence.runtime.tag.into()],
+                    &[sequence.runtime.payload().into(), sequence.runtime.tag().into()],
                     "call_ex",
                 )
                 .map_err(builder_error)?
@@ -965,7 +959,7 @@ pub(crate) fn emit_call_function_ex<'ctx>(
                 .build_extract_value(ret, 1, "call_ex_tag")
                 .map_err(builder_error)?
                 .into_int_value();
-            push_value(state, unit, RuntimeValue { value, tag })?;
+            push_value(state, unit, RuntimeValue::new(value, tag))?;
             emit_propagation_check(state, unit, instruction)
         }
         other => Err(error_at(
@@ -997,7 +991,7 @@ fn emit_value_call<'ctx>(
     // carrying the class code, the rendered message, and the args tuple.
     if callee_tag == Some(TAG_EXC_CLASS) {
         let cls = pop_value(state, unit)?;
-        let code = exception_code_value(state, cls.value, "exc_class_code")?;
+        let code = exception_code_value(state, cls.payload(), "exc_class_code")?;
         let instance = emit_construct_exception(state, unit, code, args)?;
         return push_value(state, unit, instance);
     }
@@ -1039,13 +1033,13 @@ pub(crate) fn emit_build_sequence<'ctx>(
     items.reverse();
 
     let id = allocate_list(state, unit)?;
-    let sequence = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(id, state.f64_type, "seq_id_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, tag),
-    };
+    let sequence = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(id, state.f64_type, "seq_id_f64")
+        .map_err(builder_error)?,
+        tag_const(state, tag),
+    );
     for item in items {
         emit_list_append_value(state, unit, sequence, item)?;
     }
@@ -1059,13 +1053,13 @@ pub(crate) fn emit_const_array_tuple<'ctx>(
 ) -> Result<(), String> {
     let items = const_array_values(state, instruction)?;
     let id = allocate_list(state, unit)?;
-    let tuple = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(id, state.f64_type, "const_tuple_id_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_TUPLE),
-    };
+    let tuple = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(id, state.f64_type, "const_tuple_id_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_TUPLE),
+    );
     for item in items {
         emit_list_append_value(state, unit, tuple, item)?;
     }
@@ -1142,7 +1136,7 @@ pub(crate) fn emit_binary_subscr<'ctx>(
 
     match container
         .known_tag
-        .or_else(|| container.runtime.tag.get_zero_extended_constant())
+        .or_else(|| container.runtime.tag().get_zero_extended_constant())
     {
         Some(TAG_DICT) => {
             if !state.uses_dict {
@@ -1154,7 +1148,7 @@ pub(crate) fn emit_binary_subscr<'ctx>(
         }
         Some(TAG_STRING) => {
             let value =
-                emit_string_subscript(state, unit, instruction, container.runtime, index.value)?;
+                emit_string_subscript(state, unit, instruction, container.runtime, index.payload())?;
             push_value(state, unit, value)
         }
         Some(_) => {
@@ -1170,7 +1164,7 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                 state,
                 unit,
                 container.runtime,
-                index.value,
+                index.payload(),
                 "subscr_index",
                 Some((instruction, message)),
             )?;
@@ -1200,7 +1194,7 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                 .builder
                 .build_int_compare(
                     inkwell::IntPredicate::EQ,
-                    index.tag,
+                    index.tag(),
                     tag_const(state, TAG_SLICE),
                     "subscr_is_slice",
                 )
@@ -1219,11 +1213,11 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     emit_list_slice_operands(state, unit, instruction, container.runtime, operands)?;
                 state
                     .builder
-                    .build_store(value_ptr, slice_value.value)
+                    .build_store(value_ptr, slice_value.payload())
                     .map_err(builder_error)?;
                 state
                     .builder
-                    .build_store(tag_ptr, slice_value.tag)
+                    .build_store(tag_ptr, slice_value.tag())
                     .map_err(builder_error)?;
                 state
                     .builder
@@ -1255,7 +1249,7 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                 .builder
                 .build_int_compare(
                     inkwell::IntPredicate::EQ,
-                    container.runtime.tag,
+                    container.runtime.tag(),
                     tag_const(state, TAG_STRING),
                     "subscr_is_string",
                 )
@@ -1267,14 +1261,14 @@ pub(crate) fn emit_binary_subscr<'ctx>(
 
             state.builder.position_at_end(string_bb);
             let string_value =
-                emit_string_subscript(state, unit, instruction, container.runtime, index.value)?;
+                emit_string_subscript(state, unit, instruction, container.runtime, index.payload())?;
             state
                 .builder
-                .build_store(value_ptr, string_value.value)
+                .build_store(value_ptr, string_value.payload())
                 .map_err(builder_error)?;
             state
                 .builder
-                .build_store(tag_ptr, string_value.tag)
+                .build_store(tag_ptr, string_value.tag())
                 .map_err(builder_error)?;
             state
                 .builder
@@ -1290,7 +1284,7 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     .builder
                     .build_int_compare(
                         inkwell::IntPredicate::EQ,
-                        container.runtime.tag,
+                        container.runtime.tag(),
                         tag_const(state, TAG_DICT),
                         "subscr_is_dict",
                     )
@@ -1305,11 +1299,11 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     .map_err(|msg| error_at(instruction, msg))?;
                 state
                     .builder
-                    .build_store(value_ptr, dict_value.value)
+                    .build_store(value_ptr, dict_value.payload())
                     .map_err(builder_error)?;
                 state
                     .builder
-                    .build_store(tag_ptr, dict_value.tag)
+                    .build_store(tag_ptr, dict_value.tag())
                     .map_err(builder_error)?;
                 state
                     .builder
@@ -1321,7 +1315,7 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     state,
                     unit,
                     container.runtime,
-                    index.value,
+                    index.payload(),
                     "subscr_index",
                     Some((instruction, "list index out of range")),
                 )?;
@@ -1329,11 +1323,11 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     .map_err(|msg| error_at(instruction, msg))?;
                 state
                     .builder
-                    .build_store(value_ptr, list_value.value)
+                    .build_store(value_ptr, list_value.payload())
                     .map_err(builder_error)?;
                 state
                     .builder
-                    .build_store(tag_ptr, list_value.tag)
+                    .build_store(tag_ptr, list_value.tag())
                     .map_err(builder_error)?;
                 state
                     .builder
@@ -1344,11 +1338,11 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     .map_err(|msg| error_at(instruction, msg))?;
                 state
                     .builder
-                    .build_store(value_ptr, dict_value.value)
+                    .build_store(value_ptr, dict_value.payload())
                     .map_err(builder_error)?;
                 state
                     .builder
-                    .build_store(tag_ptr, dict_value.tag)
+                    .build_store(tag_ptr, dict_value.tag())
                     .map_err(builder_error)?;
                 state
                     .builder
@@ -1359,7 +1353,7 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     state,
                     unit,
                     container.runtime,
-                    index.value,
+                    index.payload(),
                     "subscr_index",
                     Some((instruction, "list index out of range")),
                 )?;
@@ -1367,11 +1361,11 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                     .map_err(|msg| error_at(instruction, msg))?;
                 state
                     .builder
-                    .build_store(value_ptr, list_value.value)
+                    .build_store(value_ptr, list_value.payload())
                     .map_err(builder_error)?;
                 state
                     .builder
-                    .build_store(tag_ptr, list_value.tag)
+                    .build_store(tag_ptr, list_value.tag())
                     .map_err(builder_error)?;
                 state
                     .builder
@@ -1408,7 +1402,7 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                 .build_load(state.i32_type, tag_ptr, "subscr_tag_load")
                 .map_err(builder_error)?
                 .into_int_value();
-            push_value(state, unit, RuntimeValue { value, tag })
+            push_value(state, unit, RuntimeValue::new(value, tag))
         }
     }
 }
@@ -1432,7 +1426,7 @@ pub(crate) fn emit_store_subscr<'ctx>(
 
     match container
         .known_tag
-        .or_else(|| container.runtime.tag.get_zero_extended_constant())
+        .or_else(|| container.runtime.tag().get_zero_extended_constant())
     {
         Some(TAG_DICT) => {
             if !state.uses_dict {
@@ -1449,7 +1443,7 @@ pub(crate) fn emit_store_subscr<'ctx>(
                 state,
                 unit,
                 container.runtime,
-                index.value,
+                index.payload(),
                 "store_subscr_index",
                 Some((instruction, "list assignment index out of range")),
             )?;
@@ -1472,7 +1466,7 @@ pub(crate) fn emit_store_subscr<'ctx>(
                 .builder
                 .build_int_compare(
                     inkwell::IntPredicate::EQ,
-                    index.tag,
+                    index.tag(),
                     tag_const(state, TAG_SLICE),
                     "store_subscr_is_slice",
                 )
@@ -1512,7 +1506,7 @@ pub(crate) fn emit_store_subscr<'ctx>(
                     .builder
                     .build_int_compare(
                         inkwell::IntPredicate::EQ,
-                        container.runtime.tag,
+                        container.runtime.tag(),
                         tag_const(state, TAG_DICT),
                         "store_subscr_is_dict",
                     )
@@ -1535,7 +1529,7 @@ pub(crate) fn emit_store_subscr<'ctx>(
                     state,
                     unit,
                     container.runtime,
-                    index.value,
+                    index.payload(),
                     "store_subscr_index",
                     Some((instruction, "list assignment index out of range")),
                 )?;
@@ -1557,7 +1551,7 @@ pub(crate) fn emit_store_subscr<'ctx>(
                     state,
                     unit,
                     container.runtime,
-                    index.value,
+                    index.payload(),
                     "store_subscr_index",
                     Some((instruction, "list assignment index out of range")),
                 )?;
@@ -1707,10 +1701,10 @@ pub(crate) fn emit_numeric_conversion<'ctx>(
 
     match arg
         .known_tag
-        .or_else(|| arg.runtime.tag.get_zero_extended_constant())
+        .or_else(|| arg.runtime.tag().get_zero_extended_constant())
     {
         Some(TAG_STRING) => emit_string_to_number(state, unit, instruction, arg.runtime, want_int),
-        Some(_) => truncate(state, arg.runtime.value),
+        Some(_) => truncate(state, arg.runtime.payload()),
         None => {
             // The tag is only known at runtime -- a parameter, or a value out of
             // a container. Branch on it rather than assuming a number.
@@ -1730,7 +1724,7 @@ pub(crate) fn emit_numeric_conversion<'ctx>(
                 .builder
                 .build_int_compare(
                     inkwell::IntPredicate::EQ,
-                    arg.runtime.tag,
+                    arg.runtime.tag(),
                     tag_const(state, TAG_STRING),
                     "convert_is_string",
                 )
@@ -1752,7 +1746,7 @@ pub(crate) fn emit_numeric_conversion<'ctx>(
                 .map_err(builder_error)?;
 
             state.builder.position_at_end(number_bb);
-            let truncated = truncate(state, arg.runtime.value)?;
+            let truncated = truncate(state, arg.runtime.payload())?;
             state
                 .builder
                 .build_store(result_ptr, truncated)
@@ -1812,7 +1806,7 @@ pub(crate) fn emit_shared_method<'ctx>(
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
-            receiver.tag,
+            receiver.tag(),
             tag_const(state, TAG_STRING),
             "shared_is_string",
         )
@@ -1830,7 +1824,7 @@ pub(crate) fn emit_shared_method<'ctx>(
     };
     state
         .builder
-        .build_store(result_ptr, string_result.value)
+        .build_store(result_ptr, string_result.payload())
         .map_err(builder_error)?;
     state
         .builder
@@ -1883,14 +1877,14 @@ pub(crate) fn emit_len_value<'ctx>(
     if known_or_const_tag(value, TAG_STRING) {
         if let Some(id) = value
             .known_string_id
-            .or_else(|| const_string_id(state, value.runtime.value))
+            .or_else(|| const_string_id(state, value.runtime.payload()))
         {
             return Ok(state
                 .f64_type
                 .const_float(state.string_values[id].chars().count() as f64));
         }
         // Runtime string: read its length from the heap table.
-        let length = emit_string_char_count(state, value.runtime.value)?;
+        let length = emit_string_char_count(state, value.runtime.payload())?;
         return state
             .builder
             .build_unsigned_int_to_float(length, state.f64_type, "len_string_f64")
@@ -1898,7 +1892,7 @@ pub(crate) fn emit_len_value<'ctx>(
     }
     let len = match value
         .known_tag
-        .or_else(|| value.runtime.tag.get_zero_extended_constant())
+        .or_else(|| value.runtime.tag().get_zero_extended_constant())
     {
         Some(TAG_DICT) => {
             if !state.uses_dict {
@@ -1939,7 +1933,7 @@ pub(crate) fn emit_len_value<'ctx>(
                 .builder
                 .build_int_compare(
                     inkwell::IntPredicate::EQ,
-                    value.runtime.tag,
+                    value.runtime.tag(),
                     tag_const(state, TAG_STRING),
                     "len_is_string",
                 )
@@ -1950,7 +1944,7 @@ pub(crate) fn emit_len_value<'ctx>(
                 .map_err(builder_error)?;
 
             state.builder.position_at_end(string_bb);
-            let dyn_len = emit_string_char_count(state, value.runtime.value)?;
+            let dyn_len = emit_string_char_count(state, value.runtime.payload())?;
             state
                 .builder
                 .build_store(len_ptr, dyn_len)
@@ -1968,7 +1962,7 @@ pub(crate) fn emit_len_value<'ctx>(
                     .builder
                     .build_int_compare(
                         inkwell::IntPredicate::EQ,
-                        value.runtime.tag,
+                        value.runtime.tag(),
                         tag_const(state, TAG_DICT),
                         "len_is_dict",
                     )
@@ -2054,7 +2048,7 @@ pub(crate) fn emit_list_sum<'ctx>(
 ) -> Result<FloatValue<'ctx>, String> {
     Ok(state
         .builder
-        .build_call(state.rt.get("pyib_list_sum"), &[list.value.into()], "list_sum")
+        .build_call(state.rt.get("pyib_list_sum"), &[list.payload().into()], "list_sum")
         .map_err(builder_error)?
         .try_as_basic_value()
         .basic()
@@ -2082,7 +2076,7 @@ pub(crate) fn emit_list_min_max<'ctx>(
         .build_call(
             state.rt.get("pyib_list_min_max"),
             &[
-                list.value.into(),
+                list.payload().into(),
                 state.context.bool_type().const_int(want_max as u64, false).into(),
                 tag_slot.into(),
             ],
@@ -2098,7 +2092,7 @@ pub(crate) fn emit_list_min_max<'ctx>(
         .build_load(state.i32_type, tag_slot, "list_min_max_tag_load")
         .map_err(builder_error)?
         .into_int_value();
-    Ok(RuntimeValue { value, tag })
+    Ok(RuntimeValue::new(value, tag))
 }
 
 pub(crate) fn emit_load_attr<'ctx>(

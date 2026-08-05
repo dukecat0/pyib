@@ -42,7 +42,7 @@ pub(crate) fn emit_load_global_slot<'ctx>(
         .build_load(state.i32_type, tag_ptr, "global_tag")
         .map_err(builder_error)?
         .into_int_value();
-    push_value(state, unit, RuntimeValue { value, tag })
+    push_value(state, unit, RuntimeValue::new(value, tag))
 }
 
 /// Method names that belong to `list`. Shared with `str` for `count`/`index`,
@@ -186,20 +186,20 @@ pub(crate) fn emit_object_attrs<'ctx>(
     unit: &UnitState<'ctx>,
     object: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let id = float_to_i32(state, object.value, "attrs_object_id")?;
+    let id = float_to_i32(state, object.payload(), "attrs_object_id")?;
     let slot = emit_object_i32_slot(state, unit.object_attrs_ptr, id, "attrs_slot")?;
     let dict_id = state
         .builder
         .build_load(state.i32_type, slot, "attrs_dict_id")
         .map_err(builder_error)?
         .into_int_value();
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(dict_id, state.f64_type, "attrs_dict_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_DICT),
-    })
+    Ok(RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(dict_id, state.f64_type, "attrs_dict_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_DICT),
+    ))
 }
 
 /// The class id stored in `object`.
@@ -208,7 +208,7 @@ pub(crate) fn emit_object_class<'ctx>(
     unit: &UnitState<'ctx>,
     object: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let id = float_to_i32(state, object.value, "class_object_id")?;
+    let id = float_to_i32(state, object.payload(), "class_object_id")?;
     let slot = emit_object_i32_slot(state, unit.object_class_ptr, id, "class_slot")?;
     Ok(state
         .builder
@@ -346,13 +346,13 @@ pub(crate) fn emit_instantiate<'ctx>(
         .cloned()
         .ok_or_else(|| error_at(instruction, format!("class '{class_name}' is undefined")))?;
     let id = allocate_object(state, unit, info.index)?;
-    let object = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(id, state.f64_type, "object_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_OBJECT),
-    };
+    let object = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(id, state.f64_type, "object_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_OBJECT),
+    );
 
     // `__init__` may be inherited, so resolve it through the MRO rather than
     // reading this class's own table.
@@ -478,14 +478,14 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
         ));
     }
 
-    let class_id = float_to_i32(state, callee.runtime.value, "class_call_id")?;
+    let class_id = float_to_i32(state, callee.runtime.payload(), "class_call_id")?;
     // A non-class value shares the switch's default arm: its payload is not a
     // class id, so it either misses every case or is caught by the tag check.
     let is_class = state
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
-            callee.runtime.tag,
+            callee.runtime.tag(),
             tag_const(state, TAG_CLASS),
             "class_call_is_class",
         )
@@ -514,7 +514,7 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
         let object = pop_value(state, unit)?;
         state
             .builder
-            .build_store(result_ptr, object.value)
+            .build_store(result_ptr, object.payload())
             .map_err(builder_error)?;
         if !block_has_terminator(state) {
             state
@@ -539,10 +539,7 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
         state,
         unit,
         StackValueInfo {
-            runtime: RuntimeValue {
-                value,
-                tag: tag_const(state, TAG_OBJECT),
-            },
+            runtime: RuntimeValue::new(value, tag_const(state, TAG_OBJECT)),
             known_string_id: None,
             known_tag: Some(TAG_OBJECT),
             known_argparser_id: None,
@@ -573,8 +570,8 @@ pub(crate) fn emit_direct_call<'ctx>(
         .ok_or_else(|| error_at(instruction, format!("function '{qualname}' is undefined")))?;
     let mut call_args = Vec::with_capacity(bound.len() * 2);
     for arg in &bound {
-        call_args.push(arg.value.into());
-        call_args.push(arg.tag.into());
+        call_args.push(arg.payload().into());
+        call_args.push(arg.tag().into());
     }
     let ret = state
         .builder
@@ -584,18 +581,18 @@ pub(crate) fn emit_direct_call<'ctx>(
         .basic()
         .ok_or_else(|| error_at(instruction, "function returned void"))?
         .into_struct_value();
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_extract_value(ret, 0, "method_value")
-            .map_err(builder_error)?
-            .into_float_value(),
-        tag: state
-            .builder
-            .build_extract_value(ret, 1, "method_tag")
-            .map_err(builder_error)?
-            .into_int_value(),
-    })
+    Ok(RuntimeValue::new(
+        state
+        .builder
+        .build_extract_value(ret, 0, "method_value")
+        .map_err(builder_error)?
+        .into_float_value(),
+        state
+        .builder
+        .build_extract_value(ret, 1, "method_tag")
+        .map_err(builder_error)?
+        .into_int_value(),
+    ))
 }
 
 /// Dispatch `obj.<member>` over the classes that implement it, calling each
@@ -659,11 +656,11 @@ pub(crate) fn emit_property_load<'ctx>(
         let result = emit_direct_call(state, unit, instruction, qualname, &call_args, None)?;
         state
             .builder
-            .build_store(result_ptr, result.value)
+            .build_store(result_ptr, result.payload())
             .map_err(builder_error)?;
         state
             .builder
-            .build_store(result_tag_ptr, result.tag)
+            .build_store(result_tag_ptr, result.tag())
             .map_err(builder_error)?;
         state
             .builder
@@ -694,7 +691,7 @@ pub(crate) fn emit_property_load<'ctx>(
         .map_err(builder_error)?
         .into_int_value();
     emit_propagation_check(state, unit, instruction)?;
-    push_value(state, unit, RuntimeValue { value, tag })
+    push_value(state, unit, RuntimeValue::new(value, tag))
 }
 
 /// `obj.name` where `obj` is an instance: a lookup in its attribute dict.
@@ -717,7 +714,7 @@ pub(crate) fn emit_object_load_attr<'ctx>(
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
-            object.tag,
+            object.tag(),
             tag_const(state, TAG_OBJECT),
             "attr_receiver_is_object",
         )
@@ -744,7 +741,7 @@ pub(crate) fn emit_object_load_attr<'ctx>(
 
     state.builder.position_at_end(object_bb);
     let attrs = emit_object_attrs(state, unit, object)?;
-    let dict_id = float_to_i32(state, attrs.value, "attr_dict_id")?;
+    let dict_id = float_to_i32(state, attrs.payload(), "attr_dict_id")?;
     // The slot is fixed by the class, so this is a load at a known index rather
     // than the `pyib_dict_find` scan it used to be -- which compared every key
     // through `pyib_deep_equal`, making one attribute read cost a string compare
@@ -791,119 +788,114 @@ pub(crate) fn emit_object_load_attr<'ctx>(
     state.builder.build_unreachable().map_err(builder_error)?;
 
     state.builder.position_at_end(found_bb);
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_load(state.f64_type, value_ptr, "attr_value")
-            .map_err(builder_error)?
-            .into_float_value(),
+    Ok(RuntimeValue::new(
+        state
+        .builder
+        .build_load(state.f64_type, value_ptr, "attr_value")
+        .map_err(builder_error)?
+        .into_float_value(),
         tag,
-    })
-}
-
-/// `obj.<name>` where the receiver's tag is only known at runtime.
-///
-/// The compile-time tag decides which path an attribute load takes, and when it
-/// is unknown the load used to assume an instance -- so a `Path` read back from
-/// a function or method return went to the attribute dict, which indexed the
-/// object tables with a string id. Branch on the tag instead and merge the two
-/// results, so each kind of receiver reaches its own attributes.
-pub(crate) fn emit_dynamic_load_attr<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-    name: &str,
-    receiver: RuntimeValue<'ctx>,
-) -> Result<(), String> {
-    let function = state
+        ))
+        }
+                /// `obj.<name>` where the receiver's tag is only known at runtime.
+        ///
+        /// The compile-time tag decides which path an attribute load takes, and when it
+        /// is unknown the load used to assume an instance -- so a `Path` read back from
+        /// a function or method return went to the attribute dict, which indexed the
+        /// object tables with a string id. Branch on the tag instead and merge the two
+        /// results, so each kind of receiver reaches its own attributes.
+        pub(crate) fn emit_dynamic_load_attr<'ctx>(
+        state: &mut CompilerState<'ctx>,
+        unit: &mut UnitState<'ctx>,
+        instruction: &PyInstruction,
+        name: &str,
+        receiver: RuntimeValue<'ctx>,
+        ) -> Result<(), String> {
+        let function = state
         .builder
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| "missing function while loading an attribute".to_owned())?;
-    let value_ptr = state
+        let value_ptr = state
         .builder
         .build_alloca(state.f64_type, "dynattr_value")
         .map_err(builder_error)?;
-    let tag_ptr = state
+        let tag_ptr = state
         .builder
         .build_alloca(state.i32_type, "dynattr_tag")
         .map_err(builder_error)?;
-    let path_bb = state.context.append_basic_block(function, "dynattr_path");
-    let object_bb = state.context.append_basic_block(function, "dynattr_object");
-    let after_bb = state.context.append_basic_block(function, "dynattr_after");
-
-    let is_path = state
+        let path_bb = state.context.append_basic_block(function, "dynattr_path");
+        let object_bb = state.context.append_basic_block(function, "dynattr_object");
+        let after_bb = state.context.append_basic_block(function, "dynattr_after");
+                let is_path = state
         .builder
         .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            receiver.tag,
-            tag_const(state, TAG_PATH),
-            "dynattr_is_path",
+        inkwell::IntPredicate::EQ,
+        receiver.tag(),
+        tag_const(state, TAG_PATH),
+        "dynattr_is_path",
         )
         .map_err(builder_error)?;
-    state
+        state
         .builder
         .build_conditional_branch(is_path, path_bb, object_bb)
         .map_err(builder_error)?;
-
-    state.builder.position_at_end(path_bb);
-    let path_value = emit_path_attribute(state, unit, instruction, name, receiver)?;
-    state
+                state.builder.position_at_end(path_bb);
+        let path_value = emit_path_attribute(state, unit, instruction, name, receiver)?;
+        state
         .builder
-        .build_store(value_ptr, path_value.value)
+        .build_store(value_ptr, path_value.payload())
         .map_err(builder_error)?;
-    state
+        state
         .builder
-        .build_store(tag_ptr, path_value.tag)
+        .build_store(tag_ptr, path_value.tag())
         .map_err(builder_error)?;
-    state
+        state
         .builder
         .build_unconditional_branch(after_bb)
         .map_err(builder_error)?;
-
-    state.builder.position_at_end(object_bb);
-    if state.uses_objects() {
+                state.builder.position_at_end(object_bb);
+        if state.uses_objects() {
         // `emit_object_load_attr` traps if this is not an instance either.
         let object_value = emit_object_load_attr(state, unit, name, receiver)?;
         state
-            .builder
-            .build_store(value_ptr, object_value.value)
-            .map_err(builder_error)?;
+        .builder
+        .build_store(value_ptr, object_value.payload())
+        .map_err(builder_error)?;
         state
-            .builder
-            .build_store(tag_ptr, object_value.tag)
-            .map_err(builder_error)?;
+        .builder
+        .build_store(tag_ptr, object_value.tag())
+        .map_err(builder_error)?;
         state
-            .builder
-            .build_unconditional_branch(after_bb)
-            .map_err(builder_error)?;
-    } else {
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+        } else {
         // No classes in this program, so the receiver cannot be an instance and
         // the object tables are dummies. Trap rather than read them.
         state
-            .builder
-            .build_call(
-                state.exit_fn,
-                &[state.i32_type.const_int(1, false).into()],
-                "dynattr_not_path_exit",
-            )
-            .map_err(builder_error)?;
+        .builder
+        .build_call(
+        state.exit_fn,
+        &[state.i32_type.const_int(1, false).into()],
+        "dynattr_not_path_exit",
+        )
+        .map_err(builder_error)?;
         state.builder.build_unreachable().map_err(builder_error)?;
-    }
-
-    state.builder.position_at_end(after_bb);
-    let value = RuntimeValue {
-        value: state
-            .builder
-            .build_load(state.f64_type, value_ptr, "dynattr_value_load")
-            .map_err(builder_error)?
-            .into_float_value(),
-        tag: state
-            .builder
-            .build_load(state.i32_type, tag_ptr, "dynattr_tag_load")
-            .map_err(builder_error)?
-            .into_int_value(),
-    };
+        }
+                state.builder.position_at_end(after_bb);
+        let value = RuntimeValue::new(
+        state
+        .builder
+        .build_load(state.f64_type, value_ptr, "dynattr_value_load")
+        .map_err(builder_error)?
+        .into_float_value(),
+        state
+        .builder
+        .build_load(state.i32_type, tag_ptr, "dynattr_tag_load")
+        .map_err(builder_error)?
+        .into_int_value(),
+    );
     push_value(state, unit, value)
 }
 
@@ -934,7 +926,7 @@ pub(crate) fn emit_store_attr<'ctx>(
     }
     if let Some(tag) = object
         .known_tag
-        .or_else(|| object.runtime.tag.get_zero_extended_constant())
+        .or_else(|| object.runtime.tag().get_zero_extended_constant())
     {
         if tag != TAG_OBJECT {
             return Err(error_at(
@@ -947,17 +939,17 @@ pub(crate) fn emit_store_attr<'ctx>(
     // column at construction -- so this is a store at a known index, with none
     // of the probe-then-append `emit_dict_store_key` does.
     let attrs = emit_object_attrs(state, unit, object.runtime)?;
-    let dict_id = float_to_i32(state, attrs.value, "attr_store_dict_id")?;
+    let dict_id = float_to_i32(state, attrs.payload(), "attr_store_dict_id")?;
     let index = emit_attr_slot(state, unit, &name, object.runtime, "attr_store")?;
     let value_ptr = emit_dict_value_ptr(state, unit, dict_id, index)?;
     let tag_ptr = emit_dict_value_tag_ptr(state, unit, dict_id, index)?;
     state
         .builder
-        .build_store(value_ptr, value.value)
+        .build_store(value_ptr, value.payload())
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(tag_ptr, value.tag)
+        .build_store(tag_ptr, value.tag())
         .map_err(builder_error)?;
     Ok(())
 }
@@ -1052,11 +1044,11 @@ pub(crate) fn emit_method_call<'ctx>(
         let result = emit_direct_call(state, unit, instruction, qualname, &call_args, kw_names)?;
         state
             .builder
-            .build_store(result_ptr, result.value)
+            .build_store(result_ptr, result.payload())
             .map_err(builder_error)?;
         state
             .builder
-            .build_store(result_tag_ptr, result.tag)
+            .build_store(result_tag_ptr, result.tag())
             .map_err(builder_error)?;
         state
             .builder
@@ -1098,7 +1090,7 @@ pub(crate) fn emit_method_call<'ctx>(
         state,
         unit,
         StackValueInfo {
-            runtime: RuntimeValue { value, tag },
+            runtime: RuntimeValue::new(value, tag),
             known_string_id: None,
             known_tag,
             known_argparser_id: None,

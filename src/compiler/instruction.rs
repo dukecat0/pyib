@@ -88,7 +88,7 @@ pub(crate) fn emit_instruction<'ctx>(
             let value = pop_value(state, unit)?;
             let out = state
                 .builder
-                .build_float_neg(value.value, "fneg")
+                .build_float_neg(value.payload(), "fneg")
                 .map_err(builder_error)?;
             push_number(state, unit, out)
         }
@@ -173,10 +173,10 @@ pub(crate) fn emit_instruction<'ctx>(
                 return push_value(
                     state,
                     unit,
-                    RuntimeValue {
-                        value: state.f64_type.const_float(index as f64),
-                        tag: tag_const(state, TAG_CLASS),
-                    },
+                    RuntimeValue::new(
+                        state.f64_type.const_float(index as f64),
+                        tag_const(state, TAG_CLASS),
+                    ),
                 );
             }
             push_number(state, unit, state.f64_type.const_float(0.0))
@@ -216,10 +216,7 @@ pub(crate) fn emit_instruction<'ctx>(
                 state,
                 unit,
                 StackValueInfo {
-                    runtime: RuntimeValue {
-                        value: list.runtime.value,
-                        tag: tag_const(state, TAG_TUPLE),
-                    },
+                    runtime: RuntimeValue::new(list.runtime.payload(), tag_const(state, TAG_TUPLE)),
                     known_string_id: None,
                     known_tag: Some(TAG_TUPLE),
                     known_argparser_id: None,
@@ -461,10 +458,7 @@ pub(crate) fn emit_build_slice<'ctx>(
         let step_val = pop_value_info(state, unit)?;
         (step_val, step_none)
     } else {
-        let fake = RuntimeValue {
-            value: state.f64_type.const_float(1.0),
-            tag: tag_const(state, TAG_NUMBER),
-        };
+        let fake = RuntimeValue::new(state.f64_type.const_float(1.0), tag_const(state, TAG_NUMBER));
         (
             StackValueInfo {
                 runtime: fake,
@@ -509,27 +503,27 @@ pub(crate) fn emit_build_slice<'ctx>(
 
     state
         .builder
-        .build_store(start_val_ptr, start_val.runtime.value)
+        .build_store(start_val_ptr, start_val.runtime.payload())
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(start_tag_ptr, start_val.runtime.tag)
+        .build_store(start_tag_ptr, start_val.runtime.tag())
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(end_val_ptr, end_val.runtime.value)
+        .build_store(end_val_ptr, end_val.runtime.payload())
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(end_tag_ptr, end_val.runtime.tag)
+        .build_store(end_tag_ptr, end_val.runtime.tag())
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(step_val_ptr, step.0.runtime.value)
+        .build_store(step_val_ptr, step.0.runtime.payload())
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(step_tag_ptr, step.0.runtime.tag)
+        .build_store(step_tag_ptr, step.0.runtime.tag())
         .map_err(builder_error)?;
     state
         .builder
@@ -568,17 +562,17 @@ pub(crate) fn emit_build_slice<'ctx>(
         },
     );
 
-    let slice_marker = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(
-                state.i32_type.const_int(slice_id as u64, false),
-                state.f64_type,
-                "slice_id_f64",
-            )
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_SLICE),
-    };
+    let slice_marker = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(
+        state.i32_type.const_int(slice_id as u64, false),
+        state.f64_type,
+        "slice_id_f64",
+        )
+        .map_err(builder_error)?,
+        tag_const(state, TAG_SLICE),
+    );
 
     let is_slice_none = start_none || end_none || step.1;
     push_value(state, unit, slice_marker)?;

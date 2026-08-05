@@ -15,10 +15,7 @@ pub(crate) fn emit_argparser_create<'ctx>(
     while state.argparse_defs.len() <= id {
         state.argparse_defs.push(Vec::new());
     }
-    Ok(RuntimeValue {
-        value: state.f64_type.const_float(id as f64),
-        tag: tag_const(state, TAG_ARGPARSER),
-    })
+    Ok(RuntimeValue::new(state.f64_type.const_float(id as f64), tag_const(state, TAG_ARGPARSER)))
 }
 
 /// `parser.add_argument(name, ...)` — register argument names.
@@ -101,13 +98,13 @@ pub(crate) fn emit_argparser_parse_args<'ctx>(
     // Build the result tuple (TAG_TUPLE), one slot per registered argument,
     // initialised to None.
     let result = allocate_list(state, unit)?;
-    let result_rv = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(result, state.f64_type, "argparse_result_id")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_TUPLE),
-    };
+    let result_rv = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(result, state.f64_type, "argparse_result_id")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_TUPLE),
+    );
     let none = none_value(state);
     for _ in 0..defs_len {
         emit_list_append_value(state, unit, result_rv, none)?;
@@ -240,7 +237,7 @@ pub(crate) fn emit_argparser_parse_args<'ctx>(
             .builder
             .build_call(
                 state.string_eq_fn,
-                &[element.value.into(), name_f64.into()],
+                &[element.payload().into(), name_f64.into()],
                 &format!("ap_eq_{fi}"),
             )
             .map_err(builder_error)?
@@ -260,10 +257,10 @@ pub(crate) fn emit_argparser_parse_args<'ctx>(
         let is_single_dash = name_text.len() == 2 && name_text.starts_with('-');
         if is_single_dash {
             // store_true: write True (1.0)
-            let true_val = RuntimeValue {
-                value: state.f64_type.const_float(1.0),
-                tag: tag_const(state, TAG_BOOL),
-            };
+            let true_val = RuntimeValue::new(
+                state.f64_type.const_float(1.0),
+                tag_const(state, TAG_BOOL),
+            );
             let ri = state.i32_type.const_int(def_idx as u64, false);
             emit_list_store_index(state, unit, result_rv, ri, true_val)?;
             let next = state

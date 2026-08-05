@@ -2,7 +2,7 @@ use super::*;
 
 pub(crate) fn known_tag_of(info: StackValueInfo<'_>) -> Option<u64> {
     info.known_tag
-        .or_else(|| info.runtime.tag.get_zero_extended_constant())
+        .or_else(|| info.runtime.tag().get_zero_extended_constant())
 }
 
 /// `+` when neither operand's tag is known until runtime: concatenate if either
@@ -34,7 +34,7 @@ pub(crate) fn emit_dynamic_add<'ctx>(
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
-            lhs.tag,
+            lhs.tag(),
             string_tag,
             "add_lhs_is_string",
         )
@@ -43,7 +43,7 @@ pub(crate) fn emit_dynamic_add<'ctx>(
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
-            rhs.tag,
+            rhs.tag(),
             string_tag,
             "add_rhs_is_string",
         )
@@ -61,11 +61,11 @@ pub(crate) fn emit_dynamic_add<'ctx>(
     let concatenated = emit_runtime_concat(state, lhs, rhs)?;
     state
         .builder
-        .build_store(result_ptr, concatenated.value)
+        .build_store(result_ptr, concatenated.payload())
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(result_tag_ptr, concatenated.tag)
+        .build_store(result_tag_ptr, concatenated.tag())
         .map_err(builder_error)?;
     state
         .builder
@@ -75,7 +75,7 @@ pub(crate) fn emit_dynamic_add<'ctx>(
     state.builder.position_at_end(numeric_bb);
     let sum = state
         .builder
-        .build_float_add(lhs.value, rhs.value, "add_numeric_sum")
+        .build_float_add(lhs.payload(), rhs.payload(), "add_numeric_sum")
         .map_err(builder_error)?;
     state
         .builder
@@ -91,18 +91,18 @@ pub(crate) fn emit_dynamic_add<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(after_bb);
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_load(state.f64_type, result_ptr, "add_result_load")
-            .map_err(builder_error)?
-            .into_float_value(),
-        tag: state
-            .builder
-            .build_load(state.i32_type, result_tag_ptr, "add_result_tag_load")
-            .map_err(builder_error)?
-            .into_int_value(),
-    })
+    Ok(RuntimeValue::new(
+        state
+        .builder
+        .build_load(state.f64_type, result_ptr, "add_result_load")
+        .map_err(builder_error)?
+        .into_float_value(),
+        state
+        .builder
+        .build_load(state.i32_type, result_tag_ptr, "add_result_tag_load")
+        .map_err(builder_error)?
+        .into_int_value(),
+    ))
 }
 
 pub(crate) fn emit_binary_op<'ctx>(
@@ -114,7 +114,7 @@ pub(crate) fn emit_binary_op<'ctx>(
     let lhs = pop_value_info(state, unit)?;
 
     if state.uses_exceptions && is_division_symbol(symbol) {
-        emit_zero_division_check(state, unit, rhs.runtime.value, symbol)?;
+        emit_zero_division_check(state, unit, rhs.runtime.payload(), symbol)?;
     }
 
     let both_numbers = lhs.known_tag == Some(TAG_NUMBER) && rhs.known_tag == Some(TAG_NUMBER);
@@ -122,24 +122,24 @@ pub(crate) fn emit_binary_op<'ctx>(
         let out = match symbol {
             "+" | "+=" => state
                 .builder
-                .build_float_add(lhs.runtime.value, rhs.runtime.value, "fadd")
+                .build_float_add(lhs.runtime.payload(), rhs.runtime.payload(), "fadd")
                 .map_err(builder_error)?,
             "-" | "-=" => state
                 .builder
-                .build_float_sub(lhs.runtime.value, rhs.runtime.value, "fsub")
+                .build_float_sub(lhs.runtime.payload(), rhs.runtime.payload(), "fsub")
                 .map_err(builder_error)?,
             "*" | "*=" => state
                 .builder
-                .build_float_mul(lhs.runtime.value, rhs.runtime.value, "fmul")
+                .build_float_mul(lhs.runtime.payload(), rhs.runtime.payload(), "fmul")
                 .map_err(builder_error)?,
             "/" | "/=" => state
                 .builder
-                .build_float_div(lhs.runtime.value, rhs.runtime.value, "fdiv")
+                .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "fdiv")
                 .map_err(builder_error)?,
             "//" | "//=" => {
                 let div = state
                     .builder
-                    .build_float_div(lhs.runtime.value, rhs.runtime.value, "floor_div")
+                    .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "floor_div")
                     .map_err(builder_error)?;
                 state
                     .builder
@@ -153,7 +153,7 @@ pub(crate) fn emit_binary_op<'ctx>(
             "%" | "%=" => {
                 let div = state
                     .builder
-                    .build_float_div(lhs.runtime.value, rhs.runtime.value, "mod_div")
+                    .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "mod_div")
                     .map_err(builder_error)?;
                 let floor = state
                     .builder
@@ -165,11 +165,11 @@ pub(crate) fn emit_binary_op<'ctx>(
                     .into_float_value();
                 let mul = state
                     .builder
-                    .build_float_mul(floor, rhs.runtime.value, "mod_mul")
+                    .build_float_mul(floor, rhs.runtime.payload(), "mod_mul")
                     .map_err(builder_error)?;
                 state
                     .builder
-                    .build_float_sub(lhs.runtime.value, mul, "mod")
+                    .build_float_sub(lhs.runtime.payload(), mul, "mod")
                     .map_err(builder_error)?
             }
             _ => return Err(format!("binary operator '{symbol}' is not supported")),
@@ -216,7 +216,7 @@ pub(crate) fn emit_binary_op<'ctx>(
         return push_value(state, unit, value);
     }
     if matches!(symbol, "%" | "%=")
-        && (lhs.known_string_id.is_some() || is_const_string_tag(state, lhs.runtime.tag))
+        && (lhs.known_string_id.is_some() || is_const_string_tag(state, lhs.runtime.tag()))
     {
         let value = emit_percent_string_format(state, lhs, rhs)?;
         return push_value(state, unit, value);
@@ -225,24 +225,24 @@ pub(crate) fn emit_binary_op<'ctx>(
     let out = match symbol {
         "+" | "+=" => state
             .builder
-            .build_float_add(lhs.runtime.value, rhs.runtime.value, "fadd")
+            .build_float_add(lhs.runtime.payload(), rhs.runtime.payload(), "fadd")
             .map_err(builder_error)?,
         "-" | "-=" => state
             .builder
-            .build_float_sub(lhs.runtime.value, rhs.runtime.value, "fsub")
+            .build_float_sub(lhs.runtime.payload(), rhs.runtime.payload(), "fsub")
             .map_err(builder_error)?,
         "*" | "*=" => state
             .builder
-            .build_float_mul(lhs.runtime.value, rhs.runtime.value, "fmul")
+            .build_float_mul(lhs.runtime.payload(), rhs.runtime.payload(), "fmul")
             .map_err(builder_error)?,
         "/" | "/=" => state
             .builder
-            .build_float_div(lhs.runtime.value, rhs.runtime.value, "fdiv")
+            .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "fdiv")
             .map_err(builder_error)?,
         "//" | "//=" => {
             let div = state
                 .builder
-                .build_float_div(lhs.runtime.value, rhs.runtime.value, "floor_div")
+                .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "floor_div")
                 .map_err(builder_error)?;
             state
                 .builder
@@ -256,7 +256,7 @@ pub(crate) fn emit_binary_op<'ctx>(
         "%" | "%=" => {
             let div = state
                 .builder
-                .build_float_div(lhs.runtime.value, rhs.runtime.value, "mod_div")
+                .build_float_div(lhs.runtime.payload(), rhs.runtime.payload(), "mod_div")
                 .map_err(builder_error)?;
             let floor = state
                 .builder
@@ -268,11 +268,11 @@ pub(crate) fn emit_binary_op<'ctx>(
                 .into_float_value();
             let mul = state
                 .builder
-                .build_float_mul(floor, rhs.runtime.value, "mod_mul")
+                .build_float_mul(floor, rhs.runtime.payload(), "mod_mul")
                 .map_err(builder_error)?;
             state
                 .builder
-                .build_float_sub(lhs.runtime.value, mul, "mod")
+                .build_float_sub(lhs.runtime.payload(), mul, "mod")
                 .map_err(builder_error)?
         }
         _ => return Err(format!("binary operator '{symbol}' is not supported")),
@@ -323,7 +323,7 @@ pub(crate) fn emit_compare_op<'ctx>(
     // whenever "zebra" happens to be interned first).
     let known = |info: StackValueInfo<'ctx>| {
         info.known_tag
-            .or_else(|| info.runtime.tag.get_zero_extended_constant())
+            .or_else(|| info.runtime.tag().get_zero_extended_constant())
     };
     let cmp = match (known(lhs_info), known(rhs_info)) {
         (Some(TAG_STRING), Some(TAG_STRING)) => {
@@ -332,7 +332,7 @@ pub(crate) fn emit_compare_op<'ctx>(
         // Neither side can be a string: the payload compare is exact.
         (Some(left), Some(right)) if left != TAG_STRING && right != TAG_STRING => state
             .builder
-            .build_float_compare(pred, lhs.value, rhs.value, "cmp")
+            .build_float_compare(pred, lhs.payload(), rhs.payload(), "cmp")
             .map_err(builder_error)?,
         // A tag is only known at runtime, so decide there.
         _ => emit_dynamic_ordering(state, symbol, pred, lhs, rhs)?,
@@ -363,11 +363,11 @@ pub(crate) fn emit_is_op<'ctx>(
     let lhs = pop_value(state, unit)?;
     let tag_eq = state
         .builder
-        .build_int_compare(inkwell::IntPredicate::EQ, lhs.tag, rhs.tag, "is_tag_eq")
+        .build_int_compare(inkwell::IntPredicate::EQ, lhs.tag(), rhs.tag(), "is_tag_eq")
         .map_err(builder_error)?;
     let value_eq = state
         .builder
-        .build_float_compare(FloatPredicate::OEQ, lhs.value, rhs.value, "is_value_eq")
+        .build_float_compare(FloatPredicate::OEQ, lhs.payload(), rhs.payload(), "is_value_eq")
         .map_err(builder_error)?;
     let identical = state
         .builder
@@ -402,7 +402,7 @@ pub(crate) fn emit_none_jump<'ctx>(
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
-            value.tag,
+            value.tag(),
             tag_const(state, TAG_NONE),
             "jump_is_none",
         )
@@ -446,7 +446,7 @@ pub(crate) fn emit_string_order_bit<'ctx>(
         .builder
         .build_call(
             state.string_cmp_fn,
-            &[lhs.value.into(), rhs.value.into()],
+            &[lhs.payload().into(), rhs.payload().into()],
             "string_cmp",
         )
         .map_err(builder_error)?
@@ -507,7 +507,7 @@ pub(crate) fn emit_dynamic_ordering<'ctx>(
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
-            lhs.tag,
+            lhs.tag(),
             string_tag,
             "order_lhs_is_string",
         )
@@ -516,7 +516,7 @@ pub(crate) fn emit_dynamic_ordering<'ctx>(
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
-            rhs.tag,
+            rhs.tag(),
             string_tag,
             "order_rhs_is_string",
         )
@@ -544,7 +544,7 @@ pub(crate) fn emit_dynamic_ordering<'ctx>(
     state.builder.position_at_end(payload_bb);
     let payload_bit = state
         .builder
-        .build_float_compare(pred, lhs.value, rhs.value, "order_payload_cmp")
+        .build_float_compare(pred, lhs.payload(), rhs.payload(), "order_payload_cmp")
         .map_err(builder_error)?;
     state
         .builder
@@ -576,7 +576,7 @@ pub(crate) fn emit_contains_op<'ctx>(
 
     let membership = match container
         .known_tag
-        .or_else(|| container.runtime.tag.get_zero_extended_constant())
+        .or_else(|| container.runtime.tag().get_zero_extended_constant())
     {
         Some(TAG_DICT) => {
             if !state.uses_dict {
@@ -645,7 +645,7 @@ pub(crate) fn emit_dict_contains<'ctx>(
     dict: RuntimeValue<'ctx>,
     key: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let id = float_to_i32(state, dict.value, "dict_contains_id")?;
+    let id = float_to_i32(state, dict.payload(), "dict_contains_id")?;
     let found = emit_dict_find_index(state, unit, id, key)?;
     state
         .builder
@@ -701,7 +701,7 @@ pub(crate) fn emit_contains_dynamic<'ctx>(
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
-            container.tag,
+            container.tag(),
             tag_const(state, TAG_STRING),
             "contains_is_string",
         )
@@ -729,7 +729,7 @@ pub(crate) fn emit_contains_dynamic<'ctx>(
             .builder
             .build_int_compare(
                 inkwell::IntPredicate::EQ,
-                container.tag,
+                container.tag(),
                 tag_const(state, TAG_DICT),
                 "contains_is_dict",
             )
@@ -827,12 +827,12 @@ pub(crate) fn emit_runtime_equal<'ctx>(
     lhs: RuntimeValue<'ctx>,
     rhs: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let lhs_tag = lhs.tag.get_zero_extended_constant();
-    let rhs_tag = rhs.tag.get_zero_extended_constant();
+    let lhs_tag = lhs.tag().get_zero_extended_constant();
+    let rhs_tag = rhs.tag().get_zero_extended_constant();
     let value_eq = || {
         state
             .builder
-            .build_float_compare(FloatPredicate::OEQ, lhs.value, rhs.value, "value_eq")
+            .build_float_compare(FloatPredicate::OEQ, lhs.payload(), rhs.payload(), "value_eq")
             .map_err(builder_error)
     };
 
@@ -846,7 +846,7 @@ pub(crate) fn emit_runtime_equal<'ctx>(
             return Ok(state.context.bool_type().const_zero());
         }
         if left == TAG_STRING || left == TAG_PATH {
-            return emit_string_eq_call(state, lhs.value, rhs.value);
+            return emit_string_eq_call(state, lhs.payload(), rhs.payload());
         }
         if !is_container_tag(left) {
             return value_eq();
@@ -956,7 +956,7 @@ pub(crate) fn float_to_i32<'ctx>(
 pub(crate) fn known_or_const_tag(value: StackValueInfo<'_>, expected: u64) -> bool {
     value
         .known_tag
-        .or_else(|| value.runtime.tag.get_zero_extended_constant())
+        .or_else(|| value.runtime.tag().get_zero_extended_constant())
         == Some(expected)
 }
 
@@ -1002,23 +1002,23 @@ pub(crate) fn emit_truthy<'ctx>(
     let bool_type = state.context.bool_type();
     let known = value
         .known_tag
-        .or_else(|| value.runtime.tag.get_zero_extended_constant());
+        .or_else(|| value.runtime.tag().get_zero_extended_constant());
 
     if let Some(tag) = known {
         return match tag {
             TAG_NONE => Ok(bool_type.const_zero()),
-            TAG_NUMBER | TAG_BOOL => emit_payload_nonzero(state, value.runtime.value),
+            TAG_NUMBER | TAG_BOOL => emit_payload_nonzero(state, value.runtime.payload()),
             TAG_STRING | TAG_PATH => {
                 // A constant string's emptiness is known here, so `if "":` folds
                 // away rather than reaching the heap table.
                 if let Some(id) = value
                     .known_string_id
-                    .or_else(|| const_string_id(state, value.runtime.value))
+                    .or_else(|| const_string_id(state, value.runtime.payload()))
                 {
                     let empty = state.string_values[id].is_empty();
                     return Ok(bool_type.const_int(u64::from(!empty), false));
                 }
-                let id = float_to_i32(state, value.runtime.value, "truthy_string_id")?;
+                let id = float_to_i32(state, value.runtime.payload(), "truthy_string_id")?;
                 let len = emit_string_len(state, id)?;
                 state
                     .builder
@@ -1086,7 +1086,7 @@ pub(crate) fn emit_truthy<'ctx>(
         }};
     }
 
-    let tag = value.runtime.tag;
+    let tag = value.runtime.tag();
     let next_check = |state: &mut CompilerState<'ctx>,
                           tags: &[u64],
                           name: &str|
@@ -1127,13 +1127,13 @@ pub(crate) fn emit_truthy<'ctx>(
     state.builder.position_at_end(rest_bb);
     let (number_bb, rest_bb) = next_check(state, &[TAG_NUMBER, TAG_BOOL], "number")?;
     state.builder.position_at_end(number_bb);
-    let payload = emit_payload_nonzero(state, value.runtime.value)?;
+    let payload = emit_payload_nonzero(state, value.runtime.payload())?;
     store_and_join!(state, payload);
 
     state.builder.position_at_end(rest_bb);
     let (string_bb, mut rest_bb) = next_check(state, &[TAG_STRING, TAG_PATH], "string")?;
     state.builder.position_at_end(string_bb);
-    let id = float_to_i32(state, value.runtime.value, "truthy_dyn_string_id")?;
+    let id = float_to_i32(state, value.runtime.payload(), "truthy_dyn_string_id")?;
     let len = emit_string_len(state, id)?;
     let non_empty = state
         .builder
@@ -1233,9 +1233,6 @@ pub(crate) fn push_number<'ctx>(
     push_value(
         state,
         unit,
-        RuntimeValue {
-            value,
-            tag: tag_const(state, TAG_NUMBER),
-        },
+        RuntimeValue::new(value, tag_const(state, TAG_NUMBER)),
     )
 }

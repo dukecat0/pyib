@@ -133,7 +133,7 @@ pub(crate) fn emit_path_join_step<'ctx>(
     state.builder.position_at_end(absolute_bb);
     state
         .builder
-        .build_store(result_ptr, tail.value)
+        .build_store(result_ptr, tail.payload())
         .map_err(builder_error)?;
     state
         .builder
@@ -150,7 +150,7 @@ pub(crate) fn emit_path_join_step<'ctx>(
     let direct = emit_runtime_concat(state, head, tail)?;
     state
         .builder
-        .build_store(result_ptr, direct.value)
+        .build_store(result_ptr, direct.payload())
         .map_err(builder_error)?;
     state
         .builder
@@ -163,7 +163,7 @@ pub(crate) fn emit_path_join_step<'ctx>(
     let joined = emit_runtime_concat(state, with_sep, tail)?;
     state
         .builder
-        .build_store(result_ptr, joined.value)
+        .build_store(result_ptr, joined.payload())
         .map_err(builder_error)?;
     state
         .builder
@@ -171,14 +171,14 @@ pub(crate) fn emit_path_join_step<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(after_bb);
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_load(state.f64_type, result_ptr, "join_result_load")
-            .map_err(builder_error)?
-            .into_float_value(),
-        tag: tag_const(state, TAG_STRING),
-    })
+    Ok(RuntimeValue::new(
+        state
+        .builder
+        .build_load(state.f64_type, result_ptr, "join_result_load")
+        .map_err(builder_error)?
+        .into_float_value(),
+        tag_const(state, TAG_STRING),
+    ))
 }
 
 /// `os.path.join(a, b, ...)`. The argument count is known at the call site, so
@@ -219,7 +219,7 @@ pub(crate) fn emit_path_join_sequence<'ctx>(
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(result_ptr, seed.value)
+        .build_store(result_ptr, seed.payload())
         .map_err(builder_error)?;
 
     let length = emit_list_length(state, unit, seq)?;
@@ -243,14 +243,11 @@ pub(crate) fn emit_path_join_sequence<'ctx>(
             .build_load(state.f64_type, result_ptr, "join_seq_head")
             .map_err(builder_error)?
             .into_float_value();
-        let head = RuntimeValue {
-            value: head_value,
-            tag: tag_const(state, TAG_STRING),
-        };
+        let head = RuntimeValue::new(head_value, tag_const(state, TAG_STRING));
         let joined = emit_path_join_step(state, head, item)?;
         state
             .builder
-            .build_store(result_ptr, joined.value)
+            .build_store(result_ptr, joined.payload())
             .map_err(builder_error)?;
         Ok(())
     })?;
@@ -260,10 +257,7 @@ pub(crate) fn emit_path_join_sequence<'ctx>(
         .build_load(state.f64_type, result_ptr, "join_seq_out")
         .map_err(builder_error)?
         .into_float_value();
-    Ok(RuntimeValue {
-        value,
-        tag: tag_const(state, TAG_STRING),
-    })
+    Ok(RuntimeValue::new(value, tag_const(state, TAG_STRING)))
 }
 
 /// Index just past the last `/` in `text`, or 0 when it has none.
@@ -545,13 +539,13 @@ pub(crate) fn emit_path_normpath<'ctx>(
     let separator = emit_path_separator(state)?;
     let parts = emit_string_split(state, unit, text, separator)?;
     let kept_id = allocate_list(state, unit)?;
-    let kept = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(kept_id, state.f64_type, "norm_kept_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_LIST),
-    };
+    let kept = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(kept_id, state.f64_type, "norm_kept_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_LIST),
+    );
     let dot = runtime_string_value(state, string_id(state, ".")?)?;
     let dotdot = runtime_string_value(state, string_id(state, "..")?)?;
     let empty = runtime_string_value(state, string_id(state, "")?)?;
@@ -576,13 +570,13 @@ pub(crate) fn emit_path_normpath<'ctx>(
             .map_err(builder_error)?
             .into_int_value();
         let part = emit_list_load_index(state, unit, parts, index)?;
-        let is_empty = emit_string_eq_call(state, part.value, empty.value)?;
-        let is_dot = emit_string_eq_call(state, part.value, dot.value)?;
+        let is_empty = emit_string_eq_call(state, part.payload(), empty.payload())?;
+        let is_dot = emit_string_eq_call(state, part.payload(), dot.payload())?;
         let skip = state
             .builder
             .build_or(is_empty, is_dot, "norm_skip")
             .map_err(builder_error)?;
-        let is_dotdot = emit_string_eq_call(state, part.value, dotdot.value)?;
+        let is_dotdot = emit_string_eq_call(state, part.payload(), dotdot.payload())?;
 
         let body = state.builder.get_insert_block().unwrap().get_parent().unwrap();
         let skip_bb = state.context.append_basic_block(body, "norm_skip_part");
@@ -627,7 +621,7 @@ pub(crate) fn emit_path_normpath<'ctx>(
             .map_err(builder_error)?
             .into_int_value();
         let last = emit_list_load_index(state, unit, kept, safe_last)?;
-        let last_is_dotdot_raw = emit_string_eq_call(state, last.value, dotdot.value)?;
+        let last_is_dotdot_raw = emit_string_eq_call(state, last.payload(), dotdot.payload())?;
         let not_empty = state
             .builder
             .build_not(kept_empty, "norm_kept_nonempty")
@@ -679,7 +673,7 @@ pub(crate) fn emit_path_normpath<'ctx>(
             .build_select(kept_empty, zero, last_index, "norm_pop_len")
             .map_err(builder_error)?
             .into_int_value();
-        let kept_id_i32 = float_to_i32(state, kept.value, "norm_kept_id")?;
+        let kept_id_i32 = float_to_i32(state, kept.payload(), "norm_kept_id")?;
         let len_ptr = emit_list_length_ptr(state, unit, kept_id_i32)?;
         state
             .builder
@@ -730,7 +724,7 @@ pub(crate) fn emit_path_normpath<'ctx>(
     let two_result = emit_runtime_concat(state, double, body)?;
     state
         .builder
-        .build_store(prefix_ptr, two_result.value)
+        .build_store(prefix_ptr, two_result.payload())
         .map_err(builder_error)?;
     state
         .builder
@@ -747,7 +741,7 @@ pub(crate) fn emit_path_normpath<'ctx>(
     let one_result = emit_runtime_concat(state, single, body)?;
     state
         .builder
-        .build_store(prefix_ptr, one_result.value)
+        .build_store(prefix_ptr, one_result.payload())
         .map_err(builder_error)?;
     state
         .builder
@@ -758,7 +752,7 @@ pub(crate) fn emit_path_normpath<'ctx>(
     state.builder.position_at_end(none_bb);
     state
         .builder
-        .build_store(prefix_ptr, body.value)
+        .build_store(prefix_ptr, body.payload())
         .map_err(builder_error)?;
     state
         .builder
@@ -766,14 +760,14 @@ pub(crate) fn emit_path_normpath<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(joined_bb);
-    let combined = RuntimeValue {
-        value: state
-            .builder
-            .build_load(state.f64_type, prefix_ptr, "norm_prefix_load")
-            .map_err(builder_error)?
-            .into_float_value(),
-        tag: tag_const(state, TAG_STRING),
-    };
+    let combined = RuntimeValue::new(
+        state
+        .builder
+        .build_load(state.f64_type, prefix_ptr, "norm_prefix_load")
+        .map_err(builder_error)?
+        .into_float_value(),
+        tag_const(state, TAG_STRING),
+    );
     let combined_idx = emit_string_index(state, combined, "norm_combined_idx")?;
     let combined_len = emit_string_len(state, combined_idx)?;
     let is_blank = state
@@ -782,13 +776,10 @@ pub(crate) fn emit_path_normpath<'ctx>(
         .map_err(builder_error)?;
     let final_value = state
         .builder
-        .build_select(is_blank, dot.value, combined.value, "norm_final")
+        .build_select(is_blank, dot.payload(), combined.payload(), "norm_final")
         .map_err(builder_error)?
         .into_float_value();
-    Ok(RuntimeValue {
-        value: final_value,
-        tag: tag_const(state, TAG_STRING),
-    })
+    Ok(RuntimeValue::new(final_value, tag_const(state, TAG_STRING)))
 }
 
 /// `os.path.isabs(p)`: does it start with `/`.
@@ -813,13 +804,13 @@ pub(crate) fn emit_path_isabs<'ctx>(
         .builder
         .build_and(nonempty, starts_with_sep, "isabs_bit")
         .map_err(builder_error)?;
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(bit, state.f64_type, "isabs_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_BOOL),
-    })
+    Ok(RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(bit, state.f64_type, "isabs_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_BOOL),
+    ))
 }
 
 /// `os.path.exists(p)`, on a string or a `Path`.
@@ -845,13 +836,13 @@ pub(crate) fn emit_pair<'ctx>(
     second: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     let id = allocate_list(state, unit)?;
-    let pair = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(id, state.f64_type, "pair_id_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_TUPLE),
-    };
+    let pair = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(id, state.f64_type, "pair_id_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_TUPLE),
+    );
     emit_list_append_value(state, unit, pair, first)?;
     emit_list_append_value(state, unit, pair, second)?;
     Ok(pair)

@@ -245,7 +245,7 @@ pub(crate) fn emit_make_generator<'ctx>(
         };
         state
             .builder
-            .build_store(value_slot, arg.value)
+            .build_store(value_slot, arg.payload())
             .map_err(builder_error)?;
         let tag_slot = unsafe {
             state
@@ -260,18 +260,18 @@ pub(crate) fn emit_make_generator<'ctx>(
         };
         state
             .builder
-            .build_store(tag_slot, arg.tag)
+            .build_store(tag_slot, arg.tag())
             .map_err(builder_error)?;
     }
     let _ = unit;
 
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(id, state.f64_type, "gen_id_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_GENERATOR),
-    })
+    Ok(RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(id, state.f64_type, "gen_id_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_GENERATOR),
+    ))
 }
 
 /// The frame pointers a generator body works through, derived from its id.
@@ -342,7 +342,7 @@ pub(crate) fn emit_generator_step<'ctx>(
         return Err("no generators in this program".to_owned());
     }
 
-    let id = float_to_i32(state, generator.value, "gen_step_id")?;
+    let id = float_to_i32(state, generator.payload(), "gen_step_id")?;
     let kind_slot = gen_i32_slot(state, state.gen_kind_ptr, id, "gen_step_kind_slot")?;
     let kind = state
         .builder
@@ -420,18 +420,18 @@ pub(crate) fn emit_generator_step<'ctx>(
     emit_trap(state, "pyib: value is not a generator")?;
 
     state.builder.position_at_end(after_bb);
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_load(state.f64_type, value_ptr, "gen_step_value_load")
-            .map_err(builder_error)?
-            .into_float_value(),
-        tag: state
-            .builder
-            .build_load(state.i32_type, tag_ptr, "gen_step_tag_load")
-            .map_err(builder_error)?
-            .into_int_value(),
-    })
+    Ok(RuntimeValue::new(
+        state
+        .builder
+        .build_load(state.f64_type, value_ptr, "gen_step_value_load")
+        .map_err(builder_error)?
+        .into_float_value(),
+        state
+        .builder
+        .build_load(state.i32_type, tag_ptr, "gen_step_tag_load")
+        .map_err(builder_error)?
+        .into_int_value(),
+    ))
 }
 
 /// Return a `{value, tag}` pair straight out of a generator step.
@@ -446,12 +446,12 @@ pub(crate) fn emit_tagged_return<'ctx>(
     let mut packed = state.tagged_type.get_undef();
     packed = state
         .builder
-        .build_insert_value(packed, value.value, 0, "gen_ret_v")
+        .build_insert_value(packed, value.payload(), 0, "gen_ret_v")
         .map_err(builder_error)?
         .into_struct_value();
     packed = state
         .builder
-        .build_insert_value(packed, value.tag, 1, "gen_ret_t")
+        .build_insert_value(packed, value.tag(), 1, "gen_ret_t")
         .map_err(builder_error)?
         .into_struct_value();
     state

@@ -552,25 +552,25 @@ pub(crate) fn emit_construct_exception<'ctx>(
     args: &[StackValueInfo<'ctx>],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let args_id = allocate_list(state, unit)?;
-    let args_tuple = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(args_id, state.f64_type, "exc_args_id_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_TUPLE),
-    };
+    let args_tuple = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(args_id, state.f64_type, "exc_args_id_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_TUPLE),
+    );
     for arg in args {
         emit_list_append_value(state, unit, args_tuple, arg.runtime)?;
     }
     let message = emit_exception_message(state, code, args)?;
     let instance = emit_new_exception_call(state, code, message, args_id)?;
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(instance, state.f64_type, "exc_instance_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_EXCEPTION),
-    })
+    Ok(RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(instance, state.f64_type, "exc_instance_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_EXCEPTION),
+    ))
 }
 
 /// The string id `str(e)` should yield. CPython renders a single argument with
@@ -593,7 +593,7 @@ fn emit_exception_message<'ctx>(
     // it keeps the empty message rather than failing the compile.
     let known = arg
         .known_tag
-        .or_else(|| arg.runtime.tag.get_zero_extended_constant());
+        .or_else(|| arg.runtime.tag().get_zero_extended_constant());
     if let Some(tag) = known {
         if !matches!(
             tag,
@@ -610,7 +610,7 @@ fn emit_exception_message<'ctx>(
     // is decided at runtime.
     let code_is_key = match code.get_zero_extended_constant() {
         Some(EXC_CODE_KEY) => None,
-        Some(_) => return float_to_i32(state, text.value, "exc_message_id"),
+        Some(_) => return float_to_i32(state, text.payload(), "exc_message_id"),
         None => Some(
             state
                 .builder
@@ -625,13 +625,13 @@ fn emit_exception_message<'ctx>(
     };
     let arg_is_string = match known {
         Some(TAG_STRING) => None,
-        Some(_) => return float_to_i32(state, text.value, "exc_message_id"),
+        Some(_) => return float_to_i32(state, text.payload(), "exc_message_id"),
         None => Some(
             state
                 .builder
                 .build_int_compare(
                     inkwell::IntPredicate::EQ,
-                    arg.runtime.tag,
+                    arg.runtime.tag(),
                     tag_const(state, TAG_STRING),
                     "exc_message_arg_is_string",
                 )
@@ -649,7 +649,7 @@ fn emit_exception_message<'ctx>(
         // Both settled at compile time: quote unconditionally.
         (None, None) => {
             let quoted = quote_text(state, text)?;
-            return float_to_i32(state, quoted.value, "exc_message_id");
+            return float_to_i32(state, quoted.payload(), "exc_message_id");
         }
         (Some(left), Some(right)) => state
             .builder
@@ -679,7 +679,7 @@ fn emit_exception_message<'ctx>(
     let quoted = quote_text(state, text)?;
     state
         .builder
-        .build_store(result_ptr, quoted.value)
+        .build_store(result_ptr, quoted.payload())
         .map_err(builder_error)?;
     state
         .builder
@@ -689,7 +689,7 @@ fn emit_exception_message<'ctx>(
     state.builder.position_at_end(plain_bb);
     state
         .builder
-        .build_store(result_ptr, text.value)
+        .build_store(result_ptr, text.payload())
         .map_err(builder_error)?;
     state
         .builder
@@ -715,13 +715,13 @@ pub(crate) fn emit_exception_instance<'ctx>(
 ) -> Result<IntValue<'ctx>, String> {
     let known = value
         .known_tag
-        .or_else(|| value.runtime.tag.get_zero_extended_constant());
+        .or_else(|| value.runtime.tag().get_zero_extended_constant());
     match known {
-        Some(TAG_EXCEPTION) => float_to_i32(state, value.runtime.value, "raise_instance"),
+        Some(TAG_EXCEPTION) => float_to_i32(state, value.runtime.payload(), "raise_instance"),
         Some(TAG_EXC_CLASS) => {
-            let code = exception_code_value(state, value.runtime.value, "raise_class_code")?;
+            let code = exception_code_value(state, value.runtime.payload(), "raise_class_code")?;
             let instance = emit_construct_exception(state, unit, code, &[])?;
-            float_to_i32(state, instance.value, "raise_constructed")
+            float_to_i32(state, instance.payload(), "raise_constructed")
         }
         _ => {
             let function = state
@@ -740,7 +740,7 @@ pub(crate) fn emit_exception_instance<'ctx>(
                 .builder
                 .build_int_compare(
                     inkwell::IntPredicate::EQ,
-                    value.runtime.tag,
+                    value.runtime.tag(),
                     tag_const(state, TAG_EXC_CLASS),
                     "raise_is_class",
                 )
@@ -751,9 +751,9 @@ pub(crate) fn emit_exception_instance<'ctx>(
                 .map_err(builder_error)?;
 
             state.builder.position_at_end(class_bb);
-            let code = exception_code_value(state, value.runtime.value, "raise_dyn_class_code")?;
+            let code = exception_code_value(state, value.runtime.payload(), "raise_dyn_class_code")?;
             let constructed = emit_construct_exception(state, unit, code, &[])?;
-            let constructed_id = float_to_i32(state, constructed.value, "raise_dyn_constructed")?;
+            let constructed_id = float_to_i32(state, constructed.payload(), "raise_dyn_constructed")?;
             state
                 .builder
                 .build_store(result_ptr, constructed_id)
@@ -764,7 +764,7 @@ pub(crate) fn emit_exception_instance<'ctx>(
                 .map_err(builder_error)?;
 
             state.builder.position_at_end(instance_bb);
-            let existing = float_to_i32(state, value.runtime.value, "raise_dyn_instance")?;
+            let existing = float_to_i32(state, value.runtime.payload(), "raise_dyn_instance")?;
             state
                 .builder
                 .build_store(result_ptr, existing)
@@ -793,17 +793,17 @@ pub(crate) fn emit_exception_attribute<'ctx>(
     name: &str,
     receiver: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let id = float_to_i32(state, receiver.value, "exc_attr_id")?;
+    let id = float_to_i32(state, receiver.payload(), "exc_attr_id")?;
     match name {
         "args" => {
             let args = emit_exc_field(state, state.exc_args_ptr, id, "exc_attr_args")?;
-            Ok(RuntimeValue {
-                value: state
-                    .builder
-                    .build_unsigned_int_to_float(args, state.f64_type, "exc_attr_args_f64")
-                    .map_err(builder_error)?,
-                tag: tag_const(state, TAG_TUPLE),
-            })
+            Ok(RuntimeValue::new(
+                state
+                .builder
+                .build_unsigned_int_to_float(args, state.f64_type, "exc_attr_args_f64")
+                .map_err(builder_error)?,
+                tag_const(state, TAG_TUPLE),
+            ))
         }
         "__cause__" => {
             let cause = emit_exc_field(state, state.exc_causes_ptr, id, "exc_attr_cause")?;
@@ -842,7 +842,7 @@ pub(crate) fn emit_exception_attribute<'ctx>(
                 )
                 .map_err(builder_error)?
                 .into_int_value();
-            Ok(RuntimeValue { value, tag })
+            Ok(RuntimeValue::new(value, tag))
         }
         other => Err(error_at(
             instruction,
@@ -867,13 +867,13 @@ pub(crate) fn emit_raise_builtin<'ctx>(
         .i32_type
         .const_int(string_id(state, message)? as u64, false);
     let args_id = allocate_list(state, unit)?;
-    let args_tuple = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(args_id, state.f64_type, "builtin_exc_args_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_TUPLE),
-    };
+    let args_tuple = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(args_id, state.f64_type, "builtin_exc_args_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_TUPLE),
+    );
     let text = runtime_string_value(state, string_id(state, message)?)?;
     emit_list_append_value(state, unit, args_tuple, text)?;
     let instance = emit_new_exception_call(state, code_value, message_id, args_id)?;
@@ -976,12 +976,12 @@ pub(crate) fn emit_missing_key_check<'ctx>(
         code,
         &[StackValueInfo {
             runtime: key,
-            known_tag: key.tag.get_zero_extended_constant(),
+            known_tag: key.tag().get_zero_extended_constant(),
             known_string_id: None,
             known_argparser_id: None,
         }],
     )?;
-    let instance_id = float_to_i32(state, instance.value, "key_error_instance")?;
+    let instance_id = float_to_i32(state, instance.payload(), "key_error_instance")?;
     store_raised(state, code, instance_id)?;
     emit_raise_transfer(state, unit, instruction)?;
 
@@ -1064,13 +1064,13 @@ pub(crate) fn emit_integer_range_check<'ctx>(
     // makes "strictly below it" the range where integer arithmetic is sound.
     let above = state
         .builder
-        .build_float_compare(FloatPredicate::OGE, result.value, limit, "int_above_range")
+        .build_float_compare(FloatPredicate::OGE, result.payload(), limit, "int_above_range")
         .map_err(builder_error)?;
     let below = state
         .builder
         .build_float_compare(
             FloatPredicate::OLE,
-            result.value,
+            result.payload(),
             negative_limit,
             "int_below_range",
         )
@@ -1140,13 +1140,13 @@ pub(crate) fn emit_zero_division_check<'ctx>(
         .i32_type
         .const_int(string_id(state, message)? as u64, false);
     let args_id = allocate_list(state, unit)?;
-    let args_tuple = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(args_id, state.f64_type, "div_zero_args_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_TUPLE),
-    };
+    let args_tuple = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(args_id, state.f64_type, "div_zero_args_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_TUPLE),
+    );
     let text = runtime_string_value(state, string_id(state, message)?)?;
     emit_list_append_value(state, unit, args_tuple, text)?;
     let instance = emit_new_exception_call(state, code, message_id, args_id)?;
@@ -1527,13 +1527,13 @@ pub(crate) fn emit_catch_current<'ctx>(
         .build_store(state.exc_current_value_ptr, instance)
         .map_err(builder_error)?;
     store_exc_type(state, state.i32_type.const_zero())?;
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(instance, state.f64_type, "catch_value_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_EXCEPTION),
-    })
+    Ok(RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(instance, state.f64_type, "catch_value_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_EXCEPTION),
+    ))
 }
 
 /// The class code a name resolves to, builtin or user-defined, or `None` when
@@ -1559,7 +1559,7 @@ fn emit_cause_id<'ctx>(
 ) -> Result<IntValue<'ctx>, String> {
     let known = cause
         .known_tag
-        .or_else(|| cause.runtime.tag.get_zero_extended_constant());
+        .or_else(|| cause.runtime.tag().get_zero_extended_constant());
     if known == Some(TAG_NONE) {
         return Ok(state.i32_type.const_int(EXC_NO_CAUSE, false));
     }
@@ -1591,10 +1591,7 @@ pub(crate) fn emit_push_exc_info<'ctx>(
     unit: &mut UnitState<'ctx>,
 ) -> Result<(), String> {
     let exc = pop_value_info(state, unit)?;
-    let prev = RuntimeValue {
-        value: state.f64_type.const_float(0.0),
-        tag: tag_const(state, TAG_EXCEPTION),
-    };
+    let prev = RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_EXCEPTION));
     push_value(state, unit, prev)?;
     push_value_info(state, unit, exc)
 }
@@ -1672,7 +1669,7 @@ pub(crate) fn emit_exc_match_info<'ctx>(
             .build_store(index_ptr, state.i32_type.const_zero())
             .map_err(builder_error)?;
         let len = emit_list_length(state, unit, cls.runtime)?;
-        let exc_value = exc.runtime.value;
+        let exc_value = exc.runtime.payload();
         let cls_runtime = cls.runtime;
         emit_counted_loop(state, "exc_tuple", index_ptr, len, |state| {
             let index = state
@@ -1681,7 +1678,7 @@ pub(crate) fn emit_exc_match_info<'ctx>(
                 .map_err(builder_error)?
                 .into_int_value();
             let elem = emit_list_load_index(state, unit, cls_runtime, index)?;
-            let m = emit_exc_match_value(state, exc_value, elem.value)?;
+            let m = emit_exc_match_value(state, exc_value, elem.payload())?;
             let cur = state
                 .builder
                 .build_load(state.context.bool_type(), acc_ptr, "exc_tuple_acc")
@@ -1697,7 +1694,7 @@ pub(crate) fn emit_exc_match_info<'ctx>(
             .map_err(builder_error)?
             .into_int_value()
     } else {
-        emit_exc_match_value(state, exc.runtime.value, cls.runtime.value)?
+        emit_exc_match_value(state, exc.runtime.payload(), cls.runtime.payload())?
     };
     Ok(matched)
 }
@@ -1741,10 +1738,10 @@ pub(crate) fn emit_load_assertion_error<'ctx>(
     push_value(
         state,
         unit,
-        RuntimeValue {
-            value: state.f64_type.const_float(EXC_CODE_ASSERTION as f64),
-            tag: tag_const(state, TAG_EXC_CLASS),
-        },
+        RuntimeValue::new(
+            state.f64_type.const_float(EXC_CODE_ASSERTION as f64),
+            tag_const(state, TAG_EXC_CLASS),
+        ),
     )?;
     // Marks the shape a following `CALL 0` has to be read in; see
     // `CallTarget::AssertionError`.

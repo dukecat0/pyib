@@ -107,10 +107,7 @@ pub(crate) fn emit_finish_string<'ctx>(
         .build_store(terminator, state.context.i8_type().const_zero())
         .map_err(builder_error)?;
     let id = emit_register_string(state, buffer, length)?;
-    Ok(RuntimeValue {
-        value: id,
-        tag: tag_const(state, TAG_STRING),
-    })
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_STRING)))
 }
 
 /// `s[start:start + length]` as a fresh heap string.
@@ -154,7 +151,7 @@ pub(crate) fn emit_string_char_at<'ctx>(
         .builder
         .build_call(
             state.rt.get("pyib_str_char_at"),
-            &[value.value.into(), index.into()],
+            &[value.payload().into(), index.into()],
             "str_char_at",
         )
         .map_err(builder_error)?
@@ -162,10 +159,7 @@ pub(crate) fn emit_string_char_at<'ctx>(
         .basic()
         .ok_or_else(|| "pyib_str_char_at returned void".to_owned())?
         .into_float_value();
-    Ok(RuntimeValue {
-        value: id,
-        tag: tag_const(state, TAG_STRING),
-    })
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_STRING)))
 }
 
 /// `s[i]` as a fresh one-character string, with CPython's negative indexing and
@@ -183,7 +177,7 @@ pub(crate) fn emit_string_subscript<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     // Characters, not bytes: `s[-1]` counts back from the last character, and
     // the IndexError has to fire over the same range CPython uses.
-    let length = emit_string_char_count(state, subject.value)?;
+    let length = emit_string_char_count(state, subject.payload())?;
     // Signed, unlike `float_to_i32`: `fptoui` on a negative index is poison,
     // and `s[-1]` has to survive the conversion to be wrapped below.
     let raw = state
@@ -229,7 +223,7 @@ pub(crate) fn emit_string_index<'ctx>(
     value: RuntimeValue<'ctx>,
     name: &str,
 ) -> Result<IntValue<'ctx>, String> {
-    float_to_i32(state, value.value, name)
+    float_to_i32(state, value.payload(), name)
 }
 
 /// `haystack[at .. at + needle_len] == needle`, assuming the caller has already
@@ -285,10 +279,7 @@ fn emit_rt_string<'ctx>(
         .basic()
         .ok_or_else(|| format!("{name} returned void"))?
         .into_float_value();
-    Ok(RuntimeValue {
-        value,
-        tag: tag_const(state, tag),
-    })
+    Ok(RuntimeValue::new(value, tag_const(state, tag)))
 }
 
 /// Call a runtime predicate, widening the `i1` it returns into a bool value.
@@ -309,10 +300,7 @@ fn emit_rt_bool<'ctx>(
         .builder
         .build_unsigned_int_to_float(raw, state.f64_type, "rt_bool_f64")
         .map_err(builder_error)?;
-    Ok(RuntimeValue {
-        value,
-        tag: tag_const(state, TAG_BOOL),
-    })
+    Ok(RuntimeValue::new(value, tag_const(state, TAG_BOOL)))
 }
 
 /// `strip()` / `lstrip()` / `rstrip()`. With no argument this trims ASCII
@@ -332,8 +320,8 @@ fn emit_string_strip<'ctx>(
             state,
             "pyib_str_strip_chars",
             &[
-                subject.value.into(),
-                chars.value.into(),
+                subject.payload().into(),
+                chars.payload().into(),
                 left.into(),
                 right.into(),
             ],
@@ -342,7 +330,7 @@ fn emit_string_strip<'ctx>(
         None => emit_rt_string(
             state,
             "pyib_str_strip_ws",
-            &[subject.value.into(), left.into(), right.into()],
+            &[subject.payload().into(), left.into(), right.into()],
             TAG_STRING,
         ),
     }
@@ -364,14 +352,14 @@ pub(crate) fn emit_string_index_of<'ctx>(
     let found = emit_rt_string(
         state,
         "pyib_str_find",
-        &[subject.value.into(), needle.value.into()],
+        &[subject.payload().into(), needle.payload().into()],
         TAG_NUMBER,
     )?;
     let absent = state
         .builder
         .build_float_compare(
             FloatPredicate::OEQ,
-            found.value,
+            found.payload(),
             state.f64_type.const_float(-1.0),
             "find_absent",
         )
@@ -435,7 +423,7 @@ pub(crate) fn emit_string_split<'ctx>(
         .builder
         .build_call(
             state.rt.get("pyib_str_split"),
-            &[subject.value.into(), separator.value.into()],
+            &[subject.payload().into(), separator.payload().into()],
             "str_split",
         )
         .map_err(builder_error)?
@@ -443,10 +431,7 @@ pub(crate) fn emit_string_split<'ctx>(
         .basic()
         .ok_or_else(|| "pyib_str_split returned void".to_owned())?
         .into_float_value();
-    Ok(RuntimeValue {
-        value,
-        tag: tag_const(state, TAG_LIST),
-    })
+    Ok(RuntimeValue::new(value, tag_const(state, TAG_LIST)))
 }
 
 /// `sep.join(items)`. `pyib_str_join` in runtime/strings.c.
@@ -465,7 +450,7 @@ pub(crate) fn emit_string_join<'ctx>(
         .builder
         .build_call(
             state.rt.get("pyib_str_join"),
-            &[separator.value.into(), items.value.into()],
+            &[separator.payload().into(), items.payload().into()],
             "str_join",
         )
         .map_err(builder_error)?
@@ -473,10 +458,7 @@ pub(crate) fn emit_string_join<'ctx>(
         .basic()
         .ok_or_else(|| "pyib_str_join returned void".to_owned())?
         .into_float_value();
-    Ok(RuntimeValue {
-        value,
-        tag: tag_const(state, TAG_STRING),
-    })
+    Ok(RuntimeValue::new(value, tag_const(state, TAG_STRING)))
 }
 
 /// The offset of the first occurrence of `needle` in `subject`, or `-1`.
@@ -623,7 +605,7 @@ pub(crate) fn emit_string_count<'ctx>(
     emit_rt_string(
         state,
         "pyib_str_count",
-        &[subject.value.into(), needle.value.into()],
+        &[subject.payload().into(), needle.payload().into()],
         TAG_NUMBER,
     )
 }
@@ -682,7 +664,7 @@ pub(crate) fn emit_string_method<'ctx>(
             emit_rt_bool(
                 state,
                 "pyib_str_startswith",
-                &[receiver.value.into(), args[0].runtime.value.into()],
+                &[receiver.payload().into(), args[0].runtime.payload().into()],
             )?
         }
         "endswith" => {
@@ -690,16 +672,16 @@ pub(crate) fn emit_string_method<'ctx>(
             emit_rt_bool(
                 state,
                 "pyib_str_endswith",
-                &[receiver.value.into(), args[0].runtime.value.into()],
+                &[receiver.payload().into(), args[0].runtime.payload().into()],
             )?
         }
         "lower" => {
             expect(0)?;
-            emit_rt_string(state, "pyib_str_lower", &[receiver.value.into()], TAG_STRING)?
+            emit_rt_string(state, "pyib_str_lower", &[receiver.payload().into()], TAG_STRING)?
         }
         "upper" => {
             expect(0)?;
-            emit_rt_string(state, "pyib_str_upper", &[receiver.value.into()], TAG_STRING)?
+            emit_rt_string(state, "pyib_str_upper", &[receiver.payload().into()], TAG_STRING)?
         }
         "strip" | "lstrip" | "rstrip" => {
             if args.len() > 1 {
@@ -742,9 +724,9 @@ pub(crate) fn emit_string_method<'ctx>(
                 state,
                 "pyib_str_replace",
                 &[
-                    receiver.value.into(),
-                    args[0].runtime.value.into(),
-                    args[1].runtime.value.into(),
+                    receiver.payload().into(),
+                    args[0].runtime.payload().into(),
+                    args[1].runtime.payload().into(),
                 ],
                 TAG_STRING,
             )?
@@ -756,7 +738,7 @@ pub(crate) fn emit_string_method<'ctx>(
             emit_rt_string(
                 state,
                 "pyib_str_count",
-                &[receiver.value.into(), args[0].runtime.value.into()],
+                &[receiver.payload().into(), args[0].runtime.payload().into()],
                 TAG_NUMBER,
             )?
         }

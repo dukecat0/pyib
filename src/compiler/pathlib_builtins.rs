@@ -84,13 +84,13 @@ pub(crate) fn emit_pathlib_normalize<'ctx>(
     let separator = emit_path_separator(state)?;
     let parts = emit_string_split(state, unit, text, separator)?;
     let kept_id = allocate_list(state, unit)?;
-    let kept = RuntimeValue {
-        value: state
-            .builder
-            .build_unsigned_int_to_float(kept_id, state.f64_type, "pn_kept_f64")
-            .map_err(builder_error)?,
-        tag: tag_const(state, TAG_LIST),
-    };
+    let kept = RuntimeValue::new(
+        state
+        .builder
+        .build_unsigned_int_to_float(kept_id, state.f64_type, "pn_kept_f64")
+        .map_err(builder_error)?,
+        tag_const(state, TAG_LIST),
+    );
     let dot = runtime_string_value(state, string_id(state, ".")?)?;
     let empty = runtime_string_value(state, string_id(state, "")?)?;
 
@@ -110,8 +110,8 @@ pub(crate) fn emit_pathlib_normalize<'ctx>(
             .map_err(builder_error)?
             .into_int_value();
         let part = emit_list_load_index(state, unit, parts, index)?;
-        let is_empty = emit_string_eq_call(state, part.value, empty.value)?;
-        let is_dot = emit_string_eq_call(state, part.value, dot.value)?;
+        let is_empty = emit_string_eq_call(state, part.payload(), empty.payload())?;
+        let is_dot = emit_string_eq_call(state, part.payload(), dot.payload())?;
         let skip = state
             .builder
             .build_or(is_empty, is_dot, "pn_skip")
@@ -163,7 +163,7 @@ pub(crate) fn emit_pathlib_normalize<'ctx>(
     let two_result = emit_runtime_concat(state, double, body)?;
     state
         .builder
-        .build_store(prefix_ptr, two_result.value)
+        .build_store(prefix_ptr, two_result.payload())
         .map_err(builder_error)?;
     state
         .builder
@@ -184,7 +184,7 @@ pub(crate) fn emit_pathlib_normalize<'ctx>(
     let one_result = emit_runtime_concat(state, single, body)?;
     state
         .builder
-        .build_store(prefix_ptr, one_result.value)
+        .build_store(prefix_ptr, one_result.payload())
         .map_err(builder_error)?;
     state
         .builder
@@ -194,7 +194,7 @@ pub(crate) fn emit_pathlib_normalize<'ctx>(
     state.builder.position_at_end(none_bb);
     state
         .builder
-        .build_store(prefix_ptr, body.value)
+        .build_store(prefix_ptr, body.payload())
         .map_err(builder_error)?;
     state
         .builder
@@ -202,14 +202,14 @@ pub(crate) fn emit_pathlib_normalize<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(joined_bb);
-    let combined = RuntimeValue {
-        value: state
-            .builder
-            .build_load(state.f64_type, prefix_ptr, "pn_prefix_load")
-            .map_err(builder_error)?
-            .into_float_value(),
-        tag: tag_const(state, TAG_STRING),
-    };
+    let combined = RuntimeValue::new(
+        state
+        .builder
+        .build_load(state.f64_type, prefix_ptr, "pn_prefix_load")
+        .map_err(builder_error)?
+        .into_float_value(),
+        tag_const(state, TAG_STRING),
+    );
     // An empty result is `.`, as CPython reports for `Path("")`.
     let combined_idx = emit_string_index(state, combined, "pn_combined_idx")?;
     let combined_len = emit_string_len(state, combined_idx)?;
@@ -219,21 +219,15 @@ pub(crate) fn emit_pathlib_normalize<'ctx>(
         .map_err(builder_error)?;
     let final_value = state
         .builder
-        .build_select(blank, dot.value, combined.value, "pn_final")
+        .build_select(blank, dot.payload(), combined.payload(), "pn_final")
         .map_err(builder_error)?
         .into_float_value();
-    Ok(RuntimeValue {
-        value: final_value,
-        tag: tag_const(state, TAG_STRING),
-    })
+    Ok(RuntimeValue::new(final_value, tag_const(state, TAG_STRING)))
 }
 
 /// Wrap a string value as a `Path` without re-normalising it.
 pub(crate) fn as_path_value<'ctx>(state: &CompilerState<'ctx>, text: RuntimeValue<'ctx>) -> RuntimeValue<'ctx> {
-    RuntimeValue {
-        value: text.value,
-        tag: tag_const(state, TAG_PATH),
-    }
+    RuntimeValue::new(text.payload(), tag_const(state, TAG_PATH))
 }
 
 /// The string behind a `Path`, for operations that work on the text.
@@ -241,10 +235,7 @@ pub(crate) fn path_as_string<'ctx>(
     state: &CompilerState<'ctx>,
     path: RuntimeValue<'ctx>,
 ) -> RuntimeValue<'ctx> {
-    RuntimeValue {
-        value: path.value,
-        tag: tag_const(state, TAG_STRING),
-    }
+    RuntimeValue::new(path.payload(), tag_const(state, TAG_STRING))
 }
 
 /// `Path(a, b, ...)`: join the arguments, then normalise.
@@ -318,7 +309,7 @@ pub(crate) fn emit_dynamic_truediv<'ctx>(
         .builder
         .build_int_compare(
             inkwell::IntPredicate::EQ,
-            lhs.tag,
+            lhs.tag(),
             tag_const(state, TAG_PATH),
             "div_lhs_is_path",
         )
@@ -332,11 +323,11 @@ pub(crate) fn emit_dynamic_truediv<'ctx>(
     let joined = emit_path_truediv(state, unit, lhs, rhs)?;
     state
         .builder
-        .build_store(result_ptr, joined.value)
+        .build_store(result_ptr, joined.payload())
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(tag_ptr, joined.tag)
+        .build_store(tag_ptr, joined.tag())
         .map_err(builder_error)?;
     state
         .builder
@@ -346,7 +337,7 @@ pub(crate) fn emit_dynamic_truediv<'ctx>(
     state.builder.position_at_end(numeric_bb);
     let quotient = state
         .builder
-        .build_float_div(lhs.value, rhs.value, "div_numeric_result")
+        .build_float_div(lhs.payload(), rhs.payload(), "div_numeric_result")
         .map_err(builder_error)?;
     state
         .builder
@@ -362,18 +353,18 @@ pub(crate) fn emit_dynamic_truediv<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(after_bb);
-    Ok(RuntimeValue {
-        value: state
-            .builder
-            .build_load(state.f64_type, result_ptr, "div_result_load")
-            .map_err(builder_error)?
-            .into_float_value(),
-        tag: state
-            .builder
-            .build_load(state.i32_type, tag_ptr, "div_tag_load")
-            .map_err(builder_error)?
-            .into_int_value(),
-    })
+    Ok(RuntimeValue::new(
+        state
+        .builder
+        .build_load(state.f64_type, result_ptr, "div_result_load")
+        .map_err(builder_error)?
+        .into_float_value(),
+        state
+        .builder
+        .build_load(state.i32_type, tag_ptr, "div_tag_load")
+        .map_err(builder_error)?
+        .into_int_value(),
+    ))
 }
 
 /// Attribute names a `Path` answers.
@@ -562,10 +553,7 @@ pub(crate) fn emit_path_open<'ctx>(
         .build_int_truncate(got, state.i32_type, "file_read")
         .map_err(builder_error)?;
     let id = emit_register_string(state, buffer, got_i32)?;
-    Ok(RuntimeValue {
-        value: id,
-        tag: tag_const(state, TAG_FILE),
-    })
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_FILE)))
 }
 
 /// A NUL-terminated copy of a heap string, for handing to libc.
@@ -832,8 +820,5 @@ pub(crate) fn emit_path_exists<'ctx>(
         .builder
         .build_unsigned_int_to_float(bit, state.f64_type, "exists_f64")
         .map_err(builder_error)?;
-    Ok(RuntimeValue {
-        value,
-        tag: tag_const(state, TAG_BOOL),
-    })
+    Ok(RuntimeValue::new(value, tag_const(state, TAG_BOOL)))
 }
