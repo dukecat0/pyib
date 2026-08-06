@@ -2340,6 +2340,49 @@ way `emit_path_method` was, and the id recovered off the constant where there
 is one. What is missing is a side channel that survives a global, which is the
 same shape as `MakeRange`'s bounds and wants the same treatment.
 
+**So the side channel became a question the IR answers, and the question is not
+"what does this value hold" but "which definition does this use see".**
+`src/ir/origin.rs`. Once a use resolves to the instruction that defined it,
+everything codegen recorded while emitting *that* instruction is reachable again
+— the parser id, and whatever the next compile-time id turns out to be — because
+the IR already gives every definition a name. The emitter's version of this is a
+map keyed by local name, cleared at every jump target; keying it by definition
+instead is what lets the fact cross an edge, and asking a pass rather than the
+payload is what lets it cross a `store global`/`load global` pair.
+
+Three things it has to get right, and each is a real case rather than a
+precaution:
+
+* **A store on one arm only settles nothing.** The join is over definitions, so
+  two arms binding the same construction still agree at the merge and two arms
+  binding different ones do not — but an arm that writes nothing leaves whatever
+  was in the slot, which is why an absent slot means *unknown* rather than
+  bottom.
+* **A loop header must not be poisoned by the back edge it has not walked yet.**
+  The first round has no state for the back edge; treating that as unknown makes
+  the header unknown for good, since the lattice only climbs. Joining over
+  *reached* predecessors only is what makes `p` still resolve inside a loop.
+* **A global is only readable back if exactly one instruction in the whole
+  program writes it.** Counted over the bytecode rather than over the lowered
+  functions, because a unit that refused to lower still runs and still stores —
+  counting only what lowered would call a name sole-written on the strength of
+  not being able to see its other writer. Names compare bare (`m:LIMIT` as
+  `LIMIT`), which can only overcount, and overcounting costs a specialisation
+  where undercounting would emit against the wrong parser.
+
+`test_argparse.py` is the program it unblocks — **75 of 88 now, 356 of the 360
+lowered units** — and the shape it unblocks is the ordinary one: a parser built
+at module level, used four statements later. The other half of that program is
+`add_argument`'s names, which have to be interned constants because the registry
+holds string ids; those come off the payload, which is still a constant *there*,
+so the two facts arrive by different routes and only the id needed the pass.
+
+What it deliberately does not do is make an LLVM value from one block usable in
+another. `MakeRange`'s bounds are runtime values, so reaching them across an edge
+is a dominance question rather than an identity one, and "a range whose bounds
+were built elsewhere" stays refused. The next consumer is `BUILD_SLICE`, whose id
+indexes allocas — those dominate everything, so identity is the whole of it.
+
 **`with` is stack shape and one instruction.** pyib models no
 `__enter__`/`__exit__`, so its only context manager is a file that
 `Path.open()` has already read in full: leaving the block releases nothing and

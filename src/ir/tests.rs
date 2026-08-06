@@ -2593,3 +2593,192 @@ fn a_global_fixpoint_does_not_poison_a_name_that_depends_on_another() {
         "a slice of a list is a list, once the list is known"
     );
 }
+
+use super::origin::origins;
+
+/// The globals a test says are written once. Named rather than inferred here:
+/// the census is `Program`'s, over the whole program's bytecode, and these tests
+/// are about what the pass does with the answer.
+fn sole(names: &[&str]) -> HashSet<String> {
+    names.iter().map(|name| (*name).to_owned()).collect()
+}
+
+/// `p = <def>` then a load of `p`, in one block.
+fn stored_and_reloaded() -> (Func, ValueId, ValueId) {
+    let mut func = Func::new("m");
+    func.is_module_body = true;
+    let entry = func.new_block(0);
+    let built = func.new_value();
+    let reloaded = func.new_value();
+    func.block_mut(entry).insts.push(Inst::Const {
+        dst: built,
+        value: Const::Int(7),
+    });
+    func.block_mut(entry).insts.push(Inst::StoreGlobal {
+        name: "p".to_owned(),
+        val: built,
+    });
+    func.block_mut(entry).insts.push(Inst::LoadGlobal {
+        dst: reloaded,
+        name: "p".to_owned(),
+    });
+    func.block_mut(entry).term = Terminator::Return(reloaded);
+    (func, built, reloaded)
+}
+
+#[test]
+fn a_global_written_once_resolves_to_its_definition() {
+    // The whole reason the pass exists: an argparser's id is minted at the
+    // construction, and `parser = ArgumentParser()` at module level puts a
+    // memory round trip between that and every use.
+    let (func, built, reloaded) = stored_and_reloaded();
+    let origins = origins(&func, &sole(&["p"]));
+    assert_eq!(origins.of(reloaded), Some(built));
+    assert_eq!(origins.of(built), Some(built), "a definition is its own origin");
+}
+
+#[test]
+fn a_global_something_else_may_write_resolves_to_nothing() {
+    // Same function, and the store is right there -- but another unit writing
+    // the name means the load cannot know which store it sees, since pyib does
+    // not model the order module bodies and calls run in.
+    let (func, _, reloaded) = stored_and_reloaded();
+    let origins = origins(&func, &sole(&[]));
+    assert_eq!(origins.of(reloaded), None);
+}
+
+/// `if c: x = a else: x = b`, then a load of `x` at the merge.
+fn stored_on_one_or_both_arms(both: bool) -> (Func, ValueId) {
+    let mut func = Func::new("m");
+    func.is_module_body = true;
+    let entry = func.new_block(0);
+    let then_block = func.new_block(2);
+    let else_block = func.new_block(4);
+    let merge = func.new_block(6);
+    let cond = func.new_value();
+    let first = func.new_value();
+    let second = func.new_value();
+    let reloaded = func.new_value();
+    let slot = func.local("x");
+
+    func.block_mut(entry).insts.push(Inst::Const {
+        dst: cond,
+        value: Const::Bool(true),
+    });
+    func.block_mut(entry).insts.push(Inst::Const {
+        dst: first,
+        value: Const::Int(1),
+    });
+    func.block_mut(entry).term = Terminator::Branch {
+        cond,
+        then_block,
+        then_args: Vec::new(),
+        else_block,
+        else_args: Vec::new(),
+    };
+    func.block_mut(then_block).insts.push(Inst::StoreLocal { local: slot, val: first });
+    func.block_mut(then_block).term = Terminator::Jump { target: merge, args: Vec::new() };
+    if both {
+        func.block_mut(else_block).insts.push(Inst::StoreLocal { local: slot, val: first });
+    } else {
+        func.block_mut(else_block).insts.push(Inst::Const {
+            dst: second,
+            value: Const::Int(2),
+        });
+        func.block_mut(else_block).insts.push(Inst::StoreLocal { local: slot, val: second });
+    }
+    func.block_mut(else_block).term = Terminator::Jump { target: merge, args: Vec::new() };
+    func.block_mut(merge).insts.push(Inst::LoadLocal { dst: reloaded, local: slot });
+    func.block_mut(merge).term = Terminator::Return(reloaded);
+    (func, reloaded)
+}
+
+#[test]
+fn two_arms_that_store_different_definitions_settle_nothing() {
+    let (func, reloaded) = stored_on_one_or_both_arms(false);
+    assert_eq!(origins(&func, &sole(&[])).of(reloaded), None);
+}
+
+#[test]
+fn two_arms_that_store_the_same_definition_settle_it() {
+    // The join is by definition, not by path: a name both arms bind to the same
+    // construction is still that construction at the merge.
+    let (func, reloaded) = stored_on_one_or_both_arms(true);
+    assert!(origins(&func, &sole(&[])).of(reloaded).is_some());
+}
+
+#[test]
+fn a_loop_header_sees_the_definition_the_entry_edge_carries() {
+    // The case a monotone "join everything, every round" version gets wrong: on
+    // the first round the back edge has not been walked, and treating an
+    // unvisited predecessor as unknown poisons the header for good.
+    let mut func = Func::new("m");
+    func.is_module_body = true;
+    let entry = func.new_block(0);
+    let header = func.new_block(2);
+    let exit = func.new_block(4);
+    let built = func.new_value();
+    let cond = func.new_value();
+    let reloaded = func.new_value();
+    let slot = func.local("p");
+
+    func.block_mut(entry).insts.push(Inst::Const {
+        dst: built,
+        value: Const::Int(7),
+    });
+    func.block_mut(entry).insts.push(Inst::StoreLocal { local: slot, val: built });
+    func.block_mut(entry).term = Terminator::Jump { target: header, args: Vec::new() };
+
+    func.block_mut(header).insts.push(Inst::LoadLocal { dst: reloaded, local: slot });
+    func.block_mut(header).insts.push(Inst::Const {
+        dst: cond,
+        value: Const::Bool(true),
+    });
+    func.block_mut(header).term = Terminator::Branch {
+        cond,
+        then_block: header,
+        then_args: Vec::new(),
+        else_block: exit,
+        else_args: Vec::new(),
+    };
+    func.block_mut(exit).term = Terminator::Return(reloaded);
+
+    assert_eq!(origins(&func, &sole(&[])).of(reloaded), Some(built));
+}
+
+#[test]
+fn a_block_parameter_both_edges_agree_on_resolves() {
+    // A value crossing an edge is a parameter, which is where the emitter's
+    // side map gives up -- it clears at every jump target.
+    let mut func = Func::new("m");
+    let entry = func.new_block(0);
+    let then_block = func.new_block(2);
+    let else_block = func.new_block(4);
+    let merge = func.new_block(6);
+    let built = func.new_value();
+    let cond = func.new_value();
+    let param = func.new_value();
+
+    func.block_mut(entry).insts.push(Inst::Const {
+        dst: built,
+        value: Const::Int(7),
+    });
+    func.block_mut(entry).insts.push(Inst::Const {
+        dst: cond,
+        value: Const::Bool(true),
+    });
+    func.block_mut(entry).term = Terminator::Branch {
+        cond,
+        then_block,
+        then_args: Vec::new(),
+        else_block,
+        else_args: Vec::new(),
+    };
+    func.block_mut(then_block).term = Terminator::Jump { target: merge, args: vec![built] };
+    func.block_mut(else_block).term = Terminator::Jump { target: merge, args: vec![built] };
+    func.block_mut(merge).params.push(param);
+    func.block_mut(merge).term = Terminator::Return(param);
+
+    verify_func(&func).expect("should verify");
+    assert_eq!(origins(&func, &sole(&[])).of(param), Some(built));
+}

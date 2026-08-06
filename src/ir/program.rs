@@ -33,6 +33,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use super::degen::{self, Degen, DegenError};
 use super::lower::{self, LowerError};
 use super::names::extract_name;
+use super::origin::{self, Origins};
 use super::symbols::Symbols;
 use super::tags::{self, GlobalTags, ParamTags, Tag, TagInfo, ReturnTags};
 use super::types::{Func, Inst, Terminator};
@@ -148,6 +149,7 @@ pub struct Program {
     globals: GlobalTags,
     params: ParamTags,
     returns: ReturnTags,
+    origins: HashMap<String, Origins>,
 }
 
 impl Program {
@@ -192,6 +194,7 @@ impl Program {
             globals: GlobalTags::new(),
             params: ParamTags::new(),
             returns: ReturnTags::new(),
+            origins: HashMap::new(),
         };
 
         // A global's type is whatever any unit writes to it, and a parameter's
@@ -262,6 +265,18 @@ impl Program {
                 degen::drive(func, &inferred);
                 *tags = inferred;
             }
+        }
+
+        // Which definition each use sees, per function. Last, because `degen`
+        // and `drive` have both finished rewriting by now and this describes the
+        // functions codegen will actually walk.
+        let writable = sole_global_writers(units);
+        for position in 0..program.entries.len() {
+            let name = program.entries[position].name.clone();
+            let Lowered::Ok { func, .. } = &program.entries[position].lowered else {
+                continue;
+            };
+            program.origins.insert(name, origin::origins(func, &writable));
         }
 
         program
@@ -342,6 +357,14 @@ impl Program {
         }
     }
 
+    /// Which definition each of `unit`'s uses sees.
+    ///
+    /// Empty rather than absent for a unit that refused, so a consumer asking
+    /// about one gets the conservative answer instead of having to check twice.
+    pub fn origins(&self, unit: &str) -> Option<&Origins> {
+        self.origins.get(unit)
+    }
+
     /// `unit`'s resume points and iterator slots, if it is a generator that
     /// `degen` rewrote.
     pub fn degen(&self, unit: &str) -> Option<&Degen> {
@@ -394,6 +417,39 @@ impl Program {
             _ => None,
         })
     }
+}
+
+/// Module-level names exactly one instruction in the whole program writes.
+///
+/// The licence for reading a definition back out of a global. One store site
+/// means the value a load sees is the one that store put there or nothing at all
+/// -- a program that reads before writing is already broken -- while two mean a
+/// load has to know which ran, which is an order this compiler does not model.
+///
+/// Counted over the *bytecode* rather than over the lowered functions, because a
+/// unit that refused to lower still runs and still stores; counting only what
+/// lowered would call a name sole-written on the strength of not being able to
+/// see its other writer. Names are compared bare (`m:LIMIT` as `LIMIT`), which
+/// can only overcount -- see `origin::bare_name`.
+fn sole_global_writers(units: &[CodeUnit]) -> HashSet<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for unit in units {
+        for instruction in &unit.instructions {
+            // `STORE_FAST` is a function local, which no other unit can reach,
+            // and the pass tracks those from the instructions themselves.
+            if !matches!(instruction.opname.as_str(), "STORE_NAME" | "STORE_GLOBAL") {
+                continue;
+            }
+            if let Some(name) = extract_name(instruction) {
+                *counts.entry(origin::bare_name(&name).to_owned()).or_insert(0) += 1;
+            }
+        }
+    }
+    counts
+        .into_iter()
+        .filter(|(_, count)| *count == 1)
+        .map(|(name, _)| name)
+        .collect()
 }
 
 /// Join the argument tags at every visible static call site, to fixpoint.

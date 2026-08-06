@@ -327,6 +327,41 @@ fn tagged(runtime: RuntimeValue<'_>) -> StackValueInfo<'_> {
     }
 }
 
+/// Whether `value` is where an argparser was built, and built early enough.
+///
+/// Two questions, and the second one is only a question because blocks are
+/// emitted in index order: the registry entry a use reads is written when the
+/// construction is emitted, so a construction in a *later* block would not be
+/// there yet. Nothing in the corpus builds a parser after using it -- it would
+/// have to be a loop that used one before creating it -- but the difference
+/// between refusing and not asking is a hard failure during emission, which this
+/// path cannot take.
+fn builds_argparser(func: &ir::Func, value: ir::ValueId, used_in: usize) -> bool {
+    func.blocks
+        .iter()
+        .enumerate()
+        .take(used_in + 1)
+        .any(|(_, block)| {
+            block.insts.iter().any(|inst| {
+                matches!(
+                    inst,
+                    ir::Inst::CallStdlib { dst, member, .. }
+                        if *dst == value && member == "argparse.ArgumentParser"
+                )
+            })
+        })
+}
+
+/// The registry index `ArgumentParser()` handed back, off the payload it is
+/// still a constant in.
+fn argparser_id(value: RuntimeValue<'_>) -> Option<usize> {
+    if value.tag().get_zero_extended_constant() != Some(TAG_ARGPARSER) {
+        return None;
+    }
+    let (raw, _) = value.payload().get_constant()?;
+    (raw >= 0.0 && raw.fract() == 0.0).then_some(raw as usize)
+}
+
 /// Everything this codegen would refuse, checked before a single block is
 /// appended.
 ///
@@ -339,6 +374,7 @@ fn can_emit(
     func: &ir::Func,
     module: &str,
     tags: &ir::tags::TagInfo,
+    origins: &ir::origin::Origins,
 ) -> Result<(), String> {
     // A generator body reaches its frame through the id it was called with, and
     // the layout it reads has to be the one the *call site* built -- which is
@@ -348,7 +384,7 @@ fn can_emit(
     if func.is_generator && !state.generators.contains_key(&func.name) {
         return Err("a generator body with no frame layout".to_owned());
     }
-    for block in &func.blocks {
+    for (index, block) in func.blocks.iter().enumerate() {
         // A raise reaches its handler through `pyib_exc_type`, and that flag is
         // only tested in a program that uses exception constructs somewhere --
         // `uses_exceptions` is what gates every check the emitter emits. A
@@ -416,15 +452,17 @@ fn can_emit(
                     // with a string id.
                     // An argparser's methods are emitted from a compile-time
                     // registry indexed by the parser's *id*, not from its tag,
-                    // and that id only survives while the payload is still an
-                    // LLVM constant. `parser = ArgumentParser()` at module level
-                    // round-trips through a global, so by the load it is a
-                    // memory read and the id is gone -- the emitter keeps a
-                    // per-local side map (`known_argparser_id_locals`) for
-                    // exactly this, and the IR path has no equivalent yet.
-                    // Refused here rather than left to fail during emission.
-                    if tags.tag(*obj) == ir::tags::Tag::Argparser {
-                        return Err(format!("'{name}' on an argparser whose id is not constant"));
+                    // and the id is minted where the parser is built. So the
+                    // question is not what the receiver's payload holds -- by
+                    // the time `parser = ArgumentParser()` has been through a
+                    // global it is a memory read -- but which definition the
+                    // receiver names, which is what `origins` answers.
+                    if tags.tag(*obj) == ir::tags::Tag::Argparser
+                        && !origins
+                            .of(*obj)
+                            .is_some_and(|origin| builds_argparser(func, origin, index))
+                    {
+                        return Err(format!("'{name}' on an argparser built somewhere unsettled"));
                     }
                     if let Some(kind) = method_kind(state, tags.tag(*obj), name) {
                         // Only a user method reaches `bind_call_arguments`; a
@@ -654,11 +692,18 @@ pub(crate) fn try_emit_from_ir<'ctx>(
     let (Some(func), Some(tags)) = (program.func(&unit.name), program.tags(&unit.name)) else {
         return Ok(false);
     };
-    if let Err(reason) = can_emit(state, func, &unit.module, tags) {
+    // A compile-time id -- an argparser's, so far -- is recovered by asking
+    // which definition a use sees, so the answer is a third thing the program
+    // hands out beside the IR and its tags.
+    let origins = program
+        .origins(&unit.name)
+        .cloned()
+        .unwrap_or_default();
+    if let Err(reason) = can_emit(state, func, &unit.module, tags, &origins) {
         skipped.push(format!("{}: {reason}", unit.name));
         return Ok(false);
     }
-    emit_func_from_ir(state, func, spec, tags, program.degen(&unit.name))?;
+    emit_func_from_ir(state, func, spec, tags, &origins, program.degen(&unit.name))?;
     Ok(true)
 }
 
@@ -667,6 +712,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     func: &ir::Func,
     spec: &SpecializationInfo,
     tags: &ir::tags::TagInfo,
+    origins: &ir::origin::Origins,
     degen: Option<&ir::degen::Degen>,
 ) -> Result<(), String> {
     let function = *state
@@ -804,6 +850,11 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // them. `can_emit` has already checked that consumer is in the same block.
     let mut ranges: HashMap<ir::ValueId, (FloatValue<'ctx>, FloatValue<'ctx>, FloatValue<'ctx>)> =
         HashMap::new();
+    // The parser ids this function mints, keyed by the value that built each.
+    // Unlike the two above it is not read through the value a use holds but
+    // through the *definition* that value resolves to, which is what lets it
+    // survive an edge and a global -- see `ir::origin`.
+    let mut argparsers: HashMap<ir::ValueId, usize> = HashMap::new();
 
     // Blocks up front, so a jump can name one that has not been emitted.
     let blocks: Vec<BasicBlock<'ctx>> = (0..func.blocks.len())
@@ -943,6 +994,8 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 &mut values,
                 &mut iters,
                 &mut ranges,
+                &mut argparsers,
+                origins,
                 tags,
                 degen,
             )?;
@@ -1062,6 +1115,12 @@ fn emit_inst<'ctx>(
     values: &mut HashMap<ir::ValueId, RuntimeValue<'ctx>>,
     iters: &mut HashMap<ir::ValueId, IteratorSlots<'ctx>>,
     ranges: &mut HashMap<ir::ValueId, (FloatValue<'ctx>, FloatValue<'ctx>, FloatValue<'ctx>)>,
+    // The parser ids minted while emitting, keyed by the value that built each
+    // one. A use finds its entry through `origins`, which is what carries the id
+    // across a block edge and through a global -- the payload cannot, being a
+    // memory read by then.
+    argparsers: &mut HashMap<ir::ValueId, usize>,
+    origins: &ir::origin::Origins,
     tags: &ir::tags::TagInfo,
     degen: Option<&ir::degen::Degen>,
 ) -> Result<(), String> {
@@ -1493,14 +1552,39 @@ fn emit_inst<'ctx>(
                 // has to arrive as the full `StackValueInfo` -- the parser id
                 // rides on it, not on the tag.
                 Some(BuiltinMethod::Argparser) => {
-                    let receiver_info = pop_value_info(state, scratch)?;
+                    let mut receiver_info = pop_value_info(state, scratch)?;
+                    // The id rides on the receiver info, and it comes from the
+                    // definition this use resolves to rather than from the
+                    // payload -- which by now may be a load out of a global.
+                    // `can_emit` has already established there is one.
+                    receiver_info.known_argparser_id = origins
+                        .of(*obj)
+                        .and_then(|origin| argparsers.get(&origin).copied());
+                    // `add_argument`'s names are registered at compile time, so
+                    // each has to be an interned constant rather than a value.
+                    // The lattice says which arguments are strings and the
+                    // payload says which id, which is the same pair
+                    // `emit_store_local` reads on the emitter's path.
+                    let named: Vec<StackValueInfo<'ctx>> = args
+                        .iter()
+                        .zip(bound.iter())
+                        .map(|(arg, info)| StackValueInfo {
+                            known_string_id: match tags.tag(*arg) {
+                                ir::tags::Tag::Str => {
+                                    const_string_id(state, info.runtime.payload())
+                                }
+                                _ => None,
+                            },
+                            ..*info
+                        })
+                        .collect();
                     let value = emit_argparser_method(
                         state,
                         scratch,
                         &instruction,
                         name,
                         receiver_info,
-                        &bound,
+                        &named,
                     )?;
                     push_value(state, scratch, value)?
                 }
@@ -1742,6 +1826,12 @@ fn emit_inst<'ctx>(
                 .collect::<Result<Vec<_>, _>>()?;
             let instruction = placeholder_instruction("CALL", 0);
             let result = emit_builtin_call(state, scratch, &instruction, member, &bound)?;
+            // `ArgumentParser()` mints a registry index and hands it back as the
+            // payload. Recorded against the value that built it, because that is
+            // the name every later use resolves to.
+            if let Some(id) = argparser_id(result) {
+                argparsers.insert(*dst, id);
+            }
             values.insert(*dst, result);
         }
         // Nothing to emit: the binding was resolved at compile time, and what

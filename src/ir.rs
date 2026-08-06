@@ -26,6 +26,7 @@ pub mod degen;
 pub mod builtins;
 pub mod lower;
 pub mod names;
+pub mod origin;
 pub mod print;
 pub mod program;
 pub mod symbols;
