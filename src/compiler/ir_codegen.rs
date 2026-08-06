@@ -1975,17 +1975,27 @@ fn emit_const<'ctx>(
             tag_const(state, TAG_NUMBER),
         ),
         // Built element by element rather than carried across as a literal:
-        // the elements are constants themselves, so this is the same work
-        // `BuildSeq` does and reaches the same builder.
+        // the elements are constants themselves, so this appends each one to a
+        // fresh tuple. Appending directly rather than pushing the elements and
+        // letting `BuildSeq` pop them back is what makes a long literal work:
+        // the operand stack is a fixed `STACK_DEPTH` array, and a constant
+        // tuple has no bound -- `xs = [...]` over more than a thousand items
+        // compiles to one `LOAD_CONST` of the whole tuple. The emitter builds
+        // its constant tuples the same way, in `emit_const_array_tuple`.
         ir::Const::Tuple(items) => {
+            let id = allocate_list(state, scratch)?;
+            let tuple = RuntimeValue::new(
+                state
+                    .builder
+                    .build_unsigned_int_to_float(id, state.f64_type, "const_tuple_id_f64")
+                    .map_err(builder_error)?,
+                tag_const(state, TAG_TUPLE),
+            );
             for item in items {
                 let value = emit_const(state, scratch, item)?;
-                push_value(state, scratch, value)?;
+                emit_list_append_value(state, scratch, tuple, value)?;
             }
-            let mut instruction = placeholder_instruction("BUILD_TUPLE", 0);
-            instruction.arg = Some(items.len() as i64);
-            emit_build_sequence(state, scratch, &instruction, TAG_TUPLE)?;
-            pop_value(state, scratch)?
+            tuple
         }
         ir::Const::Str(text) => {
             // Interned by `collect_string_constants` before any unit compiles,
