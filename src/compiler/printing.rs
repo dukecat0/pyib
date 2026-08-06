@@ -86,6 +86,8 @@ pub(crate) fn helper_unit_state<'ctx>(state: &CompilerState<'ctx>) -> Result<Uni
             .builder
             .build_alloca(state.i32_type, "print_sp")
             .map_err(builder_error)?,
+        stack_type: state.stack_type,
+        tag_stack_type: state.tag_stack_type,
         local_reprs: HashMap::new(),
         list_value_ptrs_ptr: state.list_value_ptrs_ptr,
         list_tag_ptrs_ptr: state.list_tag_ptrs_ptr,

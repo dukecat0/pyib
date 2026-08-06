@@ -1205,6 +1205,14 @@ pub(crate) fn emit_code_unit<'ctx>(
     // needs no changes; `push_value` GEPs an array type off `stack_ptr` either
     // way, and neither knows nor cares where the memory came from.
     let generator = state.generators.get(&unit.name).cloned();
+    let stack_capacity = generator
+        .as_ref()
+        .map(|info| info.stack_size)
+        .unwrap_or_else(|| unit.stack_size.max(1));
+    let stack_length = u32::try_from(stack_capacity)
+        .map_err(|_| format!("operand stack for {} is too large", unit.name))?;
+    let stack_type = state.f64_type.array_type(stack_length);
+    let tag_stack_type = state.i32_type.array_type(stack_length);
     let (stack_ptr, tag_stack_ptr, sp_ptr, gen_frame) = match &generator {
         Some(info) => {
             let id = function
@@ -1237,11 +1245,11 @@ pub(crate) fn emit_code_unit<'ctx>(
         None => {
             let stack_ptr = state
                 .builder
-                .build_alloca(state.stack_type, "stack")
+                .build_alloca(stack_type, "stack")
                 .map_err(builder_error)?;
             let tag_stack_ptr = state
                 .builder
-                .build_alloca(state.tag_stack_type, "stack_tags")
+                .build_alloca(tag_stack_type, "stack_tags")
                 .map_err(builder_error)?;
             let sp_ptr = state
                 .builder
@@ -1425,6 +1433,8 @@ pub(crate) fn emit_code_unit<'ctx>(
             stack_ptr,
             tag_stack_ptr,
             sp_ptr,
+            stack_type,
+            tag_stack_type,
             local_reprs,
             list_value_ptrs_ptr,
             list_tag_ptrs_ptr,
@@ -1535,6 +1545,8 @@ pub(crate) fn emit_code_unit<'ctx>(
         stack_ptr,
         tag_stack_ptr,
         sp_ptr,
+        stack_type,
+        tag_stack_type,
         local_reprs,
         list_value_ptrs_ptr,
         list_tag_ptrs_ptr,

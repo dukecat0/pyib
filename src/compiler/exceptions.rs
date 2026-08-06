@@ -1211,7 +1211,7 @@ pub(crate) fn emit_runtime_push_raw<'ctx>(
     let slot = unsafe {
         state
             .builder
-            .build_in_bounds_gep(state.stack_type, unit.stack_ptr, &[zero, sp], "exc_push_slot")
+            .build_in_bounds_gep(unit.stack_type, unit.stack_ptr, &[zero, sp], "exc_push_slot")
             .map_err(builder_error)?
     };
     state.builder.build_store(slot, value).map_err(builder_error)?;
@@ -1219,7 +1219,7 @@ pub(crate) fn emit_runtime_push_raw<'ctx>(
         state
             .builder
             .build_in_bounds_gep(
-                state.tag_stack_type,
+                unit.tag_stack_type,
                 unit.tag_stack_ptr,
                 &[zero, sp],
                 "exc_push_tag_slot",

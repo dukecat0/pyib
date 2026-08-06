@@ -55,7 +55,7 @@ pub(crate) fn push_value_info<'ctx>(
     let slot = unsafe {
         state
             .builder
-            .build_in_bounds_gep(state.stack_type, unit.stack_ptr, &[zero, sp], "push_slot")
+                .build_in_bounds_gep(unit.stack_type, unit.stack_ptr, &[zero, sp], "push_slot")
             .map_err(builder_error)?
     };
     state
@@ -66,7 +66,7 @@ pub(crate) fn push_value_info<'ctx>(
         state
             .builder
             .build_in_bounds_gep(
-                state.tag_stack_type,
+                    unit.tag_stack_type,
                 unit.tag_stack_ptr,
                 &[zero, sp],
                 "push_tag_slot",
@@ -148,7 +148,7 @@ pub(crate) fn pop_value_info<'ctx>(
         state
             .builder
             .build_in_bounds_gep(
-                state.stack_type,
+                    unit.stack_type,
                 unit.stack_ptr,
                 &[zero, next_sp],
                 "pop_slot",
@@ -164,7 +164,7 @@ pub(crate) fn pop_value_info<'ctx>(
         state
             .builder
             .build_in_bounds_gep(
-                state.tag_stack_type,
+                    unit.tag_stack_type,
                 unit.tag_stack_ptr,
                 &[zero, next_sp],
                 "pop_tag_slot",

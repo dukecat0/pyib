@@ -206,8 +206,8 @@ pub struct CodeUnit {
     /// Whether this unit is a generator. Calling it builds a generator instead
     /// of running the body.
     pub is_generator: bool,
-    /// `co_stacksize`: how deep this unit's operand stack can get. Only a
-    /// generator needs it, to size the stack inside its heap frame.
+    /// `co_stacksize`: how deep this unit's operand stack can get. Every unit
+    /// uses it to size its operand stack.
     pub stack_size: usize,
     pub varnames: Vec<String>,
     pub instructions: Vec<PyInstruction>,
@@ -421,6 +421,8 @@ pub(crate) struct UnitState<'ctx> {
     pub(crate) stack_ptr: PointerValue<'ctx>,
     pub(crate) tag_stack_ptr: PointerValue<'ctx>,
     pub(crate) sp_ptr: PointerValue<'ctx>,
+    pub(crate) stack_type: ArrayType<'ctx>,
+    pub(crate) tag_stack_type: ArrayType<'ctx>,
     pub(crate) local_reprs: HashMap<String, LocalRepr<'ctx>>,
     pub(crate) list_value_ptrs_ptr: PointerValue<'ctx>,
     pub(crate) list_tag_ptrs_ptr: PointerValue<'ctx>,
