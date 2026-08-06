@@ -46,4 +46,6 @@ mod tests;
 // differently.
 pub use program::Program;
 pub use symbols::{MemberShape, Symbols};
-pub use types::{BlockId, Builtin, CmpOp, Const, Func, Inst, Terminator, UnOp, ValueId};
+pub use types::{
+    BlockId, Builtin, CmpOp, Const, Func, Inst, StarCallee, Terminator, UnOp, ValueId,
+};

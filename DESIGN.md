@@ -2325,6 +2325,40 @@ produce, so `ambiguous_builtin_member` asks the table which types claim a name
 and the compile which of those are present. Refactor only — same 73 of 88
 programs, same five refusals, one new test pinning the table.
 
+**`*args` is two features that look like one.** The callee side is a parameter
+the lattice must *not* count: it arrives as one more `(value, tag)` pair, but no
+caller passes it positionally — the spare positionals are packed into a tuple at
+the call site — so counting it in `param_count` would have the parameter
+fixpoint join the first spare argument's tag into a local that always holds a
+tuple. `Func::vararg` names the local instead, and codegen binds the extra pair
+after the loop.
+
+The call side is the harder direction, and the emitter had already drawn the
+line: the argument count is only known at runtime, so nothing can be bound
+against a parameter list fixed at compile time. Exactly two shapes work — a
+builtin that takes a sequence by design (`os.path.join`), and a unit whose only
+parameter is `*args` — and `StarCallee` names those two rather than leaving
+`can_emit` to rediscover them. `INTRINSIC_LIST_TO_TUPLE` needs no instruction:
+lists and tuples share storage, so `tuple(xs)` is the whole conversion.
+
+**The side channel that wasn't.** `BUILD_SLICE` looked like it needed the same
+compile-time id the argparser does — the emitter gives a slice one, with nine
+allocas behind it. It does not. That machinery exists only to carry three values
+from `BUILD_SLICE` to the subscript that consumes them, and in SSA they are
+values already: `Inst::Slice` names its step alongside its bounds, exactly as
+`MakeRange` names its start and step instead of leaving them in
+`UnitState::range_args`. The parts wait in the lowerer between the two opcodes
+and the subscript picks them up; a slice that goes anywhere else is refused by
+name rather than read as a number.
+
+Which splits what looked like one problem into two with different answers. A
+*decomposable* side channel — a slice, a range — becomes operands, and the
+channel disappears. An argparser id does not decompose: it indexes a registry of
+argument definitions accumulated across `add_argument` calls, so it is a genuine
+compile-time entity and wants a whole-program map from global name to id, the
+shape `GlobalTags` already has. Two features, two mechanisms, and neither is the
+generic "IR side channel" they looked like together.
+
 **`add_argument` is the one that did not fall to the same pattern, and the
 reason is worth knowing.** Paths and files needed a tag and an extraction; an
 argparser needs a *compile-time id*. Its payload indexes a registry of argument

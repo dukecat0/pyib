@@ -277,8 +277,16 @@ pub enum Inst {
         container: ValueId,
         start: ValueId,
         end: ValueId,
+        /// `xs[a:b:c]`. Carried as an operand rather than through a slice
+        /// *object*: the emitter builds one, with a compile-time id and allocas
+        /// behind it, only to get `BUILD_SLICE`'s three values to the subscript
+        /// that consumes them. In SSA they are values already, which is the same
+        /// reason `MakeRange` names its bounds instead of leaving them in a
+        /// side channel.
+        step: ValueId,
         start_none: bool,
         end_none: bool,
+        step_none: bool,
     },
     /// `container[index] = value`.
     SetSubscript {
@@ -386,6 +394,18 @@ pub enum Inst {
     ContextExit {
         dst: ValueId,
         manager: ValueId,
+    },
+    /// `f(*xs)`. The argument count is only known at runtime, so nothing can be
+    /// bound positionally and the whole sequence goes over as one value.
+    ///
+    /// Only two shapes reach it, which is what `StarCallee` names: a builtin
+    /// member that takes a sequence, and a unit whose *only* parameter is
+    /// `*args`. Anything else would need the callee to unpack at runtime
+    /// against a parameter list fixed at compile time.
+    CallStar {
+        dst: ValueId,
+        callee: StarCallee,
+        sequence: ValueId,
     },
     /// `gen(...)` where `gen` is a generator function: reserve a frame and
     /// leave it suspended at its first resume point.
@@ -541,6 +561,15 @@ pub enum Inst {
     },
 }
 
+/// Who a star-unpacked call reaches.
+#[derive(Clone, PartialEq, Debug)]
+pub enum StarCallee {
+    /// A builtin module's function, named qualified: `os.path.join`.
+    Stdlib(String),
+    /// A compiled unit, which must take nothing but `*args`.
+    Static(String),
+}
+
 /// The builtins this slice of the lowerer resolves. Deliberately a closed set:
 /// an unknown name is a lowering refusal, not a guess.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -627,6 +656,7 @@ impl Inst {
             | Inst::CallMethod { dst, .. }
             | Inst::CallStatic { dst, .. }
             | Inst::MakeGenerator { dst, .. }
+            | Inst::CallStar { dst, .. }
             | Inst::ContextExit { dst, .. }
             | Inst::CallBuiltin { dst, .. }
             | Inst::FormatValue { dst, .. }
@@ -744,12 +774,15 @@ impl Inst {
             Inst::BuildString { parts, .. } => parts.iter_mut().collect(),
             Inst::MakeFunction { code, .. } => vec![code],
             Inst::GetAttr { obj, .. } => vec![obj],
+            Inst::CallStar { sequence, .. } => vec![sequence],
             Inst::ContextExit { manager, .. } => vec![manager],
             Inst::GetIter { iterable, .. } => vec![iterable],
             Inst::MakeRange { start, end, step, .. } => vec![start, end, step],
             Inst::BuildSeq { items, .. } => items.iter_mut().collect(),
             Inst::Subscript { container, index, .. } => vec![container, index],
-            Inst::Slice { container, start, end, .. } => vec![container, start, end],
+            Inst::Slice { container, start, end, step, .. } => {
+                vec![container, start, end, step]
+            }
             Inst::SetSubscript { container, index, value } => vec![container, index, value],
             Inst::BuildConstKeyMap { keys, values, .. } => {
                 let mut used = vec![keys];
@@ -1092,6 +1125,14 @@ pub struct Func {
     /// Bytecode offset each block starts at, for the printer and for mapping a
     /// jump target back to a block during lowering.
     pub block_offsets: Vec<usize>,
+    /// The local a `*args` parameter binds, if there is one.
+    ///
+    /// Deliberately *not* counted in `param_count`. It arrives as one more
+    /// `(value, tag)` pair, but it is not a parameter any caller passes
+    /// positionally -- the extra positionals are packed into a tuple at the call
+    /// site -- so counting it would have the parameter fixpoint join the first
+    /// spare argument's tag into a local that always holds a tuple.
+    pub vararg: Option<LocalId>,
     /// Whether this unit is a generator, whose frame outlives each call and so
     /// cannot live in allocas. `degen` reads it; nothing else may.
     pub is_generator: bool,
@@ -1114,6 +1155,7 @@ impl Func {
             blocks: Vec::new(),
             block_offsets: Vec::new(),
             is_module_body: false,
+            vararg: None,
             is_generator: false,
             next_value: 0,
         }

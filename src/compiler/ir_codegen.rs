@@ -394,6 +394,29 @@ fn can_emit(
         }
         for inst in &block.insts {
             match inst {
+                // The emitter supports exactly two star-unpacked calls, and
+                // `can_emit` has to agree with it rather than discover the
+                // difference during emission.
+                ir::Inst::CallStar { callee, .. } => match callee {
+                    ir::StarCallee::Stdlib(member) if member == "os.path.join" => {}
+                    ir::StarCallee::Stdlib(member) => {
+                        return Err(format!("'{member}(*xs)' is not supported"));
+                    }
+                    ir::StarCallee::Static(name) => {
+                        let qualname = resolve_ir_name(state, module, name);
+                        // Anything with a named parameter would need the callee
+                        // to unpack at runtime against a list fixed at compile
+                        // time.
+                        let only_varargs = state
+                            .function_params
+                            .get(&qualname)
+                            .is_some_and(Vec::is_empty)
+                            && state.function_varargs.contains_key(&qualname);
+                        if !only_varargs {
+                            return Err(format!("'{name}(*xs)' takes named parameters"));
+                        }
+                    }
+                },
                 // pyib models no `__enter__`/`__exit__`, so its only context
                 // manager is a file -- what `BEFORE_WITH` checks in the emitter.
                 // The lowerer runs before the lattice, so the check lands here,
@@ -825,6 +848,23 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 .builder
                 .build_store(slots[index].tag, tag)
                 .map_err(builder_error)?;
+        }
+        // `*args` is the pair after the named ones, carrying the tuple the call
+        // site packed. It is bound here rather than in the loop because it is
+        // not a parameter the lattice should treat as one.
+        if let Some(local) = func.vararg {
+            let index = func.param_count;
+            let value = function
+                .get_nth_param((index * 2) as u32)
+                .ok_or_else(|| format!("{} is missing its *args pair", func.name))?
+                .into_float_value();
+            let tag = function
+                .get_nth_param((index * 2 + 1) as u32)
+                .ok_or_else(|| format!("{} is missing its *args tag", func.name))?
+                .into_int_value();
+            let slot = &slots[local.0 as usize];
+            state.builder.build_store(slot.value, value).map_err(builder_error)?;
+            state.builder.build_store(slot.tag, tag).map_err(builder_error)?;
         }
     }
 
@@ -1791,18 +1831,31 @@ fn emit_inst<'ctx>(
         // `xs[a:b]`. Step is always 1 and never omitted: `BINARY_SLICE` is the
         // two-bound form, and a third bound comes through `BUILD_SLICE`, which
         // the lowerer does not accept.
-        ir::Inst::Slice { dst, container, start, end, start_none, end_none } => {
+        ir::Inst::Slice {
+            dst,
+            container,
+            start,
+            end,
+            step,
+            start_none,
+            end_none,
+            step_none,
+        } => {
             let source = lookup(values, *container, &func.name)?;
             let start_value = lookup(values, *start, &func.name)?;
             let end_value = lookup(values, *end, &func.name)?;
+            let step_value = lookup(values, *step, &func.name)?;
             let flag = |omitted: &bool| state.i32_type.const_int(u64::from(*omitted), false);
+            // The same six operands `emit_binary_slice` builds. A stepped slice
+            // reaches the identical helper -- what the emitter needs a slice
+            // object for is only getting these values here.
             let operands = SliceOperands {
                 start_val: start_value.payload(),
                 start_none: flag(start_none),
                 end_val: end_value.payload(),
                 end_none: flag(end_none),
-                step_val: state.f64_type.const_float(1.0),
-                step_none: state.i32_type.const_int(1, false),
+                step_val: step_value.payload(),
+                step_none: flag(step_none),
             };
             let instruction = placeholder_instruction("BINARY_SLICE", 0);
             let result = emit_list_slice_operands(state, scratch, &instruction, source, operands)?;
@@ -1883,6 +1936,52 @@ fn emit_inst<'ctx>(
         // Nothing to release: the file was read in full at open. `False` is
         // what re-raises an exception from the body, and `can_emit` has checked
         // the manager really is a file.
+        // `f(*xs)`. Nothing is bound positionally: the sequence goes over as
+        // one value, and the callee either takes a sequence by design
+        // (`os.path.join`) or takes nothing but `*args`.
+        ir::Inst::CallStar { dst, callee, sequence } => {
+            let packed = lookup(values, *sequence, &func.name)?;
+            let instruction = placeholder_instruction("CALL_FUNCTION_EX", 0);
+            let result = match callee {
+                ir::StarCallee::Stdlib(_) => {
+                    emit_path_join_sequence(state, scratch, packed)?
+                }
+                ir::StarCallee::Static(name) => {
+                    let qualname = resolve_ir_name(state, &scratch.module, name);
+                    let target = *state
+                        .functions
+                        .get(&qualname)
+                        .ok_or_else(|| format!("IR star call target '{name}' is not compiled"))?;
+                    let ret = state
+                        .builder
+                        .build_call(
+                            target,
+                            &[packed.payload().into(), packed.tag().into()],
+                            "ir_call_ex",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| format!("{qualname} returned void"))?
+                        .into_struct_value();
+                    let value = state
+                        .builder
+                        .build_extract_value(ret, 0, "ir_call_ex_value")
+                        .map_err(builder_error)?
+                        .into_float_value();
+                    let tag = state
+                        .builder
+                        .build_extract_value(ret, 1, "ir_call_ex_tag")
+                        .map_err(builder_error)?
+                        .into_int_value();
+                    RuntimeValue::new(value, tag)
+                }
+            };
+            // A callee that raised has to redirect here exactly as it would from
+            // the emitter, as with any other call.
+            emit_propagation_check(state, scratch, &instruction)?;
+            values.insert(*dst, result);
+        }
         ir::Inst::ContextExit { dst, manager } => {
             let _ = lookup(values, *manager, &func.name)?;
             values.insert(

@@ -477,6 +477,11 @@ pub fn infer_tags_full(
                     // program agrees. This is what lets `child_of(root, \"a\")`
                     // come back a path rather than `Top`, and so what keeps the
                     // `.exists()` after it on the path emitter.
+                    // Both shapes return whatever the callee does, and neither
+                    // is in the return-tag map: a stdlib member's tag rides its
+                    // registry entry, and a `*args` unit is reached without the
+                    // call graph the map is built from.
+                    Inst::CallStar { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
                     Inst::CallStatic { dst, func: callee, .. } => {
                         let qualname = qualify(module, callee);
                         let tag = returns

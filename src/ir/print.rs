@@ -55,13 +55,19 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::GetAttr { dst, obj, name } => format!("{dst} = {obj}.{name}"),
         Inst::GetIter { dst, iterable } => format!("{dst} = getiter {iterable}"),
         Inst::Subscript { dst, container, index } => format!("{dst} = {container}[{index}]"),
-        Inst::Slice { dst, container, start, end, start_none, end_none } => {
+        Inst::Slice { dst, container, start, end, step, start_none, end_none, step_none } => {
             let bound = |value: &super::types::ValueId, omitted: &bool| match omitted {
                 true => String::new(),
                 false => value.to_string(),
             };
+            // The step only shows when there is one, so an ordinary `xs[a:b]`
+            // reads the way it always did.
+            let stride = match step_none {
+                true => String::new(),
+                false => format!(":{step}"),
+            };
             format!(
-                "{dst} = {container}[{}:{}]",
+                "{dst} = {container}[{}:{}{stride}]",
                 bound(start, start_none),
                 bound(end, end_none)
             )
@@ -120,6 +126,13 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::FormatValue { dst, val } => format!("{dst} = format {val}"),
         Inst::BuildString { dst, parts } => {
             format!("{dst} = concat {}", render_args(parts))
+        }
+        Inst::CallStar { dst, callee, sequence } => {
+            let name = match callee {
+                super::types::StarCallee::Stdlib(member) => member,
+                super::types::StarCallee::Static(func) => func,
+            };
+            format!("{dst} = call {name}(*{sequence})")
         }
         Inst::ContextExit { dst, manager } => format!("{dst} = exit {manager}"),
         Inst::Catch { dst } => format!("{dst} = catch"),

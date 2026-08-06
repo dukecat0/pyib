@@ -17,7 +17,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::symbols::{MemberShape, Symbols};
 use super::types::{
-    BinOp, BlockId, Builtin, CmpOp, Const, Func, Handler, Inst, Terminator, UnOp, ValueId,
+    BinOp, BlockId, Builtin, CmpOp, Const, Func, Handler, Inst, StarCallee, Terminator, UnOp,
+    ValueId,
 };
 
 /// Why a unit did not lower. Always names the construct, so the message is
@@ -218,6 +219,17 @@ enum Callee {
     ExcClassValue,
 }
 
+/// `xs[a:b:c]`'s three operands, as values rather than as a slice object.
+#[derive(Clone, Copy)]
+struct PendingSlice {
+    start: ValueId,
+    end: ValueId,
+    step: ValueId,
+    start_none: bool,
+    end_none: bool,
+    step_none: bool,
+}
+
 struct Lowering<'a> {
     unit: &'a CodeUnit,
     functions: &'a HashSet<String>,
@@ -249,6 +261,11 @@ struct Lowering<'a> {
     /// that assumption was wrong, and the block refuses rather than letting the
     /// names drift onto a later call.
     pending_kwnames: Option<Vec<String>>,
+    /// The parts of a `BUILD_SLICE`, waiting for the subscript that consumes
+    /// them. Keyed by the placeholder pushed in the slice's place, so a slice
+    /// that goes anywhere *other* than straight into a subscript is refused
+    /// rather than silently read as a number.
+    pending_slice: Option<(ValueId, PendingSlice)>,
 }
 
 impl<'a> Lowering<'a> {
@@ -620,6 +637,8 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "BUILD_MAP"
             | "LIST_EXTEND"
             | "BINARY_SUBSCR"
+            | "BUILD_SLICE"
+            | "CALL_FUNCTION_EX"
             | "STORE_SUBSCR"
             | "BUILD_CONST_KEY_MAP"
             | "LOAD_BUILD_CLASS"
@@ -656,9 +675,6 @@ pub fn blockers(
         found.insert("class-body".to_owned());
         return found;
     }
-    if unit.vararg_name.is_some() {
-        found.insert("varargs".to_owned());
-    }
 
     for instruction in &unit.instructions {
         let opname = instruction.opname.as_str();
@@ -689,7 +705,9 @@ pub fn blockers(
             // trap. `INTRINSIC_LIST_TO_TUPLE` belongs to `*args`, and claiming
             // it here would make the scan promise a unit the lowerer refuses.
             "CALL_INTRINSIC_1" => {
-                if trap_reason(instruction).is_none() {
+                let known = trap_reason(instruction).is_some()
+                    || instruction.argrepr.trim() == "INTRINSIC_LIST_TO_TUPLE";
+                if !known {
                     found.insert(format!("intrinsic:{}", instruction.argrepr.trim()));
                 }
             }
@@ -751,9 +769,6 @@ pub fn lower_unit(
     if is_class_body(unit) {
         return Err(refuse_unit("a class body, which the compile loop never emits"));
     }
-    if unit.vararg_name.is_some() {
-        return Err(refuse_unit("*args is not lowered to IR yet"));
-    }
 
     let mut instructions: Vec<PyInstruction> = unit
         .instructions
@@ -788,6 +803,12 @@ pub fn lower_unit(
         func.local(name);
     }
     func.param_count = unit.arg_count;
+    // `*args` follows the named parameters in `co_varnames`, but not at
+    // `arg_count` -- keyword-only parameters sit between them -- so the name is
+    // what finds it, exactly as `emit_unit_function` finds it.
+    if let Some(name) = &unit.vararg_name {
+        func.vararg = Some(func.local(name));
+    }
 
     // Split into runs, each starting at a leader.
     let heads = leaders(&instructions, &unit.exception_table);
@@ -891,6 +912,7 @@ pub fn lower_unit(
         entry_params,
         entry_callees,
         pending_kwnames: None,
+        pending_slice: None,
     };
 
     // Reachable blocks in reverse postorder. Anything else is dead code, and
@@ -933,6 +955,7 @@ pub fn lower_unit(
         // Cleared, unlike the callees below: a `KW_NAMES` never survives its
         // block, and one that tried to would be refused before reaching here.
         lowering.pending_kwnames = None;
+        lowering.pending_slice = None;
         // Seeded rather than cleared: a call whose arguments contain a branch
         // has its callee pushed in one block and consumed in another.
         lowering.callees = match &lowering.entry_callees[index] {
@@ -2049,13 +2072,16 @@ fn lower_inst(
                 None => constant(lowering, 0),
             };
             let sliced = lowering.func.new_value();
+            let step = constant(lowering, 1);
             lowering.func.block_mut(block).insts.push(Inst::Slice {
                 dst: sliced,
                 container: sequence,
                 start,
                 end,
+                step,
                 start_none: false,
                 end_none: tail_start.is_none(),
+                step_none: true,
             });
             // A star target is always a *list*, whatever it unpacked: slicing a
             // tuple gives a tuple, and `a, *rest = (1, 2, 3)` binds `rest` to a
@@ -2220,25 +2246,160 @@ fn lower_inst(
             let start_none = is_none(lowering, start);
             let end_none = is_none(lowering, end);
             let dst = lowering.func.new_value();
+            // `BINARY_SLICE` is the two-operand form: whatever step the source
+            // wrote came through `BUILD_SLICE` instead.
+            let step = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::Const {
+                dst: step,
+                value: Const::Int(1),
+            });
             lowering.func.block_mut(block).insts.push(Inst::Slice {
                 dst,
                 container,
                 start,
                 end,
+                step,
                 start_none,
                 end_none,
+                step_none: true,
             });
             lowering.push(dst);
+        }
+        // `xs[a:b:c]`. CPython builds a slice *object* and the emitter gives
+        // it a compile-time id with allocas behind it -- all to carry three
+        // values to the subscript that consumes them. Here they are values
+        // already, so the parts wait as they are and the subscript below picks
+        // them up: `Inst::Slice` names all three, exactly as `MakeRange` names
+        // its bounds instead of leaving them in a side channel.
+        // The list a star-unpacked call was built in becomes the tuple it is
+        // passed as. CPython builds the list, extends it with each starred
+        // iterable, then converts -- and lists and tuples share storage here, so
+        // `tuple(xs)` is the whole conversion.
+        "CALL_INTRINSIC_1" => {
+            if instruction.argrepr.trim() != "INTRINSIC_LIST_TO_TUPLE" {
+                return Err(lowering.refuse(
+                    Some(instruction),
+                    format!("intrinsic '{}'", instruction.argrepr.trim()),
+                ));
+            }
+            let list = lowering.pop(instruction)?;
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::CallBuiltin {
+                dst,
+                builtin: Builtin::Tuple,
+                args: vec![list],
+            });
+            lowering.push(dst);
+        }
+        // `f(*xs)`. Bit 0 of the oparg means a keyword mapping came too, which
+        // pyib does not model.
+        "CALL_FUNCTION_EX" => {
+            if instruction.arg.is_some_and(|flags| flags & 1 != 0) {
+                return Err(lowering.refuse(Some(instruction), "**kwargs unpacking"));
+            }
+            let sequence = lowering.pop(instruction)?;
+            let Some(callee) = lowering.callees.pop() else {
+                return Err(lowering.refuse(Some(instruction), "a star call with no callee"));
+            };
+            let callee = match callee {
+                Callee::Stdlib(member) => StarCallee::Stdlib(member),
+                Callee::Static(name) => StarCallee::Static(name),
+                other => {
+                    return Err(lowering.refuse(
+                        Some(instruction),
+                        format!("a star call to {other:?}"),
+                    ));
+                }
+            };
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::CallStar {
+                dst,
+                callee,
+                sequence,
+            });
+            lowering.push(dst);
+        }
+        "BUILD_SLICE" => {
+            let Some(argc) = instruction.arg.and_then(|value| usize::try_from(value).ok()) else {
+                return Err(lowering.refuse(Some(instruction), "BUILD_SLICE missing its count"));
+            };
+            if argc != 2 && argc != 3 {
+                return Err(lowering.refuse(
+                    Some(instruction),
+                    format!("BUILD_SLICE with {argc} operands"),
+                ));
+            }
+            let is_none = |lowering: &Lowering<'_>, value: ValueId| {
+                lowering.func.block(block).insts.iter().any(|inst| {
+                    matches!(inst, Inst::Const { dst, value: Const::None } if *dst == value)
+                })
+            };
+            let (step, step_none) = match argc {
+                3 => {
+                    let step = lowering.pop(instruction)?;
+                    let omitted = is_none(lowering, step);
+                    (step, omitted)
+                }
+                _ => {
+                    let step = lowering.func.new_value();
+                    lowering.func.block_mut(block).insts.push(Inst::Const {
+                        dst: step,
+                        value: Const::Int(1),
+                    });
+                    (step, true)
+                }
+            };
+            let end = lowering.pop(instruction)?;
+            let end_none = is_none(lowering, end);
+            let start = lowering.pop(instruction)?;
+            let start_none = is_none(lowering, start);
+
+            // A placeholder stands where CPython's slice object would. Nothing
+            // reads it: the subscript recognises it and takes the parts.
+            let marker = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::Const {
+                dst: marker,
+                value: Const::None,
+            });
+            lowering.pending_slice = Some((
+                marker,
+                PendingSlice { start, end, step, start_none, end_none, step_none },
+            ));
+            lowering.push(marker);
         }
         "BINARY_SUBSCR" => {
             let index = lowering.pop(instruction)?;
             let container = lowering.pop(instruction)?;
             let dst = lowering.func.new_value();
-            lowering.func.block_mut(block).insts.push(Inst::Subscript {
-                dst,
-                container,
-                index,
-            });
+            // A `BUILD_SLICE` immediately before this one leaves its parts
+            // rather than a value, and this is where they land.
+            match lowering.pending_slice.take() {
+                Some((marker, slice)) if marker == index => {
+                    lowering.func.block_mut(block).insts.push(Inst::Slice {
+                        dst,
+                        container,
+                        start: slice.start,
+                        end: slice.end,
+                        step: slice.step,
+                        start_none: slice.start_none,
+                        end_none: slice.end_none,
+                        step_none: slice.step_none,
+                    });
+                }
+                Some(_) => {
+                    return Err(lowering.refuse(
+                        Some(instruction),
+                        "a slice that is not consumed by the subscript after it",
+                    ));
+                }
+                None => {
+                    lowering.func.block_mut(block).insts.push(Inst::Subscript {
+                        dst,
+                        container,
+                        index,
+                    });
+                }
+            }
             lowering.push(dst);
         }
         // `[value, container, index]` on the stack, top last.
