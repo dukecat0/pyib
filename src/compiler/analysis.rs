@@ -30,6 +30,9 @@ pub(crate) fn validate_json_const(instruction: &PyInstruction, value: &JsonValue
         JsonValue::String(_) | JsonValue::Number(_) | JsonValue::Bool(_) | JsonValue::Null => {
             Ok(())
         }
+        JsonValue::Array(values) => values
+            .iter()
+            .try_for_each(|value| validate_json_const(instruction, value)),
         _ => Err(error_at(instruction, "constant type is not supported")),
     }
 }
@@ -77,20 +80,6 @@ pub(crate) fn const_runtime_value<'ctx>(
     ))
 }
 
-pub(crate) fn const_array_values<'ctx>(
-    state: &CompilerState<'ctx>,
-    instruction: &PyInstruction,
-) -> Result<Vec<RuntimeValue<'ctx>>, String> {
-    let values = instruction
-        .argval
-        .as_array()
-        .ok_or_else(|| error_at(instruction, "LIST_EXTEND source constant is not an array"))?;
-    values
-        .iter()
-        .map(|value| const_json_runtime_value(state, instruction, value))
-        .collect()
-}
-
 pub(crate) fn const_json_runtime_value<'ctx>(
     state: &CompilerState<'ctx>,
     instruction: &PyInstruction,
@@ -125,10 +114,9 @@ pub(crate) fn const_json_runtime_value<'ctx>(
                 tag_const(state, TAG_STRING)),
             )
         }
-        JsonValue::Array(_) | JsonValue::Object(_) => Err(error_at(
-            instruction,
-            "nested constant list extension is not supported",
-        )),
+        JsonValue::Array(_) | JsonValue::Object(_) => {
+            Err(error_at(instruction, "constant type is not supported"))
+        }
     }
 }
 
@@ -1987,6 +1975,16 @@ mod tests {
         unit.module = module.to_owned();
         unit.is_package = is_package;
         unit
+    }
+
+    #[test]
+    fn nested_tuple_constants_are_valid() {
+        let constant = instruction("LOAD_CONST").val(json!([
+            [0, "b0"],
+            [1, ["b1", null]],
+        ]));
+
+        assert!(validate_const(&constant).is_ok());
     }
 
     #[test]

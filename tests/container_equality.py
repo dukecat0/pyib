@@ -36,12 +36,13 @@ print(t == u)
 print(t == (1, 2, 4))
 print(t == [1, 2, 3])
 print([1, 2, 3] == t)
-# (built from variables: a nested tuple *constant* is not lowered yet)
-inner = (2, 3)
-other = (2, 3)
-print((1, inner) == (1, other))
-different = (2, 4)
-print((1, inner) == (1, different))
+print((1, (2, 3)) == (1, (2, 3)))
+print((1, (2, 3)) == (1, (2, 4)))
+
+# A list literal is compiled from a constant tuple by LIST_EXTEND, so this
+# exercises nested tuple elements through the ordinary list-literal path.
+pairs = [(0, "b0"), (1, "b1")]
+print(pairs)
 
 # Dicts compare key by key, regardless of insertion order.
 d = {"a": 1, "b": 2}

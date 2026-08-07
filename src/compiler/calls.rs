@@ -1090,7 +1090,19 @@ pub(crate) fn emit_const_array_tuple<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
 ) -> Result<(), String> {
-    let items = const_array_values(state, instruction)?;
+    let tuple = emit_const_json_tuple(state, unit, instruction, &instruction.argval)?;
+    push_value(state, unit, tuple)
+}
+
+fn emit_const_json_tuple<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    value: &JsonValue,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| error_at(instruction, "tuple constant is not an array"))?;
     let id = allocate_list(state, unit)?;
     let tuple = RuntimeValue::new(
         state
@@ -1100,9 +1112,13 @@ pub(crate) fn emit_const_array_tuple<'ctx>(
         tag_const(state, TAG_TUPLE),
     );
     for item in items {
+        let item = match item {
+            JsonValue::Array(_) => emit_const_json_tuple(state, unit, instruction, item)?,
+            _ => const_json_runtime_value(state, instruction, item)?,
+        };
         emit_list_append_value(state, unit, tuple, item)?;
     }
-    push_value(state, unit, tuple)
+    Ok(tuple)
 }
 
 pub(crate) fn emit_list_extend<'ctx>(

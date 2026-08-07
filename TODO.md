@@ -41,8 +41,6 @@ iteration, printing).
   a loop doing 120M dict-probe comparisons went 0.13s -> 0.19s (~0.5ns each);
   `tests/benchmark_*.py` show no measurable change. Guarding the call with an
   inline numeric compare did not recover it, so that was left out.
-  A nested tuple *constant* (`(1, (2, 3))`) still fails `validate_const`, so the
-  test builds those from variables.
 - [x] **Module-level variables in globals.** Every unit allocated its own
   alloca for each name it mentioned, so a module-level variable read inside a
   function was a *different* zeroed slot: `LIMIT = 5` followed by `def f():
