@@ -301,7 +301,12 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
     // Interpreters found but running the wrong version, so the error can name
     // them rather than saying nothing was on PATH.
     let mut wrong_version: Vec<String> = Vec::new();
-    for candidate in ["python", "py", "python3"] {
+    let candidates = if cfg!(target_os = "macos") {
+        vec!["/opt/homebrew/bin/python3.12", "python", "py", "python3"]
+    } else {
+        vec!["python", "py", "python3"]
+    };
+    for candidate in candidates {
         let mut command = Command::new(candidate);
         if candidate == "py" {
             command.arg("-3");
@@ -370,7 +375,7 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "No Python interpreter found in PATH (tried python, py, python3)",
+        "No CPython 3.12 interpreter found (tried the platform defaults)",
     )
     .into())
 }
