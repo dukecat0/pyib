@@ -41,13 +41,31 @@ the push guard, which is to say nothing measurable -- `.text` is unchanged for
 both benchmarks, and both guards survive in the same two binaries (`generators`,
 `yield_from`), the frames that outlive the call that made them.
 
-## 1. Work down the `ir-skip:` list
+## 1. The rest of the IR worklist
 
-73 of 88 programs are emitted entirely from the IR, and the suite now proves the
-two paths agree on every one of them in a single run. That makes widening
-coverage the cheap kind of work: each unit moved onto the IR path is checked
-against the emitter by the next `make test`. `PYIB_USE_IR=1` prints an
-`ir-skip:` line per unit that lowered and was then refused, which is the list.
+367 of 380 emittable units and 79 of 89 programs now come entirely from the IR,
+and the suite proves the two paths agree on every one of them in a single run.
+Class bodies no longer count against that: neither path emits one, so they are
+`Lowered::Skipped` rather than refusals, which took the list from 62 entries to
+11. What is left, from `PYIB_EMIT_IR=1` over the corpus:
+
+- **The lowerer's operand stack underflowed** (`class_values:pick`) and **a
+  block entered with 1 value on one path and 0 on another**
+  (`class_attr_slots:<module>`). One unit each, and neither reads like a missing
+  feature -- they read like the lowerer's own stack model being wrong somewhere.
+  Worth taking first for that reason: a wrong stack model is the thing most
+  likely to be silently wrong *elsewhere* too, in a unit that happened to lower.
+- **The callee is a value, which needs an indirect call** (5 units). The largest
+  group and a real feature: `class_values` picks a class at import time and
+  calls it, which is the shape `platformdirs` uses at its front door.
+- **A handler's depth counts stack slots the IR does not have** (4 units) -- a
+  comprehension inside a call, where the exception table's depth is in CPython's
+  terms and the IR has no operand stack to count.
+- **`.args`/`__cause__` read on a receiver that may be an Exception** (2 units).
+  The only one where better *tags* are the fix rather than an emitter helper:
+  `emit_dynamic_load_attr` branches Path against instance and would trap on an
+  exception, and the join is `Top` only because `except E as e` stores `None` to
+  `e` in its cleanup.
 
 ## 2. A failing fixed test still hides all four fuzzers
 

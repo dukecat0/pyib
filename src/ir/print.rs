@@ -333,6 +333,10 @@ pub fn report(program: &super::program::Program) -> String {
                 }
                 out.push('\n');
             }
+            // One line and no blockers: there is nothing here to unblock.
+            Lowered::Skipped { reason } => {
+                let _ = writeln!(out, "; {name} not emitted by either path: {reason}\n");
+            }
             Lowered::Refused { reason, blockers } => {
                 // Both the refusal and the full blocker set: the first is what a
                 // reader wants, the set is what planning wants, and they answer

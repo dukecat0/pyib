@@ -127,6 +127,17 @@ fn ambiguous_builtin_member(state: &CompilerState<'_>, name: &str) -> Option<ir:
     .map(|(tag, _)| tag)
 }
 
+/// Whether `emit_dynamic_load_attr` has an arm for this receiver type.
+///
+/// It branches Path against instance and traps on anything else, so an
+/// Exception whose tag the lattice lost cannot go through it: the emitter reads
+/// `args` and `__cause__` off the exception tables from a *known* tag, and the
+/// dynamic helper would send it to the attribute dict and trap. Better tags are
+/// the fix there, not a wider dispatch.
+fn dynamic_attr_covers(claimed: ir::tags::Tag) -> bool {
+    matches!(claimed, ir::tags::Tag::Path)
+}
+
 fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<BuiltinMethod> {
     use ir::tags::Tag;
     // Which *type* has the method is the table's answer; which emitter handles
@@ -593,14 +604,32 @@ fn can_emit(
                         return Err(format!("'{name}' on a {receiver:?}"));
                     }
                     // Unsettled, and some builtin in this program claims the
-                    // name: the two paths are not interchangeable, so guessing
-                    // either way is a wrong answer rather than a slow one. This
-                    // is where the lattice's whole-program join is weaker than
-                    // the emitter's flow-sensitive tag -- at module level
-                    // `except E as e` also stores `None` to `e` in its cleanup,
-                    // so the join is `Top` where the emitter knows `Exception`.
+                    // name. This is where the lattice's whole-program join is
+                    // weaker than the emitter's flow-sensitive tag -- at module
+                    // level `except E as e` also stores `None` to `e` in its
+                    // cleanup, so the join is `Top` where the emitter knows
+                    // `Exception`.
+                    //
+                    // Guessing either way would be a wrong answer rather than a
+                    // slow one, but there is a third option for a *read*: the
+                    // emitter, in this same position, dispatches on the tag at
+                    // runtime. Routing to that helper cannot make the two paths
+                    // disagree, because it is the same helper -- so the refusal
+                    // is only needed where the helper has no arm, which is
+                    // everything but a Path.
+                    //
+                    // A *write* needs no such arm: `emit_store_attr` assumes an
+                    // instance whenever the tag is unknown, so the emitter, on
+                    // this same receiver, already writes the attribute dict.
+                    // Refusing here only sends the unit back to that identical
+                    // code. It inherits the assumption warts and all -- a Path
+                    // reaching it writes the object tables with a string id --
+                    // but that is the emitter's bug to fix in one place, not a
+                    // reason for the two paths to differ.
                     if let Some(claimed) = ambiguous_builtin_member(state, name) {
-                        return Err(format!("'{name}' on a receiver that may be a {claimed:?}"));
+                        if is_read && !dynamic_attr_covers(claimed) {
+                            return Err(format!("'{name}' read on a receiver that may be a {claimed:?}"));
+                        }
                     }
                     if !state.uses_objects() {
                         return Err(format!("'{name}' on a program with no classes"));
@@ -1226,6 +1255,20 @@ fn emit_inst<'ctx>(
             if state.is_property_name(name) {
                 let instruction = placeholder_instruction("LOAD_ATTR", 0);
                 emit_property_load(state, scratch, &instruction, name, receiver)?;
+                let result = pop_value(state, scratch)?;
+                values.insert(*dst, result);
+                return Ok(());
+            }
+            // A receiver the lattice could not settle, where some builtin in
+            // this program claims the name: `emit_object_load_attr` would
+            // assume an instance and index the object tables with, say, a
+            // string id. The emitter reached this same wall and answered it
+            // with a runtime tag test, so use that -- it pushes, like
+            // `emit_property_load` above. `can_emit` has already refused the
+            // receivers it has no arm for.
+            if ambiguous_builtin_member(state, name).is_some() {
+                let instruction = placeholder_instruction("LOAD_ATTR", 0);
+                emit_dynamic_load_attr(state, scratch, &instruction, name, receiver)?;
                 let result = pop_value(state, scratch)?;
                 values.insert(*dst, result);
                 return Ok(());

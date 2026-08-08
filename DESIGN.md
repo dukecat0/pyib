@@ -2352,8 +2352,43 @@ the runtime is within noise of the emitter's (288ms against 285ms). That
 equivalence is the point of the stage; the flag stays off only because coverage
 is partial, and widening it is now purely a lowerer problem.
 
-*Since then: 357 units lower and 73 of 88 programs are emitted entirely from the
-IR — exceptions, inlined comprehensions, generators and `with` included.*
+*Since then: **369 of 380 units lower and verify, 367 of those are emitted, and
+79 of 89 programs come entirely from the IR** — exceptions, inlined
+comprehensions, generators and `with` included.*
+
+That denominator used to be every code unit, which flattered nothing and hid
+the worklist: a **class body** is a recipe `collect_classes` reads at compile
+time and *neither* path emits, so counting one as "not lowered" is counting a
+unit with no code to generate. There were 51 of them against 11 real refusals,
+so the list to work down was 80% noise. `Lowered::Skipped` is now a separate
+outcome from `Refused` — the first says nothing is generated here, the second
+names a capability the IR does not have yet. What is left is short enough to
+print:
+
+| refusal | units |
+|---|---|
+| the callee is a value, which needs an indirect call | 5 |
+| a handler's depth counts stack slots the IR does not have (a comprehension inside a call) | 4 |
+| `.args`/`__cause__` read on a receiver that may be an Exception | 2 |
+| a block entered with 1 value on one path and 0 on another | 1 |
+| the lowerer's operand stack underflowed | 1 |
+
+The last two are shaped like lowerer bugs rather than missing features, and are
+the ones to look at first.
+
+**Attribute reads on an unsettled receiver** came off that list the way the
+other refusals have: by calling what the emitter calls. The lattice's
+whole-program join is weaker than the emitter's flow-sensitive tag — at module
+level `except E as e` also stores `None` to `e` in its cleanup, so the join is
+`Top` where the emitter knows `Exception` — and guessing instance-or-builtin
+would be a wrong answer rather than a slow one. But the emitter, standing in
+exactly that position, dispatches on the tag at *runtime*
+(`emit_dynamic_load_attr`), so routing to it cannot make the two paths disagree.
+The refusal now covers only receivers that helper has no arm for, which is
+everything but a Path. A *write* needs no arm at all: `emit_store_attr` assumes
+an instance whenever the tag is unknown, so refusing sent the unit back to code
+that does the identical thing — including the identical bug if a Path ever
+reaches it, which is one place to fix rather than two.
 
 That equivalence is now checked rather than remembered. `tests/run_compare.py`
 compiles every test **both ways in one invocation** and compares the two

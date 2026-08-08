@@ -159,7 +159,14 @@ fn name_of(instruction: &PyInstruction) -> Option<String> {
 ///
 /// The marker is `__qualname__`: CPython opens every class body by storing it,
 /// and nothing else does.
-fn is_class_body(unit: &CodeUnit) -> bool {
+/// A class body: the unit that assigns `__qualname__` and the methods.
+///
+/// `collect_classes` reads what matters at compile time and the compile loop
+/// then skips the unit, so nothing is generated for it on either path.
+/// `Program::lower` asks this *before* lowering, so a class body is recorded as
+/// skipped rather than counted among the refusals to work down. The guard below
+/// stays for anything reaching the lowerer directly.
+pub fn is_class_body(unit: &CodeUnit) -> bool {
     unit.instructions.iter().any(|instruction| {
         instruction.opname == "STORE_NAME"
             && instruction.argval.as_str() == Some("__qualname__")

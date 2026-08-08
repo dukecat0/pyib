@@ -92,6 +92,15 @@ pub enum Lowered {
         /// other.
         blockers: BTreeSet<String>,
     },
+    /// Neither path emits this unit, so there is nothing to lower.
+    ///
+    /// Kept apart from `Refused` because the two answer different questions. A
+    /// refusal names a capability the IR does not have yet and belongs on the
+    /// list to work down; this names a unit with no code to generate at all. On
+    /// the test corpus that distinction is 51 units of the 62 that "did not
+    /// lower" -- every class body -- which both understated coverage and buried
+    /// the eleven real entries underneath them.
+    Skipped { reason: &'static str },
 }
 
 struct Entry {
@@ -167,6 +176,20 @@ impl Program {
 
         let mut entries: Vec<Entry> = Vec::with_capacity(units.len());
         for unit in units {
+            // Asked before the lowerer rather than read out of its refusal, so
+            // that "not lowered" keeps meaning "the IR cannot do this yet". A
+            // class body is only a recipe the compile loop reads at compile
+            // time (`collect_classes`) and then never emits, on either path.
+            if lower::is_class_body(unit) {
+                entries.push(Entry {
+                    name: unit.name.clone(),
+                    module: unit.module.clone(),
+                    lowered: Lowered::Skipped {
+                        reason: "a class body, which neither path emits",
+                    },
+                });
+                continue;
+            }
             let blockers = lower::blockers(unit, &function_names, &class_names);
             let lowered = match lower::lower_unit(unit, &function_names, &class_names, symbols) {
                 Ok(func) => lower_one(func, blockers),
@@ -289,7 +312,7 @@ impl Program {
             .iter()
             .filter_map(|entry| match &entry.lowered {
                 Lowered::Ok { func, .. } => Some((entry.module.clone(), func.clone())),
-                Lowered::Refused { .. } => None,
+                Lowered::Refused { .. } | Lowered::Skipped { .. } => None,
             })
             .collect()
     }
@@ -341,7 +364,7 @@ impl Program {
     pub fn func(&self, unit: &str) -> Option<&Func> {
         match self.get(unit)? {
             Lowered::Ok { func, .. } => Some(func),
-            Lowered::Refused { .. } => None,
+            Lowered::Refused { .. } | Lowered::Skipped { .. } => None,
         }
     }
 
@@ -353,7 +376,7 @@ impl Program {
     pub fn tags(&self, unit: &str) -> Option<&TagInfo> {
         match self.get(unit)? {
             Lowered::Ok { tags, .. } => Some(tags),
-            Lowered::Refused { .. } => None,
+            Lowered::Refused { .. } | Lowered::Skipped { .. } => None,
         }
     }
 
@@ -370,7 +393,7 @@ impl Program {
     pub fn degen(&self, unit: &str) -> Option<&Degen> {
         match self.get(unit)? {
             Lowered::Ok { degen, .. } => degen.as_ref(),
-            Lowered::Refused { .. } => None,
+            Lowered::Refused { .. } | Lowered::Skipped { .. } => None,
         }
     }
 
@@ -382,10 +405,13 @@ impl Program {
     }
 
     /// Why each unit that is not in the IR is not in it.
+    ///
+    /// Skipped units are not among them: nothing is generated for one on either
+    /// path, so it is not work the IR path is missing.
     pub fn refusals(&self) -> impl Iterator<Item = (&str, &Refusal)> {
         self.entries.iter().filter_map(|entry| match &entry.lowered {
             Lowered::Refused { reason, .. } => Some((entry.name.as_str(), reason)),
-            Lowered::Ok { .. } => None,
+            Lowered::Ok { .. } | Lowered::Skipped { .. } => None,
         })
     }
 
@@ -393,6 +419,16 @@ impl Program {
         self.entries
             .iter()
             .filter(|entry| matches!(entry.lowered, Lowered::Ok { .. }))
+            .count()
+    }
+
+    /// Units either path would actually emit -- the denominator that means
+    /// something. Counting the skipped ones made coverage look like 369/431
+    /// when the units in question have no code to generate at all.
+    pub fn emittable_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| !matches!(entry.lowered, Lowered::Skipped { .. }))
             .count()
     }
 

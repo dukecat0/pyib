@@ -984,7 +984,10 @@ fn compile_units_inner(
                 eprintln!(
                     "ir: {}/{} units lowered and verified",
                     program.lowered_count(),
-                    units.len()
+                    // Units either path would emit. `units.len()` counted class
+                    // bodies, which neither emits, so the ratio understated
+                    // coverage by every class in the program.
+                    program.emittable_count()
                 );
                 crate::ir::print::report(&program)
             }),
