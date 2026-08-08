@@ -18,6 +18,7 @@ try to compile it as a test.
 """
 from __future__ import annotations
 
+import itertools
 import subprocess
 import sys
 from pathlib import Path
@@ -99,14 +100,30 @@ def main() -> int:
         [sys.executable, str(source)], capture_output=True, text=True, encoding="utf-8"
     )
     if native.stdout != expected.stdout:
+        got_lines = native.stdout.splitlines()
+        want_lines = expected.stdout.splitlines()
+        # zip_longest, not zip: output that simply stops early is a difference
+        # too, and truncating to the shorter side reported it as no mismatches
+        # at all -- which is precisely the shape a corrupted operand stack
+        # produces.
         mismatches = [
-            (got, want)
-            for got, want in zip(native.stdout.splitlines(), expected.stdout.splitlines())
+            (i, got, want)
+            for i, (got, want) in enumerate(
+                itertools.zip_longest(got_lines, want_lines)
+            )
             if got != want
         ]
-        print(f"{len(mismatches)} of {len(chars)} case mappings differ from CPython")
-        for got, want in mismatches[:10]:
-            print(f"  pyib {got!r} != cpython {want!r}")
+        print(
+            f"{len(mismatches)} of {len(chars)} case mappings differ from CPython"
+            f" (pyib printed {len(got_lines)} lines, CPython {len(want_lines)})"
+        )
+        # The *index* of the first one, not just how many: a run of consecutive
+        # mismatches starting at a round number is a bound being hit, and reads
+        # nothing like a wrong case table.
+        if mismatches:
+            print(f"first mismatch at line {mismatches[0][0]}")
+        for i, got, want in mismatches[:10]:
+            print(f"  line {i}: pyib {got!r} != cpython {want!r}")
         return 1
 
     print(f"all {len(chars)} case mappings match CPython")

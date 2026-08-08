@@ -105,13 +105,21 @@ def main() -> int:
 
     calls = [line[len("print(") : -1] for line in program.splitlines() if line.startswith("print(")]
     mismatches = []
-    for call, want, got in itertools.zip_longest(calls, expected, actual):
+    first_index = None
+    for i, (call, want, got) in enumerate(itertools.zip_longest(calls, expected, actual)):
         if want != got:
-            mismatches.append(f"  {call}\n    cpython: {want!r}\n    pyib:    {got!r}")
+            if first_index is None:
+                first_index = i
+            mismatches.append(
+                f"  case {i}: {call}\n    cpython: {want!r}\n    pyib:    {got!r}"
+            )
 
     total = len(calls)
     if mismatches:
-        print(f"{len(mismatches)} of {total} cases differ:\n")
+        # The index of the first differing case, not just the count: a run
+        # starting at a round number is a limit being hit, which looks nothing
+        # like a path rule being wrong.
+        print(f"{len(mismatches)} of {total} cases differ, first at case {first_index}:\n")
         print("\n".join(mismatches[:40]))
         if len(mismatches) > 40:
             print(f"  ... and {len(mismatches) - 40} more")

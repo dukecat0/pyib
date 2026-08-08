@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -15,7 +16,43 @@ class RunResult:
     stderr: str
 
 
-def run_command(args: list[str], cwd: Path) -> RunResult:
+@dataclass(frozen=True)
+class Backend:
+    """One way of compiling a program.
+
+    The compiler picks its path from the environment, so a suite run only ever
+    exercised whichever one the caller happened to set. Naming both here lets a
+    single invocation compile every test twice and say which path is wrong.
+    """
+
+    name: str
+    # Appended to the artifact name so the two builds do not overwrite each
+    # other -- comparing them means having both on disk at once.
+    suffix: str
+    env: dict[str, str]
+
+
+BACKENDS = (
+    Backend("emitter", "", {}),
+    Backend("ir", ".ir", {"PYIB_USE_IR": "1"}),
+)
+
+
+def backend_env(backend: Backend) -> dict[str, str]:
+    """The environment for one backend, with the other's settings removed.
+
+    `PYIB_USE_IR=1 python3 tests/run_compare.py` is how the IR path used to be
+    run, and inheriting that would compile the "emitter" build through the IR
+    too -- two identical runs reported as agreement.
+    """
+    env = {k: v for k, v in os.environ.items() if k != "PYIB_USE_IR"}
+    env.update(backend.env)
+    return env
+
+
+def run_command(
+    args: list[str], cwd: Path, env: dict[str, str] | None = None
+) -> RunResult:
     proc = subprocess.run(
         args,
         cwd=str(cwd),
@@ -23,8 +60,17 @@ def run_command(args: list[str], cwd: Path) -> RunResult:
         text=True,
         encoding="utf-8",
         errors="replace",
+        env=env,
     )
     return RunResult(proc.returncode, proc.stdout, proc.stderr)
+
+
+def describe(label: str, result: RunResult) -> list[str]:
+    lines = [f"--- {label}: exit {result.returncode} ---"]
+    for stream, text in (("stdout", result.stdout), ("stderr", result.stderr)):
+        text = text.rstrip()
+        lines.append(f"{stream}: (empty)" if not text else f"{stream}:\n{text}")
+    return lines
 
 
 def pick_python() -> str:
@@ -93,54 +139,59 @@ def main() -> int:
         # multi-module test has to run from there.
         expected = run_command([python_exe, str(test)], test.parent)
 
-        compiled_bin = artifacts_dir / (
-            test.stem if test.parent == tests_dir else test.parent.name
-        )
-        compile_result = run_command([str(pyib_bin), str(test), str(compiled_bin)], project_root)
+        stem = test.stem if test.parent == tests_dir else test.parent.name
+        outputs: dict[str, RunResult] = {}
 
-        if compile_result.returncode != 0:
-            failures.append(
-                "\n".join(
-                    [
-                        f"[FAIL] {label}: compiler failed",
-                        f"compiler exit: {compile_result.returncode}",
-                        "compiler stdout:",
-                        compile_result.stdout.rstrip(),
-                        "compiler stderr:",
-                        compile_result.stderr.rstrip(),
-                    ]
-                )
+        for backend in BACKENDS:
+            compiled_bin = artifacts_dir / (stem + backend.suffix)
+            compile_result = run_command(
+                [str(pyib_bin), str(test), str(compiled_bin)],
+                project_root,
+                env=backend_env(backend),
             )
+
+            if compile_result.returncode != 0:
+                failures.append(
+                    "\n".join(
+                        [
+                            f"[FAIL] {label} [{backend.name}]: compiler failed",
+                            f"compiler exit: {compile_result.returncode}",
+                            "compiler stdout:",
+                            compile_result.stdout.rstrip(),
+                            "compiler stderr:",
+                            compile_result.stderr.rstrip(),
+                        ]
+                    )
+                )
+                continue
+
+            outputs[backend.name] = run_command([str(compiled_bin)], project_root)
+
+        divergent = [name for name, run in outputs.items() if run != expected]
+        # The two backends are meant to be the same compiler reached two ways,
+        # so disagreeing with *each other* is a stronger statement than either
+        # comparison against CPython: it says the IR path changed a program's
+        # meaning, whichever of the two CPython agrees with.
+        built = [outputs[b.name] for b in BACKENDS if b.name in outputs]
+        backends_disagree = len(built) == len(BACKENDS) and built[0] != built[1]
+
+        if backends_disagree:
+            headline = f"[FAIL] {label}: the backends disagree with each other"
+        elif divergent:
+            headline = f"[FAIL] {label}: output mismatch ({', '.join(divergent)})"
+        else:
+            if len(outputs) == len(BACKENDS):
+                print("PASS (" + ", ".join(b.name for b in BACKENDS) + ")")
             continue
 
-        actual = run_command([str(compiled_bin)], project_root)
-
-        differs = (
-            expected.returncode != actual.returncode
-            or expected.stdout != actual.stdout
-            or expected.stderr != actual.stderr
-        )
-
-        if differs:
-            failures.append(
-                "\n".join(
-                    [
-                        f"[FAIL] {label}: output mismatch",
-                        f"python exit:   {expected.returncode}",
-                        f"compiled exit: {actual.returncode}",
-                        "--- python stdout ---",
-                        expected.stdout.rstrip(),
-                        "--- compiled stdout ---",
-                        actual.stdout.rstrip(),
-                        "--- python stderr ---",
-                        expected.stderr.rstrip(),
-                        "--- compiled stderr ---",
-                        actual.stderr.rstrip(),
-                    ]
-                )
-            )
-        else:
-            print("PASS")
+        report = [headline, *describe("cpython", expected)]
+        for backend in BACKENDS:
+            run = outputs.get(backend.name)
+            if run is None:
+                continue
+            verdict = "differs" if run != expected else "matches cpython"
+            report += describe(f"{backend.name} ({verdict})", run)
+        failures.append("\n".join(report))
 
     if failures:
         print("\nMismatches found:")
@@ -150,15 +201,20 @@ def main() -> int:
     print("\nAll tests matched CPython output.")
 
     # Differential harnesses generate their own corpus, so they report
-    # themselves rather than producing a fixed expected output.
+    # themselves rather than producing a fixed expected output. Each compiles
+    # its own programs by invoking pyib, so the backend is chosen the same way:
+    # by the environment they inherit.
     status = 0
     for harness in sorted(tests_dir.glob("fuzz_*.py")):
-        print(f"\n==> {harness.name}")
-        result = run_command([python_exe, str(harness)], project_root)
-        print(result.stdout.rstrip())
-        if result.returncode != 0:
-            print(result.stderr.rstrip(), file=sys.stderr)
-            status = 1
+        for backend in BACKENDS:
+            print(f"\n==> {harness.name} [{backend.name}]")
+            result = run_command(
+                [python_exe, str(harness)], project_root, env=backend_env(backend)
+            )
+            print(result.stdout.rstrip())
+            if result.returncode != 0:
+                print(result.stderr.rstrip(), file=sys.stderr)
+                status = 1
     return status
 
 

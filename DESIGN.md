@@ -2282,6 +2282,18 @@ is partial, and widening it is now purely a lowerer problem.
 *Since then: 357 units lower and 73 of 88 programs are emitted entirely from the
 IR — exceptions, inlined comprehensions, generators and `with` included.*
 
+That equivalence is now checked rather than remembered. `tests/run_compare.py`
+compiles every test **both ways in one invocation** and compares the two
+backends against each other as well as against CPython, the four fuzzers
+included. Backend-against-backend is the stronger of the two statements: it says
+the IR path changed a program's meaning, whichever side CPython agrees with, and
+it is exactly the invariant this stage maintains. Reading the flag from the
+environment meant a suite run only ever exercised whichever path the caller
+happened to set, so anything that broke under the flag alone was invisible to
+whoever ran it once — the emitter build now has `PYIB_USE_IR` stripped from its
+environment rather than inherited, or `PYIB_USE_IR=1 python3 tests/run_compare.py`
+would run the IR path twice and report the agreement as proof.
+
 **`UNPACK_EX` needed no instruction, which is the second time that answer has
 come up.** `head, *middle, tail = xs` looks like it wants one — the emitter
 builds the starred list with a loop of its own — but the star is a *slice* and

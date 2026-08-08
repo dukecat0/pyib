@@ -149,11 +149,17 @@ def main() -> int:
         print(f"pyib printed {len(got_lines)} lines, CPython {len(want_lines)}")
         return 1
 
-    mismatches = [(g, w) for g, w in zip(got_lines, want_lines) if g != w]
+    mismatches = [
+        (i, g, w) for i, (g, w) in enumerate(zip(got_lines, want_lines)) if g != w
+    ]
     if mismatches:
         print(f"{len(mismatches)} of {len(want_lines)} numbers differ from CPython")
-        for got, want in mismatches[:10]:
-            print(f"  pyib {got!r} != cpython {want!r}")
+        # Where the first one is, not only how many: consecutive mismatches
+        # starting at a round index mean a bound was reached rather than a
+        # value being rendered wrong.
+        print(f"first mismatch at line {mismatches[0][0]}")
+        for i, got, want in mismatches[:10]:
+            print(f"  line {i}: pyib {got!r} != cpython {want!r}")
         return 1
 
     print(f"all {len(want_lines)} numbers match CPython")

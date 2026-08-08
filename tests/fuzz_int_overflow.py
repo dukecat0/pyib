@@ -17,6 +17,7 @@ exit status and stderr against CPython. Run directly.
 """
 from __future__ import annotations
 
+import itertools
 import subprocess
 import sys
 from pathlib import Path
@@ -198,8 +199,23 @@ def main() -> int:
                 f"    stderr: {actual.stderr.strip()!r}"
             )
         elif actual.stdout != expected.stdout:
+            # Which line first, not just that the outputs differ: a program
+            # here prints several values and only one of them is the one that
+            # left the range.
+            got_lines = actual.stdout.splitlines()
+            want_lines = expected.stdout.splitlines()
+            first = next(
+                (
+                    i
+                    for i, (g, w) in enumerate(
+                        itertools.zip_longest(got_lines, want_lines)
+                    )
+                    if g != w
+                ),
+                None,
+            )
             failures.append(
-                f"  {name}: disagrees with CPython\n"
+                f"  {name}: disagrees with CPython, first at line {first}\n"
                 f"    cpython: {expected.stdout.strip()!r}\n"
                 f"    pyib:    {actual.stdout.strip()!r}"
             )
