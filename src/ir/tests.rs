@@ -2901,18 +2901,22 @@ fn loop_allocating_into_a_local(read_after: bool) -> Func {
         else_args: Vec::new(),
     };
 
-    let result = func.new_value();
     if read_after {
+        let seen = func.new_value();
         func.block_mut(exit).insts.push(Inst::LoadLocal {
-            dst: result,
+            dst: seen,
             local: slot,
         });
-    } else {
-        func.block_mut(exit).insts.push(Inst::Const {
-            dst: result,
-            value: Const::Int(0),
-        });
     }
+    // Returns a constant either way, so the *frame* answer is the same in both
+    // and the loop answer is the only thing the two fixtures differ in. An
+    // earlier version returned the loaded local, which made the value escape
+    // the frame as well and tested two things at once.
+    let result = func.new_value();
+    func.block_mut(exit).insts.push(Inst::Const {
+        dst: result,
+        value: Const::Int(0),
+    });
     func.block_mut(exit).term = Terminator::Return(result);
     func
 }
@@ -2945,4 +2949,167 @@ fn an_allocation_the_loop_drops_each_iteration_does_not() {
     assert!(sites[0].in_loop);
     assert_eq!(sites[0].escapes_loop, None);
     assert!(!sites[0].grows());
+}
+
+#[test]
+fn a_list_returned_through_a_local_escapes() {
+    // The shape the analysis missed until a program was run through it, and the
+    // most common one there is: the allocation and the `return` are joined only
+    // by a local slot, and a store and a load are separate SSA values.
+    let func = builds_a_list(vec![
+        instruction("STORE_FAST").val(json!("xs")),
+        instruction("LOAD_FAST").val(json!("xs")),
+        instruction("RETURN_VALUE"),
+    ]);
+    let sites = sites(&func);
+    assert_eq!(sites.len(), 1, "one allocation: {sites:?}");
+    assert_eq!(
+        sites[0].escapes_frame,
+        Some(super::escape::Reason::ThroughLocal("xs".to_owned()))
+    );
+}
+
+#[test]
+fn storing_into_a_parameter_escapes_because_the_caller_owns_it() {
+    // `self.items = []` in an `__init__`, which is in essentially every class.
+    // The list is never returned, stored globally or passed anywhere -- it is
+    // put inside an object this frame did not allocate, and freeing it at
+    // return would leave the caller holding a dangling id.
+    let mut func = Func::new("f");
+    func.param_count = 1;
+    let owner = func.local("o");
+    let entry = func.new_block(0);
+    let built = func.new_value();
+    let loaded = func.new_value();
+    let result = func.new_value();
+
+    func.block_mut(entry).insts.push(Inst::BuildSeq {
+        dst: built,
+        items: Vec::new(),
+        tuple: false,
+    });
+    func.block_mut(entry).insts.push(Inst::LoadLocal {
+        dst: loaded,
+        local: owner,
+    });
+    func.block_mut(entry).insts.push(Inst::SetAttr {
+        obj: loaded,
+        name: "items".to_owned(),
+        val: built,
+    });
+    func.block_mut(entry).insts.push(Inst::Const {
+        dst: result,
+        value: Const::Int(0),
+    });
+    func.block_mut(entry).term = Terminator::Return(result);
+
+    let sites = sites(&func);
+    assert_eq!(sites.len(), 1);
+    assert_eq!(
+        sites[0].escapes_frame,
+        Some(super::escape::Reason::StoredInto(loaded)),
+        "the parameter it was stored into is the caller's"
+    );
+}
+
+#[test]
+fn a_local_that_is_only_written_still_dies_with_the_frame() {
+    // The other side of joining stores and loads: a local nothing reads back
+    // must not drag its value into the escaping set, or the analysis would
+    // refuse to reclaim anything ever assigned to a variable -- which is
+    // everything worth reclaiming.
+    let func = builds_a_list(vec![
+        instruction("STORE_FAST").val(json!("xs")),
+        instruction("LOAD_CONST").val(json!(0)),
+        instruction("RETURN_VALUE"),
+    ]);
+    let sites = sites(&func);
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].escapes_frame, None);
+}
+
+#[test]
+fn a_value_a_later_iteration_reads_does_not_die_with_its_iteration() {
+    // `tests/branch_tag_merge.py`'s `across_a_loop`, reduced: the loop reads a
+    // local at the top and writes it further down, so the value one iteration
+    // stores is what the *next* one reads. Both the store and the load are
+    // inside the body, so no check on the body's boundary sees it cross the back
+    // edge -- freeing at the top of the next iteration printed `[4, 0, 4]`
+    // where CPython prints `[4, 3, 4]`, the 0 being a list freed while a local
+    // still named it.
+    let mut func = Func::new("f");
+    let slot = func.local("v");
+    let entry = func.new_block(0);
+    let body = func.new_block(2);
+    let exit = func.new_block(4);
+
+    func.block_mut(entry).term = Terminator::Jump {
+        target: body,
+        args: Vec::new(),
+    };
+
+    // The read of the previous iteration's value, before this one stores.
+    let seen = func.new_value();
+    func.block_mut(body).insts.push(Inst::LoadLocal {
+        dst: seen,
+        local: slot,
+    });
+    let built = func.new_value();
+    func.block_mut(body).insts.push(Inst::BuildSeq {
+        dst: built,
+        items: Vec::new(),
+        tuple: false,
+    });
+    func.block_mut(body).insts.push(Inst::StoreLocal {
+        local: slot,
+        val: built,
+    });
+    let cond = func.new_value();
+    func.block_mut(body).insts.push(Inst::Const {
+        dst: cond,
+        value: Const::Bool(true),
+    });
+    func.block_mut(body).term = Terminator::Branch {
+        cond,
+        then_block: body,
+        then_args: Vec::new(),
+        else_block: exit,
+        else_args: Vec::new(),
+    };
+
+    let result = func.new_value();
+    func.block_mut(exit).insts.push(Inst::Const {
+        dst: result,
+        value: Const::Int(0),
+    });
+    func.block_mut(exit).term = Terminator::Return(result);
+
+    let sites = sites(&func);
+    assert_eq!(sites.len(), 1);
+    assert!(sites[0].in_loop);
+    assert_eq!(
+        sites[0].escapes_loop,
+        Some(super::escape::Reason::UsedAfterTheLoop),
+        "the local is live at the header, so the previous value can still be read"
+    );
+}
+
+#[test]
+fn a_method_name_does_not_shadow_a_module_variable() {
+    // `function_names` is what a name load consults to decide whether a name is
+    // something callable, and it used to collect the bare name of *every* unit
+    // -- methods included. A module-level `total` beside a `Wide.total` method
+    // then resolved to a pending callee, pushed nothing, and the next
+    // instruction popped whatever was underneath: in
+    // `tests/class_attr_slots.py`, the loop's iterator.
+    let method = function("Wide.total", vec![instruction("RETURN_CONST").val(json!(1))]);
+    let plain = function("helper", vec![instruction("RETURN_CONST").val(json!(1))]);
+
+    let names = super::lower::function_names(&[method, plain]);
+    assert!(names.contains("helper"), "a module-level def is callable by name");
+    assert!(
+        !names.contains("total"),
+        "a method is only ever reached through a receiver, so its bare name is \
+         not a callable global"
+    );
 }

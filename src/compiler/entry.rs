@@ -920,6 +920,42 @@ fn compile_units_inner(
         }
     }
 
+    // Allocations that outlive the loop that made them, named at compile time.
+    //
+    // MEMORY.md's promise is *peak live data + garbage in the current region
+    // chain*, and this is the residual: an allocation a loop cannot reclaim
+    // grows with the iteration count, which is the program's own retention
+    // rather than a compiler failure. A compiler that says where its output
+    // will grow is worth having on its own, and it falls out of a pass the
+    // reclamation needs anyway.
+    //
+    // Only when the IR was built, since that is what carries the analysis;
+    // it becomes unconditional when the IR path is the default. Compiler
+    // stderr is not part of what `run_compare.py` diffs -- that compares the
+    // *program's* -- so this is free to be chatty.
+    if let Some(program) = &ir_program {
+        for (name, lowered) in program.units() {
+            let crate::ir::program::Lowered::Ok { func, tags, .. } = lowered else {
+                continue;
+            };
+            for site in crate::ir::escape::analyse(func, tags) {
+                if !site.grows() {
+                    continue;
+                }
+                let offset = func
+                    .block_offsets
+                    .get(site.block.0 as usize)
+                    .copied()
+                    .unwrap_or(0);
+                eprintln!(
+                    "note: {} allocated in {name} (offset {offset}) escapes the enclosing loop\n      \
+                     memory will grow with the iteration count",
+                    site.what
+                );
+            }
+        }
+    }
+
     if !stubbed.is_empty() {
         // Worth saying out loud: the binary is only correct for as long as
         // nothing calls one of these.

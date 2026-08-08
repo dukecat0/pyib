@@ -897,6 +897,18 @@ pub(crate) fn emit_func_from_ir<'ctx>(
         }
     }
 
+    // This frame's region, opened in the entry block so its mark dominates
+    // every `Return` and needs no alloca to reach one.
+    //
+    // Two kinds of unit deliberately get none. A **module body**'s frame is the
+    // program, so exiting it frees nothing that was not about to die anyway,
+    // and its bindings are globals the analysis already reports as escaping. A
+    // **generator**'s frame outlives each step by construction: a value the
+    // analysis calls frame-local is still reachable from a local after the next
+    // resume, so freeing at the step's return would be a use-after-free. Both
+    // are exclusions of the region, not of the analysis -- see MEMORY.md.
+    let region = frame_region(state, func, tags)?;
+
     // Before the branch below, not after: `helper_unit_state` builds its
     // allocas at the builder's current position, and appending them once the
     // entry block already had its terminator left the block malformed --
@@ -1053,12 +1065,18 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 ),
             );
         }
+        // Before the block's own instructions, so the free covers everything
+        // the previous iteration allocated and the mark covers everything this
+        // one is about to.
+        region.begin_iteration(state, ir::BlockId(index as u32))?;
+
         for inst in &block.insts {
             emit_inst(
                 state,
                 &mut scratch,
                 func,
                 inst,
+                &region,
                 &slots,
                 &mut values,
                 &mut iters,
@@ -1081,6 +1099,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             &func.name,
             generator.as_ref().map(|(_, frame)| frame.state_ptr),
             degen,
+            &region,
         )?;
 
         // The pad, once the block that raises into it is complete: it hands the
@@ -1175,11 +1194,189 @@ fn lookup<'ctx>(
         .ok_or_else(|| format!("{func_name}: {id} is not defined in this block"))
 }
 
+/// Open a region for this frame, and work out which allocations it owns.
+///
+/// The set comes from `escape::analyse`: an allocation with no way out of the
+/// frame is one the region may free at `Return`. Everything else -- returned,
+/// stored into a global or into something the caller owns, passed to a call,
+/// captured by a generator -- is simply not tracked, so the runtime never sees
+/// it. The conservative direction is *not tracking*, which leaks exactly as
+/// today.
+fn frame_region<'ctx>(
+    state: &CompilerState<'ctx>,
+    func: &ir::Func,
+    tags: &ir::tags::TagInfo,
+) -> Result<FrameRegion<'ctx>, String> {
+    if func.is_generator || func.is_module_body {
+        return Ok(FrameRegion {
+            mark: None,
+            temporaries: Default::default(),
+            loop_marks: HashMap::new(),
+        });
+    }
+    let sites = ir::escape::analyse(func, tags);
+    // One log serves both region kinds, which is what keeps the runtime from
+    // needing to know they exist -- but only if everything appended during an
+    // iteration is safe for that iteration's exit to free. So an allocation
+    // that outlives its loop and not its frame is *not tracked at all*: it
+    // leaks exactly as it does today rather than being freed early. Two sites
+    // in the whole test corpus and none in platformdirs, against the
+    // alternative of a second log threaded through every entry point.
+    let temporaries: std::collections::BTreeSet<ir::ValueId> = sites
+        .iter()
+        .filter(|site| match site.in_loop {
+            true => site.escapes_loop.is_none(),
+            false => site.escapes_frame.is_none(),
+        })
+        .map(|site| site.value)
+        .collect();
+    if temporaries.is_empty() {
+        // Nothing to free, so nothing to open. Keeps a call out of every
+        // function that merely does arithmetic.
+        return Ok(FrameRegion {
+            mark: None,
+            temporaries,
+            loop_marks: HashMap::new(),
+        });
+    }
+    // A slot per loop that actually has something to reclaim; a loop whose
+    // allocations all escape it gets no per-iteration calls.
+    let mut loop_marks = HashMap::new();
+    let reclaiming_loops: std::collections::BTreeSet<ir::BlockId> = sites
+        .iter()
+        .filter(|site| site.in_loop && site.escapes_loop.is_none())
+        .filter_map(|site| ir::escape::enclosing_loop_header(func, site.block))
+        .collect();
+    for header in reclaiming_loops {
+        let slot = state
+            .builder
+            .build_alloca(state.i32_type, "loop_mark_slot")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(slot, state.i32_type.const_all_ones())
+            .map_err(builder_error)?;
+        loop_marks.insert(header, slot);
+    }
+    let mark = state
+        .builder
+        .build_call(state.rt.get("pyib_region_enter"), &[], "region_mark")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_region_enter returned void".to_owned())?
+        .into_int_value();
+    Ok(FrameRegion {
+        mark: Some(mark),
+        temporaries,
+        loop_marks,
+    })
+}
+
+/// This frame's region: where it started, and which allocations belong to it.
+///
+/// MEMORY.md Layer 0. `mark` is the value `pyib_region_enter` returned in the
+/// entry block, which dominates every `Return`, so no alloca is needed to carry
+/// it. `None` means this unit has no region at all -- see `frame_region` for
+/// the two kinds that do not.
+///
+/// `temporaries` are the allocations the escape analysis proved nothing outside
+/// the frame can reach. Only those are tracked, so the runtime frees exactly
+/// what it was handed and decides nothing.
+struct FrameRegion<'ctx> {
+    mark: Option<inkwell::values::IntValue<'ctx>>,
+    temporaries: std::collections::BTreeSet<ir::ValueId>,
+    /// A slot per loop header holding that loop's mark, so an iteration can
+    /// free what the previous one left. An alloca rather than an SSA value
+    /// because the header is reached both from outside the loop and from its
+    /// own back edge, and only the second of those has a previous iteration to
+    /// free -- the slot starts at the sentinel `-1`, which `pyib_region_exit`
+    /// ignores, so the first arrival needs no branch to skip the free.
+    loop_marks: HashMap<ir::BlockId, PointerValue<'ctx>>,
+}
+
+impl<'ctx> FrameRegion<'ctx> {
+    /// Hand a freshly allocated value to the region, if this site is one of
+    /// its temporaries.
+    fn track(
+        &self,
+        state: &CompilerState<'ctx>,
+        dst: ir::ValueId,
+        value: RuntimeValue<'ctx>,
+    ) -> Result<(), String> {
+        if self.mark.is_none() || !self.temporaries.contains(&dst) {
+            return Ok(());
+        }
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_region_track"),
+                &[value.payload().into(), value.tag().into()],
+                "",
+            )
+            .map_err(builder_error)?;
+        Ok(())
+    }
+
+    /// Start an iteration: free what the previous one allocated, then mark
+    /// where this one begins.
+    ///
+    /// Emitted at the top of a loop header, which is the one place that runs
+    /// exactly once per iteration *and* dominates the whole body. Freeing on
+    /// the way in rather than on the way out is what avoids splitting every
+    /// edge that leaves the loop -- a `break` and the exhausted edge would each
+    /// need their own exit otherwise. The cost is that the last iteration's
+    /// temporaries outlive the loop; they are freed with the frame instead.
+    fn begin_iteration(
+        &self,
+        state: &CompilerState<'ctx>,
+        header: ir::BlockId,
+    ) -> Result<(), String> {
+        let Some(slot) = self.loop_marks.get(&header) else {
+            return Ok(());
+        };
+        let previous = state
+            .builder
+            .build_load(state.i32_type, *slot, "loop_mark")
+            .map_err(builder_error)?
+            .into_int_value();
+        state
+            .builder
+            .build_call(state.rt.get("pyib_region_exit"), &[previous.into()], "")
+            .map_err(builder_error)?;
+        let mark = state
+            .builder
+            .build_call(state.rt.get("pyib_region_enter"), &[], "loop_region")
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_region_enter returned void".to_owned())?
+            .into_int_value();
+        state.builder.build_store(*slot, mark).map_err(builder_error)?;
+        Ok(())
+    }
+
+    /// Free everything the frame allocated and did not let out. Emitted before
+    /// a `Return`; a frame left by an exception simply does not reach one, and
+    /// leaks its region rather than unbalancing anyone else's.
+    fn exit(&self, state: &CompilerState<'ctx>) -> Result<(), String> {
+        let Some(mark) = self.mark else {
+            return Ok(());
+        };
+        state
+            .builder
+            .build_call(state.rt.get("pyib_region_exit"), &[mark.into()], "")
+            .map_err(builder_error)?;
+        Ok(())
+    }
+}
+
 fn emit_inst<'ctx>(
     state: &mut CompilerState<'ctx>,
     scratch: &mut UnitState<'ctx>,
     func: &ir::Func,
     inst: &ir::Inst,
+    region: &FrameRegion<'ctx>,
     slots: &[Slot<'ctx>],
     values: &mut HashMap<ir::ValueId, RuntimeValue<'ctx>>,
     iters: &mut HashMap<ir::ValueId, IteratorSlots<'ctx>>,
@@ -1352,6 +1549,9 @@ fn emit_inst<'ctx>(
             let instruction = placeholder_instruction("BINARY_OP", *offset);
             emit_binary_op_checked(state, scratch, &instruction, op.symbol().to_owned())?;
             let result = pop_value(state, scratch)?;
+            // Only a string result is an allocation; `escape::analyse` decides
+            // that from the tag, and a numeric `+` is simply not in the set.
+            region.track(state, *dst, result)?;
             values.insert(*dst, result);
         }
         ir::Inst::Cmp { dst, op, lhs, rhs } => {
@@ -1441,6 +1641,7 @@ fn emit_inst<'ctx>(
             instruction.arg = Some(items.len() as i64);
             emit_build_const_key_map(state, scratch, &instruction)?;
             let result = pop_value(state, scratch)?;
+            region.track(state, *dst, result)?;
             values.insert(*dst, result);
         }
         ir::Inst::BuildSeq { dst, items, tuple } => {
@@ -1453,6 +1654,7 @@ fn emit_inst<'ctx>(
             let tag = if *tuple { TAG_TUPLE } else { TAG_LIST };
             emit_build_sequence(state, scratch, &instruction, tag)?;
             let result = pop_value(state, scratch)?;
+            region.track(state, *dst, result)?;
             values.insert(*dst, result);
         }
         ir::Inst::BuildMap { dst, pairs } => {
@@ -1466,6 +1668,7 @@ fn emit_inst<'ctx>(
             instruction.arg = Some(pairs.len() as i64);
             emit_build_map(state, scratch, &instruction)?;
             let result = pop_value(state, scratch)?;
+            region.track(state, *dst, result)?;
             values.insert(*dst, result);
         }
         ir::Inst::ListExtend { list, source } => {
@@ -1964,6 +2167,7 @@ fn emit_inst<'ctx>(
         ir::Inst::FormatValue { dst, val } => {
             let value = lookup(values, *val, &func.name)?;
             let rendered = emit_to_string(state, tagged_by(value, tags, *val))?;
+            region.track(state, *dst, rendered)?;
             values.insert(*dst, rendered);
         }
         ir::Inst::BuildString { dst, parts } => {
@@ -1972,6 +2176,7 @@ fn emit_inst<'ctx>(
                 .map(|part| lookup(values, *part, &func.name).map(|v| tagged_by(v, tags, *part)))
                 .collect::<Result<Vec<_>, _>>()?;
             let joined = emit_string_parts(state, bound)?;
+            region.track(state, *dst, joined)?;
             values.insert(*dst, joined);
         }
         // The landing pad's body, minus the two things SSA removes: there is no
@@ -2161,6 +2366,7 @@ fn emit_terminator<'ctx>(
     func_name: &str,
     gen_state_ptr: Option<PointerValue<'ctx>>,
     degen: Option<&ir::degen::Degen>,
+    region: &FrameRegion<'ctx>,
 ) -> Result<(), String> {
     match term {
         ir::Terminator::Jump { target, args } => {
@@ -2198,6 +2404,10 @@ fn emit_terminator<'ctx>(
         }
         ir::Terminator::Return(value) => {
             let runtime = lookup(values, *value, func_name)?;
+            // Before the return itself, and after the value is in hand: what is
+            // being returned escapes by definition, so it is not tracked, and
+            // freeing the frame's temporaries cannot touch it.
+            region.exit(state)?;
             // A generator returning means it is *exhausted*, not that it
             // produced a value, and the flag is what the driving loop reads to
             // stop -- `emit_unit_return`'s generator path, which this cannot

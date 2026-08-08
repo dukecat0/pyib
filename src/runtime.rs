@@ -32,6 +32,7 @@ const BITCODE: &[&[u8]] = &[
     include_bytes!(concat!(env!("OUT_DIR"), "/equal.bc")),
     include_bytes!(concat!(env!("OUT_DIR"), "/trap.bc")),
     include_bytes!(concat!(env!("OUT_DIR"), "/containers.bc")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/regions.bc")),
 ];
 
 #[cfg(not(pyib_bitcode))]

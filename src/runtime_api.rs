@@ -131,6 +131,13 @@ runtime_api! {
     fn pyib_trap_stack_overflow(unit: Ptr, slot: I32, capacity: I32) -> Void;
     fn pyib_trap_stack_underflow(unit: Ptr, slot: I32, capacity: I32) -> Void;
 
+    // Frame regions. Only allocation sites the escape analysis proved local are
+    // tracked, so the runtime frees exactly what it is handed and decides
+    // nothing -- see MEMORY.md.
+    fn pyib_region_enter() -> I32;
+    fn pyib_region_track(id: F64, tag: I32) -> Void;
+    fn pyib_region_exit(mark: I32) -> Void;
+
     // Printing and equality. Both recurse into container elements at runtime,
     // because an element's tag is not known while emitting.
     fn pyib_print_value(value: F64, tag: I32, repr: I32) -> Void;

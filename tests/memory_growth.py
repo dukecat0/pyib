@@ -75,7 +75,74 @@ FUNCTION_SCOPED = (
     "\n"
     "print(work({count}))\n"
 )
-SHAPES_WHOLE_PROGRAM: dict[str, tuple[str, float]] = {"list_in_fn": (FUNCTION_SCOPED, 190.0)}
+# A loop calling a helper that allocates. The shape *frame* regions reclaim:
+# `xs` dies when `build` returns, so the region frees it once per call rather
+# than once per program -- where `list_in_fn` above allocates inside a loop that
+# never returns until the work is done, and so needs loop regions instead.
+#
+# It is also the ordinary shape of real code: platformdirs is 85% function-scoped
+# allocations, and this is what they look like.
+CALL_SCOPED = (
+    "def build(i):\n"
+    "    xs = [i, i + 1, i + 2]\n"
+    "    return len(xs)\n"
+    "\n"
+    "total = 0\n"
+    "for i in range({count}):\n"
+    "    total = total + build(i)\n"
+    "print(total)\n"
+)
+# The same, allocating strings: an f-string per iteration inside a function.
+# Every `str()`, f-string and concatenation goes through the string table, so
+# this is the shape most real code allocates in.
+STRING_SCOPED = (
+    "def label(i):\n"
+    "    s = f\"item {i}\"\n"
+    "    return len(s)\n"
+    "\n"
+    "total = 0\n"
+    "for i in range({count}):\n"
+    "    total = total + label(i)\n"
+    "print(total)\n"
+)
+SHAPES_WHOLE_PROGRAM: dict[str, tuple[str, float]] = {
+    "list_in_fn": (FUNCTION_SCOPED, 190.0),
+    "list_in_call": (CALL_SCOPED, 190.0),
+    "string_in_call": (STRING_SCOPED, 200.0),
+    "dict_in_call": (
+        "def tally(i):\n"
+        "    d = {\"a\": i, \"b\": i + 1}\n"
+        "    return len(d)\n"
+        "\n"
+        "total = 0\n"
+        "for i in range({count}):\n"
+        "    total = total + tally(i)\n"
+        "print(total)\n",
+        700.0,
+    ),
+}
+
+# Ceilings that apply only with the IR path on, where regions run.
+#
+# Both shapes measure 152 B/iter without regions and 0.0 with them -- the frame
+# region frees `list_in_call`'s list when the helper returns, and the loop region
+# frees `list_in_fn`'s at the top of the next iteration. Asserting it separately
+# is what stops the win being lost silently: the shared ceiling above has to
+# accommodate the emitter, which still leaks the lot.
+CEILINGS_WITH_REGIONS: dict[str, float] = {
+    "list_in_call": 40.0,
+    "list_in_fn": 40.0,
+    # 129.9 without regions, 6.6 with. Not zero because the string table's three
+    # columns still grow -- 16 bytes per id, since this cut frees buffers and
+    # does not reuse ids. The lists reach 0.0 instead because pairing the malloc
+    # with a free lets LLVM delete the allocation outright, which it cannot do
+    # for a buffer built by rendering a number into it.
+    "string_in_call": 20.0,
+    # 596 without regions, 212 with: the six per-dict buffers are freed and the
+    # nine table columns are not, since ids are not reused. The largest residue
+    # of any shape, and the clearest argument for stage 4.
+    "dict_in_call": 250.0,
+}
 
 # Below this the slope is noise rather than a leak, and the shape of the line
 # says nothing worth checking.
@@ -150,12 +217,19 @@ def main() -> int:
     def source_for(shape: str, count: int) -> str:
         if shape in SHAPES:
             return program(SHAPES[shape][0], count)
-        return SHAPES_WHOLE_PROGRAM[shape][0].format(count=count)
+        # A plain substitution, not `str.format`: these templates are Python
+        # source full of braces -- an f-string, a dict literal -- and every one
+        # of them would have to be doubled to survive a format call.
+        return SHAPES_WHOLE_PROGRAM[shape][0].replace("{count}", str(count))
 
     ceilings = {
         name: ceiling
         for name, (_, ceiling) in (*SHAPES.items(), *SHAPES_WHOLE_PROGRAM.items())
     }
+    # `run_compare.py` runs this once per backend by setting the same variable
+    # the compiler reads, so the harness can tell which one it is measuring.
+    if os.environ.get("PYIB_USE_IR"):
+        ceilings.update(CEILINGS_WITH_REGIONS)
 
     for name, ceiling in ceilings.items():
         points: list[tuple[int, int]] = []

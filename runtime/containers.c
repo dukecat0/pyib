@@ -396,6 +396,26 @@ void pyib_list_extend(double list, double source) {
     }
 }
 
+/* Release one list's buffers, leaving an empty row behind.
+ *
+ * Here rather than in `regions.c` because the columns are this file's business:
+ * the reclamation knows *when* a value dies, and each table knows what it owns.
+ * The row is zeroed rather than left dangling so that a mistake in the escape
+ * analysis reads as an empty container -- a wrong answer the differential suite
+ * catches -- instead of through a freed pointer.
+ */
+void pyib_list_release(int32_t id) {
+    if (id < 0 || id >= pyib_next_list_id) {
+        return;
+    }
+    free(pyib_list_value_ptrs[id]);
+    free(pyib_list_tag_ptrs[id]);
+    pyib_list_value_ptrs[id] = NULL;
+    pyib_list_tag_ptrs[id] = NULL;
+    pyib_list_lengths[id] = 0;
+    pyib_list_capacities[id] = 0;
+}
+
 void pyib_list_free_all(void) {
     for (int32_t id = 0; id < pyib_next_list_id; id++) {
         free(pyib_list_value_ptrs[id]);
@@ -669,6 +689,31 @@ int32_t pyib_dict_items(double id_value) {
         pyib_list_append((double)out, (double)pair, PYIB_TAG_TUPLE);
     }
     return out;
+}
+
+/* The same for a dict, which owns six buffers to a list's two: the four entry
+ * columns, the hashes, and the open-addressed index. `index_masks` is a scalar
+ * column and is zeroed with the rest of the row.
+ */
+void pyib_dict_release(int32_t id) {
+    if (id < 0 || id >= pyib_next_dict_id) {
+        return;
+    }
+    free(pyib_dict_key_values[id]);
+    free(pyib_dict_key_tags[id]);
+    free(pyib_dict_values[id]);
+    free(pyib_dict_value_tags[id]);
+    free(pyib_dict_key_hashes[id]);
+    free(pyib_dict_index_slots[id]);
+    pyib_dict_key_values[id] = NULL;
+    pyib_dict_key_tags[id] = NULL;
+    pyib_dict_values[id] = NULL;
+    pyib_dict_value_tags[id] = NULL;
+    pyib_dict_key_hashes[id] = NULL;
+    pyib_dict_index_slots[id] = NULL;
+    pyib_dict_lengths[id] = 0;
+    pyib_dict_capacities[id] = 0;
+    pyib_dict_index_masks[id] = 0;
 }
 
 void pyib_dict_free_all(void) {

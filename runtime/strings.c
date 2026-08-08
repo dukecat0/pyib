@@ -21,6 +21,7 @@ int32_t *pyib_string_lengths = NULL;
 int32_t *pyib_string_char_lengths = NULL;
 int32_t pyib_next_string_id = 0;
 int32_t pyib_string_table_capacity = 0;
+int32_t pyib_string_constant_count = 0;
 
 /* Matches INITIAL_STRING_TABLE_CAPACITY in src/compiler/types.rs. Generated
  * code still appends strings inline for the paths not yet moved here, so both
@@ -65,6 +66,12 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
     }
     pyib_string_table_capacity = count;
     pyib_next_string_id = count;
+    // Where the borrowed ids stop. Everything below this points at a static
+    // global in the generated module and is not the table's to free; everything
+    // above it was malloc'd here. `regions.c` is the first thing that needed to
+    // know the difference -- before reclamation existed, nothing was freed and
+    // the distinction never came up.
+    pyib_string_constant_count = count;
 }
 
 /* Append a buffer the table takes ownership of. It must have room for
@@ -94,6 +101,25 @@ double pyib_str_new(const char *data, int32_t length) {
         memcpy(buffer, data, (size_t)length);
     }
     return pyib_str_adopt(buffer, length);
+}
+
+/* Release one runtime string's buffer, leaving an empty row.
+ *
+ * Ids below the constant watermark are *borrowed* from static globals in the
+ * generated module, so freeing one would free a `.rodata` address. The check
+ * belongs here, with the table that knows which ids it owns -- `regions.c`
+ * decides *when* a value dies and each table decides what that costs.
+ */
+void pyib_str_release(int32_t id) {
+    if (id < pyib_string_constant_count || id >= pyib_next_string_id) {
+        return;
+    }
+    free(pyib_string_ptrs[id]);
+    pyib_string_ptrs[id] = NULL;
+    pyib_string_lengths[id] = 0;
+    /* -1 is "not counted yet", which is what an empty row should say rather
+     * than "zero characters". */
+    pyib_string_char_lengths[id] = -1;
 }
 
 /* `len(s)` and `s[i]`, which Python defines over *characters* where everything

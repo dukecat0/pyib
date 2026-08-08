@@ -48,6 +48,10 @@ extern int32_t *pyib_string_lengths;
 extern int32_t *pyib_string_char_lengths;
 extern int32_t pyib_next_string_id;
 extern int32_t pyib_string_table_capacity;
+/* Ids `0..pyib_string_constant_count` are the compile-time constants, whose
+ * buffers the table borrows from static globals rather than owning. Reclamation
+ * has to know where they stop; nothing else does. */
+extern int32_t pyib_string_constant_count;
 
 /* Report an id that is not a live table entry, and exit.
  *
@@ -69,6 +73,22 @@ PYIB_COLD _Noreturn void pyib_trap_stack_overflow(const char *unit, int32_t slot
                                                   int32_t capacity);
 PYIB_COLD _Noreturn void pyib_trap_stack_underflow(const char *unit, int32_t slot,
                                                    int32_t capacity);
+
+/* Frame regions -- MEMORY.md Layer 0, implemented in `regions.c`.
+ *
+ * `enter` returns a mark, `exit` frees everything tracked since it. The mark
+ * travels in the generated code rather than on a stack here, so a frame left by
+ * an exception leaks its region instead of unbalancing everyone else's. */
+int32_t pyib_region_enter(void);
+void pyib_region_track(double id, int32_t tag);
+void pyib_region_exit(int32_t mark);
+
+/* What a region exit costs each table. Defined beside the table they empty, so
+ * the column layout stays that file's business and `regions.c` only decides
+ * *when*. Not in `RUNTIME_API`: generated code never calls one directly. */
+void pyib_list_release(int32_t id);
+void pyib_dict_release(int32_t id);
+void pyib_str_release(int32_t id);
 
 /* An id payload as a table index -- strings here, and the list/dict/exception
  * tables further down, which are all indexed the same way. The emitter converts

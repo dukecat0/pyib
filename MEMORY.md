@@ -267,17 +267,161 @@ immediately. The suite is the safety net that makes this tractable.
    whether it does is the callee's business and the analysis is not yet
    interprocedural. The report counts those separately so the price of that
    imprecision is visible rather than assumed.
-3. **Regions.** `RegionEnter`/`RegionExit` and rollback, with the compile-time
-   note for allocations that escape a loop:
+3. **Regions.** *Done for lists, tuples and strings, on the IR path: frames and
+   loops.*
+
+   **The first memory pyib has ever given back**, on every function-scoped shape
+   measured:
+
+   | shape | emitter | IR (regions) |
+   |---|---|---|
+   | `list_in_call` — helper allocates, returns a length | 152.1 B/iter | **0.0** |
+   | `list_in_fn` — loop allocates inside one long call | 152.1 B/iter | **0.0** |
+   | `string_in_call` — an f-string per iteration | 129.9 B/iter | **6.6** |
+   | `dict_in_call` — a two-key dict per iteration | 596.0 B/iter | **212.1** |
+
+   Strings stop at 6.6 rather than 0 because the table's three columns still
+   grow: 16 bytes per id, this cut freeing buffers without reusing ids. The lists
+   reach zero because pairing the malloc with a free lets LLVM delete the
+   allocation outright, which it cannot do for a buffer built by rendering a
+   number into it. Both numbers are what stage 4's id reuse is for.
+
+   Strings needed one thing lists did not: a **watermark** recording where the
+   borrowed constant ids stop. Ids below it point at static globals in the
+   generated module, which the table does not own — and the emitter folds constant
+   concatenations to an interned id, so a site the analysis calls a fresh
+   allocation really can hand back a borrowed one. Nothing before reclamation had
+   any reason to know the difference.
+
+   `runtime/regions.c` is the whole runtime side: a log of tracked ids, a mark
+   from `pyib_region_enter`, and `pyib_region_exit` freeing everything logged
+   since. It decides nothing — the compiler tracks only the allocation sites the
+   escape analysis proved frame-local, so the runtime frees exactly what it was
+   handed. The mark travels in the generated code rather than on a stack in C,
+   so a frame left by an exception leaks its region instead of unbalancing
+   everyone else's.
+
+   Three exclusions, each deliberate. A **module body**'s frame is the program.
+   A **generator**'s frame outlives each step, so a value the analysis calls
+   frame-local is still reachable after the next resume and freeing it at the
+   step's return would be a use-after-free. And a function with **no
+   temporaries** opens no region at all, which keeps the call out of every
+   function that merely does arithmetic.
+
+   **A loop region frees on the way *in*, not on the way out.** The enter and
+   the free both sit at the top of the loop header — the one place that runs
+   exactly once per iteration and dominates the whole body — so the free covers
+   what the previous iteration allocated. Doing it on the way out would mean
+   splitting every edge that leaves the loop, since a `break` and the exhausted
+   edge each need their own exit. The cost is that the last iteration's
+   temporaries outlive the loop and are freed with the frame instead. The mark
+   lives in an alloca seeded with `-1`, which `pyib_region_exit` ignores, so the
+   first arrival needs no branch to skip the free.
+
+   One log serves both region kinds, which is what keeps the runtime from
+   knowing they exist. That only works if everything appended during an
+   iteration is safe for that iteration's exit to free, so an allocation that
+   outlives its loop but not its frame is **not tracked at all** — it leaks
+   exactly as it does today rather than being freed early. Two sites in the whole
+   test corpus, against threading a second log through every entry point.
+
+   **The suite caught a real miscompile here**, which is worth recording because
+   it is the failure mode the whole design is exposed to. `across_a_loop` in
+   `tests/branch_tag_merge.py` reads a local at the top of the loop and writes it
+   further down, so the value one iteration stores is what the *next* one reads:
+
+   ```python
+   v = "zero"
+   for i in range(n):
+       out.append(len(v))     # reads the previous iteration's value
+       if i == 0:
+           v = [1, 2, 3]      # allocated here, read next time round
    ```
-   note: allocation at main.py:14 escapes the enclosing loop
-         memory will grow with iteration count
+
+   Both the store and the load are inside the body, so nothing checking the
+   body's *boundary* sees the value cross the back edge, and the list was freed
+   while a local still named it: `[4, 0, 4]` where CPython prints `[4, 3, 4]`.
+   The fix is a proper backward liveness pass over locals (`live_in_locals`); a
+   value stored to a local that is **live at the loop header** outlives the
+   iteration. It printed a wrong answer instead of crashing because
+   `pyib_release` zeroes the table row rather than leaving it dangling — a
+   deliberate choice, and the reason this surfaced on 89 programs in one run
+   instead of as a heap corruption somewhere else entirely.
+
+   Freed rows are not reused, so the id table still grows; the buffers were
+   always the bulk (96 bytes of value and tag arrays against a 20-byte row).
+   Keeping `pyib_next_*_id` monotonic is what leaves `pyib_id_index`'s bounds
+   check sound without the generation counter, which is stage 4.
+
+   *What it took to get here, kept because it is the reason the stage looked
+   small and was not:*
+
+   The compile-time note landed, naming the unit and bytecode offset rather than
+   a source line, since pyib has no source spans:
    ```
-   That note is a feature in its own right and falls out of a pass the design
-   needs anyway.
+   note: list allocated in __main__:<module> (offset 26) escapes the enclosing loop
+         memory will grow with the iteration count
+   ```
+
+   **Wiring reclamation to stage 2's analysis as it stood would have freed live
+   data.** Probed against three ordinary programs, it reported *no escape* for
+   all of:
+
+   | shape | why it escapes | why it was missed |
+   |---|---|---|
+   | `xs = [1, 2]; return xs` | returned | the store and the load are separate SSA values, joined only by a local slot |
+   | `def g(o): o.items = [...]` | the caller owns `o` | a parameter is not this frame's to store into |
+   | `self.items = []` in `__init__` | same | and it is in essentially every class |
+
+   All three are now closed and carry regression tests: locals are joined
+   store-to-load, parameters and the `*args` tuple are seeded as caller-owned,
+   and everything read out of something older than the frame — a global, an
+   attribute, an element, the exception in flight, a call result — is treated as
+   owned elsewhere. A call *result* also stopped counting as an allocation site:
+   this frame did not build it, `min(xs)` hands back an element of `xs`, and
+   counting them inflated both sides of the report.
+
+   Corrected numbers for `platformdirs`, which move the stage-2 figures but not
+   the conclusion:
+
+   | | before hardening | after |
+   |---|---|---|
+   | allocation sites | 47 | 14 |
+   | function-scoped | 95.7% | 85.7% |
+   | reclaimable by rollback alone | 53.2% | 50.0% |
+
+   A dict keeps the largest residue of any shape — 212 of its 596 bytes — and
+   that is the whole case for stage 4: its six *buffers* are freed and its nine
+   *table columns* are not, because ids are not reused. Where a list has two
+   columns and a string three, a dict has nine, so the row is a far bigger share
+   of what it cost.
+
+   Each table now releases its own row (`pyib_list_release`, `pyib_dict_release`,
+   `pyib_str_release`), because the column layout is that file's business and
+   the dict's hash index is not even declared in the header. `regions.c` decides
+   *when* a value dies; each table decides what that costs.
+
+   What is left of this stage: **objects**, whose class and attribute columns are
+   defined by the *generated module* rather than the runtime, so there is nothing
+   in `regions.c` to call. Reaching them needs the extern-plus-definition
+   plumbing the exception columns already use.
 4. **Generations.** Id reuse plus the strengthened `pyib_id_index`. Ship this
-   before the collector: it is what makes reuse safe, and Layer 0 already
-   reuses.
+   before the collector: it is what makes reuse safe.
+
+   **It has to follow the NaN box, which is not landed.** The bit budget above
+   assumes it — 32 of index and 14 of generation out of the box's 46 — and
+   without it the id is a plain `double` holding a whole number, which every
+   consumer truncates with `fptoui`. Packing a generation into that encoding
+   means masking at **49 conversion sites across 10 emitter files**, all of
+   which the NaN box is going to rewrite anyway. Doing it first is doing it
+   twice.
+
+   Reuse *without* generations is separable and tempting — free lists alone
+   would take the residues above to zero — but it trades away the one thing
+   standing between a wrong tag and a read of the wrong object: with a dense,
+   recycled id space, `pyib_id_index`'s range check stops being evidence of
+   anything. That is a bad trade to make silently, and a reasonable one to make
+   deliberately if the numbers above start to matter before the box lands.
 5. **The collector.** Roots, mark, sweep, trigger policy.
 
 ## Open questions, and one correction to DESIGN.md
@@ -296,13 +440,13 @@ immediately. The suite is the safety net that makes this tractable.
   whole of platformdirs are what Layer 2 is for. Reproduce by compiling with
   `PYIB_EMIT_IR=1` and splitting the `; <unit> allocates N` lines on whether the
   unit name ends in `:<module>`.
-- **"Escapes the frame" is not "leaks".** 19 of platformdirs' 20 function-frame
-  escapes are `returned`, and a return is a *promotion into the caller's
-  region*, reclaimed by the caller's `RegionExit`. The analysis reports the
-  intraprocedural truth because that is what it can see; the interprocedural
-  reading is what the staging plan rests on, and a later refinement should
-  distinguish "promoted to the caller" from "escapes the program" so the report
-  stops understating itself.
+- **"Escapes the frame" is not "leaks".** A returned value is a *promotion into
+  the caller's region*, reclaimed by the caller's `RegionExit`; the analysis
+  reports the intraprocedural truth because that is what it can see. A later
+  refinement should distinguish "promoted to the caller" from "escapes the
+  program" so the report stops understating itself. The same imprecision cuts
+  the other way for call *results*, which are treated as owned elsewhere and so
+  never reclaimed by their caller — the interprocedural step fixes both.
 - **The NaN box is a dependency.** Layer 1's bit budget assumes it. Until it
   lands, the tag rides in a separate `i32` and a generation would have to go in
   the payload's spare high bits of the `f64` — workable, but the box makes it

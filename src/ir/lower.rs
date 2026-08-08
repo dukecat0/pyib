@@ -289,9 +289,34 @@ impl<'a> Lowering<'a> {
     }
 
     fn pop(&mut self, instruction: &PyInstruction) -> Result<ValueId, LowerError> {
-        self.stack
-            .pop()
-            .ok_or_else(|| self.refuse(Some(instruction), "operand stack underflowed"))
+        if let Some(value) = self.stack.pop() {
+            return Ok(value);
+        }
+        // An empty value stack with a callee still pending is not a stack bug:
+        // it is a name pyib resolves to something *callable* being used as an
+        // ordinary value. `LOAD_GLOBAL Cat` pushes a pending callee rather than
+        // a value, which is right for `Cat(...)` and leaves `return Cat` with
+        // nothing to pop.
+        //
+        // Saying so matters for the worklist as much as for the reader:
+        // "operand stack underflowed" reads like the lowerer miscounting and
+        // sent `class_values:pick` to the top of the list as a suspected bug,
+        // when it is one more unit wanting the same feature the other five in
+        // that program want.
+        let pending = match self.callees.last() {
+            Some(Callee::Class(name)) => Some(format!("class '{name}'")),
+            Some(Callee::Static(name)) => Some(format!("function '{name}'")),
+            Some(Callee::Builtin(builtin)) => Some(format!("builtin '{}'", builtin.name())),
+            Some(Callee::Range) => Some("'range'".to_owned()),
+            _ => None,
+        };
+        Err(match pending {
+            Some(what) => self.refuse(
+                Some(instruction),
+                format!("{what} is used as a value, which needs an indirect call"),
+            ),
+            None => self.refuse(Some(instruction), "operand stack underflowed"),
+        })
     }
 
     /// Record an edge into `target` carrying `args`, fixing the target's
@@ -744,8 +769,30 @@ pub fn function_names(units: &[CodeUnit]) -> HashSet<String> {
     units
         .iter()
         .filter(|unit| !is_class_body(unit))
+        // A *method* is not reachable by bare name: it is only ever called
+        // through a receiver, and that lowers from `LOAD_ATTR` rather than from
+        // a name load. Including one meant any module-level variable sharing a
+        // method's name resolved to a pending callee instead of a value, so it
+        // pushed nothing and the next instruction popped whatever was beneath.
+        //
+        // `tests/class_attr_slots.py` has a `Wide.total` method and a
+        // module-level `total` accumulator, and that collision cost the whole
+        // module body: the loop's back edge arrived one value short of its
+        // entry, reported as "bb4 is entered with 1 value(s) on one path and 0
+        // on another" -- a message about block parameters, three steps removed
+        // from a name resolving to the wrong kind of thing.
+        .filter(|unit| !is_nested(unit))
         .filter_map(bare_name)
         .collect()
+}
+
+/// Whether a unit is defined inside something else -- a method, or a nested
+/// `def`. Its qualname carries the enclosing scope, so a dot is the test.
+fn is_nested(unit: &CodeUnit) -> bool {
+    unit.name
+        .rsplit(':')
+        .next()
+        .is_some_and(|qualname| qualname.contains('.'))
 }
 
 /// The last segment of a unit's qualified name, which is what the bytecode

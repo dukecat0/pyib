@@ -45,6 +45,15 @@ pub enum Reason {
     CapturedByGenerator(String),
     /// Read after the loop that allocated it — the loop-region answer only.
     UsedAfterTheLoop,
+    /// Reachable through a local slot whose value escapes by some other route.
+    /// Kept as its own reason because it is the one an author can act on: the
+    /// variable is the thing to stop assigning.
+    ThroughLocal(String),
+    /// Not this frame's to free. A parameter, a global, an attribute or element
+    /// read out of one, or a value the in-flight exception carries: all of them
+    /// belong to something that outlives the call, so anything stored into one
+    /// outlives it too.
+    OwnedElsewhere,
 }
 
 impl std::fmt::Display for Reason {
@@ -58,6 +67,8 @@ impl std::fmt::Display for Reason {
             Reason::PassedTo(name) => write!(f, "passed to {name}()"),
             Reason::CapturedByGenerator(name) => write!(f, "captured by generator {name}()"),
             Reason::UsedAfterTheLoop => write!(f, "read after the loop"),
+            Reason::ThroughLocal(name) => write!(f, "reachable through '{name}', which escapes"),
+            Reason::OwnedElsewhere => write!(f, "stored into something the caller owns"),
         }
     }
 }
@@ -143,16 +154,17 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         Inst::MakeExc { .. } => Some("exception"),
         Inst::MakeGenerator { .. } => Some("generator"),
         Inst::Slice { .. } => Some("slice"),
-        // Tag-dependent: an allocation only when the result lives on the heap.
+        // Tag-dependent: an allocation only when the result lives on the heap,
+        // which for `+` means string concatenation rather than arithmetic.
         Inst::Bin { dst, .. } => heap(*dst).then_some("string"),
-        Inst::CallBuiltin { dst, .. } | Inst::CallStdlib { dst, .. } | Inst::CallMethod { dst, .. } => {
-            // A method or builtin returning a container may equally be handing
-            // back one it was given -- `list(xs)` copies, `d.get(k)` does not.
-            // Counting it is the conservative direction for a report whose job
-            // is to find allocations, and the reason the summary separates
-            // "may allocate" from the definite sites above.
-            heap(*dst).then_some("call result")
-        }
+        // A call *result* is deliberately not an allocation site here. Whatever
+        // it is, this frame did not build it: a user function's return value was
+        // allocated in the callee's region and promoted, and a builtin's may not
+        // be fresh at all -- `min(xs)` hands back an element of `xs` and
+        // `os.getenv(k)` a string owned by the environment dict. Counting them
+        // inflated both sides of the report, since the seeding then marks every
+        // one as owned elsewhere. The callee's own report covers what it
+        // allocated.
         _ => None,
     }
 }
@@ -186,14 +198,64 @@ fn escaping_values(func: &Func) -> BTreeMap<ValueId, Reason> {
     let mut escaping: BTreeMap<ValueId, Reason> = BTreeMap::new();
     // (stored value, the thing it was stored into)
     let mut stored_into: Vec<(ValueId, ValueId)> = Vec::new();
+    // Values a local slot has held, and values read back out of it. A store and
+    // a load are separate SSA values, so without joining them `xs = [1, 2]`
+    // followed by `return xs` looks like an allocation nothing reads.
+    let mut stored_to_local: BTreeMap<LocalId, Vec<ValueId>> = BTreeMap::new();
+    let mut loaded_from_local: BTreeMap<LocalId, Vec<ValueId>> = BTreeMap::new();
 
     let mut escape = |escaping: &mut BTreeMap<ValueId, Reason>, value: ValueId, reason: Reason| {
         escaping.entry(value).or_insert(reason);
     };
 
+    // A parameter belongs to the caller, so storing into one stores into
+    // something that outlives this frame -- `self.items = []` in an `__init__`
+    // is the case that matters, and it is in essentially every class. The
+    // `*args` tuple is a parameter too.
+    let caller_owned: BTreeSet<LocalId> = (0..func.param_count as u32)
+        .map(LocalId)
+        .chain(func.vararg)
+        .collect();
+
     for block in &func.blocks {
+        // What a block receives is whatever its predecessors sent, so an
+        // escaping parameter makes every argument sent along that edge escape.
+        // Modelled as a store into the parameter, which is what it is.
+        for (target, args) in block.term.edges() {
+            let params = &func.blocks[target.0 as usize].params;
+            for (arg, param) in args.iter().zip(params) {
+                stored_into.push((*arg, *param));
+            }
+        }
         for inst in &block.insts {
             match inst {
+                Inst::StoreLocal { local, val } => {
+                    stored_to_local.entry(*local).or_default().push(*val);
+                    if caller_owned.contains(local) {
+                        // Rebinding a parameter does not reach the caller, but
+                        // it is not worth the precision to prove it here.
+                        escape(&mut escaping, *val, Reason::OwnedElsewhere);
+                    }
+                }
+                Inst::LoadLocal { dst, local } => {
+                    loaded_from_local.entry(*local).or_default().push(*dst);
+                    if caller_owned.contains(local) {
+                        escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                    }
+                }
+                // Everything read out of something older than this frame is
+                // itself older than this frame: a global, an attribute, an
+                // element, the exception in flight. Storing into one of these
+                // has to count as escaping, and the cheapest sound way to say
+                // so is to treat the read value as escaping outright.
+                Inst::LoadGlobal { dst, .. }
+                | Inst::GetAttr { dst, .. }
+                | Inst::Subscript { dst, .. }
+                | Inst::Catch { dst }
+                | Inst::ImportFrom { dst, .. }
+                | Inst::ModuleMember { dst, .. } => {
+                    escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                }
                 Inst::StoreGlobal { name, val } => {
                     escape(&mut escaping, *val, Reason::StoredInAGlobal(name.clone()));
                 }
@@ -238,39 +300,54 @@ fn escaping_values(func: &Func) -> BTreeMap<ValueId, Reason> {
                         );
                     }
                 }
-                Inst::Construct { class, args, .. } => {
+                Inst::Construct { dst, class, args, .. } => {
                     for arg in args {
                         escape(&mut escaping, *arg, Reason::PassedTo(class.clone()));
                     }
+                    let _ = dst;
                 }
-                Inst::CallStatic { func: name, args, .. } => {
+                // The result of a call is a value some other frame allocated and
+                // handed to this one, and nothing here knows whether the callee
+                // also kept a reference. Treating it as escaping is what stops
+                // this frame from freeing something the callee still holds;
+                // narrowing it is the interprocedural step.
+                Inst::CallStatic { dst, func: name, args, .. } => {
                     for arg in args {
                         escape(&mut escaping, *arg, Reason::PassedTo(name.clone()));
                     }
+                    escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                 }
-                Inst::CallMethod { obj, name, args, .. } => {
+                Inst::CallMethod { dst, obj, name, args, .. } => {
                     for arg in args {
                         escape(&mut escaping, *arg, Reason::PassedTo(name.clone()));
                     }
-                    // A mutating method retains into the receiver; `.append`
-                    // and `.extend` arrive as their own instructions, but a
-                    // user method reached this way can store anything, so the
-                    // arguments above cover it and the receiver itself does not
-                    // escape by being called on.
-                    let _ = obj;
+                    // A mutating method retains into the receiver -- `.append`
+                    // and `.extend` arrive as their own instructions, but a user
+                    // method reached this way can store anything into `self`, so
+                    // the arguments count as stored into the receiver as well as
+                    // passed.
+                    for arg in args {
+                        stored_into.push((*arg, *obj));
+                    }
+                    escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                 }
-                Inst::CallStar { callee, sequence, .. } => {
+                Inst::CallStar { dst, callee, sequence } => {
                     let name = match callee {
                         super::types::StarCallee::Stdlib(name)
                         | super::types::StarCallee::Static(name) => name.clone(),
                     };
                     escape(&mut escaping, *sequence, Reason::PassedTo(name));
+                    escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                 }
                 // Builtins and stdlib functions read their arguments and return
-                // fresh values -- `len`, `str`, `os.path.join`. None of them
+                // a fresh value -- `len`, `str`, `os.path.join`. None of them
                 // retains, which is why the `retains` column MEMORY.md wants on
                 // `Sig` is not needed until the analysis crosses into the
-                // runtime's own data structures.
+                // runtime's own data structures. The *result* is still treated
+                // as owned elsewhere, since `list(xs)` may hand back `xs`.
+                Inst::CallBuiltin { dst, .. } | Inst::CallStdlib { dst, .. } => {
+                    escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                }
                 _ => {}
             }
         }
@@ -281,7 +358,25 @@ fn escaping_values(func: &Func) -> BTreeMap<ValueId, Reason> {
         }
     }
 
-    // Propagate: anything stored into an escaping container escapes with it.
+    // A local is a container too: what a store puts in, a load takes out, and
+    // the two are different SSA values. Joining them is what makes `xs = [1, 2]`
+    // followed by `return xs` an escape rather than an allocation nothing reads
+    // -- the single most common shape there is, and the analysis missed it
+    // until a program was run through it.
+    let through_locals: Vec<(ValueId, ValueId, LocalId)> = stored_to_local
+        .iter()
+        .flat_map(|(local, stored)| {
+            let loads = loaded_from_local.get(local).cloned().unwrap_or_default();
+            stored.iter().flat_map(move |value| {
+                let local = *local;
+                let value = *value;
+                loads.clone().into_iter().map(move |load| (value, load, local))
+            })
+        })
+        .collect();
+
+    // Propagate: anything stored into an escaping container escapes with it,
+    // and anything a local held escapes if what comes back out of it does.
     // Bounded by the number of edges, since each pass either adds a value to
     // the set or stops.
     loop {
@@ -293,11 +388,53 @@ fn escaping_values(func: &Func) -> BTreeMap<ValueId, Reason> {
             escaping.insert(*value, Reason::StoredInto(*container));
             changed = true;
         }
+        for (value, load, local) in &through_locals {
+            if escaping.contains_key(value) || !escaping.contains_key(load) {
+                continue;
+            }
+            escaping.insert(
+                *value,
+                Reason::ThroughLocal(func.local_name(*local).to_owned()),
+            );
+            changed = true;
+        }
         if !changed {
             break;
         }
     }
     escaping
+}
+
+/// The header of the innermost loop containing `block`, if any.
+///
+/// The same innermost-first order `analyse` uses, so a site's verdict and the
+/// region that will free it are decided by the same loop.
+pub fn enclosing_loop_header(func: &Func, block: BlockId) -> Option<BlockId> {
+    loop_bodies(func)
+        .into_iter()
+        .find(|body| body.contains(&block))
+        .and_then(|body| body.into_iter().next())
+}
+
+/// The header block of every loop: where a back edge lands.
+///
+/// Codegen closes and reopens a loop region here, so this and `loop_bodies`
+/// must agree about what a loop is -- hence one definition rather than a second
+/// scan that could drift from it.
+pub fn loop_headers(func: &Func) -> BTreeSet<BlockId> {
+    func.blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(index, block)| {
+            block
+                .term
+                .edges()
+                .into_iter()
+                .map(move |(target, _)| (index as u32, target))
+        })
+        .filter(|(source, target)| target.0 <= *source)
+        .map(|(_, target)| target)
+        .collect()
 }
 
 /// The blocks of each loop body, innermost first.
@@ -322,6 +459,56 @@ fn loop_bodies(func: &Func) -> Vec<BTreeSet<BlockId>> {
         .into_iter()
         .map(|(low, high)| (low..=high).map(BlockId).collect())
         .collect()
+}
+
+/// Which locals are live on entry to each block: read before being written, on
+/// some path out of it.
+///
+/// Textbook backward liveness, and it is here for one specific question -- is a
+/// local live at a loop's *header*, meaning the value the previous iteration
+/// left in it can still be read. Without it, `v = [1, 2, 3]` in a loop whose top
+/// does `len(v)` looks iteration-local: the store and the load are both inside
+/// the body, so no check on the body's boundary sees the value crossing the back
+/// edge. That miscompiled `tests/branch_tag_merge.py` into `[4, 0, 4]`, the 0
+/// being a list freed while a local still named it.
+fn live_in_locals(func: &Func) -> Vec<BTreeSet<LocalId>> {
+    let mut live_in: Vec<BTreeSet<LocalId>> = vec![BTreeSet::new(); func.blocks.len()];
+    loop {
+        let mut changed = false;
+        // Backwards over blocks: not required for correctness, since this
+        // iterates to a fixpoint either way, but it converges in one pass for
+        // the forward-only CFGs most units have.
+        for index in (0..func.blocks.len()).rev() {
+            let block = &func.blocks[index];
+            let mut live: BTreeSet<LocalId> = block
+                .term
+                .successors()
+                .iter()
+                .flat_map(|successor| live_in[successor.0 as usize].iter().copied())
+                .collect();
+            for inst in block.insts.iter().rev() {
+                match inst {
+                    // A store kills what was there: a later read sees this
+                    // value, not whatever the slot held before.
+                    Inst::StoreLocal { local, .. } => {
+                        live.remove(local);
+                    }
+                    Inst::LoadLocal { local, .. } => {
+                        live.insert(*local);
+                    }
+                    _ => {}
+                }
+            }
+            if live != live_in[index] {
+                live_in[index] = live;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    live_in
 }
 
 /// Whether `value`, defined inside `body`, is still reachable once the loop
@@ -354,6 +541,19 @@ fn escapes_body(func: &Func, value: ValueId, body: &BTreeSet<BlockId>) -> bool {
 
     if stored_locals.is_empty() {
         return false;
+    }
+    // A local outlives the iteration -- it is a frame slot, not an iteration
+    // slot -- so if the loop's *header* can read one before writing it, the
+    // value the previous iteration left there is still live. That is a read
+    // entirely inside the body, which no boundary check would catch.
+    if let Some(header) = body.iter().next() {
+        let live = live_in_locals(func);
+        if stored_locals
+            .iter()
+            .any(|local| live[header.0 as usize].contains(local))
+        {
+            return true;
+        }
     }
     // A load of one of those locals from outside the body reaches the value the
     // loop left there. Approximate in the safe direction: it does not ask

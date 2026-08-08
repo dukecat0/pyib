@@ -41,7 +41,48 @@ the push guard, which is to say nothing measurable -- `.text` is unchanged for
 both benchmarks, and both guards survive in the same two binaries (`generators`,
 `yield_from`), the frames that outlive the call that made them.
 
-## 1. Regions (MEMORY.md stage 3) — decided, and why
+## 1. The NaN box, because stage 4 is behind it
+
+Regions now cover lists, tuples, strings and dicts, frames *and* loops. Every
+function-scoped shape in the harness gives memory back:
+
+| shape | emitter | IR |
+|---|---|---|
+| `list_in_call`, `list_in_fn` | 152.1 B/iter | **0.0** |
+| `string_in_call` | 129.9 B/iter | **6.6** |
+| `dict_in_call` | 596.0 B/iter | **212.1** |
+
+Everything left is the id *tables*: buffers are freed, rows are not, because
+ids are not reused. That is stage 4, and **it is blocked on the NaN box**. The
+generation counter needs 14 bits inside the id, and without the box an id is a
+plain `double` every consumer truncates with `fptoui` -- packing a generation in
+means masking at **49 conversion sites across 10 emitter files**, all of which
+the box rewrites anyway. Doing stage 4 first is doing it twice.
+
+So the highest-value next move for memory is the NaN box itself, which
+DESIGN.md already wants for its own reasons and which was once started and
+backed out. After it: free lists, generations, and these numbers go to zero.
+
+Reuse without generations is separable and would work today -- but it trades
+away what makes `pyib_id_index`'s range check mean anything, since a dense
+recycled id space makes almost any stale id look valid. Worth doing
+deliberately if the residues start to matter first; not worth doing quietly.
+
+Smaller, and worth doing whenever:
+
+- **Objects**, the last untracked allocation. Their class and attribute columns
+  are defined by the *generated module*, so `regions.c` has nothing to call --
+  it needs the extern-plus-definition plumbing the exception columns use.
+- **The emitter path still leaks**, deliberately: the analysis lives on the IR.
+  Nothing makes the two disagree about what a program *prints*, which is what
+  the suite compares, and the memory harness measures them separately.
+
+Worth keeping in view: the module-level shapes (`list` 152, `dict` 444, `string`
+49) cannot be reclaimed by any region, because a module-level binding is a
+global. They are the collector's, and they are why stage 5 exists. A change that
+moves those numbers is freeing something live.
+
+## 2. Why the analysis needed hardening first (kept as the argument)
 
 Stages 1 and 2 are done, and the question stage 2 raised is now settled by
 measurement rather than by argument. **Build regions first**, as MEMORY.md
@@ -53,44 +94,48 @@ made Layer 0 look nearly worthless. It is not: the test corpus is *scripts*,
 because that is what a test is. Real library code is the other way round.
 Counting allocations by scope in the `PYIB_EMIT_IR` report:
 
-| corpus | function-scoped | module-scoped |
-|---|---|---|
-| `platformdirs` 4.2.0 | **45 (95.7%)** | 2 (4.3%) |
-| `tests/` | 149 (14.9%) | 849 (85.1%) |
+Measured with the *hardened* analysis, and with call results no longer counted
+as allocation sites -- the figures first written here (95.7%, 53% reclaimable)
+came from the version with three holes in it and are superseded:
 
-So regions reclaim almost everything a real library allocates and almost nothing
-a test script does. Reproduce with `PYIB_EMIT_IR=1`, then split the
-`; <unit> allocates N` lines on whether the unit ends in `:<module>`.
+| corpus | allocation sites | function-scoped | reclaimable by rollback alone |
+|---|---|---|---|
+| `platformdirs` 4.2.0 | 14 | **12 (85.7%)** | 7 (50.0%) |
+| `tests/` | 635 | 94 (14.8%) | 52 (8.2%) |
 
-**And the reclaimable share is larger than it first reads.** Of the 20
-platformdirs allocations that escape a function frame, **19 are `returned`** --
-which under this design is not a leak but a *promotion into the caller's
-region*, where the caller's own `RegionExit` reclaims it. Only two allocations
-in the whole library are genuinely stuck without a collector. The report says
-"escapes the frame" because that is the intraprocedural truth; reading it as
-"leaks" would understate regions considerably.
+So regions reclaim half of what a real library allocates and almost nothing a
+test script does. Reproduce with `PYIB_EMIT_IR=1`, then split the
+`; <unit> allocates N` lines on whether the unit name ends in `:<module>`.
 
-What to watch when it lands: `list_in_fn` in the memory harness should go to
-zero and the module-level `list` beside it should not move. A change that moves
-both is reclaiming something it should not.
+The reclaimable share is also a floor rather than a ceiling: a `returned` value
+is a *promotion into the caller's region* rather than a leak, and a call
+*result* is conservatively treated as owned elsewhere when it is often this
+frame's to free. Both are the interprocedural step, and both move the number up.
 
-## 2. The rest of the IR worklist
+## 3. The rest of the IR worklist
 
-367 of 380 emittable units and 79 of 89 programs now come entirely from the IR,
-and the suite proves the two paths agree on every one of them in a single run.
-Class bodies no longer count against that: neither path emits one, so they are
-`Lowered::Skipped` rather than refusals, which took the list from 62 entries to
-11. What is left, from `PYIB_EMIT_IR=1` over the corpus:
+368 of 380 emittable units and 80 of 90 programs come entirely from the IR, and
+the suite proves the two paths agree on every one in a single run.
 
-- **The lowerer's operand stack underflowed** (`class_values:pick`) and **a
-  block entered with 1 value on one path and 0 on another**
-  (`class_attr_slots:<module>`). One unit each, and neither reads like a missing
-  feature -- they read like the lowerer's own stack model being wrong somewhere.
-  Worth taking first for that reason: a wrong stack model is the thing most
-  likely to be silently wrong *elsewhere* too, in a unit that happened to lower.
-- **The callee is a value, which needs an indirect call** (5 units). The largest
-  group and a real feature: `class_values` picks a class at import time and
-  calls it, which is the shape `platformdirs` uses at its front door.
+Both entries that "read like the lowerer's stack model being wrong" have been
+run down, and neither was:
+
+- `class_attr_slots:<module>` **was a real lowerer bug**, and not about stacks.
+  `function_names` collected the bare name of every unit, methods included, so a
+  module-level `total` beside a `Wide.total` method resolved to a pending callee,
+  pushed nothing, and let the next instruction pop the loop's iterator. Fixed by
+  excluding nested units; the error was three steps from its cause, which is why
+  it looked like arity.
+- `class_values:pick` was **the missing feature wearing a bad message**. A class
+  name becomes a pending callee, which is right for `Cat(...)` and leaves
+  `return Cat` with nothing to pop. `pop` now names it, so the unit sits with
+  the five below it instead of at the top of this list as a suspected bug.
+
+What is left, from `PYIB_EMIT_IR=1` over the corpus:
+
+- **A callee that is a value** (6 units, counting `pick`). The largest group and
+  a real feature: `class_values` picks a class at import time and calls it,
+  which is the shape `platformdirs` uses at its front door.
 - **A handler's depth counts stack slots the IR does not have** (4 units) -- a
   comprehension inside a call, where the exception table's depth is in CPython's
   terms and the IR has no operand stack to count.
@@ -100,7 +145,7 @@ Class bodies no longer count against that: neither path emits one, so they are
   exception, and the join is `Top` only because `except E as e` stores `None` to
   `e` in its cleanup.
 
-## 3. A failing fixed test still hides all four fuzzers
+## 4. A failing fixed test still hides all four fuzzers
 
 `run_compare.py` returns as soon as the fixed tests report a mismatch, so the
 harnesses run only on a fully green suite. That is backwards for the ones that
@@ -109,7 +154,7 @@ before a hand-written test happens to cross it, and the run that would have
 found it is the run where something else was already broken. Running them
 regardless and reporting both sets costs nothing but output.
 
-## 4. The suite now takes about twice as long
+## 5. The suite now takes about twice as long
 
 Every test compiles and runs twice. That is the point, and on this suite it is
 still a few minutes -- but it is worth knowing before the test count doubles
