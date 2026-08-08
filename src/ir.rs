@@ -24,6 +24,7 @@
 
 pub mod degen;
 pub mod builtins;
+pub mod escape;
 pub mod lower;
 pub mod names;
 pub mod origin;

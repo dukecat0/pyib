@@ -300,6 +300,48 @@ pub fn print_func(func: &Func) -> String {
 /// Derived from the `Program` the compile itself used, which is the point -- the
 /// report exists to make the lattice checkable against a real program, and a
 /// report assembled from a second lowering was checking a different program.
+/// What becomes of each allocation, for the report. MEMORY.md stage 2.
+///
+/// Counts first, then a line per allocation that outlives something -- the ones
+/// that die with their region need no explanation and there are many of them.
+/// `grows` is called out separately because it is the only one a user's memory
+/// use can see: an allocation inside a loop that the loop does not reclaim is
+/// growth proportional to the iteration count.
+fn escape_summary(name: &str, func: &super::types::Func, tags: &TagInfo) -> String {
+    let sites = super::escape::analyse(func, tags);
+    if sites.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let growing = sites.iter().filter(|site| site.grows()).count();
+    let escaping = sites
+        .iter()
+        .filter(|site| site.escapes_frame.is_some())
+        .count();
+    let _ = writeln!(
+        out,
+        "; {name} allocates {} ({} escape the frame, {} grow with a loop)",
+        sites.len(),
+        escaping,
+        growing
+    );
+    for site in &sites {
+        let Some(reason) = site.escapes_loop.as_ref().or(site.escapes_frame.as_ref()) else {
+            continue;
+        };
+        let _ = writeln!(
+            out,
+            ";   {} {} in {}: {reason}{}",
+            site.value,
+            site.what,
+            site.block,
+            if site.grows() { "  [grows]" } else { "" }
+        );
+    }
+    out.push('\n');
+    out
+}
+
 pub fn report(program: &super::program::Program) -> String {
     use super::program::Lowered;
 
@@ -319,6 +361,7 @@ pub fn report(program: &super::program::Program) -> String {
                     );
                 }
                 out.push_str(&print_func_tagged(func, tags));
+                out.push_str(&escape_summary(name, func, tags));
                 // Where a resume lands, which is the one thing about a
                 // post-`degen` body that is not visible in the blocks: the
                 // suspensions name their resume block, but the *index* the

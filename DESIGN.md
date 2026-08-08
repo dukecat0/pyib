@@ -414,6 +414,11 @@ agnostic, which is why it is scheduled after the IR lands.
 
 ## Memory: regions, not a collector
 
+*The full design is `MEMORY.md`: the three layers, the root invariant that
+avoids a shadow stack, the generation bits that make id reuse safe, and the
+staging. What follows is the problem it answers and the measurements it has to
+beat.*
+
 Today `free` is called only to release the old buffer after a table grow and for
 scratch C strings. Every list, dict, object, generator frame, and runtime string
 leaks, so memory tracks *total* allocations.
@@ -463,7 +468,8 @@ The design instead is **regions with promotion, and no per-store cost**:
 - `RegionEnter` / `RegionExit` bracket every loop body and function frame.
 - An escape analysis over SSA marks a value as escaping if it is returned,
   stored into something that escapes, or passed to a runtime function whose
-  `retains` flag is set — which `pyib-api` already declares.
+  `retains` flag is set — a column `pyib-api` still needs; `Sig` carries only
+  `name`, `params` and `ret` today.
 - At `RegionExit`, non-escaping allocations are reclaimed by rolling back a bump
   pointer and the id counters. Escaping values are promoted into the enclosing
   region. The outermost region is the program.

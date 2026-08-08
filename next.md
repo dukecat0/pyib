@@ -41,7 +41,40 @@ the push guard, which is to say nothing measurable -- `.text` is unchanged for
 both benchmarks, and both guards survive in the same two binaries (`generators`,
 `yield_from`), the frames that outlive the call that made them.
 
-## 1. The rest of the IR worklist
+## 1. Regions (MEMORY.md stage 3) — decided, and why
+
+Stages 1 and 2 are done, and the question stage 2 raised is now settled by
+measurement rather than by argument. **Build regions first**, as MEMORY.md
+staged them.
+
+Stage 2 found that a module-level binding is a global, so no region rollback
+reclaims one, and pyib's own test corpus is 85% module-level allocations -- which
+made Layer 0 look nearly worthless. It is not: the test corpus is *scripts*,
+because that is what a test is. Real library code is the other way round.
+Counting allocations by scope in the `PYIB_EMIT_IR` report:
+
+| corpus | function-scoped | module-scoped |
+|---|---|---|
+| `platformdirs` 4.2.0 | **45 (95.7%)** | 2 (4.3%) |
+| `tests/` | 149 (14.9%) | 849 (85.1%) |
+
+So regions reclaim almost everything a real library allocates and almost nothing
+a test script does. Reproduce with `PYIB_EMIT_IR=1`, then split the
+`; <unit> allocates N` lines on whether the unit ends in `:<module>`.
+
+**And the reclaimable share is larger than it first reads.** Of the 20
+platformdirs allocations that escape a function frame, **19 are `returned`** --
+which under this design is not a leak but a *promotion into the caller's
+region*, where the caller's own `RegionExit` reclaims it. Only two allocations
+in the whole library are genuinely stuck without a collector. The report says
+"escapes the frame" because that is the intraprocedural truth; reading it as
+"leaks" would understate regions considerably.
+
+What to watch when it lands: `list_in_fn` in the memory harness should go to
+zero and the module-level `list` beside it should not move. A change that moves
+both is reclaiming something it should not.
+
+## 2. The rest of the IR worklist
 
 367 of 380 emittable units and 79 of 89 programs now come entirely from the IR,
 and the suite proves the two paths agree on every one of them in a single run.
@@ -67,7 +100,7 @@ Class bodies no longer count against that: neither path emits one, so they are
   exception, and the join is `Top` only because `except E as e` stores `None` to
   `e` in its cleanup.
 
-## 2. A failing fixed test still hides all four fuzzers
+## 3. A failing fixed test still hides all four fuzzers
 
 `run_compare.py` returns as soon as the fixed tests report a mismatch, so the
 harnesses run only on a fully green suite. That is backwards for the ones that
@@ -76,7 +109,7 @@ before a hand-written test happens to cross it, and the run that would have
 found it is the run where something else was already broken. Running them
 regardless and reporting both sets costs nothing but output.
 
-## 3. The suite now takes about twice as long
+## 4. The suite now takes about twice as long
 
 Every test compiles and runs twice. That is the point, and on this suite it is
 still a few minutes -- but it is worth knowing before the test count doubles

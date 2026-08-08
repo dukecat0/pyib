@@ -2782,3 +2782,167 @@ fn a_block_parameter_both_edges_agree_on_resolves() {
     verify_func(&func).expect("should verify");
     assert_eq!(origins(&func, &sole(&[])).of(param), Some(built));
 }
+
+// ---------------------------------------------------------------- escape
+
+/// `def f(): xs = [1, 2]; return 0`
+///
+/// Lowered from bytecode rather than hand-built, so the shapes under test are
+/// the ones the lowerer actually produces.
+fn builds_a_list(then: Vec<crate::python_bridge::PyInstruction>) -> Func {
+    let mut instructions = vec![
+        instruction("LOAD_CONST").val(json!(1)),
+        instruction("LOAD_CONST").val(json!(2)),
+        instruction("BUILD_LIST").count(2),
+    ];
+    instructions.extend(then);
+    lower_unit(
+        &function("f", instructions),
+        &no_functions(),
+        &no_classes(),
+        &symbols(),
+    )
+    .expect("should lower")
+}
+
+fn sites(func: &Func) -> Vec<super::escape::Site> {
+    super::escape::analyse(func, &super::tags::TagInfo::default())
+}
+
+#[test]
+fn a_list_that_never_leaves_dies_with_its_frame() {
+    let func = builds_a_list(vec![
+        instruction("STORE_FAST").val(json!("xs")),
+        instruction("LOAD_CONST").val(json!(0)),
+        instruction("RETURN_VALUE"),
+    ]);
+    let sites = sites(&func);
+    assert_eq!(sites.len(), 1, "one allocation: {sites:?}");
+    assert_eq!(sites[0].what, "list");
+    assert_eq!(sites[0].escapes_frame, None, "nothing carries it out");
+}
+
+#[test]
+fn a_returned_list_escapes_its_frame() {
+    let func = builds_a_list(vec![instruction("RETURN_VALUE")]);
+    let sites = sites(&func);
+    assert_eq!(sites.len(), 1, "one allocation: {sites:?}");
+    assert_eq!(sites[0].escapes_frame, Some(super::escape::Reason::Returned));
+}
+
+#[test]
+fn an_element_escapes_with_the_container_holding_it() {
+    // The transitive half, and the reason the analysis is a fixpoint rather
+    // than a scan: the inner list is never returned, stored or passed
+    // anywhere -- it is only put inside something that is returned.
+    let mut func = Func::new("f");
+    let entry = func.new_block(0);
+    let inner = func.new_value();
+    let outer = func.new_value();
+    func.block_mut(entry).insts.push(Inst::BuildSeq {
+        dst: inner,
+        items: Vec::new(),
+        tuple: false,
+    });
+    func.block_mut(entry).insts.push(Inst::BuildSeq {
+        dst: outer,
+        items: vec![inner],
+        tuple: false,
+    });
+    func.block_mut(entry).term = Terminator::Return(outer);
+
+    let sites = sites(&func);
+    assert_eq!(sites.len(), 2);
+    assert_eq!(sites[1].escapes_frame, Some(super::escape::Reason::Returned));
+    assert_eq!(
+        sites[0].escapes_frame,
+        Some(super::escape::Reason::StoredInto(outer)),
+        "the element escapes because its container does"
+    );
+}
+
+/// A loop whose body allocates, with the result reaching a local. `read_after`
+/// decides whether anything outside the loop reads that local -- which is the
+/// difference between an allocation regions reclaim each iteration and one that
+/// makes the loop grow.
+fn loop_allocating_into_a_local(read_after: bool) -> Func {
+    let mut func = Func::new("f");
+    let entry = func.new_block(0);
+    let body = func.new_block(2);
+    let exit = func.new_block(4);
+    let slot = func.local("acc");
+
+    func.block_mut(entry).term = Terminator::Jump {
+        target: body,
+        args: Vec::new(),
+    };
+
+    let built = func.new_value();
+    func.block_mut(body).insts.push(Inst::BuildSeq {
+        dst: built,
+        items: Vec::new(),
+        tuple: false,
+    });
+    func.block_mut(body).insts.push(Inst::StoreLocal {
+        local: slot,
+        val: built,
+    });
+    let cond = func.new_value();
+    func.block_mut(body).insts.push(Inst::Const {
+        dst: cond,
+        value: Const::Bool(true),
+    });
+    // The back edge: what makes `body` a loop.
+    func.block_mut(body).term = Terminator::Branch {
+        cond,
+        then_block: body,
+        then_args: Vec::new(),
+        else_block: exit,
+        else_args: Vec::new(),
+    };
+
+    let result = func.new_value();
+    if read_after {
+        func.block_mut(exit).insts.push(Inst::LoadLocal {
+            dst: result,
+            local: slot,
+        });
+    } else {
+        func.block_mut(exit).insts.push(Inst::Const {
+            dst: result,
+            value: Const::Int(0),
+        });
+    }
+    func.block_mut(exit).term = Terminator::Return(result);
+    func
+}
+
+#[test]
+fn an_allocation_read_after_its_loop_escapes_the_loop() {
+    let func = loop_allocating_into_a_local(true);
+    let sites = sites(&func);
+    assert_eq!(sites.len(), 1);
+    assert!(sites[0].in_loop, "the allocation is inside the back edge");
+    assert_eq!(
+        sites[0].escapes_loop,
+        Some(super::escape::Reason::UsedAfterTheLoop)
+    );
+    assert!(sites[0].grows(), "in a loop and outliving it is growth");
+    assert_eq!(
+        sites[0].escapes_frame, None,
+        "it never leaves the function, which is why the loop region is the one that matters"
+    );
+}
+
+#[test]
+fn an_allocation_the_loop_drops_each_iteration_does_not() {
+    // Same function, minus the read after the loop. This is the case regions
+    // reclaim for free, and the one that has to come back clean or the analysis
+    // would report every allocation in every loop.
+    let func = loop_allocating_into_a_local(false);
+    let sites = sites(&func);
+    assert_eq!(sites.len(), 1);
+    assert!(sites[0].in_loop);
+    assert_eq!(sites[0].escapes_loop, None);
+    assert!(!sites[0].grows());
+}

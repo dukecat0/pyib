@@ -37,6 +37,11 @@ BACKENDS = (
     Backend("ir", ".ir", {"PYIB_USE_IR": "1"}),
 )
 
+# Not a `fuzz_*` harness -- it compares a compiled program against a ceiling
+# rather than against CPython -- but it runs the same way: it generates its own
+# programs and reports itself. See MEMORY.md.
+MEMORY_HARNESS = "memory_growth.py"
+
 
 def backend_env(backend: Backend) -> dict[str, str]:
     """The environment for one backend, with the other's settings removed.
@@ -113,7 +118,7 @@ def main() -> int:
     # to match on. They are ordinary Python that imports whatever it needs, so
     # compiling them is not a meaningful test -- it just reports the first
     # unsupported import.
-    harnesses = {script_path.name, "bench_summary.py"}
+    harnesses = {script_path.name, "bench_summary.py", MEMORY_HARNESS}
     tests = sorted(
         p
         for p in tests_dir.glob("*.py")
@@ -200,12 +205,14 @@ def main() -> int:
 
     print("\nAll tests matched CPython output.")
 
-    # Differential harnesses generate their own corpus, so they report
-    # themselves rather than producing a fixed expected output. Each compiles
-    # its own programs by invoking pyib, so the backend is chosen the same way:
-    # by the environment they inherit.
+    # Harnesses generate their own corpus, so they report themselves rather
+    # than producing a fixed expected output. Each compiles its own programs by
+    # invoking pyib, so the backend is chosen the same way: by the environment
+    # they inherit. The memory harness runs per backend for that reason too --
+    # what a program allocates is a property of the code emitted for it, so a
+    # path that allocated differently would otherwise go unmeasured.
     status = 0
-    for harness in sorted(tests_dir.glob("fuzz_*.py")):
+    for harness in [*sorted(tests_dir.glob("fuzz_*.py")), tests_dir / MEMORY_HARNESS]:
         for backend in BACKENDS:
             print(f"\n==> {harness.name} [{backend.name}]")
             result = run_command(
