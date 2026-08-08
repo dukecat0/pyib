@@ -594,6 +594,17 @@ Moved so far: the string table, `pyib_string_eq`, `pyib_string_cmp`, and
 `equality.rs` 600 → 42, the remainder in each being call sites and the
 compile-time cases that decide whether to make the call at all.
 
+**Those tests need a lock, and the runtime does not.** The tables are
+process-global and grow by `realloc` without any, which is right: generated code
+is single-threaded, so making the runtime thread-safe would charge every
+compiled program for a property nothing in one needs. The *test harness* is
+threaded, though — it runs these tests in parallel in one process — so two of
+them appending a string or a list at the same moment realloc the same buffer.
+It showed up as `malloc(): invalid next->prev_inuse` in CI, and locally as a
+segfault or a failed id assertion, on roughly one run in a hundred; a `TABLES`
+mutex in the test module serialises them. Worth recording because the fix is on
+the side that has the problem: the harness, not the runtime.
+
 The print/equality move needed one thing the string move did not: the id tables
 those two *read*. Rather than move the tables — that is the `lists.rs` /
 `dicts.rs` job, and it is where allocation and growth live — the direction is
@@ -966,13 +977,30 @@ wrong, and the program prints something plausible. That is how a list literal of
 frame now fits exactly, so an emitter push the bytecode did not predict is over
 the end by one rather than by a thousand.
 
-`emit_stack_guard` compares `sp` against the frame's capacity on every push and
-calls `pyib_trap_stack_overflow`, worded like its neighbour:
+`emit_stack_guard` compares the slot an access is about to use against the
+frame's capacity, and traps like its neighbour:
 
 ```
 pyib: internal error: operand stack of __main__:drive overflowed -- push to slot 2 of a 2-slot frame
 this is a bug in pyib, not in the program it compiled
 ```
+
+It guards **both ends, with the same compare**. The parameter is the slot rather
+than `sp` because that is what makes one unsigned test cover both directions: a
+pop from an empty stack computes `0 - 1`, and reading that as unsigned puts it
+above any capacity — the trick `pyib_id_index` documents for table indices. The
+same holds for an `sp` already corrupted downwards, so a stack that has gone
+wrong stays caught on every later access rather than only the first.
+
+The pop side is the one that has cost time. A generator's entry block zeroed
+`sp` the way every unit does — correct for a frame that dies with the call,
+wrong for one that is saved and resumed — so the loop's `FOR_ITER` popped a
+stack it had already emptied, `sp` went to `-1`, and the next *push* wrote below
+the buffer into another generator's locals, because on the heap a frame's
+neighbour belongs to somebody else. Two days of bisecting source shapes found
+nothing, since the trigger was never semantic. The guard sits before the `sp`
+store, so it reports the pop that did it rather than the push that landed
+somewhere else later.
 
 **It is a runtime check because neither compile-time model can answer the
 question**, and both were tried against the suite before this one:
@@ -987,19 +1015,18 @@ question**, and both were tried against the suite before this one:
   whenever two predecessors disagree about its depth. Over a module body it
   drifts to several times `co_stacksize` — 28 slots where the frame is 7.
 
-**Cost: none.** `.text` is byte-identical with and without the guard for `fib`
-(1,650) and `benchmark_n_queens` (6,870), and both run in the same time. `sp` is
-an alloca that mem2reg promotes, so in straight-line code the compare folds to a
-constant and the branch is gone before the back end sees it. The guard survives
-in exactly two of the test binaries — `generators` and `yield_from` — which are
-the units whose `sp` lives in a heap frame rather than an alloca, and which is
-where the corruption has actually happened: the generator that zeroed `sp` on
-every resume underflowed its stack and wrote *below* the buffer, into another
-generator's locals.
+**Cost: none, for either end.** `.text` is byte-identical with and without the
+guards for `fib` (1,650) and `benchmark_n_queens` (6,870), and both run in the
+same time. `sp` is an alloca that mem2reg promotes, so in straight-line code the
+compare folds to a constant and the branch is gone before the back end sees it.
+Both guards survive in exactly the same two test binaries — `generators` and
+`yield_from` — which are the units whose `sp` lives in a heap frame rather than
+an alloca, and which is where the corruption has actually happened.
 
-That distribution is the argument for the check being unconditional rather than
-behind a flag. It disappears wherever it can be proven unnecessary and stays
-wherever it cannot.
+That distribution is the argument for the checks being unconditional rather than
+behind a flag. They disappear wherever they can be proven unnecessary and stay
+wherever they cannot, which is exactly the set of frames that outlive the call
+that made them.
 
 **Stage 1 — introduce the IR.** Define `pyib-ir` with its verifier and printer.
 Write a *bytecode* → IR lowerer reusing `python_bridge`, and codegen from IR. The

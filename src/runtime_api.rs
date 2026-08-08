@@ -125,9 +125,11 @@ runtime_api! {
     fn pyib_str_wellknown_init(none_id: I32, true_id: I32, false_id: I32) -> Void;
     fn pyib_str_of(value: F64, tag: I32) -> F64;
 
-    // The operand stack ran past the frame the unit was sized. Not reachable
-    // from any Python source, like `pyib_trap_bad_id` beside it in `trap.c`.
+    // The operand stack left the frame the unit was sized, in either direction.
+    // Not reachable from any Python source, like `pyib_trap_bad_id` beside them
+    // in `trap.c`.
     fn pyib_trap_stack_overflow(unit: Ptr, slot: I32, capacity: I32) -> Void;
+    fn pyib_trap_stack_underflow(unit: Ptr, slot: I32, capacity: I32) -> Void;
 
     // Printing and equality. Both recurse into container elements at runtime,
     // because an element's tag is not known while emitting.
@@ -198,6 +200,33 @@ runtime_tables! {
 mod tests {
     use super::*;
     use std::ffi::CString;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// Serialises the tests that touch the runtime's tables.
+    ///
+    /// The tables are process-global and grow by `realloc` with no locking,
+    /// which is right: generated code is single-threaded, so paying for
+    /// thread-safety in every compiled program would buy a property only the
+    /// test harness needs. The harness *is* threaded -- it runs these tests in
+    /// parallel in one process -- so two of them appending a string or a list
+    /// at the same moment realloc the same buffer.
+    ///
+    /// That is a corrupted heap, and it surfaced as three different things:
+    /// `malloc(): invalid next->prev_inuse (unsorted)` in CI, a segfault
+    /// locally, and an id assertion failing on whichever thread lost. About one
+    /// run in a hundred, which is why it sat here green for so long -- and why
+    /// it is worth a lock rather than a retry.
+    static TABLES: Mutex<()> = Mutex::new(());
+
+    /// Take the table lock, ignoring poisoning. A test that fails leaves the
+    /// tables in whatever state it reached, and every test here is already
+    /// written not to care what is in them beforehand -- ids only move forward.
+    /// Propagating the poison would turn one real failure into four.
+    fn tables() -> MutexGuard<'static, ()> {
+        TABLES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     /// Install a small constant table so the string helpers have something to
     /// read, and return the ids. The leaks are deliberate: the table borrows
@@ -245,6 +274,7 @@ mod tests {
     /// single test rather than fighting over initialisation order.
     #[test]
     fn string_runtime() {
+        let _tables = tables();
         let ids = init_table(&[
             "hello",   // 0
             "he",      // 1
@@ -451,6 +481,7 @@ mod tests {
     /// test above owns it -- these run in the same process, in parallel.
     #[test]
     fn deep_equality() {
+        let _tables = tables();
         // Numbers and bools are one class, so `1 == True`; everything else has
         // to match tags, so `None == 0` is false even sharing a payload of 0.
         assert!(equal((1.0, TAG_NUMBER), (1.0, TAG_BOOL)));
@@ -508,6 +539,7 @@ mod tests {
     /// `0.0 == -0.0` two bit patterns, and equal strings or tuples two ids.
     #[test]
     fn hash_agrees_with_deep_equal() {
+        let _tables = tables();
         let hello = unsafe { pyib_str_new(b"hello".as_ptr(), 5) };
         let hello_again = unsafe { pyib_str_new(b"hello".as_ptr(), 5) };
         let world = unsafe { pyib_str_new(b"world".as_ptr(), 5) };
@@ -582,20 +614,21 @@ mod tests {
     /// to get wrong in a way no small program notices.
     #[test]
     fn container_growth() {
+        let _tables = tables();
         // Past the initial id-table capacity of 256, so the outer arrays have to
         // realloc while ids keep resolving.
         //
-        // Only *increasing* is asserted, not contiguous. `pyib_list_new` does
-        // hand ids out one at a time, but the tables are process-global and the
-        // test harness runs tests in parallel, so another test allocating a
-        // container interleaves. Asserting `previous + 1` passed until the
-        // string tests started building lists for `join`, then failed on
-        // whichever thread lost the race.
+        // Contiguous, not merely increasing: `pyib_list_new` hands ids out one
+        // at a time, and holding the table lock means no other test is
+        // allocating in between. This used to assert only `id > previous`,
+        // because the string tests build lists for `join` and whichever thread
+        // lost the race saw a gap -- the weakened assertion was a symptom of
+        // the race the lock now removes, so it goes back to the stronger one.
         let first = unsafe { pyib_list_new() };
         let mut previous = first;
         for _ in 0..400 {
             let id = unsafe { pyib_list_new() };
-            assert!(id > previous, "ids only ever move forward");
+            assert_eq!(id, previous + 1, "ids are handed out one at a time");
             previous = id;
         }
         // The first list is still readable after all that reallocation.

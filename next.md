@@ -1,7 +1,7 @@
 # Next
 
-Written after the operand-stack guard landed. Ordered by what the last round
-suggests is worth doing, not by size.
+Written after the operand-stack guards landed, both ends. Ordered by what the
+last round suggests is worth doing, not by size.
 
 ## What the guard turned out to be
 
@@ -34,17 +34,14 @@ historically. A check that disappears wherever it can be proven unnecessary and
 stays wherever it cannot is a better outcome than the compile-time version
 would have been.
 
-## 1. The same guard on `pop`
+`pop` is guarded too, by the same compare: `emit_stack_guard` takes the *slot*
+an access is about to use rather than `sp`, so `0 - 1` read as unsigned lands
+above any capacity and one unsigned test covers both ends. It costs the same as
+the push guard, which is to say nothing measurable -- `.text` is unchanged for
+both benchmarks, and both guards survive in the same two binaries (`generators`,
+`yield_from`), the frames that outlive the call that made them.
 
-`pop_value_info` reads `sp - 1` and never checks for zero. An underflow is the
-mirror image and has already bitten once: a generator whose entry block zeroed
-`sp` on every *resume* popped an empty stack, and since that stack lives in the
-heap frame the next push wrote *below* the buffer, into another generator's
-locals. That took two days of source-level bisection to find. The unsigned
-compare in `emit_stack_guard` catches an already-negative `sp` on the next
-push, which is one push too late to name the pop that did it.
-
-## 2. Work down the `ir-skip:` list
+## 1. Work down the `ir-skip:` list
 
 73 of 88 programs are emitted entirely from the IR, and the suite now proves the
 two paths agree on every one of them in a single run. That makes widening
@@ -52,7 +49,7 @@ coverage the cheap kind of work: each unit moved onto the IR path is checked
 against the emitter by the next `make test`. `PYIB_USE_IR=1` prints an
 `ir-skip:` line per unit that lowered and was then refused, which is the list.
 
-## 3. A failing fixed test still hides all four fuzzers
+## 2. A failing fixed test still hides all four fuzzers
 
 `run_compare.py` returns as soon as the fixed tests report a mismatch, so the
 harnesses run only on a fully green suite. That is backwards for the ones that
@@ -61,7 +58,7 @@ before a hand-written test happens to cross it, and the run that would have
 found it is the run where something else was already broken. Running them
 regardless and reporting both sets costs nothing but output.
 
-## 4. The suite now takes about twice as long
+## 3. The suite now takes about twice as long
 
 Every test compiles and runs twice. That is the point, and on this suite it is
 still a few minutes -- but it is worth knowing before the test count doubles

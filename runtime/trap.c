@@ -26,6 +26,23 @@ PYIB_COLD void pyib_trap_stack_overflow(const char *unit, int32_t slot,
     exit(1);
 }
 
+PYIB_COLD void pyib_trap_stack_underflow(const char *unit, int32_t slot,
+                                         int32_t capacity) {
+    /* The mirror image, and the one that has actually cost time. A generator's
+     * entry block zeroed `sp` the way every unit does -- correct for a frame
+     * that dies with the call, wrong for one that is saved and resumed -- so
+     * the loop's `FOR_ITER` popped a stack it had already emptied. `sp` went to
+     * -1 and the next push wrote *below* the buffer, into another generator's
+     * locals, because on the heap a frame's neighbour belongs to somebody else.
+     * Two days of bisecting source shapes; the trigger was never semantic. */
+    fprintf(stderr,
+            "pyib: internal error: operand stack of %s underflowed -- "
+            "pop from slot %d of a %d-slot frame\n"
+            "this is a bug in pyib, not in the program it compiled\n",
+            unit, slot, capacity);
+    exit(1);
+}
+
 PYIB_COLD void pyib_trap_bad_id(const char *kind, int32_t id, int32_t live) {
     /* Deliberately blunt about whose bug this is. Every other failure a
      * compiled program can report is the program's -- an IndexError, a bad
