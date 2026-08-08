@@ -65,6 +65,8 @@ extern int32_t pyib_string_table_capacity;
 #define PYIB_COLD
 #endif
 PYIB_COLD _Noreturn void pyib_trap_bad_id(const char *kind, int32_t id, int32_t live);
+PYIB_COLD _Noreturn void pyib_trap_stack_overflow(const char *unit, int32_t slot,
+                                                  int32_t capacity);
 
 /* An id payload as a table index -- strings here, and the list/dict/exception
  * tables further down, which are all indexed the same way. The emitter converts

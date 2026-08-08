@@ -10,6 +10,22 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+PYIB_COLD void pyib_trap_stack_overflow(const char *unit, int32_t slot,
+                                        int32_t capacity) {
+    /* Whose bug this is, again: the frame is sized from the code object's
+     * `co_stacksize`, so reaching here means the emitter pushed deeper than the
+     * bytecode says it can -- an opcode modelled with the wrong net effect on
+     * the stack. Before the frames were sized per unit there were 1024 slots to
+     * absorb that, and the store simply landed past the alloca: a list literal
+     * of 3033 strings came back as a report about Unicode case tables. */
+    fprintf(stderr,
+            "pyib: internal error: operand stack of %s overflowed -- "
+            "push to slot %d of a %d-slot frame\n"
+            "this is a bug in pyib, not in the program it compiled\n",
+            unit, slot, capacity);
+    exit(1);
+}
+
 PYIB_COLD void pyib_trap_bad_id(const char *kind, int32_t id, int32_t live) {
     /* Deliberately blunt about whose bug this is. Every other failure a
      * compiled program can report is the program's -- an IndexError, a bad

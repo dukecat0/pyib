@@ -29,7 +29,7 @@ Two properties follow, and they are the ones to protect:
 | God objects | `CompilerState` (~127 fields), `UnitState` | every table pointer and libc decl is a named field; `UnitState` duplicates 18 of them |
 | No module boundaries | `compiler.rs` declares the flat namespace deliberately | 26k lines, `use super::*`, everything `pub(crate)` |
 | Frontend is `dis` over a subprocess | `python_bridge.rs` | pinned to 3.12 bytecode, no source spans, reverse-engineers the CPython compiler's intent |
-| Simulated operand stack | `entry.rs:1019` | 1024-entry f64 + i32 array alloca'd per frame (~12KB) before SROA |
+| Simulated operand stack | `entry.rs:1210`, guarded in `stack.rs` | sized per unit from `co_stacksize` rather than 1024 now, with a bounds compare per push that mem2reg usually folds away |
 | `{f64, i32}` values | `types.rs` | 16 bytes, no exact integers past 2^53, struct returns |
 | Nothing is ever reclaimed | `free` appears only for table growth and scratch buffers | memory grows with *total* allocations, not live ones |
 | Stdlib types are hand-numbered tags + bespoke modules | `TAG_ARGPARSER = 16` + `argparse_builtins.rs` | ~3k lines across five `*_builtins.rs`; does not scale past a handful of types |
@@ -954,6 +954,52 @@ this work had moved against *the output binary carries nothing it does not
 use*. Moving the container tables in the next step took it back to 31,990,
 below the starting point, so that regression is gone. The check itself still
 costs what the table above says; it is simply no longer the largest term.
+
+### Trapping a stack overflow
+
+The same argument, one layer up. `push_value_info` GEPs *in bounds* into the
+frame's operand stack and never checks `sp`, so a push past the end is neither a
+trap nor a compile error: the store lands past the alloca, the value comes back
+wrong, and the program prints something plausible. That is how a list literal of
+3033 strings turned into a report about Unicode case tables. Sizing each unit to
+`co_stacksize` removed the fixed 1024-slot ceiling and the slack with it — the
+frame now fits exactly, so an emitter push the bytecode did not predict is over
+the end by one rather than by a thousand.
+
+`emit_stack_guard` compares `sp` against the frame's capacity on every push and
+calls `pyib_trap_stack_overflow`, worded like its neighbour:
+
+```
+pyib: internal error: operand stack of __main__:drive overflowed -- push to slot 2 of a 2-slot frame
+this is a bug in pyib, not in the program it compiled
+```
+
+**It is a runtime check because neither compile-time model can answer the
+question**, and both were tried against the suite before this one:
+
+* The emitter's **shadow stacks** are linear — one entry per `push_value`,
+  whichever branch actually runs — so at a merge they stand at the sum of the
+  branches rather than at `sp`. The two arms of `a if c else b` leave them one
+  deeper than the runtime stack ever gets, and every branching program in the
+  suite reported an overflow.
+* The specializer's **abstract stack** is CFG-correct, being a fixpoint over
+  per-block in-states, but not depth-faithful: `meet_state` clears the stack
+  whenever two predecessors disagree about its depth. Over a module body it
+  drifts to several times `co_stacksize` — 28 slots where the frame is 7.
+
+**Cost: none.** `.text` is byte-identical with and without the guard for `fib`
+(1,650) and `benchmark_n_queens` (6,870), and both run in the same time. `sp` is
+an alloca that mem2reg promotes, so in straight-line code the compare folds to a
+constant and the branch is gone before the back end sees it. The guard survives
+in exactly two of the test binaries — `generators` and `yield_from` — which are
+the units whose `sp` lives in a heap frame rather than an alloca, and which is
+where the corruption has actually happened: the generator that zeroed `sp` on
+every resume underflowed its stack and wrote *below* the buffer, into another
+generator's locals.
+
+That distribution is the argument for the check being unconditional rather than
+behind a flag. It disappears wherever it can be proven unnecessary and stays
+wherever it cannot.
 
 **Stage 1 — introduce the IR.** Define `pyib-ir` with its verifier and printer.
 Write a *bytecode* → IR lowerer reusing `python_bridge`, and codegen from IR. The

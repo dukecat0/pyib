@@ -125,6 +125,10 @@ runtime_api! {
     fn pyib_str_wellknown_init(none_id: I32, true_id: I32, false_id: I32) -> Void;
     fn pyib_str_of(value: F64, tag: I32) -> F64;
 
+    // The operand stack ran past the frame the unit was sized. Not reachable
+    // from any Python source, like `pyib_trap_bad_id` beside it in `trap.c`.
+    fn pyib_trap_stack_overflow(unit: Ptr, slot: I32, capacity: I32) -> Void;
+
     // Printing and equality. Both recurse into container elements at runtime,
     // because an element's tag is not known while emitting.
     fn pyib_print_value(value: F64, tag: I32, repr: I32) -> Void;
