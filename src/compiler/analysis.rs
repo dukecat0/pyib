@@ -87,11 +87,15 @@ pub(crate) fn const_json_runtime_value<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     match value {
         JsonValue::Number(number) => {
+            // `[1, 2.0]` is an int beside a float, and the bridge keeps them
+            // apart -- so an element literal is tagged the same way a bare one
+            // is by `const_tag`.
+            let tag = if number.is_f64() { TAG_FLOAT } else { TAG_INT };
             Ok(RuntimeValue::new(
                 state.f64_type.const_float(number.as_f64().ok_or_else(|| {
                 error_at(instruction, "numeric list constant is not supported")
                 })?),
-                tag_const(state, TAG_NUMBER),
+                tag_const(state, tag),
             ))
         }
         JsonValue::Bool(value) => Ok(RuntimeValue::new(
@@ -120,12 +124,20 @@ pub(crate) fn const_json_runtime_value<'ctx>(
     }
 }
 
+/// The tag a bytecode constant carries.
+///
+/// `dis` hands the constant over as Python wrote it and the JSON bridge keeps
+/// int and float apart, so `1` arrives as an integer and `1.0` as a float --
+/// which is why this is the one place the distinction never had to be inferred.
+/// It was discarded while there was a single number tag; it is the seed every
+/// other `int` in a program grows from now.
 pub(crate) fn const_tag(instruction: &PyInstruction) -> u64 {
     match instruction.argval {
         JsonValue::Bool(_) => TAG_BOOL,
         JsonValue::Null => TAG_NONE,
         JsonValue::String(ref value) if !value.starts_with("<code object ") => TAG_STRING,
-        _ => TAG_NUMBER,
+        JsonValue::Number(ref number) if !number.is_f64() => TAG_INT,
+        _ => TAG_FLOAT,
     }
 }
 
@@ -188,7 +200,7 @@ pub(crate) fn infer_unit_return_tag(
                 };
                 stack.push(Some(tag));
             }
-            "LOAD_SMALL_INT" => stack.push(Some(TAG_NUMBER)),
+            "LOAD_SMALL_INT" => stack.push(Some(TAG_INT)),
             "LOAD_NAME" | "LOAD_FAST" | "LOAD_GLOBAL" => {
                 if instruction.opname != "LOAD_FAST" {
                     if let Some(name) = extract_name(instruction) {
@@ -212,8 +224,13 @@ pub(crate) fn infer_unit_return_tag(
                 }
             }
             "UNARY_NEGATIVE" => {
-                let _ = stack.pop();
-                stack.push(Some(TAG_NUMBER));
+                // Negation keeps its operand's kind, so `-1` is still an int.
+                let value = stack.pop().flatten();
+                stack.push(match value {
+                    Some(TAG_INT) | Some(TAG_BOOL) => Some(TAG_INT),
+                    Some(TAG_FLOAT) => Some(TAG_FLOAT),
+                    _ => None,
+                });
             }
             "UNARY_NOT" => {
                 let _ = stack.pop();
@@ -254,9 +271,14 @@ pub(crate) fn infer_unit_return_tag(
                 stack.push(infer_binary_result_tag("%", lhs, rhs));
             }
             "BINARY_SUBTRACT" | "BINARY_MULTIPLY" | "INPLACE_MULTIPLY" | "BINARY_FLOOR_DIVIDE" => {
-                let _ = stack.pop();
-                let _ = stack.pop();
-                stack.push(Some(TAG_NUMBER));
+                let rhs = stack.pop().flatten();
+                let lhs = stack.pop().flatten();
+                let symbol = match instruction.opname.as_str() {
+                    "BINARY_SUBTRACT" => "-",
+                    "BINARY_FLOOR_DIVIDE" => "//",
+                    _ => "*",
+                };
+                stack.push(infer_binary_result_tag(symbol, lhs, rhs));
             }
             "COMPARE_OP" | "CONTAINS_OP" | "IS_OP" => {
                 let _ = stack.pop();
@@ -436,7 +458,7 @@ pub(crate) fn infer_unit_return_tag(
                     | Some(CallTarget::Sum)
                     | Some(CallTarget::Abs)
                     | Some(CallTarget::Int)
-                    | Some(CallTarget::Float) => Some(TAG_NUMBER),
+                    | Some(CallTarget::Float) => Some(TAG_FLOAT),
                     Some(CallTarget::Bool) => Some(TAG_BOOL),
                     // Calling a value: a class constructs an instance, and
                     // anything else traps, so TAG_OBJECT is the only tag that
@@ -472,7 +494,7 @@ pub(crate) fn infer_unit_return_tag(
                     Some(CallTarget::ListMethod(name)) => {
                         let _ = stack.pop();
                         match name.as_str() {
-                            "append" | "count" | "index" | "sort" | "reverse" => Some(TAG_NUMBER),
+                            "append" | "count" | "index" | "sort" | "reverse" => Some(TAG_FLOAT),
                             "pop" => None,
                             _ => None,
                         }
@@ -484,7 +506,7 @@ pub(crate) fn infer_unit_return_tag(
                     // to be handled where it does reach here.
                     Some(CallTarget::SharedMethod(_)) => {
                         let _ = stack.pop();
-                        Some(TAG_NUMBER)
+                        Some(TAG_FLOAT)
                     }
                     // Constructing an instance yields TAG_OBJECT. A method's
                     // return tag is not resolved here, since the receiver's
@@ -494,7 +516,7 @@ pub(crate) fn infer_unit_return_tag(
                         let _ = stack.pop();
                         None
                     }
-                    Some(CallTarget::BuildClass) => Some(TAG_NUMBER),
+                    Some(CallTarget::BuildClass) => Some(TAG_FLOAT),
                     Some(CallTarget::ModuleRef(_)) => None,
                     // Declared per function in the stdlib registry: most return
                     // a string, `isabs`/`exists` a bool, `splitext` a tuple,
@@ -582,12 +604,26 @@ pub(crate) fn infer_binary_result_tag(symbol: &str, lhs: Option<u64>, rhs: Optio
         "+" | "+=" if lhs == Some(TAG_STRING) || rhs == Some(TAG_STRING) => Some(TAG_STRING),
         "%" | "%=" if lhs == Some(TAG_STRING) => Some(TAG_STRING),
         // `/` joins when the left side is a Path, so it only yields a number
-        // when the left side is known to be one. Claiming TAG_NUMBER regardless
+        // when the left side is known to be one. Claiming TAG_FLOAT regardless
         // made a function returning `Path(a) / b` report a number, and the
         // caller then rendered the path's string id as a float.
         "/" | "/=" if lhs == Some(TAG_PATH) => Some(TAG_PATH),
-        "/" | "/=" => (lhs == Some(TAG_NUMBER)).then_some(TAG_NUMBER),
-        "+" | "+=" | "-" | "-=" | "*" | "*=" | "//" | "//=" | "%" | "%=" => Some(TAG_NUMBER),
+        // True division answers a float whatever it divides, so `4 / 2` is
+        // `2.0` -- but only once the left side is known to be numeric at all.
+        "/" | "/=" => matches!(lhs, Some(TAG_FLOAT) | Some(TAG_INT)).then_some(TAG_FLOAT),
+        // Everything else follows its operands: two ints give an int, a float
+        // anywhere gives a float, and an operand whose tag never settled leaves
+        // the result unsettled. Claiming TAG_FLOAT unconditionally is what made
+        // a function returning `a + b` on two ints report a float.
+        "+" | "+=" | "-" | "-=" | "*" | "*=" | "//" | "//=" | "%" | "%=" => {
+            match (lhs?, rhs?) {
+                (TAG_INT, TAG_INT) | (TAG_INT, TAG_BOOL) | (TAG_BOOL, TAG_INT)
+                | (TAG_BOOL, TAG_BOOL) => Some(TAG_INT),
+                (TAG_FLOAT, TAG_FLOAT) | (TAG_FLOAT, TAG_INT) | (TAG_INT, TAG_FLOAT)
+                | (TAG_FLOAT, TAG_BOOL) | (TAG_BOOL, TAG_FLOAT) => Some(TAG_FLOAT),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -2142,7 +2178,9 @@ mod tests {
                 instruction("RETURN_CONST").val(json!(2)),
             ],
         );
-        assert_eq!(return_tag(&unit), Some(TAG_NUMBER));
+        // Two integer literals, so the tag they collapse to is TAG_INT. It was
+        // TAG_FLOAT while both kinds of number shared a tag.
+        assert_eq!(return_tag(&unit), Some(TAG_INT));
     }
 
     #[test]
@@ -2218,7 +2256,7 @@ mod tests {
                 instruction("RETURN_VALUE"),
             ],
         );
-        assert_eq!(return_tag(&unit), Some(TAG_NUMBER));
+        assert_eq!(return_tag(&unit), Some(TAG_FLOAT));
     }
 
     #[test]
@@ -2252,8 +2290,10 @@ mod tests {
         ];
 
         let tags = infer_function_return_tags(&units);
-        assert_eq!(tags.get("f"), Some(&Some(TAG_NUMBER)));
-        assert_eq!(tags.get("g"), Some(&Some(TAG_NUMBER)));
+        // `g` returns an integer literal and `f` returns `g()`, so TAG_INT is
+        // what propagates.
+        assert_eq!(tags.get("f"), Some(&Some(TAG_INT)));
+        assert_eq!(tags.get("g"), Some(&Some(TAG_INT)));
     }
 
     #[test]
@@ -2283,35 +2323,37 @@ mod tests {
             Some(TAG_STRING)
         );
         assert_eq!(
-            infer_binary_result_tag("+", Some(TAG_NUMBER), Some(TAG_NUMBER)),
-            Some(TAG_NUMBER)
+            infer_binary_result_tag("+", Some(TAG_FLOAT), Some(TAG_FLOAT)),
+            Some(TAG_FLOAT)
         );
     }
 
     #[test]
     fn percent_formats_only_when_the_left_side_is_a_string() {
         assert_eq!(
-            infer_binary_result_tag("%", Some(TAG_STRING), Some(TAG_NUMBER)),
+            infer_binary_result_tag("%", Some(TAG_STRING), Some(TAG_FLOAT)),
             Some(TAG_STRING)
         );
+        // A number on the left is arithmetic rather than formatting -- and with
+        // a string on the right it is not arithmetic either, so nothing settles.
         assert_eq!(
-            infer_binary_result_tag("%", Some(TAG_NUMBER), Some(TAG_STRING)),
-            Some(TAG_NUMBER)
+            infer_binary_result_tag("%", Some(TAG_FLOAT), Some(TAG_STRING)),
+            None
         );
     }
 
     #[test]
     fn division_joins_paths_and_only_divides_known_numbers() {
-        // `Path(a) / b` is a join, not a division. Reporting TAG_NUMBER here
+        // `Path(a) / b` is a join, not a division. Reporting TAG_FLOAT here
         // made callers render the path's string id as a float.
         assert_eq!(
             infer_binary_result_tag("/", Some(TAG_PATH), Some(TAG_STRING)),
             Some(TAG_PATH)
         );
         assert_eq!(
-            infer_binary_result_tag("/", Some(TAG_NUMBER), Some(TAG_NUMBER)),
-            Some(TAG_NUMBER)
+            infer_binary_result_tag("/", Some(TAG_FLOAT), Some(TAG_FLOAT)),
+            Some(TAG_FLOAT)
         );
-        assert_eq!(infer_binary_result_tag("/", None, Some(TAG_NUMBER)), None);
+        assert_eq!(infer_binary_result_tag("/", None, Some(TAG_FLOAT)), None);
     }
 }

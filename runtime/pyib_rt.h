@@ -73,6 +73,9 @@ PYIB_COLD _Noreturn void pyib_trap_stack_overflow(const char *unit, int32_t slot
                                                   int32_t capacity);
 PYIB_COLD _Noreturn void pyib_trap_stack_underflow(const char *unit, int32_t slot,
                                                    int32_t capacity);
+/* Unlike the three above, this one *is* reachable from Python source: it is a
+ * `math` argument the compiled program cannot answer for. */
+PYIB_COLD _Noreturn void pyib_trap_math(const char *what);
 
 /* Frame regions -- MEMORY.md Layer 0, implemented in `regions.c`.
  *
@@ -185,6 +188,27 @@ double pyib_str_from_number(double value);
 #define PYIB_NUMBER_BUFFER 32
 int32_t pyib_format_number(char *out, double value);
 
+/* The same for a Python `int`, which needs no shortest-form search: the value
+ * is integral, so its digits are its digits. Split out from the above because
+ * the two now render differently -- `42` against `42.0` -- which is the whole
+ * observable point of having separate tags. */
+int32_t pyib_format_int(char *out, double value);
+
+/* ------------------------------------------------------------------- math */
+
+/* `math.factorial`, exactly, or a trap.
+ *
+ * Here rather than in the emitter because it is a loop, and here rather than in
+ * libm because libm has no such function -- `tgamma` is the float version and
+ * rounds. It is also the one `math` member that can leave the range a double
+ * counts exactly in: 19! is already past 2^53. Refusing there is the bargain
+ * `emit_integer_range_check` makes for `*`, applied to the same arithmetic
+ * under a different name.
+ *
+ * A negative or non-integral argument is a ValueError in CPython; the runtime
+ * cannot raise one, so it traps with a message that says which. */
+double pyib_math_factorial(double n);
+
 /* One substitution into a constant template: `prefix + str(arg) + suffix`. The
  * halves are pointers into the generated module, not string ids; `extra_chars`
  * is their combined length in characters. See the definition for why both. */
@@ -217,7 +241,7 @@ double pyib_str_of(double value, int32_t tag);
  * `tags_match_the_runtime_header` test in `src/runtime_api.rs` asserts it, so a
  * renumbering on either side fails `cargo test` rather than silently sending a
  * value down the wrong arm here. */
-#define PYIB_TAG_NUMBER 0
+#define PYIB_TAG_FLOAT 0
 #define PYIB_TAG_BOOL 1
 #define PYIB_TAG_RANGE 2
 #define PYIB_TAG_SLICE 3
@@ -235,6 +259,10 @@ double pyib_str_of(double value, int32_t tag);
 #define PYIB_TAG_GENERATOR 15
 #define PYIB_TAG_ARGPARSER 16
 #define PYIB_TAG_UNSET 17
+/* A Python `int`. The payload is a `double` like PYIB_TAG_FLOAT's -- the split
+ * is of *type*, not of storage, which is what keeps mixed arithmetic free. See
+ * `TAG_INT` in src/compiler/types.rs. */
+#define PYIB_TAG_INT 18
 
 /* ----------------------------------------------------------- id tables */
 
@@ -324,8 +352,11 @@ int32_t pyib_value_cmp(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag)
 void pyib_list_sort(double id);
 void pyib_list_reverse(double id);
 
-/* Whole-list scans. `min_max` reports the winner's tag through `out_tag`. */
-double pyib_list_sum(double id);
+/* Whole-list scans. Both report a tag through `out_tag`: `min_max` because the
+ * winner may be a string, and `sum` because summing ints gives an int and
+ * summing anything else gives a float -- a distinction the caller cannot make
+ * for itself, since it depends on every element. */
+double pyib_list_sum(double id, int32_t *out_tag);
 double pyib_list_min_max(double id, bool want_max, int32_t *out_tag);
 
 /* Build a fresh list: a copy (optionally reversed), or a dict's key, value or
@@ -383,7 +414,8 @@ void pyib_print_value(double value, int32_t tag, int32_t repr);
 /* Structural equality, the `==` Python means: `[1, 2] == [1, 2]` is true for
  * two distinct lists, and nesting is unbounded.
  *
- * Numbers and bools compare across their two tags, so `1 == True`. Everything
+ * Floats, ints and bools compare across their three tags, so `1 == True` and
+ * `1 == 1.0`. Everything
  * else must carry the same tag, so `None == 0` and `[1] == (1,)` are both
  * false. Strings and paths compare by content, sequences element-wise, dicts
  * key-by-key regardless of order; anything else compares by payload, which is

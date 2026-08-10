@@ -3,15 +3,18 @@ use super::*;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum AbstractType {
     Bottom,
-    Number,
-    /// A `Number` that is provably a Python *int* rather than a float.
+    /// Numeric, but of unknown kind -- what an `int` and a `float` meet at.
     ///
-    /// pyib has one number type, so this is a compile-time distinction only --
-    /// nothing about the emitted value changes. It exists for the 2^53 check:
-    /// past that a double stops representing every integer, and only where both
-    /// operands are known ints does CPython's exact arithmetic diverge from what
-    /// pyib computes. A float operand means the double *is* the answer, which is
-    /// why `1e300 * 2` must not be flagged. See `integer_ops`.
+    /// This used to mean "a number", with `Integer` refining it, because there
+    /// was one number tag and the refinement bought only the 2^53 check. The
+    /// two have their own tags now and print differently, so a name holding an
+    /// int on one path and a float on another has no single tag: this is that
+    /// state. It stays unboxable -- both kinds keep a `double` payload -- but
+    /// `stable_tag_locals` can no longer name its tag.
+    Number,
+    /// Provably a Python `float`.
+    Float,
+    /// Provably a Python `int`.
     Integer,
     Bool,
     String,
@@ -33,24 +36,27 @@ impl AbstractType {
             (Bottom, value) | (value, Bottom) => value,
             (Top, _) | (_, Top) => Top,
             (left, right) if left == right => left,
-            // `Integer` sits under `Number`, so the two agree that the value is
-            // numeric. Widening to `Top` here would cost the unboxing
-            // `number_locals` gives a name assigned an int on one path and a
-            // float on another -- and give up a tag that is not in doubt.
+            // An int meeting a float is still numeric, and worth saying so:
+            // both keep a `double` payload, so the name is still unboxable and
+            // arithmetic on it still skips the string dispatch. What it is not
+            // is *typed* -- see `stable_tag_for`, which answers `None` here.
             //
             // `Bool` is deliberately not part of this. Python calls it an int,
             // but pyib gives it its own runtime tag, and that tag is what makes
-            // it print as `True` rather than `1`; meeting it into a number would
-            // let `stable_tag_locals` hand out TAG_NUMBER and lose that.
-            (Integer, Number) | (Number, Integer) => Number,
+            // it print as `True` rather than `1`.
+            (Integer, Float) | (Float, Integer) => Number,
+            (Number, Float) | (Float, Number) => Number,
+            (Number, Integer) | (Integer, Number) => Number,
             _ => Top,
         }
     }
 
-    /// Whether this is numeric at all. `Integer` is a `Number`, so the two
-    /// cannot be told apart by `==` where only numeric-ness is being asked.
+    /// Whether this is numeric at all, whichever kind of number it is.
     pub(crate) fn is_number(self) -> bool {
-        matches!(self, AbstractType::Number | AbstractType::Integer)
+        matches!(
+            self,
+            AbstractType::Number | AbstractType::Float | AbstractType::Integer
+        )
     }
 }
 
@@ -175,7 +181,8 @@ impl TypeState {
 
 pub(crate) fn return_tag_to_abstract(tag: u64) -> AbstractType {
     match tag {
-        TAG_NUMBER => AbstractType::Number,
+        TAG_FLOAT => AbstractType::Float,
+        TAG_INT => AbstractType::Integer,
         TAG_BOOL => AbstractType::Bool,
         TAG_STRING => AbstractType::String,
         TAG_LIST => AbstractType::List,
@@ -201,7 +208,7 @@ pub(crate) fn abstract_const_type(instruction: &PyInstruction) -> AbstractType {
         // is what lets the 2^53 check fire only where CPython would have been
         // exact and pyib is not.
         JsonValue::Number(number) if !number.is_f64() => AbstractType::Integer,
-        _ => AbstractType::Number,
+        _ => AbstractType::Float,
     }
 }
 
@@ -309,6 +316,7 @@ pub(crate) fn transfer_instruction(
             // int stays an int and needs no check of its own.
             state.stack.push(match value {
                 AbstractType::Integer => AbstractType::Integer,
+                AbstractType::Float => AbstractType::Float,
                 AbstractType::Number => AbstractType::Number,
                 _ => AbstractType::Top,
             });
@@ -351,16 +359,22 @@ pub(crate) fn transfer_instruction(
                 }
                 // True division is the one arm that leaves the integers behind:
                 // `3 / 2` is 1.5, and even `4 / 2` is a float in Python.
-                "/" | "/=" if lhs.is_number() && rhs.is_number() => AbstractType::Number,
+                "/" | "/=" if lhs.is_number() && rhs.is_number() => AbstractType::Float,
                 "+" | "+=" | "-" | "-=" | "*" | "*=" | "//" | "//=" | "%" | "%="
                     if both_integers =>
                 {
                     AbstractType::Integer
                 }
+                // A float anywhere gives a float; a number of unknown kind
+                // leaves the result unknown too.
                 "+" | "+=" | "-" | "-=" | "*" | "*=" | "//" | "//=" | "%" | "%="
                     if lhs.is_number() && rhs.is_number() =>
                 {
-                    AbstractType::Number
+                    if lhs == AbstractType::Number || rhs == AbstractType::Number {
+                        AbstractType::Number
+                    } else {
+                        AbstractType::Float
+                    }
                 }
                 _ => AbstractType::Top,
             };
@@ -850,14 +864,25 @@ pub(crate) fn analyze_unit(
         if deleted_names.contains(&name) {
             continue;
         }
-        let always_number = in_states.iter().chain(out_states.iter()).all(|state| {
-            matches!(
-                state.locals.get(&name),
-                None | Some(AbstractType::Number)
-                    | Some(AbstractType::Integer)
-                    | Some(AbstractType::Bottom)
-            )
-        });
+        // Unboxable when the name holds *one* numeric kind everywhere -- always
+        // a float, or always an int. Both keep a `double` payload, so either one
+        // unboxes to the same bare `f64`; what differs is the tag, and
+        // `stable_tag_locals` is what carries it for an unboxed name.
+        //
+        // `Number` -- an int on one path and a float on another -- is
+        // deliberately excluded, and that exclusion is the whole subtlety here.
+        // Unboxing discards the tag, so a name whose kind *varies* has no tag to
+        // put back: it would load as a float and print `4.0` where the program
+        // wrote `4`. `unstable_tag_is_not_restored` in
+        // `tests/branch_tag_merge.py` is exactly that case, and it caught this.
+        let single_numeric_kind = |kind: AbstractType| {
+            in_states.iter().chain(out_states.iter()).all(|state| {
+                matches!(state.locals.get(&name), None | Some(AbstractType::Bottom))
+                    || state.locals.get(&name) == Some(&kind)
+            })
+        };
+        let always_number =
+            single_numeric_kind(AbstractType::Float) || single_numeric_kind(AbstractType::Integer);
         if always_number {
             number_locals.insert(name.clone());
         }
@@ -901,9 +926,12 @@ pub(crate) fn stable_tag_for(
         }
     }
     match found? {
-        // Both are TAG_NUMBER at runtime; `Integer` is a compile-time refinement
-        // with no tag of its own.
-        AbstractType::Number | AbstractType::Integer => Some(TAG_NUMBER),
+        AbstractType::Float => Some(TAG_FLOAT),
+        AbstractType::Integer => Some(TAG_INT),
+        // Numeric, but an int on one path and a float on another, so there is
+        // no single tag to hand out. This answered TAG_FLOAT while both kinds
+        // shared it.
+        AbstractType::Number => None,
         AbstractType::Bool => Some(TAG_BOOL),
         AbstractType::String => Some(TAG_STRING),
         AbstractType::List => Some(TAG_LIST),
@@ -955,13 +983,24 @@ pub(crate) fn emit_load_local<'ctx>(
                 .build_load(state.f64_type, *value, "load_num_local")
                 .map_err(builder_error)?
                 .into_float_value();
+            // Which kind of number is `stable_tag_locals`' answer, not an
+            // assumption: an unboxed name holds a bare `double`, and only the
+            // lattice knows whether the program calls it an int or a float.
+            // `number_locals` admits a name only where that answer is the same
+            // everywhere, so there is always one to give.
+            let tag = unit
+                .known_tag_locals
+                .get(name)
+                .copied()
+                .filter(|tag| is_numeric_tag(*tag))
+                .unwrap_or(TAG_FLOAT);
             push_value_info(
                 state,
                 unit,
                 StackValueInfo {
-                    runtime: RuntimeValue::new(loaded, tag_const(state, TAG_NUMBER)),
+                    runtime: RuntimeValue::new(loaded, tag_const(state, tag)),
                     known_string_id: None,
-                    known_tag: Some(TAG_NUMBER),
+                    known_tag: Some(tag),
                     known_argparser_id: None,
                 },
             )
@@ -1021,7 +1060,17 @@ pub(crate) fn emit_store_local<'ctx>(
                 .build_store(*value, value_info.runtime.payload())
                 .map_err(builder_error)?;
             unit.known_string_locals.remove(name);
-            unit.known_tag_locals.insert(name.to_owned(), TAG_NUMBER);
+            // Which kind of number was stored, not "a number". Recording
+            // TAG_FLOAT unconditionally was right while that was the only
+            // number tag; now it overwrites the very fact `stable_tag_locals`
+            // established, and every `for i in range(n)` inside a function
+            // printed `0.0` because the loop's own `STORE_FAST` said so.
+            let stored = value_info
+                .known_tag
+                .or_else(|| value_info.runtime.tag().get_zero_extended_constant())
+                .filter(|tag| is_numeric_tag(*tag))
+                .unwrap_or(TAG_FLOAT);
+            unit.known_tag_locals.insert(name.to_owned(), stored);
         }
         LocalRepr::Tagged { value, tag } => {
             state
@@ -1074,10 +1123,20 @@ pub(crate) fn emit_guard_number<'ctx>(
     state: &mut CompilerState<'ctx>,
     value_info: StackValueInfo<'ctx>,
 ) -> Result<(), String> {
-    if value_info.known_tag == Some(TAG_NUMBER) {
+    // Any numeric tag passes, not just TAG_FLOAT. A `number_local` holds a
+    // bare `double` and both an int and a float are one -- the guard is about
+    // whether the value *is* a number, which is what unboxing it needs, and
+    // never about which kind. Checking for TAG_FLOAT alone made every unboxed
+    // integer local exit(1) the moment the tags were split.
+    if value_info.known_tag.is_some_and(is_numeric_tag) {
         return Ok(());
     }
-    if value_info.runtime.tag().get_zero_extended_constant() == Some(TAG_NUMBER) {
+    if value_info
+        .runtime
+        .tag()
+        .get_zero_extended_constant()
+        .is_some_and(is_numeric_tag)
+    {
         return Ok(());
     }
 
@@ -1091,14 +1150,22 @@ pub(crate) fn emit_guard_number<'ctx>(
     let ok_bb = state.context.append_basic_block(function, "num_guard_ok");
     let fail_bb = state.context.append_basic_block(function, "num_guard_fail");
 
+    let numeric_tag = |tag: u64, name: &str| {
+        state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                value_info.runtime.tag(),
+                tag_const(state, tag),
+                name,
+            )
+            .map_err(builder_error)
+    };
+    let is_float = numeric_tag(TAG_FLOAT, "is_float_tag")?;
+    let is_int = numeric_tag(TAG_INT, "is_int_tag")?;
     let is_number = state
         .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            value_info.runtime.tag(),
-            tag_const(state, TAG_NUMBER),
-            "is_number_tag",
-        )
+        .build_or(is_float, is_int, "is_number_tag")
         .map_err(builder_error)?;
     state
         .builder
@@ -1429,36 +1496,43 @@ mod tests {
     }
 
     #[test]
-    fn integer_is_a_number_but_bool_is_not() {
+    fn an_int_and_a_float_meet_at_a_number_with_no_tag() {
         use AbstractType::*;
-        // Meeting the two keeps the value numeric, so a name assigned an int on
-        // one path and a float on another is still unboxed.
-        assert_eq!(Integer.meet(Number), Number);
-        assert_eq!(Number.meet(Integer), Number);
+        // Meeting the two keeps the value numeric -- both kinds keep a `double`
+        // payload, so the name is still unboxable and arithmetic on it still
+        // skips the string dispatch. What it is no longer is *typed*.
+        assert_eq!(Integer.meet(Float), Number);
+        assert_eq!(Float.meet(Integer), Number);
         assert_eq!(Integer.meet(Integer), Integer);
-        assert!(Integer.is_number());
+        assert_eq!(Float.meet(Float), Float);
+        assert!(Integer.is_number() && Float.is_number() && Number.is_number());
 
         // Bool stays out of it: its runtime tag is what prints `True` rather
-        // than `1`, and meeting it into a number would let `stable_tag_locals`
-        // hand out TAG_NUMBER and lose that.
+        // than `1`.
         assert_eq!(Integer.meet(Bool), Top);
-        assert_eq!(Number.meet(Bool), Top);
+        assert_eq!(Float.meet(Bool), Top);
 
-        // Both are TAG_NUMBER at runtime; `Integer` adds no tag of its own.
         let states = [TypeState::bottom()];
-        let mut with_int = TypeState::bottom();
-        with_int.locals.insert("x".to_owned(), Integer);
+        let tag_of = |ty| {
+            let mut state = TypeState::bottom();
+            state.locals.insert("x".to_owned(), ty);
+            stable_tag_for("x", &states, &[state])
+        };
+        assert_eq!(tag_of(Integer), Some(TAG_INT));
+        assert_eq!(tag_of(Float), Some(TAG_FLOAT));
         assert_eq!(
-            stable_tag_for("x", &states, &[with_int]),
-            Some(TAG_NUMBER),
-            "an integer local still carries TAG_NUMBER"
+            tag_of(Number),
+            None,
+            "an int on one path and a float on another has no single tag"
         );
     }
 
     #[test]
     fn an_integer_local_is_still_unboxed() {
-        // `Integer` is a refinement of `Number`, so it must not cost the
-        // unboxing `number_locals` already gave these.
+        // An `int` and a `float` share a `double` payload, so giving them
+        // separate tags must not cost the unboxing either one already had.
+        // That is the property the pair has and a packed representation, where
+        // the tag lives inside the value, does not.
         let unit = function(
             "f",
             vec![

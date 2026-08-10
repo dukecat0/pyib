@@ -279,7 +279,8 @@ fn emit_sequence_iter_item<'ctx>(
     current: FloatValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     if !state.uses_list && !state.uses_dict {
-        return Ok(RuntimeValue::new(current, tag_const(state, TAG_NUMBER)));
+        // Nothing else can be iterated here, so this is a range counter: an int.
+        return Ok(RuntimeValue::new(current, tag_const(state, TAG_INT)));
     }
 
     let current_block = state
@@ -438,7 +439,7 @@ fn emit_sequence_iter_item<'ctx>(
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(tag_ptr, tag_const(state, TAG_NUMBER))
+        .build_store(tag_ptr, tag_const(state, TAG_INT))
         .map_err(builder_error)?;
     state
         .builder

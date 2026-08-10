@@ -1399,7 +1399,7 @@ pub(crate) fn emit_code_unit<'ctx>(
                 .map_err(builder_error)?;
             state
                 .builder
-                .build_store(tag, tag_const(state, TAG_NUMBER))
+                .build_store(tag, tag_const(state, TAG_FLOAT))
                 .map_err(builder_error)?;
             local_reprs.insert(name, LocalRepr::Tagged { value, tag });
         }
@@ -1650,11 +1650,11 @@ pub(crate) fn emit_code_unit<'ctx>(
             //
             // The tag map is the one that miscompiles rather than merely
             // deoptimising: `if flag: s = "ab"` / `else: s = 5` leaves the
-            // else-branch's TAG_NUMBER in the map, so `s + s` after the merge
+            // else-branch's TAG_FLOAT in the map, so `s + s` after the merge
             // adds the string *ids* on the branch where `s` really is a string,
             // and `len(x)` picks the list path over a string and reads the
             // wrong table. Unboxed locals are unaffected: `LocalRepr::Number`
-            // reports TAG_NUMBER from the representation itself, not from here.
+            // reports TAG_FLOAT from the representation itself, not from here.
             //
             // It resets to the unit-wide provable tags rather than to nothing.
             // Clearing outright also loses the names that never change type,

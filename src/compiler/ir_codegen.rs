@@ -247,7 +247,11 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         Tag::Bool => Some(TAG_BOOL),
         Tag::Range => Some(TAG_RANGE),
         Tag::None => Some(TAG_NONE),
-        Tag::Int | Tag::Float | Tag::Number => Some(TAG_NUMBER),
+        Tag::Int => Some(TAG_INT),
+        Tag::Float => Some(TAG_FLOAT),
+        // Numeric but of unknown kind, so there is no single tag to hand out.
+        // All three answered TAG_FLOAT while that was the only number tag.
+        Tag::Number => None,
         // What routes `e.args` to the exception tables rather than to an
         // attribute slot, and what makes a `CALL` on a class build an exception
         // rather than an object -- both decisions the emitter takes off exactly
@@ -301,8 +305,8 @@ fn import_source(state: &CompilerState<'_>, unit_name: &str, module: &str, offse
 /// handles every tag, so it is safe rather than merely unproven.
 fn can_stringify(tag: ir::tags::Tag) -> bool {
     match known_tag_of(tag) {
-        Some(TAG_STRING) | Some(TAG_PATH) | Some(TAG_BOOL) | Some(TAG_NUMBER) | Some(TAG_NONE)
-        | Some(TAG_EXCEPTION) => true,
+        Some(TAG_STRING) | Some(TAG_PATH) | Some(TAG_BOOL) | Some(TAG_FLOAT) | Some(TAG_INT)
+        | Some(TAG_NONE) | Some(TAG_EXCEPTION) => true,
         Some(_) => false,
         None => true,
     }
@@ -836,7 +840,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             .build_alloca(state.i32_type, &format!("{ident}_tag"))
             .map_err(builder_error)?;
         // Zeroed so a local read before its first store is a deterministic
-        // `0`/TAG_NUMBER rather than whatever the frame held. CPython raises
+        // `0`/TAG_FLOAT rather than whatever the frame held. CPython raises
         // UnboundLocalError; pyib has no unbound locals anywhere, so this
         // matches the emitter rather than improving on it.
         //
@@ -1429,7 +1433,7 @@ fn emit_inst<'ctx>(
         ir::Inst::MakeFunction { dst, .. } => {
             values.insert(
                 *dst,
-                RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_NUMBER)),
+                RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_FLOAT)),
             );
         }
         ir::Inst::GetAttr { dst, obj, name } => {
@@ -1581,12 +1585,17 @@ fn emit_inst<'ctx>(
         ir::Inst::Un { dst, op, val } => {
             let operand = lookup(values, *val, &func.name)?;
             let result = match op {
+                // `-x` keeps its operand's type, so `-1` stays an int.
                 ir::UnOp::Neg => RuntimeValue::new(
                     state
                     .builder
                     .build_float_neg(operand.payload(), "ir_neg")
                     .map_err(builder_error)?,
-                    tag_const(state, TAG_NUMBER),
+                    match known_tag_of(tags.tag(*val)) {
+                        Some(TAG_INT) | Some(TAG_BOOL) => tag_const(state, TAG_INT),
+                        Some(TAG_FLOAT) => tag_const(state, TAG_FLOAT),
+                        _ => operand.tag(),
+                    },
                 ),
                 ir::UnOp::Not => {
                     // Through the emitter's truthiness, so `not x` and `if x:`
@@ -2003,13 +2012,10 @@ fn emit_inst<'ctx>(
                 }
                 ir::Builtin::Len => {
                     let len = emit_len_value(state, scratch, bound[0])?;
-                    RuntimeValue::new(len, tag_const(state, TAG_NUMBER))
+                    RuntimeValue::new(len, tag_const(state, TAG_INT))
                 }
                 ir::Builtin::Str => emit_to_string(state, bound[0])?,
-                ir::Builtin::Sum => {
-                    let sum = emit_list_sum(state, scratch, bound[0].runtime)?;
-                    RuntimeValue::new(sum, tag_const(state, TAG_NUMBER))
-                }
+                ir::Builtin::Sum => emit_list_sum(state, scratch, bound[0].runtime)?,
                 ir::Builtin::Min | ir::Builtin::Max => {
                     let want_max = matches!(builtin, ir::Builtin::Max);
                     emit_list_min_max(state, scratch, bound[0].runtime, want_max)?
@@ -2045,9 +2051,17 @@ fn emit_inst<'ctx>(
                     let instruction = placeholder_instruction("CALL", 0);
                     let out =
                         emit_numeric_conversion(state, scratch, &instruction, bound[0], want_int)?;
-                    RuntimeValue::new(out, tag_const(state, TAG_NUMBER))
+                    RuntimeValue::new(
+                        out,
+                        tag_const(state, if want_int { TAG_INT } else { TAG_FLOAT }),
+                    )
                 }
                 ir::Builtin::Abs => {
+                    let kind = match known_tag_of(tags.tag(args[0])) {
+                        Some(TAG_INT) | Some(TAG_BOOL) => tag_const(state, TAG_INT),
+                        Some(TAG_FLOAT) => tag_const(state, TAG_FLOAT),
+                        _ => bound[0].runtime.tag(),
+                    };
                     let value = bound[0].runtime.payload();
                     let neg = state
                         .builder
@@ -2068,7 +2082,7 @@ fn emit_inst<'ctx>(
                         .build_select(is_negative, neg, value, "ir_abs")
                         .map_err(builder_error)?
                         .into_float_value(),
-                        tag_const(state, TAG_NUMBER),
+                        kind,
                     )
                 }
             };
@@ -2139,7 +2153,7 @@ fn emit_inst<'ctx>(
         ir::Inst::Import { dst, .. } => {
             values.insert(
                 *dst,
-                RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_NUMBER)),
+                RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_FLOAT)),
             );
         }
         // A class is the one imported thing pyib can carry as a value, and
@@ -2156,7 +2170,7 @@ fn emit_inst<'ctx>(
                 ),
                 None => RuntimeValue::new(
                     state.f64_type.const_float(0.0),
-                    tag_const(state, TAG_NUMBER),
+                    tag_const(state, TAG_FLOAT),
                 ),
             };
             values.insert(*dst, value);
@@ -2307,19 +2321,21 @@ fn emit_const<'ctx>(
         ),
         // One runtime number type, so both land on the same tag. The IR keeps
         // them apart for the analyses; nothing survives to here.
+        // The IR kept these apart for the analyses all along; the distinction
+        // survives to the emitted value now too.
         ir::Const::Int(number) => RuntimeValue::new(
             state.f64_type.const_float(*number as f64),
-            tag_const(state, TAG_NUMBER),
+            tag_const(state, TAG_INT),
         ),
         ir::Const::Float(number) => RuntimeValue::new(
             state.f64_type.const_float(*number),
-            tag_const(state, TAG_NUMBER),
+            tag_const(state, TAG_FLOAT),
         ),
         // Never read: `MakeFunction` is the only consumer, and it discards it.
         // The emitter pushes the same placeholder here.
         ir::Const::CodeObject(_) => RuntimeValue::new(
             state.f64_type.const_float(0.0),
-            tag_const(state, TAG_NUMBER),
+            tag_const(state, TAG_FLOAT),
         ),
         // Built element by element rather than carried across as a literal:
         // the elements are constants themselves, so this appends each one to a

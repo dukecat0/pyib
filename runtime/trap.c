@@ -56,3 +56,12 @@ PYIB_COLD void pyib_trap_bad_id(const char *kind, int32_t id, int32_t live) {
             kind, id, live);
     exit(1);
 }
+
+PYIB_COLD void pyib_trap_math(const char *what) {
+    /* Not a compiler bug, unlike its neighbours above: a program asked `math`
+     * for something it cannot answer -- a factorial of a negative number, or
+     * one whose result stopped being exact. Worded for the person who wrote the
+     * program, since it is their call site that has to change. */
+    fprintf(stderr, "pyib: math domain error: %s\n", what);
+    exit(1);
+}

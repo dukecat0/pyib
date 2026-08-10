@@ -13,9 +13,12 @@
 
 #include <string.h>
 
-/* Numbers and bools compare across tags, so `True == 1` as in Python. */
+/* Floats, ints and bools compare across tags, so `True == 1` and `1 == 1.0`
+ * as in Python. All three keep their value in the payload as a double, so the
+ * comparison is the payload compare it always was -- the split is of type, not
+ * of storage. */
 static bool is_numeric_tag(int32_t tag) {
-    return tag == PYIB_TAG_NUMBER || tag == PYIB_TAG_BOOL;
+    return tag == PYIB_TAG_FLOAT || tag == PYIB_TAG_INT || tag == PYIB_TAG_BOOL;
 }
 
 /* Two lists, or two tuples: same length, then element-wise. Elements recurse,
@@ -86,7 +89,7 @@ bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
     }
 
     /* Same tag and same payload is the same object, equal to itself without a
-     * walk. NaN cannot reach here -- it is PYIB_TAG_NUMBER, settled above -- so
+     * walk. NaN cannot reach here -- it is PYIB_TAG_FLOAT, settled above -- so
      * this is also what stops a self-referential list recursing forever. */
     if (lhs == rhs) {
         return true;

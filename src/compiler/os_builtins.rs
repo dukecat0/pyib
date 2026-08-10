@@ -28,7 +28,7 @@ pub(crate) fn emit_getuid<'ctx>(
         .builder
         .build_unsigned_int_to_float(uid, state.f64_type, "getuid_f64")
         .map_err(builder_error)?,
-        tag_const(state, TAG_NUMBER),
+        tag_const(state, TAG_FLOAT),
     ))
 }
 

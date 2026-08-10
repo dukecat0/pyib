@@ -1,7 +1,8 @@
 use super::*;
 
 pub(crate) const STACK_DEPTH: u32 = 1024;
-pub(crate) const TAG_NUMBER: u64 = 0;
+/// A Python `float`. The payload is the double itself.
+pub(crate) const TAG_FLOAT: u64 = 0;
 pub(crate) const TAG_BOOL: u64 = 1;
 pub(crate) const TAG_RANGE: u64 = 2;
 pub(crate) const TAG_SLICE: u64 = 3;
@@ -55,6 +56,22 @@ pub(crate) const TAG_ARGPARSER: u64 = 16;
 /// failed dict probe. It never reaches the printer or `pyib_deep_equal`, because
 /// the read traps first.
 pub(crate) const TAG_UNSET: u64 = 17;
+/// A Python `int`.
+///
+/// The payload is still a `double`, exactly as `TAG_FLOAT`'s is -- what the
+/// split buys is not a different *storage* but a different *type*. With one
+/// number tag, `42` and `42.0` were the same value and the printer could not
+/// tell them apart, `/` could not answer a float where `//` answered an int,
+/// and the 2^53 range check had to guess from a compile-time-only inference
+/// whether the arithmetic in front of it was integral. All three are decided by
+/// this tag now.
+///
+/// Sharing the payload representation is what keeps it cheap. A number is a
+/// double whichever tag it wears, so mixed arithmetic needs no conversion, a
+/// comparison is one `ucomisd`, and nothing has to be packed or unpacked to
+/// move a value around. It also fixes the range at the double's: integers are
+/// exact to 2^53 and `emit_integer_range_check` traps past it.
+pub(crate) const TAG_INT: u64 = 18;
 
 /// The NaN-box layout (DESIGN.md, *Values*).
 ///
@@ -627,7 +644,7 @@ impl<'ctx> RuntimeValue<'ctx> {
     pub(crate) fn boxed(&self, state: &CompilerState<'ctx>) -> Result<IntValue<'ctx>, String> {
         let i64_type = state.context.i64_type();
         if let Some(tag) = self.tag.get_zero_extended_constant() {
-            if tag == TAG_NUMBER {
+            if tag == TAG_FLOAT {
                 return canonical_number_bits(state, self.value);
             }
             let id = state
@@ -672,7 +689,7 @@ impl<'ctx> RuntimeValue<'ctx> {
             .build_int_compare(
                 inkwell::IntPredicate::EQ,
                 self.tag,
-                state.i32_type.const_int(TAG_NUMBER, false),
+                state.i32_type.const_int(TAG_FLOAT, false),
                 "box_is_number",
             )
             .map_err(builder_error)?;
@@ -697,7 +714,7 @@ impl<'ctx> RuntimeValue<'ctx> {
         bits: IntValue<'ctx>,
         tag: u64,
     ) -> Result<Self, String> {
-        let value = if tag == TAG_NUMBER {
+        let value = if tag == TAG_FLOAT {
             state
                 .builder
                 .build_bit_cast(bits, state.f64_type, "unbox_known_double")
@@ -792,7 +809,7 @@ impl<'ctx> RuntimeValue<'ctx> {
             .build_select(
                 is_tagged,
                 tag_narrow,
-                state.i32_type.const_int(TAG_NUMBER, false),
+                state.i32_type.const_int(TAG_FLOAT, false),
                 "unbox_tag_select",
             )
             .map_err(builder_error)?
@@ -975,7 +992,8 @@ mod tests {
             .collect();
 
         let expected = [
-            ("NUMBER", super::TAG_NUMBER),
+            ("FLOAT", super::TAG_FLOAT),
+            ("INT", super::TAG_INT),
             ("BOOL", super::TAG_BOOL),
             ("RANGE", super::TAG_RANGE),
             ("SLICE", super::TAG_SLICE),

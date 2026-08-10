@@ -656,14 +656,20 @@ static int32_t emit_fixed(char *out, const char *digits, int32_t ndigits, int32_
         memcpy(p, digits, (size_t)ndigits);
         p += ndigits;
     } else if (decpt >= ndigits) {
-        /* Right of every digit, so pad back out to the magnitude: 12300. This
-         * is the arm every whole number takes, and where the missing `.0`
-         * lives. */
+        /* Right of every digit, so pad back out to the magnitude: 12300.
+         *
+         * The `.0` this ends with is what the `int`/`float` split bought. While
+         * there was one number tag it could not be written: `42` and `42.0`
+         * were the same value, and adding it here would have rendered every
+         * integer in every program as a float. A PYIB_TAG_INT goes through
+         * `pyib_format_int` instead. */
         memcpy(p, digits, (size_t)ndigits);
         p += ndigits;
         for (int32_t i = 0; i < decpt - ndigits; i++) {
             *p++ = '0';
         }
+        *p++ = '.';
+        *p++ = '0';
     } else {
         memcpy(p, digits, (size_t)decpt);
         p += decpt;
@@ -733,7 +739,9 @@ int32_t pyib_format_number(char *out, double value) {
      * are even, so neither neighbour ends in a zero to be shortened into. The
      * int64_t cast is exact for the same reason the bound is 1e16 < 2^63. */
     if (value > -1e16 && value < 1e16 && (double)(int64_t)value == value) {
-        return (int32_t)snprintf(out, PYIB_NUMBER_BUFFER, "%.0f", value);
+        /* `.0` for the same reason `emit_fixed` appends one: this is a *float*,
+         * and CPython writes `42.0`. An int never reaches here. */
+        return (int32_t)snprintf(out, PYIB_NUMBER_BUFFER, "%.0f.0", value);
     }
 
     char scratch[PYIB_NUMBER_BUFFER];
@@ -784,6 +792,17 @@ int32_t pyib_format_number(char *out, double value) {
         return emit_exponential(out, digits, ndigits, decpt, negative);
     }
     return emit_fixed(out, digits, ndigits, decpt, negative);
+}
+
+/* A Python `int`, in decimal.
+ *
+ * Beside `pyib_format_number` rather than inside it because the two answer
+ * different questions: an int is integral by construction and its digits are
+ * exact, while that one is searching for the shortest decimal that reads back
+ * as the same double. The `%.0f` is not a rounding choice -- the value is
+ * already whole. */
+int32_t pyib_format_int(char *out, double value) {
+    return (int32_t)snprintf(out, PYIB_NUMBER_BUFFER, "%.0f", value);
 }
 
 /* `str(n)`, and the rendering every f-string interpolation of a number goes
@@ -944,6 +963,12 @@ double pyib_str_of(double value, int32_t tag) {
     case PYIB_TAG_PATH:
         return value;
 
+    case PYIB_TAG_INT: {
+        char *buffer = malloc(PYIB_NUMBER_BUFFER);
+        int32_t written = pyib_format_int(buffer, value);
+        return pyib_str_adopt(buffer, written);
+    }
+
     case PYIB_TAG_BOOL:
         return (double)(value != 0.0 ? wellknown_true_id : wellknown_false_id);
 
@@ -987,4 +1012,29 @@ bool pyib_str_parse_number(double subject, bool want_int, double *out) {
         end++;
     }
     return *end == '\0';
+}
+
+/* --------------------------------------------------------------------- math */
+
+/* `math.factorial`. See the note in pyib_rt.h for why it lives here.
+ *
+ * The product is accumulated in a `double` because that is what a pyib number
+ * is; every factorial that fits is exact in one, since each is a product of
+ * integers below 2^53 and the check below fires the moment one is not. */
+double pyib_math_factorial(double n) {
+    if (n < 0 || n != (double)(int64_t)n) {
+        pyib_trap_math("factorial() needs a non-negative whole number");
+    }
+    double product = 1.0;
+    for (int64_t i = 2; i <= (int64_t)n; i++) {
+        product *= (double)i;
+        /* 2^53, the last point at which a double still counts every integer.
+         * Past it the product is a rounded answer wearing an int's tag, which
+         * is exactly the quiet wrong answer the range check exists to stop. */
+        if (product >= 9007199254740992.0) {
+            pyib_trap_math("factorial() result is past 2**53, where a float "
+                           "stops representing every integer exactly");
+        }
+    }
+    return product;
 }

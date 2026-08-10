@@ -104,6 +104,9 @@ pub(crate) enum MemberKind {
     Text(&'static str),
     /// A boolean constant. `typing.TYPE_CHECKING` is why this exists.
     Bool(bool),
+    /// A float constant. `math.pi` is why this exists; `Text` and `Bool` were
+    /// the only constant kinds while no module exposed a number.
+    Float(f64),
     /// A value built where it is read, rather than a constant. `tag` is what it
     /// evaluates to, which the lattice needs in order to route a method call on
     /// it -- `os.environ.get(...)` is a dict method, and without the tag it is
@@ -189,6 +192,11 @@ fn boolean(name: &'static str, value: bool) -> StdlibMember {
     member(name, MemberKind::Bool(value))
 }
 
+/// A float constant: `math.pi`.
+fn number(name: &'static str, value: f64) -> StdlibMember {
+    member(name, MemberKind::Float(value))
+}
+
 /// A value built where it is read: `os.environ`.
 fn value(name: &'static str, tag: u64, emit: StdlibValueEmitter) -> StdlibMember {
     member(name, MemberKind::Value { tag: Some(tag), emit })
@@ -271,8 +279,35 @@ fn build_registry() -> Vec<StdlibModule> {
                 untagged_function("getenv", Arity::Between(1, 2), call_os_getenv)
                     .posix()
                     .with_dicts(),
-                function("getuid", Arity::Exactly(0), TAG_NUMBER, emit_getuid).posix(),
+                function("getuid", Arity::Exactly(0), TAG_FLOAT, emit_getuid).posix(),
                 function("getcwd", Arity::Exactly(0), TAG_STRING, emit_getcwd).posix(),
+            ],
+        ),
+        // Everything here answers what CPython answers, including the *type*:
+        // `sqrt` gives a float and `floor` an int. That distinction is why
+        // `math` waited for `TAG_INT` -- without it, `math.floor(2.7)` would
+        // have printed `2.0`.
+        module(
+            "math",
+            vec![
+                number("pi", std::f64::consts::PI),
+                number("e", std::f64::consts::E),
+                number("tau", std::f64::consts::TAU),
+                number("inf", f64::INFINITY),
+                number("nan", f64::NAN),
+                function("sqrt", Arity::Exactly(1), TAG_FLOAT, emit_math_sqrt),
+                function("sin", Arity::Exactly(1), TAG_FLOAT, emit_math_sin),
+                function("cos", Arity::Exactly(1), TAG_FLOAT, emit_math_cos),
+                function("exp", Arity::Exactly(1), TAG_FLOAT, emit_math_exp),
+                function("log", Arity::Exactly(1), TAG_FLOAT, emit_math_log),
+                function("log2", Arity::Exactly(1), TAG_FLOAT, emit_math_log2),
+                function("log10", Arity::Exactly(1), TAG_FLOAT, emit_math_log10),
+                function("fabs", Arity::Exactly(1), TAG_FLOAT, emit_math_fabs),
+                function("pow", Arity::Exactly(2), TAG_FLOAT, emit_math_pow),
+                // An int in Python 3, not a float.
+                function("floor", Arity::Exactly(1), TAG_INT, emit_math_floor),
+                function("ceil", Arity::Exactly(1), TAG_INT, emit_math_ceil),
+                function("factorial", Arity::Exactly(1), TAG_INT, emit_math_factorial),
             ],
         ),
         module(
@@ -541,6 +576,7 @@ pub(crate) fn member_shapes() -> HashMap<String, crate::ir::MemberShape> {
             let shape = match member.kind {
                 MemberKind::Text(_) => MemberShape::Value(crate::ir::tags::Tag::Str),
                 MemberKind::Bool(_) => MemberShape::Value(crate::ir::tags::Tag::Bool),
+                MemberKind::Float(_) => MemberShape::Value(crate::ir::tags::Tag::Float),
                 MemberKind::Value { tag, .. } => MemberShape::Value(lattice_tag(tag)),
                 MemberKind::Function { returns, .. } => {
                     MemberShape::Callable(lattice_tag(returns))
@@ -559,7 +595,7 @@ fn lattice_tag(returns: Option<u64>) -> crate::ir::tags::Tag {
     match returns {
         Some(TAG_STRING) => Tag::Str,
         Some(TAG_BOOL) => Tag::Bool,
-        Some(TAG_NUMBER) => Tag::Number,
+        Some(TAG_FLOAT) => Tag::Number,
         Some(TAG_LIST) => Tag::List,
         Some(TAG_TUPLE) => Tag::Tuple,
         Some(TAG_DICT) => Tag::Dict,
@@ -696,6 +732,9 @@ pub(crate) fn emit_builtin_member<'ctx>(
             unit,
             state.f64_type.const_float(if value { 1.0 } else { 0.0 }),
         ),
+        MemberKind::Float(value) => {
+            push_number(state, unit, state.f64_type.const_float(value))
+        }
         MemberKind::Value { emit, .. } => {
             check_needs(state, instruction, &nested, found)?;
             let value = emit(state)?;
@@ -992,7 +1031,7 @@ mod tests {
         assert_eq!(builtin_return_tag("os.path.join"), Some(TAG_STRING));
         assert_eq!(builtin_return_tag("os.path.isabs"), Some(TAG_BOOL));
         assert_eq!(builtin_return_tag("os.path.splitext"), Some(TAG_TUPLE));
-        assert_eq!(builtin_return_tag("os.getuid"), Some(TAG_NUMBER));
+        assert_eq!(builtin_return_tag("os.getuid"), Some(TAG_FLOAT));
         // Gives back the caller's default when the name is missing.
         assert_eq!(builtin_return_tag("os.getenv"), None);
         assert_eq!(builtin_return_tag("os.path.nope"), None);
@@ -1008,4 +1047,157 @@ mod tests {
         assert_eq!(stdlib_member_needs("basename"), (false, false));
         assert_eq!(stdlib_member_needs("not_a_member"), (false, false));
     }
+}
+
+// ---------------------------------------------------------------------------
+// `math`
+// ---------------------------------------------------------------------------
+
+/// Call one of LLVM's floating-point intrinsics on a single argument.
+///
+/// Through the intrinsic rather than through a pyib runtime function for three
+/// reasons: it *is* libm on the platforms pyib targets, a literal argument
+/// folds at compile time, and the back end can pick a vector or a hardware
+/// instruction where one exists. Declared on first use, like every other
+/// external the module needs.
+fn emit_libm_unary<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    intrinsic: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = match state.module.get_function(intrinsic) {
+        Some(function) => function,
+        None => state.module.add_function(
+            intrinsic,
+            state.f64_type.fn_type(&[state.f64_type.into()], false),
+            None,
+        ),
+    };
+    let out = state
+        .builder
+        .build_call(function, &[args[0].runtime.payload().into()], "math_call")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| format!("{intrinsic} returned void"))?
+        .into_float_value();
+    Ok(RuntimeValue::new(out, tag_const(state, TAG_FLOAT)))
+}
+
+/// One emitter per member, because `StdlibCallEmitter` is a bare function
+/// pointer with nowhere to carry the intrinsic's name.
+macro_rules! libm_unary {
+    ($($emitter:ident => $intrinsic:literal),* $(,)?) => {
+        $(
+            fn $emitter<'ctx>(
+                state: &mut CompilerState<'ctx>,
+                _unit: &mut UnitState<'ctx>,
+                _instruction: &PyInstruction,
+                args: &[StackValueInfo<'ctx>],
+            ) -> Result<RuntimeValue<'ctx>, String> {
+                emit_libm_unary(state, args, $intrinsic)
+            }
+        )*
+    };
+}
+
+libm_unary! {
+    emit_math_sqrt => "llvm.sqrt.f64",
+    emit_math_sin => "llvm.sin.f64",
+    emit_math_cos => "llvm.cos.f64",
+    emit_math_exp => "llvm.exp.f64",
+    emit_math_log => "llvm.log.f64",
+    emit_math_log2 => "llvm.log2.f64",
+    emit_math_log10 => "llvm.log10.f64",
+    emit_math_fabs => "llvm.fabs.f64",
+}
+
+fn emit_math_pow<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = match state.module.get_function("llvm.pow.f64") {
+        Some(function) => function,
+        None => state.module.add_function(
+            "llvm.pow.f64",
+            state
+                .f64_type
+                .fn_type(&[state.f64_type.into(), state.f64_type.into()], false),
+            None,
+        ),
+    };
+    let out = state
+        .builder
+        .build_call(
+            function,
+            &[
+                args[0].runtime.payload().into(),
+                args[1].runtime.payload().into(),
+            ],
+            "math_pow",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "llvm.pow.f64 returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(out, tag_const(state, TAG_FLOAT)))
+}
+
+/// `math.floor` / `math.ceil`, which answer an **int** in Python 3 rather than
+/// the float their C counterparts give. The rounding is the intrinsic's; only
+/// the tag is this function's contribution, and it is the contribution that
+/// needed `TAG_INT` to exist.
+fn emit_math_rounding<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    intrinsic: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let rounded = emit_libm_unary(state, args, intrinsic)?;
+    Ok(RuntimeValue::new(rounded.payload(), tag_const(state, TAG_INT)))
+}
+
+fn emit_math_floor<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_math_rounding(state, args, "llvm.floor.f64")
+}
+
+fn emit_math_ceil<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_math_rounding(state, args, "llvm.ceil.f64")
+}
+
+/// `math.factorial`, in the runtime rather than as an intrinsic: it is a loop,
+/// and it is the one member here that can leave the exact range. It traps there
+/// rather than handing back a double that has quietly stopped counting, which
+/// is the same bargain `emit_integer_range_check` makes for `*`.
+fn emit_math_factorial<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let out = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_math_factorial"),
+            &[args[0].runtime.payload().into()],
+            "math_factorial",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_math_factorial returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(out, tag_const(state, TAG_INT)))
 }

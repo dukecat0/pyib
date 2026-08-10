@@ -530,9 +530,12 @@ pub(crate) fn emit_for_iter<'ctx>(
             state,
             unit,
             StackValueInfo {
-                runtime: RuntimeValue::new(current, tag_const(state, TAG_NUMBER)),
+                // `range` yields ints, which is what makes `for i in range(n)`
+                // print `0` rather than `0.0` -- and what lets the accumulator
+                // it feeds stay integral.
+                runtime: RuntimeValue::new(current, tag_const(state, TAG_INT)),
                 known_string_id: None,
-                known_tag: Some(TAG_NUMBER),
+                known_tag: Some(TAG_INT),
                 known_argparser_id: None,
             },
         )?;

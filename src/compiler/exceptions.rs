@@ -597,7 +597,7 @@ fn emit_exception_message<'ctx>(
     if let Some(tag) = known {
         if !matches!(
             tag,
-            TAG_STRING | TAG_PATH | TAG_NUMBER | TAG_BOOL | TAG_NONE
+            TAG_STRING | TAG_PATH | TAG_FLOAT | TAG_INT | TAG_BOOL | TAG_NONE
         ) {
             return Ok(empty);
         }
@@ -1305,7 +1305,7 @@ pub(crate) fn emit_landing_pads<'ctx>(
                 state,
                 unit,
                 state.f64_type.const_float(0.0),
-                tag_const(state, TAG_NUMBER),
+                tag_const(state, TAG_FLOAT),
             )?;
         }
         // The *instance* goes on the stack, so `except ... as e` binds

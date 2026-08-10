@@ -60,7 +60,7 @@ pub(crate) fn emit_instruction<'ctx>(
             let value = instruction
                 .arg
                 .ok_or_else(|| error_at(instruction, "LOAD_SMALL_INT is missing arg"))?;
-            push_number(state, unit, state.f64_type.const_float(value as f64))
+            push_int(state, unit, state.f64_type.const_float(value as f64))
         }
         "LOAD_NAME" | "LOAD_FAST" | "LOAD_GLOBAL" => emit_load(state, unit, instruction),
         "STORE_NAME" | "STORE_FAST" | "STORE_GLOBAL" => {
@@ -85,12 +85,19 @@ pub(crate) fn emit_instruction<'ctx>(
             emit_store_local(state, unit, instruction, &name, value_info)
         }
         "UNARY_NEGATIVE" => {
-            let value = pop_value(state, unit)?;
+            let value = pop_value_info(state, unit)?;
             let out = state
                 .builder
-                .build_float_neg(value.payload(), "fneg")
+                .build_float_neg(value.runtime.payload(), "fneg")
                 .map_err(builder_error)?;
-            push_number(state, unit, out)
+            // `-x` keeps its operand's type, so `print(-1)` says `-1` rather
+            // than `-1.0`. Where the tag never settled it travels unchanged,
+            // which is right for both kinds and costs nothing.
+            match value.known_tag {
+                Some(TAG_INT) | Some(TAG_BOOL) => push_int(state, unit, out),
+                Some(TAG_FLOAT) => push_number(state, unit, out),
+                _ => push_value(state, unit, RuntimeValue::new(out, value.runtime.tag())),
+            }
         }
         "UNARY_NOT" => {
             // `not x` inverts truthiness, and shares `emit_truthy` with
@@ -458,12 +465,12 @@ pub(crate) fn emit_build_slice<'ctx>(
         let step_val = pop_value_info(state, unit)?;
         (step_val, step_none)
     } else {
-        let fake = RuntimeValue::new(state.f64_type.const_float(1.0), tag_const(state, TAG_NUMBER));
+        let fake = RuntimeValue::new(state.f64_type.const_float(1.0), tag_const(state, TAG_FLOAT));
         (
             StackValueInfo {
                 runtime: fake,
                 known_string_id: None,
-                known_tag: Some(TAG_NUMBER),
+                known_tag: Some(TAG_FLOAT),
                 known_argparser_id: None,
             },
             true,

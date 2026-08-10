@@ -15,11 +15,13 @@ seventeen-digit values, exponents past 300. Hand-picked cases cover the
 thresholds where the rendering changes shape, and where the classic examples
 land.
 
-THE ONE ALLOWED DIVERGENCE. pyib has a single number type, so it cannot tell
-`42` from `42.0` and prints both as `42`. The oracle below strips CPython's
-trailing `.0` for exactly that reason and for no other; every remaining
-character must match. When a distinct integer tag lands, that strip is what
-should be deleted to hold the compiler to the stricter rule.
+NO ALLOWED DIVERGENCE, as of the `Int`/`Float` split. This used to compare
+against a CPython line with its trailing `.0` stripped, because a single number
+type could not tell `42` from `42.0` and printed both as `42`; the strip was
+documented here as the thing to delete once a distinct integer tag landed. It
+has landed, so it is deleted, and every character of every line must match.
+Every value below is a float literal, so `.0` is exactly what CPython prints
+and exactly what pyib must.
 
 Run directly; `run_compare.py` picks it up as a `fuzz_*` harness and does not
 try to compile it as a test.
@@ -109,11 +111,6 @@ def build_program(values: list[float]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def oracle(line: str) -> str:
-    """CPython's line, less the one divergence the single number type forces."""
-    return line[:-2] if line.endswith(".0") else line
-
-
 def main() -> int:
     tests_dir = Path(__file__).resolve().parent
     project_root = tests_dir.parent
@@ -144,7 +141,7 @@ def main() -> int:
     )
 
     got_lines = native.stdout.splitlines()
-    want_lines = [oracle(line) for line in expected.stdout.splitlines()]
+    want_lines = expected.stdout.splitlines()
     if len(got_lines) != len(want_lines):
         print(f"pyib printed {len(got_lines)} lines, CPython {len(want_lines)}")
         return 1

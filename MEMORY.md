@@ -408,13 +408,18 @@ immediately. The suite is the safety net that makes this tractable.
 4. **Generations.** Id reuse plus the strengthened `pyib_id_index`. Ship this
    before the collector: it is what makes reuse safe.
 
-   **It has to follow the NaN box, which is not landed.** The bit budget above
-   assumes it — 32 of index and 14 of generation out of the box's 46 — and
-   without it the id is a plain `double` holding a whole number, which every
-   consumer truncates with `fptoui`. Packing a generation into that encoding
-   means masking at **49 conversion sites across 10 emitter files**, all of
-   which the NaN box is going to rewrite anyway. Doing it first is doing it
-   twice.
+   **It is still blocked, and the NaN box turned out not to be the way through.**
+   The bit budget above assumes a packed id — 32 of index and 14 of generation
+   out of 46 — and today an id is a plain `double` holding a whole number, which
+   every consumer truncates with `fptoui`. Packing a generation into that means
+   masking at **49 conversion sites across 10 emitter files**.
+
+   The box was built to solve exactly this and was reverted on cost: it made
+   `benchmark_n_queens` 46% slower and `benchmark_knapsack` 84% slower, for
+   reasons DESIGN.md records under *Stage 4*. So the 49 sites are still there.
+   What the attempt established is that the answer is narrower than "box every
+   value": ids need to become integers, and *numbers* do not need to move at
+   all. That is a much smaller change than the box, and it has not been costed.
 
    Reuse *without* generations is separable and tempting — free lists alone
    would take the residues above to zero — but it trades away the one thing
@@ -447,10 +452,10 @@ immediately. The suite is the safety net that makes this tractable.
   program" so the report stops understating itself. The same imprecision cuts
   the other way for call *results*, which are treated as owned elsewhere and so
   never reclaimed by their caller — the interprocedural step fixes both.
-- **The NaN box is a dependency.** Layer 1's bit budget assumes it. Until it
-  lands, the tag rides in a separate `i32` and a generation would have to go in
-  the payload's spare high bits of the `f64` — workable, but the box makes it
-  free.
+- **The NaN box was a dependency and has landed.** Layer 1's bit budget assumes
+  it, and it now holds: the tag rides in the box's own five bits and a
+  generation has 14 of the payload's 46 to sit in, beside the 32 an id needs.
+  DESIGN.md's *Stage 4* records what the flip cost.
 - **Generator frames are the interesting case for regions.** A generator's frame
   outlives the call that made it by construction, so *everything* a generator
   captures escapes. The analysis should get that right by treating the frame as

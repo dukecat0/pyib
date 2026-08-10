@@ -213,6 +213,26 @@ pub(crate) fn emit_load<'ctx>(
     if instruction.opname != "LOAD_FAST" {
         let resolved = state.resolve_symbol(&unit.module, &name);
         if state.function_names.contains(&resolved) {
+            // A function name resolves to a compile-time *target*, which pushes
+            // nothing on the operand stack -- the CALL that follows consumes the
+            // marker instead. So the name has to actually be in call position.
+            //
+            // Without this check `alias = helper` compiled with no diagnostic
+            // and then trapped at runtime: the STORE popped a stack that the
+            // load had not pushed to, and the operand-stack guard reported an
+            // underflow blamed on pyib. It was reachable from three shapes --
+            // a plain alias, a function inside a tuple, and a function as a
+            // default argument -- and `binary_trees` in Codon's benchmark suite
+            // hits the third. Refusing here turns all of them into the named
+            // compile error a missing feature should be.
+            if !in_call_position(state, unit, instruction) {
+                return Err(error_at(
+                    instruction,
+                    format!(
+                        "function '{name}' is used as a value rather than called; pyib                          resolves functions at their call site, so one cannot be stored,                          passed as an argument, or used as a default"
+                    ),
+                ));
+            }
             push_call_target(unit, CallTarget::UserFunction(resolved));
             return Ok(());
         }
@@ -615,7 +635,7 @@ pub(crate) fn emit_call<'ctx>(
                 ));
             }
             let len = emit_len_value(state, unit, args[0])?;
-            push_number(state, unit, len)
+            push_int(state, unit, len)
         }
         Some(CallTarget::Bool) => {
             if args.len() != 1 {
@@ -639,7 +659,7 @@ pub(crate) fn emit_call<'ctx>(
                 ));
             }
             let sum = emit_list_sum(state, unit, args[0].runtime)?;
-            push_number(state, unit, sum)
+            push_value(state, unit, sum)
         }
         Some(CallTarget::Min) => {
             if args.len() != 1 {
@@ -683,7 +703,14 @@ pub(crate) fn emit_call<'ctx>(
                 .build_select(is_negative, neg, value, "abs_value")
                 .map_err(builder_error)?
                 .into_float_value();
-            push_number(state, unit, out)
+            // `abs` keeps its operand's type: `abs(-3)` is an int and
+            // `abs(-3.0)` a float. Where the tag never settled it travels
+            // unchanged, which is right either way.
+            match args[0].known_tag {
+                Some(TAG_INT) | Some(TAG_BOOL) => push_int(state, unit, out),
+                Some(TAG_FLOAT) => push_number(state, unit, out),
+                _ => push_value(state, unit, RuntimeValue::new(out, args[0].runtime.tag())),
+            }
         }
         Some(CallTarget::Int) => {
             if args.len() != 1 {
@@ -693,7 +720,7 @@ pub(crate) fn emit_call<'ctx>(
                 ));
             }
             let out = emit_numeric_conversion(state, unit, instruction, args[0], true)?;
-            push_number(state, unit, out)
+            push_int(state, unit, out)
         }
         Some(CallTarget::Float) => {
             if args.len() != 1 {
@@ -1661,14 +1688,14 @@ pub(crate) fn emit_list_method<'ctx>(
                 return Err(error_at(instruction, "count expects one argument"));
             }
             let value = emit_list_count_value(state, unit, receiver, args[0].runtime)?;
-            push_number(state, unit, value)
+            push_int(state, unit, value)
         }
         "index" => {
             if args.len() != 1 {
                 return Err(error_at(instruction, "index expects one argument"));
             }
             let value = emit_list_index_value(state, unit, receiver, args[0].runtime)?;
-            push_number(state, unit, value)
+            push_int(state, unit, value)
         }
         "sort" => {
             if !args.is_empty() {
@@ -1921,7 +1948,8 @@ pub(crate) fn emit_shared_method<'ctx>(
         .build_load(state.f64_type, result_ptr, "shared_result_load")
         .map_err(builder_error)?
         .into_float_value();
-    push_number(state, unit, result)
+    // A count and an offset are Python ints whichever arm produced them.
+    push_int(state, unit, result)
 }
 
 pub(crate) fn emit_len_value<'ctx>(
@@ -2100,15 +2128,31 @@ pub(crate) fn emit_list_sum<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
-) -> Result<FloatValue<'ctx>, String> {
-    Ok(state
+) -> Result<RuntimeValue<'ctx>, String> {
+    // The tag comes back through an out-parameter, like `min`/`max`'s: whether
+    // the answer is an int depends on every element, which only the scan sees.
+    let tag_slot = state
         .builder
-        .build_call(state.rt.get("pyib_list_sum"), &[list.payload().into()], "list_sum")
+        .build_alloca(state.i32_type, "list_sum_tag")
+        .map_err(builder_error)?;
+    let total = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_list_sum"),
+            &[list.payload().into(), tag_slot.into()],
+            "list_sum",
+        )
         .map_err(builder_error)?
         .try_as_basic_value()
         .basic()
         .ok_or_else(|| "pyib_list_sum returned void".to_owned())?
-        .into_float_value())
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_slot, "list_sum_tag_load")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue::new(total, tag))
 }
 
 /// `min(xs)` / `max(xs)`. `pyib_list_min_max` in runtime/containers.c.

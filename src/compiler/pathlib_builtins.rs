@@ -345,7 +345,7 @@ pub(crate) fn emit_dynamic_truediv<'ctx>(
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(tag_ptr, tag_const(state, TAG_NUMBER))
+        .build_store(tag_ptr, tag_const(state, TAG_FLOAT))
         .map_err(builder_error)?;
     state
         .builder

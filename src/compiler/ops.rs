@@ -77,13 +77,17 @@ pub(crate) fn emit_dynamic_add<'ctx>(
         .builder
         .build_float_add(lhs.payload(), rhs.payload(), "add_numeric_sum")
         .map_err(builder_error)?;
+    // Two ints add to an int. `fib`'s `f(n-1) + f(n-2)` reaches exactly here --
+    // both operands are call results, so neither tag is known while emitting --
+    // and answering TAG_FLOAT made it print `55.0`.
+    let sum_tag = emit_numeric_result_tag(state, "+", lhs, rhs)?;
     state
         .builder
         .build_store(result_ptr, sum)
         .map_err(builder_error)?;
     state
         .builder
-        .build_store(result_tag_ptr, tag_const(state, TAG_NUMBER))
+        .build_store(result_tag_ptr, sum_tag)
         .map_err(builder_error)?;
     state
         .builder
@@ -105,6 +109,84 @@ pub(crate) fn emit_dynamic_add<'ctx>(
     ))
 }
 
+/// Whether a tag is one of the three numeric ones.
+///
+/// `Bool` counts because Python says it does: `True + 1` is `2`, an int.
+pub(crate) fn is_numeric_tag(tag: u64) -> bool {
+    matches!(tag, TAG_FLOAT | TAG_INT | TAG_BOOL)
+}
+
+/// Whether a tag is one Python calls an integer.
+fn is_integral_tag(tag: u64) -> bool {
+    matches!(tag, TAG_INT | TAG_BOOL)
+}
+
+/// The tag `lhs <op> rhs` produces, when both operands' tags are known.
+///
+/// Python's rule, and the reason the tags exist: two ints give an int, a float
+/// anywhere gives a float, and `/` gives a float whatever it divides -- `4 / 2`
+/// is `2.0`. The *payload* is a double in every case, so this decides a tag
+/// and nothing else; there is no conversion behind it.
+fn numeric_result_tag(symbol: &str, lhs: u64, rhs: u64) -> u64 {
+    if matches!(symbol, "/" | "/=") {
+        return TAG_FLOAT;
+    }
+    if is_integral_tag(lhs) && is_integral_tag(rhs) {
+        TAG_INT
+    } else {
+        TAG_FLOAT
+    }
+}
+
+/// The same decision at runtime, for operands whose tags never settled.
+///
+/// Four instructions and no branch: the payload is a double either way, so only
+/// the tag is in question. This is the whole cost of carrying `int` and `float`
+/// separately through code the specializer cannot type.
+fn emit_numeric_result_tag<'ctx>(
+    state: &CompilerState<'ctx>,
+    symbol: &str,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    if matches!(symbol, "/" | "/=") {
+        return Ok(tag_const(state, TAG_FLOAT));
+    }
+    let integral = |value: RuntimeValue<'ctx>, name: &str| -> Result<IntValue<'ctx>, String> {
+        let is_int = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                value.tag(),
+                tag_const(state, TAG_INT),
+                &format!("{name}_is_int"),
+            )
+            .map_err(builder_error)?;
+        let is_bool = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                value.tag(),
+                tag_const(state, TAG_BOOL),
+                &format!("{name}_is_bool"),
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_or(is_int, is_bool, &format!("{name}_integral"))
+            .map_err(builder_error)
+    };
+    let both = state
+        .builder
+        .build_and(integral(lhs, "lhs")?, integral(rhs, "rhs")?, "both_integral")
+        .map_err(builder_error)?;
+    Ok(state
+        .builder
+        .build_select(both, tag_const(state, TAG_INT), tag_const(state, TAG_FLOAT), "result_tag")
+        .map_err(builder_error)?
+        .into_int_value())
+}
+
 pub(crate) fn emit_binary_op<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -117,8 +199,34 @@ pub(crate) fn emit_binary_op<'ctx>(
         emit_zero_division_check(state, unit, rhs.runtime.payload(), symbol)?;
     }
 
-    let both_numbers = lhs.known_tag == Some(TAG_NUMBER) && rhs.known_tag == Some(TAG_NUMBER);
+    // A sequence on either side of `*` is repetition, which pyib does not
+    // build -- and which the numeric path below would otherwise apply to the
+    // *id*, so `[None] * 5` came back a one-element list and the `xs[i] = ...`
+    // after it wrote past the end. A silent wrong answer followed by a segfault
+    // is the one outcome this compiler refuses to have, so it is refused here.
+    // `float` in Codon's benchmark suite is the program that showed it.
+    if matches!(symbol, "*" | "*=") {
+        for side in [lhs, rhs] {
+            let kind = match known_tag_of(side) {
+                Some(TAG_LIST) => "list",
+                Some(TAG_TUPLE) => "tuple",
+                Some(TAG_STRING) => "str",
+                _ => continue,
+            };
+            return Err(format!(
+                "'{kind} * int' repeats a sequence, which pyib does not support; build                  the sequence with a loop or a comprehension instead"
+            ));
+        }
+    }
+
+    let numeric = |info: StackValueInfo<'ctx>| known_tag_of(info).filter(|tag| is_numeric_tag(*tag));
+    let both_numbers = numeric(lhs).is_some() && numeric(rhs).is_some();
     if both_numbers {
+        let tag = numeric_result_tag(
+            symbol,
+            numeric(lhs).unwrap_or(TAG_FLOAT),
+            numeric(rhs).unwrap_or(TAG_FLOAT),
+        );
         let out = match symbol {
             "+" | "+=" => state
                 .builder
@@ -174,7 +282,7 @@ pub(crate) fn emit_binary_op<'ctx>(
             }
             _ => return Err(format!("binary operator '{symbol}' is not supported")),
         };
-        return push_number(state, unit, out);
+        return push_numeric(state, unit, out, tag);
     }
 
     if matches!(symbol, "/" | "/=") && known_or_const_tag(lhs, TAG_PATH) {
@@ -277,7 +385,11 @@ pub(crate) fn emit_binary_op<'ctx>(
         }
         _ => return Err(format!("binary operator '{symbol}' is not supported")),
     };
-    push_number(state, unit, out)
+    // The operands' tags never settled, so neither does the result's: `a + b`
+    // is an int when both are and a float as soon as one is not. Decided here
+    // rather than assumed, which is what a single number tag let it be.
+    let tag = emit_numeric_result_tag(state, symbol, lhs.runtime, rhs.runtime)?;
+    push_value(state, unit, RuntimeValue::new(out, tag))
 }
 
 pub(crate) fn emit_compare_op<'ctx>(
@@ -349,7 +461,7 @@ pub(crate) fn emit_compare_op<'ctx>(
 /// runtime-built `"ab" + "c"` is not `"abc"` -- matching CPython, which only
 /// interns literals. `None is None`, `True is True`, and container identity all
 /// come out right. It diverges from CPython for `1 is 1.0` (CPython: false,
-/// distinct objects; here: true, since both are TAG_NUMBER 1.0), which only
+/// distinct objects; here: true, since both are TAG_FLOAT 1.0), which only
 /// affects programs using `is` on numbers -- something CPython itself warns
 /// about.
 pub(crate) fn emit_is_op<'ctx>(
@@ -838,7 +950,10 @@ pub(crate) fn emit_runtime_equal<'ctx>(
 
     // Both tags known at compile time: pick the one rule that applies.
     if let (Some(left), Some(right)) = (lhs_tag, rhs_tag) {
-        let numeric = |tag| tag == TAG_NUMBER || tag == TAG_BOOL;
+        // All three numeric tags compare as one class -- `1 == 1.0` and
+        // `1 == True` -- and the payload is the number for each, so one float
+        // compare settles it.
+        let numeric = is_numeric_tag;
         if numeric(left) && numeric(right) {
             return value_eq();
         }
@@ -960,7 +1075,7 @@ pub(crate) fn known_or_const_tag(value: StackValueInfo<'_>, expected: u64) -> bo
         == Some(expected)
 }
 
-/// `i1` for the payload being a nonzero number -- truthiness for TAG_NUMBER and
+/// `i1` for the payload being a nonzero number -- truthiness for TAG_FLOAT and
 /// TAG_BOOL, and the test every type used to get.
 fn emit_payload_nonzero<'ctx>(
     state: &CompilerState<'ctx>,
@@ -1007,7 +1122,7 @@ pub(crate) fn emit_truthy<'ctx>(
     if let Some(tag) = known {
         return match tag {
             TAG_NONE => Ok(bool_type.const_zero()),
-            TAG_NUMBER | TAG_BOOL => emit_payload_nonzero(state, value.runtime.payload()),
+            TAG_FLOAT | TAG_INT | TAG_BOOL => emit_payload_nonzero(state, value.runtime.payload()),
             TAG_STRING | TAG_PATH => {
                 // A constant string's emptiness is known here, so `if "":` folds
                 // away rather than reaching the heap table.
@@ -1125,7 +1240,8 @@ pub(crate) fn emit_truthy<'ctx>(
     store_and_join!(state, bool_type.const_zero());
 
     state.builder.position_at_end(rest_bb);
-    let (number_bb, rest_bb) = next_check(state, &[TAG_NUMBER, TAG_BOOL], "number")?;
+    let (number_bb, rest_bb) =
+        next_check(state, &[TAG_FLOAT, TAG_INT, TAG_BOOL], "number")?;
     state.builder.position_at_end(number_bb);
     let payload = emit_payload_nonzero(state, value.runtime.payload())?;
     store_and_join!(state, payload);
@@ -1230,9 +1346,27 @@ pub(crate) fn push_number<'ctx>(
     unit: &mut UnitState<'ctx>,
     value: FloatValue<'ctx>,
 ) -> Result<(), String> {
-    push_value(
-        state,
-        unit,
-        RuntimeValue::new(value, tag_const(state, TAG_NUMBER)),
-    )
+    push_numeric(state, unit, value, TAG_FLOAT)
+}
+
+/// Push a number under a chosen tag -- `TAG_INT` or `TAG_FLOAT`.
+///
+/// The payload is a double for both, so this is purely about which of the two
+/// Python types the value is. `push_number` is the float case, kept as its own
+/// name because most callers know they are producing one.
+pub(crate) fn push_int<'ctx>(
+    state: &CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value: FloatValue<'ctx>,
+) -> Result<(), String> {
+    push_numeric(state, unit, value, TAG_INT)
+}
+
+pub(crate) fn push_numeric<'ctx>(
+    state: &CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    value: FloatValue<'ctx>,
+    tag: u64,
+) -> Result<(), String> {
+    push_value(state, unit, RuntimeValue::new(value, tag_const(state, tag)))
 }

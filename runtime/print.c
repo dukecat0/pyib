@@ -125,6 +125,13 @@ static void print_exception(double id_value, int32_t repr) {
 
 void pyib_print_value(double value, int32_t tag, int32_t repr) {
     switch (tag) {
+    case PYIB_TAG_INT: {
+        char buffer[PYIB_NUMBER_BUFFER];
+        pyib_format_int(buffer, value);
+        print_text(buffer);
+        return;
+    }
+
     case PYIB_TAG_BOOL:
         print_text(value != 0.0 ? "True" : "False");
         return;

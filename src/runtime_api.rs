@@ -131,6 +131,10 @@ runtime_api! {
     fn pyib_trap_stack_overflow(unit: Ptr, slot: I32, capacity: I32) -> Void;
     fn pyib_trap_stack_underflow(unit: Ptr, slot: I32, capacity: I32) -> Void;
 
+    // `math`. Only `factorial` needs the runtime: the rest are LLVM intrinsics
+    // emitted inline, so they never appear here.
+    fn pyib_math_factorial(n: F64) -> F64;
+
     // Frame regions. Only allocation sites the escape analysis proved local are
     // tracked, so the runtime frees exactly what it is handed and decides
     // nothing -- see MEMORY.md.
@@ -159,7 +163,7 @@ runtime_api! {
     fn pyib_value_cmp(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32) -> I32;
     fn pyib_list_sort(id: F64) -> Void;
     fn pyib_list_reverse(id: F64) -> Void;
-    fn pyib_list_sum(id: F64) -> F64;
+    fn pyib_list_sum(id: F64, out_tag: Ptr) -> F64;
     fn pyib_list_min_max(id: F64, want_max: Bool, out_tag: Ptr) -> F64;
     fn pyib_list_copy(id: F64, reverse: Bool) -> I32;
     fn pyib_list_extend(list: F64, source: F64) -> Void;
@@ -380,12 +384,18 @@ mod tests {
         assert_eq!(text(unsafe { pyib_str_concat(hello, empty) }), "hello");
         assert_eq!(text(unsafe { pyib_str_concat(empty, empty) }), "");
 
-        assert_eq!(text(unsafe { pyib_str_from_number(42.0) }), "42");
+        // A *float* keeps its `.0`, which is what CPython's repr does and what
+        // the `Int`/`Float` split made expressible: while both kinds shared a
+        // tag this had to render `42.0` as `42`, because the same call was also
+        // how every integer got printed. `pyib_str_of` under TAG_INT is the
+        // other side of it.
+        assert_eq!(text(unsafe { pyib_str_from_number(42.0) }), "42.0");
         assert_eq!(text(unsafe { pyib_str_from_number(-1.5) }), "-1.5");
-        assert_eq!(text(unsafe { pyib_str_from_number(0.0) }), "0");
-        // %.15g, so a whole float loses its .0 -- the single-number-type
-        // divergence, not a formatting choice made here.
-        assert_eq!(text(unsafe { pyib_str_from_number(3.0) }), "3");
+        assert_eq!(text(unsafe { pyib_str_from_number(0.0) }), "0.0");
+        assert_eq!(text(unsafe { pyib_str_from_number(3.0) }), "3.0");
+        assert_eq!(text(unsafe { pyib_str_of(42.0, TAG_INT) }), "42");
+        assert_eq!(text(unsafe { pyib_str_of(-7.0, TAG_INT) }), "-7");
+        assert_eq!(text(unsafe { pyib_str_of(3.0, TAG_FLOAT) }), "3.0");
         // Widest output the fixed 32-byte buffer has to hold.
         assert_eq!(
             text(unsafe { pyib_str_from_number(-1.23456789012345e-308) }).len(),
@@ -406,13 +416,14 @@ mod tests {
     // Tags, spelled out rather than imported: `compiler::types` is private to
     // that module. `tags_match_the_runtime_header` there is what pins these
     // numbers to `runtime/pyib_rt.h`.
-    const TAG_NUMBER: i32 = 0;
+    const TAG_FLOAT: i32 = 0;
     const TAG_BOOL: i32 = 1;
     const TAG_STRING: i32 = 4;
     const TAG_LIST: i32 = 5;
     const TAG_DICT: i32 = 6;
     const TAG_TUPLE: i32 = 7;
     const TAG_NONE: i32 = 10;
+    const TAG_INT: i32 = 18;
 
     // The container tables live in C now, so reach them the way generated code
     // does rather than defining them here.
@@ -491,14 +502,14 @@ mod tests {
         let _tables = tables();
         // Numbers and bools are one class, so `1 == True`; everything else has
         // to match tags, so `None == 0` is false even sharing a payload of 0.
-        assert!(equal((1.0, TAG_NUMBER), (1.0, TAG_BOOL)));
-        assert!(!equal((1.0, TAG_NUMBER), (2.0, TAG_NUMBER)));
-        assert!(!equal((0.0, TAG_NONE), (0.0, TAG_NUMBER)));
+        assert!(equal((1.0, TAG_FLOAT), (1.0, TAG_BOOL)));
+        assert!(!equal((1.0, TAG_FLOAT), (2.0, TAG_FLOAT)));
+        assert!(!equal((0.0, TAG_NONE), (0.0, TAG_FLOAT)));
         assert!(equal((0.0, TAG_NONE), (0.0, TAG_NONE)));
 
-        let one_two: &[(f64, i32)] = &[(1.0, TAG_NUMBER), (2.0, TAG_NUMBER)];
-        let one_three: &[(f64, i32)] = &[(1.0, TAG_NUMBER), (3.0, TAG_NUMBER)];
-        let one: &[(f64, i32)] = &[(1.0, TAG_NUMBER)];
+        let one_two: &[(f64, i32)] = &[(1.0, TAG_FLOAT), (2.0, TAG_FLOAT)];
+        let one_three: &[(f64, i32)] = &[(1.0, TAG_FLOAT), (3.0, TAG_FLOAT)];
+        let one: &[(f64, i32)] = &[(1.0, TAG_FLOAT)];
         let flat = install_lists(&[one_two, one_three, one_two, one]);
         let (a, b, copy_of_a, shorter) = (flat[0], flat[1], flat[2], flat[3]);
         // Each nests one of the lists above, so the recursion has a level to
@@ -518,11 +529,11 @@ mod tests {
         );
 
         let ab: &[((f64, i32), (f64, i32))] =
-            &[((1.0, TAG_NUMBER), (10.0, TAG_NUMBER)), ((2.0, TAG_NUMBER), (20.0, TAG_NUMBER))];
+            &[((1.0, TAG_FLOAT), (10.0, TAG_FLOAT)), ((2.0, TAG_FLOAT), (20.0, TAG_FLOAT))];
         let ba: &[((f64, i32), (f64, i32))] =
-            &[((2.0, TAG_NUMBER), (20.0, TAG_NUMBER)), ((1.0, TAG_NUMBER), (10.0, TAG_NUMBER))];
+            &[((2.0, TAG_FLOAT), (20.0, TAG_FLOAT)), ((1.0, TAG_FLOAT), (10.0, TAG_FLOAT))];
         let changed: &[((f64, i32), (f64, i32))] =
-            &[((1.0, TAG_NUMBER), (10.0, TAG_NUMBER)), ((2.0, TAG_NUMBER), (99.0, TAG_NUMBER))];
+            &[((1.0, TAG_FLOAT), (10.0, TAG_FLOAT)), ((2.0, TAG_FLOAT), (99.0, TAG_FLOAT))];
         let dicts = install_dicts(&[ab, ba, changed]);
 
         // Key order does not matter; a differing value does.
@@ -552,27 +563,27 @@ mod tests {
         let world = unsafe { pyib_str_new(b"world".as_ptr(), 5) };
         assert_ne!(hello, hello_again, "the same text under two ids");
 
-        let one_two: &[(f64, i32)] = &[(1.0, TAG_NUMBER), (2.0, TAG_NUMBER)];
-        let one_two_again: &[(f64, i32)] = &[(1.0, TAG_NUMBER), (2.0, TAG_NUMBER)];
-        let one_three: &[(f64, i32)] = &[(1.0, TAG_NUMBER), (3.0, TAG_NUMBER)];
+        let one_two: &[(f64, i32)] = &[(1.0, TAG_FLOAT), (2.0, TAG_FLOAT)];
+        let one_two_again: &[(f64, i32)] = &[(1.0, TAG_FLOAT), (2.0, TAG_FLOAT)];
+        let one_three: &[(f64, i32)] = &[(1.0, TAG_FLOAT), (3.0, TAG_FLOAT)];
         // A bool element beside the number it equals, so the numeric rule has to
         // hold inside a sequence too and not just at the top level.
-        let true_two: &[(f64, i32)] = &[(1.0, TAG_BOOL), (2.0, TAG_NUMBER)];
+        let true_two: &[(f64, i32)] = &[(1.0, TAG_BOOL), (2.0, TAG_FLOAT)];
         let seqs = install_lists(&[one_two, one_two_again, one_three, true_two]);
 
         let pairs: &[((f64, i32), (f64, i32))] =
-            &[((1.0, TAG_NUMBER), (10.0, TAG_NUMBER))];
+            &[((1.0, TAG_FLOAT), (10.0, TAG_FLOAT))];
         let dicts = install_dicts(&[pairs, pairs]);
 
         let values: Vec<(f64, i32)> = vec![
-            (1.0, TAG_NUMBER),
+            (1.0, TAG_FLOAT),
             (1.0, TAG_BOOL),
-            (0.0, TAG_NUMBER),
-            (-0.0, TAG_NUMBER),
+            (0.0, TAG_FLOAT),
+            (-0.0, TAG_FLOAT),
             (0.0, TAG_BOOL),
-            (2.0, TAG_NUMBER),
-            (-1.5, TAG_NUMBER),
-            (1e308, TAG_NUMBER),
+            (2.0, TAG_FLOAT),
+            (-1.5, TAG_FLOAT),
+            (1e308, TAG_FLOAT),
             (0.0, TAG_NONE),
             (hello, TAG_STRING),
             (hello_again, TAG_STRING),
@@ -655,7 +666,7 @@ mod tests {
             let tags = *pyib_list_tag_ptrs.add(big as usize);
             for index in 0..=100usize {
                 *values.add(index) = index as f64;
-                *tags.add(index) = TAG_NUMBER;
+                *tags.add(index) = TAG_FLOAT;
             }
             *pyib_list_lengths.add(big as usize) = 101;
             assert_eq!(*values.add(100), 100.0);
@@ -671,9 +682,9 @@ mod tests {
             for index in 0..40 {
                 pyib_dict_reserve(dict as f64, index);
                 *(*pyib_dict_key_values.add(dict as usize)).add(index as usize) = index as f64;
-                *(*pyib_dict_key_tags.add(dict as usize)).add(index as usize) = TAG_NUMBER;
+                *(*pyib_dict_key_tags.add(dict as usize)).add(index as usize) = TAG_FLOAT;
                 *(*pyib_dict_values.add(dict as usize)).add(index as usize) = index as f64 * 2.0;
-                *(*pyib_dict_value_tags.add(dict as usize)).add(index as usize) = TAG_NUMBER;
+                *(*pyib_dict_value_tags.add(dict as usize)).add(index as usize) = TAG_FLOAT;
                 *pyib_dict_lengths.add(dict as usize) = index + 1;
             }
             assert_eq!(*(*pyib_dict_values.add(dict as usize)).add(39), 78.0);

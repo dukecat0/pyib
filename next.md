@@ -1,7 +1,8 @@
 # Next
 
-Written after the operand-stack guards landed, both ends. Ordered by what the
-last round suggests is worth doing, not by size.
+Written after the NaN box was built, measured and reverted, and the Int/Float
+split landed on the pair instead. Ordered by what the last round suggests is
+worth doing, not by size.
 
 ## What the guard turned out to be
 
@@ -41,46 +42,58 @@ the push guard, which is to say nothing measurable -- `.text` is unchanged for
 both benchmarks, and both guards survive in the same two binaries (`generators`,
 `yield_from`), the frames that outlive the call that made them.
 
-## 1. The NaN box, because stage 4 is behind it
+## 1. The NaN box: built, measured, reverted -- and `Int` landed without it
 
-Regions now cover lists, tuples, strings and dicts, frames *and* loops. Every
-function-scoped shape in the harness gives memory back:
+The box was implemented whole -- one `i64` for the operand stack, locals, module
+globals, generator frames, slice slots, container elements, function parameters
+and returns, and the runtime ABI -- and it passed all 89 programs on both
+backends. It was reverted anyway, on cost. DESIGN.md's *Stage 4* has the full
+account; what belongs here is what it changed about the plan.
 
-| shape | emitter | IR |
-|---|---|---|
-| `list_in_call`, `list_in_fn` | 152.1 B/iter | **0.0** |
-| `string_in_call` | 129.9 B/iter | **6.6** |
-| `dict_in_call` | 596.0 B/iter | **212.1** |
+**The cost was specific and structural.** Container and string work came out
+flat to slightly faster and 8-11% smaller in `.text`. Tight numeric code came
+out much worse: `fib` +86%, `benchmark_knapsack` +84%, `benchmark_n_queens`
++46%. Splitting `Int` on top of the box made two of those *worse* rather than
+better -- n_queens +77%, knapsack +125% -- because in those programs every
+operand is a list element or a parameter, so nothing is statically an int and
+every operation took the runtime-dispatched path.
 
-Everything left is the id *tables*: buffers are freed, rows are not, because
-ids are not reused. That is stage 4, and **it is blocked on the NaN box**. The
-generation counter needs 14 bits inside the id, and without the box an id is a
-plain `double` every consumer truncates with `fptoui` -- packing a generation in
-means masking at **49 conversion sites across 10 emitter files**, all of which
-the box rewrites anyway. Doing stage 4 first is doing it twice.
+Disassembly of the optimised binaries is what settled it. `solve` in n_queens
+went from 181 instructions to 571, of which ~102 were box idioms: 24
+sign-extensions, 21 xmm/gpr moves, 20 conversions, 12 tag extracts, 10 NaN
+canonicalisations. The baseline emits *zero* xmm/gpr moves in that function.
+Roughly 30-40 of the added instructions were fixable; the rest are the box
+packing and unpacking values, and no tuning removes them.
 
-So the highest-value next move for memory is the NaN box itself, which
-DESIGN.md already wants for its own reasons and which was once started and
-backed out. After it: free lists, generations, and these numbers go to zero.
+**`Int` did not need the box, which is the lesson.** The pair is
+`{double, i32}`, and a tag is all the split ever required. `TAG_INT` now shares
+`TAG_FLOAT`'s `double` payload, so mixed arithmetic needs no conversion, a
+comparison is one `ucomisd`, a numeric local is still unboxed to a bare `f64`,
+and the whole feature costs a four-instruction tag select on arithmetic the
+specializer could not type. Benchmarks are at parity with the pre-split tree.
 
-Reuse without generations is separable and would work today -- but it trades
-away what makes `pyib_id_index`'s range check mean anything, since a dense
-recycled id space makes almost any stale id look valid. Worth doing
-deliberately if the residues start to matter first; not worth doing quietly.
+**Stage 4 of MEMORY.md is therefore still blocked**, and by the same thing it
+was before: an id is a `double` that every consumer truncates with `fptoui`, so
+a generation counter has nowhere to live. What the box attempt did establish is
+that the answer is not "box everything" -- it is to make *ids* integers without
+disturbing numbers, which is a much smaller change and has not been costed.
 
-Smaller, and worth doing whenever:
+**Two silent miscompiles were found, and neither by the suite.** Codon's
+benchmark corpus found both, in programs pyib refuses for other reasons:
 
-- **Objects**, the last untracked allocation. Their class and attribute columns
-  are defined by the *generated module*, so `regions.c` has nothing to call --
-  it needs the extern-plus-definition plumbing the exception columns use.
-- **The emitter path still leaks**, deliberately: the analysis lives on the IR.
-  Nothing makes the two disagree about what a program *prints*, which is what
-  the suite compares, and the memory harness measures them separately.
+- A function used as a *value* -- `alias = helper`, `(helper, 1)`,
+  `make=helper` as a default -- resolved to a compile-time call target and
+  pushed nothing, so the next pop underflowed the operand stack at runtime.
+  `in_call_position` already existed for classes; the function branch never
+  consulted it.
+- `list * int` fell through to numeric multiplication on the list's *id*, so
+  `[None] * 5` returned a one-element list and the `xs[i] = ...` after it wrote
+  past the end. A quiet wrong answer, then a segfault.
 
-Worth keeping in view: the module-level shapes (`list` 152, `dict` 444, `string`
-49) cannot be reclaimed by any region, because a module-level binding is a
-global. They are the collector's, and they are why stage 5 exists. A change that
-moves those numbers is freeing something live.
+Both are named compile errors now. Both predated the box work. Anything else
+that resolves a name to a marker rather than a value is the same bug waiting,
+and 89 hand-written tests plus four fuzzers found neither -- an external corpus
+did, on the first run.
 
 ## 2. Why the analysis needed hardening first (kept as the argument)
 

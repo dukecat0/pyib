@@ -366,14 +366,22 @@ promoting to float. Silent promotion would trade a loud limit for a quiet wrong
 answer, which is the opposite of this project's philosophy. A boxed bigint can
 be added later as a runtime function — cheap, now that the runtime is Rust.
 
-**The property is already in, ahead of the representation.** Losing exactness
+**The property landed first, and the tag landed after it.** Losing exactness
 past 2^53 was the one place the compiler produced a wrong answer *quietly* —
-`2**53 + 1` printed 9007199254740992 and said nothing — so the trap landed
-first, at 2^53, which is looser than the 46 bits above and so accepts everything
-the eventual design will. `emit_integer_range_check` is one compare against the
-result, and the whole difficulty is knowing when to emit it: pyib has one number
-type, so `1e300 * 2` is arithmetic whose double result *is* what CPython
-computes, and trapping there would kill a correct program.
+`2**53 + 1` printed 9007199254740992 and said nothing — so the trap came first,
+at 2^53. `emit_integer_range_check` is one compare against the result, and the
+whole difficulty was knowing when to emit it: with one number type, `1e300 * 2`
+is arithmetic whose double result *is* what CPython computes, and trapping there
+would kill a correct program. That gate had to be a compile-time inference.
+
+`TAG_INT` has since landed and settles it at runtime instead, but **not with a
+46-bit payload, and this section's claim that 2^53 "accepts everything the
+eventual design will" was backwards.** 2^53 is *looser*, so a 46-bit payload
+would have rejected programs the interim check accepted — a 256× narrowing, and
+`tests/fuzz_int_overflow.py` had three `MUST_RUN` cases sitting in the gap. The
+NaN box was built, measured and reverted for unrelated reasons (see *Staging*,
+stage 4), and the split was rebuilt on the pair, where the payload stays a
+`double`. So the range is still 2^53 and the check is still a compare.
 
 That gate is an `Integer` type under `Number` in the specializer's lattice —
 `Num → Int | Float`, the split this document already wanted. Int-ness is seeded
@@ -2919,10 +2927,20 @@ of it is subtle; all of it is wide, which is what the staging is for.
    binaries (88 programs, both sides of the IR flag) are byte-identical to the
    baseline, so the differential suite cannot say anything the hashes have not
    already said.
-2. **Flip it.** One `i64` behind the seam: the tag stack disappears, a function
-   returns a plain `i64` rather than a struct, and the 99 conversions collapse
-   into shifts and masks in one place. Differential suite as the check, both
-   sides of the IR flag.
+2. **Flip it.** *Built whole, measured, and reverted.* One `i64` behind the
+   seam: the tag stack gone, a function taking and returning a plain `i64`,
+   locals and module globals one slot each, a generator's frame one buffer, and
+   container columns one apiece. It passed 89/89 programs on both sides of the
+   IR flag, so the flip was *correct*; it was reverted on cost, which step 3
+   below records.
+
+   Two things it needed that this plan did not name, worth keeping if anyone
+   builds it again. **Sign extension is what makes one unbox serve two
+   payloads**: an id is non-negative and never reaches 2^31, so extending from
+   bit 45 is the identity on one, which keeps the general unbox a two-way select
+   rather than a three-way one once `Int` exists. And **a statically inferred
+   tag may not decode a boxed value** — `function_return_tags` is optimistic,
+   and decoding with it failed eleven programs. Only the tag in the bits may.
 
    **Tried as a half — the return ABI alone — and backed out, because half of
    this change measures worse than none of it.** `boxed`, `from_boxed` and the
@@ -2950,13 +2968,40 @@ of it is subtle; all of it is wide, which is what the staging is for.
      only stops paying when step 3 hands it something the old representation
      could not do. Landing the pieces separately buys a regression and no win,
      which is the argument for landing the flip whole.
-3. **Split `Int` from `Float`.** The correctness payoff and the reason the rest
-   is worth doing: `emit_integer_range_check`'s compare-and-branch becomes
-   `llvm.sadd.with.overflow`, exact rather than conservative, and the 35% that
-   check costs `benchmark_n_queens` should go with it. `pyib_format_number`
-   stops needing to guess whether `42` came from an int.
-4. **The runtime ABI.** The 21 pair-taking functions take one `i64`. Last,
-   because until step 2 lands there is nothing to hand them.
+3. **Split `Int` from `Float`.** *Landed — but on the pair, not on the box.*
+
+   Built first on the box, where `TAG_INT` carried a 46-bit two's-complement
+   payload and `emit_integer_range_check` became `llvm.smul.with.overflow` plus
+   a range compare: exact where the old check was conservative in both
+   directions. That version worked — 89/89 programs on both backends, and
+   `tests/fuzz_float_repr.py` stopped stripping CPython's trailing `.0` so all
+   20,039 numbers matched character for character.
+
+   **It did not pay for itself.** The expected 35% back on
+   `benchmark_n_queens` never arrived; it ran ~77% slower than the pair, and
+   `benchmark_knapsack` ~125%. Disassembly of the optimised binaries said why,
+   and it was not the arithmetic: `solve` went from 181 instructions to 571, of
+   which ~102 were box idioms — 24 sign-extensions, 21 xmm↔gpr moves, 20
+   conversions, 12 tag extracts, 10 NaN canonicalisations. In those two programs
+   every operand is a list element or a parameter, so nothing is statically an
+   int and every operation took the runtime-dispatched path.
+
+   So the box came out and the split was rebuilt on the pair, where it is nearly
+   free: **the payload stays a `double` for both kinds**, so an `int` and a
+   `float` differ only in the `i32` beside them. Mixed arithmetic needs no
+   conversion, a comparison is one `ucomisd`, a numeric local is still unboxed
+   to a bare `f64`, and the runtime cost of the whole feature is a four
+   instruction tag select on arithmetic the specializer could not type.
+
+   What that costs, honestly: the overflow check stays `emit_integer_range_check`'s
+   conservative compare rather than an overflow flag, and the range stays 2^53
+   rather than becoming exact. What it buys is everything user-visible —
+   `pyib_format_number` no longer guesses whether `42` came from an int, `/`
+   answers a float where `//` answers an int, `sum` of ints is an int, and the
+   float-repr fuzzer holds the compiler to CPython character for character.
+4. **The runtime ABI.** *Not landed, and no longer wanted.* This existed to hand
+   the 21 pair-taking functions one `i64` each, which only makes sense with the
+   box. Reverting the box reverted this with it.
 
 **The one behavioural regression, and where it lands.** The trap moves *in*,
 from 2^53 to 2^45 — a 46-bit signed payload is ±3.5e13 against the double's

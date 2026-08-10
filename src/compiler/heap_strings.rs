@@ -359,7 +359,11 @@ pub(crate) fn emit_to_string<'ctx>(
             emit_bool_string_id(state, value.runtime.payload())?,
             tag_const(state, TAG_STRING),
         )),
-        Some(TAG_NUMBER) => emit_number_to_string(state, value.runtime.payload()),
+        // A float renders through the shortest-round-trip search; an int is
+        // integral and goes straight to decimal. That difference is the whole
+        // observable point of the split: `42` against `42.0`.
+        Some(TAG_FLOAT) => emit_number_to_string(state, value.runtime.payload()),
+        Some(TAG_INT) => emit_to_string_runtime(state, value.runtime),
         Some(TAG_NONE) => Ok(RuntimeValue::new(
             state.f64_type.const_float(state.none_string_id as f64),
             tag_const(state, TAG_STRING),

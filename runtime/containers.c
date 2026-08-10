@@ -321,14 +321,23 @@ void pyib_list_reverse(double id_value) {
  * list of strings adds table ids rather than raising the TypeError CPython
  * does. Preserved rather than fixed here: changing it is a semantics decision,
  * not a port. */
-double pyib_list_sum(double id_value) {
+double pyib_list_sum(double id_value, int32_t *out_tag) {
     int32_t id = pyib_list_index(id_value);
     int32_t length = pyib_list_lengths[id];
     const double *values = pyib_list_value_ptrs[id];
+    const int32_t *tags = pyib_list_tag_ptrs[id];
     double total = 0.0;
+    /* CPython's `sum` of ints is an int, so rendering `sum([1,2,3])` as `6.0`
+     * was part of the single-number-type divergence. An empty list sums to the
+     * integer 0, as it does there. */
+    bool integral = true;
     for (int32_t i = 0; i < length; i++) {
         total += values[i];
+        if (tags[i] != PYIB_TAG_INT && tags[i] != PYIB_TAG_BOOL) {
+            integral = false;
+        }
     }
+    *out_tag = integral ? PYIB_TAG_INT : PYIB_TAG_FLOAT;
     return total;
 }
 
@@ -344,7 +353,7 @@ double pyib_list_min_max(double id_value, bool want_max, int32_t *out_tag) {
     const double *values = pyib_list_value_ptrs[id];
     const int32_t *tags = pyib_list_tag_ptrs[id];
     if (length <= 0) {
-        *out_tag = PYIB_TAG_NUMBER;
+        *out_tag = PYIB_TAG_FLOAT;
         return 0.0;
     }
 

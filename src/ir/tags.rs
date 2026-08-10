@@ -42,7 +42,7 @@ pub type ReturnTags = HashMap<String, Tag>;
 /// What a value is known to be.
 ///
 /// `Int` and `Float` sit under `Number` because pyib has one runtime number
-/// type: the distinction is the compiler's, and both carry TAG_NUMBER. `Bool`
+/// type: the distinction is the compiler's, and both carry TAG_FLOAT. `Bool`
 /// is deliberately *not* under it — Python calls it an int, but pyib gives it
 /// its own runtime tag, and that tag is what makes it print `True` rather than
 /// `1`.

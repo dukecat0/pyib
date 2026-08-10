@@ -353,7 +353,7 @@ pub(crate) fn emit_string_index_of<'ctx>(
         state,
         "pyib_str_find",
         &[subject.payload().into(), needle.payload().into()],
-        TAG_NUMBER,
+        TAG_INT,
     )?;
     let absent = state
         .builder
@@ -606,7 +606,7 @@ pub(crate) fn emit_string_count<'ctx>(
         state,
         "pyib_str_count",
         &[subject.payload().into(), needle.payload().into()],
-        TAG_NUMBER,
+        TAG_INT,
     )
 }
 
@@ -739,7 +739,7 @@ pub(crate) fn emit_string_method<'ctx>(
                 state,
                 "pyib_str_count",
                 &[receiver.payload().into(), args[0].runtime.payload().into()],
-                TAG_NUMBER,
+                TAG_INT,
             )?
         }
         "index" => {
