@@ -22,6 +22,7 @@
 #define PYIB_RT_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* ---------------------------------------------------------------- strings */
@@ -135,7 +136,11 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
  * the new id. The one allocation point for runtime strings. */
 double pyib_str_new(const char *data, int32_t length);
 
-/* `bytes` of storage for a string buffer, from the size-classed pool in
+/* String buffers and list columns are allocated by the pool in runtime/pool.h,
+ * which the files that use it include directly -- its fast paths are inline, so
+ * it is a header rather than a set of declarations here.
+ *
+ * `bytes` of storage for a string buffer, from the size-classed pool in
  * strings.c rather than from `malloc`. Every buffer that will be handed to
  * `pyib_str_adopt` has to come from here -- the pool tags each block with its
  * size class so that `pyib_str_release` can return it, and a `malloc`ed buffer

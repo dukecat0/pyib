@@ -11,6 +11,8 @@
 
 #include "case_tables.h"
 
+#include "pool.h"
+
 #include <float.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,97 +20,40 @@
 
 /* ------------------------------------------------------- buffer allocation */
 
-/* Where every string buffer comes from, instead of `malloc` directly.
+/* String buffers come from pool.c, with their size carried in four bytes ahead
+ * of the data.
  *
- * A string operation is an allocation and a short copy, so once the case tables
- * and `snprintf` were off the hot path the allocator *was* the cost: ~30ns of
- * the ~35ns a concatenation took, on buffers averaging eight bytes. A general
- * allocator has to be good at every size and at freeing in any order; strings
- * here are small, uniform, and freed by a region all at once or not at all.
+ * The pool wants the block's size back when it is freed, and a string is the
+ * one caller that cannot supply it: `pyib_str_format` overwrites the recorded
+ * length with a *character* count, which for a non-ASCII template is smaller
+ * than the bytes allocated. So the size is stored where nothing can rewrite it.
  *
- * So: size classes of 16 bytes up to 256, carved from 64KB chunks by bumping a
- * pointer, with a free list per class that `pyib_str_release` pushes onto.
- * Allocation is a load and a branch on the common path. Anything larger goes to
- * `malloc`, which is the right answer for a buffer big enough that one call
- * does not matter.
+ * It costs less than it looks like. This platform's `malloc` rounds a small
+ * request up to a 16-byte grain of its own, so a seven-byte string occupied 16
+ * bytes before the pool existed and occupies 16 now.
  *
- * The class index is stored in four bytes ahead of the buffer, and
- * `PYIB_POOL_MALLOCED` marks the ones that came from `malloc`, so freeing needs
- * nothing from the caller and the string table needs no extra column. The
- * header does not cost what it looks like: this platform's `malloc` rounds a
- * small request up to a 16-byte grain too, so a seven-byte string occupied 16
- * bytes before this and occupies 16 now.
- *
- * Constants are not allocated here at all -- they point into the generated
- * module's `.rodata` and `pyib_str_release` refuses them by id, which is what
- * keeps a `.rodata` address from ever reaching `str_free`.
+ * Constants never come from here -- they point into the generated module's
+ * `.rodata`, and `pyib_str_release` refuses them by id, which is what keeps a
+ * `.rodata` address from reaching `str_free` and being read four bytes early.
  */
-#define PYIB_POOL_GRAIN 16
-#define PYIB_POOL_CLASSES 16
-#define PYIB_POOL_MAX (PYIB_POOL_GRAIN * PYIB_POOL_CLASSES)
-#define PYIB_POOL_CHUNK 65536
-#define PYIB_POOL_MALLOCED UINT32_MAX
-#define PYIB_POOL_HEADER ((int32_t)sizeof(uint32_t))
-
-/* Each free block's first bytes hold the next pointer, which is why the
- * smallest class is 16 rather than 8: a block must hold a header and a link. */
-static void *pyib_pool_free[PYIB_POOL_CLASSES];
-static char *pyib_pool_next = NULL;
-static size_t pyib_pool_left = 0;
+#define PYIB_STR_HEADER ((int32_t)sizeof(uint32_t))
 
 char *pyib_str_alloc(int32_t bytes) {
-    size_t total = (size_t)bytes + (size_t)PYIB_POOL_HEADER;
-    char *block;
-    uint32_t class_index;
-
-    if (bytes < 0 || total > PYIB_POOL_MAX) {
-        block = (char *)malloc(total);
-        class_index = PYIB_POOL_MALLOCED;
-    } else {
-        class_index = (uint32_t)((total + PYIB_POOL_GRAIN - 1) / PYIB_POOL_GRAIN) - 1;
-        size_t size = ((size_t)class_index + 1) * PYIB_POOL_GRAIN;
-        if (pyib_pool_free[class_index] != NULL) {
-            block = (char *)pyib_pool_free[class_index];
-            memcpy(&pyib_pool_free[class_index], block, sizeof(void *));
-        } else {
-            if (size > pyib_pool_left) {
-                /* Whatever is left of the current chunk is abandoned rather
-                 * than tracked: it is under 256 bytes once per 64KB, and a
-                 * remainder list would cost more to maintain than it recovers. */
-                char *chunk = (char *)malloc(PYIB_POOL_CHUNK);
-                if (chunk == NULL) {
-                    /* Out of memory for a chunk, but perhaps not for one block.
-                     * Falling back keeps the failure where malloc puts it
-                     * instead of carving from a null pointer. */
-                    block = (char *)malloc(total);
-                    class_index = PYIB_POOL_MALLOCED;
-                    memcpy(block, &class_index, sizeof class_index);
-                    return block + PYIB_POOL_HEADER;
-                }
-                pyib_pool_next = chunk;
-                pyib_pool_left = PYIB_POOL_CHUNK;
-            }
-            block = pyib_pool_next;
-            pyib_pool_next += size;
-            pyib_pool_left -= size;
-        }
+    if (bytes < 0) {
+        bytes = 0;
     }
-
-    memcpy(block, &class_index, sizeof class_index);
-    return block + PYIB_POOL_HEADER;
+    uint32_t total = (uint32_t)bytes + (uint32_t)PYIB_STR_HEADER;
+    char *block = (char *)pyib_pool_alloc(total);
+    memcpy(block, &total, sizeof total);
+    return block + PYIB_STR_HEADER;
 }
 
-/* Return a buffer from `pyib_str_alloc` to its class, or to `malloc`. */
+/* Return a buffer from `pyib_str_alloc` to the pool. */
 static void str_free(char *data) {
-    char *block = data - PYIB_POOL_HEADER;
-    uint32_t class_index;
-    memcpy(&class_index, block, sizeof class_index);
-    if (class_index == PYIB_POOL_MALLOCED) {
-        free(block);
-        return;
-    }
-    memcpy(block, &pyib_pool_free[class_index], sizeof(void *));
-    pyib_pool_free[class_index] = block;
+    char *block = data - PYIB_STR_HEADER;
+    uint32_t total;
+    memcpy(&total, block, sizeof total);
+    pyib_pool_free(block, total);
 }
 
 char **pyib_string_ptrs = NULL;

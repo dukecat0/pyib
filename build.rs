@@ -25,6 +25,7 @@ use std::process::Command;
 const INKWELL_LLVM_MAJOR: &str = "18";
 
 const RUNTIME_SOURCES: &[&str] = &[
+    "runtime/pool.c",
     "runtime/strings.c",
     "runtime/print.c",
     "runtime/equal.c",

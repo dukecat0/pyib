@@ -21,6 +21,8 @@
 
 #include "pyib_rt.h"
 
+#include "pool.h"
+
 #include <stdlib.h>
 
 /* Matches INITIAL_LIST_TABLE_CAPACITY and friends in src/compiler/types.rs. */
@@ -104,8 +106,13 @@ int32_t pyib_list_new(void) {
 
     pyib_list_lengths[id] = 0;
     pyib_list_capacities[id] = PYIB_INITIAL_LIST_CAPACITY;
-    pyib_list_value_ptrs[id] = malloc(PYIB_INITIAL_LIST_CAPACITY * sizeof(double));
-    pyib_list_tag_ptrs[id] = malloc(PYIB_INITIAL_LIST_CAPACITY * sizeof(int32_t));
+    /* From the pool rather than `malloc`: a fresh list is two blocks of 64 and
+     * 32 bytes, which is exactly the size the pool is for, and a loop that
+     * builds a list per iteration pays for both of them every time round. The
+     * capacity recorded above is what `pyib_pool_free` is given back -- see the
+     * contract at the top of pool.h. */
+    pyib_list_value_ptrs[id] = pyib_pool_alloc(PYIB_INITIAL_LIST_CAPACITY * sizeof(double));
+    pyib_list_tag_ptrs[id] = pyib_pool_alloc(PYIB_INITIAL_LIST_CAPACITY * sizeof(int32_t));
     return id;
 }
 
@@ -123,9 +130,17 @@ void pyib_list_reserve(double id_value, int32_t index) {
     int32_t doubled = capacity * 2;
     int32_t required = index + 1;
     int32_t next = doubled >= required ? doubled : required;
-    pyib_list_value_ptrs[id] =
-        realloc(pyib_list_value_ptrs[id], (size_t)next * sizeof(double));
-    pyib_list_tag_ptrs[id] = realloc(pyib_list_tag_ptrs[id], (size_t)next * sizeof(int32_t));
+    /* The whole old block is carried over rather than just the first `length`
+     * elements, which is what `realloc` did here before. `insert` and slice
+     * assignment write past `length` and fix it afterwards, so the live region
+     * is not always the recorded one, and copying the capacity cannot be wrong
+     * about it. It is at most a few hundred bytes. */
+    pyib_list_value_ptrs[id] = pyib_pool_grow(
+        pyib_list_value_ptrs[id], (size_t)capacity * sizeof(double),
+        (size_t)capacity * sizeof(double), (size_t)next * sizeof(double));
+    pyib_list_tag_ptrs[id] = pyib_pool_grow(
+        pyib_list_tag_ptrs[id], (size_t)capacity * sizeof(int32_t),
+        (size_t)capacity * sizeof(int32_t), (size_t)next * sizeof(int32_t));
     pyib_list_capacities[id] = next;
 }
 
@@ -417,18 +432,25 @@ void pyib_list_release(int32_t id) {
     if (id < 0 || id >= pyib_next_list_id) {
         return;
     }
-    free(pyib_list_value_ptrs[id]);
-    free(pyib_list_tag_ptrs[id]);
+    int32_t capacity = pyib_list_capacities[id];
+    pyib_pool_free(pyib_list_value_ptrs[id], (size_t)capacity * sizeof(double));
+    pyib_pool_free(pyib_list_tag_ptrs[id], (size_t)capacity * sizeof(int32_t));
     pyib_list_value_ptrs[id] = NULL;
     pyib_list_tag_ptrs[id] = NULL;
     pyib_list_lengths[id] = 0;
+    /* Zeroed last, and it is what stops a second release from handing the same
+     * block back to the pool twice: a null pointer is a no-op there. */
     pyib_list_capacities[id] = 0;
 }
 
 void pyib_list_free_all(void) {
     for (int32_t id = 0; id < pyib_next_list_id; id++) {
-        free(pyib_list_value_ptrs[id]);
-        free(pyib_list_tag_ptrs[id]);
+        /* A region may already have released this row, which left the pointers
+         * null and the capacity zero -- `pyib_pool_free` ignores a null block,
+         * so the two paths do not collide. */
+        int32_t capacity = pyib_list_capacities[id];
+        pyib_pool_free(pyib_list_value_ptrs[id], (size_t)capacity * sizeof(double));
+        pyib_pool_free(pyib_list_tag_ptrs[id], (size_t)capacity * sizeof(int32_t));
     }
     free(pyib_list_value_ptrs);
     free(pyib_list_tag_ptrs);
