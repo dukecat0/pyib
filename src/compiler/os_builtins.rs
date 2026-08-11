@@ -51,7 +51,7 @@ pub(crate) fn emit_getcwd<'ctx>(
         .and_then(|block| block.get_parent())
         .ok_or_else(|| error_at(instruction, "missing function for getcwd"))?;
     let capacity = 4096;
-    let buffer = emit_malloc(
+    let buffer = emit_str_alloc(
         state,
         state.i32_type.const_int(capacity, false),
         "cwd_buffer",

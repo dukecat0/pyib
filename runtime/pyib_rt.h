@@ -135,6 +135,16 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
  * the new id. The one allocation point for runtime strings. */
 double pyib_str_new(const char *data, int32_t length);
 
+/* `bytes` of storage for a string buffer, from the size-classed pool in
+ * strings.c rather than from `malloc`. Every buffer that will be handed to
+ * `pyib_str_adopt` has to come from here -- the pool tags each block with its
+ * size class so that `pyib_str_release` can return it, and a `malloc`ed buffer
+ * would be freed by reading four bytes that were never written.
+ *
+ * In `RUNTIME_API` because generated code allocates string buffers too: the
+ * emitter builds substrings, `os.getcwd` and pathlib results in place. */
+char *pyib_str_alloc(int32_t bytes);
+
 /* Append a buffer the table takes ownership of, without copying it. Internal to
  * the runtime -- not in `RUNTIME_API`, because generated code has no business
  * handing raw pointers across. A builder that has already sized and filled its

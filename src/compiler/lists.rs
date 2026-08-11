@@ -1675,6 +1675,29 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
     Ok(target)
 }
 
+/// `bytes` of storage for a buffer that will become a string.
+///
+/// Not `emit_malloc`: a string buffer is freed by `pyib_str_release`, which
+/// reads the size-class header `pyib_str_alloc` writes ahead of it. A buffer
+/// from plain `malloc` has no such header, so releasing one would push a block
+/// onto a free list chosen by whatever bytes happened to precede it. Container
+/// storage keeps `emit_malloc`, because lists and dicts free their own arrays
+/// and never go through the string pool.
+pub(crate) fn emit_str_alloc<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    bytes: IntValue<'ctx>,
+    name: &str,
+) -> Result<PointerValue<'ctx>, String> {
+    Ok(state
+        .builder
+        .build_call(state.rt.get("pyib_str_alloc"), &[bytes.into()], name)
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_alloc returned void".to_owned())?
+        .into_pointer_value())
+}
+
 pub(crate) fn emit_malloc<'ctx>(
     state: &mut CompilerState<'ctx>,
     bytes: IntValue<'ctx>,

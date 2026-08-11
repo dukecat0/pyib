@@ -90,6 +90,7 @@ runtime_api! {
     // String table.
     fn pyib_str_table_init(data: Ptr, lengths: Ptr, count: I32) -> Void;
     fn pyib_str_new(data: Ptr, length: I32) -> F64;
+    fn pyib_str_alloc(bytes: I32) -> Ptr;
     fn pyib_str_adopt(buffer: Ptr, length: I32) -> F64;
 
     // Comparison.

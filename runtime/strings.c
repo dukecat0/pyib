@@ -16,6 +16,101 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* ------------------------------------------------------- buffer allocation */
+
+/* Where every string buffer comes from, instead of `malloc` directly.
+ *
+ * A string operation is an allocation and a short copy, so once the case tables
+ * and `snprintf` were off the hot path the allocator *was* the cost: ~30ns of
+ * the ~35ns a concatenation took, on buffers averaging eight bytes. A general
+ * allocator has to be good at every size and at freeing in any order; strings
+ * here are small, uniform, and freed by a region all at once or not at all.
+ *
+ * So: size classes of 16 bytes up to 256, carved from 64KB chunks by bumping a
+ * pointer, with a free list per class that `pyib_str_release` pushes onto.
+ * Allocation is a load and a branch on the common path. Anything larger goes to
+ * `malloc`, which is the right answer for a buffer big enough that one call
+ * does not matter.
+ *
+ * The class index is stored in four bytes ahead of the buffer, and
+ * `PYIB_POOL_MALLOCED` marks the ones that came from `malloc`, so freeing needs
+ * nothing from the caller and the string table needs no extra column. The
+ * header does not cost what it looks like: this platform's `malloc` rounds a
+ * small request up to a 16-byte grain too, so a seven-byte string occupied 16
+ * bytes before this and occupies 16 now.
+ *
+ * Constants are not allocated here at all -- they point into the generated
+ * module's `.rodata` and `pyib_str_release` refuses them by id, which is what
+ * keeps a `.rodata` address from ever reaching `str_free`.
+ */
+#define PYIB_POOL_GRAIN 16
+#define PYIB_POOL_CLASSES 16
+#define PYIB_POOL_MAX (PYIB_POOL_GRAIN * PYIB_POOL_CLASSES)
+#define PYIB_POOL_CHUNK 65536
+#define PYIB_POOL_MALLOCED UINT32_MAX
+#define PYIB_POOL_HEADER ((int32_t)sizeof(uint32_t))
+
+/* Each free block's first bytes hold the next pointer, which is why the
+ * smallest class is 16 rather than 8: a block must hold a header and a link. */
+static void *pyib_pool_free[PYIB_POOL_CLASSES];
+static char *pyib_pool_next = NULL;
+static size_t pyib_pool_left = 0;
+
+char *pyib_str_alloc(int32_t bytes) {
+    size_t total = (size_t)bytes + (size_t)PYIB_POOL_HEADER;
+    char *block;
+    uint32_t class_index;
+
+    if (bytes < 0 || total > PYIB_POOL_MAX) {
+        block = (char *)malloc(total);
+        class_index = PYIB_POOL_MALLOCED;
+    } else {
+        class_index = (uint32_t)((total + PYIB_POOL_GRAIN - 1) / PYIB_POOL_GRAIN) - 1;
+        size_t size = ((size_t)class_index + 1) * PYIB_POOL_GRAIN;
+        if (pyib_pool_free[class_index] != NULL) {
+            block = (char *)pyib_pool_free[class_index];
+            memcpy(&pyib_pool_free[class_index], block, sizeof(void *));
+        } else {
+            if (size > pyib_pool_left) {
+                /* Whatever is left of the current chunk is abandoned rather
+                 * than tracked: it is under 256 bytes once per 64KB, and a
+                 * remainder list would cost more to maintain than it recovers. */
+                char *chunk = (char *)malloc(PYIB_POOL_CHUNK);
+                if (chunk == NULL) {
+                    /* Out of memory for a chunk, but perhaps not for one block.
+                     * Falling back keeps the failure where malloc puts it
+                     * instead of carving from a null pointer. */
+                    block = (char *)malloc(total);
+                    class_index = PYIB_POOL_MALLOCED;
+                    memcpy(block, &class_index, sizeof class_index);
+                    return block + PYIB_POOL_HEADER;
+                }
+                pyib_pool_next = chunk;
+                pyib_pool_left = PYIB_POOL_CHUNK;
+            }
+            block = pyib_pool_next;
+            pyib_pool_next += size;
+            pyib_pool_left -= size;
+        }
+    }
+
+    memcpy(block, &class_index, sizeof class_index);
+    return block + PYIB_POOL_HEADER;
+}
+
+/* Return a buffer from `pyib_str_alloc` to its class, or to `malloc`. */
+static void str_free(char *data) {
+    char *block = data - PYIB_POOL_HEADER;
+    uint32_t class_index;
+    memcpy(&class_index, block, sizeof class_index);
+    if (class_index == PYIB_POOL_MALLOCED) {
+        free(block);
+        return;
+    }
+    memcpy(block, &pyib_pool_free[class_index], sizeof(void *));
+    pyib_pool_free[class_index] = block;
+}
+
 char **pyib_string_ptrs = NULL;
 int32_t *pyib_string_lengths = NULL;
 int32_t *pyib_string_char_lengths = NULL;
@@ -96,7 +191,7 @@ double pyib_str_adopt(char *buffer, int32_t length) {
 }
 
 double pyib_str_new(const char *data, int32_t length) {
-    char *buffer = malloc((size_t)length + 1);
+    char *buffer = pyib_str_alloc(length + 1);
     if (length > 0) {
         memcpy(buffer, data, (size_t)length);
     }
@@ -114,7 +209,7 @@ void pyib_str_release(int32_t id) {
     if (id < pyib_string_constant_count || id >= pyib_next_string_id) {
         return;
     }
-    free(pyib_string_ptrs[id]);
+    str_free(pyib_string_ptrs[id]);
     pyib_string_ptrs[id] = NULL;
     pyib_string_lengths[id] = 0;
     /* -1 is "not counted yet", which is what an empty row should say rather
@@ -446,9 +541,51 @@ static bool final_sigma(const char *source, int32_t length, int32_t after, bool 
     return true;
 }
 
+/* Case-map a string whose bytes are all ASCII, or return NULL if one is not.
+ *
+ * The general path below is correct and expensive: per code point it decodes
+ * UTF-8, walks the expansion table looking for a code point with no simple
+ * mapping, then binary-searches the range table, the cased table and the
+ * case-ignorable table -- and does the whole thing twice, once to size the
+ * output and once to fill it. On `"alpha".upper()` that was ~890ns, which made
+ * `.upper()` alone 134ms of `benchmark_strings`'s 246ms, more than half.
+ *
+ * None of it can fire on ASCII. Every ASCII letter has a simple one-byte
+ * mapping, no expansion in either table is reachable from a code point under
+ * 0x80, and final sigma needs U+03A3. So the output length equals the input
+ * length, the sizing pass has nothing to discover, and the mapping is a byte
+ * test -- one pass, one allocation, and a loop the vectoriser can take.
+ *
+ * The scan for a non-ASCII byte is folded into the same pass rather than run
+ * first: bailing out mid-way costs one `free` on a path that then does the full
+ * decode anyway, which is cheaper than reading every string twice to find out
+ * that the common case was the common case.
+ */
+static char *map_case_ascii(const char *source, int32_t length, bool upper) {
+    char *buffer = pyib_str_alloc(length + 1);
+    for (int32_t i = 0; i < length; i++) {
+        unsigned char byte = (unsigned char)source[i];
+        if (byte >= 0x80) {
+            str_free(buffer);
+            return NULL;
+        }
+        if (upper) {
+            buffer[i] = (char)(byte >= 'a' && byte <= 'z' ? byte - 32 : byte);
+        } else {
+            buffer[i] = (char)(byte >= 'A' && byte <= 'Z' ? byte + 32 : byte);
+        }
+    }
+    return buffer;
+}
+
 static double map_case_string(double subject, bool upper) {
     int32_t length = str_len(subject);
     const char *source = str_ptr(subject);
+
+    char *ascii = map_case_ascii(source, length, upper);
+    if (ascii != NULL) {
+        return pyib_str_adopt(ascii, length);
+    }
 
     /* Both passes have to make the same decision for every character, so the
      * sigma context is recomputed identically rather than remembered. */
@@ -468,7 +605,7 @@ static double map_case_string(double subject, bool upper) {
         }
     }
 
-    char *buffer = malloc((size_t)total + 1);
+    char *buffer = pyib_str_alloc(total + 1);
     int32_t out = 0;
     preceded = false;
     for (int32_t i = 0; i < length;) {
@@ -573,7 +710,7 @@ double pyib_str_replace(double subject, double from, double to) {
     }
 
     int32_t total = length + hits * (new_len - old_len);
-    char *buffer = malloc((size_t)total + 1);
+    char *buffer = pyib_str_alloc(total + 1);
     int32_t out = 0;
     for (int32_t cursor = 0; cursor < length;) {
         if (cursor + old_len <= length && matches_at(source, cursor, old, old_len)) {
@@ -593,7 +730,7 @@ double pyib_str_concat(double lhs, double rhs) {
     int32_t lhs_len = str_len(lhs);
     int32_t rhs_len = str_len(rhs);
     int32_t total = lhs_len + rhs_len;
-    char *buffer = malloc((size_t)total + 1);
+    char *buffer = pyib_str_alloc(total + 1);
     memcpy(buffer, str_ptr(lhs), (size_t)lhs_len);
     memcpy(buffer + lhs_len, str_ptr(rhs), (size_t)rhs_len);
     return pyib_str_adopt(buffer, total);
@@ -802,14 +939,59 @@ int32_t pyib_format_number(char *out, double value) {
  * as the same double. The `%.0f` is not a rounding choice -- the value is
  * already whole. */
 int32_t pyib_format_int(char *out, double value) {
-    return (int32_t)snprintf(out, PYIB_NUMBER_BUFFER, "%.0f", value);
+    /* `snprintf("%.0f")` was ~100ns a call, which is most of what `str(n)` and
+     * printing an int cost -- it parses a format string and runs libc's general
+     * float conversion to render digits that are already exact. Writing them
+     * directly is a divide and a store each.
+     *
+     * The bound is the range where the int64_t cast is exact and the digits are
+     * the whole story. Integer arithmetic traps past 2**53 so a value outside it
+     * should not reach here, but `pyib_print_value` will render whatever tag it
+     * is handed, and a wrong number is a worse outcome than a slow one -- hence
+     * the fallback rather than an assumption. */
+    if (!(value > -9.0e15 && value < 9.0e15)) {
+        return (int32_t)snprintf(out, PYIB_NUMBER_BUFFER, "%.0f", value);
+    }
+
+    int64_t n = (int64_t)value;
+    /* Negated into the negative half, which is the side that cannot overflow --
+     * though within +-9e15 neither can. Digits come out backwards and are
+     * reversed into place. */
+    bool negative = n < 0;
+    if (!negative) {
+        n = -n;
+    }
+
+    char digits[20];
+    int32_t count = 0;
+    do {
+        digits[count++] = (char)('0' - (n % 10));
+        n /= 10;
+    } while (n != 0);
+
+    int32_t written = 0;
+    if (negative) {
+        out[written++] = '-';
+    }
+    while (count > 0) {
+        out[written++] = digits[--count];
+    }
+    out[written] = '\0';
+    return written;
 }
 
 /* `str(n)`, and the rendering every f-string interpolation of a number goes
  * through. */
 double pyib_str_from_number(double value) {
-    char *buffer = malloc(PYIB_NUMBER_BUFFER);
-    int32_t written = pyib_format_number(buffer, value);
+    /* Rendered onto the stack first and copied into a buffer of the size it
+     * turned out to need. Allocating PYIB_NUMBER_BUFFER up front and adopting
+     * it kept 32 bytes for a string that is almost always under eight, which
+     * the table then held for the life of the program. The copy is at most
+     * twenty-odd bytes and lands in a size class two steps smaller. */
+    char scratch[PYIB_NUMBER_BUFFER];
+    int32_t written = pyib_format_number(scratch, value);
+    char *buffer = pyib_str_alloc(written + 1);
+    memcpy(buffer, scratch, (size_t)written);
     return pyib_str_adopt(buffer, written);
 }
 
@@ -834,7 +1016,7 @@ double pyib_str_format(const char *prefix, int32_t prefix_len, double arg, const
     int32_t arg_len = pyib_str_length(arg);
     int32_t total = prefix_len + arg_len + suffix_len;
 
-    char *buffer = malloc((size_t)total + 1);
+    char *buffer = pyib_str_alloc(total + 1);
     memcpy(buffer, prefix, (size_t)prefix_len);
     memcpy(buffer + prefix_len, pyib_str_buffer(arg), (size_t)arg_len);
     memcpy(buffer + prefix_len + arg_len, suffix, (size_t)suffix_len);
@@ -915,7 +1097,7 @@ double pyib_str_join(double separator, double items) {
         total += (count - 1) * sep_len;
     }
 
-    char *buffer = malloc((size_t)total + 1);
+    char *buffer = pyib_str_alloc(total + 1);
     int32_t out = 0;
     for (int32_t i = 0; i < count; i++) {
         if (i > 0) {
@@ -964,8 +1146,12 @@ double pyib_str_of(double value, int32_t tag) {
         return value;
 
     case PYIB_TAG_INT: {
-        char *buffer = malloc(PYIB_NUMBER_BUFFER);
-        int32_t written = pyib_format_int(buffer, value);
+        /* Stack first, then a buffer the size of the digits -- see
+         * `pyib_str_from_number` for why. */
+        char scratch[PYIB_NUMBER_BUFFER];
+        int32_t written = pyib_format_int(scratch, value);
+        char *buffer = pyib_str_alloc(written + 1);
+        memcpy(buffer, scratch, (size_t)written);
         return pyib_str_adopt(buffer, written);
     }
 

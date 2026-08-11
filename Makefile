@@ -1,7 +1,11 @@
-.PHONY: test bench
+.PHONY: test bench compare compare-all
 
 # Where `bench` collects hyperfine's JSON exports for the summary table.
 BENCH_EXPORTS := tests/.bench
+
+# `bench_compare.py` skips the loop above entirely: it drives hyperfine itself,
+# so that CPython, pyib and Codon are timed in one invocation per program.
+COMPARE_EXPORTS := tests/.bench_compare
 
 test:
 	python3.12 tests/run_compare.py
@@ -28,3 +32,15 @@ bench: test
 			"$$binary"; \
 	done
 	@python3.12 tests/bench_summary.py $(BENCH_EXPORTS)
+
+# Three-way: CPython vs pyib vs Codon, over the programs written to be timed.
+# Codon comes from $$CODON, else ~/.codon/bin/codon, else PATH; without it this
+# still runs and reports two columns. See tests/bench_compare.py.
+compare:
+	@python3.12 tests/bench_compare.py --json $(COMPARE_EXPORTS)
+
+# The same, over every test program rather than the benchmark corpus. Most of
+# them run in microseconds, so the timings are startup and the interesting
+# column is which programs each compiler refused.
+compare-all:
+	@python3.12 tests/bench_compare.py --all --runs 5 --json $(COMPARE_EXPORTS)
