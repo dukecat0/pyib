@@ -644,7 +644,28 @@ fn compile_units_inner(
     for name in generators.keys() {
         function_return_tags.insert(name.clone(), Some(TAG_GENERATOR));
     }
-    let unit_specializations = analyze_units(units, &function_names, &function_return_tags);
+    // What each function's parameters are actually called with. Without this
+    // every parameter is `Top`, and every operation on one is a runtime
+    // dispatch -- see `infer_parameter_types`.
+    let parameter_types = infer_parameter_types(
+        units,
+        &function_names,
+        &function_return_tags,
+        &crate::ir::Symbols::new(
+            aliases.clone(),
+            function_names.clone(),
+            classes.keys().cloned().collect(),
+            module_globals.keys().cloned().collect(),
+            generators.keys().cloned().collect(),
+            functions.keys().cloned().collect(),
+        ),
+    );
+    let unit_specializations = analyze_units(
+        units,
+        &function_names,
+        &function_return_tags,
+        &parameter_types,
+    );
 
     // Name resolution moves off the state and into a std-only struct, so the IR
     // pipeline below can resolve a callee without an LLVM context. The key sets
@@ -1603,7 +1624,15 @@ pub(crate) fn emit_code_unit<'ctx>(
         is_module_body: unit.is_module_body,
         module: unit.module.clone(),
         known_string_locals: HashMap::new(),
-        known_tag_locals: HashMap::new(),
+        // Seeded rather than empty, because a *parameter* is never stored
+        // through `emit_store_local` -- the prologue below writes the incoming
+        // argument straight into the slot, so nothing else ever records what
+        // kind of number it holds. An unboxed parameter then read back as
+        // TAG_FLOAT, and `infer_parameter_types` made that reachable for the
+        // first time: `def show(n): print(n)` called only with ints printed
+        // `0.0`. These are the tags the lattice proved hold for the whole unit,
+        // which is exactly what is true on entry.
+        known_tag_locals: spec.stable_tag_locals.clone(),
         known_argparser_id_locals: HashMap::new(),
         call_targets: Vec::new(),
         pending_kw_names: None,

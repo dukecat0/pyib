@@ -100,7 +100,11 @@ impl TypeState {
         }
     }
 
-    pub(crate) fn entry(unit: &CodeUnit, param_names: &HashSet<String>) -> Self {
+    pub(crate) fn entry(
+        unit: &CodeUnit,
+        param_names: &HashSet<String>,
+        parameter_types: Option<&Vec<AbstractType>>,
+    ) -> Self {
         let mut locals = HashMap::new();
         for name in collect_variable_names(unit) {
             // A parameter arrives holding anything; every other name holds
@@ -112,7 +116,19 @@ impl TypeState {
             // type after, which is indistinguishable from a name that genuinely
             // changes type.
             let ty = if param_names.contains(&name) {
-                AbstractType::Top
+                // What every call site was seen to pass, where the call graph
+                // was complete enough to say. `Top` otherwise, which is what
+                // this always used to be -- and what makes every operation on
+                // a parameter a runtime dispatch.
+                parameter_types
+                    .and_then(|types| {
+                        unit.varnames
+                            .iter()
+                            .position(|varname| *varname == name)
+                            .and_then(|index| types.get(index))
+                            .copied()
+                    })
+                    .unwrap_or(AbstractType::Top)
             } else {
                 AbstractType::Bottom
             };
@@ -214,6 +230,7 @@ pub(crate) fn abstract_const_type(instruction: &PyInstruction) -> AbstractType {
 
 pub(crate) fn resolve_call_target(
     name: &str,
+    module: &str,
     opname: &str,
     function_names: &HashSet<String>,
 ) -> Option<AbstractCallTarget> {
@@ -239,10 +256,24 @@ pub(crate) fn resolve_call_target(
         "tuple" => Some(AbstractCallTarget::Tuple),
         "reversed" => Some(AbstractCallTarget::Reversed),
         "exit" | "quit" => Some(AbstractCallTarget::Exit),
-        _ if function_names.contains(name) => {
-            Some(AbstractCallTarget::UserFunction(name.to_owned()))
+        // Qualified before the lookup, because `function_names` holds
+        // `module:qualname` and the instruction carries the bare name. Without
+        // this the arm never fired at all -- no call was ever recognised as a
+        // user function, so `function_return_tags` never reached a caller and
+        // `infer_parameter_types` saw no call sites.
+        //
+        // Deliberately only the same-module spelling, not the alias map: an
+        // imported function resolves elsewhere and is simply not recognised
+        // here, which costs a specialisation and claims nothing. That matters
+        // because `infer_parameter_types` counts the calls it recognises
+        // against every mention of the name, so an unrecognised one makes it
+        // give up rather than guess.
+        _ => {
+            let qualified = format!("{module}:{name}");
+            function_names
+                .contains(&qualified)
+                .then(|| AbstractCallTarget::UserFunction(qualified))
         }
-        _ => None,
     }
 }
 
@@ -263,6 +294,8 @@ pub(crate) fn transfer_instruction(
     function_return_tags: &HashMap<String, Option<u64>>,
     range_for_iters: &mut HashSet<usize>,
     integer_ops: &mut HashSet<usize>,
+    call_arguments: &mut Vec<(String, Vec<AbstractType>)>,
+    module: &str,
 ) {
     let pop_stack =
         |state: &mut TypeState| -> AbstractType { state.stack.pop().unwrap_or(AbstractType::Top) };
@@ -281,7 +314,12 @@ pub(crate) fn transfer_instruction(
         "LOAD_NAME" | "LOAD_GLOBAL" => {
             if let Some(name) = extract_name(instruction) {
                 if let Some(target) =
-                    resolve_call_target(&name, instruction.opname.as_str(), function_names)
+                    resolve_call_target(
+                        &name,
+                        module,
+                        instruction.opname.as_str(),
+                        function_names,
+                    )
                 {
                     state.call_targets.push(target);
                 } else {
@@ -341,6 +379,16 @@ pub(crate) fn transfer_instruction(
                     _ => "",
                 }
             };
+            // `Bottom` is "no value yet", not "any value", so it propagates
+            // rather than widening. That distinction is what lets
+            // `infer_parameter_types` start optimistically: on the first pass a
+            // recursive function's parameters are `Bottom`, and `row + 1` has
+            // to stay `Bottom` so the self-call contributes nothing to the meet
+            // instead of contributing `Top` and poisoning it forever.
+            if lhs == AbstractType::Bottom || rhs == AbstractType::Bottom {
+                state.stack.push(AbstractType::Bottom);
+                return;
+            }
             let both_integers = lhs == AbstractType::Integer && rhs == AbstractType::Integer;
             // Only the operations that can carry two in-range integers out of
             // range. `//`, `%` and the bitwise ops cannot grow a magnitude, and
@@ -551,8 +599,17 @@ pub(crate) fn transfer_instruction(
         }
         "CALL" | "CALL_FUNCTION" => {
             let argc = instruction.arg.unwrap_or(0).max(0) as usize;
+            // Popped into a vector rather than discarded: these are the
+            // argument types a callee's parameters could be seeded with, and
+            // this is the only place in the compiler that sees them. Reversed
+            // because the stack yields the last argument first.
+            let mut argument_types: Vec<AbstractType> = Vec::with_capacity(argc);
             for _ in 0..argc {
-                pop_stack(state);
+                argument_types.push(pop_stack(state));
+            }
+            argument_types.reverse();
+            if let Some(AbstractCallTarget::UserFunction(callee)) = state.call_targets.last() {
+                call_arguments.push((callee.clone(), argument_types));
             }
             let result = match state.call_targets.pop() {
                 Some(AbstractCallTarget::Range) => AbstractType::Range,
@@ -680,6 +737,8 @@ pub(crate) fn transfer_block(
     function_return_tags: &HashMap<String, Option<u64>>,
     range_for_iters: &mut HashSet<usize>,
     integer_ops: &mut HashSet<usize>,
+    call_arguments: &mut Vec<(String, Vec<AbstractType>)>,
+    module: &str,
 ) -> TypeState {
     for instruction in instructions {
         transfer_instruction(
@@ -689,6 +748,8 @@ pub(crate) fn transfer_block(
             function_return_tags,
             range_for_iters,
             integer_ops,
+            call_arguments,
+            module,
         );
     }
     state
@@ -767,6 +828,7 @@ pub(crate) fn analyze_unit(
     unit: &CodeUnit,
     function_names: &HashSet<String>,
     function_return_tags: &HashMap<String, Option<u64>>,
+    parameter_types: &HashMap<String, Vec<AbstractType>>,
 ) -> SpecializationInfo {
     if unit.instructions.is_empty() {
         return SpecializationInfo::default();
@@ -775,7 +837,11 @@ pub(crate) fn analyze_unit(
     let leaders = build_cfg_leaders(&unit.instructions, &unit.exception_table);
     let blocks = split_blocks(&unit.instructions, &leaders);
     let predecessors = collect_block_predecessors(&blocks);
-    let entry_state = TypeState::entry(unit, &collect_param_names(unit));
+    let entry_state = TypeState::entry(
+        unit,
+        &collect_param_names(unit),
+        parameter_types.get(&unit.name),
+    );
 
     let mut in_states = vec![TypeState::bottom(); blocks.len()];
     let mut out_states = vec![TypeState::bottom(); blocks.len()];
@@ -784,6 +850,7 @@ pub(crate) fn analyze_unit(
     let mut transferred = vec![false; blocks.len()];
     let mut range_for_iters = HashSet::new();
     let mut integer_ops = HashSet::new();
+    let mut call_arguments = Vec::new();
 
     for _ in 0..64 {
         let mut changed = false;
@@ -799,6 +866,12 @@ pub(crate) fn analyze_unit(
         // converged states say is not integer arithmetic at all, killing a
         // program that is perfectly correct.
         integer_ops.clear();
+        // Cleared for the third reason the two above are: what survives has to
+        // be what the *converged* states imply. Left to accumulate, one call
+        // site would be recorded once per pass, and `infer_parameter_types`
+        // counts these against the number of times the callee is named -- so a
+        // duplicate would look like a caller nobody can see and give up.
+        call_arguments.clear();
         for (index, block) in blocks.iter().enumerate() {
             // Predecessors that have not been transferred yet contribute
             // nothing, and meeting against their `bottom` is a loss rather
@@ -833,6 +906,8 @@ pub(crate) fn analyze_unit(
                 function_return_tags,
                 &mut range_for_iters,
                 &mut integer_ops,
+                &mut call_arguments,
+                &unit.module,
             );
             if new_out != out_states[index] {
                 changed = true;
@@ -893,6 +968,7 @@ pub(crate) fn analyze_unit(
 
     SpecializationInfo {
         number_locals,
+        call_arguments,
         stable_tag_locals,
         range_for_iters,
         integer_ops,
@@ -949,13 +1025,14 @@ pub(crate) fn analyze_units(
     units: &[CodeUnit],
     function_names: &HashSet<String>,
     function_return_tags: &HashMap<String, Option<u64>>,
+    parameter_types: &HashMap<String, Vec<AbstractType>>,
 ) -> HashMap<String, SpecializationInfo> {
     units
         .iter()
         .map(|unit| {
             (
                 unit.name.clone(),
-                analyze_unit(unit, function_names, function_return_tags),
+                analyze_unit(unit, function_names, function_return_tags, parameter_types),
             )
         })
         .collect()
@@ -1194,7 +1271,7 @@ mod tests {
     use serde_json::json;
 
     fn analyze(unit: &CodeUnit) -> SpecializationInfo {
-        analyze_unit(unit, &HashSet::new(), &HashMap::new())
+        analyze_unit(unit, &HashSet::new(), &HashMap::new(), &HashMap::new())
     }
 
     fn number_locals(unit: &CodeUnit) -> HashSet<String> {
@@ -1546,9 +1623,14 @@ mod tests {
 
     #[test]
     fn a_callees_return_tag_becomes_the_callers_abstract_type() {
-        let function_names: HashSet<String> = ["g".to_owned()].into_iter().collect();
-        let return_tags: HashMap<String, Option<u64>> =
-            [("g".to_owned(), Some(TAG_STRING))].into_iter().collect();
+        // Qualified, because that is the spelling the real pipeline uses.
+        // Bare names here are what hid the fact that `resolve_call_target` was
+        // comparing an instruction's bare name against a set of qualnames, so
+        // this arm never once fired outside its own test.
+        let function_names: HashSet<String> = ["__main__:g".to_owned()].into_iter().collect();
+        let return_tags: HashMap<String, Option<u64>> = [("__main__:g".to_owned(), Some(TAG_STRING))]
+            .into_iter()
+            .collect();
 
         let unit = function(
             "f",
@@ -1560,7 +1642,7 @@ mod tests {
             ],
         );
 
-        let info = analyze_unit(&unit, &function_names, &return_tags);
+        let info = analyze_unit(&unit, &function_names, &return_tags, &HashMap::new());
         assert!(!info.number_locals.contains("x"));
     }
 
@@ -1624,4 +1706,174 @@ mod tests {
 
         assert!(!analyze(&unit).stable_tag_locals.contains_key("n"));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Interprocedural parameter types
+// ---------------------------------------------------------------------------
+
+/// The type each parameter of each user function is called with, or `Top`.
+///
+/// A parameter is seeded `Top` on its own, because a function body cannot know
+/// what it will be handed -- and `Top` is what forces every operation on it
+/// through the runtime dispatch. That is the whole of what makes
+/// `benchmark_n_queens` slow: `solve(row, size, cols, ...)` does arithmetic on
+/// parameters, so nothing in it is statically typed and every `+` decides its
+/// result tag at runtime. Measured on the optimised binary, `solve` emitted
+/// *zero* static integer comparisons.
+///
+/// This is the interprocedural answer: look at the call sites. `solve` is
+/// called from `main` with `(0, size, cols, diag_down, diag_up)` and from
+/// itself with `(row + 1, ...)`, and every one of those agrees, so `row` is an
+/// int and `cols` is a list -- facts the body can be compiled against.
+///
+/// **Soundness rests on the call graph being complete**, and it is complete for
+/// exactly one reason: a function used as a value is now a compile error (see
+/// `emit_load`). A function cannot be stored, passed or aliased, so a direct
+/// call is the only way to reach one, and the calls below are all of them.
+/// `reference_count` re-checks that per function rather than trusting it: if a
+/// name is mentioned anywhere the analysis did not record a call for -- a star
+/// call, a shape it does not model, a reference in dead code -- the function
+/// keeps `Top` and nothing is claimed.
+///
+/// Deliberately *not* the versioning the literature describes (Chevalier-Boisvert
+/// and Feeley, arXiv:1511.02956, which eliminates 94.3% of type tests by
+/// cloning a function per argument-type context). This unifies all call sites
+/// into one body instead, so it is weaker on a function called with genuinely
+/// different types -- and it costs no code growth at all, which the cloning
+/// version does. Cloning is the next step if measurement says the unification
+/// is losing something; it needs this pass either way.
+pub(crate) fn infer_parameter_types(
+    units: &[CodeUnit],
+    function_names: &HashSet<String>,
+    function_return_tags: &HashMap<String, Option<u64>>,
+    symbols: &crate::ir::Symbols,
+) -> HashMap<String, Vec<AbstractType>> {
+    // Which functions may be refined at all. Everything excluded here is a
+    // shape whose callers the analysis below cannot enumerate.
+    let refinable: HashSet<String> = units
+        .iter()
+        .filter(|unit| {
+            !unit.is_module_body
+                // A method is reached by runtime dispatch on the receiver's
+                // class, which is not a `CALL` the abstract interpreter models.
+                && !unit.name.contains('.')
+                // A generator's arguments are written into its frame when it is
+                // *built*, not passed at the step call.
+                && !unit.is_generator
+                // `*args` arrives packed by the call site, and a star call is
+                // not modelled below either.
+                && unit.vararg_name.is_none()
+        })
+        .map(|unit| unit.name.clone())
+        .collect();
+
+    // Every mention of a function name anywhere, so a call the analysis did not
+    // record can be detected rather than assumed absent.
+    let mut references: HashMap<String, usize> = HashMap::new();
+    for unit in units {
+        for instruction in &unit.instructions {
+            if !matches!(
+                instruction.opname.as_str(),
+                "LOAD_NAME" | "LOAD_GLOBAL" | "LOAD_FAST"
+            ) {
+                continue;
+            }
+            let Some(name) = extract_name(instruction) else {
+                continue;
+            };
+            let resolved = symbols.resolve(&unit.module, &name);
+            if function_names.contains(&resolved) {
+                *references.entry(resolved).or_default() += 1;
+            }
+        }
+    }
+
+    let arity: HashMap<String, usize> = units
+        .iter()
+        .map(|unit| (unit.name.clone(), unit.arg_count))
+        .collect();
+
+    // Optimistic: start from "no call seen" and let the meet lower each
+    // parameter toward `Top`. A recursive call is why this has to iterate --
+    // `solve(row + 1, ...)` cannot be typed until `row` is, and `row` cannot be
+    // typed until that call is seen. Monotone toward `Top`, so it terminates.
+    // Seeded `Bottom` -- "no call seen yet" -- rather than absent, which
+    // `TypeState::entry` reads as `Top`. Optimism is what makes recursion
+    // work: `solve` is called from `main` with real types and from itself with
+    // types derived from its own parameters, so the self-call has to contribute
+    // nothing until the parameters mean something.
+    let mut inferred: HashMap<String, Vec<AbstractType>> = refinable
+        .iter()
+        .map(|name| {
+            (
+                name.clone(),
+                vec![AbstractType::Bottom; arity.get(name).copied().unwrap_or(0)],
+            )
+        })
+        .collect();
+    for _ in 0..16 {
+        let mut observed: HashMap<String, Vec<AbstractType>> = HashMap::new();
+        let mut counted: HashMap<String, usize> = HashMap::new();
+
+        for unit in units {
+            let info = analyze_unit(unit, function_names, function_return_tags, &inferred);
+            for (callee, arguments) in info.call_arguments {
+                *counted.entry(callee.clone()).or_default() += 1;
+                let Some(expected) = arity.get(&callee).copied() else {
+                    continue;
+                };
+                // A call whose shape does not match the declaration -- a
+                // default filled in, a keyword argument reordered -- is one
+                // whose argument list this cannot read positionally.
+                let arguments = if arguments.len() == expected {
+                    arguments
+                } else {
+                    vec![AbstractType::Top; expected]
+                };
+                match observed.get_mut(&callee) {
+                    None => {
+                        observed.insert(callee, arguments);
+                    }
+                    Some(current) => {
+                        for (slot, seen) in current.iter_mut().zip(arguments) {
+                            *slot = slot.meet(seen);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut next: HashMap<String, Vec<AbstractType>> = HashMap::new();
+        for name in &refinable {
+            let Some(types) = observed.get(name) else {
+                continue;
+            };
+            // Every mention of the name has to be one of the calls just
+            // counted. Anything else is a caller this did not see, and one
+            // unseen caller is enough to make the whole inference a lie.
+            if counted.get(name).copied().unwrap_or(0) != references.get(name).copied().unwrap_or(0)
+            {
+                continue;
+            }
+            next.insert(name.clone(), types.clone());
+        }
+
+        if next == inferred {
+            break;
+        }
+        inferred = next;
+    }
+
+    // A parameter still `Bottom` at the fixpoint belongs to a function nothing
+    // reachable calls. Nothing may be compiled against that, so it widens to
+    // the `Top` it would have been without this pass.
+    for types in inferred.values_mut() {
+        for slot in types.iter_mut() {
+            if *slot == AbstractType::Bottom {
+                *slot = AbstractType::Top;
+            }
+        }
+    }
+    inferred
 }

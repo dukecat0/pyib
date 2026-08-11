@@ -893,6 +893,10 @@ pub(crate) struct SliceSlots<'ctx> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SpecializationInfo {
     pub(crate) number_locals: HashSet<String>,
+    /// Every user-function call this unit makes, with the argument types the
+    /// abstract interpretation saw. Read only by `infer_parameter_types`, which
+    /// is what turns them into the callee's parameter types.
+    pub(crate) call_arguments: Vec<(String, Vec<crate::compiler::specialize::AbstractType>)>,
     /// Names holding one provable tag everywhere in the unit, so the emitter
     /// can keep dispatching on it across merge points where its own linear
     /// tracking has to give up.
