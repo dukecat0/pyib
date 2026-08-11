@@ -118,7 +118,12 @@ def main() -> int:
     # to match on. They are ordinary Python that imports whatever it needs, so
     # compiling them is not a meaningful test -- it just reports the first
     # unsupported import.
-    harnesses = {script_path.name, "bench_summary.py", MEMORY_HARNESS}
+    harnesses = {
+        script_path.name,
+        "bench_summary.py",
+        "bench_compare.py",
+        MEMORY_HARNESS,
+    }
     tests = sorted(
         p
         for p in tests_dir.glob("*.py")

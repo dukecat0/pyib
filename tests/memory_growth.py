@@ -132,12 +132,34 @@ SHAPES_WHOLE_PROGRAM: dict[str, tuple[str, float]] = {
 CEILINGS_WITH_REGIONS: dict[str, float] = {
     "list_in_call": 40.0,
     "list_in_fn": 40.0,
-    # 129.9 without regions, 6.6 with. Not zero because the string table's three
+    # 129.9 without regions. Not zero with them because the string table's three
     # columns still grow -- 16 bytes per id, since this cut frees buffers and
     # does not reuse ids. The lists reach 0.0 instead because pairing the malloc
     # with a free lets LLVM delete the allocation outright, which it cannot do
     # for a buffer built by rendering a number into it.
-    "string_in_call": 20.0,
+    #
+    # This ceiling was 20.0, set against a measured 6.6, and 6.6 was the
+    # staircase talking. Measured at 50k..1.6M the marginal cost per iteration
+    # runs 51, 64, 15, 22, 24: the early points sit on table doublings and the
+    # slope only settles past ~800k. The settled figure is ~24, and the three
+    # points this harness uses land wherever the doublings put them.
+    #
+    # That 24 is a floor, not a leak, and the shape of the evidence says so:
+    #
+    #   no string allocated      0.0 B/iter   -- regions reclaim everything
+    #   one `str(i)`            26.3
+    #   one f-string            24.2
+    #   two f-strings           47.4          -- linear in string *sites*
+    #
+    # Nothing is retained per *byte*; something is retained per *id*, and ids are
+    # a monotonic watermark by design (`pyib_next_string_id`), because
+    # `pyib_id_index`'s bounds check is only sound while they never repeat. No
+    # amount of buffer reclamation reaches it. Stage 4 -- id reuse with the
+    # generation counter that makes a stale id detectable -- is what does, and
+    # this number is the measurement it should be judged against.
+    #
+    # 40.0 leaves the same headroom over 24 that `dict_in_call` leaves over 212.
+    "string_in_call": 40.0,
     # 596 without regions, 212 with: the six per-dict buffers are freed and the
     # nine table columns are not, since ids are not reused. The largest residue
     # of any shape, and the clearest argument for stage 4.

@@ -754,8 +754,7 @@ call per entry, each one a string compare, so an attribute read cost time
 proportional to how many attributes the instance had. There was nothing to
 search for. `STORE_ATTR` always carries a constant name and pyib models no
 `setattr`, so `assign_attribute_slots` can fix a slot per name at compile time;
-`pyib_object_init_attrs` writes the whole key column at construction, and an
-access indexes a constant. Resolution is a load from a per-name constant
+the whole row is laid out at construction, and an access indexes a constant. Resolution is a load from a per-name constant
 `[class count x i32]` table indexed by the receiver's class id, which folds away
 wherever the class is known, with -1 standing for the AttributeError case.
 
@@ -819,12 +818,20 @@ touches a dict; against that, every store site got smaller.
 | `dict_growth.py` | 3,786 | 4,609 |
 | `classes.py` | 16,795 | 17,548 |
 
-`classes.py` is the case worth naming: attribute dicts are reached by slot and
-never probed, so the index `pyib_object_init_attrs` builds is pure cost — ~750
-bytes, and construction time too small to measure. It is built anyway, because
-the alternative is a dict that looks like a dict and silently fails every
-lookup, which is exactly the failure this change exists to prevent. Skipping it
-safely means making the absence explicit enough to trap, not implicit.
+`classes.py` is the case worth naming: attribute storage is reached by slot and
+never probed, so the index built beside it is pure cost — ~750 bytes, and
+construction time too small to measure. It was built anyway, because the
+alternative is a dict that looks like a dict and silently fails every lookup,
+which is exactly the failure this change exists to prevent. Skipping it safely
+means making the absence explicit enough to trap, not implicit.
+
+**Which is what eventually happened.** The absence was made explicit by taking
+the dict away: an instance's attributes are two columns in `pyib_slot_values` /
+`pyib_slot_tags`, indexed by the id the attrs column already held and by the
+same compile-time slot. There is no key column, no per-name hash and no probe
+table, so nothing can look like a dict and fail as one. Construction went from
+six pool blocks and two hashes to two blocks and none, and `benchmark_objects`
+from 78.5ms to 9.2ms.
 
 The hash carries one obligation, and `hash_agrees_with_deep_equal` in
 `runtime_api.rs` is what holds it: `pyib_deep_equal(a, b)` must imply equal
@@ -1239,10 +1246,10 @@ directly, which means every guard the *dispatcher* applies has to be reproduced
 in `can_emit` or it is silently skipped. Three of them:
 
 * a `@property` read "looks exactly like a data load but runs a body", so
-  sending it to the attribute dict finds no slot and traps;
+  sending it to the attribute slots finds no slot and traps;
 * an `unsupported_member` is a decorated definition or class variable, which the
   emitter reports as a clear error rather than lowering;
-* a `Path` attribute lives nowhere near an attribute dict and can arrive with no
+* a `Path` attribute lives nowhere near an attribute slot and can arrive with no
   compile-time tag at all.
 
 The first of those was not reasoned out in advance — `stdlib_stubs.py` failed
@@ -2572,7 +2579,7 @@ for `__exit__`.
 
 **`Tag::Path` and `Tag::File` closed a whole class of refusal, and left the
 class behind it visible.** A path's attributes and methods live nowhere near an
-attribute dict, so without a tag for one, `can_emit` had to refuse on the
+attribute storage, so without a tag for one, `can_emit` had to refuse on the
 *name*: `p.name` and a class attribute that merely happens to be called `name`
 were indistinguishable, and both went back to the emitter. With the tag the
 guard asks about the receiver instead — a proven path takes the path emitter,

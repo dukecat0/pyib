@@ -22,6 +22,7 @@
 #define PYIB_RT_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* ---------------------------------------------------------------- strings */
@@ -134,6 +135,20 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
 /* Copy `length` bytes into a fresh NUL-terminated buffer, append it, and return
  * the new id. The one allocation point for runtime strings. */
 double pyib_str_new(const char *data, int32_t length);
+
+/* String buffers and list columns are allocated by the pool in runtime/pool.h,
+ * which the files that use it include directly -- its fast paths are inline, so
+ * it is a header rather than a set of declarations here.
+ *
+ * `bytes` of storage for a string buffer, from the size-classed pool in
+ * strings.c rather than from `malloc`. Every buffer that will be handed to
+ * `pyib_str_adopt` has to come from here -- the pool tags each block with its
+ * size class so that `pyib_str_release` can return it, and a `malloc`ed buffer
+ * would be freed by reading four bytes that were never written.
+ *
+ * In `RUNTIME_API` because generated code allocates string buffers too: the
+ * emitter builds substrings, `os.getcwd` and pathlib results in place. */
+char *pyib_str_alloc(int32_t bytes);
 
 /* Append a buffer the table takes ownership of, without copying it. Internal to
  * the runtime -- not in `RUNTIME_API`, because generated code has no business
@@ -317,10 +332,17 @@ void pyib_dict_reserve(double id, int32_t index);
 /* Append one tagged value, growing the buffers if needed. */
 void pyib_list_append(double id, double value, int32_t tag);
 
-/* Lay out an instance's attribute dict: write `count` keys from `name_ids` and
- * leave every value PYIB_TAG_UNSET. Called once per construction, which is what
- * lets each later access index a compile-time slot instead of scanning. */
-void pyib_object_init_attrs(double id, const int32_t *name_ids, int32_t count);
+/* An instance's attribute storage: `count` slots, every one PYIB_TAG_UNSET.
+ *
+ * The columns are indexed by the returned id and by the slot `assign_attribute_slots`
+ * fixed at compile time. There is no key column and no probe table -- attribute
+ * names are static, so nothing ever looks one up by name at run time. */
+extern double **pyib_slot_values;
+extern int32_t **pyib_slot_tags;
+extern int32_t pyib_next_slots_id;
+int32_t pyib_slots_new(int32_t count);
+void pyib_slots_release(int32_t id);
+void pyib_slots_free_all(void);
 
 /* Scans, both by `pyib_deep_equal`, which is what makes them agree with `==`.
  * `count` backs `xs.count(x)` and `x in xs`; `find` backs `xs.index(x)` and

@@ -5,19 +5,21 @@ use super::*;
 // An instance is `TAG_OBJECT` whose payload is an object id indexing two
 // module-global tables:
 //   * `pyib_object_class` - i32*, the instance's class id
-//   * `pyib_object_attrs` - i32*, a dict id holding the instance's attributes
+//   * `pyib_object_attrs` - i32*, the id of the instance's attribute storage
 //
-// Attributes use the dict tables for storage, but not for lookup. Slots are
-// fixed per class at compile time (`assign_attribute_slots`), the key column is
-// written in full at construction (`pyib_object_init_attrs`), and an access
-// indexes a constant slot found by `emit_attr_slot`. That is why any program
-// defining a class still forces `uses_dict`.
+// Attributes live in `pyib_slot_values` / `pyib_slot_tags`, two columns indexed
+// by that id and by a slot fixed per class at compile time
+// (`assign_attribute_slots`); an access indexes the constant slot found by
+// `emit_attr_slot`.
 //
-// It used to be a dict lookup in the full sense: `self.name` probed for the
-// interned "name" through `pyib_dict_find`, which compares every key with
-// `pyib_deep_equal`, so one attribute read cost a string compare per attribute
-// the instance had. Attribute names are static -- `STORE_ATTR` always carries a
-// constant and pyib models no `setattr` -- so there was nothing to search for.
+// Attribute names are static -- `STORE_ATTR` always carries a constant and pyib
+// models no `setattr` -- so there has never been anything to search for. That
+// took two steps to act on. First the lookup went: `self.name` used to probe for
+// the interned "name" through `pyib_dict_find`, so one read cost a string
+// compare per attribute the instance had. Then the structure went: with slots
+// fixed at compile time, the key column, the per-name hashes and the probe table
+// were built at every construction and never read. Constructing an instance was
+// six pool blocks and two hashes; it is two blocks and none.
 //
 // Classes themselves are compile-time only. `LOAD_BUILD_CLASS` is never
 // executed; `collect_classes` scans for it and reads the method table off the
@@ -63,7 +65,7 @@ pub(crate) fn is_list_method(name: &str) -> bool {
     )
 }
 
-/// Reserve an object id and give it an empty attribute dict.
+/// Reserve an object id and give it a row of unset attribute slots.
 pub(crate) fn allocate_object<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
@@ -98,75 +100,58 @@ pub(crate) fn allocate_object<'ctx>(
         .build_store(class_slot, state.i32_type.const_int(class_index, false))
         .map_err(builder_error)?;
 
-    let attrs_id = allocate_dict(state, unit)?;
+    let attrs_id = allocate_slots(state, class_index)?;
     let attrs_slot = emit_object_i32_slot(state, unit.object_attrs_ptr, id, "object_attrs_slot")?;
     state
         .builder
         .build_store(attrs_slot, attrs_id)
         .map_err(builder_error)?;
-    emit_init_attr_slots(state, class_index, attrs_id)?;
     Ok(id)
 }
 
-/// Write the class's attribute layout into a freshly allocated instance's dict.
+/// Allocate the attribute storage for one instance of `class_index`.
 ///
-/// Every slot is keyed up front and left `TAG_UNSET`, which is what lets each
-/// later access index a constant instead of scanning. One runtime call rather
-/// than a store per slot: the sequence would otherwise be duplicated at every
-/// construction site, which is the effect that shrank `.text` when the container
-/// tables moved (see DESIGN.md, *Staging*).
-fn emit_init_attr_slots<'ctx>(
+/// The count is a compile-time constant -- `assign_attribute_slots` fixed the
+/// layout, and a class cannot gain an attribute at run time -- so construction
+/// is one call passing one integer.
+///
+/// This was `allocate_dict` followed by a second call that wrote a key column,
+/// hashed every attribute name and built a probe table. Nothing read any of it:
+/// an attribute access indexes the slot the compiler already knows, so the dict
+/// was carrying a lookup structure for lookups that never happened.
+fn allocate_slots<'ctx>(
     state: &mut CompilerState<'ctx>,
     class_index: u64,
-    attrs_id: IntValue<'ctx>,
-) -> Result<(), String> {
-    let names: Vec<String> = state
+) -> Result<IntValue<'ctx>, String> {
+    let count = state
         .classes
         .values()
         .find(|info| info.index == class_index)
-        .map(|info| info.attr_slots.clone())
+        .map(|info| info.attr_slots.len())
         .unwrap_or_default();
-    if names.is_empty() {
-        return Ok(());
-    }
-
-    // The name ids are constant, so the table is shared by every construction of
-    // this class rather than rebuilt per site.
-    let table_name = format!("pyib_attr_names_{class_index}");
-    let table = match state.module.get_global(&table_name) {
-        Some(existing) => existing.as_pointer_value(),
-        None => {
-            let ids: Vec<_> = names
-                .iter()
-                .map(|name| {
-                    string_id(state, name).map(|id| state.i32_type.const_int(id as u64, false))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let global = state
-                .module
-                .add_global(state.i32_type.array_type(ids.len() as u32), None, &table_name);
-            global.set_linkage(Linkage::Internal);
-            global.set_constant(true);
-            global.set_initializer(&state.i32_type.const_array(&ids));
-            global.as_pointer_value()
-        }
-    };
-
-    let attrs_value = state
-        .builder
-        .build_unsigned_int_to_float(attrs_id, state.f64_type, "attrs_init_id")
-        .map_err(builder_error)?;
-    state
+    Ok(state
         .builder
         .build_call(
-            state.rt.get("pyib_object_init_attrs"),
-            &[
-                attrs_value.into(),
-                table.into(),
-                state.i32_type.const_int(names.len() as u64, false).into(),
-            ],
-            "object_init_attrs",
+            state.rt.get("pyib_slots_new"),
+            &[state.i32_type.const_int(count as u64, false).into()],
+            "slots_new",
         )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_slots_new returned void".to_owned())?
+        .into_int_value())
+}
+
+/// Release every instance's attribute storage, at the same point the list and
+/// dict tables are torn down.
+///
+/// Gated on the program defining a class rather than on `uses_dict`, which is
+/// what it rode on while attributes lived in a dict.
+pub(crate) fn emit_free_slots<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
+    state
+        .builder
+        .build_call(state.rt.get("pyib_slots_free_all"), &[], "slots_free_all")
         .map_err(builder_error)?;
     Ok(())
 }
@@ -180,26 +165,61 @@ pub(crate) fn emit_object_i32_slot<'ctx>(
     emit_id_table_slot(state, base, state.i32_type.into(), id, name)
 }
 
-/// The attribute dict of `object`, as a `TAG_DICT` value.
-pub(crate) fn emit_object_attrs<'ctx>(
+/// The id of `object`'s attribute storage: a row in `pyib_slot_values` and
+/// `pyib_slot_tags`, indexed from there by a compile-time slot.
+///
+/// An i32 rather than a tagged value, because it is not one -- it names storage
+/// the program cannot reach. It was a `TAG_DICT` value when the storage was a
+/// dict, and both callers immediately converted it back.
+pub(crate) fn emit_object_slots<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     object: RuntimeValue<'ctx>,
-) -> Result<RuntimeValue<'ctx>, String> {
+) -> Result<IntValue<'ctx>, String> {
     let id = float_to_i32(state, object.payload(), "attrs_object_id")?;
     let slot = emit_object_i32_slot(state, unit.object_attrs_ptr, id, "attrs_slot")?;
-    let dict_id = state
+    Ok(state
         .builder
-        .build_load(state.i32_type, slot, "attrs_dict_id")
+        .build_load(state.i32_type, slot, "attrs_slots_id")
         .map_err(builder_error)?
-        .into_int_value();
-    Ok(RuntimeValue::new(
-        state
+        .into_int_value())
+}
+
+/// A pointer to one attribute's value, and to its tag.
+///
+/// The same two-level shape as a list or a dict column: the outer table is
+/// indexed by the slots id, the inner by the slot.
+pub(crate) fn emit_slot_value_ptr<'ctx>(
+    state: &CompilerState<'ctx>,
+    slots_id: IntValue<'ctx>,
+    index: IntValue<'ctx>,
+) -> Result<PointerValue<'ctx>, String> {
+    let base = emit_slot_base(state, state.slot_values_ptr, slots_id, "slot_values_base")?;
+    emit_dict_value_gep(state, base, index, "slot_value_ptr")
+}
+
+pub(crate) fn emit_slot_tag_ptr<'ctx>(
+    state: &CompilerState<'ctx>,
+    slots_id: IntValue<'ctx>,
+    index: IntValue<'ctx>,
+) -> Result<PointerValue<'ctx>, String> {
+    let base = emit_slot_base(state, state.slot_tags_ptr, slots_id, "slot_tags_base")?;
+    emit_dict_tag_gep(state, base, index, "slot_tag_ptr")
+}
+
+/// Load one row's buffer pointer out of a slot table.
+fn emit_slot_base<'ctx>(
+    state: &CompilerState<'ctx>,
+    table: PointerValue<'ctx>,
+    slots_id: IntValue<'ctx>,
+    name: &str,
+) -> Result<PointerValue<'ctx>, String> {
+    let slot = emit_id_table_slot(state, table, state.ptr_type.into(), slots_id, name)?;
+    Ok(state
         .builder
-        .build_unsigned_int_to_float(dict_id, state.f64_type, "attrs_dict_f64")
-        .map_err(builder_error)?,
-        tag_const(state, TAG_DICT),
-    ))
+        .build_load(state.ptr_type, slot, name)
+        .map_err(builder_error)?
+        .into_pointer_value())
 }
 
 /// The class id stored in `object`.
@@ -694,7 +714,7 @@ pub(crate) fn emit_property_load<'ctx>(
     push_value(state, unit, RuntimeValue::new(value, tag))
 }
 
-/// `obj.name` where `obj` is an instance: a lookup in its attribute dict.
+/// `obj.name` where `obj` is an instance: a load from its attribute slots.
 pub(crate) fn emit_object_load_attr<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -740,16 +760,15 @@ pub(crate) fn emit_object_load_attr<'ctx>(
     state.builder.build_unreachable().map_err(builder_error)?;
 
     state.builder.position_at_end(object_bb);
-    let attrs = emit_object_attrs(state, unit, object)?;
-    let dict_id = float_to_i32(state, attrs.payload(), "attr_dict_id")?;
+    let slots_id = emit_object_slots(state, unit, object)?;
     // The slot is fixed by the class, so this is a load at a known index rather
     // than the `pyib_dict_find` scan it used to be -- which compared every key
     // through `pyib_deep_equal`, making one attribute read cost a string compare
     // per attribute the instance had. `emit_attr_slot` traps when the receiver's
     // class has no such attribute.
     let index = emit_attr_slot(state, unit, name, object, "attr")?;
-    let value_ptr = emit_dict_value_ptr(state, unit, dict_id, index)?;
-    let tag_ptr = emit_dict_value_tag_ptr(state, unit, dict_id, index)?;
+    let value_ptr = emit_slot_value_ptr(state, slots_id, index)?;
+    let tag_ptr = emit_slot_tag_ptr(state, slots_id, index)?;
     let tag = state
         .builder
         .build_load(state.i32_type, tag_ptr, "attr_tag")
@@ -801,7 +820,7 @@ pub(crate) fn emit_object_load_attr<'ctx>(
         ///
         /// The compile-time tag decides which path an attribute load takes, and when it
         /// is unknown the load used to assume an instance -- so a `Path` read back from
-        /// a function or method return went to the attribute dict, which indexed the
+        /// a function or method return went to the attribute slots, which indexed the
         /// object tables with a string id. Branch on the tag instead and merge the two
         /// results, so each kind of receiver reaches its own attributes.
         pub(crate) fn emit_dynamic_load_attr<'ctx>(
@@ -908,7 +927,7 @@ pub(crate) fn emit_store_attr<'ctx>(
     let name = extract_name(instruction)
         .ok_or_else(|| error_at(instruction, "unable to resolve attribute name"))?;
     // Only `@property` getters are modelled, so there is never a setter to run.
-    // Writing the attribute dict instead would shadow the property on reads,
+    // Writing the attribute slot instead would shadow the property on reads,
     // where CPython raises AttributeError.
     if state.is_property_name(&name) {
         return Err(error_at(
@@ -935,14 +954,13 @@ pub(crate) fn emit_store_attr<'ctx>(
             ));
         }
     }
-    // The slot already exists -- `pyib_object_init_attrs` wrote the whole key
-    // column at construction -- so this is a store at a known index, with none
-    // of the probe-then-append `emit_dict_store_key` does.
-    let attrs = emit_object_attrs(state, unit, object.runtime)?;
-    let dict_id = float_to_i32(state, attrs.payload(), "attr_store_dict_id")?;
+    // The slot already exists -- `pyib_slots_new` laid the whole row out at
+    // construction -- so this is a store at a known index, with none of the
+    // probe-then-append `emit_dict_store_key` does.
+    let slots_id = emit_object_slots(state, unit, object.runtime)?;
     let index = emit_attr_slot(state, unit, &name, object.runtime, "attr_store")?;
-    let value_ptr = emit_dict_value_ptr(state, unit, dict_id, index)?;
-    let tag_ptr = emit_dict_value_tag_ptr(state, unit, dict_id, index)?;
+    let value_ptr = emit_slot_value_ptr(state, slots_id, index)?;
+    let tag_ptr = emit_slot_tag_ptr(state, slots_id, index)?;
     state
         .builder
         .build_store(value_ptr, value.payload())

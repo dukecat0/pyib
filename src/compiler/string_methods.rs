@@ -121,7 +121,7 @@ pub(crate) fn emit_substring<'ctx>(
         .builder
         .build_int_add(length, state.i32_type.const_int(1, false), "substr_size")
         .map_err(builder_error)?;
-    let buffer = emit_malloc(state, size, "substr_alloc")?;
+    let buffer = emit_str_alloc(state, size, "substr_alloc")?;
     let from = emit_byte_ptr(state, source, start, "substr_from")?;
     state
         .builder

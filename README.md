@@ -64,8 +64,10 @@ order, and `.keys()`/`.values()`/`.items()` build a list in it. `.items()`
 yields real tuples, so `for k, v in d.items()` and `list(d.keys())` reuse the
 existing list machinery. Iteration dispatches on the tag at runtime, so a dict
 and a list can be iterated in the same program and by the same loop. The view
-methods return snapshots rather than CPython's live views, and lookup is a
-linear scan.
+methods return snapshots rather than CPython's live views. Lookup is a probe
+of an open-addressed index of entry positions, kept beside the entry columns
+rather than reordering them -- which is what keeps insertion order intact
+while `d[k]` costs a hash and a probe instead of a scan.
 
 Equality (`src/compiler/equality.rs`) is structural for containers: `[1, 2] ==
 [1, 2]` is true for two distinct lists, dicts compare key by key regardless of

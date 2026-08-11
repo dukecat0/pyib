@@ -82,7 +82,7 @@ pub enum Tag {
     /// walks the parent chain at runtime.
     Exception,
     /// `pathlib.Path`. Its attributes and methods live nowhere near an object's
-    /// attribute dict, so the lattice has to be able to tell one from an
+    /// attribute storage, so the lattice has to be able to tell one from an
     /// instance -- without this tag, `p.name` and any *class* attribute called
     /// `name` are indistinguishable and both have to be refused.
     Path,

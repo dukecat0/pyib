@@ -508,22 +508,11 @@ pub(crate) fn emit_path_open<'ctx>(
         .builder
         .build_int_truncate(size, state.i32_type, "file_size")
         .map_err(builder_error)?;
-    let buffer = state
+    let alloc_size = state
         .builder
-        .build_call(
-            state.malloc_fn,
-            &[state
-                .builder
-                .build_int_add(size_i32, state.i32_type.const_int(1, false), "file_alloc")
-                .map_err(builder_error)?
-                .into()],
-            "file_buf",
-        )
-        .map_err(builder_error)?
-        .try_as_basic_value()
-        .basic()
-        .ok_or_else(|| error_at(instruction, "malloc returned void"))?
-        .into_pointer_value();
+        .build_int_add(size_i32, state.i32_type.const_int(1, false), "file_alloc")
+        .map_err(builder_error)?;
+    let buffer = emit_str_alloc(state, alloc_size, "file_buf")?;
     let got = state
         .builder
         .build_call(

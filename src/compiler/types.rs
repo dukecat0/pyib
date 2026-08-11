@@ -17,7 +17,8 @@ pub(crate) const TAG_EXC_CLASS: u64 = 9;
 /// itself.
 pub(crate) const TAG_NONE: u64 = 10;
 /// A class instance. Payload is an object id indexing `pyib_object_class` (the
-/// instance's class) and `pyib_object_attrs` (a dict id holding its attributes).
+/// instance's class) and `pyib_object_attrs` (the id of its attribute storage,
+/// a row in `pyib_slot_values` / `pyib_slot_tags`).
 pub(crate) const TAG_OBJECT: u64 = 11;
 /// `pathlib.Path`. The payload is a string id, like TAG_STRING; the tag is what
 /// makes `Path("/a") == "/a"` false and prints it as a path.
@@ -48,13 +49,12 @@ pub(crate) const TAG_GENERATOR: u64 = 15;
 pub(crate) const TAG_ARGPARSER: u64 = 16;
 /// An attribute slot that has not been assigned yet.
 ///
-/// Instance attributes get their slots laid out at compile time, so the key
-/// column of an instance's attribute dict is written in full at construction
-/// (`pyib_object_init_attrs`) before any `__init__` runs. That means a slot
-/// existing no longer implies the attribute has a value, which is what this tag
-/// records: reading a slot still carrying it is the miss that used to be a
-/// failed dict probe. It never reaches the printer or `pyib_deep_equal`, because
-/// the read traps first.
+/// Instance attributes get their slots laid out at compile time, so every slot
+/// exists from construction (`pyib_slots_new`) before any `__init__` runs. That
+/// means a slot existing does not imply the attribute has a value, which is what
+/// this tag records: reading a slot still carrying it is the miss that was a
+/// failed dict probe back when attributes lived in a dict. It never reaches the
+/// printer or `pyib_deep_equal`, because the read traps first.
 pub(crate) const TAG_UNSET: u64 = 17;
 /// A Python `int`.
 ///
@@ -180,7 +180,7 @@ pub(crate) struct ClassInfo {
     /// Names the class body binds that are not plain methods: decorated
     /// definitions (`@property`, `@staticmethod`) and class-level variables.
     /// Accessing one must be a compile error -- treating it as an instance
-    /// attribute would miss the attribute dict and read garbage.
+    /// attribute would miss the slot table and read garbage.
     pub(crate) unsupported: HashSet<String>,
     /// This class's instance attributes, in slot order. Sorted, so the layout is
     /// stable across runs. See `assign_attribute_slots`.
@@ -252,6 +252,12 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) dict_values_ptr: PointerValue<'ctx>,
     pub(crate) dict_value_tags_ptr: PointerValue<'ctx>,
     pub(crate) dict_lengths_ptr: PointerValue<'ctx>,
+    /// An instance's attribute storage, indexed by the id in `pyib_object_attrs`
+    /// and by a compile-time slot. On `CompilerState` only, not on `UnitState`:
+    /// the two go through `objects.rs`, which has the whole state, and there is
+    /// no reason to add a nineteenth duplicated field.
+    pub(crate) slot_values_ptr: PointerValue<'ctx>,
+    pub(crate) slot_tags_ptr: PointerValue<'ctx>,
     pub(crate) floor_fn: FunctionValue<'ctx>,
     pub(crate) printf_fn: FunctionValue<'ctx>,
     pub(crate) malloc_fn: FunctionValue<'ctx>,
@@ -362,7 +368,7 @@ pub(crate) struct CompilerState<'ctx> {
     /// Attribute name -> its slot-per-class lookup table, built on first use by
     /// `emit_attr_slot_table`. One constant `[class count x i32]` global per
     /// attribute name, so an access indexes it with the receiver's class id
-    /// rather than probing the attribute dict.
+    /// rather than searching for the name at run time.
     pub(crate) attr_slot_tables: HashMap<String, PointerValue<'ctx>>,
     /// Module-level variables, as `(value, tag)` global pointers. Shared by the
     /// module body and every function that reads them.
@@ -375,7 +381,7 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) known_modules: HashSet<String>,
     /// Class id per object id.
     pub(crate) object_class_ptr: PointerValue<'ctx>,
-    /// Attribute dict id per object id.
+    /// Attribute storage id per object id -- a row in `pyib_slot_values`.
     pub(crate) object_attrs_ptr: PointerValue<'ctx>,
     pub(crate) next_object_id_ptr: PointerValue<'ctx>,
     pub(crate) object_table_capacity_ptr: PointerValue<'ctx>,

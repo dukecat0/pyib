@@ -219,12 +219,15 @@ fn compile_units_inner(
                 && instr.argrepr.rsplit(' ').next().unwrap_or("").trim() == "Path"
         })
     });
-    let (mut uses_list, mut uses_dict) = scan_list_dict_usage(units);
-    // Instance attributes are stored in a dict, so any class forces the dict
-    // tables on even if the program never writes a dict literal.
-    if !classes.is_empty() {
-        uses_dict = true;
-    }
+    let (mut uses_list, uses_dict) = scan_list_dict_usage(units);
+    // Attribute storage has its own tables, so a class no longer implies a dict.
+    // This used to force `uses_dict` on, because an instance kept its attributes
+    // in one; a program that defines a class and never writes a dict literal now
+    // carries no dict machinery at all.
+    //
+    // What `uses_dict` still gates is real dict work: `d[k]` in `calls.rs`, and
+    // the teardown. A class-only program does none of it -- `emit_attr_slot`
+    // reaches an attribute by slot and never calls `pyib_dict_find`.
     // Every exception carries an args tuple, which lives in the list tables --
     // so a program that only raises still needs them.
     if uses_exceptions(units) {
@@ -310,6 +313,14 @@ fn compile_units_inner(
     let dict_values_ptr = extern_global(&module, ptr_type, "pyib_dict_values");
     let dict_value_tags_ptr = extern_global(&module, ptr_type, "pyib_dict_value_tags");
     let dict_lengths_ptr = extern_global(&module, ptr_type, "pyib_dict_lengths");
+
+    // Attribute storage, same arrangement: defined in runtime/containers.c and
+    // named here. An instance used to keep its attributes in a dict, which meant
+    // building a key column, hashing every name and laying out a probe table at
+    // every construction -- none of which an attribute access ever read, because
+    // the slot is fixed at compile time.
+    let slot_values_ptr = extern_global(&module, ptr_type, "pyib_slot_values");
+    let slot_tags_ptr = extern_global(&module, ptr_type, "pyib_slot_tags");
 
     let floor_fn = module.add_function(
         "llvm.floor.f64",
@@ -738,6 +749,8 @@ fn compile_units_inner(
         dict_values_ptr,
         dict_value_tags_ptr,
         dict_lengths_ptr,
+        slot_values_ptr,
+        slot_tags_ptr,
         floor_fn,
         printf_fn,
         malloc_fn,
@@ -1131,11 +1144,33 @@ fn link_runtime_bitcode<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> 
 /// emitted it. The binary is slower but behaves the same, which is the point --
 /// a bug that survives the optimiser being turned off is a bug in what pyib
 /// emitted, not in what LLVM did with it.
+/// The pass pipeline to run over the emitted module, and the matching code
+/// generation level for the target machine the cost models come from.
+///
+/// `PYIB_MODULE_OPT` overrides the level -- `0`, `1`, `2` or `3` -- so the two
+/// halves of pyib's optimisation (this pipeline, and the `-O` clang links with)
+/// can be moved independently and measured apart. Codon compiles at `-O3`; the
+/// default here is `O1` because the module already arrives with the runtime
+/// bitcode inlined into it and clang optimises the whole thing again afterwards,
+/// so what this pass buys is mostly cleanup before that second pass.
+fn module_opt_level() -> (String, OptimizationLevel) {
+    let level = std::env::var("PYIB_MODULE_OPT").unwrap_or_else(|_| "1".to_owned());
+    let machine = match level.as_str() {
+        "0" => OptimizationLevel::None,
+        "2" => OptimizationLevel::Default,
+        "3" => OptimizationLevel::Aggressive,
+        _ => OptimizationLevel::Less,
+    };
+    (format!("default<O{level}>"), machine)
+}
+
 pub(crate) fn optimize_module_for_output(module: &Module<'_>) -> Result<(), String> {
     if std::env::var_os("PYIB_NO_OPT").is_some() {
         return Ok(());
     }
     Target::initialize_all(&InitializationConfig::default());
+
+    let (pipeline, machine_level) = module_opt_level();
 
     let target_triple = TargetMachine::get_default_triple();
     let target = Target::from_triple(&target_triple)
@@ -1145,14 +1180,14 @@ pub(crate) fn optimize_module_for_output(module: &Module<'_>) -> Result<(), Stri
             &target_triple,
             "generic",
             "",
-            OptimizationLevel::Less,
+            machine_level,
             RelocMode::PIC,
             CodeModel::Default,
         )
         .ok_or_else(|| "failed to create LLVM target machine".to_owned())?;
 
     module
-        .run_passes("default<O1>", &target_machine, PassBuilderOptions::create())
+        .run_passes(&pipeline, &target_machine, PassBuilderOptions::create())
         .map_err(|msg| format!("LLVM optimization failed: {msg}"))
 }
 

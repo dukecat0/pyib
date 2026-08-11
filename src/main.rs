@@ -117,9 +117,14 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
         true => None,
         false => Some(runtime::archive_path()?),
     };
+    // The level clang links at, overridable with `PYIB_CLANG_OPT` so it can be
+    // moved independently of the module pipeline in `optimize_module_for_output`
+    // and the two measured apart. Codon links at `-O3`.
+    let clang_opt =
+        std::env::var("PYIB_CLANG_OPT").unwrap_or_else(|_| "-O2".to_owned());
     let mut command = Command::new("clang");
     command
-        .arg("-O2")
+        .arg(&clang_opt)
         // Per-function sections on the generated module too, not just on the
         // runtime archive (see build.rs) -- a unit whose only caller was
         // constant-folded away is otherwise kept for the same reason.
