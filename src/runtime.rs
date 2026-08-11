@@ -20,23 +20,17 @@ use std::path::PathBuf;
 /// The C runtime, compiled by `build.rs`.
 const ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libpyib_rt.a"));
 
-/// The same runtime as LLVM bitcode, one module per source file.
+/// The same runtime as LLVM bitcode, one module per source file, in the order
+/// `build.rs` compiled them.
 ///
-/// Absent when `build.rs` found no clang matching inkwell's LLVM -- see the
+/// Empty when `build.rs` found no clang matching inkwell's LLVM -- see the
 /// comment there. `PYIB_NO_BITCODE=1` suppresses it at run time, which is what
 /// makes the two link strategies comparable from one binary.
-#[cfg(pyib_bitcode)]
-const BITCODE: &[&[u8]] = &[
-    include_bytes!(concat!(env!("OUT_DIR"), "/strings.bc")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/print.bc")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/equal.bc")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/trap.bc")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/containers.bc")),
-    include_bytes!(concat!(env!("OUT_DIR"), "/regions.bc")),
-];
-
-#[cfg(not(pyib_bitcode))]
-const BITCODE: &[&[u8]] = &[];
+///
+/// Generated, not written here. This was a hand-maintained list of
+/// `include_bytes!`, which is a second copy of `RUNTIME_SOURCES` and drifted
+/// from it the first time a file was added -- see `emit_bitcode` in build.rs.
+const BITCODE: &[&[u8]] = include!(concat!(env!("OUT_DIR"), "/bitcode_modules.rs"));
 
 /// Whether this build links the runtime into the module rather than beside it.
 /// The emitter and `main.rs` both ask, and they must agree: linking the bitcode

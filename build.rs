@@ -60,41 +60,66 @@ fn main() {
     emit_bitcode();
 }
 
-/// Compile each runtime source to `<name>.bc` in OUT_DIR. Sets
-/// `cargo:rustc-cfg=pyib_bitcode` when it succeeds, which is what
-/// `src/runtime.rs` keys the embedding on.
+/// Compile each runtime source to `<name>.bc` in OUT_DIR, and write the list of
+/// them `src/runtime.rs` includes.
+///
+/// The list is generated rather than written out there because it was written
+/// out there, and the two copies drifted the first time a source file was added:
+/// `pool.c` joined `RUNTIME_SOURCES` and got a `pool.bc`, but nothing embedded
+/// it, so every module that called into the pool linked against a definition
+/// that was not there. It only failed where bitcode is *available* -- the
+/// archive path carries every object in `libpyib_rt.a` and could not notice --
+/// which is to say it passed on the machine it was written on and broke in CI.
 fn emit_bitcode() {
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set by cargo"));
+    let manifest = out_dir.join("bitcode_modules.rs");
     println!("cargo::rustc-check-cfg=cfg(pyib_bitcode)");
 
+    // An empty list means "no bitcode", and it has to exist either way: the
+    // `include!` in runtime.rs is not conditional, because a missing file is a
+    // build error rather than a fallback.
+    let give_up = |reason: String| {
+        println!("cargo:warning={reason}");
+        std::fs::write(&manifest, "&[]").expect("writing the bitcode manifest");
+    };
+
     let Some(clang) = matching_clang() else {
-        println!(
-            "cargo:warning=no clang matching LLVM {INKWELL_LLVM_MAJOR} found; \
+        give_up(format!(
+            "no clang matching LLVM {INKWELL_LLVM_MAJOR} found; \
              building without runtime bitcode (set PYIB_RT_CLANG to override). \
              Compiled programs will link the runtime as an archive instead, which \
              costs cross-module inlining."
-        );
+        ));
         return;
     };
 
+    let mut entries = Vec::new();
     for source in RUNTIME_SOURCES {
         let stem = Path::new(source)
             .file_stem()
-            .expect("runtime source has a file name");
-        let output = out_dir.join(stem).with_extension("bc");
+            .expect("runtime source has a file name")
+            .to_string_lossy()
+            .into_owned();
+        let output = out_dir.join(&stem).with_extension("bc");
         let status = Command::new(&clang)
             .args(["-O2", "-emit-llvm", "-c", "-Iruntime", source, "-o"])
             .arg(&output)
             .status();
         match status {
-            Ok(status) if status.success() => {}
+            Ok(status) if status.success() => entries.push(format!(
+                "include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{stem}.bc\"))"
+            )),
             other => {
-                println!("cargo:warning=bitcode build of {source} failed ({other:?}); falling back to the archive");
+                give_up(format!(
+                    "bitcode build of {source} failed ({other:?}); falling back to the archive"
+                ));
                 return;
             }
         }
     }
 
+    std::fs::write(&manifest, format!("&[\n    {}\n]", entries.join(",\n    ")))
+        .expect("writing the bitcode manifest");
     println!("cargo:rustc-cfg=pyib_bitcode");
 }
 
