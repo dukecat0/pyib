@@ -267,6 +267,13 @@ pub(crate) fn emit_free_dicts<'ctx>(
         .builder
         .build_call(state.rt.get("pyib_dict_free_all"), &[], "dict_free_all")
         .map_err(builder_error)?;
+    // Attribute storage is released with the dicts rather than beside them:
+    // it is the same teardown at the same point, and a program that builds
+    // objects is a program that used to build dicts for them.
+    state
+        .builder
+        .build_call(state.rt.get("pyib_slots_free_all"), &[], "slots_free_all")
+        .map_err(builder_error)?;
     Ok(())
 }
 

@@ -252,6 +252,12 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) dict_values_ptr: PointerValue<'ctx>,
     pub(crate) dict_value_tags_ptr: PointerValue<'ctx>,
     pub(crate) dict_lengths_ptr: PointerValue<'ctx>,
+    /// An instance's attribute storage, indexed by the id in `pyib_object_attrs`
+    /// and by a compile-time slot. On `CompilerState` only, not on `UnitState`:
+    /// the two go through `objects.rs`, which has the whole state, and there is
+    /// no reason to add a nineteenth duplicated field.
+    pub(crate) slot_values_ptr: PointerValue<'ctx>,
+    pub(crate) slot_tags_ptr: PointerValue<'ctx>,
     pub(crate) floor_fn: FunctionValue<'ctx>,
     pub(crate) printf_fn: FunctionValue<'ctx>,
     pub(crate) malloc_fn: FunctionValue<'ctx>,

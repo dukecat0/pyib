@@ -220,8 +220,15 @@ fn compile_units_inner(
         })
     });
     let (mut uses_list, mut uses_dict) = scan_list_dict_usage(units);
-    // Instance attributes are stored in a dict, so any class forces the dict
-    // tables on even if the program never writes a dict literal.
+    // Instance attributes used to be stored in a dict, which is why any class
+    // forces the dict tables on even where the program never writes a dict
+    // literal. They are in `pyib_slot_values` now and this is a class program's
+    // only remaining tie to the dict tables -- so it is droppable, and dropping
+    // it would take the dict machinery out of every class-only binary. Left in
+    // deliberately for now: `uses_dict` also gates printing and call dispatch in
+    // `calls.rs`, and the teardown in `emit_free_dicts` is where attribute
+    // storage is released, so relaxing it is a change to make on its own with
+    // the suite watching rather than a rider on this one.
     if !classes.is_empty() {
         uses_dict = true;
     }
@@ -310,6 +317,14 @@ fn compile_units_inner(
     let dict_values_ptr = extern_global(&module, ptr_type, "pyib_dict_values");
     let dict_value_tags_ptr = extern_global(&module, ptr_type, "pyib_dict_value_tags");
     let dict_lengths_ptr = extern_global(&module, ptr_type, "pyib_dict_lengths");
+
+    // Attribute storage, same arrangement: defined in runtime/containers.c and
+    // named here. An instance used to keep its attributes in a dict, which meant
+    // building a key column, hashing every name and laying out a probe table at
+    // every construction -- none of which an attribute access ever read, because
+    // the slot is fixed at compile time.
+    let slot_values_ptr = extern_global(&module, ptr_type, "pyib_slot_values");
+    let slot_tags_ptr = extern_global(&module, ptr_type, "pyib_slot_tags");
 
     let floor_fn = module.add_function(
         "llvm.floor.f64",
@@ -717,6 +732,8 @@ fn compile_units_inner(
         dict_values_ptr,
         dict_value_tags_ptr,
         dict_lengths_ptr,
+        slot_values_ptr,
+        slot_tags_ptr,
         floor_fn,
         printf_fn,
         malloc_fn,

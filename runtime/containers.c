@@ -67,8 +67,7 @@ int32_t pyib_dict_table_capacity = 0;
  *
  * Two invariants hold them together:
  *   * every dict with a non-zero length has a probe table, because
- *     `pyib_dict_store` and `pyib_object_init_attrs` are the only ways an entry
- *     appears and both maintain it;
+ *     `pyib_dict_store` is the only way an entry appears and it maintains it;
  *   * the table is at most half full, which is what makes the probe loop
  *     terminate -- there is always an empty slot to stop at.
  * There is no deletion anywhere in pyib, so no tombstones and no rehash on
@@ -592,10 +591,10 @@ static int32_t dict_find_hashed(int32_t id, double key, int32_t key_tag, uint32_
 }
 
 /* Whichever of "twice as big" and "exactly big enough" is larger, matching the
- * list above. Doubling alone was enough while a dict only ever grew one entry at
- * a time; `pyib_object_init_attrs` writes a whole attribute layout at once, and
- * a class with more attributes than the initial capacity would land past a
- * single doubling. */
+ * list above. Doubling alone covers a dict that grows one entry at a time, which
+ * is now the only way one grows -- the policy is kept because a caller reserving
+ * a range at once is a change away, and the two tables reading alike is worth
+ * more than the branch it saves. */
 void pyib_dict_reserve(double id_value, int32_t index) {
     int32_t id = pyib_dict_index(id_value);
     int32_t capacity = pyib_dict_capacities[id];
@@ -618,43 +617,6 @@ void pyib_dict_reserve(double id_value, int32_t index) {
     pyib_dict_key_hashes[id] = pyib_pool_grow(pyib_dict_key_hashes[id], was * sizeof(int32_t),
                                               was * sizeof(int32_t), now * sizeof(int32_t));
     pyib_dict_capacities[id] = next;
-}
-
-/* Lay out an instance's attributes.
- *
- * Attribute names are static -- `STORE_ATTR` always carries a constant name and
- * pyib has no `setattr` -- so `assign_attribute_slots` can fix a slot per name
- * at compile time. Writing the whole key column here, once per construction, is
- * what lets every later `obj.x` be a load at a constant index instead of a
- * `pyib_dict_find` scan comparing string keys with `pyib_deep_equal`.
- *
- * Values are left PYIB_TAG_UNSET rather than zero: a slot now exists from
- * construction, so "has a slot" no longer means "has a value", and reading one
- * before `__init__` assigns it has to stay the trap it was when it was a failed
- * probe. */
-void pyib_object_init_attrs(double id_value, const int32_t *name_ids, int32_t count) {
-    if (count <= 0) {
-        return;
-    }
-    int32_t id = pyib_dict_index(id_value);
-    /* Before the buffers are read: this can realloc them. */
-    pyib_dict_reserve(id_value, count - 1);
-    double *keys = pyib_dict_key_values[id];
-    int32_t *key_tags = pyib_dict_key_tags[id];
-    int32_t *value_tags = pyib_dict_value_tags[id];
-    int32_t *hashes = pyib_dict_key_hashes[id];
-    for (int32_t i = 0; i < count; i++) {
-        double key = (double)name_ids[i];
-        keys[i] = key;
-        key_tags[i] = PYIB_TAG_STRING;
-        hashes[i] = pyib_hash_value(key, PYIB_TAG_STRING);
-        value_tags[i] = PYIB_TAG_UNSET;
-    }
-    pyib_dict_lengths[id] = count;
-    /* Attributes are reached by slot, so nothing probes this table -- but the
-     * "length > 0 implies a probe table" invariant is what lets `pyib_dict_find`
-     * skip checking, so it is maintained here too rather than excepted. */
-    dict_rebuild_index(id, count);
 }
 
 /* Index of `key` in the dict, or -1.
@@ -802,4 +764,96 @@ void pyib_dict_free_all(void) {
     pyib_dict_index_masks = NULL;
     pyib_next_dict_id = 0;
     pyib_dict_table_capacity = 0;
+}
+
+/* ---------------------------------------------------- attribute slots */
+
+/* Where a class instance keeps its attributes.
+ *
+ * This used to be a dict. Attribute names are static -- `STORE_ATTR` always
+ * carries a constant name and pyib has no `setattr` -- so `assign_attribute_slots`
+ * already fixed a slot per name at compile time and every access was a load at a
+ * constant index. The dict's key column, hashes and probe table were therefore
+ * built at every construction and then never read: `pyib_object_init_attrs`
+ * wrote two keys, hashed them, and laid out a sixteen-slot index so that
+ * `pyib_dict_find` -- which nothing called for an attribute -- would have found
+ * them.
+ *
+ * What an instance actually needs is the two value columns. That is what this
+ * is: six pool blocks and two hashes per construction become two blocks and
+ * none, and the tables are indexed by the same id the attrs column already
+ * held. Reads and writes are unchanged in shape, one indirection shorter.
+ *
+ * Slots are never grown. The count comes from the class and a class cannot gain
+ * an attribute at run time, which is the same fact the compile-time slots rest
+ * on.
+ */
+double **pyib_slot_values = NULL;
+int32_t **pyib_slot_tags = NULL;
+int32_t *pyib_slot_counts = NULL;
+int32_t pyib_next_slots_id = 0;
+int32_t pyib_slots_table_capacity = 0;
+
+#define PYIB_INITIAL_SLOTS_TABLE_CAPACITY 256
+
+int32_t pyib_slots_new(int32_t count) {
+    int32_t id = pyib_next_slots_id;
+    pyib_next_slots_id = id + 1;
+
+    if (id >= pyib_slots_table_capacity) {
+        int32_t capacity =
+            grown_table_capacity(pyib_slots_table_capacity, PYIB_INITIAL_SLOTS_TABLE_CAPACITY);
+        pyib_slot_values = realloc(pyib_slot_values, (size_t)capacity * sizeof(double *));
+        pyib_slot_tags = realloc(pyib_slot_tags, (size_t)capacity * sizeof(int32_t *));
+        pyib_slot_counts = realloc(pyib_slot_counts, (size_t)capacity * sizeof(int32_t));
+        pyib_slots_table_capacity = capacity;
+    }
+
+    pyib_slot_counts[id] = count;
+    if (count <= 0) {
+        /* A class with no attributes still gets a row, so that construction has
+         * one shape and nothing has to test the count before indexing. */
+        pyib_slot_values[id] = NULL;
+        pyib_slot_tags[id] = NULL;
+        return id;
+    }
+
+    pyib_slot_values[id] = pyib_pool_alloc((size_t)count * sizeof(double));
+    int32_t *tags = pyib_pool_alloc((size_t)count * sizeof(int32_t));
+    /* Unset rather than zero: a slot exists from construction, so "has a slot"
+     * is not "has a value", and reading one before `__init__` assigns it has to
+     * stay the trap it was when the miss was a failed dict probe. */
+    for (int32_t i = 0; i < count; i++) {
+        tags[i] = PYIB_TAG_UNSET;
+    }
+    pyib_slot_tags[id] = tags;
+    return id;
+}
+
+void pyib_slots_release(int32_t id) {
+    if (id < 0 || id >= pyib_next_slots_id) {
+        return;
+    }
+    size_t count = (size_t)pyib_slot_counts[id];
+    pyib_pool_free(pyib_slot_values[id], count * sizeof(double));
+    pyib_pool_free(pyib_slot_tags[id], count * sizeof(int32_t));
+    pyib_slot_values[id] = NULL;
+    pyib_slot_tags[id] = NULL;
+    pyib_slot_counts[id] = 0;
+}
+
+void pyib_slots_free_all(void) {
+    for (int32_t id = 0; id < pyib_next_slots_id; id++) {
+        size_t count = (size_t)pyib_slot_counts[id];
+        pyib_pool_free(pyib_slot_values[id], count * sizeof(double));
+        pyib_pool_free(pyib_slot_tags[id], count * sizeof(int32_t));
+    }
+    free(pyib_slot_values);
+    free(pyib_slot_tags);
+    free(pyib_slot_counts);
+    pyib_slot_values = NULL;
+    pyib_slot_tags = NULL;
+    pyib_slot_counts = NULL;
+    pyib_next_slots_id = 0;
+    pyib_slots_table_capacity = 0;
 }

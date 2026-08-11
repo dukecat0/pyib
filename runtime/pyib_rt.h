@@ -332,10 +332,17 @@ void pyib_dict_reserve(double id, int32_t index);
 /* Append one tagged value, growing the buffers if needed. */
 void pyib_list_append(double id, double value, int32_t tag);
 
-/* Lay out an instance's attribute dict: write `count` keys from `name_ids` and
- * leave every value PYIB_TAG_UNSET. Called once per construction, which is what
- * lets each later access index a compile-time slot instead of scanning. */
-void pyib_object_init_attrs(double id, const int32_t *name_ids, int32_t count);
+/* An instance's attribute storage: `count` slots, every one PYIB_TAG_UNSET.
+ *
+ * The columns are indexed by the returned id and by the slot `assign_attribute_slots`
+ * fixed at compile time. There is no key column and no probe table -- attribute
+ * names are static, so nothing ever looks one up by name at run time. */
+extern double **pyib_slot_values;
+extern int32_t **pyib_slot_tags;
+extern int32_t pyib_next_slots_id;
+int32_t pyib_slots_new(int32_t count);
+void pyib_slots_release(int32_t id);
+void pyib_slots_free_all(void);
 
 /* Scans, both by `pyib_deep_equal`, which is what makes them agree with `==`.
  * `count` backs `xs.count(x)` and `x in xs`; `find` backs `xs.index(x)` and

@@ -155,7 +155,8 @@ runtime_api! {
     fn pyib_list_reserve(id: F64, index: I32) -> Void;
     fn pyib_dict_reserve(id: F64, index: I32) -> Void;
     fn pyib_list_append(id: F64, value: F64, tag: I32) -> Void;
-    fn pyib_object_init_attrs(id: F64, name_ids: Ptr, count: I32) -> Void;
+    fn pyib_slots_new(count: I32) -> I32;
+    fn pyib_slots_free_all() -> Void;
     fn pyib_list_count(id: F64, needle: F64, needle_tag: I32) -> F64;
     fn pyib_list_find(id: F64, needle: F64, needle_tag: I32) -> F64;
     fn pyib_dict_find(id: F64, key: F64, key_tag: I32) -> I32;
