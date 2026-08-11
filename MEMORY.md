@@ -39,7 +39,7 @@ the opening.
 A pyib reference is an **id: an index into a global side table**. A list is an
 entry in `pyib_list_value_ptrs` / `pyib_list_tag_ptrs` / `pyib_list_lengths`, a
 string an entry in `pyib_string_ptrs` / `pyib_string_lengths`, an object a class
-id plus an attrs dict id. Four consequences, and the design is mostly their
+id plus the id of its attribute slots. Four consequences, and the design is mostly their
 consequences:
 
 1. **The heap is already enumerable.** Walking every object of a type is a loop
@@ -157,7 +157,7 @@ The root set is therefore:
 | interned constants | ids `0..count`, permanently live: the table *borrows* static pointers for these and must never free them |
 
 Marking walks tags: a `TAG_LIST` id marks the entry and recurses over its value
-column using its tag column; a `TAG_OBJECT` marks its attrs dict; a
+column using its tag column; a `TAG_OBJECT` marks its attribute slots; a
 `TAG_EXCEPTION` marks its message string, args tuple and `__cause__`. Sweeping
 is a linear pass per table that frees the buffers of unmarked entries and pushes
 their indices onto the free list, bumping each generation. Mark bits live in a

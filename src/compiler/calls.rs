@@ -2348,7 +2348,7 @@ pub(crate) fn emit_load_attr<'ctx>(
 
     // A `Path` can arrive with no compile-time tag -- returned from a function
     // or method, or read out of a container -- and its attributes live nowhere
-    // near an attribute dict. When the name is one a Path answers, decide at
+    // near an attribute storage. When the name is one a Path answers, decide at
     // runtime rather than assuming. Gated on the program actually building
     // Paths, so a class-free program keeps its clearer compile error.
     if state.uses_paths && !method_style && is_path_attribute(&name) {

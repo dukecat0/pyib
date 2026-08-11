@@ -219,7 +219,7 @@ fn compile_units_inner(
                 && instr.argrepr.rsplit(' ').next().unwrap_or("").trim() == "Path"
         })
     });
-    let (mut uses_list, mut uses_dict) = scan_list_dict_usage(units);
+    let (mut uses_list, uses_dict) = scan_list_dict_usage(units);
     // Attribute storage has its own tables, so a class no longer implies a dict.
     // This used to force `uses_dict` on, because an instance kept its attributes
     // in one; a program that defines a class and never writes a dict literal now

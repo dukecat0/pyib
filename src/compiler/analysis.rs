@@ -1229,7 +1229,7 @@ fn mro_over(classes: &HashMap<String, ClassInfo>, class: &str) -> Vec<String> {
 ///
 /// The set of attributes an instance can hold is knowable here: `STORE_ATTR`
 /// always carries a constant name, and pyib models no `setattr`. Fixing a slot
-/// per name is what lets `emit_object_load_attr` index the attribute dict at a
+/// per name is what lets `emit_object_load_attr` index the attribute storage at a
 /// constant rather than call `pyib_dict_find`, which scanned every entry through
 /// `pyib_deep_equal` -- so an attribute read cost a string compare per attribute
 /// the instance had.

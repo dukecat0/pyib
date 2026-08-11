@@ -108,7 +108,6 @@ pub(crate) fn emit_free_lists<'ctx>(
     Ok(())
 }
 
-
 /// Copy `source` into a fresh list and push it wearing `target_tag`.
 /// `pyib_list_copy` in runtime/containers.c.
 ///
@@ -1684,8 +1683,8 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
 /// reads the size-class header `pyib_str_alloc` writes ahead of it. A buffer
 /// from plain `malloc` has no such header, so releasing one would push a block
 /// onto a free list chosen by whatever bytes happened to precede it. Container
-/// storage keeps `emit_malloc`, because lists and dicts free their own arrays
-/// and never go through the string pool.
+/// storage does not come through here: lists and dicts are allocated by the
+/// runtime, which reaches the pool directly.
 pub(crate) fn emit_str_alloc<'ctx>(
     state: &mut CompilerState<'ctx>,
     bytes: IntValue<'ctx>,
@@ -1698,21 +1697,6 @@ pub(crate) fn emit_str_alloc<'ctx>(
         .try_as_basic_value()
         .basic()
         .ok_or_else(|| "pyib_str_alloc returned void".to_owned())?
-        .into_pointer_value())
-}
-
-pub(crate) fn emit_malloc<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    bytes: IntValue<'ctx>,
-    name: &str,
-) -> Result<PointerValue<'ctx>, String> {
-    Ok(state
-        .builder
-        .build_call(state.malloc_fn, &[bytes.into()], name)
-        .map_err(builder_error)?
-        .try_as_basic_value()
-        .basic()
-        .ok_or_else(|| "malloc returned void".to_owned())?
         .into_pointer_value())
 }
 

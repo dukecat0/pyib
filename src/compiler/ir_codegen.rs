@@ -132,7 +132,7 @@ fn ambiguous_builtin_member(state: &CompilerState<'_>, name: &str) -> Option<ir:
 /// It branches Path against instance and traps on anything else, so an
 /// Exception whose tag the lattice lost cannot go through it: the emitter reads
 /// `args` and `__cause__` off the exception tables from a *known* tag, and the
-/// dynamic helper would send it to the attribute dict and trap. Better tags are
+/// dynamic helper would send it to the attribute storage and trap. Better tags are
 /// the fix there, not a wider dispatch.
 fn dynamic_attr_covers(claimed: ir::tags::Tag) -> bool {
     matches!(claimed, ir::tags::Tag::Path)
@@ -594,7 +594,7 @@ fn can_emit(
                     let is_read = matches!(inst, ir::Inst::GetAttr { .. });
                     // A builtin's attributes live in that builtin's own tables
                     // -- an exception's in the exception tables, a path's in its
-                    // string id -- nowhere near an attribute dict. Read through
+                    // string id -- nowhere near an attribute storage. Read through
                     // the emitter that owns them; never written, which is what
                     // the emitter refuses too.
                     if ir::builtins::attribute_of(receiver, name).is_some() {
@@ -624,7 +624,7 @@ fn can_emit(
                     //
                     // A *write* needs no such arm: `emit_store_attr` assumes an
                     // instance whenever the tag is unknown, so the emitter, on
-                    // this same receiver, already writes the attribute dict.
+                    // this same receiver, already writes the attribute storage.
                     // Refusing here only sends the unit back to that identical
                     // code. It inherits the assumption warts and all -- a Path
                     // reaching it writes the object tables with a string id --
@@ -643,7 +643,7 @@ fn can_emit(
                     }
                     // A `@property` read looks exactly like a data load and
                     // *runs a body*, so it is emitted as the call it is rather
-                    // than sent to the attribute dict, where it would find no
+                    // than sent to the attribute storage, where it would find no
                     // slot and trap. Only a *read*: the emitter refuses
                     // assigning to one, and so does this.
                     if state.is_property_name(name) && !is_read {
@@ -1439,7 +1439,7 @@ fn emit_inst<'ctx>(
         ir::Inst::GetAttr { dst, obj, name } => {
             let receiver = lookup(values, *obj, &func.name)?;
             // An exception carries `args` and `__cause__` in the exception
-            // tables rather than in an attribute dict, and the emitter routes
+            // tables rather than in an attribute storage, and the emitter routes
             // them off exactly this tag. Sending them to the instance path
             // instead finds no slot and traps -- which is what `e.__cause__` did
             // before this arm existed.

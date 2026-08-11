@@ -12,17 +12,14 @@ use super::*;
 // (`assign_attribute_slots`); an access indexes the constant slot found by
 // `emit_attr_slot`.
 //
-// The storage was a dict until it stopped earning it. Slots were already fixed
-// at compile time, so the key column, the per-name hashes and the probe table
-// were built at every construction and never read -- a lookup structure for
-// lookups that never happened. Constructing an instance was six pool blocks and
-// two hashes; it is two blocks and none.
-//
-// It used to be a dict lookup in the full sense: `self.name` probed for the
-// interned "name" through `pyib_dict_find`, which compares every key with
-// `pyib_deep_equal`, so one attribute read cost a string compare per attribute
-// the instance had. Attribute names are static -- `STORE_ATTR` always carries a
-// constant and pyib models no `setattr` -- so there was nothing to search for.
+// Attribute names are static -- `STORE_ATTR` always carries a constant and pyib
+// models no `setattr` -- so there has never been anything to search for. That
+// took two steps to act on. First the lookup went: `self.name` used to probe for
+// the interned "name" through `pyib_dict_find`, so one read cost a string
+// compare per attribute the instance had. Then the structure went: with slots
+// fixed at compile time, the key column, the per-name hashes and the probe table
+// were built at every construction and never read. Constructing an instance was
+// six pool blocks and two hashes; it is two blocks and none.
 //
 // Classes themselves are compile-time only. `LOAD_BUILD_CLASS` is never
 // executed; `collect_classes` scans for it and reads the method table off the
@@ -68,7 +65,7 @@ pub(crate) fn is_list_method(name: &str) -> bool {
     )
 }
 
-/// Reserve an object id and give it an empty attribute dict.
+/// Reserve an object id and give it a row of unset attribute slots.
 pub(crate) fn allocate_object<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
@@ -717,7 +714,7 @@ pub(crate) fn emit_property_load<'ctx>(
     push_value(state, unit, RuntimeValue::new(value, tag))
 }
 
-/// `obj.name` where `obj` is an instance: a lookup in its attribute dict.
+/// `obj.name` where `obj` is an instance: a load from its attribute slots.
 pub(crate) fn emit_object_load_attr<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -823,7 +820,7 @@ pub(crate) fn emit_object_load_attr<'ctx>(
         ///
         /// The compile-time tag decides which path an attribute load takes, and when it
         /// is unknown the load used to assume an instance -- so a `Path` read back from
-        /// a function or method return went to the attribute dict, which indexed the
+        /// a function or method return went to the attribute slots, which indexed the
         /// object tables with a string id. Branch on the tag instead and merge the two
         /// results, so each kind of receiver reaches its own attributes.
         pub(crate) fn emit_dynamic_load_attr<'ctx>(
@@ -930,7 +927,7 @@ pub(crate) fn emit_store_attr<'ctx>(
     let name = extract_name(instruction)
         .ok_or_else(|| error_at(instruction, "unable to resolve attribute name"))?;
     // Only `@property` getters are modelled, so there is never a setter to run.
-    // Writing the attribute dict instead would shadow the property on reads,
+    // Writing the attribute slot instead would shadow the property on reads,
     // where CPython raises AttributeError.
     if state.is_property_name(&name) {
         return Err(error_at(
@@ -957,9 +954,9 @@ pub(crate) fn emit_store_attr<'ctx>(
             ));
         }
     }
-    // The slot already exists -- `pyib_object_init_attrs` wrote the whole key
-    // column at construction -- so this is a store at a known index, with none
-    // of the probe-then-append `emit_dict_store_key` does.
+    // The slot already exists -- `pyib_slots_new` laid the whole row out at
+    // construction -- so this is a store at a known index, with none of the
+    // probe-then-append `emit_dict_store_key` does.
     let slots_id = emit_object_slots(state, unit, object.runtime)?;
     let index = emit_attr_slot(state, unit, &name, object.runtime, "attr_store")?;
     let value_ptr = emit_slot_value_ptr(state, slots_id, index)?;
