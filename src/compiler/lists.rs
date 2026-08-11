@@ -57,6 +57,9 @@ pub(crate) fn emit_unit_return<'ctx>(
         if state.uses_dict {
             emit_free_dicts(state, unit)?;
         }
+        if state.uses_objects() {
+            emit_free_slots(state)?;
+        }
     }
     let ret = state
         .builder

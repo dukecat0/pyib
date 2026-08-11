@@ -220,18 +220,14 @@ fn compile_units_inner(
         })
     });
     let (mut uses_list, mut uses_dict) = scan_list_dict_usage(units);
-    // Instance attributes used to be stored in a dict, which is why any class
-    // forces the dict tables on even where the program never writes a dict
-    // literal. They are in `pyib_slot_values` now and this is a class program's
-    // only remaining tie to the dict tables -- so it is droppable, and dropping
-    // it would take the dict machinery out of every class-only binary. Left in
-    // deliberately for now: `uses_dict` also gates printing and call dispatch in
-    // `calls.rs`, and the teardown in `emit_free_dicts` is where attribute
-    // storage is released, so relaxing it is a change to make on its own with
-    // the suite watching rather than a rider on this one.
-    if !classes.is_empty() {
-        uses_dict = true;
-    }
+    // Attribute storage has its own tables, so a class no longer implies a dict.
+    // This used to force `uses_dict` on, because an instance kept its attributes
+    // in one; a program that defines a class and never writes a dict literal now
+    // carries no dict machinery at all.
+    //
+    // What `uses_dict` still gates is real dict work: `d[k]` in `calls.rs`, and
+    // the teardown. A class-only program does none of it -- `emit_attr_slot`
+    // reaches an attribute by slot and never calls `pyib_dict_find`.
     // Every exception carries an args tuple, which lives in the list tables --
     // so a program that only raises still needs them.
     if uses_exceptions(units) {

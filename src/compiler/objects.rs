@@ -146,6 +146,19 @@ fn allocate_slots<'ctx>(
         .into_int_value())
 }
 
+/// Release every instance's attribute storage, at the same point the list and
+/// dict tables are torn down.
+///
+/// Gated on the program defining a class rather than on `uses_dict`, which is
+/// what it rode on while attributes lived in a dict.
+pub(crate) fn emit_free_slots<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
+    state
+        .builder
+        .build_call(state.rt.get("pyib_slots_free_all"), &[], "slots_free_all")
+        .map_err(builder_error)?;
+    Ok(())
+}
+
 pub(crate) fn emit_object_i32_slot<'ctx>(
     state: &CompilerState<'ctx>,
     base: PointerValue<'ctx>,
