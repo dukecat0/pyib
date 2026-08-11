@@ -487,15 +487,20 @@ int32_t pyib_dict_new(void) {
 
     pyib_dict_lengths[id] = 0;
     pyib_dict_capacities[id] = PYIB_INITIAL_DICT_CAPACITY;
-    pyib_dict_key_values[id] = malloc(PYIB_INITIAL_DICT_CAPACITY * sizeof(double));
-    pyib_dict_key_tags[id] = malloc(PYIB_INITIAL_DICT_CAPACITY * sizeof(int32_t));
-    pyib_dict_values[id] = malloc(PYIB_INITIAL_DICT_CAPACITY * sizeof(double));
-    pyib_dict_value_tags[id] = malloc(PYIB_INITIAL_DICT_CAPACITY * sizeof(int32_t));
-    pyib_dict_key_hashes[id] = malloc(PYIB_INITIAL_DICT_CAPACITY * sizeof(int32_t));
+    /* Six pool blocks rather than six `malloc`s. This is the allocation that
+     * every class instance pays, not just every dict literal: an object's
+     * attributes are a dict, so constructing one was six calls into the general
+     * allocator before anything of the program's own ran. Sizes come back from
+     * `capacities[id]` and the index mask -- see the contract in pool.h. */
+    pyib_dict_key_values[id] = pyib_pool_alloc(PYIB_INITIAL_DICT_CAPACITY * sizeof(double));
+    pyib_dict_key_tags[id] = pyib_pool_alloc(PYIB_INITIAL_DICT_CAPACITY * sizeof(int32_t));
+    pyib_dict_values[id] = pyib_pool_alloc(PYIB_INITIAL_DICT_CAPACITY * sizeof(double));
+    pyib_dict_value_tags[id] = pyib_pool_alloc(PYIB_INITIAL_DICT_CAPACITY * sizeof(int32_t));
+    pyib_dict_key_hashes[id] = pyib_pool_alloc(PYIB_INITIAL_DICT_CAPACITY * sizeof(int32_t));
 
     /* Allocated here rather than lazily, so "length > 0 implies a probe table"
      * holds from the moment the id exists and no caller has to check. */
-    int32_t *slots = malloc(PYIB_INITIAL_DICT_SLOTS * sizeof(int32_t));
+    int32_t *slots = pyib_pool_alloc(PYIB_INITIAL_DICT_SLOTS * sizeof(int32_t));
     for (int32_t i = 0; i < PYIB_INITIAL_DICT_SLOTS; i++) {
         slots[i] = -1;
     }
@@ -513,8 +518,13 @@ static void dict_rebuild_index(int32_t id, int32_t entries) {
     while (slot_count < entries * 2) {
         slot_count *= 2;
     }
-    int32_t *slots =
-        realloc(pyib_dict_index_slots[id], (size_t)slot_count * sizeof(int32_t));
+    /* A fresh block rather than a grow: every slot is overwritten with -1 below,
+     * so carrying the old contents across would be copying bytes on their way to
+     * being discarded. */
+    int32_t *old = pyib_dict_index_slots[id];
+    int32_t old_count = old == NULL ? 0 : pyib_dict_index_masks[id] + 1;
+    int32_t *slots = pyib_pool_alloc((size_t)slot_count * sizeof(int32_t));
+    pyib_pool_free(old, (size_t)old_count * sizeof(int32_t));
     for (int32_t i = 0; i < slot_count; i++) {
         slots[i] = -1;
     }
@@ -595,11 +605,18 @@ void pyib_dict_reserve(double id_value, int32_t index) {
     int32_t doubled = capacity * 2;
     int32_t required = index + 1;
     int32_t next = doubled >= required ? doubled : required;
-    pyib_dict_key_values[id] = realloc(pyib_dict_key_values[id], (size_t)next * sizeof(double));
-    pyib_dict_key_tags[id] = realloc(pyib_dict_key_tags[id], (size_t)next * sizeof(int32_t));
-    pyib_dict_values[id] = realloc(pyib_dict_values[id], (size_t)next * sizeof(double));
-    pyib_dict_value_tags[id] = realloc(pyib_dict_value_tags[id], (size_t)next * sizeof(int32_t));
-    pyib_dict_key_hashes[id] = realloc(pyib_dict_key_hashes[id], (size_t)next * sizeof(int32_t));
+    size_t was = (size_t)capacity;
+    size_t now = (size_t)next;
+    pyib_dict_key_values[id] = pyib_pool_grow(pyib_dict_key_values[id], was * sizeof(double),
+                                              was * sizeof(double), now * sizeof(double));
+    pyib_dict_key_tags[id] = pyib_pool_grow(pyib_dict_key_tags[id], was * sizeof(int32_t),
+                                            was * sizeof(int32_t), now * sizeof(int32_t));
+    pyib_dict_values[id] = pyib_pool_grow(pyib_dict_values[id], was * sizeof(double),
+                                          was * sizeof(double), now * sizeof(double));
+    pyib_dict_value_tags[id] = pyib_pool_grow(pyib_dict_value_tags[id], was * sizeof(int32_t),
+                                              was * sizeof(int32_t), now * sizeof(int32_t));
+    pyib_dict_key_hashes[id] = pyib_pool_grow(pyib_dict_key_hashes[id], was * sizeof(int32_t),
+                                              was * sizeof(int32_t), now * sizeof(int32_t));
     pyib_dict_capacities[id] = next;
 }
 
@@ -730,12 +747,16 @@ void pyib_dict_release(int32_t id) {
     if (id < 0 || id >= pyib_next_dict_id) {
         return;
     }
-    free(pyib_dict_key_values[id]);
-    free(pyib_dict_key_tags[id]);
-    free(pyib_dict_values[id]);
-    free(pyib_dict_value_tags[id]);
-    free(pyib_dict_key_hashes[id]);
-    free(pyib_dict_index_slots[id]);
+    /* Read before the fields are cleared: the capacity and the mask are what
+     * name the size classes these blocks go back to. */
+    size_t capacity = (size_t)pyib_dict_capacities[id];
+    size_t slots = (size_t)pyib_dict_index_masks[id] + 1;
+    pyib_pool_free(pyib_dict_key_values[id], capacity * sizeof(double));
+    pyib_pool_free(pyib_dict_key_tags[id], capacity * sizeof(int32_t));
+    pyib_pool_free(pyib_dict_values[id], capacity * sizeof(double));
+    pyib_pool_free(pyib_dict_value_tags[id], capacity * sizeof(int32_t));
+    pyib_pool_free(pyib_dict_key_hashes[id], capacity * sizeof(int32_t));
+    pyib_pool_free(pyib_dict_index_slots[id], slots * sizeof(int32_t));
     pyib_dict_key_values[id] = NULL;
     pyib_dict_key_tags[id] = NULL;
     pyib_dict_values[id] = NULL;
@@ -749,12 +770,17 @@ void pyib_dict_release(int32_t id) {
 
 void pyib_dict_free_all(void) {
     for (int32_t id = 0; id < pyib_next_dict_id; id++) {
-        free(pyib_dict_key_values[id]);
-        free(pyib_dict_key_tags[id]);
-        free(pyib_dict_values[id]);
-        free(pyib_dict_value_tags[id]);
-        free(pyib_dict_key_hashes[id]);
-        free(pyib_dict_index_slots[id]);
+        /* A region may already have released this row, which left the pointers
+         * null -- `pyib_pool_free` ignores those, so the two paths do not
+         * collide. */
+        size_t capacity = (size_t)pyib_dict_capacities[id];
+        size_t slots = (size_t)pyib_dict_index_masks[id] + 1;
+        pyib_pool_free(pyib_dict_key_values[id], capacity * sizeof(double));
+        pyib_pool_free(pyib_dict_key_tags[id], capacity * sizeof(int32_t));
+        pyib_pool_free(pyib_dict_values[id], capacity * sizeof(double));
+        pyib_pool_free(pyib_dict_value_tags[id], capacity * sizeof(int32_t));
+        pyib_pool_free(pyib_dict_key_hashes[id], capacity * sizeof(int32_t));
+        pyib_pool_free(pyib_dict_index_slots[id], slots * sizeof(int32_t));
     }
     free(pyib_dict_key_values);
     free(pyib_dict_key_tags);

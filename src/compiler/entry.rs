@@ -1110,11 +1110,33 @@ fn link_runtime_bitcode<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> 
 /// emitted it. The binary is slower but behaves the same, which is the point --
 /// a bug that survives the optimiser being turned off is a bug in what pyib
 /// emitted, not in what LLVM did with it.
+/// The pass pipeline to run over the emitted module, and the matching code
+/// generation level for the target machine the cost models come from.
+///
+/// `PYIB_MODULE_OPT` overrides the level -- `0`, `1`, `2` or `3` -- so the two
+/// halves of pyib's optimisation (this pipeline, and the `-O` clang links with)
+/// can be moved independently and measured apart. Codon compiles at `-O3`; the
+/// default here is `O1` because the module already arrives with the runtime
+/// bitcode inlined into it and clang optimises the whole thing again afterwards,
+/// so what this pass buys is mostly cleanup before that second pass.
+fn module_opt_level() -> (String, OptimizationLevel) {
+    let level = std::env::var("PYIB_MODULE_OPT").unwrap_or_else(|_| "1".to_owned());
+    let machine = match level.as_str() {
+        "0" => OptimizationLevel::None,
+        "2" => OptimizationLevel::Default,
+        "3" => OptimizationLevel::Aggressive,
+        _ => OptimizationLevel::Less,
+    };
+    (format!("default<O{level}>"), machine)
+}
+
 pub(crate) fn optimize_module_for_output(module: &Module<'_>) -> Result<(), String> {
     if std::env::var_os("PYIB_NO_OPT").is_some() {
         return Ok(());
     }
     Target::initialize_all(&InitializationConfig::default());
+
+    let (pipeline, machine_level) = module_opt_level();
 
     let target_triple = TargetMachine::get_default_triple();
     let target = Target::from_triple(&target_triple)
@@ -1124,14 +1146,14 @@ pub(crate) fn optimize_module_for_output(module: &Module<'_>) -> Result<(), Stri
             &target_triple,
             "generic",
             "",
-            OptimizationLevel::Less,
+            machine_level,
             RelocMode::PIC,
             CodeModel::Default,
         )
         .ok_or_else(|| "failed to create LLVM target machine".to_owned())?;
 
     module
-        .run_passes("default<O1>", &target_machine, PassBuilderOptions::create())
+        .run_passes(&pipeline, &target_machine, PassBuilderOptions::create())
         .map_err(|msg| format!("LLVM optimization failed: {msg}"))
 }
 
