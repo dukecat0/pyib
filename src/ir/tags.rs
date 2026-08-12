@@ -108,6 +108,14 @@ pub enum Tag {
     /// call whose callee wears this tag builds an exception rather than an
     /// object.
     ExcClass,
+    /// A class carried as a value rather than resolved at its load site: what
+    /// `Held = Dog`, `return Cat`, or `build(Cat, x)` put on the stack.
+    ///
+    /// The payload is the class id, so the only meaningful use of a value
+    /// wearing this tag is calling it -- and that is exactly what codegen reads
+    /// it for: a `CallValue` whose callee the lattice settled as `Class`
+    /// constructs an instance of whichever class the payload names.
+    Class,
     Top,
 }
 
@@ -188,6 +196,10 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         Builtin::List | Builtin::Reversed => Tag::List,
         Builtin::Tuple => Tag::Tuple,
         Builtin::Print => Tag::None,
+        // Never actually reached: the process is gone. `None` because that is
+        // what the value left on the stack has to be tagged as, and because it
+        // is what CPython's `exit` would return if it returned.
+        Builtin::Exit => Tag::None,
     }
 }
 
@@ -320,6 +332,16 @@ pub fn infer_tags_full(
     // Entry locals per block. `None` until an edge reaches the block, which is
     // what keeps unreachable code from seeding facts into live code.
     let mut entry_locals: Vec<Option<HashMap<LocalId, Tag>>> = vec![None; func.blocks.len()];
+    // The same per-block flow for globals this function stores itself. A global
+    // any unit may write, so the whole-program join (`globals`) is the fallback
+    // -- but a *store on the current path* settles the tag for the loads that
+    // follow it in this same function, because nothing else can have run in
+    // between. That is what keeps a module-body `except ValueError as e:`
+    // binding `e` -- which the handler's cleanup later re-stores as `None` --
+    // reading as an exception at its `e.args`, exactly as the emitter's
+    // flow-sensitive tracking does. A user-function call clears the view,
+    // since the callee can `global e` any name.
+    let mut entry_globals: Vec<Option<HashMap<String, Tag>>> = vec![None; func.blocks.len()];
     if func.blocks.is_empty() {
         return TagInfo { values };
     }
@@ -340,8 +362,23 @@ pub fn infer_tags_full(
             let Some(mut locals) = entry_locals[index].clone() else {
                 continue;
             };
+            let mut globals_flow: HashMap<String, Tag> = entry_globals[index].clone().unwrap_or_default();
 
             for inst in &block.insts {
+                // A user-function call can write any global (`global x` in the
+                // callee), so nothing the flow tracked survives it. A builtin
+                // or stdlib call cannot -- the runtime has no way to name a
+                // module global -- so those keep the view, which is what lets
+                // an `except ... as e` binding survive the `print(e)` in a
+                // handler body.
+                match inst {
+                    Inst::CallStatic { .. }
+                    | Inst::CallValue { .. }
+                    | Inst::CallMethod { .. }
+                    | Inst::MakeGenerator { .. }
+                    | Inst::CallStar { .. } => globals_flow.clear(),
+                    _ => {}
+                }
                 match inst {
                     Inst::Const { dst, value } => changed |= widen(&mut values, *dst, const_tag(value)),
                     Inst::Bin { dst, op, lhs, rhs, .. } => {
@@ -391,9 +428,20 @@ pub fn infer_tags_full(
                     // from. Absent from the map means `Top`: an imported alias,
                     // or a name nothing stores.
                     Inst::LoadGlobal { dst, name } => {
-                        let tag = globals
-                            .get(&(module.to_owned(), name.clone()))
+                        // The flow view wins when this function stored the
+                        // global on the path reaching here: nothing else can
+                        // have run between its store and this load. Absent, the
+                        // whole-program join is the fact -- an imported alias,
+                        // or a name nothing stores, both read `Top` here.
+                        let tag = globals_flow
+                            .get(name)
                             .copied()
+                            .filter(|tag| *tag != Tag::Bottom)
+                            .or_else(|| {
+                                globals
+                                    .get(&(module.to_owned(), name.clone()))
+                                    .copied()
+                            })
                             .unwrap_or(Tag::Top);
                         changed |= widen(&mut values, *dst, tag)
                     }
@@ -468,7 +516,17 @@ pub fn infer_tags_full(
                     Inst::SetSubscript { .. } => {}
                     Inst::ListExtend { .. } | Inst::ListAppend { .. } => {}
                     Inst::SetAttr { .. } => {}
-                    Inst::StoreGlobal { .. } => {}
+                    Inst::StoreGlobal { name, val } => {
+                        // The flow view, for the loads that follow in this
+                        // function. A store *replaces* rather than joins, the
+                        // same as `StoreLocal`: the slot holds what was last
+                        // written on this path, and paths that disagree merge
+                        // at the block edge below. `Bottom` is kept, so a store
+                        // whose value has no tag yet claims nothing and is
+                        // revisited next round.
+                        let tag = values.get(val).copied().unwrap_or(Tag::Bottom);
+                        globals_flow.insert(name.clone(), tag);
+                    }
                     Inst::MakeFunction { dst, .. } => changed |= widen(&mut values, *dst, Tag::Number),
                     // Interprocedural, and not modelled: the emitter has
                     // `function_return_tags` for this and the IR has no
@@ -514,6 +572,25 @@ pub fn infer_tags_full(
                     }
                     // The one call whose result type is known.
                     Inst::Construct { dst, .. } => changed |= widen(&mut values, *dst, Tag::Object),
+                    // A class held as a value is the class id itself, so the
+                    // payload's identity is known at compile time.
+                    Inst::ClassRef { dst, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::Class)
+                    }
+                    // A call through a value. What it returns depends on what
+                    // the callee is: a class constructs an instance, an
+                    // exception class builds an exception, and anything else
+                    // is unprovable here. The first two are what keep a chain
+                    // after the call -- `Held("Spot").speak()` -- on this path
+                    // instead of falling back.
+                    Inst::CallValue { dst, callee, .. } => {
+                        let tag = match values.get(callee).copied().unwrap_or(Tag::Bottom) {
+                            Tag::Class => Tag::Object,
+                            Tag::ExcClass => Tag::Exception,
+                            _ => Tag::Top,
+                        };
+                        changed |= widen(&mut values, *dst, tag)
+                    }
                     Inst::CallBuiltin { dst, builtin, .. } => {
                         changed |= widen(&mut values, *dst, builtin_tag(*builtin))
                     }
@@ -593,6 +670,26 @@ pub fn infer_tags_full(
                     }
                     slot @ None => {
                         *slot = Some(locals.clone());
+                        changed = true;
+                    }
+                }
+                // The flow-sensitive global view travels with the locals: a
+                // global this function stored stays settled for the successor
+                // unless the successor has its own (merged, since different
+                // paths may have stored different things).
+                match &mut entry_globals[successor] {
+                    Some(existing) => {
+                        for (name, tag) in &globals_flow {
+                            let merged =
+                                existing.get(name).copied().unwrap_or(Tag::Bottom).join(*tag);
+                            if existing.get(name).copied() != Some(merged) {
+                                existing.insert(name.clone(), merged);
+                                changed = true;
+                            }
+                        }
+                    }
+                    slot @ None => {
+                        *slot = Some(globals_flow.clone());
                         changed = true;
                     }
                 }

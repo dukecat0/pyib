@@ -2048,12 +2048,12 @@ fn a_try_block_hands_the_handler_what_the_table_says_it_inherits() {
     assert!(text.contains("bb0:  ; offset 0  handler bb2\n"), "got {text}");
     // The handler takes the exception from `catch` rather than from the edge,
     // and `PUSH_EXC_INFO`'s dead slot becomes the constant below it.
-    assert!(text.contains("%4 = catch"), "got {text}");
+    assert!(text.contains("%3 = catch"), "got {text}");
     // Its own cleanup entry is `depth 1`, so what it hands over is that slot.
-    assert!(text.contains("handler bb4(%5)"), "got {text}");
+    assert!(text.contains("handler bb4(%4)"), "got {text}");
     // The cleanup handler: one inherited value, a `lasti` slot, and a re-raise
     // that leaves the function because nothing covers it.
-    assert!(text.contains("bb4(%0):"), "got {text}");
+    assert!(text.contains("bb4(%8):"), "got {text}");
     assert!(text.contains("reraise"), "got {text}");
     assert!(text.contains("propagate"), "got {text}");
 }

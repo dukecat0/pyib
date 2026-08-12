@@ -258,6 +258,9 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         // these two tags.
         Tag::Exception => Some(TAG_EXCEPTION),
         Tag::ExcClass => Some(TAG_EXC_CLASS),
+        // What a `CallValue`'s runtime dispatch reads to tell a class value
+        // from anything else -- the same tag the emitter checks first.
+        Tag::Class => Some(TAG_CLASS),
         // What `emit_get_iter` reads to drive a generator rather than count.
         Tag::Generator => Some(TAG_GENERATOR),
         // What routes `p.name` to the path emitters rather than to an attribute
@@ -568,6 +571,40 @@ fn can_emit(
                         return Err(format!("'{callee}' is a generator lowered as a call"));
                     }
                 }
+                // A class carried as a value resolves the same way `Construct`
+                // does; a name that reaches no class here is a compile error the
+                // emitter would also raise, so it has to refuse rather than emit.
+                ir::Inst::ClassRef { name, .. } => {
+                    let qualname = resolve_ir_name(state, module, name);
+                    if !state.classes.contains_key(&qualname) {
+                        return Err(format!("'{name}' is not a class this program defines"));
+                    }
+                }
+                ir::Inst::CallValue { callee, kwnames, .. } => {
+                    // A value callee dispatches at runtime the way the emitter's
+                    // `emit_value_call` does, but only the two class shapes have
+                    // an arm there. A callee the lattice *settled* as something
+                    // else is a trap in the emitter -- in a module body a compile
+                    // error -- so refusing here sends the unit back to that exact
+                    // behaviour rather than inventing a third.
+                    match tags.tag(*callee) {
+                        ir::tags::Tag::Class => {}
+                        ir::tags::Tag::ExcClass => {}
+                        // Unsettled: could be either. The runtime switch over
+                        // `TAG_CLASS` needs this program to have classes at all.
+                        ir::tags::Tag::Top if !state.classes.is_empty() => {}
+                        other => {
+                            return Err(format!("calling a value inferred as {other:?}"));
+                        }
+                    }
+                    // Keywords on a value callee are only meaningful to a class
+                    // constructor, which binds them; the emitter refuses them for
+                    // anything else, and this refuses where it cannot prove a
+                    // class rather than discovering the difference at emission.
+                    if !kwnames.is_empty() && tags.tag(*callee) != ir::tags::Tag::Class {
+                        return Err("keywords on a value callee that is not a class".to_owned());
+                    }
+                }
                 // A global only has storage if `collect_module_globals` gave it
                 // any -- functions, classes and imported names are deliberately
                 // excluded, because they resolve at their load site instead.
@@ -698,7 +735,17 @@ fn can_emit(
                     // `print` is variadic; the rest take exactly one argument.
                     // Checked here rather than at emission because a wrong
                     // arity has to fall back, and by then the blocks are built.
-                    if !matches!(builtin, ir::Builtin::Print) && args.len() != 1 {
+                    // `exit` takes a status or nothing, and the emitter refuses
+                    // more than one, so this refuses the same shape.
+                    if matches!(builtin, ir::Builtin::Exit) && args.len() > 1 {
+                        return Err(format!(
+                            "exit takes at most one argument, got {}",
+                            args.len()
+                        ));
+                    }
+                    if !matches!(builtin, ir::Builtin::Print | ir::Builtin::Exit)
+                        && args.len() != 1
+                    {
                         return Err(format!(
                             "{} takes one argument, got {}",
                             builtin.name(),
@@ -2112,6 +2159,24 @@ fn emit_inst<'ctx>(
             region.track_instance(state, scratch, *dst, result)?;
             values.insert(*dst, result);
         }
+        ir::Inst::ClassRef { dst, name } => {
+            // A class travelling as a value is its id under `TAG_CLASS` -- the
+            // same pair the emitter pushes for `Held = Dog` and `return Cat`,
+            // and what a `CallValue`'s runtime switch dispatches on.
+            let qualname = resolve_ir_name(state, &scratch.module, name);
+            let index = state
+                .classes
+                .get(&qualname)
+                .ok_or_else(|| format!("'{name}' is not a class this program defines"))?
+                .index;
+            values.insert(
+                *dst,
+                RuntimeValue::new(
+                    state.f64_type.const_float(index as f64),
+                    tag_const(state, TAG_CLASS),
+                ),
+            );
+        }
         ir::Inst::CallStatic { dst, func: callee, args, kwnames } => {
             let qualname = resolve_ir_name(state, &scratch.module, callee);
             if !state.functions.contains_key(&qualname) {
@@ -2134,6 +2199,50 @@ fn emit_inst<'ctx>(
             // from the emitter, or an exception would be swallowed.
             emit_propagation_check(state, scratch, &instruction)?;
             values.insert(*dst, result);
+        }
+        ir::Inst::CallValue { dst, callee, args, kwnames } => {
+            let callee_info = tagged_by(lookup(values, *callee, &func.name)?, tags, *callee);
+            let bound: Vec<StackValueInfo<'ctx>> = args
+                .iter()
+                .map(|arg| lookup(values, *arg, &func.name).map(|v| tagged_by(v, tags, *arg)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let instruction = placeholder_instruction("CALL", 0);
+            // A call through a value dispatches exactly as the emitter's
+            // `emit_value_call` does: a `TAG_CLASS` payload constructs an
+            // instance of whichever class it names (a runtime switch over this
+            // program's classes, with a trap for whatever is not one), and a
+            // `TAG_EXC_CLASS` payload builds an exception. `can_emit` has
+            // already refused anything the lattice proved was neither.
+            match tags.tag(*callee) {
+                ir::tags::Tag::ExcClass => {
+                    let code = exception_code_value(
+                        state,
+                        callee_info.runtime.payload(),
+                        "exc_class_code",
+                    )?;
+                    let instance = emit_construct_exception(state, scratch, code, &bound)?;
+                    values.insert(*dst, instance);
+                }
+                ir::tags::Tag::Class | ir::tags::Tag::Top => {
+                    emit_instantiate_dynamic(
+                        state,
+                        scratch,
+                        &instruction,
+                        callee_info,
+                        &bound,
+                        keywords(kwnames),
+                    )?;
+                    let result = pop_value(state, scratch)?;
+                    // `__init__` can raise, and a callee that did has to redirect
+                    // here exactly as it would from the emitter.
+                    emit_propagation_check(state, scratch, &instruction)?;
+                    // After the propagation check, so an instance whose
+                    // `__init__` raised is not tracked.
+                    region.track_instance(state, scratch, *dst, result)?;
+                    values.insert(*dst, result);
+                }
+                other => return Err(format!("calling a value inferred as {other:?}")),
+            }
         }
         // Building one runs none of the body, so there is no propagation check
         // after it: nothing can have raised yet.
@@ -2195,6 +2304,32 @@ fn emit_inst<'ctx>(
                         .map_err(builder_error)?,
                         tag_const(state, TAG_BOOL),
                     )
+                }
+                // The one builtin that does not come back. The emitter follows
+                // its `exit` call with an `unreachable`; this does not, because
+                // an instruction cannot terminate a block in the IR and the
+                // difference is invisible -- the process is gone either way,
+                // and LLVM deletes what follows once `@exit` is known noreturn.
+                //
+                // A `None` is pushed so the value map has something for `dst`.
+                // Nothing reads it.
+                ir::Builtin::Exit => {
+                    let code = match bound.first() {
+                        Some(status) => state
+                            .builder
+                            .build_float_to_signed_int(
+                                status.runtime.payload(),
+                                state.i32_type,
+                                "exit_code",
+                            )
+                            .map_err(builder_error)?,
+                        None => state.i32_type.const_zero(),
+                    };
+                    state
+                        .builder
+                        .build_call(state.exit_fn, &[code.into()], "exit_call")
+                        .map_err(builder_error)?;
+                    none_value(state)
                 }
                 // One copy for all three; only the tag and the direction differ.
                 // `emit_list_copy` pushes, so the result comes back off the

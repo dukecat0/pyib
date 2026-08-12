@@ -226,6 +226,69 @@ enum Callee {
     ExcClassValue,
 }
 
+impl Callee {
+    /// How many of CPython's stack slots this pending callee stands for.
+    ///
+    /// The IR keeps these on `lowering.callees`; CPython keeps them on the value
+    /// stack, and an exception entry's `depth` counts them. `PUSH_NULL` alone is
+    /// the NULL marker, one slot. Every resolved callee *replaced* that marker --
+    /// the NULL and the callable are the two slots one callee-stack entry
+    /// stands for. `BuildClass` is the same two: `PUSH_NULL` then
+    /// `LOAD_BUILD_CLASS`, with the marker consumed. `ModuleRef` is the odd one
+    /// out only in that the callable is still unknown -- it occupies the NULL
+    /// and the not-yet-loaded module, which is two slots either way.
+    fn cpython_slots(&self) -> usize {
+        match self {
+            Callee::Unresolved => 1,
+            _ => 2,
+        }
+    }
+}
+
+/// A callee waiting for its `CALL`, and where it sits relative to the value
+/// stack.
+///
+/// The height is what makes CPython's stack index recoverable: CPython keeps
+/// the `NULL` and the callable on one stack with the values, and this lowerer
+/// keeps them on two. A handler's `depth` counts CPython's slots, so mapping it
+/// back to `stack[..k]` needs to know how many pending callees lie *below* each
+/// value-stack position -- which is the record `value_height` keeps.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct PendingCallee {
+    callee: Callee,
+    /// `stack.len()` when it was pushed.
+    value_height: usize,
+}
+
+/// The IR value-stack index that CPython would call depth `depth`, or `None`
+/// when `depth` lands inside a pending callee's own slots.
+///
+/// CPython's slot at value-stack index `k` is `k` plus the slots of every
+/// pending callee that lies below it -- callees pushed before that value are
+/// below it on the single stack. The handler inherits the bottom `depth`
+/// CPython slots, so `k` is the number of real values those comprise. When
+/// `depth` falls in the middle of one callee's `cpython_slots()` -- the NULL
+/// alone, without the callable that must follow it -- no `k` matches and the
+/// mapping has no answer.
+///
+/// A pending callee whose height is `h` sits *between* the values at height
+/// `h-1` and `h` (it was pushed when the stack had `h` entries), so it lies
+/// below IR index `k` exactly when `h < k`.
+fn ir_index_for_depth(
+    stack_len: usize,
+    callees: &[PendingCallee],
+    depth: usize,
+) -> Option<usize> {
+    (0..=stack_len).find(|&k| {
+        let below: usize = callees
+            .iter()
+            .filter(|pending| pending.value_height < k)
+            .map(|pending| pending.callee.cpython_slots())
+            .sum();
+        k + below == depth
+    })
+}
+
 /// `xs[a:b:c]`'s three operands, as values rather than as a slice object.
 #[derive(Clone, Copy)]
 struct PendingSlice {
@@ -247,7 +310,7 @@ struct Lowering<'a> {
     func: Func,
     /// Values live on the operand stack within the current block.
     stack: Vec<ValueId>,
-    callees: Vec<Callee>,
+    callees: Vec<PendingCallee>,
     /// Each block's parameter list, fixed by whichever edge reached it first.
     /// `None` until then; the entry starts as an empty list because a function
     /// begins with nothing on the stack.
@@ -259,7 +322,7 @@ struct Lowering<'a> {
     /// y)` loads `abs` before the branch and calls it after the merge, so
     /// clearing this per block lost the callee and the call came out
     /// unresolved. Propagated exactly like `entry_params`.
-    entry_callees: Vec<Option<Vec<Callee>>>,
+    entry_callees: Vec<Option<Vec<PendingCallee>>>,
     /// Names set by a `KW_NAMES`, waiting for the `CALL` they belong to.
     ///
     /// Not propagated along edges the way callees are, because CPython emits
@@ -288,6 +351,24 @@ impl<'a> Lowering<'a> {
         self.stack.push(value);
     }
 
+    /// Record a pending callee, at its height above the current value stack.
+    fn push_callee(&mut self, callee: Callee) {
+        self.callees.push(PendingCallee {
+            callee,
+            value_height: self.stack.len(),
+        });
+    }
+
+    /// Take the top pending callee, returning just the `Callee`.
+    fn pop_callee(&mut self) -> Option<Callee> {
+        self.callees.pop().map(|pending| pending.callee)
+    }
+
+    /// The top pending callee, without consuming it.
+    fn last_callee(&self) -> Option<&Callee> {
+        self.callees.last().map(|pending| &pending.callee)
+    }
+
     fn pop(&mut self, instruction: &PyInstruction) -> Result<ValueId, LowerError> {
         if let Some(value) = self.stack.pop() {
             return Ok(value);
@@ -303,7 +384,7 @@ impl<'a> Lowering<'a> {
         // sent `class_values:pick` to the top of the list as a suspected bug,
         // when it is one more unit wanting the same feature the other five in
         // that program want.
-        let pending = match self.callees.last() {
+        let pending = match self.callees.last().map(|pending| &pending.callee) {
             Some(Callee::Class(name)) => Some(format!("class '{name}'")),
             Some(Callee::Static(name)) => Some(format!("function '{name}'")),
             Some(Callee::Builtin(builtin)) => Some(format!("builtin '{}'", builtin.name())),
@@ -420,7 +501,7 @@ fn lower_module_member(
     // resolve the member, which is how `os.path.join` chains too.
     let nested = format!("{source}.{name}");
     if lowering.symbols.is_module(&nested) {
-        lowering.callees.push(Callee::ModuleRef(nested));
+        lowering.push_callee(Callee::ModuleRef(nested));
         return Ok(());
     }
 
@@ -434,7 +515,7 @@ fn lower_module_member(
     // A member that is only a *value* leaves the marker alone -- the call it
     // heads is genuinely indirect, and that is what the refusal is for.
     let mut take_marker = |lowering: &mut Lowering<'_>| {
-        if matches!(lowering.callees.last(), Some(Callee::Unresolved)) {
+        if lowering.last_callee() == Some(&Callee::Unresolved) {
             lowering.callees.pop();
         }
     };
@@ -443,12 +524,12 @@ fn lower_module_member(
     let bare = qualified.rsplit(':').next().unwrap_or(name).to_owned();
     if lowering.functions.contains(&bare) && lowering.symbols.is_static_callee(&qualified) {
         take_marker(lowering);
-        lowering.callees.push(Callee::Static(qualified));
+        lowering.push_callee(Callee::Static(qualified));
         return Ok(());
     }
     if lowering.symbols.is_class(&qualified) {
         take_marker(lowering);
-        lowering.callees.push(Callee::Class(qualified));
+        lowering.push_callee(Callee::Class(qualified));
         return Ok(());
     }
     if lowering.symbols.is_module_global(&qualified) {
@@ -465,7 +546,7 @@ fn lower_module_member(
         // A callable resolves at its load site, exactly as `print` does.
         Some(MemberShape::Callable(_)) => {
             take_marker(lowering);
-            lowering.callees.push(Callee::Stdlib(nested));
+            lowering.push_callee(Callee::Stdlib(nested));
             Ok(())
         }
         Some(MemberShape::Value(tag)) => {
@@ -928,30 +1009,33 @@ pub fn lower_unit(
     entry_params[0] = Some(Vec::new());
     let mut entry_callees = vec![None; runs.len()];
     entry_callees[0] = Some(Vec::new());
-    // A handler's parameters come from the table rather than from an edge: the
-    // entry's `depth` says how many operand-stack values outlive the raise, and
-    // every raising block hands over exactly that many. Seeding them here rather
-    // than at the first edge keeps them independent of visitation order, which
-    // matters because a handler can be reached from a block lowered later.
+    // A handler's parameters are not pre-seeded from `entry.depth`: that count
+    // is CPython's, and the IR reaches the handler with `k` real values after
+    // the pending callees below them are accounted for (`ir_index_for_depth`).
+    // Every block covered by this entry computes the same `k` -- the same
+    // callees are pending at every raise point in the range -- so the first one
+    // to attach its handler (`set_handler` or `lower_raise`) seeds the handler's
+    // parameter list, and the rest agree with it. Seeding here from `depth`
+    // would fix the wrong arity (4 where the handler takes 2).
+    //
+    // The depth itself still has to be consistent: two entries naming one target
+    // must agree about it, or the handler's arity would depend on which covered
+    // block lowered first.
     //
     // Its callees are empty for the same reason CPython's handler starts clean:
     // an unfinished call is not resumed after an exception.
+    let mut seen_depths: Vec<Option<usize>> = vec![None; runs.len()];
     for entry in &unit.exception_table {
         let Some(target) = offset_to_block.get(&entry.target).copied() else {
             return Err(refuse_unit("an exception handler target is not a block leader"));
         };
         let index = target.0 as usize;
-        let params: Vec<ValueId> = (0..entry.depth).map(|_| func.new_value()).collect();
-        match &mut entry_params[index] {
-            // Two entries naming one target must agree about its depth, and in
-            // every table measured they do -- no handler in `tests/` is named at
-            // two depths. A program that broke that would need one handler per
-            // depth, so refusing is the honest answer.
-            Some(existing) if existing.len() != params.len() => {
+        match &mut seen_depths[index] {
+            Some(existing) if *existing != entry.depth => {
                 return Err(refuse_unit("one handler is entered at two different depths"));
             }
             Some(_) => {}
-            slot @ None => *slot = Some(params),
+            slot @ None => *slot = Some(entry.depth),
         }
         entry_callees[index] = Some(Vec::new());
     }
@@ -1062,13 +1146,18 @@ fn set_handler(
     // wherever a call is pending: the `NULL` marker and the callable ride the
     // callee stack here rather than the value stack. An inlined comprehension
     // inside a call is the shape that reaches it -- `print([f(n) for n in ns])`
-    // has a `depth 4` entry over an IR stack two deep -- and mapping one to the
-    // other means knowing how many slots each pending callee stands for, which
-    // is per-variant bookkeeping this refuses to guess at. The emitter has the
-    // same asymmetry and papers over it: its pad sets `sp` to a depth its own
-    // stack never had, which is only harmless because a comprehension body that
-    // raises is a path the tests never take.
-    if stack.len() < entry.depth {
+    // has a `depth 4` entry over an IR stack two deep, with the `print` pending
+    // on the callee stack for the other two. `cpython_slots` recovers the count
+    // CPython would have had.
+    let pending: usize = lowering
+        .callees
+        .iter()
+        .map(|pending| pending.callee.cpython_slots())
+        .sum();
+    // The model is genuinely too short: even counting the pending callees there
+    // is nothing to hand the handler. Keep refusing -- this is what the refusal
+    // is for, and nothing here can change it.
+    if stack.len() + pending < entry.depth {
         return Err(lowering.refuse(
             at,
             "a handler's depth counts stack slots the IR does not have \
@@ -1078,13 +1167,34 @@ fn set_handler(
     let Some(target) = offset_to_block.get(&entry.target).copied() else {
         return Err(lowering.refuse(at, "an exception handler target is not a block leader"));
     };
-    let args = stack[..entry.depth].to_vec();
+    // Map CPython's depth onto this stack. Each pending callee recorded its
+    // height at push, so the number of CPython slots below IR index `k` is
+    // exact -- including the case where a callee sits *above* some values
+    // (`[x, f(y)]` pushes a value, then NULL and `f`). `None` means `depth`
+    // landed inside a pending callee's own slots, which no `k` can own.
+    let Some(k) = ir_index_for_depth(stack.len(), &lowering.callees, entry.depth) else {
+        return Err(lowering.refuse(
+            at,
+            "a handler's depth falls inside a pending call's own stack slots",
+        ));
+    };
+    let args = stack[..k].to_vec();
     match &lowering.func.block(block).handler {
         Some(existing) if existing.args != args => {
             Err(lowering.refuse(at, "the values this block hands its handler change mid-block"))
         }
         Some(_) => Ok(()),
         None => {
+            // The handler's parameter list is fixed by whichever covered block
+            // reaches it first; every one computes the same `k`, so the rest
+            // agree. `entry_params` is what `lower_block` reads when it lowers
+            // the handler block, so it has to be seeded here rather than at the
+            // table (whose `depth` is CPython's count, not `k`).
+            let target_index = target.0 as usize;
+            if lowering.entry_params[target_index].is_none() {
+                let params: Vec<ValueId> = (0..args.len()).map(|_| lowering.func.new_value()).collect();
+                lowering.entry_params[target_index] = Some(params);
+            }
             lowering.func.block_mut(block).handler = Some(Handler { block: target, args });
             Ok(())
         }
@@ -1129,11 +1239,6 @@ fn lower_block(
     // are read at the first instruction that can raise, because the edge can be
     // taken there -- anything defined later is not available at the transfer.
     let covering = covering_entry(&lowering.unit.exception_table, run[0].offset).cloned();
-    // The stack the block starts with, for a covered block that turns out to
-    // raise from nowhere. `42 // 2` is folded to a constant before pyib sees it,
-    // so the `try` around it contains nothing that can raise -- and its handler
-    // still has to be part of the CFG, because the code after the handler is
-    // live and a block nothing reaches cannot branch into live code.
     let initial = lowering.stack.clone();
 
     for (index, instruction) in run.iter().enumerate() {
@@ -1221,7 +1326,7 @@ fn lower_raise(
 ) -> Result<(), LowerError> {
     // A message-less `assert` raises the class `LOAD_ASSERTION_ERROR` pushed
     // without ever calling it, leaving its marker for this raise to drop.
-    if matches!(lowering.callees.last(), Some(Callee::ExcClassValue)) {
+    if lowering.last_callee() == Some(&Callee::ExcClassValue) {
         lowering.callees.pop();
     }
     let argc = match instruction.opname.as_str() {
@@ -1255,13 +1360,24 @@ fn lower_raise(
         lowering.func.block_mut(block).term = Terminator::Propagate;
         return Ok(());
     };
-    if lowering.stack.len() < entry.depth {
+    let pending: usize = lowering
+        .callees
+        .iter()
+        .map(|pending| pending.callee.cpython_slots())
+        .sum();
+    if lowering.stack.len() + pending < entry.depth {
         return Err(lowering.refuse(Some(instruction), "a raise leaves fewer values than the handler inherits"));
     }
     let Some(target) = offset_to_block.get(&entry.target).copied() else {
         return Err(lowering.refuse(Some(instruction), "an exception handler target is not a block leader"));
     };
-    let args = lowering.stack[..entry.depth].to_vec();
+    let Some(k) = ir_index_for_depth(lowering.stack.len(), &lowering.callees, entry.depth) else {
+        return Err(lowering.refuse(
+            Some(instruction),
+            "a raise transfers to a handler whose depth falls inside a pending call",
+        ));
+    };
+    let args = lowering.stack[..k].to_vec();
     lowering.edge(target, &args, Some(instruction))?;
     lowering.func.block_mut(block).term = Terminator::Jump { target, args };
     Ok(())
@@ -1581,15 +1697,15 @@ fn lower_inst(
             });
             lowering.push(dst);
         }
-        "PUSH_NULL" => lowering.callees.push(Callee::Unresolved),
+        "PUSH_NULL" => lowering.push_callee(Callee::Unresolved),
         // Through the callee stack, so the `PUSH_NULL` before every class
         // definition does not leave its marker stranded below this one -- the
         // matching CALL removes only one entry.
         "LOAD_BUILD_CLASS" => {
-            if matches!(lowering.callees.last(), Some(Callee::Unresolved)) {
+            if lowering.last_callee() == Some(&Callee::Unresolved) {
                 lowering.callees.pop();
             }
-            lowering.callees.push(Callee::BuildClass);
+            lowering.push_callee(Callee::BuildClass);
         }
         "LOAD_FAST" | "LOAD_NAME" | "LOAD_GLOBAL" => {
             let Some(name) = name_of(instruction) else {
@@ -1605,7 +1721,7 @@ fn lower_inst(
             // every program that subclasses anything. The emitter pushes a
             // placeholder here for the same reason, and nothing reads it: the
             // bases were resolved by `collect_classes` before this ran.
-            if matches!(lowering.callees.last(), Some(Callee::BuildClass)) {
+            if lowering.last_callee() == Some(&Callee::BuildClass) {
                 let dst = lowering.func.new_value();
                 lowering.func.block_mut(block).insts.push(Inst::Const {
                     dst,
@@ -1627,14 +1743,14 @@ fn lower_inst(
                 // 0 of this very `LOAD_GLOBAL`. `raise ValueError("x")` from
                 // inside a function takes the second, so handling only the first
                 // left its `CALL` with no callee at all.
-                let pushed = matches!(lowering.callees.last(), Some(Callee::Unresolved));
+                let pushed = lowering.last_callee() == Some(&Callee::Unresolved);
                 let folded = instruction.opname == "LOAD_GLOBAL"
                     && instruction.arg.is_some_and(|arg| arg & 1 == 1);
                 if pushed {
                     lowering.callees.pop();
                 }
                 if pushed || folded {
-                    lowering.callees.push(Callee::ExcClassValue);
+                    lowering.push_callee(Callee::ExcClassValue);
                 }
                 let dst = lowering.func.new_value();
                 lowering
@@ -1657,11 +1773,42 @@ fn lower_inst(
             } else if lowering.functions.contains(&name) {
                 Some(Callee::Static(name.clone()))
             } else if lowering.classes.contains(&name) {
+                // A class in *call* position -- a `PUSH_NULL` marker is pending
+                // on the callee stack -- stays a compile-time callee, resolved
+                // to `Construct` by the `CALL`. Anywhere else the class is an
+                // ordinary value: `Held = Dog`, `return Cat`, or an argument
+                // like `build(Cat, x)`. The emitter makes the same split on
+                // `in_call_position`, and this is the same test -- a class pyib
+                // cannot call by name has to travel, and travelling it under
+                // `TAG_CLASS` is exactly what the emitter does. A `LOAD_GLOBAL`
+                // carrying its own NULL bit is call position too: in a function
+                // body 3.12 folds the marker into the load, so the pending-marker
+                // test alone would read `Cat("x")` there as a class value.
+                let in_call = lowering.last_callee() == Some(&Callee::Unresolved)
+                    || (instruction.opname == "LOAD_GLOBAL"
+                        && instruction.arg.is_some_and(|arg| arg & 1 == 1));
+                if !in_call {
+                    let dst = lowering.func.new_value();
+                    lowering.func.block_mut(block).insts.push(Inst::ClassRef {
+                        dst,
+                        name: name.clone(),
+                    });
+                    lowering.push(dst);
+                    return Ok(());
+                }
                 Some(Callee::Class(name.clone()))
             } else if name == "range" {
                 Some(Callee::Range)
             } else {
-                Builtin::from_name(&name).map(Callee::Builtin)
+                Builtin::from_name(&name)
+                    // `exit` is the one builtin a `LOAD_FAST` must not resolve
+                    // to: a local of that name is an ordinary value, and
+                    // `emit_load` makes exactly this exception. Every other
+                    // builtin here would be shadowed by a user function first.
+                    .filter(|builtin| {
+                        *builtin != Builtin::Exit || instruction.opname != "LOAD_FAST"
+                    })
+                    .map(Callee::Builtin)
             };
             if let Some(callee) = callee {
                 // Replace the marker `PUSH_NULL` (or the NULL bit on this very
@@ -1674,10 +1821,10 @@ fn lower_inst(
                 // class out of a global, so the marker still has to be there for
                 // the CALL when the attribute load pushes a value.
                 let is_module = matches!(callee, Callee::ModuleRef(_));
-                if !is_module && matches!(lowering.callees.last(), Some(Callee::Unresolved)) {
+                if !is_module && lowering.last_callee() == Some(&Callee::Unresolved) {
                     lowering.callees.pop();
                 }
-                lowering.callees.push(callee);
+                lowering.push_callee(callee);
                 return Ok(());
             }
             // The name resolved to nothing callable, so it is a value -- but a
@@ -1688,7 +1835,7 @@ fn lower_inst(
             // and refused for a callee it had simply dropped.
             if instruction.opname == "LOAD_GLOBAL" && instruction.arg.is_some_and(|arg| arg & 1 == 1)
             {
-                lowering.callees.push(Callee::Unresolved);
+                lowering.push_callee(Callee::Unresolved);
             }
             // `LOAD_FAST` is the only load that certainly names a local; the
             // others reach a module-level binding, and treating one as a local
@@ -1713,10 +1860,10 @@ fn lower_inst(
                         return Ok(());
                     }
                     Some(MemberShape::Callable(_)) => {
-                        if matches!(lowering.callees.last(), Some(Callee::Unresolved)) {
+                        if lowering.last_callee() == Some(&Callee::Unresolved) {
                             lowering.callees.pop();
                         }
-                        lowering.callees.push(Callee::Stdlib(dotted));
+                        lowering.push_callee(Callee::Stdlib(dotted));
                         return Ok(());
                     }
                     None => {}
@@ -1951,7 +2098,7 @@ fn lower_inst(
         // both slots get the manager itself.
         "BEFORE_WITH" => {
             let manager = lowering.pop(instruction)?;
-            lowering.callees.push(Callee::ContextExit);
+            lowering.push_callee(Callee::ContextExit);
             lowering.push(manager);
             lowering.push(manager);
         }
@@ -1972,7 +2119,7 @@ fn lower_inst(
                 name: "AssertionError".to_owned(),
             });
             lowering.push(dst);
-            lowering.callees.push(Callee::ExcClassValue);
+            lowering.push_callee(Callee::ExcClassValue);
         }
         // Nothing, which is exactly what the emitter's arm does. pyib has no
         // unbound binding to leave behind: a name is a slot, and reading a
@@ -2352,7 +2499,7 @@ fn lower_inst(
                 return Err(lowering.refuse(Some(instruction), "**kwargs unpacking"));
             }
             let sequence = lowering.pop(instruction)?;
-            let Some(callee) = lowering.callees.pop() else {
+            let Some(callee) = lowering.pop_callee() else {
                 return Err(lowering.refuse(Some(instruction), "a star call with no callee"));
             };
             let callee = match callee {
@@ -2533,7 +2680,7 @@ fn lower_inst(
             // a value, so this resolves the member and binds it as if it had
             // been named directly. Before the method-bit check, because
             // `os.path.join(...)` sets that bit and is not a method call.
-            if let Some(Callee::ModuleRef(source)) = lowering.callees.last().cloned() {
+            if let Some(Callee::ModuleRef(source)) = lowering.last_callee().cloned() {
                 lowering.callees.pop();
                 return lower_module_member(lowering, instruction, block, &source, &name);
             }
@@ -2545,7 +2692,7 @@ fn lower_inst(
             // `sep.join(parts)` or a method on a global -- and without it those
             // reached `CALL` with the marker still pending and the unit was
             // refused for an indirect call it does not have.
-            let heads_a_call = matches!(lowering.callees.last(), Some(Callee::Unresolved));
+            let heads_a_call = lowering.last_callee() == Some(&Callee::Unresolved);
             if is_method || heads_a_call {
                 // The receiver goes back on the stack under the arguments the
                 // following `CALL` will push, and the name becomes the pending
@@ -2554,7 +2701,7 @@ fn lower_inst(
                 if heads_a_call && !is_method {
                     lowering.callees.pop();
                 }
-                lowering.callees.push(Callee::Method(name));
+                lowering.push_callee(Callee::Method(name));
                 return Ok(());
             }
             let obj = lowering.pop(instruction)?;
@@ -2641,14 +2788,20 @@ fn lower_inst(
             if kwnames.len() > args.len() {
                 return Err(lowering.refuse(Some(instruction), "more keyword names than arguments"));
             }
-            let Some(callee) = lowering.callees.pop() else {
+            let Some(callee) = lowering.pop_callee() else {
                 return Err(lowering.refuse(Some(instruction), "call with no resolved callee"));
             };
             // Only the three call shapes that reach `bind_call_arguments` can
             // take names. A builtin with keywords (`print(x, sep="")`) is what
-            // the emitter refuses too, and `range` has no named parameters.
+            // the emitter refuses too, and `range` has no named parameters. A
+            // value callee is allowed because it may be a class, and the
+            // emitter's `emit_value_call` passes keywords to the constructor
+            // it dispatches to.
             if !kwnames.is_empty()
-                && !matches!(callee, Callee::Static(_) | Callee::Class(_) | Callee::Method(_))
+                && !matches!(
+                    callee,
+                    Callee::Static(_) | Callee::Class(_) | Callee::Method(_) | Callee::Unresolved
+                )
             {
                 return Err(lowering.refuse(
                     Some(instruction),
@@ -2681,6 +2834,15 @@ fn lower_inst(
                 // The class was pushed as a value, so it comes back off the
                 // stack beneath the arguments that were just taken.
                 Callee::ExcClassValue => {
+                    let mut args = args;
+                    // `assert cond, msg`: the message rides in the self slot --
+                    // still on the stack above the class rather than counted as
+                    // an argument -- exactly as the emitter's `AssertionError`
+                    // arm reads it. A `CALL 0` is the only shape that reaches
+                    // here empty, and it is always that one.
+                    if args.is_empty() {
+                        args.push(lowering.pop(instruction)?);
+                    }
                     let cls = lowering.pop(instruction)?;
                     Inst::MakeExc { dst, cls, args }
                 }
@@ -2751,10 +2913,17 @@ fn lower_inst(
                     ));
                 }
                 Callee::Unresolved => {
-                    return Err(lowering.refuse(
-                        Some(instruction),
-                        "the callee is a value, which needs an indirect call",
-                    ));
+                    // The marker a `PUSH_NULL` (or a folded NULL-bit
+                    // `LOAD_GLOBAL`) left when nothing resolved the load: the
+                    // callee is a *value* sitting on the stack beneath the
+                    // arguments -- `Held("Spot")`, a class returned from
+                    // `pick("loud")` and called in the same expression, or a
+                    // function parameter named `factory`. Codegen dispatches on
+                    // its runtime tag the way `emit_value_call` does: a
+                    // `TAG_CLASS` payload constructs an instance of whichever
+                    // class it names, and anything else traps.
+                    let callee = lowering.pop(instruction)?;
+                    Inst::CallValue { dst, callee, args, kwnames }
                 }
             };
             lowering.func.block_mut(block).insts.push(inst);

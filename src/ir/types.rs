@@ -253,6 +253,22 @@ pub enum Inst {
         /// Names for the trailing `args`, from a preceding `KW_NAMES`.
         kwnames: Vec<String>,
     },
+    /// A class carried as a value rather than resolved at its load site: what
+    /// `Held = Dog` and `return Cat` put on the stack, and what `build(Cat, x)`
+    /// hands to a function.
+    ///
+    /// The payload is the class id `ClassInfo.index` already assigns, the same
+    /// id an instance stores, so a `CallValue` on the result dispatches to
+    /// `__init__` exactly the way a method call dispatches on its receiver.
+    /// `Construct` is the *named* spelling of the same construction; this is
+    /// the one where the class travelled, so the call can only be made after
+    /// the value arrives.
+    ClassRef {
+        dst: ValueId,
+        /// The class as named in the source, resolved against the unit's
+        /// module by codegen exactly like `Construct`'s.
+        name: String,
+    },
     /// `container[index]`.
     ///
     /// Which table that reaches -- list, dict, string, or a slice -- is decided
@@ -381,6 +397,21 @@ pub enum Inst {
         /// parameter each one fills, and which of the rest take defaults, is
         /// `bind_call_arguments`' job, and it is the same answer the emitter
         /// gets because it is the same function.
+        kwnames: Vec<String>,
+    },
+    /// A call whose callee is a value on the stack rather than a name resolved
+    /// at compile time: `Held("Spot")`, `pick("loud")("Rex")`, `factory(name)`.
+    ///
+    /// The callee sits under the arguments exactly as the emitter leaves it, and
+    /// codegen dispatches on its runtime tag the way `emit_value_call` does: a
+    /// `TAG_CLASS` payload constructs an instance of whichever class it names
+    /// (a runtime switch over this program's classes), a `TAG_EXC_CLASS`
+    /// payload builds an exception, and anything else traps.
+    CallValue {
+        dst: ValueId,
+        callee: ValueId,
+        args: Vec<ValueId>,
+        /// Names for the trailing `args`, from a preceding `KW_NAMES`.
         kwnames: Vec<String>,
     },
     /// Leaving a `with` block: `__exit__(None, None, None)`.
@@ -589,6 +620,10 @@ pub enum Builtin {
     List,
     Tuple,
     Reversed,
+    /// `exit()` / `quit()`. Takes an optional status and does not come back,
+    /// which is why it is the one builtin here that evaluates to nothing a
+    /// caller can use.
+    Exit,
 }
 
 impl Builtin {
@@ -607,6 +642,7 @@ impl Builtin {
             Builtin::List => "list",
             Builtin::Tuple => "tuple",
             Builtin::Reversed => "reversed",
+            Builtin::Exit => "exit",
         }
     }
 
@@ -628,6 +664,11 @@ impl Builtin {
             "list" => Some(Builtin::List),
             "tuple" => Some(Builtin::Tuple),
             "reversed" => Some(Builtin::Reversed),
+            // Named here so the blocker scan knows these are callable rather
+            // than a module binding it cannot reach. The *resolution* chain
+            // guards them against `LOAD_FAST`, because a local called `exit` is
+            // a value -- the same exception `emit_load` makes.
+            "exit" | "quit" => Some(Builtin::Exit),
             _ => None,
         }
     }
@@ -653,8 +694,10 @@ impl Inst {
             | Inst::BuildMap { dst, .. }
             | Inst::BuildConstKeyMap { dst, .. }
             | Inst::Construct { dst, .. }
+            | Inst::ClassRef { dst, .. }
             | Inst::CallMethod { dst, .. }
             | Inst::CallStatic { dst, .. }
+            | Inst::CallValue { dst, .. }
             | Inst::MakeGenerator { dst, .. }
             | Inst::CallStar { dst, .. }
             | Inst::ContextExit { dst, .. }
@@ -705,6 +748,7 @@ impl Inst {
         match self {
             Inst::CallStatic { .. }
             | Inst::CallMethod { .. }
+            | Inst::CallValue { .. }
             | Inst::CallBuiltin { .. }
             | Inst::CallStdlib { .. }
             | Inst::Construct { .. }
@@ -755,6 +799,7 @@ impl Inst {
             // rather than a value: nothing on the stack names it.
             | Inst::Catch { .. }
             | Inst::ExcClass { .. }
+            | Inst::ClassRef { .. }
             | Inst::Reraise
             | Inst::ExcHandled => Vec::new(),
             Inst::Raise { exc } => vec![exc],
@@ -800,6 +845,11 @@ impl Inst {
             | Inst::CallBuiltin { args, .. }
             | Inst::MakeGenerator { args, .. }
             | Inst::Construct { args, .. } => args.iter_mut().collect(),
+            Inst::CallValue { callee, args, .. } => {
+                let mut used = vec![callee];
+                used.extend(args.iter_mut());
+                used
+            }
             Inst::CallMethod { obj, args, .. } => {
                 let mut used = vec![obj];
                 used.extend(args.iter_mut());

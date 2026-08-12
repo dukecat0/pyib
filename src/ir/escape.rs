@@ -235,6 +235,15 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         Inst::BuildString { .. } | Inst::FormatValue { .. } => Some("string"),
         Inst::Construct { .. } => Some("instance"),
         Inst::MakeExc { .. } => Some("exception"),
+        // A call through a value allocates here only when the callee is known
+        // to be a class or an exception class -- the two shapes that construct
+        // fresh storage in this frame. An unknown callee's result was built by
+        // whatever it turned out to be, so it counts as owned elsewhere, the
+        // same as any other call result.
+        Inst::CallValue { callee, .. } if tags.tag(*callee) == Tag::Class => Some("instance"),
+        Inst::CallValue { callee, .. } if tags.tag(*callee) == Tag::ExcClass => {
+            Some("exception")
+        }
         Inst::MakeGenerator { .. } => Some("generator"),
         Inst::Slice { .. } => Some("slice"),
         // Tag-dependent: an allocation only when the result lives on the heap,
@@ -428,6 +437,47 @@ fn escaping_values_seeded(
                         escape(&mut escaping, *arg, Reason::PassedTo(class.clone()));
                     }
                     let _ = dst;
+                }
+                // A call through a value. A known class callee constructs a
+                // fresh instance in this frame, exactly like `Construct` -- the
+                // arguments go into `__init__`, and the instance is this
+                // frame's to track. A known exception class does the same for
+                // an exception. Anything else is the shape a call result is
+                // always treated as: built elsewhere, and nothing handed to it
+                // is provably kept.
+                Inst::CallValue { dst, callee, args, .. } => {
+                    match tags.tag(*callee) {
+                        Tag::Class => {
+                            for arg in args {
+                                escape(
+                                    &mut escaping,
+                                    *arg,
+                                    Reason::PassedTo("a class value".to_owned()),
+                                );
+                            }
+                            let _ = dst;
+                        }
+                        Tag::ExcClass => {
+                            for arg in args {
+                                escape(
+                                    &mut escaping,
+                                    *arg,
+                                    Reason::PassedTo("an exception class value".to_owned()),
+                                );
+                            }
+                            let _ = dst;
+                        }
+                        _ => {
+                            for arg in args {
+                                escape(
+                                    &mut escaping,
+                                    *arg,
+                                    Reason::PassedTo("a value callee".to_owned()),
+                                );
+                            }
+                            escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                        }
+                    }
                 }
                 // The result of a call is a value some other frame allocated and
                 // handed to this one, and nothing here knows whether the callee

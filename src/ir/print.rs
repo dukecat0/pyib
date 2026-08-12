@@ -108,6 +108,10 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::Construct { dst, class, args, kwnames } => {
             format!("{dst} = new {class}({})", render_call_args(args, kwnames))
         }
+        Inst::ClassRef { dst, name } => format!("{dst} = class {name}"),
+        Inst::CallValue { dst, callee, args, kwnames } => {
+            format!("{dst} = call {callee}({})", render_call_args(args, kwnames))
+        }
         Inst::CallStatic { dst, func: callee, args, kwnames } => {
             format!("{dst} = call {callee}({})", render_call_args(args, kwnames))
         }
