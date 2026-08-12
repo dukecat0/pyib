@@ -759,7 +759,15 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         skipped.push(format!("{}: {reason}", unit.name));
         return Ok(false);
     }
-    emit_func_from_ir(state, func, spec, tags, &origins, program.degen(&unit.name))?;
+    emit_func_from_ir(
+        state,
+        func,
+        spec,
+        tags,
+        &origins,
+        program.degen(&unit.name),
+        program.receivers(),
+    )?;
     Ok(true)
 }
 
@@ -770,6 +778,11 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     tags: &ir::tags::TagInfo,
     origins: &ir::origin::Origins,
     degen: Option<&ir::degen::Degen>,
+    // Whether a method keeps the receiver it was called on -- a whole-program
+    // fact, and the only thing the region's escape analysis reads from outside
+    // this function. Without it an instance passed to any method at all has to
+    // be assumed to have left.
+    receivers: &ir::escape::Receivers,
 ) -> Result<(), String> {
     let function = *state
         .functions
@@ -911,7 +924,11 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // analysis calls frame-local is still reachable from a local after the next
     // resume, so freeing at the step's return would be a use-after-free. Both
     // are exclusions of the region, not of the analysis -- see MEMORY.md.
-    let region = frame_region(state, func, tags)?;
+    let region = frame_region(state, func, tags, receivers)?;
+    // Where the collector may run in this unit. Empty for everything but a
+    // module body, and empty there too unless the program's roots are all
+    // reachable -- `safepoint_blocks` decides both.
+    let safepoints = safepoint_blocks(state, func);
 
     // Before the branch below, not after: `helper_unit_state` builds its
     // allocas at the builder's current position, and appending them once the
@@ -1073,6 +1090,11 @@ pub(crate) fn emit_func_from_ir<'ctx>(
         // the previous iteration allocated and the mark covers everything this
         // one is about to.
         region.begin_iteration(state, ir::BlockId(index as u32))?;
+        // And the collector's turn, at the top of a module body's loop header
+        // and nowhere else -- see `emit_safepoint`.
+        if safepoints.contains(&ir::BlockId(index as u32)) {
+            emit_safepoint(state, &values, &block.params)?;
+        }
 
         for inst in &block.insts {
             emit_inst(
@@ -1198,6 +1220,106 @@ fn lookup<'ctx>(
         .ok_or_else(|| format!("{func_name}: {id} is not defined in this block"))
 }
 
+/// The blocks where the collector may run: loop headers in a module body.
+///
+/// MEMORY.md Layer 2, and the restriction is the whole correctness argument.
+/// A mark-sweep needs to enumerate every live id, and pyib has no root map --
+/// that is the point of ids rather than pointers, and it is why DESIGN.md
+/// refuses statepoints. What MEMORY.md assumed instead was that regions
+/// *promote*, so that every id in the global region sits in some region's
+/// buffer. The regions that were built do not promote: an allocation the
+/// analysis cannot prove frame-local is simply not tracked, so `xs = build()`
+/// leaves the list in a register that nothing can enumerate.
+///
+/// A module body's loop header is the one place where that does not matter,
+/// because no user function frame is on the stack there. What is live is the
+/// module's globals -- registered once from `main` -- and the header's own
+/// block parameters, which the emitted code pushes. A loop inside a *function*
+/// gets no safepoint and never collects; that is the shape regions already
+/// reclaim, and 85% of what a real corpus allocates is module-level anyway.
+///
+/// Three features take the whole program out, because each keeps ids somewhere
+/// the collector cannot read: a **generator**'s frame is a pair of buffers the
+/// generated module owns, an **environ** dict lives in a module-internal global
+/// rather than a named one, and an **argparser** holds its strings in a
+/// compile-time registry. Each is a root the runtime would have to be handed,
+/// and until it is, the honest answer is not to collect.
+fn safepoint_blocks(state: &CompilerState<'_>, func: &ir::Func) -> BTreeSet<ir::BlockId> {
+    if !func.is_module_body || !state.collector_safe {
+        return BTreeSet::new();
+    }
+    ir::escape::loop_headers(func)
+        .into_iter()
+        .filter(|header| live_across_is_only_parameters(func, *header))
+        .collect()
+}
+
+/// Whether the header's parameters are the *whole* live set there.
+///
+/// The claim this rests on: in a module body every binding is a global, and an
+/// expression cannot span a statement, so the only SSA values that cross a loop
+/// header are the ones the header takes as parameters -- the iterator, and
+/// whatever the loop carries. That is an argument, so it is checked rather than
+/// trusted: a value defined before the header and used at or after it would be
+/// live in a register the collector cannot see, and finding one drops the
+/// safepoint instead of guessing.
+fn live_across_is_only_parameters(func: &ir::Func, header: ir::BlockId) -> bool {
+    let parameters: BTreeSet<ir::ValueId> = func.blocks[header.0 as usize]
+        .params
+        .iter()
+        .copied()
+        .collect();
+    let mut defined_before: BTreeSet<ir::ValueId> = BTreeSet::new();
+    for block in &func.blocks[..header.0 as usize] {
+        defined_before.extend(block.params.iter().copied());
+        defined_before.extend(block.insts.iter().filter_map(|inst| inst.defined_value()));
+    }
+    for block in &func.blocks[header.0 as usize..] {
+        let used = block
+            .insts
+            .iter()
+            .flat_map(|inst| inst.used_values())
+            .chain(block.term.used_values());
+        for value in used {
+            if defined_before.contains(&value) && !parameters.contains(&value) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Spill the live values and ask the collector whether to run.
+///
+/// One push per block parameter and one call, once per iteration. That is the
+/// whole of the "spill only what the analysis already computed" idea: a
+/// statepoint would spill every live value at every call, and this spills a
+/// handful at one instruction per loop.
+fn emit_safepoint<'ctx>(
+    state: &CompilerState<'ctx>,
+    values: &HashMap<ir::ValueId, RuntimeValue<'ctx>>,
+    params: &[ir::ValueId],
+) -> Result<(), String> {
+    for param in params {
+        let Some(value) = values.get(param) else {
+            continue;
+        };
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_gc_root_push"),
+                &[value.payload().into(), value.tag().into()],
+                "",
+            )
+            .map_err(builder_error)?;
+    }
+    state
+        .builder
+        .build_call(state.rt.get("pyib_gc_safepoint"), &[], "")
+        .map_err(builder_error)?;
+    Ok(())
+}
+
 /// Open a region for this frame, and work out which allocations it owns.
 ///
 /// The set comes from `escape::analyse`: an allocation with no way out of the
@@ -1210,6 +1332,7 @@ fn frame_region<'ctx>(
     state: &CompilerState<'ctx>,
     func: &ir::Func,
     tags: &ir::tags::TagInfo,
+    receivers: &ir::escape::Receivers,
 ) -> Result<FrameRegion<'ctx>, String> {
     if func.is_generator || func.is_module_body {
         return Ok(FrameRegion {
@@ -1218,7 +1341,7 @@ fn frame_region<'ctx>(
             loop_marks: HashMap::new(),
         });
     }
-    let sites = ir::escape::analyse(func, tags);
+    let sites = ir::escape::analyse(func, tags, receivers);
     // One log serves both region kinds, which is what keeps the runtime from
     // needing to know they exist -- but only if everything appended during an
     // iteration is safe for that iteration's exit to free. So an allocation
@@ -1322,6 +1445,41 @@ impl<'ctx> FrameRegion<'ctx> {
         Ok(())
     }
 
+    /// Hand a freshly constructed instance to the region, by the id of its
+    /// attribute storage.
+    ///
+    /// An instance is two things: a row in the module's object table, holding
+    /// its class and the id of its storage, and that storage -- a row in the
+    /// runtime's slots table, `count` values and `count` tags. Only the second
+    /// is freed here. The first is two i32 columns that a monotonic id keeps
+    /// alive whatever happens, exactly as a list's table row is, and the
+    /// storage is where all of an instance's bytes actually are.
+    ///
+    /// Tracking the storage rather than the instance is also what keeps
+    /// `regions.c` from having to read `pyib_object_attrs`, which only a
+    /// program that defines a class emits at all.
+    fn track_instance(
+        &self,
+        state: &mut CompilerState<'ctx>,
+        scratch: &UnitState<'ctx>,
+        dst: ir::ValueId,
+        object: RuntimeValue<'ctx>,
+    ) -> Result<(), String> {
+        if self.mark.is_none() || !self.temporaries.contains(&dst) {
+            return Ok(());
+        }
+        let slots = emit_object_slots(state, scratch, object)?;
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_region_track_slots"),
+                &[slots.into()],
+                "",
+            )
+            .map_err(builder_error)?;
+        Ok(())
+    }
+
     /// Start an iteration: free what the previous one allocated, then mark
     /// where this one begins.
     ///
@@ -1397,6 +1555,10 @@ fn emit_inst<'ctx>(
     match inst {
         ir::Inst::Const { dst, value } => {
             let runtime = emit_const(state, scratch, value)?;
+            // A constant tuple is the one constant that allocates -- see
+            // `emit_const`, which builds it row and all. Nothing else here is
+            // ever in the region's set, so this call costs nothing for them.
+            region.track(state, *dst, runtime)?;
             values.insert(*dst, runtime);
         }
         ir::Inst::LoadLocal { dst, local } => {
@@ -1944,6 +2106,10 @@ fn emit_inst<'ctx>(
             // `__init__` can raise, and a callee that did has to redirect here
             // exactly as it would from the emitter.
             emit_propagation_check(state, scratch, &instruction)?;
+            // After the propagation check, so an instance whose `__init__`
+            // raised is not tracked: that frame leaves by the handler edge
+            // rather than through `Return`, and its region is never exited.
+            region.track_instance(state, scratch, *dst, result)?;
             values.insert(*dst, result);
         }
         ir::Inst::CallStatic { dst, func: callee, args, kwnames } => {

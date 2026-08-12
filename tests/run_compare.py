@@ -177,6 +177,36 @@ def main() -> int:
 
             outputs[backend.name] = run_command([str(compiled_bin)], project_root)
 
+            # The same binary again, collecting at every safepoint.
+            #
+            # MEMORY.md Layer 2 only runs when allocation passes a threshold, so
+            # on a test that allocates a handful of values it would never run at
+            # all -- and a collector the suite never exercises is a collector
+            # whose bugs ship. `PYIB_GC_STRESS` collects at every safepoint
+            # instead, which turns "frees something still live" into a wrong
+            # answer on the very next line rather than into a rare one.
+            #
+            # No recompilation: it is a runtime switch, so this costs one extra
+            # run of a program that already exists. Only the IR path emits
+            # safepoints, so only the IR path is worth re-running.
+            if backend.name == "ir":
+                stressed = run_command(
+                    [str(compiled_bin)],
+                    project_root,
+                    env={**os.environ, "PYIB_GC_STRESS": "1"},
+                )
+                if stressed != outputs[backend.name]:
+                    failures.append(
+                        "\n".join(
+                            [
+                                f"[FAIL] {label} [ir, PYIB_GC_STRESS=1]: "
+                                "collecting changed the answer",
+                                *describe("without collection", outputs[backend.name]),
+                                *describe("collecting at every safepoint", stressed),
+                            ]
+                        )
+                    )
+
         divergent = [name for name, run in outputs.items() if run != expected]
         # The two backends are meant to be the same compiler reached two ways,
         # so disagreeing with *each other* is a stronger statement than either

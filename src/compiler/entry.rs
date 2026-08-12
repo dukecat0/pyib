@@ -219,6 +219,14 @@ fn compile_units_inner(
                 && instr.argrepr.rsplit(' ').next().unwrap_or("").trim() == "Path"
         })
     });
+    // Scanned rather than read off `state.uses_argparse`, which only becomes
+    // true once an `ArgumentParser(...)` has been *emitted* -- too late for a
+    // decision the safepoint placement needs before the program is built.
+    let uses_argparse_anywhere = units.iter().any(|unit| {
+        unit.instructions.iter().any(|instr| {
+            instr.argrepr.rsplit(' ').next().unwrap_or("").trim() == "ArgumentParser"
+        })
+    });
     let (mut uses_list, uses_dict) = scan_list_dict_usage(units);
     // Attribute storage has its own tables, so a class no longer implies a dict.
     // This used to force `uses_dict` on, because an instance kept its attributes
@@ -833,6 +841,12 @@ fn compile_units_inner(
         exc_parents_ptr,
         exc_classes,
         uses_argparse: false,
+        // Three features keep ids somewhere the collector cannot read them: a
+        // generator's frame is two buffers this module owns, `os.environ` is a
+        // dict in an internal global rather than a named one, and an argparser
+        // holds its strings in a compile-time registry. Any of them and no
+        // safepoint is placed -- see `safepoint_blocks`.
+        collector_safe: !uses_generators && !uses_environ && !uses_argparse_anywhere,
         argparse_defs: Vec::new(),
         next_argparse_id: 0,
         symbols,
@@ -972,7 +986,7 @@ fn compile_units_inner(
             let crate::ir::program::Lowered::Ok { func, tags, .. } = lowered else {
                 continue;
             };
-            for site in crate::ir::escape::analyse(func, tags) {
+            for site in crate::ir::escape::analyse(func, tags, program.receivers()) {
                 if !site.grows() {
                     continue;
                 }
@@ -1008,6 +1022,9 @@ fn compile_units_inner(
     let entry = state.context.append_basic_block(main_fn, "entry");
     state.builder.position_at_end(entry);
     emit_string_table_init(&mut state)?;
+    // Before any module body runs, so a collection at the first safepoint
+    // already sees every root.
+    emit_gc_init(&mut state)?;
     if uses_environ {
         emit_environ_init(&mut state)?;
     }

@@ -59,13 +59,17 @@ static void str_free(char *data) {
 char **pyib_string_ptrs = NULL;
 int32_t *pyib_string_lengths = NULL;
 int32_t *pyib_string_char_lengths = NULL;
+int32_t *pyib_string_generations = NULL;
 int32_t pyib_next_string_id = 0;
 int32_t pyib_string_table_capacity = 0;
 int32_t pyib_string_constant_count = 0;
 
-/* Matches INITIAL_STRING_TABLE_CAPACITY in src/compiler/types.rs. Generated
- * code still appends strings inline for the paths not yet moved here, so both
- * sides have to grow the shared table the same way. */
+/* The head of the free list, or -1. Freed rows are threaded through
+ * `pyib_string_lengths`, which costs nothing: a row with no buffer has no
+ * length to record. MEMORY.md Layer 1. */
+static int32_t pyib_string_free_head = -1;
+
+/* Matches INITIAL_STRING_TABLE_CAPACITY in src/compiler/types.rs. */
 #define PYIB_INITIAL_STRING_TABLE_CAPACITY 256
 
 /* The id-to-table-slot accessors live in the header now that print.c and
@@ -86,7 +90,45 @@ static void str_reserve(int32_t id) {
     pyib_string_lengths = realloc(pyib_string_lengths, (size_t)capacity * sizeof(int32_t));
     pyib_string_char_lengths =
         realloc(pyib_string_char_lengths, (size_t)capacity * sizeof(int32_t));
+    pyib_string_generations =
+        realloc(pyib_string_generations, (size_t)capacity * sizeof(int32_t));
     pyib_string_table_capacity = capacity;
+}
+
+/* The watermark half, deliberately out of line.
+ *
+ * `pyib_str_adopt` is inlined into generated code by the bitcode link, and it
+ * only stays inlined while it is small. Leaving the watermark path in
+ * `str_take_row` made it big enough to fall out of the inliner and cost 25% of
+ * a string-allocating loop -- the same trade pool.h records for
+ * `pyib_pool_alloc`, and the same fix: the branch that runs every time stays
+ * inline, the one that runs once per table growth does not. */
+__attribute__((noinline)) static int32_t str_fresh_row(void) {
+    int32_t id = pyib_next_string_id;
+    if (id > PYIB_ID_INDEX_MASK) {
+        pyib_trap_bad_id("string", id, PYIB_ID_INDEX_MASK);
+    }
+    str_reserve(id);
+    pyib_string_generations[id] = 1;
+    pyib_next_string_id = id + 1;
+    pyib_gc_allocated++;
+    return id;
+}
+
+/* A row to build a string in, and the generation it will wear.
+ *
+ * A recycled row when the free list has one, and the watermark otherwise. The
+ * generation is already sitting in the row: `pyib_str_release` bumped it on the
+ * way out, and a row that has never been used starts at 1 -- never 0, which is
+ * what compile-time constants wear and what makes a missed unpack anywhere else
+ * fail on the first string a program builds. */
+static int32_t str_take_row(void) {
+    int32_t id = pyib_string_free_head;
+    if (id >= 0) {
+        pyib_string_free_head = pyib_string_lengths[id];
+        return id;
+    }
+    return str_fresh_row();
 }
 
 void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_t count) {
@@ -97,12 +139,18 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
     pyib_string_ptrs = malloc((size_t)count * sizeof(char *));
     pyib_string_lengths = malloc((size_t)count * sizeof(int32_t));
     pyib_string_char_lengths = malloc((size_t)count * sizeof(int32_t));
+    pyib_string_generations = malloc((size_t)count * sizeof(int32_t));
     for (int32_t i = 0; i < count; i++) {
         /* Constants point at static globals in the generated module, so the
          * table borrows them; only runtime strings are owned. */
         pyib_string_ptrs[i] = (char *)data[i];
         pyib_string_lengths[i] = lengths[i];
         pyib_string_char_lengths[i] = -1;
+        /* Generation 0, and permanently: a constant's id is baked into the
+         * generated module as a bare index, so this is the one range of the
+         * table whose ids carry nothing above the index. `pyib_str_release`
+         * refuses them, so the row never comes back round to be bumped. */
+        pyib_string_generations[i] = 0;
     }
     pyib_string_table_capacity = count;
     pyib_next_string_id = count;
@@ -124,15 +172,13 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
  * loop, so `lower`, `upper` and `replace` below all build in place and adopt.
  */
 double pyib_str_adopt(char *buffer, int32_t length) {
-    int32_t id = pyib_next_string_id;
-    str_reserve(id);
+    int32_t id = str_take_row();
     buffer[length] = '\0';
     pyib_string_ptrs[id] = buffer;
     pyib_string_lengths[id] = length;
     /* Counted on demand; see pyib_str_char_count. */
     pyib_string_char_lengths[id] = -1;
-    pyib_next_string_id = id + 1;
-    return (double)(uint32_t)id;
+    return (double)(uint32_t)pyib_id_pack(id, pyib_string_generations[id]);
 }
 
 double pyib_str_new(const char *data, int32_t length) {
@@ -150,16 +196,26 @@ double pyib_str_new(const char *data, int32_t length) {
  * belongs here, with the table that knows which ids it owns -- `regions.c`
  * decides *when* a value dies and each table decides what that costs.
  */
-void pyib_str_release(int32_t id) {
+void pyib_str_release(int32_t packed) {
+    int32_t id = pyib_id_of(packed);
     if (id < pyib_string_constant_count || id >= pyib_next_string_id) {
+        return;
+    }
+    /* Already free. A double release would otherwise put the row on the list
+     * twice, and the second hand-out would alias the first. */
+    if (pyib_string_ptrs[id] == NULL) {
         return;
     }
     str_free(pyib_string_ptrs[id]);
     pyib_string_ptrs[id] = NULL;
-    pyib_string_lengths[id] = 0;
     /* -1 is "not counted yet", which is what an empty row should say rather
      * than "zero characters". */
     pyib_string_char_lengths[id] = -1;
+    /* Bump before the row is reachable again: the next occupant wears the new
+     * generation, so an id issued against this one no longer matches. */
+    pyib_string_generations[id] = pyib_id_next_generation(pyib_string_generations[id]);
+    pyib_string_lengths[id] = pyib_string_free_head;
+    pyib_string_free_head = id;
 }
 
 /* `len(s)` and `s[i]`, which Python defines over *characters* where everything
@@ -177,7 +233,7 @@ void pyib_str_release(int32_t id) {
  * keeps `for c in s` linear.
  */
 int32_t pyib_str_char_count(double id) {
-    int32_t index = pyib_id_index(id, "string", pyib_next_string_id);
+    int32_t index = pyib_str_index(id);
     int32_t cached = pyib_string_char_lengths[index];
     if (cached >= 0) {
         return cached;
@@ -205,7 +261,7 @@ int32_t pyib_str_char_count(double id) {
  * a non-ASCII string long enough for that to matter is not a shape this
  * compiler is aimed at. */
 double pyib_str_char_at(double subject, int32_t index) {
-    int32_t id = pyib_id_index(subject, "string", pyib_next_string_id);
+    int32_t id = pyib_str_index(subject);
     const char *bytes = pyib_string_ptrs[id];
     int32_t length = pyib_string_lengths[id];
 
@@ -971,7 +1027,7 @@ double pyib_str_format(const char *prefix, int32_t prefix_len, double arg, const
      * in one step would put the terminator at the character offset and truncate
      * a non-ASCII template. */
     double id = pyib_str_adopt(buffer, total);
-    pyib_string_lengths[pyib_id_index(id, "string", pyib_next_string_id)] = arg_len + extra_chars;
+    pyib_string_lengths[pyib_str_index(id)] = arg_len + extra_chars;
     return id;
 }
 
@@ -996,7 +1052,7 @@ double pyib_str_split(double subject, double separator) {
     int32_t length = str_len(subject);
     int32_t sep_len = str_len(separator);
 
-    double list = (double)(uint32_t)pyib_list_new();
+    double list = pyib_list_new();
 
     int32_t start = 0;
     if (sep_len > 0) {

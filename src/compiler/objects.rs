@@ -214,7 +214,7 @@ fn emit_slot_base<'ctx>(
     slots_id: IntValue<'ctx>,
     name: &str,
 ) -> Result<PointerValue<'ctx>, String> {
-    let slot = emit_id_table_slot(state, table, state.ptr_type.into(), slots_id, name)?;
+    let slot = emit_row_table_slot(state, table, state.ptr_type.into(), slots_id, name)?;
     Ok(state
         .builder
         .build_load(state.ptr_type, slot, name)

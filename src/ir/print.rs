@@ -307,8 +307,13 @@ pub fn print_func(func: &Func) -> String {
 /// `grows` is called out separately because it is the only one a user's memory
 /// use can see: an allocation inside a loop that the loop does not reclaim is
 /// growth proportional to the iteration count.
-fn escape_summary(name: &str, func: &super::types::Func, tags: &TagInfo) -> String {
-    let sites = super::escape::analyse(func, tags);
+fn escape_summary(
+    name: &str,
+    func: &super::types::Func,
+    tags: &TagInfo,
+    receivers: &super::escape::Receivers,
+) -> String {
+    let sites = super::escape::analyse(func, tags, receivers);
     if sites.is_empty() {
         return String::new();
     }
@@ -361,7 +366,7 @@ pub fn report(program: &super::program::Program) -> String {
                     );
                 }
                 out.push_str(&print_func_tagged(func, tags));
-                out.push_str(&escape_summary(name, func, tags));
+                out.push_str(&escape_summary(name, func, tags, program.receivers()));
                 // Where a resume lands, which is the one thing about a
                 // post-`degen` body that is not visible in the blocks: the
                 // suspensions name their resume block, but the *index* the

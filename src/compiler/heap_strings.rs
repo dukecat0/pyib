@@ -132,6 +132,94 @@ pub(crate) fn emit_string_char_count<'ctx>(
         .into_int_value())
 }
 
+/// Hand the collector everything it cannot find for itself.
+///
+/// MEMORY.md Layer 2. Three things are registered, and they are exactly the
+/// three the *generated module* owns rather than the runtime: the module
+/// globals, which are the root set a module body's loop is collected against;
+/// the object table, whose `attrs` column is the only way from an instance to
+/// its attribute storage; and the exception tables, which hold a message string
+/// and an args tuple per instance.
+///
+/// The globals go across as two arrays of *pointers* rather than as values,
+/// because the collector reads them at every collection and they are rebound
+/// between collections -- what it needs is where they live, not what they hold
+/// at the moment `main` starts.
+pub(crate) fn emit_gc_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
+    // A stable order, since a HashMap's is not: two compiles of the same
+    // program should produce the same module.
+    let mut globals: Vec<(&String, &(PointerValue<'ctx>, PointerValue<'ctx>))> =
+        state.module_globals.iter().collect();
+    globals.sort_by(|left, right| left.0.cmp(right.0));
+    let count = globals.len();
+
+    let value_ptrs: Vec<PointerValue<'ctx>> = globals.iter().map(|(_, (value, _))| *value).collect();
+    let tag_ptrs: Vec<PointerValue<'ctx>> = globals.iter().map(|(_, (_, tag))| *tag).collect();
+
+    let values_global = state.module.add_global(
+        state.ptr_type.array_type(count as u32),
+        None,
+        "pyib_gc_global_value_slots",
+    );
+    values_global.set_initializer(&state.ptr_type.const_array(&value_ptrs));
+    values_global.set_constant(true);
+    values_global.set_linkage(Linkage::Internal);
+
+    let tags_global = state.module.add_global(
+        state.ptr_type.array_type(count as u32),
+        None,
+        "pyib_gc_global_tag_slots",
+    );
+    tags_global.set_initializer(&state.ptr_type.const_array(&tag_ptrs));
+    tags_global.set_constant(true);
+    tags_global.set_linkage(Linkage::Internal);
+
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_gc_init"),
+            &[
+                values_global.as_pointer_value().into(),
+                tags_global.as_pointer_value().into(),
+                state.i32_type.const_int(count as u64, false).into(),
+            ],
+            "gc_init",
+        )
+        .map_err(builder_error)?;
+
+    if state.uses_objects() {
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_gc_register_objects"),
+                &[
+                    state.object_attrs_ptr.into(),
+                    state.next_object_id_ptr.into(),
+                ],
+                "gc_objects",
+            )
+            .map_err(builder_error)?;
+    }
+    if state.uses_exceptions {
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_gc_register_exceptions"),
+                &[
+                    state.exc_messages_ptr.into(),
+                    state.exc_args_ptr.into(),
+                    state.exc_causes_ptr.into(),
+                    state.next_exc_id_ptr.into(),
+                    state.exc_value_ptr.into(),
+                    state.exc_current_value_ptr.into(),
+                ],
+                "gc_exceptions",
+            )
+            .map_err(builder_error)?;
+    }
+    Ok(())
+}
+
 /// Load the byte-buffer pointer for string `id`.
 pub(crate) fn emit_string_ptr<'ctx>(
     state: &CompilerState<'ctx>,
@@ -142,10 +230,15 @@ pub(crate) fn emit_string_ptr<'ctx>(
         .build_load(state.ptr_type, state.string_ptrs_ptr, "string_ptrs_base")
         .map_err(builder_error)?
         .into_pointer_value();
+    // The generation off, because the string table recycles its rows -- see
+    // `id_row`. An id read back out of the exception table's `messages` column
+    // arrives here already an `i32` and packed, which is why this belongs at
+    // the accessor rather than where a payload becomes an integer.
+    let row = id_row(state, id, "string_ptr")?;
     let slot = unsafe {
         state
             .builder
-            .build_in_bounds_gep(state.ptr_type, base, &[id], "string_ptr_slot")
+            .build_in_bounds_gep(state.ptr_type, base, &[row], "string_ptr_slot")
             .map_err(builder_error)?
     };
     Ok(state
@@ -165,10 +258,11 @@ pub(crate) fn emit_string_len<'ctx>(
         .build_load(state.ptr_type, state.string_lengths_ptr, "string_lengths_base")
         .map_err(builder_error)?
         .into_pointer_value();
+    let row = id_row(state, id, "string_len")?;
     let slot = unsafe {
         state
             .builder
-            .build_in_bounds_gep(state.i32_type, base, &[id], "string_len_slot")
+            .build_in_bounds_gep(state.i32_type, base, &[row], "string_len_slot")
             .map_err(builder_error)?
     };
     Ok(state

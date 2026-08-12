@@ -141,7 +141,27 @@ runtime_api! {
     // nothing -- see MEMORY.md.
     fn pyib_region_enter() -> I32;
     fn pyib_region_track(id: F64, tag: I32) -> Void;
+    fn pyib_region_track_slots(slots_id: I32) -> Void;
     fn pyib_region_exit(mark: I32) -> Void;
+
+    // The collector -- MEMORY.md Layer 2, in runtime/collect.c. Everything the
+    // runtime cannot see for itself is registered from `main`: the module
+    // globals, and the object and exception tables, which the generated module
+    // defines. `root_push` spills a loop header's live values immediately
+    // before `safepoint` decides whether to collect, and only a module body's
+    // loop gets one -- see the note at the top of collect.c for why.
+    fn pyib_gc_init(global_values: Ptr, global_tags: Ptr, count: I32) -> Void;
+    fn pyib_gc_register_objects(attrs: Ptr, next_id: Ptr) -> Void;
+    fn pyib_gc_register_exceptions(
+        messages: Ptr,
+        args: Ptr,
+        causes: Ptr,
+        next_id: Ptr,
+        in_flight: Ptr,
+        current: Ptr,
+    ) -> Void;
+    fn pyib_gc_root_push(value: F64, tag: I32) -> Void;
+    fn pyib_gc_safepoint() -> Void;
 
     // Printing and equality. Both recurse into container elements at runtime,
     // because an element's tag is not known while emitting.
@@ -150,8 +170,16 @@ runtime_api! {
 
     // Container lifecycle. The tables themselves live in the runtime now, so
     // these are the only way a program gets an id.
-    fn pyib_list_new() -> I32;
-    fn pyib_dict_new() -> I32;
+    //
+    // The five that mint one return `F64` rather than `I32`, and that is not
+    // cosmetic: an id carries a generation above its index (MEMORY.md Layer 1,
+    // and the layout in pyib_rt.h), and the table is the only thing that knows
+    // which. Handing back a bare index and letting the emitter widen it would
+    // put the packing in the one place that must not get it wrong.
+    // `pyib_slots_new` is the exception and stays `I32`, because its result
+    // goes straight into the object table's `attrs` column, which is one.
+    fn pyib_list_new() -> F64;
+    fn pyib_dict_new() -> F64;
     fn pyib_list_reserve(id: F64, index: I32) -> Void;
     fn pyib_dict_reserve(id: F64, index: I32) -> Void;
     fn pyib_list_append(id: F64, value: F64, tag: I32) -> Void;
@@ -167,10 +195,10 @@ runtime_api! {
     fn pyib_list_reverse(id: F64) -> Void;
     fn pyib_list_sum(id: F64, out_tag: Ptr) -> F64;
     fn pyib_list_min_max(id: F64, want_max: Bool, out_tag: Ptr) -> F64;
-    fn pyib_list_copy(id: F64, reverse: Bool) -> I32;
+    fn pyib_list_copy(id: F64, reverse: Bool) -> F64;
     fn pyib_list_extend(list: F64, source: F64) -> Void;
-    fn pyib_dict_keys_or_values(id: F64, want_keys: Bool) -> I32;
-    fn pyib_dict_items(id: F64) -> I32;
+    fn pyib_dict_keys_or_values(id: F64, want_keys: Bool) -> F64;
+    fn pyib_dict_items(id: F64) -> F64;
     fn pyib_list_insert_at(id: F64, index: I32, value: F64, tag: I32) -> Void;
     fn pyib_list_delete_at(id: F64, index: I32) -> Void;
     fn pyib_list_free_all() -> Void;
@@ -264,7 +292,9 @@ mod tests {
 
     fn text(id: f64) -> String {
         unsafe {
-            let index = id as usize;
+            // By row, not by id: a runtime string carries a generation above
+            // the index, and only a compile-time constant is at generation 0.
+            let index = row(id);
             let ptr = *pyib_string_ptrs_addr().add(index);
             let len = *pyib_string_lengths_addr().add(index) as usize;
             String::from_utf8_lossy(std::slice::from_raw_parts(ptr as *const u8, len)).into_owned()
@@ -406,9 +436,16 @@ mod tests {
     }
 
     /// The text of every element of a list of strings.
+    /// The row an id names, with its generation masked off. Must agree with
+    /// `PYIB_ID_INDEX_MASK` in runtime/pyib_rt.h; `id_layout_matches_the_runtime_header`
+    /// below is what holds the three spellings of it together.
+    fn row(id: f64) -> usize {
+        (id as u32 as usize) & ((1 << 24) - 1)
+    }
+
     fn pieces(list: f64) -> Vec<String> {
         unsafe {
-            let index = list as usize;
+            let index = row(list);
             let length = *pyib_list_lengths.add(index) as usize;
             let values = *pyib_list_value_ptrs.add(index);
             (0..length).map(|i| text(*values.add(i))).collect()
@@ -438,6 +475,9 @@ mod tests {
         static pyib_dict_values: *mut *mut f64;
         static pyib_dict_value_tags: *mut *mut i32;
         static pyib_dict_lengths: *mut i32;
+        // Not in `RUNTIME_API` -- generated code reaches it through
+        // `pyib_region_exit` -- so it is named here for the reuse test.
+        fn pyib_list_release(packed: i32);
     }
 
     /// Build real lists, one per row, and return their ids as payloads.
@@ -449,23 +489,27 @@ mod tests {
     /// This goes through `pyib_list_new` and `pyib_list_reserve` rather than
     /// pointing the tables at fabricated storage, so the allocation and growth
     /// paths are exercised too. Nothing is freed, matching a compiled program.
-    fn install_lists(rows: &[&[(f64, i32)]]) -> Vec<f64> {
+    fn install_lists(contents: &[&[(f64, i32)]]) -> Vec<f64> {
         let mut ids = Vec::new();
-        for row in rows {
+        for content in contents {
             let id = unsafe { pyib_list_new() };
+            // The columns are indexed by the row, not by the id: an id carries
+            // a generation above it (MEMORY.md Layer 1). Generated code goes
+            // through `pyib_list_index`, which does the same masking.
+            let at = row(id);
             unsafe {
                 // Room to write at the last index; also covers the empty row,
                 // where this reserves one slot that stays unused.
-                pyib_list_reserve(id as f64, row.len() as i32);
-                let values = *pyib_list_value_ptrs.add(id as usize);
-                let tags = *pyib_list_tag_ptrs.add(id as usize);
-                for (index, (value, tag)) in row.iter().enumerate() {
+                pyib_list_reserve(id, content.len() as i32);
+                let values = *pyib_list_value_ptrs.add(at);
+                let tags = *pyib_list_tag_ptrs.add(at);
+                for (index, (value, tag)) in content.iter().enumerate() {
                     *values.add(index) = *value;
                     *tags.add(index) = *tag;
                 }
-                *pyib_list_lengths.add(id as usize) = row.len() as i32;
+                *pyib_list_lengths.add(at) = content.len() as i32;
             }
-            ids.push(id as f64);
+            ids.push(id);
         }
         ids
     }
@@ -482,9 +526,9 @@ mod tests {
         for row in rows {
             let id = unsafe { pyib_dict_new() };
             for ((key, key_tag), (value, value_tag)) in row.iter() {
-                unsafe { pyib_dict_store(id as f64, *key, *key_tag, *value, *value_tag) };
+                unsafe { pyib_dict_store(id, *key, *key_tag, *value, *value_tag) };
             }
-            ids.push(id as f64);
+            ids.push(id);
         }
         ids
     }
@@ -644,17 +688,25 @@ mod tests {
         // because the string tests build lists for `join` and whichever thread
         // lost the race saw a gap -- the weakened assertion was a symptom of
         // the race the lock now removes, so it goes back to the stronger one.
+        // Compared as *rows*, since the id also carries a generation. Nothing
+        // is released in this test, so every row here is a fresh one and the
+        // free list stays empty -- which is what makes them contiguous.
         let first = unsafe { pyib_list_new() };
-        let mut previous = first;
+        let mut previous = row(first);
         for _ in 0..400 {
             let id = unsafe { pyib_list_new() };
-            assert_eq!(id, previous + 1, "ids are handed out one at a time");
-            previous = id;
+            assert_eq!(row(id), previous + 1, "rows are handed out one at a time");
+            assert_eq!(
+                id as u32 >> 24,
+                1,
+                "a row never used before is at generation 1, never 0"
+            );
+            previous = row(id);
         }
         // The first list is still readable after all that reallocation.
         unsafe {
-            assert_eq!(*pyib_list_lengths.add(first as usize), 0);
-            assert!(!(*pyib_list_value_ptrs.add(first as usize)).is_null());
+            assert_eq!(*pyib_list_lengths.add(row(first)), 0);
+            assert!(!(*pyib_list_value_ptrs.add(row(first))).is_null());
         }
 
         // A list grows past double in one step. The initial capacity is 8, so
@@ -663,34 +715,65 @@ mod tests {
         // and a plain doubling would silently under-allocate.
         let big = unsafe { pyib_list_new() };
         unsafe {
-            pyib_list_reserve(big as f64, 100);
-            let values = *pyib_list_value_ptrs.add(big as usize);
-            let tags = *pyib_list_tag_ptrs.add(big as usize);
+            pyib_list_reserve(big, 100);
+            let values = *pyib_list_value_ptrs.add(row(big));
+            let tags = *pyib_list_tag_ptrs.add(row(big));
             for index in 0..=100usize {
                 *values.add(index) = index as f64;
                 *tags.add(index) = TAG_FLOAT;
             }
-            *pyib_list_lengths.add(big as usize) = 101;
+            *pyib_list_lengths.add(row(big)) = 101;
             assert_eq!(*values.add(100), 100.0);
         }
         // A structural compare walks all 101 elements, so a short buffer would
         // show up here rather than as a quiet out-of-bounds read.
-        assert!(equal((big as f64, TAG_LIST), (big as f64, TAG_LIST)));
+        assert!(equal((big, TAG_LIST), (big, TAG_LIST)));
 
         // Dicts only ever grow one entry at a time, so plain doubling is enough
         // -- but it has to actually happen at the boundary.
         let dict = unsafe { pyib_dict_new() };
+        let at = row(dict);
         unsafe {
             for index in 0..40 {
-                pyib_dict_reserve(dict as f64, index);
-                *(*pyib_dict_key_values.add(dict as usize)).add(index as usize) = index as f64;
-                *(*pyib_dict_key_tags.add(dict as usize)).add(index as usize) = TAG_FLOAT;
-                *(*pyib_dict_values.add(dict as usize)).add(index as usize) = index as f64 * 2.0;
-                *(*pyib_dict_value_tags.add(dict as usize)).add(index as usize) = TAG_FLOAT;
-                *pyib_dict_lengths.add(dict as usize) = index + 1;
+                pyib_dict_reserve(dict, index);
+                *(*pyib_dict_key_values.add(at)).add(index as usize) = index as f64;
+                *(*pyib_dict_key_tags.add(at)).add(index as usize) = TAG_FLOAT;
+                *(*pyib_dict_values.add(at)).add(index as usize) = index as f64 * 2.0;
+                *(*pyib_dict_value_tags.add(at)).add(index as usize) = TAG_FLOAT;
+                *pyib_dict_lengths.add(at) = index + 1;
             }
-            assert_eq!(*(*pyib_dict_values.add(dict as usize)).add(39), 78.0);
+            assert_eq!(*(*pyib_dict_values.add(at)).add(39), 78.0);
         }
+    }
+
+    /// A released row comes back with a new generation, and the id it was
+    /// handed out under no longer names it.
+    ///
+    /// MEMORY.md Layer 1, and the whole reason the generation exists: without
+    /// it a stale id would still be in range and would read whatever moved in.
+    #[test]
+    fn released_rows_come_back_with_a_new_generation() {
+        let _tables = tables();
+        let first = unsafe { pyib_list_new() };
+        unsafe { pyib_list_release(first as i32) };
+        let second = unsafe { pyib_list_new() };
+        assert_eq!(row(first), row(second), "the row is handed out again");
+        assert_ne!(first, second, "but not under the same id");
+        assert_eq!(
+            second as u32 >> 24,
+            (first as u32 >> 24) + 1,
+            "the generation moved on by one"
+        );
+
+        // A double release must not put the row on the free list twice: two
+        // holders of one row is the failure this guards.
+        unsafe {
+            pyib_list_release(second as i32);
+            pyib_list_release(second as i32);
+        }
+        let third = unsafe { pyib_list_new() };
+        let fourth = unsafe { pyib_list_new() };
+        assert_ne!(row(third), row(fourth), "one release, one row back");
     }
 
     /// The emitter looks functions up by name, so a duplicate row would make

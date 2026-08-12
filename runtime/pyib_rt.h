@@ -36,9 +36,11 @@
  *
  * Compile-time constants occupy ids `0..count` and point at static globals in
  * the generated module, so they are not owned by the table. Runtime strings are
- * malloc'd copies appended above that watermark. Strings are immutable, so
- * buffers are never mutated in place, and nothing is freed -- see DESIGN.md on
- * regions for where that is headed.
+ * copies appended above that watermark. Strings are immutable, so buffers are
+ * never mutated in place; a runtime string's buffer *and* its row are given
+ * back when the region that made it ends, and the row is handed out again with
+ * a new generation. A constant's is not -- `pyib_str_release` refuses ids below
+ * the watermark, which is what keeps a `.rodata` address out of the pool.
  *
  * These are defined here and referenced from generated code as externals, so
  * the runtime and the compiled program share one table.
@@ -85,14 +87,86 @@ PYIB_COLD _Noreturn void pyib_trap_math(const char *what);
  * an exception leaks its region instead of unbalancing everyone else's. */
 int32_t pyib_region_enter(void);
 void pyib_region_track(double id, int32_t tag);
+/* An instance, tracked by the id of its attribute storage rather than by its
+ * own. The slots table is the runtime's; the object table is the module's, so
+ * this is the form of an instance `regions.c` can free without naming a column
+ * only a program with a class in it emits. */
+void pyib_region_track_slots(int32_t slots_id);
 void pyib_region_exit(int32_t mark);
 
 /* What a region exit costs each table. Defined beside the table they empty, so
  * the column layout stays that file's business and `regions.c` only decides
- * *when*. Not in `RUNTIME_API`: generated code never calls one directly. */
-void pyib_list_release(int32_t id);
-void pyib_dict_release(int32_t id);
-void pyib_str_release(int32_t id);
+ * *when*. Not in `RUNTIME_API`: generated code never calls one directly.
+ *
+ * Each takes a *packed* id, and each does two things with it: free the row's
+ * buffers, and hand the row back -- generation bumped, index pushed onto the
+ * table's free list. Stage 3 did only the first. */
+void pyib_list_release(int32_t packed);
+void pyib_dict_release(int32_t packed);
+void pyib_str_release(int32_t packed);
+
+/* ------------------------------------------------------------------- ids */
+
+/* An id is an index and a generation, packed into 31 bits.
+ *
+ *   30       24 23                              0
+ *  +-----------+---------------------------------+
+ *  | generation|            index                |
+ *  +-----------+---------------------------------+
+ *
+ * MEMORY.md Layer 1. The index names a row; the generation says which
+ * *occupant* of that row, and is bumped every time the row is freed. Without it
+ * `pyib_id_index`'s bounds check stops being evidence of anything the moment a
+ * row can be handed out twice: a stale id would be in range and would read
+ * whatever moved in. With it the check is strictly stronger than the one it
+ * replaces -- in range *and* the occupant this id was issued against.
+ *
+ * WHY 31 BITS AND NOT 46. MEMORY.md budgeted this out of the NaN box's payload,
+ * which was built and reverted (DESIGN.md, *Stage 4*). An id is still a double
+ * holding a whole number, and the reason that looked like a blocker was the
+ * ~49 places that convert one to a table index -- every one of which would have
+ * to mask. Keeping the packed id inside 31 bits is what makes the rest of the
+ * tree not care: it still fits an `int32_t`, so the exception table's `args` and
+ * `messages` columns and the object table's `attrs` column go on holding one
+ * unchanged, and `(int32_t)(uint32_t)` stays exact. Bit 31 is left clear so that
+ * signed and unsigned readings of a packed id agree, which matters because the
+ * emitter converts with both.
+ *
+ * WHAT IT COSTS. 16,777,216 rows per table rather than 2^31 -- but that now
+ * bounds *live* rows rather than every row ever handed out, which is a bound
+ * this design did not previously have at all. And 127 generations before a
+ * wrap, so a use-after-free is caught with probability 126/127; that is the
+ * honest cost, and it is the right trade against not reclaiming.
+ *
+ * The generation of a freshly created row is 1, never 0. That is deliberate and
+ * it is a debugging device: every runtime id therefore has a bit set above the
+ * index, so any place that forgot to unpack one indexes far out of bounds on the
+ * *first* allocation rather than on the first reuse of some particular row. A
+ * missed site is a failure on every program instead of a rare wrong answer.
+ * Compile-time string constants are the one exception -- their ids are baked
+ * into the generated module as plain indices, and their rows are never freed, so
+ * they sit at generation 0 forever. */
+#define PYIB_ID_INDEX_BITS 24
+#define PYIB_ID_INDEX_MASK ((int32_t)((INT32_C(1) << PYIB_ID_INDEX_BITS) - 1))
+#define PYIB_ID_GENERATION_MASK INT32_C(127)
+
+static inline int32_t pyib_id_of(int32_t packed) {
+    return packed & PYIB_ID_INDEX_MASK;
+}
+
+static inline int32_t pyib_id_generation(int32_t packed) {
+    return (packed >> PYIB_ID_INDEX_BITS) & PYIB_ID_GENERATION_MASK;
+}
+
+static inline int32_t pyib_id_pack(int32_t index, int32_t generation) {
+    return index | (generation << PYIB_ID_INDEX_BITS);
+}
+
+/* The next generation for a row being freed. Wraps to 1 rather than to 0, so
+ * that a live row never wears the generation a compile-time constant does. */
+static inline int32_t pyib_id_next_generation(int32_t generation) {
+    return generation >= PYIB_ID_GENERATION_MASK ? 1 : generation + 1;
+}
 
 /* An id payload as a table index -- strings here, and the list/dict/exception
  * tables further down, which are all indexed the same way. The emitter converts
@@ -107,7 +181,11 @@ void pyib_str_release(int32_t id);
  * biggest hazard in having the runtime be C, and the reason this is a checked
  * accessor rather than a bare cast. See DESIGN.md, *The runtime stays C*.
  * A program whose tables were never allocated has `live == 0`, so a tag that
- * cannot occur in it traps here rather than dereferencing a null table. */
+ * cannot occur in it traps here rather than dereferencing a null table.
+ *
+ * For a table whose rows are never freed -- exceptions, objects, generators --
+ * the watermark is the whole check and there is no generation column to consult.
+ * `pyib_id_index_gen` below is the one for tables that recycle. */
 static inline int32_t pyib_id_index(double id, const char *kind, int32_t live) {
     int32_t index = (int32_t)(uint32_t)id;
     /* One unsigned compare rather than `index < 0 || index >= live`: a payload
@@ -120,12 +198,40 @@ static inline int32_t pyib_id_index(double id, const char *kind, int32_t live) {
     return index;
 }
 
+/* The same, for a table that hands rows back out.
+ *
+ * Two compares where there was one, both on values already in registers: the
+ * index against the watermark, then the generation the id was issued with
+ * against the one the row wears now. The second is what the first stops being
+ * able to say once ids repeat. `||` short-circuits, so the column is only read
+ * after the index is known to be in range. */
+static inline int32_t pyib_id_index_gen(double id, const char *kind, int32_t live,
+                                        const int32_t *generations) {
+    int32_t packed = (int32_t)(uint32_t)id;
+    int32_t index = pyib_id_of(packed);
+    if ((uint32_t)index >= (uint32_t)live
+        || generations[index] != pyib_id_generation(packed)) {
+        pyib_trap_bad_id(kind, index, live);
+    }
+    return index;
+}
+
+/* The generation column of each recycling table, beside its watermark. */
+extern int32_t *pyib_string_generations;
+extern int32_t *pyib_list_generations;
+extern int32_t *pyib_dict_generations;
+extern int32_t *pyib_slot_generations;
+
+static inline int32_t pyib_str_index(double id) {
+    return pyib_id_index_gen(id, "string", pyib_next_string_id, pyib_string_generations);
+}
+
 static inline const char *pyib_str_buffer(double id) {
-    return pyib_string_ptrs[pyib_id_index(id, "string", pyib_next_string_id)];
+    return pyib_string_ptrs[pyib_str_index(id)];
 }
 
 static inline int32_t pyib_str_length(double id) {
-    return pyib_string_lengths[pyib_id_index(id, "string", pyib_next_string_id)];
+    return pyib_string_lengths[pyib_str_index(id)];
 }
 
 /* Install the compile-time constants. `data` and `lengths` are static arrays in
@@ -312,17 +418,27 @@ extern int32_t *pyib_exc_codes;
 extern int32_t *pyib_exc_messages;
 extern int32_t *pyib_exc_args;
 
-/* The id watermark for each table: one past the highest id handed out, so an id
- * is live exactly when it is below. These are what `pyib_id_index` checks
- * against. Ids are never reused, so these only grow. */
+/* The id watermark for each table: one past the highest *row* handed out, so a
+ * row exists exactly when its index is below. These are what `pyib_id_index`
+ * checks against.
+ *
+ * The list and dict tables recycle their rows, so their watermark tracks peak
+ * live rows; the exception table does not, so its is a count of every instance
+ * ever raised. Neither ever comes down -- a free list hands rows back below the
+ * watermark rather than lowering it. */
 extern int32_t pyib_next_list_id;
 extern int32_t pyib_next_dict_id;
 extern int32_t pyib_next_exc_id;
 
-/* Allocate a fresh empty container and return its id. Grows the outer table
- * when the id is past its end. */
-int32_t pyib_list_new(void);
-int32_t pyib_dict_new(void);
+/* Allocate a fresh empty container and return its id: a recycled row when one
+ * is free, otherwise a new one past the watermark.
+ *
+ * A `double` rather than an `int32_t`, which is what these returned while an id
+ * was a bare index. The generation has to be packed in by whoever knows it, and
+ * that is the table -- handing back an index and letting the emitter build the
+ * id would put the packing in the one place that must not get it wrong. */
+double pyib_list_new(void);
+double pyib_dict_new(void);
 
 /* Make room to write at `index`, growing the element buffers if needed. `id` is
  * the container's payload, so it goes through the checked accessor. */
@@ -332,6 +448,42 @@ void pyib_dict_reserve(double id, int32_t index);
 /* Append one tagged value, growing the buffers if needed. */
 void pyib_list_append(double id, double value, int32_t tag);
 
+/* Layer 2, in collect.c: a mark-sweep over the four tables that recycle rows,
+ * run only at a *safepoint* -- the header of a loop in a module body, where no
+ * user function frame is on the stack and the live set is therefore
+ * enumerable. See the note at the top of collect.c for why it cannot run
+ * anywhere else, which is not what MEMORY.md originally assumed.
+ *
+ * The compiler registers what it owns and the runtime cannot see for itself:
+ * the module globals, and the object and exception tables, both of which the
+ * generated module defines. `pyib_gc_root_push` spills the loop header's live
+ * values just before `pyib_gc_safepoint` decides whether to collect. */
+void pyib_gc_init(const double *const *global_values, const int32_t *const *global_tags,
+                  int32_t count);
+void pyib_gc_register_objects(const void *attrs, const void *next_id);
+void pyib_gc_register_exceptions(const void *messages, const void *args, const void *causes,
+                                 const void *next_id, const void *in_flight,
+                                 const void *current);
+void pyib_gc_root_push(double value, int32_t tag);
+void pyib_gc_roots_reset(void);
+void pyib_gc_safepoint(void);
+
+/* Rows handed out since the last collection: the trigger. Bumped by each
+ * table's fresh-row path, which is why it is shared rather than private to
+ * collect.c. */
+extern int32_t pyib_gc_allocated;
+/* Set when the collector cannot guarantee it has seen every root -- so far,
+ * only when the root stack could not grow. Refusing to collect leaks, which is
+ * the safe direction; the alternative is freeing something live. */
+extern int32_t pyib_gc_disabled;
+
+/* The region log, for the collector to read as a root set. A region holds rows
+ * on behalf of a frame that has not exited, and at a module-body safepoint
+ * there is no such frame -- but that is a fact about where safepoints go, not
+ * about regions, so the collector reads the log rather than assuming it. */
+int32_t pyib_region_tracked_count(void);
+void pyib_region_tracked_at(int32_t index, int32_t *out_id, int32_t *out_kind);
+
 /* An instance's attribute storage: `count` slots, every one PYIB_TAG_UNSET.
  *
  * The columns are indexed by the returned id and by the slot `assign_attribute_slots`
@@ -339,9 +491,16 @@ void pyib_list_append(double id, double value, int32_t tag);
  * names are static, so nothing ever looks one up by name at run time. */
 extern double **pyib_slot_values;
 extern int32_t **pyib_slot_tags;
+/* How many slots each row has -- and, when negative, that the row is free and
+ * this is its link in the free list. The collector reads it for both. */
+extern int32_t *pyib_slot_counts;
 extern int32_t pyib_next_slots_id;
+/* A packed id like any other, but returned as an `int32_t` because that is
+ * where it goes: the object table's `attrs` column, which is `int32_t*`. That
+ * column holds the packed id whole, which is what keeping an id inside 31 bits
+ * buys -- the alternative was widening a column the generated module defines. */
 int32_t pyib_slots_new(int32_t count);
-void pyib_slots_release(int32_t id);
+void pyib_slots_release(int32_t packed);
 void pyib_slots_free_all(void);
 
 /* Scans, both by `pyib_deep_equal`, which is what makes them agree with `==`.
@@ -384,10 +543,10 @@ double pyib_list_min_max(double id, bool want_max, int32_t *out_tag);
 /* Build a fresh list: a copy (optionally reversed), or a dict's key, value or
  * item column. The caller tags the result, which is what lets one copy serve
  * both `list(xs)` and `tuple(xs)`. */
-int32_t pyib_list_copy(double id, bool reverse);
+double pyib_list_copy(double id, bool reverse);
 void pyib_list_extend(double list, double source);
-int32_t pyib_dict_keys_or_values(double id, bool want_keys);
-int32_t pyib_dict_items(double id);
+double pyib_dict_keys_or_values(double id, bool want_keys);
+double pyib_dict_items(double id);
 
 /* Shift to open or close a gap at `index`, backing `insert` / `remove` / `pop`.
  * The index is the caller's, already checked -- see the note at the definition. */
@@ -399,13 +558,19 @@ void pyib_list_delete_at(double id, int32_t index);
 void pyib_list_free_all(void);
 void pyib_dict_free_all(void);
 
-/* Named for the tables above, so a trap message says which one. */
+/* Named for the tables above, so a trap message says which one. The first two
+ * recycle their rows, so they check the generation as well as the watermark;
+ * the exception table does not, so it has nothing to check it against. */
 static inline int32_t pyib_list_index(double id) {
-    return pyib_id_index(id, "list", pyib_next_list_id);
+    return pyib_id_index_gen(id, "list", pyib_next_list_id, pyib_list_generations);
 }
 
 static inline int32_t pyib_dict_index(double id) {
-    return pyib_id_index(id, "dict", pyib_next_dict_id);
+    return pyib_id_index_gen(id, "dict", pyib_next_dict_id, pyib_dict_generations);
+}
+
+static inline int32_t pyib_slots_index(double id) {
+    return pyib_id_index_gen(id, "slots", pyib_next_slots_id, pyib_slot_generations);
 }
 
 static inline int32_t pyib_exc_index(double id) {

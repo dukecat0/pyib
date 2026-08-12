@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """How much memory a compiled program keeps per allocation it drops.
 
-Nothing is reclaimed yet (see MEMORY.md), so a loop that allocates and drops one
-value per iteration grows linearly with the iteration count. That number is the
-subject here: this measures the *slope* -- bytes of peak RSS per iteration --
-rather than a peak, because the slope is what "grows forever" means and it is
-what regions are meant to take to zero.
+A loop that allocates and drops one value per iteration should not grow with the
+iteration count, and on the emitter path it still does -- nothing there is
+reclaimed. That number is the subject here: this measures the *slope* -- bytes
+of peak RSS per iteration -- rather than a peak, because the slope is what
+"grows forever" means and it is what MEMORY.md's layers take to zero.
+
+The two paths are held to different ceilings on purpose. `SHAPES` and
+`SHAPES_WHOLE_PROGRAM` below have to accommodate the emitter; the IR path, where
+regions and id reuse run, is held to `CEILINGS_WITH_REGIONS`, which is where a
+lost win would actually show.
 
 Measuring a slope rather than a peak also makes the number stable enough to
 assert on. The base RSS of a compiled binary depends on the libc, the loader and
@@ -105,10 +110,48 @@ STRING_SCOPED = (
     "    total = total + label(i)\n"
     "print(total)\n"
 )
+# An instance per iteration, built and dropped inside a helper.
+#
+# An instance is two things: a row in the object table -- its class and the id
+# of its storage -- and that storage, `count` values and `count` tags in the
+# runtime's slots table. Only the second is reclaimable, for the same reason a
+# list's table row is not: ids are monotonic until stage 4 reuses them.
+#
+# `total()` is what makes this shape worth measuring rather than a repeat of
+# `list_in_call`. Calling a method on an instance is the ordinary thing to do
+# with one, and whether the region may still free it depends on a whole-program
+# question -- does any method of that name keep `self` -- that no other shape
+# here asks. A conservative answer to it reads as this shape not moving.
+#
+# One attribute is a string on purpose. An instance of two numbers is pure data
+# with a paired allocation and free around it, and LLVM deletes the whole
+# construction the way it deletes `list_in_call`'s list -- which is a real win
+# and a useless measurement, since what is left measures nothing. A buffer built
+# by rendering a number into it cannot be folded away, so what this reports is
+# the residue rather than the absence of the program.
+OBJECT_SCOPED = (
+    "class Point:\n"
+    "    def __init__(self, x, y):\n"
+    "        self.name = f\"p{x}\"\n"
+    "        self.y = y\n"
+    "\n"
+    "    def total(self):\n"
+    "        return len(self.name) + self.y\n"
+    "\n"
+    "def make(i):\n"
+    "    p = Point(i, i + 1)\n"
+    "    return p.total()\n"
+    "\n"
+    "total = 0\n"
+    "for i in range({count}):\n"
+    "    total = total + make(i)\n"
+    "print(total)\n"
+)
 SHAPES_WHOLE_PROGRAM: dict[str, tuple[str, float]] = {
     "list_in_fn": (FUNCTION_SCOPED, 190.0),
     "list_in_call": (CALL_SCOPED, 190.0),
     "string_in_call": (STRING_SCOPED, 200.0),
+    "object_in_call": (OBJECT_SCOPED, 200.0),
     "dict_in_call": (
         "def tally(i):\n"
         "    d = {\"a\": i, \"b\": i + 1}\n"
@@ -122,48 +165,60 @@ SHAPES_WHOLE_PROGRAM: dict[str, tuple[str, float]] = {
     ),
 }
 
-# Ceilings that apply only with the IR path on, where regions run.
+# Ceilings that apply only with the IR path on, where regions and id reuse run.
 #
-# Both shapes measure 152 B/iter without regions and 0.0 with them -- the frame
-# region frees `list_in_call`'s list when the helper returns, and the loop region
-# frees `list_in_fn`'s at the top of the next iteration. Asserting it separately
-# is what stops the win being lost silently: the shared ceiling above has to
-# accommodate the emitter, which still leaks the lot.
+# Asserting these separately is what stops the win being lost silently: the
+# shared ceilings above have to accommodate the emitter, which still leaks the
+# lot, so a regression on the IR path would sit well inside them.
+#
+# Two mechanisms are being held to account here and they reclaim different
+# things. A *region* frees an allocation's buffers when the frame or the loop
+# iteration that made it ends -- the frame region frees `list_in_call`'s list
+# when the helper returns, the loop region frees `list_in_fn`'s at the top of
+# the next iteration. *Reuse* hands the table row itself back, which is what the
+# region could not do while ids had to stay monotonic.
 CEILINGS_WITH_REGIONS: dict[str, float] = {
-    "list_in_call": 40.0,
-    "list_in_fn": 40.0,
-    # 129.9 without regions. Not zero with them because the string table's three
-    # columns still grow -- 16 bytes per id, since this cut frees buffers and
-    # does not reuse ids. The lists reach 0.0 instead because pairing the malloc
-    # with a free lets LLVM delete the allocation outright, which it cannot do
-    # for a buffer built by rendering a number into it.
+    # THESE NUMBERS MOVED WHEN THE HARNESS WAS FIXED, NOT WHEN THE COMPILER WAS.
+    # `peak_rss_bytes` used to read a floor of 10-13MB -- this interpreter's own
+    # RSS, inherited by every child it forked -- so any program that stayed
+    # under it reported three identical peaks and a slope of 0.0. Several of
+    # these shapes were passing on a number nobody had measured. The ceilings
+    # below are what they cost once the floor was removed, plus headroom.
     #
-    # This ceiling was 20.0, set against a measured 6.6, and 6.6 was the
-    # staircase talking. Measured at 50k..1.6M the marginal cost per iteration
-    # runs 51, 64, 15, 22, 24: the early points sit on table doublings and the
-    # slope only settles past ~800k. The settled figure is ~24, and the three
-    # points this harness uses land wherever the doublings put them.
+    # The three module-level shapes are the ones the collector reaches: `xs =
+    # [...]` in a module body stores into a *global*, which no region rolls
+    # back, and a safepoint at the top of that loop is the only place a
+    # collection can run. See runtime/collect.c.
+    "string": 10.0,
+    # 12.2, against 124 with nothing reclaimed. Not zero, and the residue is the
+    # trigger rather than a leak: collection happens once allocation since the
+    # last one passes a threshold, so a bounded amount of garbage is always in
+    # flight. Collecting at every safepoint (`PYIB_GC_STRESS=1`) takes it to
+    # about 1.
+    "list": 25.0,
+    # 33.0, against 353. Highest of the three for the same reason and more of
+    # it: a dict is nine table columns and six buffers, so a fixed amount of
+    # garbage in flight is a larger number of bytes.
+    "dict": 60.0,
+    # The function-scoped shapes, which regions and reuse handle between them
+    # and the collector never sees -- a loop inside a function gets no
+    # safepoint. All three measure under 1 B/iter against 124, 124 and 72.
     #
-    # That 24 is a floor, not a leak, and the shape of the evidence says so:
-    #
-    #   no string allocated      0.0 B/iter   -- regions reclaim everything
-    #   one `str(i)`            26.3
-    #   one f-string            24.2
-    #   two f-strings           47.4          -- linear in string *sites*
-    #
-    # Nothing is retained per *byte*; something is retained per *id*, and ids are
-    # a monotonic watermark by design (`pyib_next_string_id`), because
-    # `pyib_id_index`'s bounds check is only sound while they never repeat. No
-    # amount of buffer reclamation reaches it. Stage 4 -- id reuse with the
-    # generation counter that makes a stale id detectable -- is what does, and
-    # this number is the measurement it should be judged against.
-    #
-    # 40.0 leaves the same headroom over 24 that `dict_in_call` leaves over 212.
-    "string_in_call": 40.0,
-    # 596 without regions, 212 with: the six per-dict buffers are freed and the
-    # nine table columns are not, since ids are not reused. The largest residue
-    # of any shape, and the clearest argument for stage 4.
-    "dict_in_call": 250.0,
+    # A region frees the buffers when the frame or the iteration ends; reuse
+    # hands the row back so the table stops growing. Neither alone was enough:
+    # regions left 24 B/iter of string table and 180 of dict table behind, and
+    # those were the rows.
+    "list_in_call": 10.0,
+    "list_in_fn": 10.0,
+    "string_in_call": 10.0,
+    "dict_in_call": 10.0,
+    # 12.2, against 141. What is left is the instance's row in the *object*
+    # table -- class and attrs, two i32 columns the generated module owns. It is
+    # the one table with no free list and no generation, so it is the one place
+    # an id still means "every one ever handed out". Everything else about an
+    # instance comes back: its attribute storage is a slots row, and the string
+    # in it is collected.
+    "object_in_call": 25.0,
 }
 
 # Below this the slope is noise rather than a leak, and the shape of the line
@@ -182,14 +237,43 @@ def program(body: str, count: int) -> str:
     return f"total = 0\nfor i in range({count}):\n{body}print(total)\n"
 
 
+# `/usr/bin/time`, if it is there. See `peak_rss_bytes` for why it is worth
+# preferring over measuring the child directly.
+GNU_TIME = "/usr/bin/time"
+
+
 def peak_rss_bytes(args: list[str], cwd: Path) -> int:
     """Peak RSS of one child process.
 
-    `os.wait4` reports rusage for *that* child, where
-    `getrusage(RUSAGE_CHILDREN)` reports a high-water mark across every child
-    reaped so far -- which would make each measurement the maximum of itself and
-    every larger run before it.
+    Measured through `/usr/bin/time` rather than by reaping the child here, and
+    the reason is a floor that made this quietly useless for small programs.
+
+    `ru_maxrss` is a maximum over the child's whole life, and a child forked
+    from this script starts as a copy of it -- so the reading can never go below
+    *this interpreter's* RSS, which is 10-13MB. A compiled pyib binary starts
+    around 2MB and a reclaiming loop stays there, so three measurements of a
+    program that behaves perfectly all come back as the same floor, the slope
+    computes as 0.0, and the harness reports success for a number it never saw.
+    That is the worst possible failure for a ratchet: it passes.
+
+    `/usr/bin/time` is a ~1MB process doing the same `wait4`, which puts the
+    floor below anything worth measuring. Where it is missing the old path is
+    used and the floor is reported, so a 0.0 that means "too small to see" is
+    not mistaken for one that means "nothing leaked".
     """
+    if os.path.exists(GNU_TIME):
+        # `%M` is peak RSS in kilobytes, on its own line at the end of stderr.
+        result = subprocess.run(
+            [GNU_TIME, "-f", "%M", "--", *args],
+            cwd=str(cwd),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"{args[0]} exited with status {result.returncode}")
+        return int(result.stderr.strip().splitlines()[-1]) * 1024
+
     proc = subprocess.Popen(
         args, cwd=str(cwd), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
     )
@@ -199,6 +283,11 @@ def peak_rss_bytes(args: list[str], cwd: Path) -> int:
         raise RuntimeError(f"{args[0]} exited with status {status}")
     # ru_maxrss is kilobytes on Linux and bytes on macOS.
     return usage.ru_maxrss if sys.platform == "darwin" else usage.ru_maxrss * 1024
+
+
+def measurement_floor(cwd: Path) -> int:
+    """The smallest peak this harness can distinguish from nothing."""
+    return peak_rss_bytes(["/bin/true"], cwd)
 
 
 def slope(points: list[tuple[int, int]]) -> float:
@@ -235,6 +324,11 @@ def main() -> int:
 
     failures: list[str] = []
     rows: list[str] = []
+
+    # What this run can actually see. A shape whose largest peak sits under the
+    # floor has not been measured at all, and reporting its slope as 0.0 would
+    # be the ratchet passing on a number nobody took.
+    floor = measurement_floor(project_root)
 
     def source_for(shape: str, count: int) -> str:
         if shape in SHAPES:
@@ -275,10 +369,21 @@ def main() -> int:
         per_iteration = slope(points)
         bend = linearity(points)
         peaks = ", ".join(f"{rss / 1024:.0f}K@{n // 1000}k" for n, rss in points)
+        under_floor = max(rss for _, rss in points) <= floor
         rows.append(
             f"  {name:<8} {per_iteration:7.1f} B/iter"
             f"   (ceiling {ceiling:5.1f}, bend {bend:.0%})   {peaks}"
+            + ("   [under the floor]" if under_floor else "")
         )
+
+        if under_floor:
+            failures.append(
+                f"  {name}: every peak is at or below the {floor / 1024:.0f}K"
+                " measurement floor,\n"
+                "    so this shape was not measured -- the slope above means nothing.\n"
+                f"    peaks: {peaks}"
+            )
+            continue
 
         if per_iteration > ceiling:
             failures.append(

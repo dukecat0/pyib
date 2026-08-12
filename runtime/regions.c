@@ -9,11 +9,10 @@
  * answer and C cannot, and a runtime that tried to second-guess it would need
  * the root map DESIGN.md explains pyib does not have.
  *
- * Ids are *not* reused here. Freeing an id's buffers recovers the bulk of what
- * it cost -- a three-element list is 96 bytes of value and tag arrays against a
- * 20-byte table row -- while leaving `pyib_next_*_id` monotonic, which is what
- * `pyib_id_index`'s bounds check depends on for its soundness. Reuse is stage
- * 4, and it wants the generation counter that makes a stale id detectable.
+ * Each release also hands the *row* back, which is stage 4: the id goes on its
+ * table's free list with the generation bumped, so the next allocation of that
+ * kind reuses it. What this file logs is therefore a packed id -- index and
+ * generation -- and each table unpacks its own.
  */
 
 #include "pyib_rt.h"
@@ -22,11 +21,26 @@
 
 /* One entry per tracked allocation, in allocation order. A region is a *range*
  * of this log rather than a structure of its own, so entering one costs a read
- * and leaving one costs a walk of what it added. */
+ * and leaving one costs a walk of what it added.
+ *
+ * `kind` is usually the value's tag, but it does not have to be: it names what
+ * to release, and one thing worth releasing is not a tagged value at all. See
+ * `PYIB_RELEASE_SLOTS`. */
 typedef struct {
     int32_t id;
-    int32_t tag;
+    int32_t kind;
 } PyibTracked;
+
+/* An instance's attribute storage, tracked by the id of the storage rather than
+ * by the id of the instance.
+ *
+ * Negative, so it cannot collide with a tag however many are added. The
+ * alternative was to let this file read `pyib_object_attrs` -- the module-global
+ * column mapping an instance to its slots -- which would have made the runtime
+ * depend on a table only a program that defines a class emits. Tracking the
+ * slots id directly keeps that dependency out: the slots table is the runtime's
+ * own, and it is where all of an instance's storage lives. */
+#define PYIB_RELEASE_SLOTS (-1)
 
 static PyibTracked *pyib_region_log = NULL;
 static int32_t pyib_region_log_len = 0;
@@ -36,7 +50,24 @@ int32_t pyib_region_enter(void) {
     return pyib_region_log_len;
 }
 
-void pyib_region_track(double id, int32_t tag) {
+/* The log, for the collector to trace as a root set. Every entry is a row some
+ * frame still owns and has not yet let go of, so a sweep must not take it. */
+int32_t pyib_region_tracked_count(void) {
+    return pyib_region_log_len;
+}
+
+void pyib_region_tracked_at(int32_t index, int32_t *out_id, int32_t *out_kind) {
+    if (index < 0 || index >= pyib_region_log_len) {
+        *out_id = 0;
+        *out_kind = 0;
+        return;
+    }
+    *out_id = pyib_region_log[index].id;
+    *out_kind = pyib_region_log[index].kind;
+}
+
+/* Append one entry, or drop it if the log cannot grow. */
+static void pyib_region_log_push(int32_t id, int32_t kind) {
     if (pyib_region_log_len == pyib_region_log_capacity) {
         int32_t capacity = pyib_region_log_capacity ? pyib_region_log_capacity * 2 : 64;
         PyibTracked *grown =
@@ -50,20 +81,36 @@ void pyib_region_track(double id, int32_t tag) {
         pyib_region_log = grown;
         pyib_region_log_capacity = capacity;
     }
-    pyib_region_log[pyib_region_log_len].id = (int32_t)(uint32_t)id;
-    pyib_region_log[pyib_region_log_len].tag = tag;
+    pyib_region_log[pyib_region_log_len].id = id;
+    pyib_region_log[pyib_region_log_len].kind = kind;
     pyib_region_log_len++;
 }
 
-/* Free one tracked value's buffers, leaving its table row empty.
+void pyib_region_track(double id, int32_t tag) {
+    pyib_region_log_push((int32_t)(uint32_t)id, tag);
+}
+
+/* An instance, by the id of its attribute storage.
  *
- * The row is zeroed rather than left dangling: an id whose buffers are gone
- * reads as an empty container instead of through a freed pointer, so a mistake
- * in the escape analysis surfaces as a wrong *answer* -- which the differential
- * suite catches on 89 programs -- rather than as a heap corruption that
- * survives the test run and appears somewhere else entirely. */
-static void pyib_release(int32_t id, int32_t tag) {
-    switch (tag) {
+ * Takes an `int32_t` where the one above takes a `double`, because that is what
+ * the caller has: the slots id is read out of an i32 column, not carried as a
+ * value payload. Converting it to a double at the call site and back here would
+ * be a round trip through the FPU for nothing. */
+void pyib_region_track_slots(int32_t slots_id) {
+    pyib_region_log_push(slots_id, PYIB_RELEASE_SLOTS);
+}
+
+/* Free one tracked value's buffers and hand its row back.
+ *
+ * The row is emptied rather than left dangling, and its generation is bumped on
+ * the way out. Before generations that made a mistake in the escape analysis
+ * surface as an empty container -- a wrong *answer*, which the differential
+ * suite catches on 89 programs, rather than a heap corruption that appears
+ * somewhere else entirely. It is stronger now: the id a mistaken frame still
+ * holds names a generation the row no longer wears, so the read traps at
+ * `pyib_id_index_gen` and names the table it happened in. */
+static void pyib_release(int32_t id, int32_t kind) {
+    switch (kind) {
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
         pyib_list_release(id);
@@ -74,11 +121,15 @@ static void pyib_release(int32_t id, int32_t tag) {
     case PYIB_TAG_STRING:
         pyib_str_release(id);
         break;
-    /* Objects are not here: their class and attribute columns are defined by
-     * the *generated module* rather than by the runtime, so there is nothing in
-     * this file to call. Reaching them needs the same extern-plus-definition
-     * plumbing the exception columns use. An object's attributes live in a dict
-     * whose id would be released by the arm above, if the site were tracked. */
+    /* An instance arrives as its attribute storage rather than as itself, so
+     * there is no PYIB_TAG_OBJECT arm and this file still names no table it
+     * does not own. What is *not* freed is the instance's row in the object
+     * table -- its class and its attrs id, two i32 columns the generated module
+     * owns -- for the same reason a list's row is not: ids are monotonic and
+     * reuse is stage 4. The storage is the bulk of what an instance costs. */
+    case PYIB_RELEASE_SLOTS:
+        pyib_slots_release(id);
+        break;
     default:
         break;
     }
@@ -89,7 +140,7 @@ void pyib_region_exit(int32_t mark) {
         return;
     }
     for (int32_t index = pyib_region_log_len - 1; index >= mark; index--) {
-        pyib_release(pyib_region_log[index].id, pyib_region_log[index].tag);
+        pyib_release(pyib_region_log[index].id, pyib_region_log[index].kind);
     }
     pyib_region_log_len = mark;
 }

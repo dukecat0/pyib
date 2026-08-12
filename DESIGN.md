@@ -422,14 +422,15 @@ agnostic, which is why it is scheduled after the IR lands.
 
 ## Memory: regions, not a collector
 
-*The full design is `MEMORY.md`: the three layers, the root invariant that
-avoids a shadow stack, the generation bits that make id reuse safe, and the
-staging. What follows is the problem it answers and the measurements it has to
-beat.*
+*The full design is `MEMORY.md`: the three layers, the safepoint restriction
+that avoids a shadow stack, the generation bits that make id reuse safe, and the
+staging — including which parts of the plan did not survive contact. What
+follows is the problem it answers and the measurements it had to beat.*
 
-Today `free` is called only to release the old buffer after a table grow and for
-scratch C strings. Every list, dict, object, generator frame, and runtime string
-leaks, so memory tracks *total* allocations.
+It began with `free` called only to release the old buffer after a table grow
+and for scratch C strings. Every list, dict, object, generator frame and runtime
+string leaked, so memory tracked *total* allocations. All three layers are built
+now, on the IR path; the measurements below are what they had to beat.
 
 **Measured**, peak RSS in KB, over a loop that allocates and immediately drops
 one value per iteration:
@@ -456,31 +457,43 @@ tables that only grow, and a `Vec<Vec<f64>>` in that shape never drops either,
 because the table outlives every value in it. And it predates the runtime moving
 to C — the emitted version allocated identically.
 
-**The bounds check in `pyib_id_index` depends on this and must be revisited
-here.** It is sound only because ids are never reused: the watermark rises
-monotonically, so an id below it always names the object it named when it was
-handed out. `RegionExit` rolls the id counters *back*, so after a rollback a
-stale id is once again below the watermark — pointing at a different object. The
-check would still pass and read the wrong thing, which is precisely the class of
-bug it exists to catch. Whatever reclaims ids needs to carry a generation
-alongside them, or the check needs to become something else.
+**The bounds check in `pyib_id_index` depended on this, and reuse is what made
+it not enough.** It was sound only because ids were never reused: the watermark
+rose monotonically, so an id below it always named the object it named when it
+was handed out. Handing a row back makes a stale id valid again — in range, and
+pointing at a different object — which is precisely the class of bug the check
+exists to catch. So an id now carries a generation beside its index (24 bits and
+7, inside an `int32_t`), the row carries the generation it is on, and the
+accessor checks both. Strictly stronger than what it replaces: the old check
+could never catch a stale id at all. MEMORY.md's Layer 1 has the layout and what
+the seven bits cost.
 
-A tracing GC is the wrong fix, and not only on cost grounds: locals are allocas
-and the operand stack is an alloca, so after mem2reg the live references sit in
-machine registers with no map. Tracing would need a shadow stack or
-`gc.statepoint` — spilling every live value at every safepoint, which destroys
-the tight scalar codegen that is the whole point.
+A tracing GC over the whole program is still the wrong fix, and not only on cost
+grounds: locals are allocas and the operand stack is an alloca, so after mem2reg
+the live references sit in machine registers with no map. Tracing everywhere
+would need a shadow stack or `gc.statepoint` — spilling every live value at
+every safepoint, which destroys the tight scalar codegen that is the whole
+point.
 
-The design instead is **regions with promotion, and no per-store cost**:
+The design is instead **regions, and no per-store cost**:
 
-- `RegionEnter` / `RegionExit` bracket every loop body and function frame.
-- An escape analysis over SSA marks a value as escaping if it is returned,
-  stored into something that escapes, or passed to a runtime function whose
-  `retains` flag is set — a column `pyib-api` still needs; `Sig` carries only
-  `name`, `params` and `ret` today.
-- At `RegionExit`, non-escaping allocations are reclaimed by rolling back a bump
-  pointer and the id counters. Escaping values are promoted into the enclosing
-  region. The outermost region is the program.
+- The frame and each loop body are bracketed by calls into `runtime/regions.c`.
+  There are no `RegionEnter`/`RegionExit` *instructions*: the IR is
+  representation-agnostic, and which allocations a region owns is a codegen
+  question.
+- An escape analysis over SSA (`src/ir/escape.rs`) marks a value as escaping if
+  it is returned, stored into something that escapes, captured by a generator,
+  or passed to a call. It also asks one whole-program question — whether a
+  method keeps the receiver it was called on — because without that every
+  instance escapes the moment anything is called on it.
+- At the exit, allocations the analysis proved frame-local are released:
+  buffers freed, row handed back to its table's free list. There is no bump
+  pointer and no promotion. What escapes is simply *not tracked*, which is the
+  conservative direction and the reason a collector cannot run just anywhere —
+  see MEMORY.md's stage 5.
+- Where a region cannot reach — a module body, where every binding is a global
+  — a mark-sweep runs at the header of each loop, which is the one place no
+  user frame is on the stack and the live set is therefore enumerable.
 
 No refcounts, so no per-store overhead and no cycle problem — `a.append(a)` and
 `node.parent = self` are both just live data. The bound users get is
@@ -488,17 +501,37 @@ No refcounts, so no per-store overhead and no cycle problem — `a.append(a)` an
 > peak memory = peak live data + garbage produced in the current region chain
 
 instead of "grows forever." The residual case — allocation that genuinely
-escapes a long-running loop — is real live data and *should* grow. Since the
-analysis knows exactly where that happens, emit it as a compile-time note:
+escapes a long-running loop — is real live data and *should* grow. The analysis
+knows exactly where that happens, so it is a compile-time note:
 
 ```
-note: allocation at main.py:14 escapes the enclosing loop
-      memory will grow with iteration count
+note: list allocated in __main__:<module> (offset 26) escapes the enclosing loop
+      memory will grow with the iteration count
 ```
 
-That is a feature, not a caveat. A compiler that tells you where your program
-grows is a genuinely nice thing to have, and it falls out of a pass the design
-needs anyway.
+The unit and bytecode offset rather than a source line, because pyib has no
+source spans. That is a feature, not a caveat. A compiler that tells you where
+your program grows is a genuinely nice thing to have, and it fell out of a pass
+the design needed anyway.
+
+**Where it stands**, for a loop that allocates and drops one value per
+iteration, in bytes of peak RSS per iteration:
+
+| shape | emitter | IR |
+|---|---|---|
+| a list per iteration, at module level | 124.1 | 11.9 |
+| a dict per iteration, at module level | 351.9 | 33.1 |
+| a list per call, inside a function | 123.9 | ~0 |
+| an f-string per call, inside a function | 78.4 | ~0 |
+| a dict per call, inside a function | 476.3 | ~0 |
+| an instance per call, inside a function | 137.9 | 12.1 |
+
+The emitter column is what "nothing is reclaimed" looks like and is why this
+work is the last thing holding reclamation to one backend. The module-level
+residues are the collector's trigger, not a leak: collection is amortised
+against allocation, so a bounded amount of garbage is always in flight.
+Instances keep 8 bytes each, which is their row in the one table that still has
+no free list.
 
 ## Stdlib as data, all the way
 
@@ -3019,8 +3052,27 @@ probe the 2^53 boundary itself. Nothing else in the suite goes near it. Those
 cases move with the limit; a bigint behind a runtime call is what would move it
 back out, and it stays out of scope here.
 
-**Stage 5 — regions.** Escape analysis, `RegionEnter`/`RegionExit`, the
-escapes-the-loop diagnostic.
+**Stage 5 — regions.** *Done, and then some: MEMORY.md's three layers are all
+built on the IR path.* Escape analysis (`src/ir/escape.rs`), regions around
+frames and loop bodies, the escapes-the-loop diagnostic, id reuse with a
+generation, and a mark-sweep collector at module-body loop headers.
+
+It landed in a different shape from the sketch above, in two ways worth naming
+here rather than only in MEMORY.md. There are **no `RegionEnter`/`RegionExit`
+instructions**: the IR is representation-agnostic and a region is a property of
+codegen, so `ir_codegen.rs` brackets the frame and each loop with calls to
+`runtime/regions.c` and the IR never mentions them. And there is **no bump
+pointer to roll back** — reclamation is per-value, because the tables the values
+live in are columnar and shared, so "roll the region back" is a walk of what it
+tracked rather than a pointer store.
+
+The collector is the part that most changed on contact. MEMORY.md's plan rested
+on regions *promoting* escaping values into the enclosing region's buffer, which
+would have made every live id enumerable; the regions that were built do not
+promote, they simply do not track what escapes. So a collection can only run
+where the live set is enumerable by other means, which is a module body's loop
+header — no user frame is on the stack there. That restriction is the whole
+correctness argument and it is checked, not assumed: see `safepoint_blocks`.
 
 **Stage 6 — swap the frontend.** Add the AST lowerer alongside the bytecode one;
 delete the bytecode path when it passes the full suite.

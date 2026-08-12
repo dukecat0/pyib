@@ -1068,6 +1068,41 @@ pub(crate) fn float_to_i32<'ctx>(
         .map_err(builder_error)
 }
 
+/// The bits of an id that name its table *row*, with the generation dropped.
+///
+/// MEMORY.md Layer 1: a runtime id is 24 bits of index under 7 of generation
+/// (the layout is in `runtime/pyib_rt.h`), so the id a value carries is not an
+/// index and using it as one reads far off the end of the table.
+///
+/// This is emitted at the *table accessors* rather than at the ~44 places that
+/// convert a payload to an `i32`, and that is the whole reason the change was
+/// tractable: an id reaches a row through `emit_list_value_ptr`,
+/// `emit_dict_i32_slot`, `emit_string_ptr`, `emit_slot_base` and their
+/// siblings, whichever route it took to become an `i32` -- out of a payload, or
+/// read back out of the exception table's `messages` column, which stores the
+/// packed id whole. Masking at the accessor covers both; masking at the
+/// conversion would have covered only the first, and the second is exactly the
+/// case that would have been missed.
+///
+/// The three tables that do *not* recycle -- exceptions, objects, generators --
+/// mint their ids in generated code and carry no generation, so their
+/// accessors deliberately do not call this. An `and` there would be harmless
+/// today and wrong the moment one of those tables passed 2^24 rows.
+pub(crate) fn id_row<'ctx>(
+    state: &CompilerState<'ctx>,
+    id: IntValue<'ctx>,
+    name: &str,
+) -> Result<IntValue<'ctx>, String> {
+    state
+        .builder
+        .build_and(
+            id,
+            state.i32_type.const_int(ID_INDEX_MASK, false),
+            &format!("{name}_row"),
+        )
+        .map_err(builder_error)
+}
+
 pub(crate) fn known_or_const_tag(value: StackValueInfo<'_>, expected: u64) -> bool {
     value
         .known_tag

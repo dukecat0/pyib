@@ -2806,7 +2806,14 @@ fn builds_a_list(then: Vec<crate::python_bridge::PyInstruction>) -> Func {
 }
 
 fn sites(func: &Func) -> Vec<super::escape::Site> {
-    super::escape::analyse(func, &super::tags::TagInfo::default())
+    // `Unknown` rather than a summarised set: these funcs are hand-built and
+    // have no program around them, so the conservative answer about a method's
+    // receiver is the only honest one to hand in. None of them calls a method.
+    super::escape::analyse(
+        func,
+        &super::tags::TagInfo::default(),
+        &super::escape::Receivers::Unknown,
+    )
 }
 
 #[test]

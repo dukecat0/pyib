@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::tags::{Tag, TagInfo};
-use super::types::{BlockId, Func, Inst, LocalId, Terminator, ValueId};
+use super::types::{BlockId, Const, Func, Inst, LocalId, Terminator, ValueId};
 
 /// Why a value outlives its region.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -97,10 +97,83 @@ impl Site {
     }
 }
 
+/// Which methods can keep the receiver they were called on.
+///
+/// `n.register()` where `register` does `all.append(self)` puts the instance in
+/// a global, and nothing at the call site says so. Answering that needs the
+/// callee, which is why this is a whole-program fact handed in rather than
+/// something one function's analysis can work out -- and why it is the first
+/// interprocedural thing the analysis knows.
+///
+/// It only started to matter when instances became reclaimable. A list is never
+/// the receiver of a method that could store it -- `xs.pop()` runs in the
+/// runtime, which has nowhere to put a receiver -- so before instances were
+/// tracked the question had no consequence.
+#[derive(Clone, Debug)]
+pub enum Receivers {
+    /// Any method might keep its receiver. The honest answer before the
+    /// program's methods have been looked at, and what the summary pass below
+    /// uses on itself -- which is what keeps that pass one walk rather than a
+    /// fixpoint over the call graph.
+    Unknown,
+    /// These provably cannot. Anything not named here still might, which is
+    /// what makes a method the program did not lower -- and so could not be
+    /// summarised -- safe by default.
+    KnownSafe(BTreeSet<String>),
+}
+
+impl Default for Receivers {
+    fn default() -> Self {
+        Receivers::Unknown
+    }
+}
+
+impl Receivers {
+    fn can_retain(&self, method: &str) -> bool {
+        match self {
+            Receivers::Unknown => true,
+            Receivers::KnownSafe(safe) => !safe.contains(method),
+        }
+    }
+}
+
+/// Whether this function lets the receiver it was called on outlive the call.
+///
+/// Asked of a method, whose receiver is its first parameter. The body is walked
+/// with that parameter's caller-owned seeding suppressed -- the seeding exists
+/// to make a *store into* `self` escape, which is a different question and
+/// would answer this one "yes" for every method there is.
+///
+/// Deliberately one pass and not a fixpoint: a method that calls another method
+/// on `self` is answered by `Receivers::Unknown`, so it comes out retaining.
+/// That is the safe direction, and the shape is rare enough that the precision
+/// is not worth a call graph.
+pub fn retains_receiver(func: &Func, tags: &TagInfo) -> bool {
+    if func.param_count == 0 {
+        return true;
+    }
+    // A generator method's frame outlives the call by construction, and
+    // everything it captured is in it -- the receiver included.
+    if func.is_generator {
+        return true;
+    }
+    let receiver = LocalId(0);
+    let escaping = escaping_values_seeded(func, tags, &Receivers::Unknown, Some(receiver));
+    // `self` reaches the rest of the body through loads, so this asks whether
+    // any value that came out of the slot escapes.
+    func.blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .any(|inst| match inst {
+            Inst::LoadLocal { dst, local } => *local == receiver && escaping.contains_key(dst),
+            _ => false,
+        })
+}
+
 /// Every allocation in one function, in definition order.
-pub fn analyse(func: &Func, tags: &TagInfo) -> Vec<Site> {
+pub fn analyse(func: &Func, tags: &TagInfo, receivers: &Receivers) -> Vec<Site> {
     let loops = loop_bodies(func);
-    let escaping = escaping_values(func);
+    let escaping = escaping_values_seeded(func, tags, receivers, None);
     let mut sites = Vec::new();
 
     for (index, block) in func.blocks.iter().enumerate() {
@@ -148,6 +221,16 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
     let heap = |value: ValueId| -> bool { on_the_heap(tags.tag(value)) };
     match inst {
         Inst::BuildSeq { tuple, .. } => Some(if *tuple { "tuple" } else { "list" }),
+        // A constant *tuple* is built rather than carried: `emit_const`
+        // allocates a row and appends the elements, so one `LOAD_CONST` inside
+        // a loop allocates once per iteration. Every other kind of constant is
+        // immediate or interned and allocates nothing.
+        //
+        // Worth stating because it was the largest thing regions still leaked
+        // once ids started being reused: `{"a": i, "b": i + 1}` compiles to a
+        // `BUILD_CONST_KEY_MAP` over a constant key tuple, so a dict literal in
+        // a loop was building and dropping a tuple nobody counted.
+        Inst::Const { value: Const::Tuple(_), .. } => Some("tuple"),
         Inst::BuildMap { .. } | Inst::BuildConstKeyMap { .. } => Some("dict"),
         Inst::BuildString { .. } | Inst::FormatValue { .. } => Some("string"),
         Inst::Construct { .. } => Some("instance"),
@@ -167,6 +250,37 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         // allocated.
         _ => None,
     }
+}
+
+/// Whether a method reached on a receiver of this tag could keep the receiver
+/// past the call.
+///
+/// Only a method the *program* wrote can: it has `self` in hand and a global to
+/// put it in. Every method the lattice can name a builtin receiver for --
+/// `xs.pop()`, `s.upper()`, `d.get()`, `p.name` -- runs in the runtime, which
+/// has nowhere to store a receiver even in principle.
+///
+/// So this is the lattice question "might this be an instance", and the default
+/// for anything the lattice could not pin down is yes. `Generator` counts: a
+/// generator's frame holds what it was handed, `Exception` because a handler can
+/// bind and store one, and `Top` because it is the absence of an answer.
+fn method_can_retain_receiver(tag: Tag) -> bool {
+    !matches!(
+        tag,
+        Tag::Str
+            | Tag::List
+            | Tag::Tuple
+            | Tag::Dict
+            | Tag::Path
+            | Tag::File
+            | Tag::Range
+            | Tag::Argparser
+            | Tag::Int
+            | Tag::Float
+            | Tag::Number
+            | Tag::Bool
+            | Tag::None
+    )
 }
 
 /// Whether a tag names something with a table entry behind it.
@@ -194,7 +308,15 @@ fn on_the_heap(tag: Tag) -> bool {
 /// only as reachable as the list holding it. Seeded with the places a value
 /// leaves the frame outright and then propagated backwards along "was stored
 /// into" edges until nothing new escapes.
-fn escaping_values(func: &Func) -> BTreeMap<ValueId, Reason> {
+/// `exempt` is the one parameter *not* seeded as caller-owned, which is how
+/// `retains_receiver` asks whether that parameter escapes rather than what
+/// escapes into it. `None` for the ordinary allocation-site question.
+fn escaping_values_seeded(
+    func: &Func,
+    tags: &TagInfo,
+    receivers: &Receivers,
+    exempt: Option<LocalId>,
+) -> BTreeMap<ValueId, Reason> {
     let mut escaping: BTreeMap<ValueId, Reason> = BTreeMap::new();
     // (stored value, the thing it was stored into)
     let mut stored_into: Vec<(ValueId, ValueId)> = Vec::new();
@@ -215,6 +337,7 @@ fn escaping_values(func: &Func) -> BTreeMap<ValueId, Reason> {
     let caller_owned: BTreeSet<LocalId> = (0..func.param_count as u32)
         .map(LocalId)
         .chain(func.vararg)
+        .filter(|local| Some(*local) != exempt)
         .collect();
 
     for block in &func.blocks {
@@ -317,9 +440,36 @@ fn escaping_values(func: &Func) -> BTreeMap<ValueId, Reason> {
                     }
                     escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                 }
-                Inst::CallMethod { dst, obj, name, args, .. } => {
+                Inst::CallMethod { dst, obj, name, args, generator, .. } => {
                     for arg in args {
                         escape(&mut escaping, *arg, Reason::PassedTo(name.clone()));
+                    }
+                    // The *receiver* can leave too, and two things have to agree
+                    // that it cannot before it stays. The lattice has to say
+                    // this is a builtin receiver -- `xs.pop()` and `s.upper()`
+                    // run in the runtime, which has nowhere to put a receiver
+                    // even in principle -- or, for anything that might be an
+                    // instance, `receivers` has to name the method as one that
+                    // provably does not keep it.
+                    //
+                    // It matters because instances are tracked now. Without it
+                    // `n = Node(); n.register()` frees an instance a global
+                    // still names, which is the shape stage 3 records
+                    // `across_a_loop` catching for lists -- a wrong answer, not
+                    // a crash.
+                    //
+                    // A call that *builds* a generator is not a call at all: the
+                    // receiver goes into a frame that outlives it.
+                    if *generator {
+                        escape(
+                            &mut escaping,
+                            *obj,
+                            Reason::CapturedByGenerator(name.clone()),
+                        );
+                    } else if method_can_retain_receiver(tags.tag(*obj))
+                        && receivers.can_retain(name)
+                    {
+                        escape(&mut escaping, *obj, Reason::PassedTo(name.clone()));
                     }
                     // A mutating method retains into the receiver -- `.append`
                     // and `.extend` arrive as their own instructions, but a user

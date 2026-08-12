@@ -1,0 +1,429 @@
+/* Layer 2: a mark-sweep collector for what a region cannot reclaim.
+ *
+ * MEMORY.md stages the layers as regions, then id reuse, then this. Regions
+ * reclaim what dies with a frame or a loop iteration; reuse hands the row back.
+ * What neither reaches is a value that outlives its frame and then dies anyway,
+ * and the commonest shape of that is module-level code, where *every* binding is
+ * a global:
+ *
+ *     for i in range(n):
+ *         xs = [i, i + 1]      # last iteration's list is garbage; no region
+ *                              # can roll back a store into a global
+ *
+ * THE ROOT PROBLEM, AND WHY THE SAFEPOINT IS WHERE IT IS.
+ *
+ * MEMORY.md claimed every id in the global region is reachable from a root the
+ * runtime can enumerate, on the grounds that promotion is the only way an id
+ * gets there and promotion writes it into a buffer. That is not true of the
+ * regions that were built. They do not promote: an allocation the analysis
+ * cannot prove frame-local is simply *not tracked*, so it appears in no buffer
+ * at all. The counterexample is three lines and it is ordinary code:
+ *
+ *     def build():  return [1, 2, 3]     # returned, so not tracked here
+ *     def work():
+ *         xs = build()                   # a call result, so not tracked here
+ *         for i in range(n): ...         # a collection in here would sweep xs
+ *
+ * `xs` is in no region log, no global and no generator frame. It lives in an
+ * alloca that mem2reg has since promoted to a register, which is exactly the
+ * root map DESIGN.md explains pyib does not have and does not want.
+ *
+ * So the collector does not run wherever it likes. It runs at a **safepoint**,
+ * and a safepoint is placed only at the header of a loop in a *module body* --
+ * the one place where no user function frame is on the stack, so there are no
+ * function-local ids to enumerate. What is live there is: the module's globals,
+ * which the compiler emits a table of; the loop header's own block parameters,
+ * which the emitted code pushes as roots because the iterator is one of them;
+ * the exception state; and the attribute storage of instances. That set is
+ * enumerable, and `can_place_safepoint` in the emitter refuses the safepoint
+ * rather than guessing whenever it cannot prove the set is complete.
+ *
+ * The cost of that restriction is honest and worth stating: a loop inside a
+ * *function* never collects. It does not need to nearly as often -- that is the
+ * shape regions already reclaim -- and 85% of pyib's own test corpus allocates
+ * at module level, which is what this is for.
+ */
+
+#include "pyib_rt.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+/* ------------------------------------------------------------------ roots */
+
+/* The module globals, as the compiler knows them: two parallel arrays of
+ * pointers, one per `(value, tag)` pair. Registered once from `main` before any
+ * module body runs, and pointing at storage in the generated module that
+ * outlives everything. */
+static double *const *pyib_gc_global_values = NULL;
+static int32_t *const *pyib_gc_global_tags = NULL;
+static int32_t pyib_gc_global_count = 0;
+
+/* The object table, which the *generated module* owns rather than the runtime.
+ * Registered as the address of the module's own globals, so a table that
+ * reallocs is still read correctly. Null when the program defines no class.
+ *
+ * Instances are not swept -- the object table has no free list and its ids are
+ * not reused -- but they have to be *traced*, because an instance's attribute
+ * storage is a row in the runtime's slots table and that one is swept. */
+static int32_t *const *pyib_gc_object_attrs = NULL;
+static const int32_t *pyib_gc_next_object_id = NULL;
+
+/* The same for the exception tables and the in-flight exception. An exception
+ * instance holds a message (a string id) and an args tuple (a list id), both of
+ * which are sweepable. */
+static const int32_t *const *pyib_gc_exc_messages = NULL;
+static const int32_t *const *pyib_gc_exc_args = NULL;
+static const int32_t *const *pyib_gc_exc_causes = NULL;
+static const int32_t *pyib_gc_next_exc_id = NULL;
+static const int32_t *pyib_gc_exc_value = NULL;
+static const int32_t *pyib_gc_exc_current_value = NULL;
+
+/* Values live in registers at the safepoint, pushed by the emitted code just
+ * before it asks whether to collect and dropped immediately after. A stack
+ * rather than a fixed slot because a loop header can carry several parameters.
+ *
+ * This is the whole of the "spill only what the analysis already computed"
+ * idea, and it is one push per live value once per iteration rather than a
+ * statepoint at every call. */
+typedef struct {
+    double value;
+    int32_t tag;
+} PyibRoot;
+
+static PyibRoot *pyib_gc_stack = NULL;
+static int32_t pyib_gc_stack_len = 0;
+static int32_t pyib_gc_stack_capacity = 0;
+
+void pyib_gc_init(const double *const *global_values, const int32_t *const *global_tags,
+                  int32_t count) {
+    pyib_gc_global_values = (double *const *)global_values;
+    pyib_gc_global_tags = (int32_t *const *)global_tags;
+    pyib_gc_global_count = count;
+}
+
+void pyib_gc_register_objects(const void *attrs, const void *next_id) {
+    pyib_gc_object_attrs = (int32_t *const *)attrs;
+    pyib_gc_next_object_id = (const int32_t *)next_id;
+}
+
+void pyib_gc_register_exceptions(const void *messages, const void *args, const void *causes,
+                                 const void *next_id, const void *in_flight,
+                                 const void *current) {
+    pyib_gc_exc_messages = (const int32_t *const *)messages;
+    pyib_gc_exc_args = (const int32_t *const *)args;
+    pyib_gc_exc_causes = (const int32_t *const *)causes;
+    pyib_gc_next_exc_id = (const int32_t *)next_id;
+    pyib_gc_exc_value = (const int32_t *)in_flight;
+    pyib_gc_exc_current_value = (const int32_t *)current;
+}
+
+void pyib_gc_root_push(double value, int32_t tag) {
+    if (pyib_gc_stack_len == pyib_gc_stack_capacity) {
+        int32_t capacity = pyib_gc_stack_capacity ? pyib_gc_stack_capacity * 2 : 32;
+        PyibRoot *grown = (PyibRoot *)realloc(pyib_gc_stack, (size_t)capacity * sizeof(PyibRoot));
+        if (grown == NULL) {
+            /* Dropping a root would let the sweep free something live, which is
+             * a wrong answer rather than a shortage. Refusing to collect is the
+             * safe failure. */
+            pyib_gc_disabled = 1;
+            return;
+        }
+        pyib_gc_stack = grown;
+        pyib_gc_stack_capacity = capacity;
+    }
+    pyib_gc_stack[pyib_gc_stack_len].value = value;
+    pyib_gc_stack[pyib_gc_stack_len].tag = tag;
+    pyib_gc_stack_len++;
+}
+
+void pyib_gc_roots_reset(void) {
+    pyib_gc_stack_len = 0;
+}
+
+/* ----------------------------------------------------------------- policy */
+
+int32_t pyib_gc_disabled = 0;
+
+/* Rows handed out since the last collection, and the number that triggers the
+ * next one. Proportional to what survived, which is the standard policy: work
+ * is amortised against allocation rather than against time, so a program that
+ * retains everything collects rarely instead of collecting constantly and
+ * freeing nothing. */
+int32_t pyib_gc_allocated = 0;
+static int32_t pyib_gc_threshold = 4096;
+
+/* Set from the environment once, and only for testing: collect at *every*
+ * safepoint. The suite runs under it so that programs which would never reach
+ * the threshold still exercise mark and sweep -- a collector that only runs on
+ * big inputs is a collector the tests never see. */
+static int32_t pyib_gc_stress = -1;
+
+static int32_t gc_stress(void) {
+    if (pyib_gc_stress < 0) {
+        pyib_gc_stress = getenv("PYIB_GC_STRESS") != NULL;
+    }
+    return pyib_gc_stress;
+}
+
+/* ------------------------------------------------------------------- mark */
+
+/* One bit per row, per sweepable table, allocated for the collection and freed
+ * with it. A bitmap over indices rather than a bit in the object, because the
+ * tables are dense arrays of small entries -- MEMORY.md's Layer 2. */
+typedef struct {
+    uint8_t *lists;
+    uint8_t *dicts;
+    uint8_t *strings;
+    uint8_t *slots;
+    /* Exceptions are never swept -- their table has no free list -- but they
+     * are traced, and `e.__cause__` can be another exception, so the trace
+     * needs somewhere to record that it has been here. Without it a cause cycle
+     * would not terminate. */
+    uint8_t *exceptions;
+} PyibMarks;
+
+static int32_t mark_bit(uint8_t *bits, int32_t index) {
+    uint8_t mask = (uint8_t)(1u << (index & 7));
+    if (bits[index >> 3] & mask) {
+        return 1;
+    }
+    bits[index >> 3] |= mask;
+    return 0;
+}
+
+static int32_t is_marked(const uint8_t *bits, int32_t index) {
+    return (bits[index >> 3] >> (index & 7)) & 1;
+}
+
+static void mark_value(PyibMarks *marks, double value, int32_t tag);
+
+static void mark_slots(PyibMarks *marks, int32_t packed) {
+    int32_t id = pyib_id_of(packed);
+    if (id < 0 || id >= pyib_next_slots_id || mark_bit(marks->slots, id)) {
+        return;
+    }
+    int32_t count = pyib_slot_counts[id];
+    if (count <= 0) {
+        return;
+    }
+    for (int32_t i = 0; i < count; i++) {
+        mark_value(marks, pyib_slot_values[id][i], pyib_slot_tags[id][i]);
+    }
+}
+
+/* An exception instance: its message, its args tuple, and whatever it was
+ * raised `from`. Not swept itself -- the exception table has no free list --
+ * but everything it points at is. */
+static void mark_exception(PyibMarks *marks, int32_t instance) {
+    if (pyib_gc_next_exc_id == NULL || instance < 0 || instance >= *pyib_gc_next_exc_id) {
+        return;
+    }
+    if (mark_bit(marks->exceptions, instance)) {
+        return;
+    }
+    if (pyib_gc_exc_messages != NULL && *pyib_gc_exc_messages != NULL) {
+        mark_value(marks, (double)(uint32_t)(*pyib_gc_exc_messages)[instance], PYIB_TAG_STRING);
+    }
+    if (pyib_gc_exc_args != NULL && *pyib_gc_exc_args != NULL) {
+        mark_value(marks, (double)(uint32_t)(*pyib_gc_exc_args)[instance], PYIB_TAG_TUPLE);
+    }
+    if (pyib_gc_exc_causes != NULL && *pyib_gc_exc_causes != NULL) {
+        mark_exception(marks, (*pyib_gc_exc_causes)[instance]);
+    }
+}
+
+static void mark_value(PyibMarks *marks, double value, int32_t tag) {
+    int32_t packed = (int32_t)(uint32_t)value;
+    int32_t id = pyib_id_of(packed);
+    switch (tag) {
+    case PYIB_TAG_LIST:
+    case PYIB_TAG_TUPLE: {
+        if (id < 0 || id >= pyib_next_list_id || mark_bit(marks->lists, id)) {
+            return;
+        }
+        int32_t length = pyib_list_lengths[id];
+        const double *values = pyib_list_value_ptrs[id];
+        const int32_t *tags = pyib_list_tag_ptrs[id];
+        if (values == NULL || tags == NULL) {
+            return;
+        }
+        for (int32_t i = 0; i < length; i++) {
+            mark_value(marks, values[i], tags[i]);
+        }
+        return;
+    }
+    case PYIB_TAG_DICT: {
+        if (id < 0 || id >= pyib_next_dict_id || mark_bit(marks->dicts, id)) {
+            return;
+        }
+        int32_t length = pyib_dict_lengths[id];
+        if (pyib_dict_key_values[id] == NULL) {
+            return;
+        }
+        for (int32_t i = 0; i < length; i++) {
+            mark_value(marks, pyib_dict_key_values[id][i], pyib_dict_key_tags[id][i]);
+            mark_value(marks, pyib_dict_values[id][i], pyib_dict_value_tags[id][i]);
+        }
+        return;
+    }
+    case PYIB_TAG_STRING:
+    case PYIB_TAG_PATH:
+    case PYIB_TAG_FILE:
+        /* All three carry a string id: a Path is its text, and an open file is
+         * a snapshot of its contents. See TAG_FILE in src/compiler/types.rs. */
+        if (id < 0 || id >= pyib_next_string_id) {
+            return;
+        }
+        mark_bit(marks->strings, id);
+        return;
+    case PYIB_TAG_OBJECT:
+        if (pyib_gc_object_attrs == NULL || *pyib_gc_object_attrs == NULL
+            || pyib_gc_next_object_id == NULL || id < 0 || id >= *pyib_gc_next_object_id) {
+            return;
+        }
+        mark_slots(marks, (*pyib_gc_object_attrs)[id]);
+        return;
+    case PYIB_TAG_EXCEPTION:
+        mark_exception(marks, id);
+        return;
+    default:
+        /* Numbers, bools, None, ranges, slices, class and generator markers:
+         * nothing with a sweepable row behind it. */
+        return;
+    }
+}
+
+static void mark_roots(PyibMarks *marks) {
+    for (int32_t i = 0; i < pyib_gc_global_count; i++) {
+        mark_value(marks, *pyib_gc_global_values[i], *pyib_gc_global_tags[i]);
+    }
+    for (int32_t i = 0; i < pyib_gc_stack_len; i++) {
+        mark_value(marks, pyib_gc_stack[i].value, pyib_gc_stack[i].tag);
+    }
+    if (pyib_gc_exc_value != NULL) {
+        mark_exception(marks, *pyib_gc_exc_value);
+    }
+    if (pyib_gc_exc_current_value != NULL) {
+        mark_exception(marks, *pyib_gc_exc_current_value);
+    }
+    /* Every row a region is holding for a frame that has not exited. At a
+     * module-body safepoint there is no such frame, so this is empty -- it is
+     * marked anyway, because "empty" is a property of where the safepoint is
+     * and not of this file. */
+    int32_t tracked = pyib_region_tracked_count();
+    for (int32_t i = 0; i < tracked; i++) {
+        int32_t packed;
+        int32_t kind;
+        pyib_region_tracked_at(i, &packed, &kind);
+        if (kind < 0) {
+            mark_slots(marks, packed);
+        } else {
+            mark_value(marks, (double)(uint32_t)packed, kind);
+        }
+    }
+}
+
+/* ------------------------------------------------------------------ sweep */
+
+/* Rows still live after the mark, so the next threshold can be set against
+ * what survived rather than against a constant. */
+static int32_t sweep(PyibMarks *marks) {
+    int32_t live = 0;
+    for (int32_t id = 0; id < pyib_next_list_id; id++) {
+        if (pyib_list_capacities[id] == 0) {
+            continue; /* already free */
+        }
+        if (is_marked(marks->lists, id)) {
+            live++;
+            continue;
+        }
+        pyib_list_release(pyib_id_pack(id, pyib_list_generations[id]));
+    }
+    for (int32_t id = 0; id < pyib_next_dict_id; id++) {
+        if (pyib_dict_capacities[id] == 0) {
+            continue;
+        }
+        if (is_marked(marks->dicts, id)) {
+            live++;
+            continue;
+        }
+        pyib_dict_release(pyib_id_pack(id, pyib_dict_generations[id]));
+    }
+    /* Constants are skipped rather than merely refused: their rows are borrowed
+     * from the generated module and are live for the whole program. */
+    for (int32_t id = pyib_string_constant_count; id < pyib_next_string_id; id++) {
+        if (pyib_string_ptrs[id] == NULL) {
+            continue;
+        }
+        if (is_marked(marks->strings, id)) {
+            live++;
+            continue;
+        }
+        pyib_str_release(pyib_id_pack(id, pyib_string_generations[id]));
+    }
+    for (int32_t id = 0; id < pyib_next_slots_id; id++) {
+        if (pyib_slot_counts[id] < 0) {
+            continue;
+        }
+        if (is_marked(marks->slots, id)) {
+            live++;
+            continue;
+        }
+        pyib_slots_release(pyib_id_pack(id, pyib_slot_generations[id]));
+    }
+    return live;
+}
+
+static uint8_t *bitmap(int32_t rows) {
+    size_t bytes = (size_t)(rows > 0 ? rows : 1);
+    bytes = (bytes + 7) / 8;
+    return (uint8_t *)calloc(bytes, 1);
+}
+
+/* Trace and sweep once. Nothing is incremental and nothing moves, so there is
+ * no barrier anywhere in the compiled program -- the whole cost is here. */
+static void collect(void) {
+    PyibMarks marks;
+    marks.lists = bitmap(pyib_next_list_id);
+    marks.dicts = bitmap(pyib_next_dict_id);
+    marks.strings = bitmap(pyib_next_string_id);
+    marks.slots = bitmap(pyib_next_slots_id);
+    marks.exceptions = bitmap(pyib_gc_next_exc_id != NULL ? *pyib_gc_next_exc_id : 0);
+    if (marks.lists == NULL || marks.dicts == NULL || marks.strings == NULL
+        || marks.slots == NULL || marks.exceptions == NULL) {
+        /* No bitmap, no mark, and sweeping without one would free everything.
+         * Skipping the collection leaks; that is the safe direction. */
+        free(marks.lists);
+        free(marks.dicts);
+        free(marks.strings);
+        free(marks.slots);
+        free(marks.exceptions);
+        return;
+    }
+
+    mark_roots(&marks);
+    int32_t live = sweep(&marks);
+
+    free(marks.lists);
+    free(marks.dicts);
+    free(marks.strings);
+    free(marks.slots);
+    free(marks.exceptions);
+
+    /* Collect again once allocation has produced as much as survived, with a
+     * floor so a small program does not collect on every handful of rows. */
+    pyib_gc_threshold = live > 2048 ? live * 2 : 4096;
+    pyib_gc_allocated = 0;
+}
+
+void pyib_gc_safepoint(void) {
+    if (pyib_gc_disabled) {
+        pyib_gc_roots_reset();
+        return;
+    }
+    if (pyib_gc_allocated >= pyib_gc_threshold || gc_stress()) {
+        collect();
+    }
+    pyib_gc_roots_reset();
+}

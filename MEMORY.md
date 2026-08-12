@@ -4,11 +4,17 @@ The full design behind DESIGN.md's *Memory: regions, not a collector*, which
 states the problem and the measurements and sketches the answer in six lines.
 This is the answer.
 
-Today nothing is reclaimed. Every list, dict, object, generator frame and
-runtime string leaks, so memory tracks *total* allocations: ~104 bytes per
-runtime string, ~149 bytes per list, linear and unbounded. A compiled binary
-starts around 2MB against CPython's 10MB, so pyib is ahead until roughly 80,000
+This started from "nothing is reclaimed": every list, dict, object, generator
+frame and runtime string leaked, so memory tracked *total* allocations — ~104
+bytes per runtime string, ~149 per list, linear and unbounded. A compiled binary
+starts around 2MB against CPython's 10MB, so pyib was ahead until roughly 80,000
 string allocations and behind forever after.
+
+All three layers are built now, on the IR path. What a loop that allocates and
+drops one value per iteration costs went from 124 bytes an iteration to under
+one for every shape the harness measures except instances, which keep 8 — see
+stage 5. The emitter path still reclaims nothing, and that is the last thing
+holding this to one backend.
 
 The goal is one sentence:
 
@@ -101,28 +107,37 @@ makes a stale id valid again, pointing at a different object — the check would
 pass and read the wrong thing, which is precisely the class of bug it exists to
 catch.
 
-The NaN box pays for the fix out of change it already has. It claims the top 13
-bits, leaving 5 of tag and **46 of payload, where an id needs 32**:
+This was budgeted against the NaN box's payload, and when the box was reverted
+the budget was redrawn against something much narrower: **an id has to stay
+inside an `int32_t`**, because three columns already store one — the exception
+table's `messages` and `args`, and the object table's `attrs`. So the layout is
 
 ```
- 63          51 50   46 45                    14 13            0
-+--------------+-------+------------------------+---------------+
-| NaN sig      |  tag  |   index (32 bits)      | generation(14)|
-+--------------+-------+------------------------+---------------+
+ 31  30       24 23                              0
++---+-----------+---------------------------------+
+| 0 | generation|            index (24 bits)      |
++---+-----------+---------------------------------+
 ```
 
-Each table slot carries a generation counter beside it, bumped on every free.
-The checked accessor becomes index-in-range *and* generation-matches: two
-compares where there was one, both on values already in registers, and the
-result is strictly stronger than today's — it catches a stale id, which the
-watermark check never could. 14 bits wraps after 16,384 reuses of one slot,
-which turns a use-after-free from "always caught" into "caught with probability
-16383/16384"; that is the honest cost and it is the right trade against the
-alternative of not reclaiming at all.
+with bit 31 left clear so a packed id reads the same signed or unsigned — the
+emitter converts with both. Each table row carries a generation counter beside
+it, bumped on every free. The checked accessor becomes index-in-range *and*
+generation-matches: two compares where there was one, and the result is strictly
+stronger than the old one — it catches a stale id, which the watermark check
+never could.
+
+Seven bits wraps after 127 reuses of one row, so a use-after-free goes from
+"always caught" to "caught with probability 126/127", and 24 bits of index caps
+a table at 16,777,216 rows. Both are the honest cost, and the second is better
+than it sounds: with reuse the ceiling bounds rows live *at once* rather than
+rows ever handed out, which is a bound this design did not previously have at
+all.
 
 Free ids go on a per-type free list threaded through the id table itself — the
 `lengths` column of a dead entry holds the next free index, so the free list
-costs no memory.
+costs no memory. The attribute-slot table is the exception: a live row may hold
+a count of zero, since a class with no attributes still gets one, so its link is
+stored as a *negative* count instead.
 
 ### Layer 2 — a precise collector for what escaped
 
@@ -132,28 +147,46 @@ multiple of live bytes at the end of it — the standard proportional policy, so
 collection is amortised against allocation rather than against time).
 
 **Roots, and the invariant that makes them enumerable without a shadow stack.**
-This is the whole correctness argument, so it is worth stating exactly:
+This is the whole correctness argument, so it is worth stating exactly — and
+the version this document carried for a long time was **wrong**, in a way worth
+leaving on the page:
 
-> Every id reachable in the global region is reachable from a root the runtime
+> ~~Every id reachable in the global region is reachable from a root the runtime
 > can enumerate: the module-globals table, the promotion buffers of the active
-> regions, the generator frames, and the in-flight exception state.
+> regions, the generator frames, and the in-flight exception state.~~
+>
+> ~~It holds because promotion is the *only* way an id reaches the global
+> region, and promotion writes it into a buffer.~~
 
-It holds because promotion is the *only* way an id reaches the global region,
-and promotion writes it into a buffer. A value that never escaped its region is
-not the collector's business — its region owns it, and that region has not
-exited. So the collector never needs to see a machine register, and the design
-avoids statepoints not by cleverness but because the escape analysis already
-computed what would have been spilled, and spills only that, once per region
-exit rather than once per safepoint.
+Promotion is what Layer 0 was designed to do and not what it was built to do.
+The regions that landed do not promote: an allocation the analysis cannot prove
+frame-local is simply not tracked, so it is in no buffer at all. `xs = build()`
+leaves a list in a register that nothing can enumerate — see stage 5 for the
+three-line counterexample and what it cost to notice.
+
+What replaces it is a restriction rather than a mechanism:
+
+> The collector runs only at a **safepoint**, and a safepoint is only placed at
+> the header of a loop in a *module body* — where no user function frame is on
+> the stack, so there are no function-local ids to enumerate. There, the live
+> set is the module's globals plus the loop header's own block parameters, and
+> both are things the compiler can name.
+
+So the collector still never needs to see a machine register, and statepoints
+are still avoided — but by *where it runs*, not by what regions record. The
+price is that a loop inside a function does not collect, which is the shape
+regions already reclaim.
 
 The root set is therefore:
 
 | root | how it is enumerated |
 |---|---|
 | module globals | a table of `(value, tag)` pointers the compiler emits; it already knows every one, `collect_module_globals` builds the list |
-| promotion buffers | a runtime stack of id vectors, one frame per active region |
-| generator frames | the generator tables, whose frames carry parallel tag columns already |
-| exception state | `pyib_exc_value` and the four exception columns |
+| the safepoint's live values | the loop header's block parameters, pushed one call each by the emitted code. The iterator is one of them, and its payload is the container being walked |
+| region logs | read through `pyib_region_tracked_at`. Empty at a module-body safepoint, and read anyway |
+| generator frames | *not reachable.* The tables are the generated module's, so a program with a generator in it is not collected at all |
+| exception state | `pyib_exc_value`, `pyib_exc_current_value`, and the message, args and cause columns, registered from `main` |
+| instances | the object table's `attrs` column, registered the same way. Instances are not swept — that table has no free list — but their storage is |
 | interned constants | ids `0..count`, permanently live: the table *borrows* static pointers for these and must never free them |
 
 Marking walks tags: a `TAG_LIST` id marks the entry and recurses over its value
@@ -173,15 +206,38 @@ edge, and the promotion buffers already record every one.
 
 | | per-store cost | per-allocation cost | pause | reclaims |
 |---|---|---|---|---|
-| Layer 0 regions | none | none (bump) | none | non-escaping allocations |
+| Layer 0 regions | none | one log append per tracked site | none | non-escaping allocations |
 | Layer 1 generations | none | one counter bump | none | (enables reuse) |
-| Layer 2 collector | none | one counter add for the trigger | proportional to live data | everything unreachable |
+| Layer 2 collector | none | one counter add for the trigger | proportional to live data | everything unreachable from a module-body loop |
 
 The only cost on the hot path is Layer 1's second compare inside
-`pyib_id_index`, which inlines into every table access. DESIGN.md's *Trapping
-bad ids* has the measurement to beat: the first compare cost 0% time and 0–14%
-`.text`, and the same method applies — the generation lives in the word already
-loaded, so it should be a compare of two registers with no extra load.
+`pyib_id_index`, which inlines into every table access. That was predicted to be
+"a compare of two registers with no extra load", on the assumption the
+generation would ride in the boxed value; without the box it is a separate
+column, so it is a load as well. Measured, it is not what shows: removing the
+compare from a string-allocating loop recovered nothing. What *did* show was an
+inlining cliff — see stage 4 — which is the reminder that on this runtime the
+thing to measure is whether a hot function is still being inlined, not how many
+instructions it grew by.
+
+**What all three layers cost, end to end**, against the tree before any of stage
+3's remainder, stage 4 or stage 5:
+
+| | before | after |
+|---|---|---|
+| `fib` | 306.1 ms | 302.8 ms |
+| `benchmark_n_queens` | 20.1 ms | 19.7 ms |
+| `benchmark_sort` | 8.6 ms | 8.7 ms |
+| `benchmark_objects` | 11.8 ms | 12.1 ms |
+| `benchmark_alloc` | 12.7 ms | **11.9 ms** |
+| `benchmark_dict` | 13.8 ms | 15.0 ms |
+| `benchmark_strings` | 13.6 ms | 15.0 ms |
+| 3M f-strings in a loop | 120.0 ms | 130.1 ms |
+
+Compute-bound work is unmoved, `benchmark_alloc` is faster — a table that stops
+growing is a table that stays in cache — and allocation-and-string-heavy loops
+pay 8-10%. That is the price of turning unbounded growth into flat, and it is a
+much better trade than the NaN box's 46-86% for no memory at all.
 
 ## Staging
 
@@ -267,8 +323,8 @@ immediately. The suite is the safety net that makes this tractable.
    whether it does is the callee's business and the analysis is not yet
    interprocedural. The report counts those separately so the price of that
    imprecision is visible rather than assumed.
-3. **Regions.** *Done for lists, tuples and strings, on the IR path: frames and
-   loops.*
+3. **Regions.** *Done, on the IR path: frames and loops, for lists, tuples,
+   strings and instances.*
 
    **The first memory pyib has ever given back**, on every function-scoped shape
    measured:
@@ -279,6 +335,7 @@ immediately. The suite is the safety net that makes this tractable.
    | `list_in_fn` — loop allocates inside one long call | 152.1 B/iter | **0.0** |
    | `string_in_call` — an f-string per iteration | 129.9 B/iter | **6.6** |
    | `dict_in_call` — a two-key dict per iteration | 596.0 B/iter | **212.1** |
+   | `object_in_call` — an instance per iteration | 124.0 B/iter | **69.1** |
 
    Strings stop at 6.6 rather than 0 because the table's three columns still
    grow: 16 bytes per id, this cut freeing buffers without reusing ids. The lists
@@ -401,33 +458,235 @@ immediately. The suite is the safety net that makes this tractable.
    the dict's hash index is not even declared in the header. `regions.c` decides
    *when* a value dies; each table decides what that costs.
 
-   What is left of this stage: **objects**, whose class and attribute columns are
-   defined by the *generated module* rather than the runtime, so there is nothing
-   in `regions.c` to call. Reaching them needs the extern-plus-definition
-   plumbing the exception columns already use.
-4. **Generations.** Id reuse plus the strengthened `pyib_id_index`. Ship this
-   before the collector: it is what makes reuse safe.
+   **Instances, and the reason they were the last thing here.** This document
+   said objects needed the extern-plus-definition plumbing the exception columns
+   use, because their class and attribute columns are defined by the generated
+   module. That stopped being true when attribute storage moved into the
+   runtime's own slots table: an instance is a *row* the module owns — its class
+   and the id of its storage, two i32 columns — and *storage* the runtime owns.
+   Only the second is worth freeing, and freeing it is `pyib_slots_release`,
+   which already existed. So the region tracks an instance by the id of its
+   slots (`pyib_region_track_slots`) and `regions.c` still names no table it does
+   not own. Same trade as a list: the buffers come back, the table row does not.
 
-   **It is still blocked, and the NaN box turned out not to be the way through.**
-   The bit budget above assumes a packed id — 32 of index and 14 of generation
-   out of 46 — and today an id is a plain `double` holding a whole number, which
-   every consumer truncates with `fptoui`. Packing a generation into that means
-   masking at **49 conversion sites across 10 emitter files**.
+   **What it cost was not the freeing, it was knowing when.** For a list the
+   question "did this leave the frame" is answered inside the frame. For an
+   instance it is not, because the ordinary thing to do with one is call a
+   method on it, and a method the program wrote can put `self` anywhere:
 
-   The box was built to solve exactly this and was reverted on cost: it made
-   `benchmark_n_queens` 46% slower and `benchmark_knapsack` 84% slower, for
-   reasons DESIGN.md records under *Stage 4*. So the 49 sites are still there.
-   What the attempt established is that the answer is narrower than "box every
-   value": ids need to become integers, and *numbers* do not need to move at
-   all. That is a much smaller change than the box, and it has not been costed.
+   ```python
+   def register(self):
+       registry.append(self)     # nothing at the call site says this happened
+   ```
 
-   Reuse *without* generations is separable and tempting — free lists alone
-   would take the residues above to zero — but it trades away the one thing
-   standing between a wrong tag and a read of the wrong object: with a dense,
-   recycled id space, `pyib_id_index`'s range check stops being evidence of
-   anything. That is a bad trade to make silently, and a reasonable one to make
-   deliberately if the numbers above start to matter before the box lands.
-5. **The collector.** Roots, mark, sweep, trigger policy.
+   Before this, a `CallMethod` did not make its receiver escape at all — sound
+   only because no receiver was ever reclaimable. With instances tracked it is a
+   wrong answer waiting, so the analysis now asks two things before letting a
+   receiver stay: the lattice has to say it might be an instance at all (a list's
+   `pop` and a string's `upper` run in the runtime, which has nowhere to put a
+   receiver), and a whole-program summary has to say the method provably does not
+   keep it.
+
+   That summary is the **first interprocedural thing the escape analysis knows**,
+   and it is deliberately cheap: one walk per method, asking whether any value
+   loaded from its first parameter escapes, with the caller-owned seeding
+   suppressed for that one parameter. It is keyed by bare method name, because
+   `CallMethod` dispatches on one — so two classes with a `close()` are one entry
+   and either of them keeping `self` disqualifies both. A method whose unit did
+   not lower is disqualifying too: there is no body to summarise. No fixpoint: a
+   method that calls another method on `self` comes out retaining, which is the
+   safe direction and rare enough not to be worth a call graph.
+
+   Without it, `p.total()` would have been enough to make every instance escape
+   and the stage would have bought nothing on any program that uses classes the
+   way people use classes. With it, `tests/object_regions.py` reclaims the five
+   instances that die with their frame and keeps the four that do not.
+4. **Generations.** *Done, for the four tables the runtime owns: strings,
+   lists, dicts and attribute slots.*
+
+   Every residue stage 3 left is gone. Same shapes, same harness -- though the
+   harness itself turned out to have a floor under it, so read these as the
+   relative movement they are and stage 5's table for the absolute figures:
+
+   | shape | leaking | + regions | + reuse |
+   |---|---|---|---|
+   | `list_in_call` | 152.1 B/iter | 0.0 | **0.0** |
+   | `string_in_call` | 129.9 B/iter | 24 | **0.0** |
+   | `dict_in_call` | 596.0 B/iter | 180.1 | **0.0** |
+   | `object_in_call` | 124.5 B/iter | 66.2 | **22.3** |
+
+   **This was recorded as blocked, and the thing blocking it was a
+   misdiagnosis.** The bit budget above was drawn against the NaN box's 46-bit
+   payload — 32 of index, 14 of generation — and when the box was reverted the
+   note here concluded that a generation had nowhere to live, because packing
+   one into a `double` meant masking at *49 conversion sites across 10 emitter
+   files*. Both halves of that turned out to be wrong.
+
+   **The budget did not need 46 bits.** It needed to keep an id inside an
+   `int32_t`, which is where three columns already store one: the exception
+   table's `messages` and `args`, and the object table's `attrs`. So the layout
+   is **24 bits of index under 7 of generation**, bit 31 left clear so a packed
+   id reads the same signed or unsigned. Those columns go on holding one whole
+   and unchanged, and *that* is what made the change small rather than
+   structural. What it costs is a ceiling of 16,777,216 rows per table — which
+   now bounds rows live *at once* rather than rows ever handed out, a bound this
+   design did not previously have — and a wrap after 127 reuses of one row, so a
+   use-after-free is caught with probability 126/127.
+
+   **And the 49 sites were the wrong end to mask at.** They are the places a
+   *payload* becomes an `i32`, and about a third are not ids at all — a list
+   index, a class code, an iterator position — so masking there would have meant
+   classifying every one and would still have missed the case that matters: an
+   id read back out of the exception table's `messages` column arrives as an
+   `i32` already, having never been a payload. The mask belongs at the *table
+   accessors* — `emit_list_value_ptr`, `emit_dict_i32_slot`, `emit_string_ptr`,
+   `emit_slot_base` — where an id becomes a row whatever route it took. Four
+   places, and it covers both.
+
+   **The generation of a fresh row is 1, never 0.** That is a debugging device
+   and it earned its keep: every runtime id therefore has a bit set above the
+   index, so an accessor that forgot to unpack indexes far off the end on the
+   *first* allocation rather than on the first reuse of some particular row — a
+   failure on every program instead of a rare wrong answer. Compile-time string
+   constants are the one exception, because their ids are baked into the
+   generated module as bare indices; their rows are never freed, so they sit at
+   generation 0 forever and `pyib_str_release` refuses them.
+
+   Free rows are threaded through a column each table already has —
+   `lengths` for strings, lists and dicts — so the free list costs no memory.
+   The slots table encodes its link as a *negative* count, because a live row
+   may legitimately hold a count of zero: a class with no attributes still gets
+   one.
+
+   **What it cost, measured, and the one thing that nearly sank it.** A
+   string-allocating loop (3M iterations of an f-string plus an `upper()`) went
+   116ms → 147ms, +27%, and the obvious suspects were both wrong. Removing the
+   generation compare recovered nothing; disabling row reuse made it *worse*.
+   The disassembly had it: `pyib_str_adopt` had stopped being inlined into
+   generated code, because taking a row now had a free-list branch *and* a
+   watermark path and the pair pushed it past the inliner's threshold. Splitting
+   the watermark half out behind `noinline` put it back — the same trade pool.h
+   records for `pyib_pool_alloc`, learned again. With that, the loop is at
+   parity (140ms against 141ms) and `benchmark_alloc` is slightly faster.
+
+   The honest residue: `object_in_call` keeps 22 B/iter. Eight of those are the
+   instance's row in the *object* table, which the generated module owns and no
+   free list touches — the one table left where an id still means "every one
+   ever handed out". The rest is a string the instance holds, which `__init__`
+   stored into `self`; a parameter is the caller's, so the analysis will not
+   free it. That one is interprocedural rather than structural.
+5. **The collector.** *Done, at safepoints — which is not where this document
+   said it would run, and the difference is the whole of what was learned.*
+
+   Measured against the emitter, which reclaims nothing. The right-hand column
+   collects at every safepoint (`PYIB_GC_STRESS=1`) rather than on the
+   threshold, which is what separates "the collector cannot reach this" from
+   "the trigger has not fired yet":
+
+   | shape | nothing reclaimed | all three layers | collecting every time |
+   |---|---|---|---|
+   | `list` (module level) | 124.3 B/iter | 11.9 | **-0.2** |
+   | `dict` (module level) | 352.6 B/iter | 33.5 | **0.5** |
+   | `string` (module level) | 36.0 B/iter | 2.9 | **-0.2** |
+   | `list_in_call` | 124.0 B/iter | -0.0 | **0.0** |
+   | `list_in_fn` | 123.6 B/iter | -0.7 | **-0.4** |
+   | `string_in_call` | 71.8 B/iter | -0.5 | **-0.2** |
+   | `dict_in_call` | 475.9 B/iter | 0.0 | **-0.3** |
+   | `object_in_call` | 140.7 B/iter | 11.9 | **8.0** |
+
+   Negative and sub-1 figures are the measurement's own noise: three peak-RSS
+   readings of a program that does not grow.
+
+   The three module-level shapes keep a residue under the ordinary trigger and
+   lose it under stress, which is the trigger doing its job -- collection is
+   amortised against allocation, so a bounded amount of garbage is always in
+   flight. `object_in_call` is the one that does not go to zero either way, and
+   at exactly **8 bytes an instance** it is not mysterious: that is the object
+   table's two `int32_t` columns, the one table with no free list and no
+   generation.
+
+   **A note on those numbers, because most of them used to be wrong.** The
+   harness measured peak RSS by reaping a child it had forked, and
+   `ru_maxrss` counts the child's whole life -- including the moment it was a
+   copy of the interpreter that forked it. So no reading could go below ~11MB,
+   a compiled pyib binary starts at 2MB, and every shape that behaved perfectly
+   reported three identical peaks and a slope of 0.0. The ratchet was passing on
+   numbers nobody had taken. `peak_rss_bytes` goes through `/usr/bin/time` now,
+   whose own footprint is ~1MB, and the harness fails outright if a shape's
+   peaks all sit under the floor rather than reporting a slope for them. Any
+   figure in this document from before that fix is a lower bound on the leak and
+   an upper bound on the win.
+
+   **The root invariant in Layer 2 above was false, and the counterexample is
+   three lines.** It claimed every id in the global region is reachable from a
+   root the runtime can enumerate, because promotion is the only way an id gets
+   there and promotion writes it into a buffer. The regions that were actually
+   built do not promote. An allocation the analysis cannot prove frame-local is
+   simply *not tracked* — it appears in no buffer at all:
+
+   ```python
+   def build():  return [1, 2, 3]   # returned, so build() does not track it
+   def work():
+       xs = build()                 # a call result, so work() does not either
+       for i in range(n): ...       # a collection in here would sweep xs
+   ```
+
+   `xs` is in no region log, no global and no generator frame. It is in an
+   alloca that mem2reg promoted to a register, which is precisely the root map
+   DESIGN.md explains pyib does not have and does not want. A stop-the-world
+   mark-sweep that ran here would free it, and — since stage 4 — the next read
+   would trap on the generation rather than quietly return the wrong list.
+
+   **So the collector does not run wherever it likes. It runs at a safepoint,
+   and a safepoint is the header of a loop in a *module body*.** That is the one
+   place where no user function frame is on the stack, so there are no
+   function-local ids to enumerate. What is live there is:
+
+   | root | how it is enumerated |
+   |---|---|
+   | module globals | two arrays of `(value, tag)` *pointers* the compiler emits and `main` registers, before any module body runs |
+   | the loop header's block parameters | pushed by the emitted code, one call each, immediately before the safepoint |
+   | the exception state | `pyib_exc_value`, `pyib_exc_current_value`, and the message/args/cause columns, registered the same way |
+   | instances | the object table's `attrs` column, registered; an instance's storage is a slots row and slots rows *are* swept |
+   | region logs | read through `pyib_region_tracked_at`. Empty at a module-body safepoint by construction — which is a fact about where safepoints go, not about regions, so the collector reads the log rather than assuming |
+   | interned constants | string ids below the constant watermark, which `pyib_str_release` refuses |
+
+   **That the header's parameters are the whole live set is an argument, so it
+   is checked rather than trusted.** In a module body every binding is a global
+   and an expression cannot span a statement, so the only SSA values crossing a
+   loop header should be the ones the header takes as parameters — the iterator,
+   and whatever the loop carries. `live_across_is_only_parameters` verifies it
+   per loop and *drops the safepoint* if it ever fails, so the argument going
+   stale costs reclamation rather than correctness.
+
+   Three features take a whole program out of collection, each because it keeps
+   ids somewhere the runtime cannot read: a **generator**'s frame is two buffers
+   the generated module owns, **`os.environ`** is a dict in a module-internal
+   global rather than a named one, and an **argparser** holds its strings in a
+   compile-time registry. Each is a root that could be registered the way the
+   object and exception tables are; until one is, not collecting is the honest
+   answer.
+
+   **What the restriction costs, plainly:** a loop inside a function never
+   collects. That is the shape regions already reclaim, and the case this
+   document has always said needs a collector is the module-level one — 85% of
+   pyib's own corpus, and the `platformdirs` figures below.
+
+   **How it is tested.** The trigger only fires past a few thousand rows, so on
+   an ordinary test it would never run at all — a collector the suite never
+   exercises is a collector whose bugs ship. `PYIB_GC_STRESS=1` collects at
+   *every* safepoint, and `run_compare.py` re-runs every IR binary under it and
+   compares against the unstressed run. Freeing something live becomes a wrong
+   answer on the next line rather than a rare one. `tests/collector_roots.py`
+   keeps a value alive across a module-level loop by each route in the table
+   above, one per loop.
+
+   Marking walks tags, exactly as `pyib_print_value` and `pyib_deep_equal`
+   already do, and mark bits live in a bitmap allocated per collection rather
+   than in the rows. There is no write barrier, because nothing is incremental
+   and nothing moves. A failure to allocate a bitmap or grow the root stack
+   skips the collection: leaking is the safe direction, and `pyib_gc_disabled`
+   records that it happened.
 
 ## Open questions, and one correction to DESIGN.md
 
@@ -436,6 +695,20 @@ immediately. The suite is the safety net that makes this tractable.
   structures it wants a fourth column on `Sig`, which is the right place for
   it: one row per runtime function is already the single source of truth the
   emitter and the C agree through.
+- **Three features are not collected**, each because it holds ids somewhere the
+  runtime cannot read: a generator's frame (two buffers the generated module
+  owns), `os.environ` (a dict in a module-internal global rather than a named
+  one), and an argparser (strings in a compile-time registry). A program using
+  any of them gets no safepoint at all. Each is one registration call away from
+  being a root, the way the object and exception tables already are; the reason
+  they are not is that nobody has needed them collected yet, not that they
+  cannot be.
+- **The object table is the last one that only grows.** Its rows are two `i32`
+  columns the generated module owns, minted inline by emitted code rather than
+  by a runtime function, so there is no free list to put them on and no
+  generation to bump. It costs 8 bytes an instance, which `object_in_call`
+  measures exactly. Moving it into the runtime beside the slots table is the
+  same change `containers.c` already is.
 - **Module-level code needs the collector, not regions** — stage 2's finding,
   and it does not reorder the layers. Measured over `platformdirs` 4.2.0, **45
   of 47 allocations (95.7%) are function-scoped**; over `tests/`, 849 of 998
@@ -452,10 +725,15 @@ immediately. The suite is the safety net that makes this tractable.
   program" so the report stops understating itself. The same imprecision cuts
   the other way for call *results*, which are treated as owned elsewhere and so
   never reclaimed by their caller — the interprocedural step fixes both.
-- **The NaN box was a dependency and has landed.** Layer 1's bit budget assumes
-  it, and it now holds: the tag rides in the box's own five bits and a
-  generation has 14 of the payload's 46 to sit in, beside the 32 an id needs.
-  DESIGN.md's *Stage 4* records what the flip cost.
+- **The NaN box was recorded here as a dependency, and it was not one.** Layer
+  1's bit budget was drawn against the box's payload, and when the box was
+  built, measured and reverted (DESIGN.md's *Stage 4*) this document concluded
+  that generations were blocked. They were not: an id only ever needed to stay
+  inside an `int32_t`, which is 24 bits of index under 7 of generation and
+  leaves every column that already stores an id untouched. Stage 4 has the
+  full account. The lesson is narrower than "measure before building" — it is
+  that a budget drawn against a change that did not happen should be redrawn
+  rather than treated as a blocker.
 - **Generator frames are the interesting case for regions.** A generator's frame
   outlives the call that made it by construction, so *everything* a generator
   captures escapes. The analysis should get that right by treating the frame as

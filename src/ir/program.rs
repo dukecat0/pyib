@@ -31,6 +31,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::degen::{self, Degen, DegenError};
+use super::escape;
 use super::lower::{self, LowerError};
 use super::names::extract_name;
 use super::origin::{self, Origins};
@@ -109,6 +110,45 @@ struct Entry {
     lowered: Lowered,
 }
 
+/// Method names that no implementation of keeps its receiver.
+///
+/// By bare name, because that is what `CallMethod` dispatches on: two classes
+/// with a `close()` are one entry here, and one of them storing `self` is
+/// enough to disqualify both. Being conservative by *name* rather than by class
+/// is what makes this answerable without knowing the receiver's class, which
+/// the lattice deliberately does not track.
+///
+/// A unit that did not lower is disqualifying for the same reason: there is no
+/// body to summarise, so the honest answer about it is "might".
+fn safe_receivers(program: &Program) -> BTreeSet<String> {
+    let mut safe: BTreeSet<String> = BTreeSet::new();
+    let mut retaining: BTreeSet<String> = BTreeSet::new();
+    for entry in &program.entries {
+        let Some(method) = method_name(&entry.name) else {
+            continue;
+        };
+        match &entry.lowered {
+            Lowered::Ok { func, tags, .. } if !escape::retains_receiver(func, tags) => {
+                safe.insert(method.to_owned());
+            }
+            _ => {
+                retaining.insert(method.to_owned());
+            }
+        }
+    }
+    safe.retain(|method| !retaining.contains(method));
+    safe
+}
+
+/// The bare method name of a unit called `module:Class.method`.
+///
+/// `None` for a plain function or a class body, neither of which is ever a
+/// `CallMethod` target.
+fn method_name(unit: &str) -> Option<&str> {
+    let qualname = unit.split_once(':').map_or(unit, |(_, rest)| rest);
+    qualname.rsplit_once('.').map(|(_, method)| method)
+}
+
 /// Verify, then `degen`, then verify again.
 ///
 /// Twice on purpose. The first run says the lowerer produced a well-formed
@@ -159,6 +199,7 @@ pub struct Program {
     params: ParamTags,
     returns: ReturnTags,
     origins: HashMap<String, Origins>,
+    receivers: escape::Receivers,
 }
 
 impl Program {
@@ -218,6 +259,9 @@ impl Program {
             params: ParamTags::new(),
             returns: ReturnTags::new(),
             origins: HashMap::new(),
+            // Nothing summarised yet, and until something is, every method is
+            // assumed to keep its receiver.
+            receivers: escape::Receivers::Unknown,
         };
 
         // A global's type is whatever any unit writes to it, and a parameter's
@@ -301,6 +345,13 @@ impl Program {
             };
             program.origins.insert(name, origin::origins(func, &writable));
         }
+
+        // The one interprocedural fact the escape analysis needs and cannot
+        // work out from a single function: whether a method keeps the receiver
+        // it was called on. After the tag loop, because the summary reads the
+        // tags -- a method body's own allocations are judged by the same
+        // lattice as everything else.
+        program.receivers = escape::Receivers::KnownSafe(safe_receivers(&program));
 
         program
     }
@@ -395,6 +446,14 @@ impl Program {
             Lowered::Ok { degen, .. } => degen.as_ref(),
             Lowered::Refused { .. } | Lowered::Skipped { .. } => None,
         }
+    }
+
+    /// Which methods provably do not keep the receiver they were called on.
+    ///
+    /// What the escape analysis consults before it lets an instance die with
+    /// the frame that built it. Everything not named is assumed to keep it.
+    pub fn receivers(&self) -> &escape::Receivers {
+        &self.receivers
     }
 
     /// Every unit and its outcome, in the order the units arrived.

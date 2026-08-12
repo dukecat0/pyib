@@ -74,14 +74,19 @@ pub(crate) fn allocate_dict<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &UnitState<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    Ok(state
+    let id = state
         .builder
         .build_call(state.rt.get("pyib_dict_new"), &[], "dict_new")
         .map_err(builder_error)?
         .try_as_basic_value()
         .basic()
         .ok_or_else(|| "pyib_dict_new returned void".to_owned())?
-        .into_int_value())
+        .into_float_value();
+    // Back to an `i32` immediately: the runtime hands the id back as a double
+    // because that is the shape a value payload has, and every caller here
+    // wants the integer. The packed id stays inside 31 bits, so the round trip
+    // is exact and the generation rides along untouched.
+    float_to_i32(state, id, "dict_new_id")
 }
 
 pub(crate) fn emit_dict_length<'ctx>(
@@ -221,14 +226,8 @@ pub(crate) fn emit_dict_keys_or_values<'ctx>(
         .try_as_basic_value()
         .basic()
         .ok_or_else(|| "pyib_dict_keys_or_values returned void".to_owned())?
-        .into_int_value();
-    Ok(RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(out_id, state.f64_type, "dict_keys_values_f64")
-        .map_err(builder_error)?,
-        tag_const(state, TAG_LIST),
-    ))
+        .into_float_value();
+    Ok(RuntimeValue::new(out_id, tag_const(state, TAG_LIST)))
 }
 
 /// `.items()` as a fresh list of `(key, value)` tuples, in the same insertion
@@ -249,14 +248,8 @@ pub(crate) fn emit_dict_items<'ctx>(
         .try_as_basic_value()
         .basic()
         .ok_or_else(|| "pyib_dict_items returned void".to_owned())?
-        .into_int_value();
-    Ok(RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(out_id, state.f64_type, "dict_items_f64")
-        .map_err(builder_error)?,
-        tag_const(state, TAG_LIST),
-    ))
+        .into_float_value();
+    Ok(RuntimeValue::new(out_id, tag_const(state, TAG_LIST)))
 }
 
 pub(crate) fn emit_free_dicts<'ctx>(
@@ -285,7 +278,7 @@ pub(crate) fn emit_dict_i32_slot<'ctx>(
     id: IntValue<'ctx>,
     name: &str,
 ) -> Result<PointerValue<'ctx>, String> {
-    emit_id_table_slot(state, base, state.i32_type.into(), id, name)
+    emit_row_table_slot(state, base, state.i32_type.into(), id, name)
 }
 
 pub(crate) fn emit_dict_key_values_slot<'ctx>(
@@ -326,7 +319,7 @@ pub(crate) fn emit_dict_ptr_slot<'ctx>(
     id: IntValue<'ctx>,
     name: &str,
 ) -> Result<PointerValue<'ctx>, String> {
-    emit_id_table_slot(state, base, state.ptr_type.into(), id, name)
+    emit_row_table_slot(state, base, state.ptr_type.into(), id, name)
 }
 
 pub(crate) fn emit_dict_key_values_base<'ctx>(

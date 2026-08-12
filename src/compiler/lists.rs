@@ -6,14 +6,19 @@ pub(crate) fn allocate_list<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &UnitState<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    Ok(state
+    let id = state
         .builder
         .build_call(state.rt.get("pyib_list_new"), &[], "list_new")
         .map_err(builder_error)?
         .try_as_basic_value()
         .basic()
         .ok_or_else(|| "pyib_list_new returned void".to_owned())?
-        .into_int_value())
+        .into_float_value();
+    // Back to an `i32` immediately: the runtime hands the id back as a double
+    // because that is the shape a value payload has, and every caller here
+    // wants the integer. The packed id stays inside 31 bits, so the round trip
+    // is exact and the generation rides along untouched.
+    float_to_i32(state, id, "list_new_id")
 }
 
 pub(crate) fn emit_unit_return<'ctx>(
@@ -135,14 +140,8 @@ pub(crate) fn emit_list_copy<'ctx>(
         .try_as_basic_value()
         .basic()
         .ok_or_else(|| "pyib_list_copy returned void".to_owned())?
-        .into_int_value();
-    let target = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(target_id, state.f64_type, "copy_list_id_f64")
-        .map_err(builder_error)?,
-        tag_const(state, target_tag),
-    );
+        .into_float_value();
+    let target = RuntimeValue::new(target_id, tag_const(state, target_tag));
     push_value(state, unit, target)
 }
 
@@ -1114,12 +1113,29 @@ pub(crate) fn emit_id_table_slot<'ctx>(
     }
 }
 
+/// The same, for a table whose rows are recycled: the generation is masked off
+/// first, because an id is not an index.
+///
+/// This is the emitter's half of MEMORY.md Layer 1 and it is deliberately here
+/// -- at the accessors -- rather than at the ~44 payload-to-`i32` conversions.
+/// See `id_row` in ops.rs for why that is the safe end to put it.
+pub(crate) fn emit_row_table_slot<'ctx>(
+    state: &CompilerState<'ctx>,
+    table_ptr: PointerValue<'ctx>,
+    element_type: BasicTypeEnum<'ctx>,
+    id: IntValue<'ctx>,
+    name: &str,
+) -> Result<PointerValue<'ctx>, String> {
+    let row = id_row(state, id, name)?;
+    emit_id_table_slot(state, table_ptr, element_type, row, name)
+}
+
 pub(crate) fn emit_list_length_ptr<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
-    emit_id_table_slot(
+    emit_row_table_slot(
         state,
         unit.list_lengths_ptr,
         state.i32_type.into(),
@@ -1134,7 +1150,7 @@ pub(crate) fn emit_list_value_base_slot<'ctx>(
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
-    emit_id_table_slot(
+    emit_row_table_slot(
         state,
         unit.list_value_ptrs_ptr,
         state.ptr_type.into(),
@@ -1148,7 +1164,7 @@ pub(crate) fn emit_list_tag_base_slot<'ctx>(
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
-    emit_id_table_slot(
+    emit_row_table_slot(
         state,
         unit.list_tag_ptrs_ptr,
         state.ptr_type.into(),
