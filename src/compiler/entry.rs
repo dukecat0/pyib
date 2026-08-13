@@ -370,7 +370,7 @@ fn compile_units_inner(
     let exc_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_exc_table_capacity");
     let new_exception_fn = module.add_function(
         "pyib_new_exception",
-        i32_type.fn_type(&[i32_type.into(), i32_type.into(), i32_type.into()], false),
+        i32_type.fn_type(&[i32_type.into(), f64_type.into(), f64_type.into()], false),
         None,
     );
     new_exception_fn.set_linkage(Linkage::Internal);

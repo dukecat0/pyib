@@ -285,6 +285,20 @@ pub(crate) fn emit_exc_field<'ctx>(
         .into_int_value())
 }
 
+pub(crate) fn emit_exc_value_field<'ctx>(
+    state: &CompilerState<'ctx>,
+    table_ptr: PointerValue<'ctx>,
+    id: IntValue<'ctx>,
+    name: &str,
+) -> Result<FloatValue<'ctx>, String> {
+    let ptr = emit_id_table_slot(state, table_ptr, state.f64_type.into(), id, name)?;
+    Ok(state
+        .builder
+        .build_load(state.f64_type, ptr, name)
+        .map_err(builder_error)?
+        .into_float_value())
+}
+
 /// The class code carried by a TAG_EXC_CLASS payload. A class named in the
 /// source is a constant, and keeping it one matters: the message rendering
 /// asks whether the code is KeyError, which only a constant can answer.
@@ -320,15 +334,18 @@ pub(crate) fn emit_new_exception_function<'ctx>(
     let function = state.new_exception_fn;
     let entry_bb = state.context.append_basic_block(function, "entry");
     state.builder.position_at_end(entry_bb);
-    let params: Vec<IntValue<'ctx>> = (0..3)
-        .map(|index| {
-            function
-                .get_nth_param(index)
-                .ok_or_else(|| "pyib_new_exception is missing a parameter".to_owned())
-                .map(|param| param.into_int_value())
-        })
-        .collect::<Result<_, String>>()?;
-    let (code, message, args) = (params[0], params[1], params[2]);
+    let code = function
+        .get_nth_param(0)
+        .ok_or_else(|| "pyib_new_exception is missing its code parameter".to_owned())?
+        .into_int_value();
+    let message = function
+        .get_nth_param(1)
+        .ok_or_else(|| "pyib_new_exception is missing its message parameter".to_owned())?
+        .into_float_value();
+    let args = function
+        .get_nth_param(2)
+        .ok_or_else(|| "pyib_new_exception is missing its args parameter".to_owned())?
+        .into_float_value();
 
     let id = state
         .builder
@@ -347,11 +364,9 @@ pub(crate) fn emit_new_exception_function<'ctx>(
         state,
         id,
         state.exc_table_capacity_ptr,
-        &[],
+        &[state.exc_messages_ptr, state.exc_args_ptr],
         &[
             state.exc_codes_ptr,
-            state.exc_messages_ptr,
-            state.exc_args_ptr,
             state.exc_causes_ptr,
         ],
         INITIAL_EXC_TABLE_CAPACITY,
@@ -359,8 +374,6 @@ pub(crate) fn emit_new_exception_function<'ctx>(
     )?;
     for (table, value, name) in [
         (state.exc_codes_ptr, code, "exc_new_code"),
-        (state.exc_messages_ptr, message, "exc_new_message"),
-        (state.exc_args_ptr, args, "exc_new_args"),
         (
             state.exc_causes_ptr,
             state.i32_type.const_int(EXC_NO_CAUSE, false),
@@ -368,6 +381,16 @@ pub(crate) fn emit_new_exception_function<'ctx>(
         ),
     ] {
         let slot = emit_exc_field_ptr(state, table, id, name)?;
+        state
+            .builder
+            .build_store(slot, value)
+            .map_err(builder_error)?;
+    }
+    for (table, value, name) in [
+        (state.exc_messages_ptr, message, "exc_new_message"),
+        (state.exc_args_ptr, args, "exc_new_args"),
+    ] {
+        let slot = emit_id_table_slot(state, table, state.f64_type.into(), id, name)?;
         state
             .builder
             .build_store(slot, value)
@@ -523,8 +546,8 @@ pub(crate) fn emit_exc_matches_function<'ctx>(
 pub(crate) fn emit_new_exception_call<'ctx>(
     state: &CompilerState<'ctx>,
     code: IntValue<'ctx>,
-    message: IntValue<'ctx>,
-    args: IntValue<'ctx>,
+    message: FloatValue<'ctx>,
+    args: FloatValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
     Ok(state
         .builder
@@ -564,7 +587,7 @@ pub(crate) fn emit_construct_exception<'ctx>(
         emit_list_append_value(state, unit, args_tuple, arg.runtime)?;
     }
     let message = emit_exception_message(state, code, args)?;
-    let instance = emit_new_exception_call(state, code, message, args_id)?;
+    let instance = emit_new_exception_call(state, code, message, args_tuple.payload())?;
     Ok(RuntimeValue::new(
         // exception table id, generation 0 (the exception table never recycles)
         emit_pack_id(state, instance, state.i32_type.const_zero(), "exc_instance_f64")?,
@@ -580,10 +603,8 @@ fn emit_exception_message<'ctx>(
     state: &mut CompilerState<'ctx>,
     code: IntValue<'ctx>,
     args: &[StackValueInfo<'ctx>],
-) -> Result<IntValue<'ctx>, String> {
-    let empty = state
-        .i32_type
-        .const_int(string_id(state, "")? as u64, false);
+) -> Result<FloatValue<'ctx>, String> {
+    let empty = state.f64_type.const_float(string_id(state, "")? as f64);
     if args.len() != 1 {
         return Ok(empty);
     }
@@ -610,7 +631,7 @@ fn emit_exception_message<'ctx>(
     let code_is_key = match code.get_zero_extended_constant() {
         Some(EXC_CODE_KEY) => None,
         // string table id
-        Some(_) => return emit_id_index(state, text.payload(), "exc_message_id"),
+        Some(_) => return Ok(text.payload()),
         None => Some(
             state
                 .builder
@@ -626,7 +647,7 @@ fn emit_exception_message<'ctx>(
     let arg_is_string = match known {
         Some(TAG_STRING) => None,
         // string table id
-        Some(_) => return emit_id_index(state, text.payload(), "exc_message_id"),
+        Some(_) => return Ok(text.payload()),
         None => Some(
             state
                 .builder
@@ -651,7 +672,7 @@ fn emit_exception_message<'ctx>(
         (None, None) => {
             let quoted = quote_text(state, text)?;
             // string table id
-            return emit_id_index(state, quoted.payload(), "exc_message_id");
+            return Ok(quoted.payload());
         }
         (Some(left), Some(right)) => state
             .builder
@@ -704,8 +725,7 @@ fn emit_exception_message<'ctx>(
         .build_load(state.f64_type, result_ptr, "exc_message_load")
         .map_err(builder_error)?
         .into_float_value();
-    // string table id
-    emit_id_index(state, message, "exc_message_id")
+    Ok(message)
 }
 
 /// The instance id for a value being raised: an exception is already one, a
@@ -804,14 +824,8 @@ pub(crate) fn emit_exception_attribute<'ctx>(
     let id = emit_id_index(state, receiver.payload(), "exc_attr_id")?;
     match name {
         "args" => {
-            let args = emit_exc_field(state, state.exc_args_ptr, id, "exc_attr_args")?;
-            Ok(RuntimeValue::new(
-                state
-                .builder
-                .build_unsigned_int_to_float(args, state.f64_type, "exc_attr_args_f64")
-                .map_err(builder_error)?,
-                tag_const(state, TAG_TUPLE),
-            ))
+            let args = emit_exc_value_field(state, state.exc_args_ptr, id, "exc_attr_args")?;
+            Ok(RuntimeValue::new(args, tag_const(state, TAG_TUPLE)))
         }
         "__cause__" => {
             let cause = emit_exc_field(state, state.exc_causes_ptr, id, "exc_attr_cause")?;
@@ -871,9 +885,7 @@ pub(crate) fn emit_raise_builtin<'ctx>(
     message: &str,
 ) -> Result<(), String> {
     let code_value = state.i32_type.const_int(code, false);
-    let message_id = state
-        .i32_type
-        .const_int(string_id(state, message)? as u64, false);
+    let message_id = state.f64_type.const_float(string_id(state, message)? as f64);
     let args_id = allocate_list(state, unit)?;
     let args_tuple = RuntimeValue::new(
         state
@@ -884,7 +896,7 @@ pub(crate) fn emit_raise_builtin<'ctx>(
     );
     let text = runtime_string_value(state, string_id(state, message)?)?;
     emit_list_append_value(state, unit, args_tuple, text)?;
-    let instance = emit_new_exception_call(state, code_value, message_id, args_id)?;
+    let instance = emit_new_exception_call(state, code_value, message_id, args_tuple.payload())?;
     store_raised(state, code_value, instance)?;
     emit_raise_transfer(state, unit, instruction)
 }
@@ -1145,9 +1157,7 @@ pub(crate) fn emit_zero_division_check<'ctx>(
     state.builder.position_at_end(raise_bb);
     let code = state.i32_type.const_int(EXC_CODE_ZERO_DIVISION, false);
     let message = zero_division_message(symbol);
-    let message_id = state
-        .i32_type
-        .const_int(string_id(state, message)? as u64, false);
+    let message_id = state.f64_type.const_float(string_id(state, message)? as f64);
     let args_id = allocate_list(state, unit)?;
     let args_tuple = RuntimeValue::new(
         state
@@ -1158,7 +1168,7 @@ pub(crate) fn emit_zero_division_check<'ctx>(
     );
     let text = runtime_string_value(state, string_id(state, message)?)?;
     emit_list_append_value(state, unit, args_tuple, text)?;
-    let instance = emit_new_exception_call(state, code, message_id, args_id)?;
+    let instance = emit_new_exception_call(state, code, message_id, args_tuple.payload())?;
     store_raised(state, code, instance)?;
     state
         .builder
@@ -1850,8 +1860,9 @@ pub(crate) fn emit_uncaught_report<'ctx>(
         .build_load(state.i32_type, state.exc_value_ptr, "uncaught_instance")
         .map_err(builder_error)?
         .into_int_value();
-    let message_id = emit_exc_field(state, state.exc_messages_ptr, instance, "uncaught_message_id")?;
-    let message_len = emit_string_len(state, message_id)?;
+    let message_id = emit_exc_value_field(state, state.exc_messages_ptr, instance, "uncaught_message_id")?;
+    let message_index = emit_id_index(state, message_id, "uncaught_message_index")?;
+    let message_len = emit_string_len(state, message_index)?;
     let has_message = state
         .builder
         .build_int_compare(
@@ -1878,7 +1889,7 @@ pub(crate) fn emit_uncaught_report<'ctx>(
         state.i32_type.const_int(colon_len as u64, false),
         "write_exc_colon",
     )?;
-    let message_ptr = emit_string_ptr(state, message_id)?;
+    let message_ptr = emit_string_ptr(state, message_index)?;
     write_bytes(state, message_ptr, message_len, "write_exc_message")?;
     state
         .builder

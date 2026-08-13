@@ -72,8 +72,8 @@ static const int32_t *pyib_gc_next_object_id = NULL;
 /* The same for the exception tables and the in-flight exception. An exception
  * instance holds a message (a string id) and an args tuple (a list id), both of
  * which are sweepable. */
-static const int32_t *const *pyib_gc_exc_messages = NULL;
-static const int32_t *const *pyib_gc_exc_args = NULL;
+static double *const *pyib_gc_exc_messages = NULL;
+static double *const *pyib_gc_exc_args = NULL;
 static const int32_t *const *pyib_gc_exc_causes = NULL;
 static const int32_t *pyib_gc_next_exc_id = NULL;
 static const int32_t *pyib_gc_exc_value = NULL;
@@ -110,8 +110,8 @@ void pyib_gc_register_objects(const void *attrs, const void *next_id) {
 void pyib_gc_register_exceptions(const void *messages, const void *args, const void *causes,
                                  const void *next_id, const void *in_flight,
                                  const void *current) {
-    pyib_gc_exc_messages = (const int32_t *const *)messages;
-    pyib_gc_exc_args = (const int32_t *const *)args;
+    pyib_gc_exc_messages = (double *const *)messages;
+    pyib_gc_exc_args = (double *const *)args;
     pyib_gc_exc_causes = (const int32_t *const *)causes;
     pyib_gc_next_exc_id = (const int32_t *)next_id;
     pyib_gc_exc_value = (const int32_t *)in_flight;
@@ -223,10 +223,10 @@ static void mark_exception(PyibMarks *marks, int32_t instance) {
         return;
     }
     if (pyib_gc_exc_messages != NULL && *pyib_gc_exc_messages != NULL) {
-        mark_value(marks, (double)(uint32_t)(*pyib_gc_exc_messages)[instance], PYIB_TAG_STRING);
+        mark_value(marks, (*pyib_gc_exc_messages)[instance], PYIB_TAG_STRING);
     }
     if (pyib_gc_exc_args != NULL && *pyib_gc_exc_args != NULL) {
-        mark_value(marks, (double)(uint32_t)(*pyib_gc_exc_args)[instance], PYIB_TAG_TUPLE);
+        mark_value(marks, (*pyib_gc_exc_args)[instance], PYIB_TAG_TUPLE);
     }
     if (pyib_gc_exc_causes != NULL && *pyib_gc_exc_causes != NULL) {
         mark_exception(marks, (*pyib_gc_exc_causes)[instance]);

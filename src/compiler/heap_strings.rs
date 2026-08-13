@@ -467,14 +467,8 @@ pub(crate) fn emit_to_string<'ctx>(
         Some(TAG_EXCEPTION) => {
             // exception table id
             let id = emit_id_index(state, value.runtime.payload(), "str_exc_id")?;
-            let message = emit_exc_field(state, state.exc_messages_ptr, id, "str_exc_message")?;
-            Ok(RuntimeValue::new(
-                state
-                .builder
-                .build_unsigned_int_to_float(message, state.f64_type, "str_exc_message_f64")
-                .map_err(builder_error)?,
-                tag_const(state, TAG_STRING),
-            ))
+            let message = emit_exc_value_field(state, state.exc_messages_ptr, id, "str_exc_message")?;
+            Ok(RuntimeValue::new(message, tag_const(state, TAG_STRING)))
         }
         Some(other) => Err(format!(
             "str() of a value with tag {other} is not supported"
