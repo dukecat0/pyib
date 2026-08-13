@@ -230,15 +230,13 @@ pub(crate) fn emit_string_ptr<'ctx>(
         .build_load(state.ptr_type, state.string_ptrs_ptr, "string_ptrs_base")
         .map_err(builder_error)?
         .into_pointer_value();
-    // The generation off, because the string table recycles its rows -- see
-    // `id_row`. An id read back out of the exception table's `messages` column
-    // arrives here already an `i32` and packed, which is why this belongs at
-    // the accessor rather than where a payload becomes an integer.
-    let row = id_row(state, id, "string_ptr")?;
+    // `id` is already the row: the call site ran `emit_id_index`, which masks
+    // the generation off. The string table recycles its rows, which is why the
+    // mask has to happen somewhere; it is at the conversion, not here.
     let slot = unsafe {
         state
             .builder
-            .build_in_bounds_gep(state.ptr_type, base, &[row], "string_ptr_slot")
+            .build_in_bounds_gep(state.ptr_type, base, &[id], "string_ptr_slot")
             .map_err(builder_error)?
     };
     Ok(state
@@ -258,11 +256,10 @@ pub(crate) fn emit_string_len<'ctx>(
         .build_load(state.ptr_type, state.string_lengths_ptr, "string_lengths_base")
         .map_err(builder_error)?
         .into_pointer_value();
-    let row = id_row(state, id, "string_len")?;
     let slot = unsafe {
         state
             .builder
-            .build_in_bounds_gep(state.i32_type, base, &[row], "string_len_slot")
+            .build_in_bounds_gep(state.i32_type, base, &[id], "string_len_slot")
             .map_err(builder_error)?
     };
     Ok(state
@@ -414,7 +411,8 @@ pub(crate) fn emit_string_to_number<'ctx>(
                 known_argparser_id: None,
             }],
         )?;
-        let instance_id = float_to_i32(state, instance.payload(), "parse_error_instance")?;
+        // exception table id
+        let instance_id = emit_id_index(state, instance.payload(), "parse_error_instance")?;
         store_raised(state, code, instance_id)?;
         emit_raise_transfer(state, unit, instruction)?;
     } else {
@@ -467,7 +465,8 @@ pub(crate) fn emit_to_string<'ctx>(
         // in CPython, which needs a list to format: those keep an empty
         // message here, and only `print(e)` shows them.
         Some(TAG_EXCEPTION) => {
-            let id = float_to_i32(state, value.runtime.payload(), "str_exc_id")?;
+            // exception table id
+            let id = emit_id_index(state, value.runtime.payload(), "str_exc_id")?;
             let message = emit_exc_field(state, state.exc_messages_ptr, id, "str_exc_message")?;
             Ok(RuntimeValue::new(
                 state

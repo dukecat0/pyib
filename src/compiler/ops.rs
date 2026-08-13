@@ -757,7 +757,8 @@ pub(crate) fn emit_dict_contains<'ctx>(
     dict: RuntimeValue<'ctx>,
     key: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let id = float_to_i32(state, dict.payload(), "dict_contains_id")?;
+    // dict table id
+    let id = emit_id_index(state, dict.payload(), "dict_contains_id")?;
     let found = emit_dict_find_index(state, unit, id, key)?;
     state
         .builder
@@ -1057,6 +1058,11 @@ where
 }
 
 
+/// A *number* payload as an `i32`: a subscript, a length, a character offset.
+///
+/// Only numbers go through this. An id payload must use `emit_id_index`, which
+/// masks the generation off; the two are not interchangeable, because an
+/// `fptoui` straight to `i32` is poison on a 53-bit id.
 pub(crate) fn float_to_i32<'ctx>(
     state: &CompilerState<'ctx>,
     value: FloatValue<'ctx>,
@@ -1070,36 +1076,71 @@ pub(crate) fn float_to_i32<'ctx>(
 
 /// The bits of an id that name its table *row*, with the generation dropped.
 ///
-/// MEMORY.md Layer 1: a runtime id is 24 bits of index under 7 of generation
-/// (the layout is in `runtime/pyib_rt.h`), so the id a value carries is not an
-/// index and using it as one reads far off the end of the table.
+/// An id payload is a double holding a 32-bit index under 21 bits of generation
+/// (the layout is in `runtime/pyib_id.h`), so the id a value carries is not an
+/// index and using it as one reads far off the end of the table. Converting via
+/// `i64` first and masking to 32 bits is what makes the extraction safe for a
+/// 53-bit id: an `fptoui` straight to `i32` is poison once the generation bits
+/// are set, which is exactly the mistake this exists to avoid.
 ///
-/// This is emitted at the *table accessors* rather than at the ~44 places that
-/// convert a payload to an `i32`, and that is the whole reason the change was
-/// tractable: an id reaches a row through `emit_list_value_ptr`,
-/// `emit_dict_i32_slot`, `emit_string_ptr`, `emit_slot_base` and their
-/// siblings, whichever route it took to become an `i32` -- out of a payload, or
-/// read back out of the exception table's `messages` column, which stores the
-/// packed id whole. Masking at the accessor covers both; masking at the
-/// conversion would have covered only the first, and the second is exactly the
-/// case that would have been missed.
-///
-/// The three tables that do *not* recycle -- exceptions, objects, generators --
-/// mint their ids in generated code and carry no generation, so their
-/// accessors deliberately do not call this. An `and` there would be harmless
-/// today and wrong the moment one of those tables passed 2^24 rows.
-pub(crate) fn id_row<'ctx>(
+/// Only id payloads go through this. A *number* -- a subscript, a length, a
+/// character offset -- has no generation to drop and keeps using
+/// `float_to_i32`; the two are not interchangeable.
+pub(crate) fn emit_id_index<'ctx>(
     state: &CompilerState<'ctx>,
-    id: IntValue<'ctx>,
+    id: FloatValue<'ctx>,
     name: &str,
 ) -> Result<IntValue<'ctx>, String> {
-    state
+    let wide = state
+        .builder
+        .build_float_to_unsigned_int(id, state.context.i64_type(), &format!("{name}_i64"))
+        .map_err(builder_error)?;
+    let masked = state
         .builder
         .build_and(
-            id,
-            state.i32_type.const_int(ID_INDEX_MASK, false),
-            &format!("{name}_row"),
+            wide,
+            state.context.i64_type().const_int(ID_INDEX_MASK, false),
+            &format!("{name}_index"),
         )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_int_truncate(masked, state.i32_type, name)
+        .map_err(builder_error)
+}
+
+/// An id payload built from an index and a generation: the generation above bit
+/// 32, the index below it, as one exact double. The mirror of `emit_id_index`.
+///
+/// The generation arrives already within `PYIB_ID_GEN_BITS`; the runtime's
+/// `pyib_id_pack` masks it again, and the emitter never mints a nonzero one --
+/// that is Task 3.
+pub(crate) fn emit_pack_id<'ctx>(
+    state: &CompilerState<'ctx>,
+    index: IntValue<'ctx>,
+    generation: IntValue<'ctx>,
+    name: &str,
+) -> Result<FloatValue<'ctx>, String> {
+    let i64_type = state.context.i64_type();
+    let wide_index = state
+        .builder
+        .build_int_z_extend(index, i64_type, &format!("{name}_index"))
+        .map_err(builder_error)?;
+    let wide_gen = state
+        .builder
+        .build_int_z_extend(generation, i64_type, &format!("{name}_gen"))
+        .map_err(builder_error)?;
+    let shifted = state
+        .builder
+        .build_left_shift(wide_gen, i64_type.const_int(32, false), &format!("{name}_gen_shifted"))
+        .map_err(builder_error)?;
+    let bits = state
+        .builder
+        .build_or(wide_index, shifted, &format!("{name}_bits"))
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unsigned_int_to_float(bits, state.f64_type, name)
         .map_err(builder_error)
 }
 
@@ -1168,7 +1209,8 @@ pub(crate) fn emit_truthy<'ctx>(
                     let empty = state.string_values[id].is_empty();
                     return Ok(bool_type.const_int(u64::from(!empty), false));
                 }
-                let id = float_to_i32(state, value.runtime.payload(), "truthy_string_id")?;
+                // string table id
+                let id = emit_id_index(state, value.runtime.payload(), "truthy_string_id")?;
                 let len = emit_string_len(state, id)?;
                 state
                     .builder
@@ -1284,7 +1326,8 @@ pub(crate) fn emit_truthy<'ctx>(
     state.builder.position_at_end(rest_bb);
     let (string_bb, mut rest_bb) = next_check(state, &[TAG_STRING, TAG_PATH], "string")?;
     state.builder.position_at_end(string_bb);
-    let id = float_to_i32(state, value.runtime.payload(), "truthy_dyn_string_id")?;
+    // string table id
+    let id = emit_id_index(state, value.runtime.payload(), "truthy_dyn_string_id")?;
     let len = emit_string_len(state, id)?;
     let non_empty = state
         .builder

@@ -437,10 +437,11 @@ mod tests {
 
     /// The text of every element of a list of strings.
     /// The row an id names, with its generation masked off. Must agree with
-    /// `PYIB_ID_INDEX_MASK_LEGACY` in runtime/pyib_rt.h; `id_layout_matches_the_runtime_header`
+    /// `PYIB_ID_INDEX_MASK` in runtime/pyib_id.h; `id_layout_matches_the_runtime_header`
     /// below is what holds the three spellings of it together.
     fn row(id: f64) -> usize {
-        (id as u32 as usize) & ((1 << 24) - 1)
+        // The low 32 bits: `as u32` drops the generation above bit 32.
+        id as u32 as usize
     }
 
     fn pieces(list: f64) -> Vec<String> {
@@ -477,7 +478,7 @@ mod tests {
         static pyib_dict_lengths: *mut i32;
         // Not in `RUNTIME_API` -- generated code reaches it through
         // `pyib_region_exit` -- so it is named here for the reuse test.
-        fn pyib_list_release(packed: i32);
+        fn pyib_list_release(packed: f64);
     }
 
     /// Build real lists, one per row, and return their ids as payloads.
@@ -696,11 +697,9 @@ mod tests {
         for _ in 0..400 {
             let id = unsafe { pyib_list_new() };
             assert_eq!(row(id), previous + 1, "rows are handed out one at a time");
-            assert_eq!(
-                id as u32 >> 24,
-                1,
-                "a row never used before is at generation 1, never 0"
-            );
+            // Generation 0: nothing has been released, and Task 3 is what
+            // bumps a generation on the way out.
+            assert_eq!(id as u64 >> 32, 0, "a fresh row is at generation 0");
             previous = row(id);
         }
         // The first list is still readable after all that reallocation.
@@ -746,30 +745,26 @@ mod tests {
         }
     }
 
-    /// A released row comes back with a new generation, and the id it was
-    /// handed out under no longer names it.
+    /// A released row is handed out again, and a double release does not hand
+    /// it out twice.
     ///
-    /// MEMORY.md Layer 1, and the whole reason the generation exists: without
-    /// it a stale id would still be in range and would read whatever moved in.
+    /// Task 3 bumps the generation on the way out, so the id a row was handed
+    /// out under stops naming it; until then the generation stays 0 and a
+    /// reused row keeps its id. The double-release guard matters regardless.
     #[test]
-    fn released_rows_come_back_with_a_new_generation() {
+    fn released_rows_are_handed_back_once() {
         let _tables = tables();
         let first = unsafe { pyib_list_new() };
-        unsafe { pyib_list_release(first as i32) };
+        unsafe { pyib_list_release(first) };
         let second = unsafe { pyib_list_new() };
         assert_eq!(row(first), row(second), "the row is handed out again");
-        assert_ne!(first, second, "but not under the same id");
-        assert_eq!(
-            second as u32 >> 24,
-            (first as u32 >> 24) + 1,
-            "the generation moved on by one"
-        );
+        assert_eq!(first, second, "same id until Task 3 bumps the generation");
 
         // A double release must not put the row on the free list twice: two
         // holders of one row is the failure this guards.
         unsafe {
-            pyib_list_release(second as i32);
-            pyib_list_release(second as i32);
+            pyib_list_release(second);
+            pyib_list_release(second);
         }
         let third = unsafe { pyib_list_new() };
         let fourth = unsafe { pyib_list_new() };

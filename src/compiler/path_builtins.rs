@@ -673,7 +673,8 @@ pub(crate) fn emit_path_normpath<'ctx>(
             .build_select(kept_empty, zero, last_index, "norm_pop_len")
             .map_err(builder_error)?
             .into_int_value();
-        let kept_id_i32 = float_to_i32(state, kept.payload(), "norm_kept_id")?;
+        // list table id
+        let kept_id_i32 = emit_id_index(state, kept.payload(), "norm_kept_id")?;
         let len_ptr = emit_list_length_ptr(state, unit, kept_id_i32)?;
         state
             .builder

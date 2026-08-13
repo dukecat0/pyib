@@ -27,7 +27,7 @@
  * to release, and one thing worth releasing is not a tagged value at all. See
  * `PYIB_RELEASE_SLOTS`. */
 typedef struct {
-    int32_t id;
+    double id;
     int32_t kind;
 } PyibTracked;
 
@@ -56,7 +56,7 @@ int32_t pyib_region_tracked_count(void) {
     return pyib_region_log_len;
 }
 
-void pyib_region_tracked_at(int32_t index, int32_t *out_id, int32_t *out_kind) {
+void pyib_region_tracked_at(int32_t index, double *out_id, int32_t *out_kind) {
     if (index < 0 || index >= pyib_region_log_len) {
         *out_id = 0;
         *out_kind = 0;
@@ -67,7 +67,7 @@ void pyib_region_tracked_at(int32_t index, int32_t *out_id, int32_t *out_kind) {
 }
 
 /* Append one entry, or drop it if the log cannot grow. */
-static void pyib_region_log_push(int32_t id, int32_t kind) {
+static void pyib_region_log_push(double id, int32_t kind) {
     if (pyib_region_log_len == pyib_region_log_capacity) {
         int32_t capacity = pyib_region_log_capacity ? pyib_region_log_capacity * 2 : 64;
         PyibTracked *grown =
@@ -87,7 +87,7 @@ static void pyib_region_log_push(int32_t id, int32_t kind) {
 }
 
 void pyib_region_track(double id, int32_t tag) {
-    pyib_region_log_push((int32_t)(uint32_t)id, tag);
+    pyib_region_log_push(id, tag);
 }
 
 /* An instance, by the id of its attribute storage.
@@ -97,7 +97,7 @@ void pyib_region_track(double id, int32_t tag) {
  * value payload. Converting it to a double at the call site and back here would
  * be a round trip through the FPU for nothing. */
 void pyib_region_track_slots(int32_t slots_id) {
-    pyib_region_log_push(slots_id, PYIB_RELEASE_SLOTS);
+    pyib_region_log_push((double)(uint32_t)slots_id, PYIB_RELEASE_SLOTS);
 }
 
 /* Free one tracked value's buffers and hand its row back.
@@ -108,8 +108,8 @@ void pyib_region_track_slots(int32_t slots_id) {
  * suite catches on 89 programs, rather than a heap corruption that appears
  * somewhere else entirely. It is stronger now: the id a mistaken frame still
  * holds names a generation the row no longer wears, so the read traps at
- * `pyib_id_index_gen` and names the table it happened in. */
-static void pyib_release(int32_t id, int32_t kind) {
+ * `pyib_id_index_checked` and names the table it happened in. */
+static void pyib_release(double id, int32_t kind) {
     switch (kind) {
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:

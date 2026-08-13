@@ -15,7 +15,7 @@
  * with its generation bumped, so `pyib_next_list_id` is the high-water mark of
  * rows live *at once* rather than a count of every row ever handed out -- which
  * is what stops a loop that builds and drops one list per iteration from
- * growing the table with the iteration count. `pyib_id_index_gen` bounds-checks
+ * growing the table with the iteration count. `pyib_id_index_checked` bounds-checks
  * against that watermark and checks the generation too, because the watermark
  * on its own stops being evidence of anything once a row can be handed out
  * twice. MEMORY.md Layer 1, and the id layout is in pyib_rt.h.
@@ -43,9 +43,8 @@ double **pyib_list_value_ptrs = NULL;
 int32_t **pyib_list_tag_ptrs = NULL;
 int32_t *pyib_list_lengths = NULL;
 int32_t *pyib_list_capacities = NULL;
-int32_t *pyib_list_generations = NULL;
-/* Widened generation column (runtime/pyib_id.h), grown beside the legacy one
- * and still all zero -- nothing reads it until Task 3. */
+/* The generation column (runtime/pyib_id.h). Zero-initialised and not yet
+ * bumped -- that is Task 3. */
 uint32_t *pyib_list_gens = NULL;
 int32_t pyib_next_list_id = 0;
 int32_t pyib_list_table_capacity = 0;
@@ -56,7 +55,6 @@ double **pyib_dict_values = NULL;
 int32_t **pyib_dict_value_tags = NULL;
 int32_t *pyib_dict_lengths = NULL;
 int32_t *pyib_dict_capacities = NULL;
-int32_t *pyib_dict_generations = NULL;
 uint32_t *pyib_dict_gens = NULL;
 int32_t pyib_next_dict_id = 0;
 int32_t pyib_dict_table_capacity = 0;
@@ -123,9 +121,6 @@ static int32_t grown_table_capacity(int32_t capacity, int32_t initial) {
  * inline, the one that runs once per table doubling does not. */
 __attribute__((noinline)) static int32_t list_fresh_row(void) {
     int32_t id = pyib_next_list_id;
-    if (id > PYIB_ID_INDEX_MASK_LEGACY) {
-        pyib_trap_bad_id("list", id, PYIB_ID_INDEX_MASK_LEGACY);
-    }
     if (id >= pyib_list_table_capacity) {
         int32_t capacity =
             grown_table_capacity(pyib_list_table_capacity, PYIB_INITIAL_LIST_TABLE_CAPACITY);
@@ -133,12 +128,9 @@ __attribute__((noinline)) static int32_t list_fresh_row(void) {
         pyib_list_tag_ptrs = realloc(pyib_list_tag_ptrs, (size_t)capacity * sizeof(int32_t *));
         pyib_list_lengths = realloc(pyib_list_lengths, (size_t)capacity * sizeof(int32_t));
         pyib_list_capacities = realloc(pyib_list_capacities, (size_t)capacity * sizeof(int32_t));
-        pyib_list_generations =
-            realloc(pyib_list_generations, (size_t)capacity * sizeof(int32_t));
         pyib_list_gens = realloc(pyib_list_gens, (size_t)capacity * sizeof(uint32_t));
         pyib_list_table_capacity = capacity;
     }
-    pyib_list_generations[id] = 1;
     pyib_list_gens[id] = 0;
     pyib_next_list_id = id + 1;
     /* Every fresh row is allocation the collector's trigger counts. Only the
@@ -174,7 +166,7 @@ double pyib_list_new(void) {
      * contract at the top of pool.h. */
     pyib_list_value_ptrs[id] = pyib_pool_alloc(PYIB_INITIAL_LIST_CAPACITY * sizeof(double));
     pyib_list_tag_ptrs[id] = pyib_pool_alloc(PYIB_INITIAL_LIST_CAPACITY * sizeof(int32_t));
-    return (double)(uint32_t)pyib_id_pack_legacy(id, pyib_list_generations[id]);
+    return pyib_id_pack(id, pyib_list_gens[id]);
 }
 
 /* Make room to write at `index`.
@@ -489,8 +481,8 @@ void pyib_list_extend(double list, double source) {
  * analysis reads as an empty container -- a wrong answer the differential suite
  * catches -- instead of through a freed pointer.
  */
-void pyib_list_release(int32_t packed) {
-    int32_t id = pyib_id_of(packed);
+void pyib_list_release(double packed) {
+    int32_t id = pyib_id_index_of(packed);
     if (id < 0 || id >= pyib_next_list_id) {
         return;
     }
@@ -506,11 +498,8 @@ void pyib_list_release(int32_t packed) {
     pyib_list_value_ptrs[id] = NULL;
     pyib_list_tag_ptrs[id] = NULL;
     pyib_list_capacities[id] = 0;
-    /* Bumped before the row can be handed out again, so an id issued against
-     * the previous occupant no longer matches what the row wears. */
-    pyib_list_generations[id] = pyib_id_next_generation(pyib_list_generations[id]);
-    /* The free list is threaded through `lengths`, which a row with no buffer
-     * has no use for. MEMORY.md Layer 1: the list costs no memory. */
+    /* Task 3 bumps the generation here, so an id issued against the previous
+     * occupant no longer matches what the row wears. */
     pyib_list_lengths[id] = pyib_list_free_head;
     pyib_list_free_head = id;
 }
@@ -528,13 +517,11 @@ void pyib_list_free_all(void) {
     free(pyib_list_tag_ptrs);
     free(pyib_list_lengths);
     free(pyib_list_capacities);
-    free(pyib_list_generations);
     free(pyib_list_gens);
     pyib_list_value_ptrs = NULL;
     pyib_list_tag_ptrs = NULL;
     pyib_list_lengths = NULL;
     pyib_list_capacities = NULL;
-    pyib_list_generations = NULL;
     pyib_list_gens = NULL;
     pyib_next_list_id = 0;
     pyib_list_table_capacity = 0;
@@ -546,9 +533,6 @@ void pyib_list_free_all(void) {
 /* A row to build a dict in. Same shape as `list_take_row`; see there. */
 __attribute__((noinline)) static int32_t dict_fresh_row(void) {
     int32_t id = pyib_next_dict_id;
-    if (id > PYIB_ID_INDEX_MASK_LEGACY) {
-        pyib_trap_bad_id("dict", id, PYIB_ID_INDEX_MASK_LEGACY);
-    }
     if (id >= pyib_dict_table_capacity) {
         int32_t capacity =
             grown_table_capacity(pyib_dict_table_capacity, PYIB_INITIAL_DICT_TABLE_CAPACITY);
@@ -561,12 +545,9 @@ __attribute__((noinline)) static int32_t dict_fresh_row(void) {
         pyib_dict_key_hashes = realloc(pyib_dict_key_hashes, (size_t)capacity * sizeof(int32_t *));
         pyib_dict_index_slots = realloc(pyib_dict_index_slots, (size_t)capacity * sizeof(int32_t *));
         pyib_dict_index_masks = realloc(pyib_dict_index_masks, (size_t)capacity * sizeof(int32_t));
-        pyib_dict_generations =
-            realloc(pyib_dict_generations, (size_t)capacity * sizeof(int32_t));
         pyib_dict_gens = realloc(pyib_dict_gens, (size_t)capacity * sizeof(uint32_t));
         pyib_dict_table_capacity = capacity;
     }
-    pyib_dict_generations[id] = 1;
     pyib_dict_gens[id] = 0;
     pyib_next_dict_id = id + 1;
     pyib_gc_allocated++;
@@ -606,7 +587,7 @@ double pyib_dict_new(void) {
     }
     pyib_dict_index_slots[id] = slots;
     pyib_dict_index_masks[id] = PYIB_INITIAL_DICT_SLOTS - 1;
-    return (double)(uint32_t)pyib_id_pack_legacy(id, pyib_dict_generations[id]);
+    return pyib_id_pack(id, pyib_dict_gens[id]);
 }
 
 /* Resize the probe table to hold `entries` at half capacity and refill it.
@@ -806,8 +787,8 @@ double pyib_dict_items(double id_value) {
  * columns, the hashes, and the open-addressed index. `index_masks` is a scalar
  * column and is zeroed with the rest of the row.
  */
-void pyib_dict_release(int32_t packed) {
-    int32_t id = pyib_id_of(packed);
+void pyib_dict_release(double packed) {
+    int32_t id = pyib_id_index_of(packed);
     if (id < 0 || id >= pyib_next_dict_id) {
         return;
     }
@@ -834,7 +815,7 @@ void pyib_dict_release(int32_t packed) {
     pyib_dict_index_slots[id] = NULL;
     pyib_dict_capacities[id] = 0;
     pyib_dict_index_masks[id] = 0;
-    pyib_dict_generations[id] = pyib_id_next_generation(pyib_dict_generations[id]);
+    /* Task 3 bumps the generation here. */
     pyib_dict_lengths[id] = pyib_dict_free_head;
     pyib_dict_free_head = id;
 }
@@ -862,9 +843,7 @@ void pyib_dict_free_all(void) {
     free(pyib_dict_key_hashes);
     free(pyib_dict_index_slots);
     free(pyib_dict_index_masks);
-    free(pyib_dict_generations);
     free(pyib_dict_gens);
-    pyib_dict_generations = NULL;
     pyib_dict_gens = NULL;
     pyib_dict_free_head = -1;
     pyib_dict_key_values = NULL;
@@ -905,7 +884,6 @@ void pyib_dict_free_all(void) {
 double **pyib_slot_values = NULL;
 int32_t **pyib_slot_tags = NULL;
 int32_t *pyib_slot_counts = NULL;
-int32_t *pyib_slot_generations = NULL;
 uint32_t *pyib_slot_gens = NULL;
 int32_t pyib_next_slots_id = 0;
 int32_t pyib_slots_table_capacity = 0;
@@ -924,21 +902,15 @@ static int32_t pyib_slots_free_head = -1;
 
 __attribute__((noinline)) static int32_t slots_fresh_row(void) {
     int32_t id = pyib_next_slots_id;
-    if (id > PYIB_ID_INDEX_MASK_LEGACY) {
-        pyib_trap_bad_id("slots", id, PYIB_ID_INDEX_MASK_LEGACY);
-    }
     if (id >= pyib_slots_table_capacity) {
         int32_t capacity =
             grown_table_capacity(pyib_slots_table_capacity, PYIB_INITIAL_SLOTS_TABLE_CAPACITY);
         pyib_slot_values = realloc(pyib_slot_values, (size_t)capacity * sizeof(double *));
         pyib_slot_tags = realloc(pyib_slot_tags, (size_t)capacity * sizeof(int32_t *));
         pyib_slot_counts = realloc(pyib_slot_counts, (size_t)capacity * sizeof(int32_t));
-        pyib_slot_generations =
-            realloc(pyib_slot_generations, (size_t)capacity * sizeof(int32_t));
         pyib_slot_gens = realloc(pyib_slot_gens, (size_t)capacity * sizeof(uint32_t));
         pyib_slots_table_capacity = capacity;
     }
-    pyib_slot_generations[id] = 1;
     pyib_slot_gens[id] = 0;
     pyib_next_slots_id = id + 1;
     pyib_gc_allocated++;
@@ -956,7 +928,7 @@ static int32_t slots_take_row(void) {
 
 int32_t pyib_slots_new(int32_t count) {
     int32_t id = slots_take_row();
-    int32_t packed = pyib_id_pack_legacy(id, pyib_slot_generations[id]);
+    int32_t packed = (int32_t)pyib_id_pack(id, pyib_slot_gens[id]);
 
     pyib_slot_counts[id] = count;
     if (count <= 0) {
@@ -979,8 +951,8 @@ int32_t pyib_slots_new(int32_t count) {
     return packed;
 }
 
-void pyib_slots_release(int32_t packed) {
-    int32_t id = pyib_id_of(packed);
+void pyib_slots_release(double packed) {
+    int32_t id = pyib_id_index_of(packed);
     if (id < 0 || id >= pyib_next_slots_id) {
         return;
     }
@@ -994,7 +966,7 @@ void pyib_slots_release(int32_t packed) {
     pyib_pool_free(pyib_slot_tags[id], (size_t)count * sizeof(int32_t));
     pyib_slot_values[id] = NULL;
     pyib_slot_tags[id] = NULL;
-    pyib_slot_generations[id] = pyib_id_next_generation(pyib_slot_generations[id]);
+    /* Task 3 bumps the generation here. */
     pyib_slot_counts[id] = slots_free_link(pyib_slots_free_head);
     pyib_slots_free_head = id;
 }
@@ -1013,12 +985,10 @@ void pyib_slots_free_all(void) {
     free(pyib_slot_values);
     free(pyib_slot_tags);
     free(pyib_slot_counts);
-    free(pyib_slot_generations);
     free(pyib_slot_gens);
     pyib_slot_values = NULL;
     pyib_slot_tags = NULL;
     pyib_slot_counts = NULL;
-    pyib_slot_generations = NULL;
     pyib_slot_gens = NULL;
     pyib_next_slots_id = 0;
     pyib_slots_table_capacity = 0;

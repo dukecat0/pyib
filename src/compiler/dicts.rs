@@ -84,9 +84,9 @@ pub(crate) fn allocate_dict<'ctx>(
         .into_float_value();
     // Back to an `i32` immediately: the runtime hands the id back as a double
     // because that is the shape a value payload has, and every caller here
-    // wants the integer. The packed id stays inside 31 bits, so the round trip
-    // is exact and the generation rides along untouched.
-    float_to_i32(state, id, "dict_new_id")
+    // wants the table index. `emit_id_index` masks the generation off, which is
+    // 0 until Task 3, so the round trip is exact.
+    emit_id_index(state, id, "dict_new_id")
 }
 
 pub(crate) fn emit_dict_length<'ctx>(
@@ -94,7 +94,8 @@ pub(crate) fn emit_dict_length<'ctx>(
     unit: &UnitState<'ctx>,
     dict: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let id = float_to_i32(state, dict.payload(), "dict_len_id")?;
+    // dict table id
+    let id = emit_id_index(state, dict.payload(), "dict_len_id")?;
     let ptr = emit_dict_length_ptr(state, unit, id)?;
     Ok(state
         .builder
@@ -113,7 +114,8 @@ pub(crate) fn emit_dict_load_key<'ctx>(
     key: RuntimeValue<'ctx>,
     missing: Option<&PyInstruction>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let id = float_to_i32(state, dict.payload(), "dict_load_id")?;
+    // dict table id
+    let id = emit_id_index(state, dict.payload(), "dict_load_id")?;
     let index = emit_dict_find_index(state, unit, id, key)?;
     if let Some(instruction) = missing {
         emit_missing_key_check(state, unit, instruction, index, key)?;
@@ -278,7 +280,7 @@ pub(crate) fn emit_dict_i32_slot<'ctx>(
     id: IntValue<'ctx>,
     name: &str,
 ) -> Result<PointerValue<'ctx>, String> {
-    emit_row_table_slot(state, base, state.i32_type.into(), id, name)
+    emit_id_table_slot(state, base, state.i32_type.into(), id, name)
 }
 
 pub(crate) fn emit_dict_key_values_slot<'ctx>(
@@ -319,7 +321,7 @@ pub(crate) fn emit_dict_ptr_slot<'ctx>(
     id: IntValue<'ctx>,
     name: &str,
 ) -> Result<PointerValue<'ctx>, String> {
-    emit_row_table_slot(state, base, state.ptr_type.into(), id, name)
+    emit_id_table_slot(state, base, state.ptr_type.into(), id, name)
 }
 
 pub(crate) fn emit_dict_key_values_base<'ctx>(

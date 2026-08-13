@@ -16,9 +16,9 @@ pub(crate) fn allocate_list<'ctx>(
         .into_float_value();
     // Back to an `i32` immediately: the runtime hands the id back as a double
     // because that is the shape a value payload has, and every caller here
-    // wants the integer. The packed id stays inside 31 bits, so the round trip
-    // is exact and the generation rides along untouched.
-    float_to_i32(state, id, "list_new_id")
+    // wants the table index. `emit_id_index` masks the generation off, which is
+    // 0 until Task 3, so the round trip is exact.
+    emit_id_index(state, id, "list_new_id")
 }
 
 pub(crate) fn emit_unit_return<'ctx>(
@@ -374,7 +374,8 @@ fn emit_sequence_iter_item<'ctx>(
 
         state.builder.position_at_end(dict_bb);
         let index = float_to_i32(state, current, "dict_iter_index")?;
-        let dict_id = float_to_i32(state, iter_marker.payload(), "dict_iter_id")?;
+        // dict table id
+        let dict_id = emit_id_index(state, iter_marker.payload(), "dict_iter_id")?;
         let key_value = state
             .builder
             .build_load(
@@ -641,7 +642,8 @@ pub(crate) fn emit_list_clear<'ctx>(
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let id = float_to_i32(state, list.payload(), "clear_list_id")?;
+    // list table id
+    let id = emit_id_index(state, list.payload(), "clear_list_id")?;
     let len_ptr = emit_list_length_ptr(state, unit, id)?;
     state
         .builder
@@ -674,7 +676,8 @@ pub(crate) fn emit_list_pop_at_index<'ctx>(
     list: RuntimeValue<'ctx>,
     index: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let id = float_to_i32(state, list.payload(), "pop_idx_list_id")?;
+    // list table id
+    let id = emit_id_index(state, list.payload(), "pop_idx_list_id")?;
     let pop_idx = float_to_i32(state, index.payload(), "pop_idx_index")?;
     let len_ptr = emit_list_length_ptr(state, unit, id)?;
     let len = state
@@ -995,7 +998,8 @@ pub(crate) fn emit_list_length<'ctx>(
     unit: &UnitState<'ctx>,
     list: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let id = float_to_i32(state, list.payload(), "list_len_id")?;
+    // list table id
+    let id = emit_id_index(state, list.payload(), "list_len_id")?;
     let ptr = emit_list_length_ptr(state, unit, id)?;
     Ok(state
         .builder
@@ -1056,7 +1060,8 @@ pub(crate) fn emit_list_load_index<'ctx>(
     list: RuntimeValue<'ctx>,
     index: IntValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let id = float_to_i32(state, list.payload(), "list_load_id")?;
+    // list table id
+    let id = emit_id_index(state, list.payload(), "list_load_id")?;
     let value_ptr = emit_list_value_ptr(state, unit, id, index)?;
     let tag_ptr = emit_list_tag_ptr(state, unit, id, index)?;
     let value = state
@@ -1079,7 +1084,8 @@ pub(crate) fn emit_list_store_index<'ctx>(
     index: IntValue<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    let id = float_to_i32(state, list.payload(), "list_store_id")?;
+    // list table id
+    let id = emit_id_index(state, list.payload(), "list_store_id")?;
     let value_ptr = emit_list_value_ptr(state, unit, id, index)?;
     let tag_ptr = emit_list_tag_ptr(state, unit, id, index)?;
     state
@@ -1093,6 +1099,14 @@ pub(crate) fn emit_list_store_index<'ctx>(
     Ok(())
 }
 
+/// One table slot, indexed by an id that has already had its generation masked
+/// off at the conversion site (`emit_id_index`).
+///
+/// Deliberately unchecked: the emitter does no bounds or generation check here,
+/// because the runtime's own accessors do both (`pyib_id_index_checked`), and a
+/// second check in generated code is the same cost paid twice. This is a cost
+/// decision, not an oversight -- Task 5 measures whether the fast path should
+/// check for itself.
 pub(crate) fn emit_id_table_slot<'ctx>(
     state: &CompilerState<'ctx>,
     table_ptr: PointerValue<'ctx>,
@@ -1113,29 +1127,12 @@ pub(crate) fn emit_id_table_slot<'ctx>(
     }
 }
 
-/// The same, for a table whose rows are recycled: the generation is masked off
-/// first, because an id is not an index.
-///
-/// This is the emitter's half of MEMORY.md Layer 1 and it is deliberately here
-/// -- at the accessors -- rather than at the ~44 payload-to-`i32` conversions.
-/// See `id_row` in ops.rs for why that is the safe end to put it.
-pub(crate) fn emit_row_table_slot<'ctx>(
-    state: &CompilerState<'ctx>,
-    table_ptr: PointerValue<'ctx>,
-    element_type: BasicTypeEnum<'ctx>,
-    id: IntValue<'ctx>,
-    name: &str,
-) -> Result<PointerValue<'ctx>, String> {
-    let row = id_row(state, id, name)?;
-    emit_id_table_slot(state, table_ptr, element_type, row, name)
-}
-
 pub(crate) fn emit_list_length_ptr<'ctx>(
     state: &CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
-    emit_row_table_slot(
+    emit_id_table_slot(
         state,
         unit.list_lengths_ptr,
         state.i32_type.into(),
@@ -1150,7 +1147,7 @@ pub(crate) fn emit_list_value_base_slot<'ctx>(
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
-    emit_row_table_slot(
+    emit_id_table_slot(
         state,
         unit.list_value_ptrs_ptr,
         state.ptr_type.into(),
@@ -1164,7 +1161,7 @@ pub(crate) fn emit_list_tag_base_slot<'ctx>(
     unit: &UnitState<'ctx>,
     id: IntValue<'ctx>,
 ) -> Result<PointerValue<'ctx>, String> {
-    emit_row_table_slot(
+    emit_id_table_slot(
         state,
         unit.list_tag_ptrs_ptr,
         state.ptr_type.into(),

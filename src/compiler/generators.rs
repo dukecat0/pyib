@@ -266,10 +266,8 @@ pub(crate) fn emit_make_generator<'ctx>(
     let _ = unit;
 
     Ok(RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(id, state.f64_type, "gen_id_f64")
-        .map_err(builder_error)?,
+        // generator table id, generation 0 (the generator table never recycles)
+        emit_pack_id(state, id, state.i32_type.const_zero(), "gen_id_f64")?,
         tag_const(state, TAG_GENERATOR),
     ))
 }
@@ -342,7 +340,8 @@ pub(crate) fn emit_generator_step<'ctx>(
         return Err("no generators in this program".to_owned());
     }
 
-    let id = float_to_i32(state, generator.payload(), "gen_step_id")?;
+    // generator table id
+    let id = emit_id_index(state, generator.payload(), "gen_step_id")?;
     let kind_slot = gen_i32_slot(state, state.gen_kind_ptr, id, "gen_step_kind_slot")?;
     let kind = state
         .builder

@@ -59,10 +59,8 @@ static void str_free(char *data) {
 char **pyib_string_ptrs = NULL;
 int32_t *pyib_string_lengths = NULL;
 int32_t *pyib_string_char_lengths = NULL;
-int32_t *pyib_string_generations = NULL;
-/* The widened generation column (runtime/pyib_id.h). Parallel to the legacy
- * `pyib_string_generations`; zero-initialised and not yet read by anyone --
- * that is Task 3. */
+/* The generation column (runtime/pyib_id.h). Zero-initialised and not yet
+ * bumped -- that is Task 3, which is what gives a stale id its trap. */
 uint32_t *pyib_string_gens = NULL;
 int32_t pyib_next_string_id = 0;
 int32_t pyib_string_table_capacity = 0;
@@ -94,8 +92,6 @@ static void str_reserve(int32_t id) {
     pyib_string_lengths = realloc(pyib_string_lengths, (size_t)capacity * sizeof(int32_t));
     pyib_string_char_lengths =
         realloc(pyib_string_char_lengths, (size_t)capacity * sizeof(int32_t));
-    pyib_string_generations =
-        realloc(pyib_string_generations, (size_t)capacity * sizeof(int32_t));
     pyib_string_gens = realloc(pyib_string_gens, (size_t)capacity * sizeof(uint32_t));
     pyib_string_table_capacity = capacity;
 }
@@ -110,11 +106,7 @@ static void str_reserve(int32_t id) {
  * inline, the one that runs once per table growth does not. */
 __attribute__((noinline)) static int32_t str_fresh_row(void) {
     int32_t id = pyib_next_string_id;
-    if (id > PYIB_ID_INDEX_MASK_LEGACY) {
-        pyib_trap_bad_id("string", id, PYIB_ID_INDEX_MASK_LEGACY);
-    }
     str_reserve(id);
-    pyib_string_generations[id] = 1;
     pyib_string_gens[id] = 0;
     pyib_next_string_id = id + 1;
     pyib_gc_allocated++;
@@ -124,10 +116,8 @@ __attribute__((noinline)) static int32_t str_fresh_row(void) {
 /* A row to build a string in, and the generation it will wear.
  *
  * A recycled row when the free list has one, and the watermark otherwise. The
- * generation is already sitting in the row: `pyib_str_release` bumped it on the
- * way out, and a row that has never been used starts at 1 -- never 0, which is
- * what compile-time constants wear and what makes a missed unpack anywhere else
- * fail on the first string a program builds. */
+ * generation is already sitting in the row: `pyib_str_release` bumps it on the
+ * way out (Task 3), and a row that has never been used starts at 0. */
 static int32_t str_take_row(void) {
     int32_t id = pyib_string_free_head;
     if (id >= 0) {
@@ -145,7 +135,6 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
     pyib_string_ptrs = malloc((size_t)count * sizeof(char *));
     pyib_string_lengths = malloc((size_t)count * sizeof(int32_t));
     pyib_string_char_lengths = malloc((size_t)count * sizeof(int32_t));
-    pyib_string_generations = malloc((size_t)count * sizeof(int32_t));
     pyib_string_gens = malloc((size_t)count * sizeof(uint32_t));
     for (int32_t i = 0; i < count; i++) {
         /* Constants point at static globals in the generated module, so the
@@ -157,7 +146,6 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
          * generated module as a bare index, so this is the one range of the
          * table whose ids carry nothing above the index. `pyib_str_release`
          * refuses them, so the row never comes back round to be bumped. */
-        pyib_string_generations[i] = 0;
         pyib_string_gens[i] = 0;
     }
     pyib_string_table_capacity = count;
@@ -186,7 +174,7 @@ double pyib_str_adopt(char *buffer, int32_t length) {
     pyib_string_lengths[id] = length;
     /* Counted on demand; see pyib_str_char_count. */
     pyib_string_char_lengths[id] = -1;
-    return (double)(uint32_t)pyib_id_pack_legacy(id, pyib_string_generations[id]);
+    return pyib_id_pack(id, pyib_string_gens[id]);
 }
 
 double pyib_str_new(const char *data, int32_t length) {
@@ -204,8 +192,8 @@ double pyib_str_new(const char *data, int32_t length) {
  * belongs here, with the table that knows which ids it owns -- `regions.c`
  * decides *when* a value dies and each table decides what that costs.
  */
-void pyib_str_release(int32_t packed) {
-    int32_t id = pyib_id_of(packed);
+void pyib_str_release(double packed) {
+    int32_t id = pyib_id_index_of(packed);
     if (id < pyib_string_constant_count || id >= pyib_next_string_id) {
         return;
     }
@@ -219,9 +207,8 @@ void pyib_str_release(int32_t packed) {
     /* -1 is "not counted yet", which is what an empty row should say rather
      * than "zero characters". */
     pyib_string_char_lengths[id] = -1;
-    /* Bump before the row is reachable again: the next occupant wears the new
-     * generation, so an id issued against this one no longer matches. */
-    pyib_string_generations[id] = pyib_id_next_generation(pyib_string_generations[id]);
+    /* Task 3 bumps the generation here, before the row is reachable again, so
+     * an id issued against this occupant no longer matches the next one. */
     pyib_string_lengths[id] = pyib_string_free_head;
     pyib_string_free_head = id;
 }
@@ -1085,7 +1072,7 @@ double pyib_str_split(double subject, double separator) {
  *
  * Elements are read as string ids without checking their tag; a non-string
  * element is `TypeError` in CPython and is read as a string id here. Inherited,
- * and the reason `pyib_id_index` catches it as an out-of-range string id rather
+ * and the reason `pyib_id_index_checked` catches it as an out-of-range string id rather
  * than as a type error.
  *
  * Sized in a counting pass so the result is one allocation, then adopted rather

@@ -166,11 +166,11 @@ pub(crate) const INITIAL_OBJECT_TABLE_CAPACITY: u64 = 256;
 /// The low bits of an id that name its table row, with the generation above
 /// them masked off.
 ///
-/// Must agree with `PYIB_ID_INDEX_MASK_LEGACY` in `runtime/pyib_rt.h`; the
+/// Must agree with `PYIB_ID_INDEX_MASK` in `runtime/pyib_id.h`; the
 /// `id_layout_matches_the_runtime_header` test in `src/runtime_api.rs` asserts
 /// it, so a widened index on either side fails `cargo test` rather than
 /// silently indexing a table by half an id.
-pub(crate) const ID_INDEX_MASK: u64 = (1 << 24) - 1;
+pub(crate) const ID_INDEX_MASK: u64 = (1 << 32) - 1;
 
 /// A class found in the bytecode. Classes are resolved entirely at compile time:
 /// `LOAD_BUILD_CLASS` is not executed, its body is scanned instead.
@@ -1057,42 +1057,33 @@ mod tests {
     /// The id layout, on both sides of the ABI.
     ///
     /// The emitter masks a generation off an id before indexing a table and the
-    /// runtime masks the same bits in `pyib_id_index_gen`. A widened index on
-    /// one side alone would index a table by part of an id -- in bounds, wrong
-    /// row, no trap -- so the number is pinned here the way the tags are.
-    ///
-    /// The `_LEGACY` name is the pre-widening layout in runtime/pyib_rt.h, kept
-    /// distinct from the new encoding in runtime/pyib_id.h until the conversion
-    /// sites move over. This test tracks whichever layout the emitter still
-    /// emits against.
+    /// runtime masks the same bits in `pyib_id_index_of`. A widened index on one
+    /// side alone would index a table by part of an id -- in bounds, wrong row,
+    /// no trap -- so the number is pinned here the way the tags are.
     #[test]
     fn id_layout_matches_the_runtime_header() {
-        let header = include_str!("../../runtime/pyib_rt.h");
+        let header = include_str!("../../runtime/pyib_id.h");
         let bits: u32 = header
             .lines()
-            .find_map(|line| line.strip_prefix("#define PYIB_ID_INDEX_BITS_LEGACY "))
+            .find_map(|line| line.strip_prefix("#define PYIB_ID_INDEX_BITS "))
             .and_then(|value| value.trim().parse().ok())
-            .expect("runtime/pyib_rt.h defines PYIB_ID_INDEX_BITS_LEGACY");
+            .expect("runtime/pyib_id.h defines PYIB_ID_INDEX_BITS");
         assert_eq!(
             super::ID_INDEX_MASK,
             (1u64 << bits) - 1,
-            "ID_INDEX_MASK disagrees with PYIB_ID_INDEX_BITS_LEGACY in runtime/pyib_rt.h"
+            "ID_INDEX_MASK disagrees with PYIB_ID_INDEX_BITS in runtime/pyib_id.h"
         );
-        // Bit 31 has to stay clear, so that a packed id reads the same signed
-        // or unsigned. The emitter converts with both, and the object table's
-        // `attrs` column and the exception table's `messages` column store one
-        // in an `int32_t`.
+        // 32 index bits under 21 of generation has to stay under 2^53, so the
+        // id remains an exact double.
         let generation_bits: u32 = header
             .lines()
-            .find_map(|line| line.strip_prefix("#define PYIB_ID_GENERATION_MASK INT32_C("))
-            .and_then(|rest| rest.split(')').next())
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .map(|mask| mask.count_ones())
-            .expect("runtime/pyib_rt.h defines PYIB_ID_GENERATION_MASK");
+            .find_map(|line| line.strip_prefix("#define PYIB_ID_GEN_BITS "))
+            .and_then(|value| value.trim().parse().ok())
+            .expect("runtime/pyib_id.h defines PYIB_ID_GEN_BITS");
         assert!(
-            bits + generation_bits <= 31,
+            bits + generation_bits <= 53,
             "an id needs {bits} index bits and {generation_bits} generation bits, \
-             which does not leave bit 31 clear"
+             which does not fit an exact double"
         );
     }
 }

@@ -176,7 +176,8 @@ pub(crate) fn emit_object_slots<'ctx>(
     unit: &UnitState<'ctx>,
     object: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let id = float_to_i32(state, object.payload(), "attrs_object_id")?;
+    // object table id
+    let id = emit_id_index(state, object.payload(), "attrs_object_id")?;
     let slot = emit_object_i32_slot(state, unit.object_attrs_ptr, id, "attrs_slot")?;
     Ok(state
         .builder
@@ -214,7 +215,7 @@ fn emit_slot_base<'ctx>(
     slots_id: IntValue<'ctx>,
     name: &str,
 ) -> Result<PointerValue<'ctx>, String> {
-    let slot = emit_row_table_slot(state, table, state.ptr_type.into(), slots_id, name)?;
+    let slot = emit_id_table_slot(state, table, state.ptr_type.into(), slots_id, name)?;
     Ok(state
         .builder
         .build_load(state.ptr_type, slot, name)
@@ -228,7 +229,8 @@ pub(crate) fn emit_object_class<'ctx>(
     unit: &UnitState<'ctx>,
     object: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let id = float_to_i32(state, object.payload(), "class_object_id")?;
+    // object table id
+    let id = emit_id_index(state, object.payload(), "class_object_id")?;
     let slot = emit_object_i32_slot(state, unit.object_class_ptr, id, "class_slot")?;
     Ok(state
         .builder
@@ -367,10 +369,8 @@ pub(crate) fn emit_instantiate<'ctx>(
         .ok_or_else(|| error_at(instruction, format!("class '{class_name}' is undefined")))?;
     let id = allocate_object(state, unit, info.index)?;
     let object = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(id, state.f64_type, "object_f64")
-        .map_err(builder_error)?,
+        // object table id, generation 0 (the object table never recycles)
+        emit_pack_id(state, id, state.i32_type.const_zero(), "object_f64")?,
         tag_const(state, TAG_OBJECT),
     );
 

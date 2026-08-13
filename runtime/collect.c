@@ -198,8 +198,8 @@ static int32_t is_marked(const uint8_t *bits, int32_t index) {
 
 static void mark_value(PyibMarks *marks, double value, int32_t tag);
 
-static void mark_slots(PyibMarks *marks, int32_t packed) {
-    int32_t id = pyib_id_of(packed);
+static void mark_slots(PyibMarks *marks, double packed) {
+    int32_t id = pyib_id_index_of(packed);
     if (id < 0 || id >= pyib_next_slots_id || mark_bit(marks->slots, id)) {
         return;
     }
@@ -234,8 +234,7 @@ static void mark_exception(PyibMarks *marks, int32_t instance) {
 }
 
 static void mark_value(PyibMarks *marks, double value, int32_t tag) {
-    int32_t packed = (int32_t)(uint32_t)value;
-    int32_t id = pyib_id_of(packed);
+    int32_t id = pyib_id_index_of(value);
     switch (tag) {
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE: {
@@ -282,7 +281,7 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
             || pyib_gc_next_object_id == NULL || id < 0 || id >= *pyib_gc_next_object_id) {
             return;
         }
-        mark_slots(marks, (*pyib_gc_object_attrs)[id]);
+        mark_slots(marks, (double)(uint32_t)(*pyib_gc_object_attrs)[id]);
         return;
     case PYIB_TAG_EXCEPTION:
         mark_exception(marks, id);
@@ -313,13 +312,13 @@ static void mark_roots(PyibMarks *marks) {
      * and not of this file. */
     int32_t tracked = pyib_region_tracked_count();
     for (int32_t i = 0; i < tracked; i++) {
-        int32_t packed;
+        double packed;
         int32_t kind;
         pyib_region_tracked_at(i, &packed, &kind);
         if (kind < 0) {
             mark_slots(marks, packed);
         } else {
-            mark_value(marks, (double)(uint32_t)packed, kind);
+            mark_value(marks, packed, kind);
         }
     }
 }
@@ -338,7 +337,7 @@ static int32_t sweep(PyibMarks *marks) {
             live++;
             continue;
         }
-        pyib_list_release(pyib_id_pack_legacy(id, pyib_list_generations[id]));
+        pyib_list_release(pyib_id_pack(id, pyib_list_gens[id]));
     }
     for (int32_t id = 0; id < pyib_next_dict_id; id++) {
         if (pyib_dict_capacities[id] == 0) {
@@ -348,7 +347,7 @@ static int32_t sweep(PyibMarks *marks) {
             live++;
             continue;
         }
-        pyib_dict_release(pyib_id_pack_legacy(id, pyib_dict_generations[id]));
+        pyib_dict_release(pyib_id_pack(id, pyib_dict_gens[id]));
     }
     /* Constants are skipped rather than merely refused: their rows are borrowed
      * from the generated module and are live for the whole program. */
@@ -360,7 +359,7 @@ static int32_t sweep(PyibMarks *marks) {
             live++;
             continue;
         }
-        pyib_str_release(pyib_id_pack_legacy(id, pyib_string_generations[id]));
+        pyib_str_release(pyib_id_pack(id, pyib_string_gens[id]));
     }
     for (int32_t id = 0; id < pyib_next_slots_id; id++) {
         if (pyib_slot_counts[id] < 0) {
@@ -370,7 +369,7 @@ static int32_t sweep(PyibMarks *marks) {
             live++;
             continue;
         }
-        pyib_slots_release(pyib_id_pack_legacy(id, pyib_slot_generations[id]));
+        pyib_slots_release(pyib_id_pack(id, pyib_slot_gens[id]));
     }
     return live;
 }

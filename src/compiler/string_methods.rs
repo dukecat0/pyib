@@ -223,7 +223,8 @@ pub(crate) fn emit_string_index<'ctx>(
     value: RuntimeValue<'ctx>,
     name: &str,
 ) -> Result<IntValue<'ctx>, String> {
-    float_to_i32(state, value.payload(), name)
+    // string table id
+    emit_id_index(state, value.payload(), name)
 }
 
 /// `haystack[at .. at + needle_len] == needle`, assuming the caller has already

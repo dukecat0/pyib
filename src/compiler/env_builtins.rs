@@ -235,7 +235,8 @@ pub(crate) fn emit_getenv_raw<'ctx>(
     name: RuntimeValue<'ctx>,
 ) -> Result<(IntValue<'ctx>, RuntimeValue<'ctx>), String> {
     let dict = emit_environ_value(state)?;
-    let id = float_to_i32(state, dict.payload(), "getenv_dict_id")?;
+    // dict table id
+    let id = emit_id_index(state, dict.payload(), "getenv_dict_id")?;
     let len = emit_dict_length(state, unit, dict)?;
     let index = emit_dict_find_index(state, unit, id, name)?;
     // A miss is reported as u32::MAX, so the bounds check must be unsigned.
@@ -583,7 +584,8 @@ pub(crate) fn emit_dict_method<'ctx>(
                 .get(1)
                 .map(|arg| arg.runtime)
                 .unwrap_or_else(|| none_value(state));
-            let id = float_to_i32(state, receiver.payload(), "get_dict_id")?;
+            // dict table id
+            let id = emit_id_index(state, receiver.payload(), "get_dict_id")?;
             let len = emit_dict_length(state, unit, receiver)?;
             let index = emit_dict_find_index(state, unit, id, args[0].runtime)?;
             // `emit_dict_find_index` reports a miss as u32::MAX, so the bounds
