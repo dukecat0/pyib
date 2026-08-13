@@ -105,6 +105,20 @@ fn default_output_path(script_path: &Path) -> PathBuf {
     output_path
 }
 
+#[cfg(target_os = "macos")]
+fn macos_sdk_path() -> Option<String> {
+    let output = Command::new("xcrun").args(["--show-sdk-path"]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sdk = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if sdk.is_empty() {
+        None
+    } else {
+        Some(sdk)
+    }
+}
+
 fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Error>> {
     // When the runtime went in as bitcode the IR already contains it, and
     // putting the archive on the command line as well would offer the linker a
@@ -123,6 +137,16 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
     let clang_opt =
         std::env::var("PYIB_CLANG_OPT").unwrap_or_else(|_| "-O2".to_owned());
     let mut command = Command::new("clang");
+    // A non-Apple clang (Homebrew LLVM) has no default SDK and guesses
+    // CommandLineTools' path, which does not exist on a machine that has full
+    // Xcode instead -- the link then dies with "library 'System' not found".
+    // Pin the sysroot from xcrun so `clang` works whichever toolchain provides
+    // the SDK. An Apple clang already knows its own sysroot and ignores the
+    // explicit one, so this is a no-op there.
+    #[cfg(target_os = "macos")]
+    if let Some(sdk) = macos_sdk_path() {
+        command.arg("-isysroot").arg(sdk);
+    }
     command
         .arg(&clang_opt)
         // Per-function sections on the generated module too, not just on the
