@@ -94,9 +94,14 @@ static void print_exception_name(int32_t code) {
 static void print_exception(double id_value, int32_t repr) {
     int32_t id = pyib_exc_index(id_value);
     int32_t code = pyib_exc_codes[id];
-    int32_t message = pyib_exc_messages[id];
-    int32_t args = pyib_exc_args[id];
-    int32_t args_index = pyib_list_index((double)(uint32_t)args);
+    /* Ids, not indices: both columns hold a packed id whose generation lives
+     * above the index, so they are read whole and unpacked by the accessor
+     * rather than cast. Reading them as `int32_t` -- which this did while the
+     * emitter had already widened them -- yields the low half of a double's
+     * bits, which is zero for every id small enough to matter. */
+    double message = pyib_exc_messages[id];
+    double args = pyib_exc_args[id];
+    int32_t args_index = pyib_list_index(args);
     int32_t arg_count = pyib_list_lengths[args_index];
 
     if (repr) {
@@ -115,12 +120,12 @@ static void print_exception(double id_value, int32_t repr) {
     }
 
     if (arg_count > 1) {
-        print_sequence((double)(uint32_t)args, true);
+        print_sequence(args, true);
         return;
     }
     /* The message was rendered when the instance was built, where the
      * argument's tag was most likely still known; only the id survives here. */
-    print_string_id((double)(uint32_t)message, 0);
+    print_string_id(message, 0);
 }
 
 void pyib_print_value(double value, int32_t tag, int32_t repr) {

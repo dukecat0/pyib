@@ -1162,7 +1162,9 @@ double pyib_str_of(double value, int32_t tag) {
         return (double)wellknown_none_id;
 
     case PYIB_TAG_EXCEPTION:
-        return (double)(uint32_t)pyib_exc_messages[pyib_exc_index(value)];
+        /* Already a packed string id, so it travels whole -- casting it through
+         * `uint32_t` would drop the generation the string table checks. */
+        return pyib_exc_messages[pyib_exc_index(value)];
 
     /* Numbers, and anything without a rendering of its own. */
     default:

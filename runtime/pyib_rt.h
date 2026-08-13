@@ -338,12 +338,32 @@ extern int32_t *pyib_dict_lengths;
 extern int32_t *pyib_dict_capacities;
 extern int32_t pyib_dict_table_capacity;
 
-/* Exception instances: parallel columns indexed by instance id. `messages` and
- * `args` hold a string id and a tuple id respectively. Still defined by the
- * generated module. */
+/* Exception instances: parallel columns indexed by instance id. Still defined
+ * by the generated module.
+ *
+ * `messages` and `args` are `double` because they hold *ids*, and an id no
+ * longer fits an `int32_t`: the encoding in pyib_id.h is a 32-bit index under a
+ * 21-bit generation, exact in a double and 53 bits wide. They were `int32_t`
+ * while an id was 31 bits, and the generated module kept storing doubles into
+ * them after the widening while this header and its readers still said
+ * `int32_t` -- so every message read back as the low half of a double's bit
+ * pattern, which for a small integer is zero. `e` printed string constant 0.
+ *
+ * `codes` and `causes` stay `int32_t`: a class code is not an id, and a cause is
+ * an exception-table index, which never recycles and so carries no generation. */
 extern int32_t *pyib_exc_codes;
-extern int32_t *pyib_exc_messages;
-extern int32_t *pyib_exc_args;
+extern double *pyib_exc_messages;
+extern double *pyib_exc_args;
+
+/* The generated module writes these columns; nothing links the two spellings,
+ * because they are declared by hand here rather than through `RUNTIME_API`,
+ * whose whole point is that a mismatch is a link error. Until they move under
+ * it, this is the guard: widen the id encoding past a double and the runtime
+ * stops compiling instead of reading a column at the wrong stride. */
+_Static_assert(sizeof(*pyib_exc_messages) == sizeof(double),
+               "pyib_exc_messages must match the width the emitter stores");
+_Static_assert(sizeof(*pyib_exc_args) == sizeof(double),
+               "pyib_exc_args must match the width the emitter stores");
 
 /* The id watermark for each table: one past the highest *row* handed out, so a
  * row exists exactly when its index is below. These are what `pyib_id_index_checked`
