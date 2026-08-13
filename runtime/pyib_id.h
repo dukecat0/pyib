@@ -14,10 +14,17 @@
  * both ceilings at once, and costs nothing in payload terms because the whole
  * thing still sits under 2^53.
  *
- * The helpers below are what the conversion sites adopt over the next tasks;
- * nothing calls them yet. That is why this header is a behavioural no-op on its
- * own: with every generation column at 0, `pyib_id_pack(i, 0)` is exactly
- * `(double)i`, so the id a caller already holds is the id this would build.
+ * The generation is what a stale id trips over. A recycled row keeps its index
+ * but moves to a new generation, so an id issued against the previous occupant
+ * no longer matches: `pyib_id_index_checked` compares the id's generation
+ * against the row's and traps on a mismatch. The generation is 21 bits, so it
+ * wraps after 2^21 reuses of one row, and a stale id from 2^21 occupants ago
+ * would coincidentally match the row again. Use-after-free is therefore caught
+ * with probability 1 - 2^-21 rather than always, and that is the accepted
+ * trade: 21 bits is what fits under 2^53 beside the 32-bit index, and a full
+ * wrap on a single row is beyond any program this compiler is aimed at. The
+ * string table bumps its generation now (Task 3); the list, dict and slot
+ * tables follow.
  */
 
 #ifndef PYIB_ID_H
@@ -44,7 +51,8 @@ static inline double pyib_id_pack(uint32_t index, uint32_t generation) {
 }
 
 /* Per-table generation columns, parallel to the existing id columns.
- * Zero-initialised; nothing bumps them until Task 3. */
+ * Zero-initialised; `pyib_str_release` bumps the string column when it recycles
+ * a row (Task 3), and the list, dict and slot columns follow in Task 4. */
 extern uint32_t *pyib_string_gens;
 extern uint32_t *pyib_list_gens;
 extern uint32_t *pyib_dict_gens;

@@ -59,8 +59,9 @@ static void str_free(char *data) {
 char **pyib_string_ptrs = NULL;
 int32_t *pyib_string_lengths = NULL;
 int32_t *pyib_string_char_lengths = NULL;
-/* The generation column (runtime/pyib_id.h). Zero-initialised and not yet
- * bumped -- that is Task 3, which is what gives a stale id its trap. */
+/* The generation column (runtime/pyib_id.h). Zero-initialised and bumped by
+ * `pyib_str_release` before a row is recycled, so an id issued against the
+ * previous occupant fails the generation compare in `pyib_id_index_checked`. */
 uint32_t *pyib_string_gens = NULL;
 int32_t pyib_next_string_id = 0;
 int32_t pyib_string_table_capacity = 0;
@@ -207,8 +208,11 @@ void pyib_str_release(double packed) {
     /* -1 is "not counted yet", which is what an empty row should say rather
      * than "zero characters". */
     pyib_string_char_lengths[id] = -1;
-    /* Task 3 bumps the generation here, before the row is reachable again, so
-     * an id issued against this occupant no longer matches the next one. */
+    /* Bump the generation before the row is reachable again, so an id issued
+     * against this occupant no longer matches the next one. Masked to the 21
+     * generation bits, so a row reused 2^21 times wraps back to 0 -- the trade
+     * recorded in pyib_id.h. */
+    pyib_string_gens[id] = (pyib_string_gens[id] + 1) & PYIB_ID_GEN_MASK;
     pyib_string_lengths[id] = pyib_string_free_head;
     pyib_string_free_head = id;
 }
