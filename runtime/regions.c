@@ -92,11 +92,14 @@ void pyib_region_track(double id, int32_t tag) {
 
 /* An instance, by the id of its attribute storage.
  *
- * Takes an `int32_t` where the one above takes a `double`, because that is what
- * the caller has: the slots id is read out of an i32 column, not carried as a
- * value payload. Converting it to a double at the call site and back here would
- * be a round trip through the FPU for nothing. */
+ * Takes an `int32_t` index rather than a `double` id: the object table's attrs
+ * column is now a double (Task 2), but the caller extracts the index before
+ * passing it here to avoid carrying the generation through a function that only
+ * needs the row. `pyib_slots_release` uses `pyib_id_index_of` (index only, no
+ * generation check), so the zero generation this produces is fine for release. */
 void pyib_region_track_slots(int32_t slots_id) {
+    /* slots_id is a table index, not a full id; the cast to double produces
+     * a generation-0 value, which is what release needs. */
     pyib_region_log_push((double)(uint32_t)slots_id, PYIB_RELEASE_SLOTS);
 }
 

@@ -176,7 +176,7 @@ PYIB_GC_STRESS=1 python3.12 tests/run_compare.py
 
 ---
 
-### Task 3: Audit every remaining integer cast on an id
+### Task 3: Audit every remaining integer cast on an id — Done
 
 **1. Target Module & Interfaces**
 - Target File / Path: `runtime/*.c`, `runtime/*.h`
