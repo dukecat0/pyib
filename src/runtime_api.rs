@@ -440,8 +440,10 @@ mod tests {
     /// `PYIB_ID_INDEX_MASK` in runtime/pyib_id.h; `id_layout_matches_the_runtime_header`
     /// below is what holds the three spellings of it together.
     fn row(id: f64) -> usize {
-        // The low 32 bits: `as u32` drops the generation above bit 32.
-        id as u32 as usize
+        // The low 32 bits: cast to u64 first (lossless for integers under 2^53),
+        // then truncate to u32. A bare `as u32` from f64 saturates at u32::MAX
+        // when the generation pushes the double past 2^32.
+        (id as u64) as u32 as usize
     }
 
     fn pieces(list: f64) -> Vec<String> {
@@ -748,9 +750,9 @@ mod tests {
     /// A released row is handed out again, and a double release does not hand
     /// it out twice.
     ///
-    /// Task 3 bumps the generation on the way out, so the id a row was handed
-    /// out under stops naming it; until then the generation stays 0 and a
-    /// reused row keeps its id. The double-release guard matters regardless.
+    /// The generation is bumped on release, so the id a row was handed out
+    /// under stops naming it once it is recycled. The double-release guard
+    /// matters regardless.
     #[test]
     fn released_rows_are_handed_back_once() {
         let _tables = tables();
@@ -758,7 +760,7 @@ mod tests {
         unsafe { pyib_list_release(first) };
         let second = unsafe { pyib_list_new() };
         assert_eq!(row(first), row(second), "the row is handed out again");
-        assert_eq!(first, second, "same id until Task 3 bumps the generation");
+        assert_ne!(first, second, "but not under the same id");
 
         // A double release must not put the row on the free list twice: two
         // holders of one row is the failure this guards.

@@ -5,20 +5,15 @@ use super::*;
 pub(crate) fn allocate_list<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &UnitState<'ctx>,
-) -> Result<IntValue<'ctx>, String> {
-    let id = state
+) -> Result<FloatValue<'ctx>, String> {
+    Ok(state
         .builder
         .build_call(state.rt.get("pyib_list_new"), &[], "list_new")
         .map_err(builder_error)?
         .try_as_basic_value()
         .basic()
         .ok_or_else(|| "pyib_list_new returned void".to_owned())?
-        .into_float_value();
-    // Back to an `i32` immediately: the runtime hands the id back as a double
-    // because that is the shape a value payload has, and every caller here
-    // wants the table index. `emit_id_index` masks the generation off, which is
-    // 0 until Task 3, so the round trip is exact.
-    emit_id_index(state, id, "list_new_id")
+        .into_float_value())
 }
 
 pub(crate) fn emit_unit_return<'ctx>(
@@ -775,13 +770,7 @@ pub(crate) fn emit_unpack_ex<'ctx>(
     let length = emit_list_length(state, unit, sequence)?;
 
     let star_id = allocate_list(state, unit)?;
-    let star = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(star_id, state.f64_type, "unpack_star_id_f64")
-        .map_err(builder_error)?,
-        tag_const(state, TAG_LIST),
-    );
+    let star = RuntimeValue::new(star_id, tag_const(state, TAG_LIST));
     // `len - before - after`, floored at zero so a short sequence cannot turn
     // into a huge unsigned loop count.
     let fixed = state.i32_type.const_int(before + after, false);
@@ -1587,13 +1576,7 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
         )
         .map_err(builder_error)?
         .into_int_value();
-    let target = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(target_id, state.f64_type, "slice_list_id_f64")
-        .map_err(builder_error)?,
-        target_tag,
-    );
+    let target = RuntimeValue::new(target_id, target_tag);
 
     let step_i32 = state
         .builder

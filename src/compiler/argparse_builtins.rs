@@ -98,13 +98,7 @@ pub(crate) fn emit_argparser_parse_args<'ctx>(
     // Build the result tuple (TAG_TUPLE), one slot per registered argument,
     // initialised to None.
     let result = allocate_list(state, unit)?;
-    let result_rv = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(result, state.f64_type, "argparse_result_id")
-        .map_err(builder_error)?,
-        tag_const(state, TAG_TUPLE),
-    );
+    let result_rv = RuntimeValue::new(result, tag_const(state, TAG_TUPLE));
     let none = none_value(state);
     for _ in 0..defs_len {
         emit_list_append_value(state, unit, result_rv, none)?;

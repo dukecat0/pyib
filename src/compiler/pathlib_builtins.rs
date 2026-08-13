@@ -84,13 +84,7 @@ pub(crate) fn emit_pathlib_normalize<'ctx>(
     let separator = emit_path_separator(state)?;
     let parts = emit_string_split(state, unit, text, separator)?;
     let kept_id = allocate_list(state, unit)?;
-    let kept = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(kept_id, state.f64_type, "pn_kept_f64")
-        .map_err(builder_error)?,
-        tag_const(state, TAG_LIST),
-    );
+    let kept = RuntimeValue::new(kept_id, tag_const(state, TAG_LIST));
     let dot = runtime_string_value(state, string_id(state, ".")?)?;
     let empty = runtime_string_value(state, string_id(state, "")?)?;
 

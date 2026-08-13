@@ -18,13 +18,7 @@ pub(crate) fn emit_build_map<'ctx>(
     items.reverse();
 
     let id = allocate_dict(state, unit)?;
-    let dict = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(id, state.f64_type, "dict_id_f64")
-        .map_err(builder_error)?,
-        tag_const(state, TAG_DICT),
-    );
+    let dict = RuntimeValue::new(id, tag_const(state, TAG_DICT));
     for (key, value) in items {
         emit_dict_store_key(state, unit, dict, key, value)?;
     }
@@ -49,13 +43,7 @@ pub(crate) fn emit_build_const_key_map<'ctx>(
     values.reverse();
 
     let id = allocate_dict(state, unit)?;
-    let dict = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(id, state.f64_type, "const_key_dict_id_f64")
-        .map_err(builder_error)?,
-        tag_const(state, TAG_DICT),
-    );
+    let dict = RuntimeValue::new(id, tag_const(state, TAG_DICT));
     for (idx, value) in values.into_iter().enumerate() {
         let key = emit_list_load_index(
             state,
@@ -73,20 +61,15 @@ pub(crate) fn emit_build_const_key_map<'ctx>(
 pub(crate) fn allocate_dict<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &UnitState<'ctx>,
-) -> Result<IntValue<'ctx>, String> {
-    let id = state
+) -> Result<FloatValue<'ctx>, String> {
+    Ok(state
         .builder
         .build_call(state.rt.get("pyib_dict_new"), &[], "dict_new")
         .map_err(builder_error)?
         .try_as_basic_value()
         .basic()
         .ok_or_else(|| "pyib_dict_new returned void".to_owned())?
-        .into_float_value();
-    // Back to an `i32` immediately: the runtime hands the id back as a double
-    // because that is the shape a value payload has, and every caller here
-    // wants the table index. `emit_id_index` masks the generation off, which is
-    // 0 until Task 3, so the round trip is exact.
-    emit_id_index(state, id, "dict_new_id")
+        .into_float_value())
 }
 
 pub(crate) fn emit_dict_length<'ctx>(
@@ -116,7 +99,7 @@ pub(crate) fn emit_dict_load_key<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     // dict table id
     let id = emit_id_index(state, dict.payload(), "dict_load_id")?;
-    let index = emit_dict_find_index(state, unit, id, key)?;
+    let index = emit_dict_find_index(state, unit, dict.payload(), key)?;
     if let Some(instruction) = missing {
         emit_missing_key_check(state, unit, instruction, index, key)?;
     }
@@ -172,25 +155,19 @@ pub(crate) fn emit_dict_store_key<'ctx>(
 /// Index of `key`, or the not-found sentinel. `pyib_dict_find` in
 /// runtime/containers.c.
 ///
-/// It takes the dict's *payload* rather than the `i32` id the callers here hold,
-/// so the id is widened for the call -- which is also what routes it through the
-/// bounds check. `len` is no longer a parameter: the runtime reads the length
-/// from the table, and every caller was passing exactly that.
+/// Takes the dict's full payload double (index + generation) so the runtime's
+/// generation check sees the id the dict was issued under.
 pub(crate) fn emit_dict_find_index<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &UnitState<'ctx>,
-    id: IntValue<'ctx>,
+    dict_payload: FloatValue<'ctx>,
     key: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let id_value = state
-        .builder
-        .build_unsigned_int_to_float(id, state.f64_type, "dict_find_id")
-        .map_err(builder_error)?;
     Ok(state
         .builder
         .build_call(
             state.rt.get("pyib_dict_find"),
-            &[id_value.into(), key.payload().into(), key.tag().into()],
+            &[dict_payload.into(), key.payload().into(), key.tag().into()],
             "dict_find",
         )
         .map_err(builder_error)?

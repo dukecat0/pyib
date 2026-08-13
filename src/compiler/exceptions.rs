@@ -576,13 +576,7 @@ pub(crate) fn emit_construct_exception<'ctx>(
     args: &[StackValueInfo<'ctx>],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let args_id = allocate_list(state, unit)?;
-    let args_tuple = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(args_id, state.f64_type, "exc_args_id_f64")
-        .map_err(builder_error)?,
-        tag_const(state, TAG_TUPLE),
-    );
+    let args_tuple = RuntimeValue::new(args_id, tag_const(state, TAG_TUPLE));
     for arg in args {
         emit_list_append_value(state, unit, args_tuple, arg.runtime)?;
     }
@@ -887,13 +881,7 @@ pub(crate) fn emit_raise_builtin<'ctx>(
     let code_value = state.i32_type.const_int(code, false);
     let message_id = state.f64_type.const_float(string_id(state, message)? as f64);
     let args_id = allocate_list(state, unit)?;
-    let args_tuple = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(args_id, state.f64_type, "builtin_exc_args_f64")
-        .map_err(builder_error)?,
-        tag_const(state, TAG_TUPLE),
-    );
+    let args_tuple = RuntimeValue::new(args_id, tag_const(state, TAG_TUPLE));
     let text = runtime_string_value(state, string_id(state, message)?)?;
     emit_list_append_value(state, unit, args_tuple, text)?;
     let instance = emit_new_exception_call(state, code_value, message_id, args_tuple.payload())?;
@@ -1159,13 +1147,7 @@ pub(crate) fn emit_zero_division_check<'ctx>(
     let message = zero_division_message(symbol);
     let message_id = state.f64_type.const_float(string_id(state, message)? as f64);
     let args_id = allocate_list(state, unit)?;
-    let args_tuple = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(args_id, state.f64_type, "div_zero_args_f64")
-        .map_err(builder_error)?,
-        tag_const(state, TAG_TUPLE),
-    );
+    let args_tuple = RuntimeValue::new(args_id, tag_const(state, TAG_TUPLE));
     let text = runtime_string_value(state, string_id(state, message)?)?;
     emit_list_append_value(state, unit, args_tuple, text)?;
     let instance = emit_new_exception_call(state, code, message_id, args_tuple.payload())?;

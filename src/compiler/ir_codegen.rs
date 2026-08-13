@@ -2648,13 +2648,7 @@ fn emit_const<'ctx>(
         // its constant tuples the same way, in `emit_const_array_tuple`.
         ir::Const::Tuple(items) => {
             let id = allocate_list(state, scratch)?;
-            let tuple = RuntimeValue::new(
-                state
-                    .builder
-                    .build_unsigned_int_to_float(id, state.f64_type, "const_tuple_id_f64")
-                    .map_err(builder_error)?,
-                tag_const(state, TAG_TUPLE),
-            );
+            let tuple = RuntimeValue::new(id, tag_const(state, TAG_TUPLE));
             for item in items {
                 let value = emit_const(state, scratch, item)?;
                 emit_list_append_value(state, scratch, tuple, value)?;

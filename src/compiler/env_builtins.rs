@@ -14,17 +14,12 @@ use super::*;
 pub(crate) fn emit_environ_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
     let unit = helper_unit_state(state)?;
     let dict_id = allocate_dict(state, &unit)?;
+    let dict_index = emit_id_index(state, dict_id, "env_dict_index")?;
     state
         .builder
-        .build_store(state.env_dict_ptr, dict_id)
+        .build_store(state.env_dict_ptr, dict_index)
         .map_err(builder_error)?;
-    let dict = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(dict_id, state.f64_type, "env_dict_f64")
-        .map_err(builder_error)?,
-        tag_const(state, TAG_DICT),
-    );
+    let dict = RuntimeValue::new(dict_id, tag_const(state, TAG_DICT));
 
     let index_ptr = state
         .builder
@@ -238,7 +233,7 @@ pub(crate) fn emit_getenv_raw<'ctx>(
     // dict table id
     let id = emit_id_index(state, dict.payload(), "getenv_dict_id")?;
     let len = emit_dict_length(state, unit, dict)?;
-    let index = emit_dict_find_index(state, unit, id, name)?;
+    let index = emit_dict_find_index(state, unit, dict.payload(), name)?;
     // A miss is reported as u32::MAX, so the bounds check must be unsigned.
     let found = state
         .builder
@@ -587,7 +582,7 @@ pub(crate) fn emit_dict_method<'ctx>(
             // dict table id
             let id = emit_id_index(state, receiver.payload(), "get_dict_id")?;
             let len = emit_dict_length(state, unit, receiver)?;
-            let index = emit_dict_find_index(state, unit, id, args[0].runtime)?;
+            let index = emit_dict_find_index(state, unit, receiver.payload(), args[0].runtime)?;
             // `emit_dict_find_index` reports a miss as u32::MAX, so the bounds
             // check must be unsigned -- as a signed i32 that sentinel is -1.
             let found = state

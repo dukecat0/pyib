@@ -539,13 +539,7 @@ pub(crate) fn emit_path_normpath<'ctx>(
     let separator = emit_path_separator(state)?;
     let parts = emit_string_split(state, unit, text, separator)?;
     let kept_id = allocate_list(state, unit)?;
-    let kept = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(kept_id, state.f64_type, "norm_kept_f64")
-        .map_err(builder_error)?,
-        tag_const(state, TAG_LIST),
-    );
+    let kept = RuntimeValue::new(kept_id, tag_const(state, TAG_LIST));
     let dot = runtime_string_value(state, string_id(state, ".")?)?;
     let dotdot = runtime_string_value(state, string_id(state, "..")?)?;
     let empty = runtime_string_value(state, string_id(state, "")?)?;
@@ -837,13 +831,7 @@ pub(crate) fn emit_pair<'ctx>(
     second: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     let id = allocate_list(state, unit)?;
-    let pair = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(id, state.f64_type, "pair_id_f64")
-        .map_err(builder_error)?,
-        tag_const(state, TAG_TUPLE),
-    );
+    let pair = RuntimeValue::new(id, tag_const(state, TAG_TUPLE));
     emit_list_append_value(state, unit, pair, first)?;
     emit_list_append_value(state, unit, pair, second)?;
     Ok(pair)

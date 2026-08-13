@@ -498,8 +498,10 @@ void pyib_list_release(double packed) {
     pyib_list_value_ptrs[id] = NULL;
     pyib_list_tag_ptrs[id] = NULL;
     pyib_list_capacities[id] = 0;
-    /* Task 3 bumps the generation here, so an id issued against the previous
-     * occupant no longer matches what the row wears. */
+    /* Bump the generation before the row is reachable again, so an id issued
+     * against the previous occupant no longer matches what the row wears.
+     * Masked to the 21 generation bits -- see pyib_id.h. */
+    pyib_list_gens[id] = (uint32_t)((pyib_list_gens[id] + 1) & PYIB_ID_GEN_MASK);
     pyib_list_lengths[id] = pyib_list_free_head;
     pyib_list_free_head = id;
 }
@@ -815,7 +817,9 @@ void pyib_dict_release(double packed) {
     pyib_dict_index_slots[id] = NULL;
     pyib_dict_capacities[id] = 0;
     pyib_dict_index_masks[id] = 0;
-    /* Task 3 bumps the generation here. */
+    /* Bump the generation before the row is reachable again -- see
+     * pyib_list_release and pyib_id.h. */
+    pyib_dict_gens[id] = (uint32_t)((pyib_dict_gens[id] + 1) & PYIB_ID_GEN_MASK);
     pyib_dict_lengths[id] = pyib_dict_free_head;
     pyib_dict_free_head = id;
 }
@@ -966,7 +970,9 @@ void pyib_slots_release(double packed) {
     pyib_pool_free(pyib_slot_tags[id], (size_t)count * sizeof(int32_t));
     pyib_slot_values[id] = NULL;
     pyib_slot_tags[id] = NULL;
-    /* Task 3 bumps the generation here. */
+    /* Bump the generation before the row is reachable again -- see
+     * pyib_list_release and pyib_id.h. */
+    pyib_slot_gens[id] = (uint32_t)((pyib_slot_gens[id] + 1) & PYIB_ID_GEN_MASK);
     pyib_slot_counts[id] = slots_free_link(pyib_slots_free_head);
     pyib_slots_free_head = id;
 }

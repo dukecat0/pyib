@@ -404,13 +404,7 @@ pub(crate) fn emit_build_tuple_value<'ctx>(
     items: &[RuntimeValue<'ctx>],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let id = allocate_list(state, unit)?;
-    let tuple = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(id, state.f64_type, "vararg_tuple_id")
-        .map_err(builder_error)?,
-        tag_const(state, TAG_TUPLE),
-    );
+    let tuple = RuntimeValue::new(id, tag_const(state, TAG_TUPLE));
     for item in items {
         emit_list_append_value(state, unit, tuple, *item)?;
     }
@@ -1099,13 +1093,7 @@ pub(crate) fn emit_build_sequence<'ctx>(
     items.reverse();
 
     let id = allocate_list(state, unit)?;
-    let sequence = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(id, state.f64_type, "seq_id_f64")
-        .map_err(builder_error)?,
-        tag_const(state, tag),
-    );
+    let sequence = RuntimeValue::new(id, tag_const(state, tag));
     for item in items {
         emit_list_append_value(state, unit, sequence, item)?;
     }
@@ -1131,13 +1119,7 @@ fn emit_const_json_tuple<'ctx>(
         .as_array()
         .ok_or_else(|| error_at(instruction, "tuple constant is not an array"))?;
     let id = allocate_list(state, unit)?;
-    let tuple = RuntimeValue::new(
-        state
-        .builder
-        .build_unsigned_int_to_float(id, state.f64_type, "const_tuple_id_f64")
-        .map_err(builder_error)?,
-        tag_const(state, TAG_TUPLE),
-    );
+    let tuple = RuntimeValue::new(id, tag_const(state, TAG_TUPLE));
     for item in items {
         let item = match item {
             JsonValue::Array(_) => emit_const_json_tuple(state, unit, instruction, item)?,
