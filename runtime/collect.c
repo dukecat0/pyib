@@ -338,7 +338,7 @@ static int32_t sweep(PyibMarks *marks) {
             live++;
             continue;
         }
-        pyib_list_release(pyib_id_pack(id, pyib_list_generations[id]));
+        pyib_list_release(pyib_id_pack_legacy(id, pyib_list_generations[id]));
     }
     for (int32_t id = 0; id < pyib_next_dict_id; id++) {
         if (pyib_dict_capacities[id] == 0) {
@@ -348,7 +348,7 @@ static int32_t sweep(PyibMarks *marks) {
             live++;
             continue;
         }
-        pyib_dict_release(pyib_id_pack(id, pyib_dict_generations[id]));
+        pyib_dict_release(pyib_id_pack_legacy(id, pyib_dict_generations[id]));
     }
     /* Constants are skipped rather than merely refused: their rows are borrowed
      * from the generated module and are live for the whole program. */
@@ -360,7 +360,7 @@ static int32_t sweep(PyibMarks *marks) {
             live++;
             continue;
         }
-        pyib_str_release(pyib_id_pack(id, pyib_string_generations[id]));
+        pyib_str_release(pyib_id_pack_legacy(id, pyib_string_generations[id]));
     }
     for (int32_t id = 0; id < pyib_next_slots_id; id++) {
         if (pyib_slot_counts[id] < 0) {
@@ -370,7 +370,7 @@ static int32_t sweep(PyibMarks *marks) {
             live++;
             continue;
         }
-        pyib_slots_release(pyib_id_pack(id, pyib_slot_generations[id]));
+        pyib_slots_release(pyib_id_pack_legacy(id, pyib_slot_generations[id]));
     }
     return live;
 }

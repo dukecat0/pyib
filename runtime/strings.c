@@ -60,6 +60,10 @@ char **pyib_string_ptrs = NULL;
 int32_t *pyib_string_lengths = NULL;
 int32_t *pyib_string_char_lengths = NULL;
 int32_t *pyib_string_generations = NULL;
+/* The widened generation column (runtime/pyib_id.h). Parallel to the legacy
+ * `pyib_string_generations`; zero-initialised and not yet read by anyone --
+ * that is Task 3. */
+uint32_t *pyib_string_gens = NULL;
 int32_t pyib_next_string_id = 0;
 int32_t pyib_string_table_capacity = 0;
 int32_t pyib_string_constant_count = 0;
@@ -92,6 +96,7 @@ static void str_reserve(int32_t id) {
         realloc(pyib_string_char_lengths, (size_t)capacity * sizeof(int32_t));
     pyib_string_generations =
         realloc(pyib_string_generations, (size_t)capacity * sizeof(int32_t));
+    pyib_string_gens = realloc(pyib_string_gens, (size_t)capacity * sizeof(uint32_t));
     pyib_string_table_capacity = capacity;
 }
 
@@ -105,11 +110,12 @@ static void str_reserve(int32_t id) {
  * inline, the one that runs once per table growth does not. */
 __attribute__((noinline)) static int32_t str_fresh_row(void) {
     int32_t id = pyib_next_string_id;
-    if (id > PYIB_ID_INDEX_MASK) {
-        pyib_trap_bad_id("string", id, PYIB_ID_INDEX_MASK);
+    if (id > PYIB_ID_INDEX_MASK_LEGACY) {
+        pyib_trap_bad_id("string", id, PYIB_ID_INDEX_MASK_LEGACY);
     }
     str_reserve(id);
     pyib_string_generations[id] = 1;
+    pyib_string_gens[id] = 0;
     pyib_next_string_id = id + 1;
     pyib_gc_allocated++;
     return id;
@@ -140,6 +146,7 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
     pyib_string_lengths = malloc((size_t)count * sizeof(int32_t));
     pyib_string_char_lengths = malloc((size_t)count * sizeof(int32_t));
     pyib_string_generations = malloc((size_t)count * sizeof(int32_t));
+    pyib_string_gens = malloc((size_t)count * sizeof(uint32_t));
     for (int32_t i = 0; i < count; i++) {
         /* Constants point at static globals in the generated module, so the
          * table borrows them; only runtime strings are owned. */
@@ -151,6 +158,7 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
          * table whose ids carry nothing above the index. `pyib_str_release`
          * refuses them, so the row never comes back round to be bumped. */
         pyib_string_generations[i] = 0;
+        pyib_string_gens[i] = 0;
     }
     pyib_string_table_capacity = count;
     pyib_next_string_id = count;
@@ -178,7 +186,7 @@ double pyib_str_adopt(char *buffer, int32_t length) {
     pyib_string_lengths[id] = length;
     /* Counted on demand; see pyib_str_char_count. */
     pyib_string_char_lengths[id] = -1;
-    return (double)(uint32_t)pyib_id_pack(id, pyib_string_generations[id]);
+    return (double)(uint32_t)pyib_id_pack_legacy(id, pyib_string_generations[id]);
 }
 
 double pyib_str_new(const char *data, int32_t length) {

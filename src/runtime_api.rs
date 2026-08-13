@@ -437,7 +437,7 @@ mod tests {
 
     /// The text of every element of a list of strings.
     /// The row an id names, with its generation masked off. Must agree with
-    /// `PYIB_ID_INDEX_MASK` in runtime/pyib_rt.h; `id_layout_matches_the_runtime_header`
+    /// `PYIB_ID_INDEX_MASK_LEGACY` in runtime/pyib_rt.h; `id_layout_matches_the_runtime_header`
     /// below is what holds the three spellings of it together.
     fn row(id: f64) -> usize {
         (id as u32 as usize) & ((1 << 24) - 1)

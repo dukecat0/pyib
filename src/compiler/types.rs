@@ -166,7 +166,7 @@ pub(crate) const INITIAL_OBJECT_TABLE_CAPACITY: u64 = 256;
 /// The low bits of an id that name its table row, with the generation above
 /// them masked off.
 ///
-/// Must agree with `PYIB_ID_INDEX_MASK` in `runtime/pyib_rt.h`; the
+/// Must agree with `PYIB_ID_INDEX_MASK_LEGACY` in `runtime/pyib_rt.h`; the
 /// `id_layout_matches_the_runtime_header` test in `src/runtime_api.rs` asserts
 /// it, so a widened index on either side fails `cargo test` rather than
 /// silently indexing a table by half an id.
@@ -1060,18 +1060,23 @@ mod tests {
     /// runtime masks the same bits in `pyib_id_index_gen`. A widened index on
     /// one side alone would index a table by part of an id -- in bounds, wrong
     /// row, no trap -- so the number is pinned here the way the tags are.
+    ///
+    /// The `_LEGACY` name is the pre-widening layout in runtime/pyib_rt.h, kept
+    /// distinct from the new encoding in runtime/pyib_id.h until the conversion
+    /// sites move over. This test tracks whichever layout the emitter still
+    /// emits against.
     #[test]
     fn id_layout_matches_the_runtime_header() {
         let header = include_str!("../../runtime/pyib_rt.h");
         let bits: u32 = header
             .lines()
-            .find_map(|line| line.strip_prefix("#define PYIB_ID_INDEX_BITS "))
+            .find_map(|line| line.strip_prefix("#define PYIB_ID_INDEX_BITS_LEGACY "))
             .and_then(|value| value.trim().parse().ok())
-            .expect("runtime/pyib_rt.h defines PYIB_ID_INDEX_BITS");
+            .expect("runtime/pyib_rt.h defines PYIB_ID_INDEX_BITS_LEGACY");
         assert_eq!(
             super::ID_INDEX_MASK,
             (1u64 << bits) - 1,
-            "ID_INDEX_MASK disagrees with PYIB_ID_INDEX_BITS in runtime/pyib_rt.h"
+            "ID_INDEX_MASK disagrees with PYIB_ID_INDEX_BITS_LEGACY in runtime/pyib_rt.h"
         );
         // Bit 31 has to stay clear, so that a packed id reads the same signed
         // or unsigned. The emitter converts with both, and the object table's

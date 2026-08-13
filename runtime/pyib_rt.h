@@ -25,6 +25,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* The id encoding -- an index and a generation in one payload -- lives in its
+ * own header now that it is widening. Every runtime file sees it through this
+ * include, and the table columns it declares are grown beside the existing ones
+ * in strings.c and containers.c. */
+#include "pyib_id.h"
+
 /* ---------------------------------------------------------------- strings */
 
 /* The string table. Every `TAG_STRING` value is an index into these two
@@ -107,7 +113,13 @@ void pyib_str_release(int32_t packed);
 
 /* ------------------------------------------------------------------- ids */
 
-/* An id is an index and a generation, packed into 31 bits.
+/* This is the *legacy* id layout, superseded by runtime/pyib_id.h. The names
+ * below carry `_LEGACY` because the widened encoding takes the plain names over
+ * as the conversion sites move to it; until then the two coexist and this one
+ * is what every table still runs on. See runtime/pyib_id.h for why the layout
+ * is being replaced.
+ *
+ * An id is an index and a generation, packed into 31 bits.
  *
  *   30       24 23                              0
  *  +-----------+---------------------------------+
@@ -146,20 +158,21 @@ void pyib_str_release(int32_t packed);
  * Compile-time string constants are the one exception -- their ids are baked
  * into the generated module as plain indices, and their rows are never freed, so
  * they sit at generation 0 forever. */
-#define PYIB_ID_INDEX_BITS 24
-#define PYIB_ID_INDEX_MASK ((int32_t)((INT32_C(1) << PYIB_ID_INDEX_BITS) - 1))
+#define PYIB_ID_INDEX_BITS_LEGACY 24
+#define PYIB_ID_INDEX_MASK_LEGACY \
+    ((int32_t)((INT32_C(1) << PYIB_ID_INDEX_BITS_LEGACY) - 1))
 #define PYIB_ID_GENERATION_MASK INT32_C(127)
 
 static inline int32_t pyib_id_of(int32_t packed) {
-    return packed & PYIB_ID_INDEX_MASK;
+    return packed & PYIB_ID_INDEX_MASK_LEGACY;
 }
 
 static inline int32_t pyib_id_generation(int32_t packed) {
-    return (packed >> PYIB_ID_INDEX_BITS) & PYIB_ID_GENERATION_MASK;
+    return (packed >> PYIB_ID_INDEX_BITS_LEGACY) & PYIB_ID_GENERATION_MASK;
 }
 
-static inline int32_t pyib_id_pack(int32_t index, int32_t generation) {
-    return index | (generation << PYIB_ID_INDEX_BITS);
+static inline int32_t pyib_id_pack_legacy(int32_t index, int32_t generation) {
+    return index | (generation << PYIB_ID_INDEX_BITS_LEGACY);
 }
 
 /* The next generation for a row being freed. Wraps to 1 rather than to 0, so
