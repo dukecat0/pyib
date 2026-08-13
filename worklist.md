@@ -99,7 +99,7 @@ global, which is the project's documented reason for single-threading these).
 
 ---
 
-### Task 2: Widen the object table's `attrs` column to a full id
+### Task 2: Widen the object table's `attrs` column to a full id — Done
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/compiler/objects.rs`, `runtime/containers.c`, `runtime/collect.c`

@@ -446,7 +446,7 @@ extern int32_t pyib_next_slots_id;
  * where it goes: the object table's `attrs` column, which is `int32_t*`. That
  * column holds the packed id whole, which is what keeping an id inside 31 bits
  * buys -- the alternative was widening a column the generated module defines. */
-int32_t pyib_slots_new(int32_t count);
+double pyib_slots_new(int32_t count);
 void pyib_slots_release(double packed);
 void pyib_slots_free_all(void);
 

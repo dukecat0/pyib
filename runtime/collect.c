@@ -66,7 +66,7 @@ static int32_t pyib_gc_global_count = 0;
  * Instances are not swept -- the object table has no free list and its ids are
  * not reused -- but they have to be *traced*, because an instance's attribute
  * storage is a row in the runtime's slots table and that one is swept. */
-static int32_t *const *pyib_gc_object_attrs = NULL;
+static double *const *pyib_gc_object_attrs = NULL;
 static const int32_t *pyib_gc_next_object_id = NULL;
 
 /* The same for the exception tables and the in-flight exception. An exception
@@ -103,7 +103,7 @@ void pyib_gc_init(const double *const *global_values, const int32_t *const *glob
 }
 
 void pyib_gc_register_objects(const void *attrs, const void *next_id) {
-    pyib_gc_object_attrs = (int32_t *const *)attrs;
+    pyib_gc_object_attrs = (double *const *)attrs;
     pyib_gc_next_object_id = (const int32_t *)next_id;
 }
 
@@ -281,7 +281,7 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
             || pyib_gc_next_object_id == NULL || id < 0 || id >= *pyib_gc_next_object_id) {
             return;
         }
-        mark_slots(marks, (double)(uint32_t)(*pyib_gc_object_attrs)[id]);
+        mark_slots(marks, (*pyib_gc_object_attrs)[id]);
         return;
     case PYIB_TAG_EXCEPTION:
         mark_exception(marks, id);

@@ -176,14 +176,12 @@ runtime_api! {
     // and the layout in pyib_rt.h), and the table is the only thing that knows
     // which. Handing back a bare index and letting the emitter widen it would
     // put the packing in the one place that must not get it wrong.
-    // `pyib_slots_new` is the exception and stays `I32`, because its result
-    // goes straight into the object table's `attrs` column, which is one.
     fn pyib_list_new() -> F64;
     fn pyib_dict_new() -> F64;
     fn pyib_list_reserve(id: F64, index: I32) -> Void;
     fn pyib_dict_reserve(id: F64, index: I32) -> Void;
     fn pyib_list_append(id: F64, value: F64, tag: I32) -> Void;
-    fn pyib_slots_new(count: I32) -> I32;
+    fn pyib_slots_new(count: I32) -> F64;
     fn pyib_slots_free_all() -> Void;
     fn pyib_list_count(id: F64, needle: F64, needle_tag: I32) -> F64;
     fn pyib_list_find(id: F64, needle: F64, needle_tag: I32) -> F64;

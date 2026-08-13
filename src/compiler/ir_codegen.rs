@@ -1516,11 +1516,12 @@ impl<'ctx> FrameRegion<'ctx> {
             return Ok(());
         }
         let slots = emit_object_slots(state, scratch, object)?;
+        let slots_index = emit_id_index(state, slots, "slots_track_index")?;
         state
             .builder
             .build_call(
                 state.rt.get("pyib_region_track_slots"),
-                &[slots.into()],
+                &[slots_index.into()],
                 "",
             )
             .map_err(builder_error)?;

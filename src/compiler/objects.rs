@@ -5,7 +5,7 @@ use super::*;
 // An instance is `TAG_OBJECT` whose payload is an object id indexing two
 // module-global tables:
 //   * `pyib_object_class` - i32*, the instance's class id
-//   * `pyib_object_attrs` - i32*, the id of the instance's attribute storage
+//   * `pyib_object_attrs` - double*, the id of the instance's attribute storage
 //
 // Attributes live in `pyib_slot_values` / `pyib_slot_tags`, two columns indexed
 // by that id and by a slot fixed per class at compile time
@@ -88,8 +88,8 @@ pub(crate) fn allocate_object<'ctx>(
         state,
         id,
         unit.object_table_capacity_ptr,
-        &[],
-        &[unit.object_class_ptr, unit.object_attrs_ptr],
+        &[unit.object_attrs_ptr],
+        &[unit.object_class_ptr],
         INITIAL_OBJECT_TABLE_CAPACITY,
         "object",
     )?;
@@ -101,7 +101,7 @@ pub(crate) fn allocate_object<'ctx>(
         .map_err(builder_error)?;
 
     let attrs_id = allocate_slots(state, class_index)?;
-    let attrs_slot = emit_object_i32_slot(state, unit.object_attrs_ptr, id, "object_attrs_slot")?;
+    let attrs_slot = emit_id_table_slot(state, unit.object_attrs_ptr, state.f64_type.into(), id, "object_attrs_slot")?;
     state
         .builder
         .build_store(attrs_slot, attrs_id)
@@ -122,7 +122,7 @@ pub(crate) fn allocate_object<'ctx>(
 fn allocate_slots<'ctx>(
     state: &mut CompilerState<'ctx>,
     class_index: u64,
-) -> Result<IntValue<'ctx>, String> {
+) -> Result<FloatValue<'ctx>, String> {
     let count = state
         .classes
         .values()
@@ -140,7 +140,7 @@ fn allocate_slots<'ctx>(
         .try_as_basic_value()
         .basic()
         .ok_or_else(|| "pyib_slots_new returned void".to_owned())?
-        .into_int_value())
+        .into_float_value())
 }
 
 /// Release every instance's attribute storage, at the same point the list and
@@ -168,22 +168,22 @@ pub(crate) fn emit_object_i32_slot<'ctx>(
 /// The id of `object`'s attribute storage: a row in `pyib_slot_values` and
 /// `pyib_slot_tags`, indexed from there by a compile-time slot.
 ///
-/// An i32 rather than a tagged value, because it is not one -- it names storage
-/// the program cannot reach. It was a `TAG_DICT` value when the storage was a
-/// dict, and both callers immediately converted it back.
+/// A full double payload rather than a bare index: the generation is what
+/// makes a stale attrs id trip `pyib_id_index_checked` when the row has been
+/// recycled, and the callers that reach the slot tables extract it with
+/// `emit_id_index`.
 pub(crate) fn emit_object_slots<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     object: RuntimeValue<'ctx>,
-) -> Result<IntValue<'ctx>, String> {
-    // object table id
+) -> Result<FloatValue<'ctx>, String> {
     let id = emit_id_index(state, object.payload(), "attrs_object_id")?;
-    let slot = emit_object_i32_slot(state, unit.object_attrs_ptr, id, "attrs_slot")?;
+    let slot = emit_id_table_slot(state, unit.object_attrs_ptr, state.f64_type.into(), id, "attrs_slot")?;
     Ok(state
         .builder
-        .build_load(state.i32_type, slot, "attrs_slots_id")
+        .build_load(state.f64_type, slot, "attrs_slots_id")
         .map_err(builder_error)?
-        .into_int_value())
+        .into_float_value())
 }
 
 /// A pointer to one attribute's value, and to its tag.
@@ -760,7 +760,8 @@ pub(crate) fn emit_object_load_attr<'ctx>(
     state.builder.build_unreachable().map_err(builder_error)?;
 
     state.builder.position_at_end(object_bb);
-    let slots_id = emit_object_slots(state, unit, object)?;
+    let slots_payload = emit_object_slots(state, unit, object)?;
+    let slots_id = emit_id_index(state, slots_payload, "slots_id")?;
     // The slot is fixed by the class, so this is a load at a known index rather
     // than the `pyib_dict_find` scan it used to be -- which compared every key
     // through `pyib_deep_equal`, making one attribute read cost a string compare
@@ -957,7 +958,8 @@ pub(crate) fn emit_store_attr<'ctx>(
     // The slot already exists -- `pyib_slots_new` laid the whole row out at
     // construction -- so this is a store at a known index, with none of the
     // probe-then-append `emit_dict_store_key` does.
-    let slots_id = emit_object_slots(state, unit, object.runtime)?;
+    let slots_payload = emit_object_slots(state, unit, object.runtime)?;
+    let slots_id = emit_id_index(state, slots_payload, "slots_id")?;
     let index = emit_attr_slot(state, unit, &name, object.runtime, "attr_store")?;
     let value_ptr = emit_slot_value_ptr(state, slots_id, index)?;
     let tag_ptr = emit_slot_tag_ptr(state, slots_id, index)?;

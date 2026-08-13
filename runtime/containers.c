@@ -930,9 +930,9 @@ static int32_t slots_take_row(void) {
     return slots_fresh_row();
 }
 
-int32_t pyib_slots_new(int32_t count) {
+double pyib_slots_new(int32_t count) {
     int32_t id = slots_take_row();
-    int32_t packed = (int32_t)pyib_id_pack(id, pyib_slot_gens[id]);
+    double packed = pyib_id_pack(id, pyib_slot_gens[id]);
 
     pyib_slot_counts[id] = count;
     if (count <= 0) {
