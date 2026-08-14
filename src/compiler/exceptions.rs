@@ -29,7 +29,6 @@ pub(crate) const EXC_CODE_ZERO_DIVISION: u64 = 2;
 pub(crate) const EXC_CODE_VALUE: u64 = 3;
 pub(crate) const EXC_CODE_INDEX: u64 = 5;
 pub(crate) const EXC_CODE_KEY: u64 = 6;
-pub(crate) const EXC_CODE_ASSERTION: u64 = 11;
 pub(crate) const EXC_CODE_ARITHMETIC: u64 = 12;
 pub(crate) const EXC_CODE_LOOKUP: u64 = 13;
 /// `__cause__` of an exception raised without `from`.
@@ -1171,159 +1170,9 @@ pub(crate) fn zero_division_message(symbol: &str) -> &'static str {
     }
 }
 
-/// Reset the compile-time shadow stacks to match the runtime stack the landing
-/// pad establishes when entering a handler: `depth` unwound slots plus the
-/// pushed exception (and a lasti placeholder when the entry records `lasti`).
-pub(crate) fn reset_shadow_for_handler(unit: &mut UnitState<'_>, depth: usize, lasti: bool) {
-    let len = depth + if lasti { 2 } else { 1 };
-    unit.known_string_stack.clear();
-    unit.known_tag_stack.clear();
-    unit.none_stack.clear();
-    unit.known_slice_stack.clear();
-    for _ in 0..len {
-        unit.known_string_stack.push(None);
-        unit.known_tag_stack.push(None);
-        unit.none_stack.push(false);
-        unit.known_slice_stack.push(None);
-    }
-    // The pad always pushes the exception instance last, so the top of the
-    // stack is a TAG_EXCEPTION whatever the handler was entered for. That is
-    // what lets `except ... as e` bind a value whose tag is known, and so what
-    // makes `e.args` and `str(e)` resolve.
-    if let Some(top) = unit.known_tag_stack.last_mut() {
-        *top = Some(TAG_EXCEPTION);
-    }
-}
 
-/// Raw runtime push that writes value+tag at the current stack pointer and
-/// increments it, without touching the compile-time shadow stacks.
-pub(crate) fn emit_runtime_push_raw<'ctx>(
-    state: &CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
-    value: FloatValue<'ctx>,
-    tag: IntValue<'ctx>,
-) -> Result<(), String> {
-    let sp = state
-        .builder
-        .build_load(state.i32_type, unit.sp_ptr, "exc_sp")
-        .map_err(builder_error)?
-        .into_int_value();
-    let zero = state.i32_type.const_zero();
-    let slot = unsafe {
-        state
-            .builder
-            .build_in_bounds_gep(unit.stack_type, unit.stack_ptr, &[zero, sp], "exc_push_slot")
-            .map_err(builder_error)?
-    };
-    state.builder.build_store(slot, value).map_err(builder_error)?;
-    let tag_slot = unsafe {
-        state
-            .builder
-            .build_in_bounds_gep(
-                unit.tag_stack_type,
-                unit.tag_stack_ptr,
-                &[zero, sp],
-                "exc_push_tag_slot",
-            )
-            .map_err(builder_error)?
-    };
-    state.builder.build_store(tag_slot, tag).map_err(builder_error)?;
-    let next_sp = state
-        .builder
-        .build_int_add(sp, state.i32_type.const_int(1, false), "exc_sp_inc")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(unit.sp_ptr, next_sp)
-        .map_err(builder_error)?;
-    Ok(())
-}
 
-/// Create a landing-pad block and record handler metadata for every distinct
-/// exception-table target in the unit.
-pub(crate) fn build_exc_handler_maps<'ctx>(
-    state: &CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    function: FunctionValue<'ctx>,
-) {
-    for entry in unit.exc_table.clone() {
-        unit.exc_handler_info
-            .entry(entry.target)
-            .or_insert((entry.depth, entry.lasti));
-        unit.exc_landing_pads.entry(entry.target).or_insert_with(|| {
-            state
-                .context
-                .append_basic_block(function, &format!("exc_pad_{}", entry.target))
-        });
-    }
-}
 
-/// Emit the body of each landing pad after the main blocks exist.
-pub(crate) fn emit_landing_pads<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
-) -> Result<(), String> {
-    for (target, pad) in unit
-        .exc_landing_pads
-        .iter()
-        .map(|(target, pad)| (*target, *pad))
-        .collect::<Vec<_>>()
-    {
-        let (depth, lasti) = unit.exc_handler_info[&target];
-        let handler_bb = *unit
-            .offset_to_block
-            .get(&target)
-            .ok_or_else(|| format!("exception handler target {target} has no block"))?;
-        state.builder.position_at_end(pad);
-
-        // Unwind the runtime stack to the handler depth.
-        state
-            .builder
-            .build_store(unit.sp_ptr, state.i32_type.const_int(depth as u64, false))
-            .map_err(builder_error)?;
-
-        let code = state
-            .builder
-            .build_load(state.i32_type, state.exc_type_ptr, "exc_pad_code")
-            .map_err(builder_error)?
-            .into_int_value();
-        let instance = state
-            .builder
-            .build_load(state.i32_type, state.exc_value_ptr, "exc_pad_value")
-            .map_err(builder_error)?
-            .into_int_value();
-        state
-            .builder
-            .build_store(state.exc_current_ptr, code)
-            .map_err(builder_error)?;
-        state
-            .builder
-            .build_store(state.exc_current_value_ptr, instance)
-            .map_err(builder_error)?;
-
-        if lasti {
-            emit_runtime_push_raw(
-                state,
-                unit,
-                state.f64_type.const_float(0.0),
-                tag_const(state, TAG_FLOAT),
-            )?;
-        }
-        // The *instance* goes on the stack, so `except ... as e` binds
-        // something that still knows its message and args.
-        let instance_f64 = emit_pack_id(state, instance, state.i32_type.const_zero(), "exc_pad_value_f64")?;
-        emit_runtime_push_raw(state, unit, instance_f64, tag_const(state, TAG_EXCEPTION))?;
-
-        // The exception is now being handled; clear the in-flight flag.
-        store_exc_type(state, state.i32_type.const_zero())?;
-
-        state
-            .builder
-            .build_unconditional_branch(handler_bb)
-            .map_err(builder_error)?;
-    }
-    Ok(())
-}
 
 /// Return from the current function with the exception still in flight so the
 /// caller (or `main`) can observe it. No runtime cleanup runs: any lists/dicts
@@ -1416,40 +1265,6 @@ pub(crate) fn emit_raise_transfer<'ctx>(
     Ok(())
 }
 
-pub(crate) fn emit_raise_varargs<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-) -> Result<(), String> {
-    // A message-less `assert` raises the class `LOAD_ASSERTION_ERROR` pushed
-    // without ever calling it, leaving its marker for this raise to drop.
-    if matches!(unit.call_targets.last(), Some(CallTarget::AssertionError)) {
-        unit.call_targets.pop();
-    }
-    // Bare `raise`: re-raise the exception currently being handled.
-    if instruction.arg.unwrap_or(0) == 0 {
-        return emit_reraise(state, unit, instruction);
-    }
-    // `raise <exc> from <cause>` leaves the cause on top.
-    let cause = if instruction.arg.unwrap_or(0) >= 2 {
-        Some(pop_value_info(state, unit)?)
-    } else {
-        None
-    };
-    let raised = pop_value_info(state, unit)?;
-    let instance = emit_exception_instance(state, unit, raised)?;
-    if let Some(cause) = cause {
-        let cause_id = emit_cause_id(state, unit, cause)?;
-        let slot = emit_exc_field_ptr(state, state.exc_causes_ptr, instance, "raise_cause_slot")?;
-        state
-            .builder
-            .build_store(slot, cause_id)
-            .map_err(builder_error)?;
-    }
-    let code = emit_exc_field(state, state.exc_codes_ptr, instance, "raise_code")?;
-    store_raised(state, code, instance)?;
-    emit_raise_transfer(state, unit, instruction)
-}
 
 /// Put `raised` in flight, without transferring: the instance is built if a
 /// class was named, its class code is read back, and both globals are set.
@@ -1561,35 +1376,7 @@ fn emit_cause_id<'ctx>(
     emit_exception_instance(state, unit, cause)
 }
 
-pub(crate) fn emit_reraise<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-) -> Result<(), String> {
-    let code = state
-        .builder
-        .build_load(state.i32_type, state.exc_current_ptr, "reraise_code")
-        .map_err(builder_error)?
-        .into_int_value();
-    let instance = state
-        .builder
-        .build_load(state.i32_type, state.exc_current_value_ptr, "reraise_value")
-        .map_err(builder_error)?
-        .into_int_value();
-    store_raised(state, code, instance)?;
-    emit_raise_transfer(state, unit, instruction)
-}
 
-/// PUSH_EXC_INFO: stack `[.., exc]` becomes `[.., prev, exc]`.
-pub(crate) fn emit_push_exc_info<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-) -> Result<(), String> {
-    let exc = pop_value_info(state, unit)?;
-    let prev = RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_EXCEPTION));
-    push_value(state, unit, prev)?;
-    push_value_info(state, unit, exc)
-}
 
 /// Whether an exception *instance* is caught by a handler for class code `cls`,
 /// decided at runtime by walking the class's parent chain.
@@ -1614,22 +1401,6 @@ pub(crate) fn emit_exc_match_value<'ctx>(
         .into_int_value())
 }
 
-/// CHECK_EXC_MATCH: stack `[.., exc, cls]` becomes `[.., exc, matched]`.
-pub(crate) fn emit_check_exc_match<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-) -> Result<(), String> {
-    let cls = pop_value_info(state, unit)?;
-    let exc = pop_value_info(state, unit)?;
-    let matched = emit_exc_match_info(state, unit, exc, cls)?;
-
-    push_value_info(state, unit, exc)?;
-    let matched_f64 = state
-        .builder
-        .build_unsigned_int_to_float(matched, state.f64_type, "exc_matched_f64")
-        .map_err(builder_error)?;
-    push_bool(state, unit, matched_f64)
-}
 
 /// Whether `exc` is caught by a handler for `cls`, where `cls` may be a tuple.
 ///
@@ -1694,55 +1465,8 @@ pub(crate) fn emit_exc_match_info<'ctx>(
     Ok(matched)
 }
 
-/// POP_EXCEPT: the handler finished normally; discard the saved exception info
-/// and mark the exception as fully handled.
-pub(crate) fn emit_pop_except<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-) -> Result<(), String> {
-    let _ = pop_value_info(state, unit)?;
-    store_exc_type(state, state.i32_type.const_zero())
-}
 
-/// COPY n: push a copy of the n-th value from the top of the stack (1-based).
-pub(crate) fn emit_copy<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-) -> Result<(), String> {
-    let depth = instruction
-        .arg
-        .and_then(|value| usize::try_from(value).ok())
-        .filter(|value| *value >= 1)
-        .ok_or_else(|| error_at(instruction, "COPY has an invalid depth"))?;
-    let mut items = Vec::with_capacity(depth);
-    for _ in 0..depth {
-        items.push(pop_value_info(state, unit)?);
-    }
-    let copied = items[depth - 1];
-    for item in items.into_iter().rev() {
-        push_value_info(state, unit, item)?;
-    }
-    push_value_info(state, unit, copied)
-}
 
-pub(crate) fn emit_load_assertion_error<'ctx>(
-    state: &CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-) -> Result<(), String> {
-    push_value(
-        state,
-        unit,
-        RuntimeValue::new(
-            state.f64_type.const_float(EXC_CODE_ASSERTION as f64),
-            tag_const(state, TAG_EXC_CLASS),
-        ),
-    )?;
-    // Marks the shape a following `CALL 0` has to be read in; see
-    // `CallTarget::AssertionError`.
-    unit.call_targets.push(CallTarget::AssertionError);
-    Ok(())
-}
 
 /// In `main`, report an exception that propagated out of `py_main` and exit(1).
 /// CPython prints a full traceback to stderr; we emit a single diagnostic line

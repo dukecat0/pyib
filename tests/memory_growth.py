@@ -2,15 +2,14 @@
 """How much memory a compiled program keeps per allocation it drops.
 
 A loop that allocates and drops one value per iteration should not grow with the
-iteration count, and on the emitter path it still does -- nothing there is
-reclaimed. That number is the subject here: this measures the *slope* -- bytes
-of peak RSS per iteration -- rather than a peak, because the slope is what
-"grows forever" means and it is what MEMORY.md's layers take to zero.
+iteration count. This measures the *slope* -- bytes of peak RSS per iteration --
+rather than a peak, because the slope is what "grows forever" means and it is
+what MEMORY.md's layers take to zero.
 
-The two paths are held to different ceilings on purpose. `SHAPES` and
-`SHAPES_WHOLE_PROGRAM` below have to accommodate the emitter; the IR path, where
-regions and id reuse run, is held to `CEILINGS_WITH_REGIONS`, which is where a
-lost win would actually show.
+`CEILINGS_WITH_REGIONS` is the only ceiling table. The emitter is gone, so there
+is no second path to hold to a looser ceiling; the old emitter figures are kept
+in a comment below as the "nothing is reclaimed" baseline, which is the only
+record of them once the path no longer exists.
 
 Measuring a slope rather than a peak also makes the number stable enough to
 assert on. The base RSS of a compiled binary depends on the libc, the loader and
@@ -24,8 +23,7 @@ layers land. `control` is the harness's own teeth -- a loop allocating nothing
 must measure flat, and if it does not, the measurement is broken rather than the
 compiler.
 
-Run directly; `run_compare.py` runs it after the fuzz harnesses, once per
-backend.
+Run directly; `run_compare.py` runs it after the fuzz harnesses.
 """
 from __future__ import annotations
 
@@ -40,24 +38,28 @@ from pathlib import Path
 # fiction.
 COUNTS = (100_000, 200_000, 400_000)
 
-# name -> (loop body, ceiling in bytes per iteration)
+# name -> loop body
 #
 # Each body allocates exactly one value per iteration and drops it. The
 # accumulator is what stops the allocation being dead code: its result is
 # printed, so the value has to be built.
-SHAPES: dict[str, tuple[str, float]] = {
+#
+# The ceilings that once accompanied these are gone with the emitter. The
+# "nothing is reclaimed" baseline they were measured against -- 49.8 / 152.3 /
+# 443.5 B/iter for string / list / dict, ceilings ~65 / ~190 / ~550 with ~25%
+# headroom -- is the only record of the emitter path. DESIGN.md's table reports
+# ~104 for a string and ~149 for a list: the list agrees, and the string
+# differs because `str(i)` builds a 1-6 byte buffer where that measurement
+# built a longer one. A dict cost the most by far because it allocates nine
+# parallel columns, sized for eight entries and sixteen hash slots, to hold one
+# key.
+SHAPES: dict[str, str] = {
     # A loop that allocates nothing. Not a leak measurement -- a check that the
     # measurement itself reads zero when there is nothing to find.
-    "control": ("    t = i * 2\n    total = total + t\n", 2.0),
-    # Measured 49.8 / 152.3 / 443.5 B/iter with nothing reclaimed; ceilings are
-    # those plus ~25%. DESIGN.md's table reports ~104 for a string and ~149 for
-    # a list -- the list agrees, and the string differs because `str(i)` builds
-    # a 1-6 byte buffer where that measurement built a longer one. A dict costs
-    # the most by far because it allocates nine parallel columns, sized for
-    # eight entries and sixteen hash slots, to hold one key.
-    "string": ("    s = str(i)\n    total = total + len(s)\n", 65.0),
-    "list": ("    xs = [i, i + 1, i + 2]\n    total = total + len(xs)\n", 190.0),
-    "dict": ("    d = {\"k\": i}\n    total = total + len(d)\n", 550.0),
+    "control": "    t = i * 2\n    total = total + t\n",
+    "string": "    s = str(i)\n    total = total + len(s)\n",
+    "list": "    xs = [i, i + 1, i + 2]\n    total = total + len(xs)\n",
+    "dict": "    d = {\"k\": i}\n    total = total + len(d)\n",
 }
 
 # The same list allocation, inside a function instead of at module level.
@@ -147,11 +149,11 @@ OBJECT_SCOPED = (
     "    total = total + make(i)\n"
     "print(total)\n"
 )
-SHAPES_WHOLE_PROGRAM: dict[str, tuple[str, float]] = {
-    "list_in_fn": (FUNCTION_SCOPED, 190.0),
-    "list_in_call": (CALL_SCOPED, 190.0),
-    "string_in_call": (STRING_SCOPED, 200.0),
-    "object_in_call": (OBJECT_SCOPED, 200.0),
+SHAPES_WHOLE_PROGRAM: dict[str, str] = {
+    "list_in_fn": FUNCTION_SCOPED,
+    "list_in_call": CALL_SCOPED,
+    "string_in_call": STRING_SCOPED,
+    "object_in_call": OBJECT_SCOPED,
     "dict_in_call": (
         "def tally(i):\n"
         "    d = {\"a\": i, \"b\": i + 1}\n"
@@ -160,16 +162,12 @@ SHAPES_WHOLE_PROGRAM: dict[str, tuple[str, float]] = {
         "total = 0\n"
         "for i in range({count}):\n"
         "    total = total + tally(i)\n"
-        "print(total)\n",
-        700.0,
+        "print(total)\n"
     ),
 }
 
-# Ceilings that apply only with the IR path on, where regions and id reuse run.
-#
-# Asserting these separately is what stops the win being lost silently: the
-# shared ceilings above have to accommodate the emitter, which still leaks the
-# lot, so a regression on the IR path would sit well inside them.
+# The one ceiling table. Regions and id reuse run on every build now, and these
+# are the numbers they have to hold.
 #
 # Two mechanisms are being held to account here and they reclaim different
 # things. A *region* frees an allocation's buffers when the frame or the loop
@@ -332,20 +330,13 @@ def main() -> int:
 
     def source_for(shape: str, count: int) -> str:
         if shape in SHAPES:
-            return program(SHAPES[shape][0], count)
+            return program(SHAPES[shape], count)
         # A plain substitution, not `str.format`: these templates are Python
         # source full of braces -- an f-string, a dict literal -- and every one
         # of them would have to be doubled to survive a format call.
-        return SHAPES_WHOLE_PROGRAM[shape][0].replace("{count}", str(count))
+        return SHAPES_WHOLE_PROGRAM[shape].replace("{count}", str(count))
 
-    ceilings = {
-        name: ceiling
-        for name, (_, ceiling) in (*SHAPES.items(), *SHAPES_WHOLE_PROGRAM.items())
-    }
-    # `run_compare.py` runs this once per backend by setting the same variable
-    # the compiler reads, so the harness can tell which one it is measuring.
-    if os.environ.get("PYIB_USE_IR"):
-        ceilings.update(CEILINGS_WITH_REGIONS)
+    ceilings = CEILINGS_WITH_REGIONS
 
     for name, ceiling in ceilings.items():
         points: list[tuple[int, int]] = []

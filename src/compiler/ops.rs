@@ -500,43 +500,6 @@ pub(crate) fn emit_is_op<'ctx>(
     push_bool(state, unit, out)
 }
 
-/// `POP_JUMP_IF_NONE` / `POP_JUMP_IF_NOT_NONE`. Branches on the *tag*, not the
-/// payload -- `None` and the number 0 share a payload of 0.0 and are only told
-/// apart by TAG_NONE.
-pub(crate) fn emit_none_jump<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-    next_bb: Option<BasicBlock<'ctx>>,
-) -> Result<(), String> {
-    let value = pop_value(state, unit)?;
-    let is_none = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            value.tag(),
-            tag_const(state, TAG_NONE),
-            "jump_is_none",
-        )
-        .map_err(builder_error)?;
-    let target = jump_target(instruction)?;
-    let target_bb = *unit
-        .offset_to_block
-        .get(&target)
-        .ok_or_else(|| error_at(instruction, format!("jump target {target} not found")))?;
-    let fallthrough =
-        next_bb.ok_or_else(|| error_at(instruction, "conditional jump has no fallthrough"))?;
-    let (then_bb, else_bb) = if instruction.opname == "POP_JUMP_IF_NONE" {
-        (target_bb, fallthrough)
-    } else {
-        (fallthrough, target_bb)
-    };
-    state
-        .builder
-        .build_conditional_branch(is_none, then_bb, else_bb)
-        .map_err(builder_error)?;
-    Ok(())
-}
 
 pub(crate) fn string_order_predicate(symbol: &str) -> inkwell::IntPredicate {
     match symbol {
@@ -1389,33 +1352,6 @@ pub(crate) fn emit_truthy<'ctx>(
         .into_int_value())
 }
 
-pub(crate) fn emit_conditional_jump<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-    next_bb: Option<BasicBlock<'ctx>>,
-) -> Result<(), String> {
-    let cond = pop_value_info(state, unit)?;
-    let cmp = emit_truthy(state, unit, cond)?;
-    let target = jump_target(instruction)?;
-    let target_bb = *unit
-        .offset_to_block
-        .get(&target)
-        .ok_or_else(|| error_at(instruction, format!("jump target {target} not found")))?;
-    let fallthrough =
-        next_bb.ok_or_else(|| error_at(instruction, "conditional jump has no fallthrough"))?;
-    let jumps_on_true = instruction.opname.contains("IF_TRUE");
-    let (then_bb, else_bb) = if jumps_on_true {
-        (target_bb, fallthrough)
-    } else {
-        (fallthrough, target_bb)
-    };
-    state
-        .builder
-        .build_conditional_branch(cmp, then_bb, else_bb)
-        .map_err(builder_error)?;
-    Ok(())
-}
 
 pub(crate) fn push_number<'ctx>(
     state: &CompilerState<'ctx>,

@@ -191,7 +191,6 @@ fn compile_units_inner(
 
     let import_names = collect_import_names(units);
     let import_from_symbols = collect_import_from_symbols(units);
-    let call_position_loads = collect_call_position_loads(units);
     let (aliases, module_refs) = collect_import_aliases(units, &known_modules);
     let imported_names: HashSet<String> = aliases
         .keys()
@@ -792,11 +791,9 @@ fn compile_units_inner(
         false_string_id,
         none_string_id,
         functions,
-        function_names,
         function_params,
         function_varargs,
         function_defaults,
-        function_return_tags,
         string_ids,
         string_values,
         uses_list,
@@ -817,7 +814,6 @@ fn compile_units_inner(
         gen_table_capacity_ptr,
         gen_done_ptr,
         generators,
-        call_position_loads,
         unavailable_modules,
         import_names,
         import_from_symbols,
@@ -864,41 +860,22 @@ fn compile_units_inner(
     let strict_units = std::env::var_os("PYIB_STRICT").is_some();
     let mut stubbed: Vec<(String, String)> = Vec::new();
 
-    // Stage 1's IR path, off unless asked for. Codegen from the IR has no tag
-    // information to specialise with yet -- that is Stage 2 -- so it is not the
-    // default; what it is for now is being *provably equivalent*, by running the
-    // suite with and without it.
-    let use_ir_codegen = std::env::var_os("PYIB_USE_IR").is_some();
     let emit_ir_report = std::env::var_os("PYIB_EMIT_IR").is_some();
-    let mut ir_emitted = 0usize;
-    // Why a unit that *lowered* was still not emitted -- the list to work down.
-    // A unit the lowerer refused is already in `Program::refusals`.
-    let mut ir_skipped: Vec<String> = Vec::new();
 
     // The whole-program lowering and its two interprocedural fixpoints, in one
-    // place -- see `ir::Program`. Built for the report as well as for codegen,
-    // and from the same units the compile uses: the report used to run over the
-    // *unpruned* list and to skip parameter inference entirely, so it described
-    // a different program from the one being built.
-    //
-    // `None` when neither is asked for, since the emitter path reads nothing
-    // from it and lowering the program is not free.
-    let ir_program = (use_ir_codegen || emit_ir_report)
-        .then(|| crate::ir::Program::lower(&units, &state.symbols));
+    // place -- see `ir::Program`. Built once, from the same units the compile
+    // uses, and read by every unit's emission below as well as by the report.
+    let ir_program = crate::ir::Program::lower(&units, &state.symbols);
 
     // `degen` gives a generator locals the bytecode has no name for -- the
     // spills that carry the operand stack across a suspension, and three per
     // loop for its position. They are frame slots like any other local, so the
     // frame has to be big enough for them, and it is *allocated at the call
-    // site*: whichever path emits the caller reads this table. Grown before the
-    // loop below for that reason, and grown even when the body ends up on the
-    // emitter's path, where a larger frame is only a larger frame -- every
-    // offset in it is derived from this count.
-    if let Some(program) = &ir_program {
-        for (name, info) in state.generators.iter_mut() {
-            if let Some(func) = program.func(name) {
-                info.local_count = info.local_count.max(func.locals.len());
-            }
+    // site*: the caller reads this table. Grown before the loop below for that
+    // reason, so every offset derived from this count is consistent.
+    for (name, info) in state.generators.iter_mut() {
+        if let Some(func) = ir_program.func(name) {
+            info.local_count = info.local_count.max(func.locals.len());
         }
     }
 
@@ -915,56 +892,30 @@ fn compile_units_inner(
             .cloned()
             .unwrap_or_default();
 
-        // The IR path, when this unit lowers, verifies and emits. Opt-in while
-        // codegen has no tag information to work from -- see DESIGN.md, Stage 1
-        // -- so the default build is unaffected and the two can be compared by
-        // running the suite twice.
-        if use_ir_codegen
-            && try_emit_from_ir(
-                &mut state,
-                unit,
-                &spec,
-                ir_program.as_ref().expect("the IR path builds a Program"),
-                &mut ir_skipped,
-            )?
-        {
-            ir_emitted += 1;
-            continue;
-        }
-
-        if let Err(reason) = emit_code_unit(&mut state, unit, spec) {
-            // A module body is the program's setup, so a failure there is
-            // fatal: stubbing it would skip the initialisation silently. Any
-            // other unit becomes a stub that reports and exits if it is ever
-            // called, which is what lets a real library compile -- they all
-            // carry code for platforms and features the caller never reaches.
-            if unit.is_module_body || strict_units {
-                // The script's own body is the program; there is nothing to
-                // fall back to. Any other module body can be dropped and the
-                // compile retried without it.
-                if unit.is_module_body && !strict_units && unit.module != "__main__" {
-                    *module_failure = Some((unit.module.clone(), reason.clone()));
+        // The IR is the only path. A unit that lowered is emitted from it; a
+        // unit that refused -- the lowerer does not understand a construct, or
+        // `can_emit` could not back its tags -- carries its reason here and
+        // becomes a stub.
+        match try_emit_from_ir(&mut state, unit, &spec, &ir_program)? {
+            None => continue,
+            Some(reason) => {
+                // A module body is the program's setup, so a failure there is
+                // fatal: stubbing it would skip the initialisation silently. Any
+                // other unit becomes a stub that reports and exits if it is ever
+                // called, which is what lets a real library compile -- they all
+                // carry code for platforms and features the caller never reaches.
+                if unit.is_module_body || strict_units {
+                    // The script's own body is the program; there is nothing to
+                    // fall back to. Any other module body can be dropped and the
+                    // compile retried without it.
+                    if unit.is_module_body && !strict_units && unit.module != "__main__" {
+                        *module_failure = Some((unit.module.clone(), reason.clone()));
+                    }
+                    return Err(reason);
                 }
-                return Err(reason);
+                emit_unsupported_stub(&mut state, unit, &reason)?;
+                stubbed.push((unit.name.clone(), reason));
             }
-            emit_unsupported_stub(&mut state, unit, &reason)?;
-            stubbed.push((unit.name.clone(), reason));
-        }
-    }
-
-    if use_ir_codegen {
-        let program = ir_program.as_ref().expect("the IR path builds a Program");
-        eprintln!("ir: {ir_emitted} unit(s) emitted from the IR");
-        // A unit that lowered but did not verify is a bug in the lowerer, not an
-        // unsupported construct, so it is called out here rather than counted as
-        // an ordinary refusal.
-        for (name, reason) in program.refusals() {
-            if let crate::ir::program::Refusal::Invalid(_) = reason {
-                eprintln!("ir-skip: {name}: {reason}");
-            }
-        }
-        for reason in &ir_skipped {
-            eprintln!("ir-skip: {reason}");
         }
     }
 
@@ -977,30 +928,26 @@ fn compile_units_inner(
     // will grow is worth having on its own, and it falls out of a pass the
     // reclamation needs anyway.
     //
-    // Only when the IR was built, since that is what carries the analysis;
-    // it becomes unconditional when the IR path is the default. Compiler
-    // stderr is not part of what `run_compare.py` diffs -- that compares the
-    // *program's* -- so this is free to be chatty.
-    if let Some(program) = &ir_program {
-        for (name, lowered) in program.units() {
-            let crate::ir::program::Lowered::Ok { func, tags, .. } = lowered else {
+    // Compiler stderr is not part of what `run_compare.py` diffs -- that
+    // compares the *program's* -- so this is free to be chatty.
+    for (name, lowered) in ir_program.units() {
+        let crate::ir::program::Lowered::Ok { func, tags, .. } = lowered else {
+            continue;
+        };
+        for site in crate::ir::escape::analyse(func, tags, ir_program.receivers()) {
+            if !site.grows() {
                 continue;
-            };
-            for site in crate::ir::escape::analyse(func, tags, program.receivers()) {
-                if !site.grows() {
-                    continue;
-                }
-                let offset = func
-                    .block_offsets
-                    .get(site.block.0 as usize)
-                    .copied()
-                    .unwrap_or(0);
-                eprintln!(
-                    "note: {} allocated in {name} (offset {offset}) escapes the enclosing loop\n      \
-                     memory will grow with the iteration count",
-                    site.what
-                );
             }
+            let offset = func
+                .block_offsets
+                .get(site.block.0 as usize)
+                .copied()
+                .unwrap_or(0);
+            eprintln!(
+                "note: {} allocated in {name} (offset {offset}) escapes the enclosing loop\n      \
+                 memory will grow with the iteration count",
+                site.what
+            );
         }
     }
 
@@ -1065,19 +1012,17 @@ fn compile_units_inner(
         llvm_ir: state.module.print_to_string().to_string(),
         // Printed from the `Program` the compile itself used, so the report and
         // codegen cannot describe different programs.
-        ir_report: ir_program
-            .filter(|_| emit_ir_report)
-            .map(|program| {
-                eprintln!(
-                    "ir: {}/{} units lowered and verified",
-                    program.lowered_count(),
-                    // Units either path would emit. `units.len()` counted class
-                    // bodies, which neither emits, so the ratio understated
-                    // coverage by every class in the program.
-                    program.emittable_count()
-                );
-                crate::ir::print::report(&program)
-            }),
+        ir_report: emit_ir_report.then(|| {
+            eprintln!(
+                "ir: {}/{} units lowered and verified",
+                ir_program.lowered_count(),
+                // `units.len()` counts class bodies, which neither path emits,
+                // so the ratio understates coverage by every class in the
+                // program.
+                ir_program.emittable_count()
+            );
+            crate::ir::print::report(&ir_program)
+        }),
     })
 }
 
@@ -1296,480 +1241,3 @@ pub(crate) fn emit_trap<'ctx>(
     Ok(())
 }
 
-pub(crate) fn emit_code_unit<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &CodeUnit,
-    spec: SpecializationInfo,
-) -> Result<(), String> {
-    validate_supported_unit(unit)?;
-
-    let function = *state
-        .functions
-        .get(&unit.name)
-        .ok_or_else(|| format!("missing function for code unit {}", unit.name))?;
-
-    let entry = state.context.append_basic_block(function, "entry");
-    state.builder.position_at_end(entry);
-
-    // A generator's frame has to survive between calls, so it lives on the
-    // heap and is reached through the generator id this step was called with.
-    // Everything downstream refers to the frame through these pointers and so
-    // needs no changes; `push_value` GEPs an array type off `stack_ptr` either
-    // way, and neither knows nor cares where the memory came from.
-    let generator = state.generators.get(&unit.name).cloned();
-    let stack_capacity = generator
-        .as_ref()
-        .map(|info| info.stack_size)
-        .unwrap_or_else(|| unit.stack_size.max(1));
-    let stack_length = u32::try_from(stack_capacity)
-        .map_err(|_| format!("operand stack for {} is too large", unit.name))?;
-    let stack_type = state.f64_type.array_type(stack_length);
-    let tag_stack_type = state.i32_type.array_type(stack_length);
-    let (stack_ptr, tag_stack_ptr, sp_ptr, gen_frame) = match &generator {
-        Some(info) => {
-            let id = function
-                .get_nth_param(0)
-                .ok_or_else(|| format!("generator {} has no id parameter", unit.name))?
-                .into_int_value();
-            let frame = emit_generator_frame(state, id)?;
-            let stack_ptr = emit_frame_slot(
-                state,
-                frame.values,
-                state.f64_type.into(),
-                info.stack_base(),
-                "gen_stack",
-            )?;
-            let tag_stack_ptr = emit_frame_slot(
-                state,
-                frame.tags,
-                state.i32_type.into(),
-                info.local_count,
-                "gen_stack_tags",
-            )?;
-            let slots = GeneratorFrameSlots {
-                values: frame.values,
-                state_ptr: frame.state_ptr,
-                iter_base: info.iter_base(),
-                iter_index: info.iter_index.clone(),
-            };
-            (stack_ptr, tag_stack_ptr, frame.sp_ptr, Some(slots))
-        }
-        None => {
-            let stack_ptr = state
-                .builder
-                .build_alloca(stack_type, "stack")
-                .map_err(builder_error)?;
-            let tag_stack_ptr = state
-                .builder
-                .build_alloca(tag_stack_type, "stack_tags")
-                .map_err(builder_error)?;
-            let sp_ptr = state
-                .builder
-                .build_alloca(state.i32_type, "sp")
-                .map_err(builder_error)?;
-            (stack_ptr, tag_stack_ptr, sp_ptr, None)
-        }
-    };
-    let list_value_ptrs_ptr = state.list_value_ptrs_ptr;
-    let list_tag_ptrs_ptr = state.list_tag_ptrs_ptr;
-    let list_lengths_ptr = state.list_lengths_ptr;
-    let dict_key_values_ptr = state.dict_key_values_ptr;
-    let dict_key_tags_ptr = state.dict_key_tags_ptr;
-    let dict_values_ptr = state.dict_values_ptr;
-    let dict_value_tags_ptr = state.dict_value_tags_ptr;
-    let dict_lengths_ptr = state.dict_lengths_ptr;
-    let object_class_ptr = state.object_class_ptr;
-    let object_attrs_ptr = state.object_attrs_ptr;
-    let next_object_id_ptr = state.next_object_id_ptr;
-    let object_table_capacity_ptr = state.object_table_capacity_ptr;
-    // Not for a generator: its `sp` lives in the saved frame and is set once,
-    // when the generator is built. Zeroing it here runs on every *resume* too,
-    // which threw away the operand stack the suspension had preserved -- the
-    // iterator marker a `for` loop keeps there came back as garbage, and the
-    // element load faulted on a null buffer.
-    if generator.is_none() {
-        state
-            .builder
-            .build_store(sp_ptr, state.i32_type.const_zero())
-            .map_err(builder_error)?;
-    }
-
-    // Names this unit reaches as module globals bind to the shared globals
-    // rather than to fresh allocas. Always tagged: a global is visible to every
-    // function, so no single unit's view of its type can justify unboxing it.
-    let unit_global_names = collect_unit_global_names(unit);
-
-    let mut local_reprs = HashMap::new();
-    // A generator's locals live in its frame, at the `co_varnames` index, and
-    // are always tagged: unboxing one would lose its type across a suspension.
-    if let Some(info) = &generator {
-        let frame = gen_frame
-            .as_ref()
-            .ok_or_else(|| format!("generator {} has no frame", unit.name))?;
-        let tags = emit_generator_frame(
-            state,
-            function
-                .get_nth_param(0)
-                .ok_or_else(|| format!("generator {} has no id parameter", unit.name))?
-                .into_int_value(),
-        )?
-        .tags;
-        for (index, name) in unit.varnames.iter().enumerate() {
-            let value = emit_frame_slot(
-                state,
-                frame.values,
-                state.f64_type.into(),
-                index,
-                &format!("{}_slot", sanitize_ident(name)),
-            )?;
-            let tag = emit_frame_slot(
-                state,
-                tags,
-                state.i32_type.into(),
-                index,
-                &format!("{}_tag_slot", sanitize_ident(name)),
-            )?;
-            local_reprs.insert(name.clone(), LocalRepr::Tagged { value, tag });
-        }
-        let _ = info;
-    }
-    for name in collect_variable_names(unit) {
-        if local_reprs.contains_key(&name) {
-            continue;
-        }
-        let ident = sanitize_ident(&name);
-        if unit_global_names.contains(&name) {
-            // Through the alias map, so `from m import LIMIT` binds the local
-            // name to *m*'s global rather than looking for one of our own.
-            let key = state.resolve_symbol(&unit.module, &name);
-            if let Some((value, tag)) = state.module_globals.get(&key).copied() {
-                local_reprs.insert(name, LocalRepr::Tagged { value, tag });
-                continue;
-            }
-        }
-        if spec.number_locals.contains(&name) {
-            let value = state
-                .builder
-                .build_alloca(state.f64_type, &format!("{ident}_num"))
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(value, state.f64_type.const_float(0.0))
-                .map_err(builder_error)?;
-            local_reprs.insert(name, LocalRepr::Number { value });
-        } else {
-            let value = state
-                .builder
-                .build_alloca(state.f64_type, &format!("{ident}_ptr"))
-                .map_err(builder_error)?;
-            let tag = state
-                .builder
-                .build_alloca(state.i32_type, &format!("{ident}_tag_ptr"))
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(value, state.f64_type.const_float(0.0))
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(tag, tag_const(state, TAG_FLOAT))
-                .map_err(builder_error)?;
-            local_reprs.insert(name, LocalRepr::Tagged { value, tag });
-        }
-    }
-
-    // A generator's arguments were stored into its frame when it was built, so
-    // there is nothing to copy out of the parameter list -- there is no
-    // parameter list, only the id.
-    let fast_names = if generator.is_some() {
-        BTreeMap::new()
-    } else {
-        collect_fast_index_names(unit)
-    };
-    // The `*args` tuple is the pair just past the positional ones. It is named
-    // rather than indexed because its `co_varnames` slot sits after any
-    // keyword-only parameters, which is not `arg_count`.
-    let mut bound_params: Vec<(usize, &String)> = (0..unit.arg_count)
-        .filter_map(|index| fast_names.get(&index).map(|name| (index, name)))
-        .collect();
-    if let Some(name) = &unit.vararg_name {
-        if generator.is_none() {
-            bound_params.push((unit.arg_count, name));
-        }
-    }
-    for (index, name) in bound_params {
-        {
-            if let Some(repr) = local_reprs.get(name) {
-                match repr {
-                    LocalRepr::Number { value } => {
-                        let value_arg = function
-                            .get_nth_param((index * 2) as u32)
-                            .ok_or_else(|| {
-                                format!("missing value parameter {index} for {}", unit.name)
-                            })?
-                            .into_float_value();
-                        state
-                            .builder
-                            .build_store(*value, value_arg)
-                            .map_err(builder_error)?;
-                    }
-                    LocalRepr::Tagged { value, tag } => {
-                        let value_arg = function
-                            .get_nth_param((index * 2) as u32)
-                            .ok_or_else(|| {
-                                format!("missing value parameter {index} for {}", unit.name)
-                            })?
-                            .into_float_value();
-                        let tag_arg = function
-                            .get_nth_param((index * 2 + 1) as u32)
-                            .ok_or_else(|| {
-                                format!("missing tag parameter {index} for {}", unit.name)
-                            })?
-                            .into_int_value();
-                        state
-                            .builder
-                            .build_store(*value, value_arg)
-                            .map_err(builder_error)?;
-                        state
-                            .builder
-                            .build_store(*tag, tag_arg)
-                            .map_err(builder_error)?;
-                    }
-                }
-            }
-        }
-    }
-
-    if unit.instructions.is_empty() {
-        let empty_unit = UnitState {
-            stack_ptr,
-            tag_stack_ptr,
-            sp_ptr,
-            stack_type,
-            tag_stack_type,
-            local_reprs,
-            list_value_ptrs_ptr,
-            list_tag_ptrs_ptr,
-            list_lengths_ptr,
-            dict_key_values_ptr,
-            dict_key_tags_ptr,
-            dict_values_ptr,
-            dict_value_tags_ptr,
-            dict_lengths_ptr,
-            object_class_ptr,
-            object_attrs_ptr,
-            next_object_id_ptr,
-            object_table_capacity_ptr,
-            gen_frame: None,
-            unit_name: unit.name.clone(),
-            is_module_body: unit.is_module_body,
-            module: unit.module.clone(),
-            known_string_locals: HashMap::new(),
-            known_tag_locals: HashMap::new(),
-            known_argparser_id_locals: HashMap::new(),
-            call_targets: Vec::new(),
-            pending_kw_names: None,
-            blocks: Vec::new(),
-            offset_to_block: HashMap::new(),
-            iter_successors: HashMap::new(),
-            iterators: HashMap::new(),
-            known_string_stack: Vec::new(),
-            known_tag_stack: Vec::new(),
-            known_argparser_id_stack: Vec::new(),
-            range_for_iters: spec.range_for_iters.clone(),
-            integer_ops: spec.integer_ops.clone(),
-            slice_slots: HashMap::new(),
-            next_slice_id: 0,
-            none_stack: Vec::new(),
-            known_slice_stack: Vec::new(),
-            range_args: None,
-            cleanup_runtime_on_return: false,
-            exc_table: Vec::new(),
-            exc_landing_pads: HashMap::new(),
-            exc_handler_info: HashMap::new(),
-        };
-        emit_unit_return(state, &empty_unit, none_value(state))?;
-        return Ok(());
-    }
-
-    let mut leaders = build_cfg_leaders(&unit.instructions, &unit.exception_table);
-    // Every offset the entry switch can jump to has to start a block, or it
-    // would land mid-block and the values defined above it in that block would
-    // not dominate their uses.
-    leaders.extend(generator_resume_targets(unit, &state.generators));
-    let blocks = split_blocks(&unit.instructions, &leaders);
-    let mut llvm_blocks = Vec::with_capacity(blocks.len());
-    let mut offset_to_block = HashMap::new();
-    for block in &blocks {
-        let offset = block
-            .first()
-            .map(|instruction| instruction.offset)
-            .unwrap_or(0);
-        let bb = state
-            .context
-            .append_basic_block(function, &format!("b{offset}"));
-        llvm_blocks.push(bb);
-        offset_to_block.entry(offset).or_insert(bb);
-    }
-
-    let first_offset = unit
-        .instructions
-        .first()
-        .map(|instruction| instruction.offset)
-        .ok_or_else(|| format!("code unit {} has no instructions", unit.name))?;
-    let first_bb = *offset_to_block
-        .get(&first_offset)
-        .ok_or_else(|| format!("missing first basic block for offset {first_offset}"))?;
-    // A generator re-enters where it left off. Every resume offset is a block
-    // leader (see `generator_resume_targets`), so the switch lands at the top
-    // of a block and no value defined earlier in one has to dominate it --
-    // which is exactly why the frame had to leave the allocas.
-    if let (Some(info), Some(frame)) = (&generator, &gen_frame) {
-        let resume = state
-            .builder
-            .build_load(state.i32_type, frame.state_ptr, "gen_resume")
-            .map_err(builder_error)?
-            .into_int_value();
-        let mut cases = Vec::with_capacity(info.resume_offsets.len());
-        for (index, offset) in info.resume_offsets.iter().enumerate() {
-            let block = *offset_to_block.get(offset).ok_or_else(|| {
-                format!("generator {} has no block at resume offset {offset}", unit.name)
-            })?;
-            cases.push((state.i32_type.const_int(index as u64, false), block));
-        }
-        let default = cases
-            .first()
-            .map(|(_, block)| *block)
-            .unwrap_or(first_bb);
-        state
-            .builder
-            .build_switch(resume, default, &cases)
-            .map_err(builder_error)?;
-    } else {
-        state
-            .builder
-            .build_unconditional_branch(first_bb)
-            .map_err(builder_error)?;
-    }
-
-    let mut unit_state = UnitState {
-        gen_frame,
-        stack_ptr,
-        tag_stack_ptr,
-        sp_ptr,
-        stack_type,
-        tag_stack_type,
-        local_reprs,
-        list_value_ptrs_ptr,
-        list_tag_ptrs_ptr,
-        list_lengths_ptr,
-        dict_key_values_ptr,
-        dict_key_tags_ptr,
-        dict_values_ptr,
-        dict_value_tags_ptr,
-        dict_lengths_ptr,
-        object_class_ptr: state.object_class_ptr,
-        object_attrs_ptr: state.object_attrs_ptr,
-        next_object_id_ptr: state.next_object_id_ptr,
-        object_table_capacity_ptr: state.object_table_capacity_ptr,
-        unit_name: unit.name.clone(),
-        is_module_body: unit.is_module_body,
-        module: unit.module.clone(),
-        known_string_locals: HashMap::new(),
-        // Seeded rather than empty, because a *parameter* is never stored
-        // through `emit_store_local` -- the prologue below writes the incoming
-        // argument straight into the slot, so nothing else ever records what
-        // kind of number it holds. An unboxed parameter then read back as
-        // TAG_FLOAT, and `infer_parameter_types` made that reachable for the
-        // first time: `def show(n): print(n)` called only with ints printed
-        // `0.0`. These are the tags the lattice proved hold for the whole unit,
-        // which is exactly what is true on entry.
-        known_tag_locals: spec.stable_tag_locals.clone(),
-        known_argparser_id_locals: HashMap::new(),
-        call_targets: Vec::new(),
-        pending_kw_names: None,
-        blocks: llvm_blocks,
-        offset_to_block,
-        iter_successors: collect_iter_successors(&unit.instructions),
-        iterators: HashMap::new(),
-        known_string_stack: Vec::new(),
-        known_tag_stack: Vec::new(),
-        known_argparser_id_stack: Vec::new(),
-        range_for_iters: spec.range_for_iters,
-        integer_ops: spec.integer_ops,
-        slice_slots: HashMap::new(),
-        next_slice_id: 0,
-        none_stack: Vec::new(),
-        known_slice_stack: Vec::new(),
-        range_args: None,
-        cleanup_runtime_on_return: false,
-        exc_table: unit.exception_table.clone(),
-        exc_landing_pads: HashMap::new(),
-        exc_handler_info: HashMap::new(),
-    };
-
-    build_exc_handler_maps(state, &mut unit_state, function);
-    let jump_targets = collect_jump_targets(&unit.instructions, &unit.exception_table);
-    let stable_tag_locals = spec.stable_tag_locals;
-
-    for (block_index, block) in blocks.iter().enumerate() {
-        let bb = unit_state.blocks[block_index];
-        let next_bb = unit_state.blocks.get(block_index + 1).copied();
-        state.builder.position_at_end(bb);
-
-        if let Some(offset) = block.first().map(|instruction| instruction.offset) {
-            // Handler blocks are only entered through a landing pad, which
-            // rebuilds the runtime stack. Force the shadow stacks to match.
-            if let Some((depth, lasti)) = unit_state.exc_handler_info.get(&offset).copied() {
-                reset_shadow_for_handler(&mut unit_state, depth, lasti);
-            }
-            // Blocks reachable by a jump may be entered with a local holding a
-            // different value -- and a different *type* -- than the
-            // straight-line predecessor left it (loop back-edges, branch
-            // merges). Drop both kinds of stale tracking; the value and its tag
-            // are reloaded from the local's slot instead.
-            //
-            // The tag map is the one that miscompiles rather than merely
-            // deoptimising: `if flag: s = "ab"` / `else: s = 5` leaves the
-            // else-branch's TAG_FLOAT in the map, so `s + s` after the merge
-            // adds the string *ids* on the branch where `s` really is a string,
-            // and `len(x)` picks the list path over a string and reads the
-            // wrong table. Unboxed locals are unaffected: `LocalRepr::Number`
-            // reports TAG_FLOAT from the representation itself, not from here.
-            //
-            // It resets to the unit-wide provable tags rather than to nothing.
-            // Clearing outright also loses the names that never change type,
-            // and for those the tag is not an optimisation: attribute and
-            // method dispatch is resolved at compile time, so a dict that had
-            // simply been through a loop stopped answering `.get()` at all.
-            if jump_targets.contains(&offset) {
-                unit_state.known_string_locals.clear();
-                unit_state.known_tag_locals = stable_tag_locals.clone();
-                unit_state.known_argparser_id_locals.clear();
-            }
-        }
-
-        for instruction in block {
-            if block_has_terminator(state) {
-                break;
-            }
-            emit_instruction(state, &mut unit_state, instruction, next_bb)?;
-        }
-
-        if !block_has_terminator(state) {
-            if let Some(next_bb) = next_bb {
-                state
-                    .builder
-                    .build_unconditional_branch(next_bb)
-                    .map_err(builder_error)?;
-            } else {
-                // Falling off the end of a function yields None, as in CPython.
-                emit_unit_return(state, &unit_state, none_value(state))?;
-            }
-        }
-    }
-
-    emit_landing_pads(state, &unit_state)?;
-
-    Ok(())
-}

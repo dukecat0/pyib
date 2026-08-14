@@ -361,10 +361,6 @@ pub(crate) fn emit_dynamic_truediv<'ctx>(
     ))
 }
 
-/// Attribute names a `Path` answers.
-pub(crate) fn is_path_attribute(name: &str) -> bool {
-    matches!(name, "name" | "parent")
-}
 
 /// `path.name` (a plain string) and `path.parent` (another `Path`). Returns the
 /// value rather than pushing it, so the caller can merge it with the instance
@@ -401,10 +397,6 @@ pub(crate) fn emit_path_attribute<'ctx>(
     }
 }
 
-/// Methods on a `Path` that touch the filesystem.
-pub(crate) fn is_path_method(name: &str) -> bool {
-    matches!(name, "mkdir" | "exists" | "open")
-}
 
 /// `Path.open()`: read the whole file and return it as a `TAG_FILE`.
 ///

@@ -1,24 +1,5 @@
 use super::*;
 
-pub(crate) fn emit_build_string<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-) -> Result<(), String> {
-    let count = instruction
-        .arg
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(|| error_at(instruction, "BUILD_STRING missing part count"))?;
-
-    let mut parts = Vec::with_capacity(count);
-    for _ in 0..count {
-        parts.push(pop_value_info(state, unit)?);
-    }
-    parts.reverse();
-
-    let joined = emit_string_parts(state, parts)?;
-    push_value(state, unit, joined)
-}
 
 /// Concatenate the parts of an f-string, left to right.
 ///
@@ -69,20 +50,3 @@ pub(crate) fn emit_string_parts<'ctx>(
     Ok(acc)
 }
 
-/// FORMAT_VALUE converts the top of stack to its string form (the `{...}`
-/// substitution in an f-string). Format specs (`{x:.2f}`) and explicit
-/// conversions (`{x!r}`) are not applied; the value is rendered with `str()`.
-pub(crate) fn emit_format_value<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-) -> Result<(), String> {
-    let flags = instruction.arg.unwrap_or(0);
-    if flags & 0x04 != 0 {
-        // A format spec string sits above the value; drop it (unsupported).
-        let _ = pop_value_info(state, unit)?;
-    }
-    let value = pop_value_info(state, unit)?;
-    let rendered = emit_to_string(state, value)?;
-    push_value(state, unit, rendered)
-}

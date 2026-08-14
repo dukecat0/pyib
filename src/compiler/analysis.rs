@@ -1,84 +1,9 @@
 use super::*;
 
-pub(crate) fn validate_supported_unit(unit: &CodeUnit) -> Result<(), String> {
-    for instruction in &unit.instructions {
-        if !is_supported_opcode(&instruction.opname) {
-            return Err(error_at(
-                instruction,
-                "opcode is not supported by native lowering",
-            ));
-        }
-        if instruction.opname == "LOAD_CONST" {
-            validate_const(instruction)?;
-        }
-    }
-    Ok(())
-}
 
-pub(crate) fn validate_const(instruction: &PyInstruction) -> Result<(), String> {
-    match &instruction.argval {
-        JsonValue::String(_) => Ok(()),
-        JsonValue::Array(values) => values
-            .iter()
-            .try_for_each(|value| validate_json_const(instruction, value)),
-        _ => const_number(instruction).map(|_| ()),
-    }
-}
 
-pub(crate) fn validate_json_const(instruction: &PyInstruction, value: &JsonValue) -> Result<(), String> {
-    match value {
-        JsonValue::String(_) | JsonValue::Number(_) | JsonValue::Bool(_) | JsonValue::Null => {
-            Ok(())
-        }
-        JsonValue::Array(values) => values
-            .iter()
-            .try_for_each(|value| validate_json_const(instruction, value)),
-        _ => Err(error_at(instruction, "constant type is not supported")),
-    }
-}
 
-/// The f64 behind a numeric constant, which has to be the *exact* double
-/// CPython held.
-///
-/// The bridge writes constants with `json.dumps`, which uses `repr` and so
-/// round-trips exactly; the risk is all on this side. `as_f64` is correctly
-/// rounded only because `serde_json` is built with `arbitrary_precision` -- see
-/// the note in Cargo.toml. A ULP lost here is invisible until something prints
-/// the number, and then it is a wrong answer rather than a missing feature.
-pub(crate) fn const_number(instruction: &PyInstruction) -> Result<f64, String> {
-    match &instruction.argval {
-        JsonValue::Number(number) => number
-            .as_f64()
-            .ok_or_else(|| error_at(instruction, "numeric constant is not supported")),
-        JsonValue::Bool(value) => Ok(if *value { 1.0 } else { 0.0 }),
-        JsonValue::Null => Ok(0.0),
-        JsonValue::String(value) if value.starts_with("<code object ") => Ok(0.0),
-        JsonValue::String(_) => Err(error_at(instruction, "internal error: expected string ID")),
-        _ => Err(error_at(instruction, "constant type is not supported")),
-    }
-}
 
-pub(crate) fn const_runtime_value<'ctx>(
-    state: &CompilerState<'ctx>,
-    instruction: &PyInstruction,
-) -> Result<RuntimeValue<'ctx>, String> {
-    if let JsonValue::String(value) = &instruction.argval {
-        if !value.starts_with("<code object ") {
-            let id = *state.string_ids.get(value).ok_or_else(|| {
-                error_at(instruction, "string constant missing from string table")
-            })?;
-            return Ok(RuntimeValue::new(
-                state.f64_type.const_float(id as f64),
-                tag_const(state, TAG_STRING)),
-            );
-        }
-    }
-
-    Ok(RuntimeValue::new(
-        state.f64_type.const_float(const_number(instruction)?),
-        tag_const(state, const_tag(instruction)),
-    ))
-}
 
 pub(crate) fn const_json_runtime_value<'ctx>(
     state: &CompilerState<'ctx>,
@@ -460,22 +385,6 @@ pub(crate) fn infer_unit_return_tag(
                     | Some(CallTarget::Int)
                     | Some(CallTarget::Float) => Some(TAG_FLOAT),
                     Some(CallTarget::Bool) => Some(TAG_BOOL),
-                    // Calling a value: a class constructs an instance, and
-                    // anything else traps, so TAG_OBJECT is the only tag that
-                    // can reach the next instruction.
-                    Some(CallTarget::Value) => Some(TAG_OBJECT),
-                    Some(CallTarget::ContextExit) => Some(TAG_BOOL),
-                    // `assert cond, msg` builds the AssertionError instance.
-                    Some(CallTarget::AssertionError) => Some(TAG_EXCEPTION),
-                    Some(CallTarget::FileMethod(name)) => match name.as_str() {
-                        "read" => Some(TAG_STRING),
-                        _ => Some(TAG_NONE),
-                    },
-                    // `mkdir` returns None, `exists` a bool.
-                    Some(CallTarget::PathMethod(name)) => match name.as_str() {
-                        "exists" => Some(TAG_BOOL),
-                        _ => Some(TAG_NONE),
-                    },
                     // min/max return an *element*, so the result tag is
                     // whatever the sequence holds, not necessarily a number.
                     Some(CallTarget::Min) | Some(CallTarget::Max) => None,
@@ -499,34 +408,11 @@ pub(crate) fn infer_unit_return_tag(
                             _ => None,
                         }
                     }
-                    // `count`/`index` decided on the receiver's tag at runtime.
-                    // The LOAD_ATTR arm above files these under `ListMethod`,
-                    // which is harmless for tag inference -- both the string and
-                    // the list answer is a number -- but the variant still has
-                    // to be handled where it does reach here.
-                    Some(CallTarget::SharedMethod(_)) => {
-                        let _ = stack.pop();
-                        Some(TAG_FLOAT)
-                    }
-                    // Constructing an instance yields TAG_OBJECT. A method's
-                    // return tag is not resolved here, since the receiver's
-                    // class is a runtime property.
-                    Some(CallTarget::Class(_)) => Some(TAG_OBJECT),
-                    Some(CallTarget::Method(_)) => {
-                        let _ = stack.pop();
-                        None
-                    }
-                    Some(CallTarget::BuildClass) => Some(TAG_FLOAT),
-                    Some(CallTarget::ModuleRef(_)) => None,
+                    Some(CallTarget::ModuleRef) => None,
                     // Declared per function in the stdlib registry: most return
                     // a string, `isabs`/`exists` a bool, `splitext` a tuple,
                     // and `getenv` whatever default it was handed.
                     Some(CallTarget::Builtin(name)) => builtin_return_tag(&name),
-                    // `.get()` may return the default, of any type.
-                    Some(CallTarget::DictMethod(_)) => {
-                        let _ = stack.pop();
-                        None
-                    }
                     Some(CallTarget::StringMethod(name)) => {
                         // Pops the receiver the LOAD_ATTR pushed back.
                         let _ = stack.pop();
@@ -534,13 +420,6 @@ pub(crate) fn infer_unit_return_tag(
                             "startswith" | "endswith" => Some(TAG_BOOL),
                             "split" => Some(TAG_LIST),
                             _ => Some(TAG_STRING),
-                        }
-                    }
-                    Some(CallTarget::ArgparserMethod(name)) => {
-                        let _ = stack.pop();
-                        match name.as_str() {
-                            "parse_args" => Some(TAG_TUPLE),
-                            _ => Some(TAG_NONE),
                         }
                     }
                     None => None,
@@ -672,26 +551,6 @@ pub(crate) fn collect_module_globals(
     names
 }
 
-/// Names this unit reaches as module-level globals rather than as its own
-/// locals. CPython has already made the decision: inside a function a global
-/// read is `LOAD_GLOBAL` and a local is `LOAD_FAST`, so the opcode is exact.
-pub(crate) fn collect_unit_global_names(unit: &CodeUnit) -> BTreeSet<String> {
-    let module_level = unit.is_module_body;
-    let mut names = BTreeSet::new();
-    for instruction in &unit.instructions {
-        let is_global_access = match instruction.opname.as_str() {
-            "LOAD_GLOBAL" | "STORE_GLOBAL" => true,
-            "LOAD_NAME" | "STORE_NAME" => module_level,
-            _ => false,
-        };
-        if is_global_access {
-            if let Some(name) = extract_name(instruction) {
-                names.insert(name);
-            }
-        }
-    }
-    names
-}
 
 pub(crate) fn collect_variable_names(unit: &CodeUnit) -> BTreeSet<String> {
     let mut vars = BTreeSet::new();
@@ -729,13 +588,6 @@ pub(crate) fn collect_variable_names(unit: &CodeUnit) -> BTreeSet<String> {
     vars
 }
 
-pub(crate) fn collect_fast_index_names(unit: &CodeUnit) -> BTreeMap<usize, String> {
-    unit.varnames
-        .iter()
-        .enumerate()
-        .map(|(index, name)| (index, name.clone()))
-        .collect()
-}
 
 /// A symbol's key: every function, class, and module global is stored under
 /// `module:name` so two modules can define the same name.
@@ -1149,26 +1001,6 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
 /// Offsets of `LOAD_GLOBAL`s that carry their own call marker, keyed
 /// `(unit name, offset)`.
 ///
-/// A call needs a `NULL` below the callable, and CPython emits it two ways: an
-/// explicit `PUSH_NULL`, or bit 0 of `LOAD_GLOBAL`'s operand. `PUSH_NULL` is an
-/// instruction pyib can act on directly; the `LOAD_GLOBAL` flag is not, so it
-/// is collected here. Between them they mark every call site, which is what
-/// separates `A()` from `held = A` at the load -- and the load is where a class
-/// name decides whether it is a compile-time target or a value with a tag.
-pub(crate) fn collect_call_position_loads(units: &[CodeUnit]) -> HashSet<(String, usize)> {
-    let mut found = HashSet::new();
-    for unit in units {
-        for instruction in &unit.instructions {
-            if instruction.opname == "LOAD_GLOBAL"
-                && instruction.arg.is_some_and(|arg| arg & 1 == 1)
-            {
-                found.insert((unit.name.clone(), instruction.offset));
-            }
-        }
-    }
-    found
-}
-
 /// Rewrite each class's bases to the key its base is actually stored under.
 ///
 /// `collect_classes` can only qualify a base with the module that *names* it,
@@ -1739,56 +1571,7 @@ pub(crate) fn build_cfg_leaders(
     leaders
 }
 
-/// Offsets that are reached by a jump or exception edge (loop headers, branch
-/// merges, handler entries). Compile-time constant tracking for locals is only
-/// sound within straight-line code, so it must be reset when entering one of
-/// these blocks.
-pub(crate) fn collect_jump_targets(
-    instructions: &[PyInstruction],
-    exc_table: &[ExceptionEntry],
-) -> HashSet<usize> {
-    let mut targets = HashSet::new();
-    for instruction in instructions {
-        if (is_conditional_jump(&instruction.opname)
-            || is_unconditional_jump(&instruction.opname)
-            || is_iteration_step(&instruction.opname))
-            && jump_target(instruction).is_ok()
-        {
-            if let Ok(target) = jump_target(instruction) {
-                targets.insert(target);
-            }
-        }
-    }
-    for entry in exc_table {
-        targets.insert(entry.target);
-    }
-    targets
-}
 
-/// Where each iterator is set up -> where it is stepped: `GET_ITER` to its
-/// `FOR_ITER`, and `GET_YIELD_FROM_ITER` to the `SEND` that drives it.
-///
-/// The two halves are always in the same unit and the setup always precedes the
-/// step, but they are not adjacent, and the iterator's position is keyed by the
-/// *stepping* offset -- that is the one a generator's frame reserves slots for
-/// and the one a resume can land on.
-pub(crate) fn collect_iter_successors(instructions: &[PyInstruction]) -> HashMap<usize, usize> {
-    let mut out = HashMap::new();
-    for (index, instruction) in instructions.iter().enumerate() {
-        let step = match instruction.opname.as_str() {
-            "GET_ITER" => "FOR_ITER",
-            "GET_YIELD_FROM_ITER" => "SEND",
-            _ => continue,
-        };
-        if let Some(next) = instructions[index + 1..]
-            .iter()
-            .find(|candidate| candidate.opname == step)
-        {
-            out.insert(instruction.offset, next.offset);
-        }
-    }
-    out
-}
 
 pub(crate) fn split_blocks(
     instructions: &[PyInstruction],
@@ -1874,102 +1657,6 @@ pub(crate) fn is_iteration_step(opname: &str) -> bool {
     matches!(opname, "FOR_ITER" | "SEND")
 }
 
-pub(crate) fn is_supported_opcode(opname: &str) -> bool {
-    matches!(
-        opname,
-        "CACHE"
-            | "EXTENDED_ARG"
-            | "NOP"
-            | "RESUME"
-            | "PUSH_NULL"
-            | "LOAD_SMALL_INT"
-            | "LOAD_CONST"
-            | "BUILD_SLICE"
-            | "BINARY_SLICE"
-            | "LOAD_FAST"
-            | "LOAD_NAME"
-            | "LOAD_GLOBAL"
-            | "STORE_FAST"
-            | "STORE_NAME"
-            | "UNARY_NEGATIVE"
-            | "UNARY_NOT"
-            | "BINARY_OP"
-            | "BINARY_ADD"
-            | "INPLACE_ADD"
-            | "BINARY_SUBTRACT"
-            | "BINARY_MULTIPLY"
-            | "INPLACE_MULTIPLY"
-            | "BINARY_FLOOR_DIVIDE"
-            | "BINARY_MODULO"
-            | "COMPARE_OP"
-            | "CONTAINS_OP"
-            | "FORMAT_VALUE"
-            | "BUILD_STRING"
-            | "BUILD_LIST"
-            | "BUILD_TUPLE"
-            | "UNPACK_SEQUENCE"
-            | "UNPACK_EX"
-            | "SWAP"
-            | "BUILD_MAP"
-            | "BUILD_CONST_KEY_MAP"
-            | "LIST_EXTEND"
-            | "BINARY_SUBSCR"
-            | "STORE_SUBSCR"
-            | "LOAD_ATTR"
-            | "LOAD_METHOD"
-            | "GET_ITER"
-            | "FOR_ITER"
-            | "END_FOR"
-            | "GET_YIELD_FROM_ITER"
-            | "SEND"
-            | "END_SEND"
-            | "CLEANUP_THROW"
-            | "JUMP_BACKWARD_NO_INTERRUPT"
-            | "PRECALL"
-            | "MAKE_FUNCTION"
-            | "KW_NAMES"
-            | "STORE_ATTR"
-            | "LOAD_BUILD_CLASS"
-            | "STORE_GLOBAL"
-            | "IMPORT_NAME"
-            | "IMPORT_FROM"
-            | "CALL"
-            | "CALL_FUNCTION_EX"
-            | "BEFORE_WITH"
-            | "WITH_EXCEPT_START"
-            | "LOAD_FAST_AND_CLEAR"
-            | "RETURN_GENERATOR"
-            | "YIELD_VALUE"
-            | "LIST_APPEND"
-            | "CALL_INTRINSIC_1"
-            | "CALL_FUNCTION"
-            | "CALL_METHOD"
-            | "POP_TOP"
-            | "POP_JUMP_IF_FALSE"
-            | "POP_JUMP_FORWARD_IF_FALSE"
-            | "POP_JUMP_BACKWARD_IF_FALSE"
-            | "POP_JUMP_IF_TRUE"
-            | "POP_JUMP_FORWARD_IF_TRUE"
-            | "POP_JUMP_BACKWARD_IF_TRUE"
-            | "POP_JUMP_IF_NONE"
-            | "POP_JUMP_IF_NOT_NONE"
-            | "IS_OP"
-            | "JUMP_FORWARD"
-            | "JUMP_BACKWARD"
-            | "JUMP_ABSOLUTE"
-            | "RETURN_VALUE"
-            | "RETURN_CONST"
-            | "PUSH_EXC_INFO"
-            | "CHECK_EXC_MATCH"
-            | "POP_EXCEPT"
-            | "RERAISE"
-            | "RAISE_VARARGS"
-            | "COPY"
-            | "DELETE_NAME"
-            | "DELETE_FAST"
-            | "LOAD_ASSERTION_ERROR"
-    )
-}
 
 pub(crate) fn is_raise_terminator(opname: &str) -> bool {
     matches!(opname, "RAISE_VARARGS" | "RERAISE")
@@ -2011,16 +1698,6 @@ mod tests {
         unit.module = module.to_owned();
         unit.is_package = is_package;
         unit
-    }
-
-    #[test]
-    fn nested_tuple_constants_are_valid() {
-        let constant = instruction("LOAD_CONST").val(json!([
-            [0, "b0"],
-            [1, ["b1", null]],
-        ]));
-
-        assert!(validate_const(&constant).is_ok());
     }
 
     #[test]

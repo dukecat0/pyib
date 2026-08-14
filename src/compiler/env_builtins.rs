@@ -549,10 +549,6 @@ pub(crate) fn emit_path_expanduser<'ctx>(
     ))
 }
 
-/// Dict methods reachable by name.
-pub(crate) fn is_dict_method(name: &str) -> bool {
-    matches!(name, "get" | "keys" | "values" | "items")
-}
 
 /// `d.get(key[, default])`: the value, or the default (`None` when omitted).
 /// `d.keys()`/`d.values()`/`d.items()`: a fresh list, in insertion order --

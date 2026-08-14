@@ -102,16 +102,6 @@ pub(crate) struct ArgparserDef {
 pub(crate) const GEN_ITER_SLOTS: usize = 3;
 pub(crate) const INITIAL_GEN_TABLE_CAPACITY: u64 = 64;
 
-/// The parts of a generator's frame the emitters need while lowering its body.
-#[derive(Clone)]
-pub(crate) struct GeneratorFrameSlots<'ctx> {
-    pub(crate) values: PointerValue<'ctx>,
-    /// Where to record the resume index before returning from a `yield`.
-    pub(crate) state_ptr: PointerValue<'ctx>,
-    pub(crate) iter_base: usize,
-    pub(crate) iter_index: HashMap<usize, usize>,
-}
-
 /// What a generator unit needs to build and re-enter its frame.
 ///
 /// The frame is two heap buffers rather than allocas, because it has to
@@ -130,22 +120,9 @@ pub(crate) struct GeneratorInfo {
     pub(crate) local_count: usize,
     pub(crate) iter_count: usize,
     pub(crate) stack_size: usize,
-    /// Bytecode offsets that a resume can land on, in the order the entry
-    /// switch numbers them. Index 0 is the body start; the rest follow each
-    /// `YIELD_VALUE`.
-    pub(crate) resume_offsets: Vec<usize>,
-    /// `YIELD_VALUE` offset -> the resume index to record before returning.
-    pub(crate) yield_resume: HashMap<usize, usize>,
-    /// `FOR_ITER` offset -> which set of iterator slots in the frame it uses.
-    pub(crate) iter_index: HashMap<usize, usize>,
 }
 
 impl GeneratorInfo {
-    /// Where the iterator slots start in the values buffer.
-    pub(crate) fn iter_base(&self) -> usize {
-        self.local_count
-    }
-
     /// Where the operand stack starts in the values buffer.
     pub(crate) fn stack_base(&self) -> usize {
         self.local_count + self.iter_count * GEN_ITER_SLOTS
@@ -337,9 +314,6 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) true_string_id: usize,
     pub(crate) false_string_id: usize,
     pub(crate) none_string_id: usize,
-    /// Loads whose value is immediately called. See
-    /// `collect_call_position_loads`.
-    pub(crate) call_position_loads: HashSet<(String, usize)>,
     /// Modules pyib cannot build at all, so importing one traps at runtime
     /// rather than failing the compile. See `resolve_unavailable_modules`.
     pub(crate) unavailable_modules: HashSet<String>,
@@ -349,7 +323,6 @@ pub(crate) struct CompilerState<'ctx> {
     /// Qualified symbol per `IMPORT_FROM`. See `collect_import_from_symbols`.
     pub(crate) import_from_symbols: HashMap<(String, usize), String>,
     pub(crate) functions: HashMap<String, FunctionValue<'ctx>>,
-    pub(crate) function_names: HashSet<String>,
     /// Positional parameter names per function, in declaration order. Needed to
     /// bind keyword arguments, which arrive by name rather than by position.
     pub(crate) function_params: HashMap<String, Vec<String>>,
@@ -361,10 +334,6 @@ pub(crate) struct CompilerState<'ctx> {
     /// tuple instead of rejecting them.
     pub(crate) function_varargs: HashMap<String, String>,
     pub(crate) function_defaults: HashMap<String, Vec<JsonValue>>,
-    /// Per-function return tag when *every* return agrees on one, `None` when
-    /// they disagree. Only a hint now that the tag travels at runtime: it lets
-    /// call sites keep compile-time dispatch where the type is unambiguous.
-    pub(crate) function_return_tags: HashMap<String, Option<u64>>,
     pub(crate) string_ids: HashMap<String, usize>,
     pub(crate) string_values: Vec<String>,
     pub(crate) uses_list: bool,
@@ -447,23 +416,12 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) symbols: crate::ir::Symbols,
 }
 
-pub(crate) enum LocalRepr<'ctx> {
-    Number {
-        value: PointerValue<'ctx>,
-    },
-    Tagged {
-        value: PointerValue<'ctx>,
-        tag: PointerValue<'ctx>,
-    },
-}
-
 pub(crate) struct UnitState<'ctx> {
     pub(crate) stack_ptr: PointerValue<'ctx>,
     pub(crate) tag_stack_ptr: PointerValue<'ctx>,
     pub(crate) sp_ptr: PointerValue<'ctx>,
     pub(crate) stack_type: ArrayType<'ctx>,
     pub(crate) tag_stack_type: ArrayType<'ctx>,
-    pub(crate) local_reprs: HashMap<String, LocalRepr<'ctx>>,
     pub(crate) list_value_ptrs_ptr: PointerValue<'ctx>,
     pub(crate) list_tag_ptrs_ptr: PointerValue<'ctx>,
     pub(crate) list_lengths_ptr: PointerValue<'ctx>,
@@ -476,9 +434,6 @@ pub(crate) struct UnitState<'ctx> {
     pub(crate) object_attrs_ptr: PointerValue<'ctx>,
     pub(crate) next_object_id_ptr: PointerValue<'ctx>,
     pub(crate) object_table_capacity_ptr: PointerValue<'ctx>,
-    pub(crate) known_string_locals: HashMap<String, usize>,
-    pub(crate) known_tag_locals: HashMap<String, u64>,
-    pub(crate) known_argparser_id_locals: HashMap<String, Option<usize>>,
     pub(crate) call_targets: Vec<CallTarget>,
     /// The module this unit belongs to. Bare names in the bytecode resolve
     /// against it, since every symbol is keyed `module:name`.
@@ -487,35 +442,14 @@ pub(crate) struct UnitState<'ctx> {
     /// per-instruction facts the analysis passes worked out ahead of lowering,
     /// which offsets alone cannot key -- offsets restart in every code object.
     pub(crate) unit_name: String,
-    /// Whether this unit is a module body. A module body always runs, so a
-    /// failure inside one cannot be deferred to a runtime trap the way a
-    /// function's can.
-    pub(crate) is_module_body: bool,
-    /// Present while lowering a generator body: its heap frame, and where the
-    /// loop iterators live inside it.
-    pub(crate) gen_frame: Option<GeneratorFrameSlots<'ctx>>,
-    /// Names set by `KW_NAMES`, naming the trailing arguments of the next
-    /// `CALL`. Taken (and cleared) when that `CALL` is lowered.
-    pub(crate) pending_kw_names: Option<Vec<String>>,
-    pub(crate) blocks: Vec<BasicBlock<'ctx>>,
-    pub(crate) offset_to_block: HashMap<usize, BasicBlock<'ctx>>,
-    /// Where an iterator is set up -> where it is stepped. See
-    /// `collect_iter_successors`.
-    pub(crate) iter_successors: HashMap<usize, usize>,
-    /// Iterator position, keyed by the stepping offset (`FOR_ITER` or `SEND`).
-    pub(crate) iterators: HashMap<usize, IteratorSlots<'ctx>>,
     pub(crate) known_string_stack: Vec<Option<usize>>,
     pub(crate) known_tag_stack: Vec<Option<u64>>,
     pub(crate) known_argparser_id_stack: Vec<Option<usize>>,
-    pub(crate) range_for_iters: HashSet<usize>,
     /// See `SpecializationInfo::integer_ops`.
     pub(crate) integer_ops: HashSet<usize>,
     pub(crate) slice_slots: HashMap<u32, SliceSlots<'ctx>>,
-    pub(crate) next_slice_id: u32,
     pub(crate) none_stack: Vec<bool>,
     pub(crate) known_slice_stack: Vec<Option<u32>>,
-    pub(crate) range_args: Option<(FloatValue<'ctx>, FloatValue<'ctx>, FloatValue<'ctx>)>,
-    pub(crate) cleanup_runtime_on_return: bool,
     pub(crate) exc_table: Vec<ExceptionEntry>,
     pub(crate) exc_landing_pads: HashMap<usize, BasicBlock<'ctx>>,
     pub(crate) exc_handler_info: HashMap<usize, (usize, bool)>,
@@ -915,16 +849,10 @@ pub(crate) struct SliceSlots<'ctx> {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SpecializationInfo {
-    pub(crate) number_locals: HashSet<String>,
     /// Every user-function call this unit makes, with the argument types the
     /// abstract interpretation saw. Read only by `infer_parameter_types`, which
     /// is what turns them into the callee's parameter types.
     pub(crate) call_arguments: Vec<(String, Vec<crate::compiler::specialize::AbstractType>)>,
-    /// Names holding one provable tag everywhere in the unit, so the emitter
-    /// can keep dispatching on it across merge points where its own linear
-    /// tracking has to give up.
-    pub(crate) stable_tag_locals: HashMap<String, u64>,
-    pub(crate) range_for_iters: HashSet<usize>,
     /// Offsets of arithmetic whose operands are both provably Python ints and
     /// whose result can leave the exactly-representable range. Only these get
     /// the 2^53 check -- see `emit_integer_range_check`.
@@ -951,49 +879,12 @@ pub(crate) enum CallTarget {
     Reversed,
     ListMethod(String),
     StringMethod(String),
-    /// `count` or `index` on a receiver whose type is not known at compile time
-    /// -- a parameter, or a value read out of a container. Both `str` and
-    /// `list` define these, so the choice is made on the receiver's tag at
-    /// runtime rather than guessed here.
-    SharedMethod(String),
-    /// A filesystem method on a `Path`. Unlike `.name`/`.parent`, which are
-    /// attribute reads, these are calls and can take keyword arguments.
-    PathMethod(String),
-    /// `.read()` or `.close()` on an open file.
-    FileMethod(String),
-    /// The `__exit__` call a `with` block makes on the way out. `BEFORE_WITH`
-    /// leaves it, and the call site is a bare `CALL 3` with nothing to resolve
-    /// -- so the marker is what tells that call what it is.
-    ContextExit,
-    /// Calling a class name constructs an instance.
-    Class(String),
-    /// `obj.m(...)` on an instance; resolved to a concrete function by the
-    /// receiver's class id at runtime.
-    Method(String),
-    /// The callee is an ordinary value on the stack -- a variable holding a
-    /// class, or an exception class -- with nothing resolved at compile time.
-    /// The marker still has to be pushed: `call_targets` is a stack, so a call
-    /// that pushes nothing pops the *enclosing* call's target instead. That is
-    /// what made `print(C("x"))` hand the inner call print's target.
-    Value,
-    /// The `LOAD_BUILD_CLASS` call itself, which is discarded.
-    BuildClass,
-    /// `assert cond, msg`. `LOAD_ASSERTION_ERROR` leaves the class with no
-    /// `PUSH_NULL`, and CPython passes the message in the self slot -- so the
-    /// CALL that follows has an argument count of 0 and the message still on
-    /// the stack. Only this marker distinguishes that shape from a call whose
-    /// callee is the message itself. A message-less `assert` raises straight
-    /// from the class, and `emit_raise_varargs` drops the unused marker.
-    AssertionError,
     /// An imported module named in `mymod.thing`; the following `LOAD_ATTR`
     /// resolves the qualified symbol.
-    ModuleRef(String),
+    ModuleRef,
     /// A natively provided function, keyed `module.member` (`os.path.join`).
     Builtin(String),
-    DictMethod(String),
     UserFunction(String),
-    /// A method on an `argparse.ArgumentParser` object.
-    ArgparserMethod(String),
 }
 
 #[cfg(test)]

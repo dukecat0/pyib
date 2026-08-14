@@ -20,21 +20,20 @@ class RunResult:
 class Backend:
     """One way of compiling a program.
 
-    The compiler picks its path from the environment, so a suite run only ever
-    exercised whichever one the caller happened to set. Naming both here lets a
-    single invocation compile every test twice and say which path is wrong.
+    Only one exists now -- the emitter is gone, so the IR path is *the*
+    compiler -- but keeping the shape lets a second one be added back without
+    touching the comparison logic.
     """
 
     name: str
-    # Appended to the artifact name so the two builds do not overwrite each
+    # Appended to the artifact name so distinct builds do not overwrite each
     # other -- comparing them means having both on disk at once.
     suffix: str
     env: dict[str, str]
 
 
 BACKENDS = (
-    Backend("emitter", "", {}),
-    Backend("ir", ".ir", {"PYIB_USE_IR": "1"}),
+    Backend("ir", "", {}),
 )
 
 # Not a `fuzz_*` harness -- it compares a compiled program against a ceiling
@@ -44,13 +43,8 @@ MEMORY_HARNESS = "memory_growth.py"
 
 
 def backend_env(backend: Backend) -> dict[str, str]:
-    """The environment for one backend, with the other's settings removed.
-
-    `PYIB_USE_IR=1 python3 tests/run_compare.py` is how the IR path used to be
-    run, and inheriting that would compile the "emitter" build through the IR
-    too -- two identical runs reported as agreement.
-    """
-    env = {k: v for k, v in os.environ.items() if k != "PYIB_USE_IR"}
+    """The environment for one backend."""
+    env = dict(os.environ)
     env.update(backend.env)
     return env
 
@@ -187,37 +181,26 @@ def main() -> int:
             # answer on the very next line rather than into a rare one.
             #
             # No recompilation: it is a runtime switch, so this costs one extra
-            # run of a program that already exists. Only the IR path emits
-            # safepoints, so only the IR path is worth re-running.
-            if backend.name == "ir":
-                stressed = run_command(
-                    [str(compiled_bin)],
-                    project_root,
-                    env={**os.environ, "PYIB_GC_STRESS": "1"},
-                )
-                if stressed != outputs[backend.name]:
-                    failures.append(
-                        "\n".join(
-                            [
-                                f"[FAIL] {label} [ir, PYIB_GC_STRESS=1]: "
-                                "collecting changed the answer",
-                                *describe("without collection", outputs[backend.name]),
-                                *describe("collecting at every safepoint", stressed),
-                            ]
-                        )
+            # run of a program that already exists.
+            stressed = run_command(
+                [str(compiled_bin)],
+                project_root,
+                env={**os.environ, "PYIB_GC_STRESS": "1"},
+            )
+            if stressed != outputs[backend.name]:
+                failures.append(
+                    "\n".join(
+                        [
+                            f"[FAIL] {label} [PYIB_GC_STRESS=1]: "
+                            "collecting changed the answer",
+                            *describe("without collection", outputs[backend.name]),
+                            *describe("collecting at every safepoint", stressed),
+                        ]
                     )
+                )
 
         divergent = [name for name, run in outputs.items() if run != expected]
-        # The two backends are meant to be the same compiler reached two ways,
-        # so disagreeing with *each other* is a stronger statement than either
-        # comparison against CPython: it says the IR path changed a program's
-        # meaning, whichever of the two CPython agrees with.
-        built = [outputs[b.name] for b in BACKENDS if b.name in outputs]
-        backends_disagree = len(built) == len(BACKENDS) and built[0] != built[1]
-
-        if backends_disagree:
-            headline = f"[FAIL] {label}: the backends disagree with each other"
-        elif divergent:
+        if divergent:
             headline = f"[FAIL] {label}: output mismatch ({', '.join(divergent)})"
         else:
             if len(outputs) == len(BACKENDS):
@@ -242,10 +225,7 @@ def main() -> int:
 
     # Harnesses generate their own corpus, so they report themselves rather
     # than producing a fixed expected output. Each compiles its own programs by
-    # invoking pyib, so the backend is chosen the same way: by the environment
-    # they inherit. The memory harness runs per backend for that reason too --
-    # what a program allocates is a property of the code emitted for it, so a
-    # path that allocated differently would otherwise go unmeasured.
+    # invoking pyib.
     status = 0
     for harness in [*sorted(tests_dir.glob("fuzz_*.py")), tests_dir / MEMORY_HARNESS]:
         for backend in BACKENDS:

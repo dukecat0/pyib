@@ -781,19 +781,31 @@ fn can_emit(
 /// those are worth reporting: a unit the lowerer refused is already accounted
 /// for by `Program::refusals`, while one that got past it and failed here is the
 /// list to work down.
+/// Emit `unit` from the IR the whole program lowered it to.
+///
+/// `Ok(None)` means it was emitted. `Ok(Some(reason))` means it did not lower,
+/// or `can_emit` refused it, and `reason` is what the stub should report.
+/// `Err` is a codegen failure that must propagate rather than fall back.
 pub(crate) fn try_emit_from_ir<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &CodeUnit,
     spec: &SpecializationInfo,
     program: &ir::Program,
-    skipped: &mut Vec<String>,
-) -> Result<bool, String> {
+) -> Result<Option<String>, String> {
     // Lowering, verification and tag inference all happened once, for the whole
     // program, before this loop -- a unit's parameters cannot be inferred from
     // the unit alone. So this reads the answer rather than recomputing it, which
     // is also what stops a second consumer computing a different one.
     let (Some(func), Some(tags)) = (program.func(&unit.name), program.tags(&unit.name)) else {
-        return Ok(false);
+        // The unit refused to lower; its reason is the stub's reason. A unit
+        // that never lowered at all (a class body) never reaches here -- the
+        // compile loop skips those before the emission loop.
+        let reason = program
+            .refusals()
+            .find(|(name, _)| *name == unit.name)
+            .map(|(_, refusal)| refusal.to_string())
+            .unwrap_or_else(|| "it did not lower".to_owned());
+        return Ok(Some(reason));
     };
     // A compile-time id -- an argparser's, so far -- is recovered by asking
     // which definition a use sees, so the answer is a third thing the program
@@ -803,8 +815,7 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         .cloned()
         .unwrap_or_default();
     if let Err(reason) = can_emit(state, func, &unit.module, tags, &origins) {
-        skipped.push(format!("{}: {reason}", unit.name));
-        return Ok(false);
+        return Ok(Some(reason));
     }
     emit_func_from_ir(
         state,
@@ -815,7 +826,7 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         program.degen(&unit.name),
         program.receivers(),
     )?;
-    Ok(true)
+    Ok(None)
 }
 
 pub(crate) fn emit_func_from_ir<'ctx>(

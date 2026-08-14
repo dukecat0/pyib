@@ -231,16 +231,6 @@ pub(crate) fn emit_dict_items<'ctx>(
     Ok(RuntimeValue::new(out_id, tag_const(state, TAG_LIST)))
 }
 
-pub(crate) fn emit_free_dicts<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    _unit: &UnitState<'ctx>,
-) -> Result<(), String> {
-    state
-        .builder
-        .build_call(state.rt.get("pyib_dict_free_all"), &[], "dict_free_all")
-        .map_err(builder_error)?;
-    Ok(())
-}
 
 pub(crate) fn emit_dict_length_ptr<'ctx>(
     state: &CompilerState<'ctx>,

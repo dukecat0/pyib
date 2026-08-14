@@ -31,31 +31,6 @@ use super::*;
 pub(crate) fn collect_generators(units: &[CodeUnit]) -> HashMap<String, GeneratorInfo> {
     let mut generators = HashMap::new();
     for unit in units.iter().filter(|unit| unit.is_generator) {
-        let significant: Vec<&PyInstruction> = unit
-            .instructions
-            .iter()
-            .filter(|i| !matches!(i.opname.as_str(), "CACHE" | "NOP" | "EXTENDED_ARG"))
-            .collect();
-
-        // Skip RETURN_GENERATOR and its POP_TOP; the body proper starts after.
-        let body_start = significant
-            .iter()
-            .position(|i| i.opname == "RETURN_GENERATOR")
-            .and_then(|index| significant.get(index + 2))
-            .map(|instruction| instruction.offset)
-            .unwrap_or(0);
-
-        let mut resume_offsets = vec![body_start];
-        let mut yield_resume = HashMap::new();
-        for (index, instruction) in significant.iter().enumerate() {
-            if instruction.opname == "YIELD_VALUE" {
-                if let Some(next) = significant.get(index + 1) {
-                    yield_resume.insert(instruction.offset, resume_offsets.len());
-                    resume_offsets.push(next.offset);
-                }
-            }
-        }
-
         // `SEND` gets slots alongside `FOR_ITER`: a `yield from` over a plain
         // sequence keeps its position exactly the way a `for` loop does, and it
         // spans a suspension by construction, so allocas would restart it from
@@ -80,27 +55,12 @@ pub(crate) fn collect_generators(units: &[CodeUnit]) -> HashMap<String, Generato
                 // sizing the frame to it rather than to STACK_DEPTH keeps each
                 // suspended generator to a few hundred bytes.
                 stack_size: unit.stack_size.max(4),
-                resume_offsets,
-                yield_resume,
-                iter_index,
             },
         );
     }
     generators
 }
 
-/// Every offset a generator can resume at has to start a basic block, or the
-/// entry switch would jump into the middle of one and the values defined
-/// earlier in it would not dominate their uses.
-pub(crate) fn generator_resume_targets(
-    unit: &CodeUnit,
-    generators: &HashMap<String, GeneratorInfo>,
-) -> HashSet<usize> {
-    generators
-        .get(&unit.name)
-        .map(|info| info.resume_offsets.iter().copied().collect())
-        .unwrap_or_default()
-}
 
 /// `pyib_gen_*[id]` for one of the i32 tables.
 fn gen_i32_slot<'ctx>(
@@ -276,7 +236,6 @@ pub(crate) fn emit_make_generator<'ctx>(
 pub(crate) struct GeneratorFrame<'ctx> {
     pub(crate) values: PointerValue<'ctx>,
     pub(crate) tags: PointerValue<'ctx>,
-    pub(crate) sp_ptr: PointerValue<'ctx>,
     pub(crate) state_ptr: PointerValue<'ctx>,
 }
 
@@ -288,7 +247,6 @@ pub(crate) fn emit_generator_frame<'ctx>(
     Ok(GeneratorFrame {
         values: gen_buffer(state, state.gen_values_ptr, id, "gen_values")?,
         tags: gen_buffer(state, state.gen_tags_ptr, id, "gen_tags")?,
-        sp_ptr: gen_i32_slot(state, state.gen_sp_ptr, id, "gen_sp")?,
         state_ptr: gen_i32_slot(state, state.gen_state_ptr, id, "gen_state")?,
     })
 }

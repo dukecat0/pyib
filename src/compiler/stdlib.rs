@@ -708,7 +708,7 @@ pub(crate) fn emit_builtin_member<'ctx>(
     // load that follows rather than resolving anything yet.
     let nested = format!("{module}.{member}");
     if is_builtin_module(&nested) {
-        push_call_target(unit, CallTarget::ModuleRef(nested));
+        push_call_target(unit, CallTarget::ModuleRef);
         return Ok(());
     }
 

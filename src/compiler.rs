@@ -10,7 +10,7 @@ use inkwell::types::{ArrayType, BasicTypeEnum, FloatType, IntType, PointerType, 
 use inkwell::values::{FloatValue, FunctionValue, IntValue, PointerValue, StructValue};
 use inkwell::{AddressSpace, FloatPredicate, OptimizationLevel};
 use serde_json::Value as JsonValue;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 // The submodules form one namespace, not a layered API: each is a slice of the
@@ -32,7 +32,6 @@ mod env_builtins;
 mod equality;
 mod exceptions;
 mod heap_strings;
-mod instruction;
 // Codegen from `crate::ir`. Here rather than under `src/ir/` because the IR
 // must stay free of `inkwell`; this is its consumer.
 mod ir_codegen;
@@ -72,7 +71,6 @@ use env_builtins::*;
 use equality::*;
 use exceptions::*;
 use heap_strings::*;
-use instruction::*;
 use ir_codegen::*;
 use iteration::*;
 use lists::*;

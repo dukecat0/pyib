@@ -292,7 +292,6 @@ pub(crate) fn transfer_instruction(
     instruction: &PyInstruction,
     function_names: &HashSet<String>,
     function_return_tags: &HashMap<String, Option<u64>>,
-    range_for_iters: &mut HashSet<usize>,
     integer_ops: &mut HashSet<usize>,
     call_arguments: &mut Vec<(String, Vec<AbstractType>)>,
     module: &str,
@@ -587,7 +586,6 @@ pub(crate) fn transfer_instruction(
         "FOR_ITER" => {
             let marker = pop_stack(state);
             if marker == AbstractType::Range {
-                range_for_iters.insert(instruction.offset);
                 state.stack.push(AbstractType::Range);
                 // `range` yields ints, which is what makes the ordinary
                 // `for i in range(n): total = total + i` accumulator checkable.
@@ -735,7 +733,6 @@ pub(crate) fn transfer_block(
     mut state: TypeState,
     function_names: &HashSet<String>,
     function_return_tags: &HashMap<String, Option<u64>>,
-    range_for_iters: &mut HashSet<usize>,
     integer_ops: &mut HashSet<usize>,
     call_arguments: &mut Vec<(String, Vec<AbstractType>)>,
     module: &str,
@@ -746,7 +743,6 @@ pub(crate) fn transfer_block(
             instruction,
             function_names,
             function_return_tags,
-            range_for_iters,
             integer_ops,
             call_arguments,
             module,
@@ -848,23 +844,16 @@ pub(crate) fn analyze_unit(
     // A block's out-state only means anything once the block has been
     // transferred at least once; until then it is still the `bottom` seed.
     let mut transferred = vec![false; blocks.len()];
-    let mut range_for_iters = HashSet::new();
     let mut integer_ops = HashSet::new();
     let mut call_arguments = Vec::new();
 
     for _ in 0..64 {
         let mut changed = false;
         // Rebuilt from scratch each pass so the set that survives is the one
-        // the *converged* states imply. Accumulating across passes would let a
-        // marker inferred from an early, incomplete merge outlive the state
-        // that justified it, and a stale marker here is a miscompile: the
-        // emitter takes `range_for_iters` as proof that the iterable is a
-        // range and reads it as one.
-        range_for_iters.clear();
-        // Same reasoning, and the stakes are the mirror image: a marker left
-        // over from an early pass would put a trap on an operation the
-        // converged states say is not integer arithmetic at all, killing a
-        // program that is perfectly correct.
+        // the *converged* states imply. A marker left over from an early pass
+        // would put a trap on an operation the converged states say is not
+        // integer arithmetic at all, killing a program that is perfectly
+        // correct.
         integer_ops.clear();
         // Cleared for the third reason the two above are: what survives has to
         // be what the *converged* states imply. Left to accumulate, one call
@@ -904,7 +893,6 @@ pub(crate) fn analyze_unit(
                 merged,
                 function_names,
                 function_return_tags,
-                &mut range_for_iters,
                 &mut integer_ops,
                 &mut call_arguments,
                 &unit.module,
@@ -920,104 +908,9 @@ pub(crate) fn analyze_unit(
         }
     }
 
-    // Names bound by `except ... as e` (and explicit `del`) receive a
-    // DELETE_NAME/DELETE_FAST. Exception bindings hold a tagged value, not a
-    // number, so keep them in the tagged representation regardless of what the
-    // (exception-unaware) type analysis inferred.
-    let deleted_names: HashSet<String> = unit
-        .instructions
-        .iter()
-        .filter(|instruction| {
-            matches!(instruction.opname.as_str(), "DELETE_NAME" | "DELETE_FAST")
-        })
-        .filter_map(extract_name)
-        .collect();
-
-    let mut number_locals = HashSet::new();
-    let mut stable_tag_locals = HashMap::new();
-    for name in collect_variable_names(unit) {
-        if deleted_names.contains(&name) {
-            continue;
-        }
-        // Unboxable when the name holds *one* numeric kind everywhere -- always
-        // a float, or always an int. Both keep a `double` payload, so either one
-        // unboxes to the same bare `f64`; what differs is the tag, and
-        // `stable_tag_locals` is what carries it for an unboxed name.
-        //
-        // `Number` -- an int on one path and a float on another -- is
-        // deliberately excluded, and that exclusion is the whole subtlety here.
-        // Unboxing discards the tag, so a name whose kind *varies* has no tag to
-        // put back: it would load as a float and print `4.0` where the program
-        // wrote `4`. `unstable_tag_is_not_restored` in
-        // `tests/branch_tag_merge.py` is exactly that case, and it caught this.
-        let single_numeric_kind = |kind: AbstractType| {
-            in_states.iter().chain(out_states.iter()).all(|state| {
-                matches!(state.locals.get(&name), None | Some(AbstractType::Bottom))
-                    || state.locals.get(&name) == Some(&kind)
-            })
-        };
-        let always_number =
-            single_numeric_kind(AbstractType::Float) || single_numeric_kind(AbstractType::Integer);
-        if always_number {
-            number_locals.insert(name.clone());
-        }
-        if let Some(tag) = stable_tag_for(&name, &in_states, &out_states) {
-            stable_tag_locals.insert(name, tag);
-        }
-    }
-
     SpecializationInfo {
-        number_locals,
         call_arguments,
-        stable_tag_locals,
-        range_for_iters,
         integer_ops,
-    }
-}
-
-/// The tag a name provably holds everywhere in the unit, if there is one.
-///
-/// The emitter tracks tags linearly and has to drop them at merge points,
-/// because the branch it emitted last is not the branch that will run. A name
-/// every state agrees on has no such merge to lose: no path can reach a block
-/// holding a different tag. That is the same all-states-agree argument
-/// `number_locals` already makes for unboxing, so it rests on no new
-/// assumption -- in particular a handler block still contributes its own
-/// out-state, so a name the handler retypes disagrees here and is refused,
-/// even though the analysis does not model the *edge* into that handler.
-pub(crate) fn stable_tag_for(
-    name: &str,
-    in_states: &[TypeState],
-    out_states: &[TypeState],
-) -> Option<u64> {
-    let mut found: Option<AbstractType> = None;
-    for state in in_states.iter().chain(out_states.iter()) {
-        match state.locals.get(name) {
-            None | Some(AbstractType::Bottom) => {}
-            Some(&ty) => match found {
-                None => found = Some(ty),
-                Some(existing) if existing == ty => {}
-                Some(_) => return None,
-            },
-        }
-    }
-    match found? {
-        AbstractType::Float => Some(TAG_FLOAT),
-        AbstractType::Integer => Some(TAG_INT),
-        // Numeric, but an int on one path and a float on another, so there is
-        // no single tag to hand out. This answered TAG_FLOAT while both kinds
-        // shared it.
-        AbstractType::Number => None,
-        AbstractType::Bool => Some(TAG_BOOL),
-        AbstractType::String => Some(TAG_STRING),
-        AbstractType::List => Some(TAG_LIST),
-        AbstractType::Tuple => Some(TAG_TUPLE),
-        AbstractType::Dict => Some(TAG_DICT),
-        AbstractType::Range => Some(TAG_RANGE),
-        AbstractType::Generator => Some(TAG_GENERATOR),
-        // `Top` is "could be anything", and the tags with no abstract type of
-        // their own (None, Path, object instances) all land there.
-        AbstractType::Bottom | AbstractType::Top => None,
     }
 }
 
@@ -1038,231 +931,8 @@ pub(crate) fn analyze_units(
         .collect()
 }
 
-pub(crate) fn emit_load_local<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-    name: &str,
-) -> Result<(), String> {
-    if let Some(id) = unit.known_string_locals.get(name).copied() {
-        return push_string_id(state, unit, id);
-    }
 
-    let repr = unit
-        .local_reprs
-        .get(name)
-        .ok_or_else(|| error_at(instruction, format!("symbol '{name}' is undefined")))?;
 
-    match repr {
-        LocalRepr::Number { value } => {
-            let loaded = state
-                .builder
-                .build_load(state.f64_type, *value, "load_num_local")
-                .map_err(builder_error)?
-                .into_float_value();
-            // Which kind of number is `stable_tag_locals`' answer, not an
-            // assumption: an unboxed name holds a bare `double`, and only the
-            // lattice knows whether the program calls it an int or a float.
-            // `number_locals` admits a name only where that answer is the same
-            // everywhere, so there is always one to give.
-            let tag = unit
-                .known_tag_locals
-                .get(name)
-                .copied()
-                .filter(|tag| is_numeric_tag(*tag))
-                .unwrap_or(TAG_FLOAT);
-            push_value_info(
-                state,
-                unit,
-                StackValueInfo {
-                    runtime: RuntimeValue::new(loaded, tag_const(state, tag)),
-                    known_string_id: None,
-                    known_tag: Some(tag),
-                    known_argparser_id: None,
-                },
-            )
-        }
-        LocalRepr::Tagged { value, tag } => {
-            let loaded = state
-                .builder
-                .build_load(state.f64_type, *value, "load_var")
-                .map_err(builder_error)?
-                .into_float_value();
-            let loaded_tag = state
-                .builder
-                .build_load(state.i32_type, *tag, "load_tag")
-                .map_err(builder_error)?
-                .into_int_value();
-            let known_tag = unit
-                .known_tag_locals
-                .get(name)
-                .copied()
-                .or_else(|| loaded_tag.get_zero_extended_constant());
-            let known_argparser_id = if known_tag == Some(TAG_ARGPARSER) {
-                unit.known_argparser_id_locals.get(name).copied().flatten()
-            } else {
-                None
-            };
-            push_value_info(
-                state,
-                unit,
-                StackValueInfo {
-                    runtime: RuntimeValue::new(loaded, loaded_tag),
-                    known_string_id: None,
-                    known_tag,
-                    known_argparser_id,
-                },
-            )
-        }
-    }
-}
-
-pub(crate) fn emit_store_local<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-    name: &str,
-    value_info: StackValueInfo<'ctx>,
-) -> Result<(), String> {
-    let repr = unit
-        .local_reprs
-        .get(name)
-        .ok_or_else(|| error_at(instruction, format!("local '{name}' is not allocated")))?;
-
-    match repr {
-        LocalRepr::Number { value } => {
-            emit_guard_number(state, value_info)?;
-            state
-                .builder
-                .build_store(*value, value_info.runtime.payload())
-                .map_err(builder_error)?;
-            unit.known_string_locals.remove(name);
-            // Which kind of number was stored, not "a number". Recording
-            // TAG_FLOAT unconditionally was right while that was the only
-            // number tag; now it overwrites the very fact `stable_tag_locals`
-            // established, and every `for i in range(n)` inside a function
-            // printed `0.0` because the loop's own `STORE_FAST` said so.
-            let stored = value_info
-                .known_tag
-                .or_else(|| value_info.runtime.tag().get_zero_extended_constant())
-                .filter(|tag| is_numeric_tag(*tag))
-                .unwrap_or(TAG_FLOAT);
-            unit.known_tag_locals.insert(name.to_owned(), stored);
-        }
-        LocalRepr::Tagged { value, tag } => {
-            state
-                .builder
-                .build_store(*value, value_info.runtime.payload())
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_store(*tag, value_info.runtime.tag())
-                .map_err(builder_error)?;
-            if let Some(id) = value_info
-                .known_string_id
-                .or_else(|| const_string_id(state, value_info.runtime.payload()))
-            {
-                if is_const_string_tag(state, value_info.runtime.tag())
-                    || state.string_values.get(id).is_some()
-                {
-                    unit.known_string_locals.insert(name.to_owned(), id);
-                } else {
-                    unit.known_string_locals.remove(name);
-                }
-            } else {
-                unit.known_string_locals.remove(name);
-            }
-            if let Some(tag_value) = value_info
-                .known_tag
-                .or_else(|| value_info.runtime.tag().get_zero_extended_constant())
-            {
-                unit.known_tag_locals.insert(name.to_owned(), tag_value);
-                if tag_value == TAG_ARGPARSER {
-                    unit.known_argparser_id_locals.insert(
-                        name.to_owned(),
-                        value_info
-                            .known_argparser_id
-                            .or_else(|| value_info.runtime.payload().get_constant().map(|(raw, _)| raw as usize)),
-                    );
-                } else {
-                    unit.known_argparser_id_locals.remove(name);
-                }
-            } else {
-                unit.known_tag_locals.remove(name);
-                unit.known_argparser_id_locals.remove(name);
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn emit_guard_number<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    value_info: StackValueInfo<'ctx>,
-) -> Result<(), String> {
-    // Any numeric tag passes, not just TAG_FLOAT. A `number_local` holds a
-    // bare `double` and both an int and a float are one -- the guard is about
-    // whether the value *is* a number, which is what unboxing it needs, and
-    // never about which kind. Checking for TAG_FLOAT alone made every unboxed
-    // integer local exit(1) the moment the tags were split.
-    if value_info.known_tag.is_some_and(is_numeric_tag) {
-        return Ok(());
-    }
-    if value_info
-        .runtime
-        .tag()
-        .get_zero_extended_constant()
-        .is_some_and(is_numeric_tag)
-    {
-        return Ok(());
-    }
-
-    let current_block = state
-        .builder
-        .get_insert_block()
-        .ok_or_else(|| "missing current block for number guard".to_owned())?;
-    let function = current_block
-        .get_parent()
-        .ok_or_else(|| "missing function for number guard".to_owned())?;
-    let ok_bb = state.context.append_basic_block(function, "num_guard_ok");
-    let fail_bb = state.context.append_basic_block(function, "num_guard_fail");
-
-    let numeric_tag = |tag: u64, name: &str| {
-        state
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::EQ,
-                value_info.runtime.tag(),
-                tag_const(state, tag),
-                name,
-            )
-            .map_err(builder_error)
-    };
-    let is_float = numeric_tag(TAG_FLOAT, "is_float_tag")?;
-    let is_int = numeric_tag(TAG_INT, "is_int_tag")?;
-    let is_number = state
-        .builder
-        .build_or(is_float, is_int, "is_number_tag")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_conditional_branch(is_number, ok_bb, fail_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(fail_bb);
-    state
-        .builder
-        .build_call(
-            state.exit_fn,
-            &[state.i32_type.const_int(1, false).into()],
-            "type_error",
-        )
-        .map_err(builder_error)?;
-    state.builder.build_unreachable().map_err(builder_error)?;
-
-    state.builder.position_at_end(ok_bb);
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
@@ -1274,155 +944,13 @@ mod tests {
         analyze_unit(unit, &HashSet::new(), &HashMap::new(), &HashMap::new())
     }
 
-    fn number_locals(unit: &CodeUnit) -> HashSet<String> {
-        analyze(unit).number_locals
-    }
 
-    #[test]
-    fn a_local_only_ever_holding_numbers_is_unboxed() {
-        let unit = function(
-            "f",
-            vec![
-                instruction("LOAD_CONST").val(json!(1)),
-                instruction("STORE_FAST").val(json!("x")),
-                instruction("LOAD_FAST").val(json!("x")),
-                instruction("RETURN_VALUE"),
-            ],
-        );
-        assert!(number_locals(&unit).contains("x"));
-    }
 
-    #[test]
-    fn a_local_assigned_a_string_stays_boxed() {
-        let unit = function(
-            "f",
-            vec![
-                instruction("LOAD_CONST").val(json!("hi")),
-                instruction("STORE_FAST").val(json!("s")),
-                instruction("LOAD_FAST").val(json!("s")),
-                instruction("RETURN_VALUE"),
-            ],
-        );
-        assert!(!number_locals(&unit).contains("s"));
-    }
 
-    #[test]
-    fn a_local_assigned_none_stays_boxed() {
-        // `None`'s payload is 0.0, so unboxing it would silently turn it into
-        // the number 0 and lose the tag that makes it print as `None`.
-        let unit = function(
-            "f",
-            vec![
-                instruction("LOAD_CONST").val(JsonValue::Null),
-                instruction("STORE_FAST").val(json!("n")),
-                instruction("LOAD_FAST").val(json!("n")),
-                instruction("RETURN_VALUE"),
-            ],
-        );
-        assert!(!number_locals(&unit).contains("n"));
-    }
 
-    #[test]
-    fn a_parameter_is_unknown_on_entry_so_it_stays_boxed() {
-        let unit = function(
-            "f",
-            vec![
-                instruction("LOAD_FAST").val(json!("n")),
-                instruction("RETURN_VALUE"),
-            ],
-        )
-        .with_params(&["n"]);
-        assert!(!number_locals(&unit).contains("n"));
-    }
 
-    #[test]
-    fn a_deleted_local_stays_boxed_even_when_it_looks_numeric() {
-        // `except E as e` compiles to a store followed by a delete. The binding
-        // holds a tagged exception, which the (exception-unaware) type analysis
-        // does not see, so the delete is what keeps it boxed.
-        let unit = function(
-            "f",
-            vec![
-                instruction("LOAD_CONST").val(json!(1)),
-                instruction("STORE_FAST").val(json!("e")),
-                instruction("DELETE_FAST").val(json!("e")),
-                instruction("RETURN_CONST").val(JsonValue::Null),
-            ],
-        );
-        assert!(!number_locals(&unit).contains("e"));
-    }
 
-    #[test]
-    fn a_local_that_disagrees_across_a_branch_stays_boxed() {
-        // if c: x = 1 else: x = "s"
-        let unit = function(
-            "f",
-            vec![
-                instruction("LOAD_FAST").val(json!("c")),
-                instruction("POP_JUMP_IF_FALSE").val(json!(offset_of(6))),
-                instruction("LOAD_CONST").val(json!(1)),
-                instruction("STORE_FAST").val(json!("x")),
-                instruction("JUMP_FORWARD").val(json!(offset_of(8))),
-                instruction("NOP"),
-                instruction("LOAD_CONST").val(json!("s")),
-                instruction("STORE_FAST").val(json!("x")),
-                instruction("RETURN_CONST").val(JsonValue::Null),
-            ],
-        )
-        .with_params(&["c"]);
-        assert!(!number_locals(&unit).contains("x"));
-    }
 
-    #[test]
-    fn a_range_loop_keeps_its_iterator_across_the_back_edge() {
-        // for i in range(3): pass
-        let unit = function(
-            "f",
-            vec![
-                instruction("LOAD_GLOBAL").val(json!("range")),
-                instruction("LOAD_CONST").val(json!(3)),
-                instruction("CALL").count(1),
-                instruction("GET_ITER"),
-                instruction("FOR_ITER").val(json!(offset_of(7))),
-                instruction("STORE_FAST").val(json!("i")),
-                instruction("JUMP_BACKWARD").val(json!(offset_of(4))),
-                instruction("RETURN_CONST").val(JsonValue::Null),
-            ],
-        );
-
-        // The back edge is what makes this the interesting case: on the first
-        // pass the loop body has no out-state yet, and merging its `bottom`
-        // into the FOR_ITER block would trip the differing-stack-depth rule in
-        // `meet_state` and clear the stack, losing the iterator for good --
-        // `Top` never narrows back to `Range`. Skipping not-yet-transferred
-        // predecessors is what keeps the marker alive here.
-        let info = analyze(&unit);
-        assert!(info.range_for_iters.contains(&offset_of(4)));
-        assert!(info.number_locals.contains("i"));
-    }
-
-    #[test]
-    fn straight_line_code_still_sees_a_range() {
-        // The same `range(3)` without the loop back edge, so the marker never
-        // passes through a merge: it isolates the handling of `range` itself
-        // from the merge the test above exercises.
-        let unit = function(
-            "f",
-            vec![
-                instruction("LOAD_GLOBAL").val(json!("range")),
-                instruction("LOAD_CONST").val(json!(3)),
-                instruction("CALL").count(1),
-                instruction("GET_ITER"),
-                instruction("FOR_ITER").val(json!(offset_of(6))),
-                instruction("STORE_FAST").val(json!("i")),
-                instruction("RETURN_CONST").val(JsonValue::Null),
-            ],
-        );
-
-        let info = analyze(&unit);
-        assert!(info.range_for_iters.contains(&offset_of(4)));
-        assert!(info.number_locals.contains("i"));
-    }
 
     #[test]
     fn meet_keeps_agreeing_types_and_widens_the_rest() {
@@ -1572,140 +1100,11 @@ mod tests {
         assert!(analyze(&unit).integer_ops.is_empty());
     }
 
-    #[test]
-    fn an_int_and_a_float_meet_at_a_number_with_no_tag() {
-        use AbstractType::*;
-        // Meeting the two keeps the value numeric -- both kinds keep a `double`
-        // payload, so the name is still unboxable and arithmetic on it still
-        // skips the string dispatch. What it is no longer is *typed*.
-        assert_eq!(Integer.meet(Float), Number);
-        assert_eq!(Float.meet(Integer), Number);
-        assert_eq!(Integer.meet(Integer), Integer);
-        assert_eq!(Float.meet(Float), Float);
-        assert!(Integer.is_number() && Float.is_number() && Number.is_number());
 
-        // Bool stays out of it: its runtime tag is what prints `True` rather
-        // than `1`.
-        assert_eq!(Integer.meet(Bool), Top);
-        assert_eq!(Float.meet(Bool), Top);
 
-        let states = [TypeState::bottom()];
-        let tag_of = |ty| {
-            let mut state = TypeState::bottom();
-            state.locals.insert("x".to_owned(), ty);
-            stable_tag_for("x", &states, &[state])
-        };
-        assert_eq!(tag_of(Integer), Some(TAG_INT));
-        assert_eq!(tag_of(Float), Some(TAG_FLOAT));
-        assert_eq!(
-            tag_of(Number),
-            None,
-            "an int on one path and a float on another has no single tag"
-        );
-    }
 
-    #[test]
-    fn an_integer_local_is_still_unboxed() {
-        // An `int` and a `float` share a `double` payload, so giving them
-        // separate tags must not cost the unboxing either one already had.
-        // That is the property the pair has and a packed representation, where
-        // the tag lives inside the value, does not.
-        let unit = function(
-            "f",
-            vec![
-                instruction("LOAD_CONST").val(json!(1)),
-                instruction("STORE_FAST").val(json!("x")),
-                instruction("RETURN_CONST").val(JsonValue::Null),
-            ],
-        );
-        assert!(analyze(&unit).number_locals.contains("x"));
-    }
 
-    #[test]
-    fn a_callees_return_tag_becomes_the_callers_abstract_type() {
-        // Qualified, because that is the spelling the real pipeline uses.
-        // Bare names here are what hid the fact that `resolve_call_target` was
-        // comparing an instruction's bare name against a set of qualnames, so
-        // this arm never once fired outside its own test.
-        let function_names: HashSet<String> = ["__main__:g".to_owned()].into_iter().collect();
-        let return_tags: HashMap<String, Option<u64>> = [("__main__:g".to_owned(), Some(TAG_STRING))]
-            .into_iter()
-            .collect();
 
-        let unit = function(
-            "f",
-            vec![
-                instruction("LOAD_GLOBAL").val(json!("g")),
-                instruction("CALL").count(0),
-                instruction("STORE_FAST").val(json!("x")),
-                instruction("RETURN_CONST").val(JsonValue::Null),
-            ],
-        );
-
-        let info = analyze_unit(&unit, &function_names, &return_tags, &HashMap::new());
-        assert!(!info.number_locals.contains("x"));
-    }
-
-    #[test]
-    fn a_local_with_one_type_everywhere_gets_a_stable_tag() {
-        // s = "hi"; if c: pass; return s
-        let unit = function(
-            "f",
-            vec![
-                instruction("LOAD_CONST").val(json!("hi")),
-                instruction("STORE_FAST").val(json!("s")),
-                instruction("LOAD_FAST").val(json!("c")),
-                instruction("POP_JUMP_IF_FALSE").val(json!(offset_of(4))),
-                instruction("NOP"),
-                instruction("LOAD_FAST").val(json!("s")),
-                instruction("RETURN_VALUE"),
-            ],
-        )
-        .with_params(&["c"]);
-
-        assert_eq!(
-            analyze(&unit).stable_tag_locals.get("s"),
-            Some(&TAG_STRING),
-            "a name every state agrees on keeps its tag across the merge"
-        );
-    }
-
-    #[test]
-    fn a_local_that_changes_type_has_no_stable_tag() {
-        // if c: x = 1 else: x = "s" -- the same shape that miscompiled when the
-        // emitter carried one branch's tag past the merge.
-        let unit = function(
-            "f",
-            vec![
-                instruction("LOAD_FAST").val(json!("c")),
-                instruction("POP_JUMP_IF_FALSE").val(json!(offset_of(6))),
-                instruction("LOAD_CONST").val(json!(1)),
-                instruction("STORE_FAST").val(json!("x")),
-                instruction("JUMP_FORWARD").val(json!(offset_of(8))),
-                instruction("NOP"),
-                instruction("LOAD_CONST").val(json!("s")),
-                instruction("STORE_FAST").val(json!("x")),
-                instruction("RETURN_CONST").val(JsonValue::Null),
-            ],
-        )
-        .with_params(&["c"]);
-
-        assert!(!analyze(&unit).stable_tag_locals.contains_key("x"));
-    }
-
-    #[test]
-    fn a_parameter_has_no_stable_tag() {
-        let unit = function(
-            "f",
-            vec![
-                instruction("LOAD_FAST").val(json!("n")),
-                instruction("RETURN_VALUE"),
-            ],
-        )
-        .with_params(&["n"]);
-
-        assert!(!analyze(&unit).stable_tag_locals.contains_key("n"));
-    }
 }
 
 // ---------------------------------------------------------------------------

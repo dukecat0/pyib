@@ -16,68 +16,6 @@ pub(crate) fn allocate_list<'ctx>(
         .into_float_value())
 }
 
-pub(crate) fn emit_unit_return<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
-    value: RuntimeValue<'ctx>,
-) -> Result<(), String> {
-    // A generator returning means it is exhausted, not that it produced a
-    // value. The flag is what the driving loop reads to stop -- and a `for`
-    // loop discards the value that comes with it. `yield from` does not: the
-    // sub-generator's `return` value is what the expression evaluates to, so
-    // the value travels rather than being flattened to None.
-    if unit.gen_frame.is_some() {
-        state
-            .builder
-            .build_store(state.gen_done_ptr, state.i32_type.const_int(1, false))
-            .map_err(builder_error)?;
-        return emit_tagged_return(state, value);
-    }
-    // Spill through allocas so the cleanup below cannot clobber the value.
-    let ret_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "return_value")
-        .map_err(builder_error)?;
-    let ret_tag_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "return_tag")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(ret_ptr, value.payload())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(ret_tag_ptr, value.tag())
-        .map_err(builder_error)?;
-    if unit.cleanup_runtime_on_return {
-        if state.uses_list {
-            emit_free_lists(state, unit)?;
-        }
-        if state.uses_dict {
-            emit_free_dicts(state, unit)?;
-        }
-        if state.uses_objects() {
-            emit_free_slots(state)?;
-        }
-    }
-    let ret = state
-        .builder
-        .build_load(state.f64_type, ret_ptr, "return_value_load")
-        .map_err(builder_error)?
-        .into_float_value();
-    let ret_tag = state
-        .builder
-        .build_load(state.i32_type, ret_tag_ptr, "return_tag_load")
-        .map_err(builder_error)?
-        .into_int_value();
-    let packed = emit_pack_tagged(state, ret, ret_tag)?;
-    state
-        .builder
-        .build_return(Some(&packed))
-        .map_err(builder_error)?;
-    Ok(())
-}
 
 /// Build the `{payload, tag}` struct a user function returns.
 pub(crate) fn emit_pack_tagged<'ctx>(
@@ -96,17 +34,6 @@ pub(crate) fn emit_pack_tagged<'ctx>(
         .into_struct_value())
 }
 
-/// Release every list buffer. `pyib_list_free_all` in runtime/containers.c.
-pub(crate) fn emit_free_lists<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    _unit: &UnitState<'ctx>,
-) -> Result<(), String> {
-    state
-        .builder
-        .build_call(state.rt.get("pyib_list_free_all"), &[], "list_free_all")
-        .map_err(builder_error)?;
-    Ok(())
-}
 
 /// Copy `source` into a fresh list and push it wearing `target_tag`.
 /// `pyib_list_copy` in runtime/containers.c.
@@ -140,15 +67,6 @@ pub(crate) fn emit_list_copy<'ctx>(
     push_value(state, unit, target)
 }
 
-pub(crate) fn emit_push_iter_item<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    iter_marker: StackValueInfo<'ctx>,
-    current: FloatValue<'ctx>,
-) -> Result<(), String> {
-    let item = emit_iter_item(state, unit, iter_marker, current)?;
-    push_value(state, unit, item)
-}
 
 /// The element an iterator at position `current` produces, dispatched on the
 /// marker's tag -- at compile time when it is known, at runtime otherwise.
@@ -714,144 +632,7 @@ pub(crate) fn emit_list_pop_at_index<'ctx>(
     Ok(value)
 }
 
-pub(crate) fn emit_unpack_sequence<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-) -> Result<(), String> {
-    let count = instruction
-        .arg
-        .and_then(|value| usize::try_from(value).ok())
-        .ok_or_else(|| error_at(instruction, "UNPACK_SEQUENCE missing element count"))?;
-    if !state.uses_list {
-        return Err(error_at(
-            instruction,
-            "UNPACK_SEQUENCE requires list support",
-        ));
-    }
-    let sequence = pop_value(state, unit)?;
-    // Elements are pushed right-to-left so the first element ends up on top.
-    for index in (0..count).rev() {
-        let item = emit_list_load_index(
-            state,
-            unit,
-            sequence,
-            state.i32_type.const_int(index as u64, false),
-        )?;
-        push_value(state, unit, item)?;
-    }
-    Ok(())
-}
 
-/// UNPACK_EX: `a, *rest, b = seq`. The operand packs the number of targets
-/// before the star in its low byte and the number after it in the next, and the
-/// star target collects everything in between into a fresh list.
-///
-/// The star slice is `seq[before : len - after]`, so its length is only known at
-/// runtime -- which is the whole difference from `UNPACK_SEQUENCE`, where every
-/// index is a constant. A sequence too short to fill the fixed targets leaves
-/// the star list empty and the fixed ones reading past the end, the same way an
-/// out-of-range index does today (CPython raises ValueError).
-pub(crate) fn emit_unpack_ex<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-) -> Result<(), String> {
-    let arg = instruction
-        .arg
-        .and_then(|value| u64::try_from(value).ok())
-        .ok_or_else(|| error_at(instruction, "UNPACK_EX missing element counts"))?;
-    let before = arg & 0xFF;
-    let after = (arg >> 8) & 0xFF;
-    if !state.uses_list {
-        return Err(error_at(instruction, "UNPACK_EX requires list support"));
-    }
-    let sequence = pop_value(state, unit)?;
-    let length = emit_list_length(state, unit, sequence)?;
-
-    let star_id = allocate_list(state, unit)?;
-    let star = RuntimeValue::new(star_id, tag_const(state, TAG_LIST));
-    // `len - before - after`, floored at zero so a short sequence cannot turn
-    // into a huge unsigned loop count.
-    let fixed = state.i32_type.const_int(before + after, false);
-    let raw_count = state
-        .builder
-        .build_int_sub(length, fixed, "unpack_star_raw_count")
-        .map_err(builder_error)?;
-    let has_extra = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::SGT,
-            raw_count,
-            state.i32_type.const_zero(),
-            "unpack_star_has_extra",
-        )
-        .map_err(builder_error)?;
-    let count = state
-        .builder
-        .build_select(
-            has_extra,
-            raw_count,
-            state.i32_type.const_zero(),
-            "unpack_star_count",
-        )
-        .map_err(builder_error)?
-        .into_int_value();
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "unpack_star_i")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(index_ptr, state.i32_type.const_zero())
-        .map_err(builder_error)?;
-    {
-        let unit = &*unit;
-        emit_counted_loop(state, "unpack_star", index_ptr, count, |state| {
-            let index = state
-                .builder
-                .build_load(state.i32_type, index_ptr, "unpack_star_index")
-                .map_err(builder_error)?
-                .into_int_value();
-            let source = state
-                .builder
-                .build_int_add(
-                    index,
-                    state.i32_type.const_int(before, false),
-                    "unpack_star_source",
-                )
-                .map_err(builder_error)?;
-            let item = emit_list_load_index(state, unit, sequence, source)?;
-            emit_list_append_value(state, unit, star, item)
-        })?;
-    }
-
-    // Pushed right-to-left, so the leftmost target ends up on top and the
-    // stores that follow consume them in source order.
-    for offset in 1..=after {
-        let index = state
-            .builder
-            .build_int_sub(
-                length,
-                state.i32_type.const_int(offset, false),
-                "unpack_tail_index",
-            )
-            .map_err(builder_error)?;
-        let item = emit_list_load_index(state, unit, sequence, index)?;
-        push_value(state, unit, item)?;
-    }
-    push_value(state, unit, star)?;
-    for index in (0..before).rev() {
-        let item = emit_list_load_index(
-            state,
-            unit,
-            sequence,
-            state.i32_type.const_int(index, false),
-        )?;
-        push_value(state, unit, item)?;
-    }
-    Ok(())
-}
 
 /// How many elements equal `needle`. `pyib_list_count` in
 /// runtime/containers.c, which compares with `pyib_deep_equal` -- the same rule
@@ -1282,28 +1063,6 @@ pub(crate) fn emit_load_slice_operands<'ctx>(
     })
 }
 
-pub(crate) fn emit_binary_slice<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-) -> Result<(), String> {
-    let end_none = unit.none_stack.last().copied().unwrap_or(false);
-    let end = pop_value_info(state, unit)?;
-    let start_none = unit.none_stack.last().copied().unwrap_or(false);
-    let start = pop_value_info(state, unit)?;
-    let container = pop_value_info(state, unit)?;
-
-    let operands = SliceOperands {
-        start_val: start.runtime.payload(),
-        start_none: state.i32_type.const_int(start_none as u64, false),
-        end_val: end.runtime.payload(),
-        end_none: state.i32_type.const_int(end_none as u64, false),
-        step_val: state.f64_type.const_float(1.0),
-        step_none: state.i32_type.const_int(1, false),
-    };
-    let value = emit_list_slice_operands(state, unit, instruction, container.runtime, operands)?;
-    push_value(state, unit, value)
-}
 
 pub(crate) fn emit_list_slice<'ctx>(
     state: &mut CompilerState<'ctx>,

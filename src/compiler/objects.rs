@@ -27,25 +27,6 @@ use super::*;
 // resolves to `CallTarget::Print`, so classes are not first-class values -- they
 // cannot be stored in a variable, passed to a function, or subclassed yet.
 
-/// Push the value held in a module global.
-pub(crate) fn emit_load_global_slot<'ctx>(
-    state: &CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    value_ptr: PointerValue<'ctx>,
-    tag_ptr: PointerValue<'ctx>,
-) -> Result<(), String> {
-    let value = state
-        .builder
-        .build_load(state.f64_type, value_ptr, "global_value")
-        .map_err(builder_error)?
-        .into_float_value();
-    let tag = state
-        .builder
-        .build_load(state.i32_type, tag_ptr, "global_tag")
-        .map_err(builder_error)?
-        .into_int_value();
-    push_value(state, unit, RuntimeValue::new(value, tag))
-}
 
 /// Method names that belong to `list`. Shared with `str` for `count`/`index`,
 /// which is why those stay on the list path.
@@ -143,18 +124,6 @@ fn allocate_slots<'ctx>(
         .into_float_value())
 }
 
-/// Release every instance's attribute storage, at the same point the list and
-/// dict tables are torn down.
-///
-/// Gated on the program defining a class rather than on `uses_dict`, which is
-/// what it rode on while attributes lived in a dict.
-pub(crate) fn emit_free_slots<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
-    state
-        .builder
-        .build_call(state.rt.get("pyib_slots_free_all"), &[], "slots_free_all")
-        .map_err(builder_error)?;
-    Ok(())
-}
 
 pub(crate) fn emit_object_i32_slot<'ctx>(
     state: &CompilerState<'ctx>,

@@ -183,26 +183,6 @@ pub(crate) fn push_value_info<'ctx>(
     Ok(())
 }
 
-pub(crate) fn emit_swap<'ctx>(
-    state: &CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-) -> Result<(), String> {
-    let depth = instruction
-        .arg
-        .and_then(|value| usize::try_from(value).ok())
-        .filter(|value| *value >= 2)
-        .ok_or_else(|| error_at(instruction, "SWAP has an invalid depth"))?;
-    let mut items = Vec::with_capacity(depth);
-    for _ in 0..depth {
-        items.push(pop_value_info(state, unit)?);
-    }
-    items.swap(0, depth - 1);
-    for item in items.into_iter().rev() {
-        push_value_info(state, unit, item)?;
-    }
-    Ok(())
-}
 
 pub(crate) fn pop_value<'ctx>(
     state: &CompilerState<'ctx>,
