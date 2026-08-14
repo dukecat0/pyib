@@ -51,6 +51,23 @@ with target.open() as handle:
 print(back[1:] == rows)
 print(len(back))
 
+# A non-comma delimiter, by keyword: `delimiter=";"`. Written by a writer and
+# read back by a reader, both carrying the same keyword, so a field may contain
+# a comma without being split and the two halves agree. CPython's `delimiter`
+# must be a one-character string; pyib models that one keyword and refuses the
+# rest of `fmtparams`. (The writer is its own name so the compile-time delimiter
+# is resolvable -- see `csv_delimiters` in ir_codegen.rs.)
+semi = root / "semi.csv"
+with semi.open("w") as handle:
+    semi_writer = csv.writer(handle, delimiter=";")
+    semi_writer.writerow(["name", "note"])
+    semi_writer.writerow(["a,b", "x;y"])
+with semi.open() as handle:
+    for row in csv.reader(handle, delimiter=";"):
+        print(row)
+print(list(csv.reader(["a;b", "c;d"], delimiter=";")))
+print(list(csv.DictReader(["k;v", "1;2"], delimiter=";")))
+
 # A reader over a list of lines rather than a file. CPython accepts any iterable
 # of strings, and a line that already carries its terminator must not produce a
 # blank row.

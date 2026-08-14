@@ -151,8 +151,9 @@ Module-level variables live in LLVM globals, so functions and methods see them;
 than writes, following CPython's own `LOAD_FAST`/`LOAD_GLOBAL` split.
 
 User functions accept keyword arguments and constant defaults. Closures,
-keyword-only defaults, non-constant defaults, and keyword arguments to builtins
-are rejected with a named error.
+keyword-only defaults, non-constant defaults, and most keyword arguments to
+builtins are rejected with a named error -- a few builtins (`csv.reader`,
+`csv.writer`, `Path.open`) accept the keywords they declare.
 
 `None` is its own tag (`TAG_NONE`), so it prints as `None`, is falsy, converts
 to `"None"` via `str()`, and is unequal to `0` and `False`.

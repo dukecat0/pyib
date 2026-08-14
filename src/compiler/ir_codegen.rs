@@ -713,10 +713,10 @@ fn can_emit(
                 // because reaching them at emission would be past the point of
                 // no return where the emitter would still have fallen back.
                 ir::Inst::ModuleMember { qualified, .. } => {
-                    check_member(state, qualified, None)?;
+                    check_member(state, qualified, None, &[])?;
                 }
-                ir::Inst::CallStdlib { member, args, .. } => {
-                    check_member(state, member, Some(args.len()))?;
+                ir::Inst::CallStdlib { member, args, kwnames, .. } => {
+                    check_member(state, member, Some(args.len()), kwnames)?;
                 }
                 // A module pyib cannot build binds nothing, and reading one of
                 // its names traps where it is used -- that much the emitter
@@ -1040,6 +1040,11 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // through the *definition* that value resolves to, which is what lets it
     // survive an edge and a global -- see `ir::origin`.
     let mut argparsers: HashMap<ir::ValueId, usize> = HashMap::new();
+    // The delimiter a `csv.writer(f, delimiter=...)` / `csv.DictWriter` was built
+    // with, keyed by the value that built it, so a later `writerow` on that value
+    // writes with the same delimiter. Tracked here rather than in the runtime
+    // writer row, which holds only the file.
+    let mut csv_delimiters: HashMap<ir::ValueId, u64> = HashMap::new();
 
     // Blocks up front, so a jump can name one that has not been emitted.
     let blocks: Vec<BasicBlock<'ctx>> = (0..func.blocks.len())
@@ -1191,6 +1196,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 &mut iters,
                 &mut ranges,
                 &mut argparsers,
+                &mut csv_delimiters,
                 origins,
                 tags,
                 degen,
@@ -1738,6 +1744,7 @@ fn emit_inst<'ctx>(
     // across a block edge and through a global -- the payload cannot, being a
     // memory read by then.
     argparsers: &mut HashMap<ir::ValueId, usize>,
+    csv_delimiters: &mut HashMap<ir::ValueId, u64>,
     origins: &ir::origin::Origins,
     tags: &ir::tags::TagInfo,
     degen: Option<&ir::degen::Degen>,
@@ -2273,8 +2280,16 @@ fn emit_inst<'ctx>(
                 }
                 Some(BuiltinMethod::CsvWriter) => {
                     let receiver = pop_value(state, scratch)?;
+                    // The delimiter the writer was built with, defaulting to the
+                    // excel comma when none was given. Looked up through the
+                    // definition `*obj` resolves to, the same route the argparser
+                    // id takes.
+                    let delimiter = origins
+                        .of(*obj)
+                        .and_then(|origin| csv_delimiters.get(&origin).copied())
+                        .unwrap_or(b',' as u64);
                     let value =
-                        emit_csv_writer_method(state, &instruction, name, receiver, &bound)?;
+                        emit_csv_writer_method(state, &instruction, name, receiver, &bound, delimiter)?;
                     push_value(state, scratch, value)?
                 }
                 Some(BuiltinMethod::Path) => {
@@ -2613,7 +2628,7 @@ fn emit_inst<'ctx>(
             let value = pop_value(state, scratch)?;
             values.insert(*dst, value);
         }
-        ir::Inst::CallStdlib { dst, member, args, .. } => {
+        ir::Inst::CallStdlib { dst, member, args, kwnames, .. } => {
             // `tagged_by` rather than `tagged`: a stdlib emitter often has to
             // know what it was handed. `csv.writer(f)` has to tell a file open
             // for writing from one open for reading, and the tag is the only
@@ -2624,12 +2639,19 @@ fn emit_inst<'ctx>(
                 .map(|arg| lookup(values, *arg, &func.name).map(|value| tagged_by(value, tags, *arg)))
                 .collect::<Result<Vec<_>, _>>()?;
             let instruction = placeholder_instruction("CALL", 0);
-            let result = emit_builtin_call(state, scratch, &instruction, member, &bound)?;
+            let result = emit_builtin_call(state, scratch, &instruction, member, &bound, kwnames)?;
             // `ArgumentParser()` mints a registry index and hands it back as the
             // payload. Recorded against the value that built it, because that is
             // the name every later use resolves to.
             if let Some(id) = argparser_id(result) {
                 argparsers.insert(*dst, id);
+            }
+            // A csv writer's delimiter is a compile-time constant read off the
+            // `delimiter=` keyword, remembered here so the writer's `writerow`
+            // uses the same one.
+            if member == "csv.writer" || member == "csv.DictWriter" {
+                let delimiter = csv_delimiter(state, &instruction, &bound, kwnames)?;
+                csv_delimiters.insert(*dst, delimiter);
             }
             values.insert(*dst, result);
         }

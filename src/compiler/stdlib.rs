@@ -31,12 +31,16 @@ use std::sync::OnceLock;
 
 /// Emits the code for a stdlib *call*. Arguments arrive already evaluated and
 /// already checked against the declared arity, so an emitter may index `args`
-/// up to that arity without re-checking.
+/// up to that arity without re-checking. `names` is the trailing keywords, the
+/// same slice `emit_path_method` receives for a method call -- an emitter that
+/// takes no keywords leaves it unread, and one that does looks its own up by
+/// name.
 pub(crate) type StdlibCallEmitter = for<'ctx> fn(
     &mut CompilerState<'ctx>,
     &mut UnitState<'ctx>,
     &PyInstruction,
     &[StackValueInfo<'ctx>],
+    &[String],
 ) -> Result<RuntimeValue<'ctx>, String>;
 
 /// Emits a member that is a *value* rather than a constant or a callable --
@@ -136,6 +140,11 @@ pub(crate) struct StdlibMember {
     pub(crate) name: &'static str,
     pub(crate) kind: MemberKind,
     pub(crate) availability: Availability,
+    /// The keyword names a call accepts, in addition to its positional
+    /// arguments. An empty list means keywords are refused. Checked by the
+    /// dispatcher, so a name here that no emitter reads is a silent no-op and
+    /// must not happen -- see `csv.reader`'s `delimiter` for the pattern.
+    pub(crate) keywords: &'static [&'static str],
     /// The list tables (also used for tuples) must exist before this member is
     /// reached. `scan_list_dict_usage` reads this to decide whether to build
     /// them, and the dispatcher re-checks it rather than writing through dummy
@@ -161,6 +170,11 @@ impl StdlibMember {
         self
     }
 
+    fn keywords(mut self, names: &'static [&'static str]) -> Self {
+        self.keywords = names;
+        self
+    }
+
     fn with_lists(mut self) -> Self {
         self.needs_lists = true;
         self
@@ -182,6 +196,7 @@ fn member(name: &'static str, kind: MemberKind) -> StdlibMember {
         name,
         kind,
         availability: Availability::Anywhere,
+        keywords: &[],
         needs_lists: false,
         needs_dicts: false,
     }
@@ -397,7 +412,8 @@ fn build_registry() -> Vec<StdlibModule> {
             vec![
                 function("reader", Arity::Exactly(1), TAG_LIST, emit_csv_reader)
                     .posix()
-                    .with_lists(),
+                    .with_lists()
+                    .keywords(&["delimiter"]),
                 function(
                     "DictReader",
                     Arity::Exactly(1),
@@ -406,10 +422,12 @@ fn build_registry() -> Vec<StdlibModule> {
                 )
                 .posix()
                 .with_lists()
-                .with_dicts(),
+                .with_dicts()
+                .keywords(&["delimiter"]),
                 function("writer", Arity::Exactly(1), TAG_CSVWRITER, emit_csv_writer)
                     .posix()
-                    .with_lists(),
+                    .with_lists()
+                    .keywords(&["delimiter"]),
                 function(
                     "DictWriter",
                     Arity::Exactly(2),
@@ -418,7 +436,8 @@ fn build_registry() -> Vec<StdlibModule> {
                 )
                 .posix()
                 .with_lists()
-                .with_dicts(),
+                .with_dicts()
+                .keywords(&["delimiter"]),
                 // `list_dialects`, `get_dialect` and `register_dialect` are
                 // absent rather than partial. CPython registers `excel`,
                 // `excel-tab` and `unix`; pyib can honour only the first, so
@@ -509,6 +528,7 @@ fn call_os_getenv<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     emit_getenv(state, unit, instruction, args)
 }
@@ -518,6 +538,7 @@ fn call_os_path_expanduser<'ctx>(
     unit: &mut UnitState<'ctx>,
     _instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     emit_path_expanduser(state, unit, args)
 }
@@ -527,6 +548,7 @@ fn call_os_path_join<'ctx>(
     _unit: &mut UnitState<'ctx>,
     _instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     emit_path_join(state, args)
 }
@@ -536,6 +558,7 @@ fn call_os_path_basename<'ctx>(
     _unit: &mut UnitState<'ctx>,
     _instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     emit_path_basename(state, args)
 }
@@ -545,6 +568,7 @@ fn call_os_path_dirname<'ctx>(
     _unit: &mut UnitState<'ctx>,
     _instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     emit_path_dirname(state, args)
 }
@@ -554,6 +578,7 @@ fn call_os_path_normpath<'ctx>(
     unit: &mut UnitState<'ctx>,
     _instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     emit_path_normpath(state, unit, args)
 }
@@ -563,6 +588,7 @@ fn call_pathlib_path<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     emit_pathlib_new(state, unit, instruction, args)
 }
@@ -572,6 +598,7 @@ fn call_argparse_argument_parser<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     emit_argparser_create(state, unit, instruction, args)
 }
@@ -831,6 +858,7 @@ pub(crate) fn emit_builtin_call<'ctx>(
     instruction: &PyInstruction,
     qualified: &str,
     args: &[StackValueInfo<'ctx>],
+    names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let (module, name) = split_qualified(qualified);
     let found = lookup_member(module, name).ok_or_else(|| {
@@ -848,14 +876,26 @@ pub(crate) fn emit_builtin_call<'ctx>(
             format!("'{qualified}' is not callable"),
         ));
     };
-    if !arity.accepts(args.len()) {
+    // The keyword values ride `args` behind the positional ones, so the arity
+    // check counts only the positional prefix.
+    let positional = args.len() - names.len();
+    if !arity.accepts(positional) {
         return Err(error_at(
             instruction,
-            format!("{qualified}() {}, got {}", arity.describe(), args.len()),
+            format!("{qualified}() {}, got {positional}", arity.describe()),
+        ));
+    }
+    if let Some(unknown) = names
+        .iter()
+        .find(|keyword| !found.keywords.contains(&keyword.as_str()))
+    {
+        return Err(error_at(
+            instruction,
+            format!("{qualified}() has no '{unknown}' keyword"),
         ));
     }
     check_needs(state, instruction, qualified, found)?;
-    emit(state, unit, instruction, args)
+    emit(state, unit, instruction, args, names)
 }
 
 /// Everything `emit_builtin_member` and `emit_builtin_call` would refuse, asked
@@ -869,6 +909,7 @@ pub(crate) fn check_member(
     state: &CompilerState<'_>,
     qualified: &str,
     argc: Option<usize>,
+    kwnames: &[String],
 ) -> Result<(), String> {
     let (module, name) = split_qualified(qualified);
     let found = lookup_member(module, name)
@@ -876,7 +917,10 @@ pub(crate) fn check_member(
     if !found.is_available() {
         return Err(format!("'{qualified}' is not provided on this target"));
     }
-    match (argc, found.kind) {
+    // `argc` counts everything on the call stack, keyword values included; the
+    // arity is over the positional prefix only.
+    let positional = argc.map(|count| count - kwnames.len());
+    match (positional, found.kind) {
         (Some(count), MemberKind::Function { arity, .. }) if !arity.accepts(count) => {
             return Err(format!("{qualified}() {}, got {count}", arity.describe()));
         }
@@ -886,6 +930,12 @@ pub(crate) fn check_member(
             return Err(format!("'{qualified}' is a function, not a value"));
         }
         (None, _) => {}
+    }
+    if let Some(unknown) = kwnames
+        .iter()
+        .find(|keyword| !found.keywords.contains(&keyword.as_str()))
+    {
+        return Err(format!("{qualified}() has no '{unknown}' keyword"));
     }
     if found.needs_lists && !state.uses_list {
         return Err(format!("{qualified} needs list support, which this program does not enable"));
@@ -1168,6 +1218,7 @@ macro_rules! libm_unary {
                 _unit: &mut UnitState<'ctx>,
                 _instruction: &PyInstruction,
                 args: &[StackValueInfo<'ctx>],
+                _names: &[String],
             ) -> Result<RuntimeValue<'ctx>, String> {
                 emit_libm_unary(state, args, $intrinsic)
             }
@@ -1191,6 +1242,7 @@ fn emit_math_pow<'ctx>(
     _unit: &mut UnitState<'ctx>,
     _instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let function = match state.module.get_function("llvm.pow.f64") {
         Some(function) => function,
@@ -1238,6 +1290,7 @@ fn emit_math_floor<'ctx>(
     _unit: &mut UnitState<'ctx>,
     _instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     emit_math_rounding(state, args, "llvm.floor.f64")
 }
@@ -1247,6 +1300,7 @@ fn emit_math_ceil<'ctx>(
     _unit: &mut UnitState<'ctx>,
     _instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     emit_math_rounding(state, args, "llvm.ceil.f64")
 }
@@ -1260,6 +1314,7 @@ fn emit_math_factorial<'ctx>(
     _unit: &mut UnitState<'ctx>,
     _instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let out = state
         .builder

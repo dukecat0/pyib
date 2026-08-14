@@ -14,6 +14,7 @@ pub(crate) fn emit_getuid<'ctx>(
     _unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     _args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let uid = state
         .builder
@@ -44,6 +45,7 @@ pub(crate) fn emit_getcwd<'ctx>(
     _unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     _args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let function = state
         .builder

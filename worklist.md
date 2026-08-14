@@ -375,7 +375,7 @@ awk '/^define /{fn=$0} /@pyib_release_value/{print fn}' /tmp/orb.ll | sed 's/def
 
 ## P2 — the gaps the `csv` work exposed
 
-### Task 6: Keyword arguments for builtin and stdlib calls
+### Task 6: Keyword arguments for builtin and stdlib calls — Done
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/ir/lower.rs`, `src/compiler/stdlib.rs`

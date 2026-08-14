@@ -153,6 +153,12 @@ pub(crate) fn emit_path_method<'ctx>(
             emit_path_exists(state, receiver)
         }
         "open" => {
+            if let Some(unknown) = names.iter().find(|name| name.as_str() != "mode") {
+                return Err(error_at(
+                    instruction,
+                    format!("Path.open does not support the '{unknown}' argument"),
+                ));
+            }
             if args.len() > 1 {
                 return Err(error_at(
                     instruction,

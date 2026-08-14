@@ -2805,16 +2805,21 @@ fn lower_inst(
             let Some(callee) = lowering.pop_callee() else {
                 return Err(lowering.refuse(Some(instruction), "call with no resolved callee"));
             };
-            // Only the three call shapes that reach `bind_call_arguments` can
-            // take names. A builtin with keywords (`print(x, sep="")`) is what
-            // the emitter refuses too, and `range` has no named parameters. A
-            // value callee is allowed because it may be a class, and the
-            // emitter's `emit_value_call` passes keywords to the constructor
-            // it dispatches to.
+            // Only the call shapes that reach `bind_call_arguments`, and the
+            // stdlib call whose registry validates keywords, can take names. A
+            // builtin with keywords (`print(x, sep="")`) is what the emitter
+            // refuses too, and `range` has no named parameters. A value callee
+            // is allowed because it may be a class, and the emitter's
+            // `emit_value_call` passes keywords to the constructor it dispatches
+            // to.
             if !kwnames.is_empty()
                 && !matches!(
                     callee,
-                    Callee::Static(_) | Callee::Class(_) | Callee::Method(_) | Callee::Unresolved
+                    Callee::Static(_)
+                        | Callee::Class(_)
+                        | Callee::Method(_)
+                        | Callee::Unresolved
+                        | Callee::Stdlib(_)
                 )
             {
                 return Err(lowering.refuse(
@@ -2915,13 +2920,13 @@ fn lower_inst(
                 }
                 Callee::Builtin(builtin) => Inst::CallBuiltin { dst, builtin, args },
                 Callee::Stdlib(member) => {
-                    // The registry declared the tag; arity and availability are
-                    // checked by codegen, which owns the registry.
+                    // The registry declared the tag; arity, keywords and
+                    // availability are checked by codegen, which owns the registry.
                     let tag = match lowering.symbols.builtin_member(&member) {
                         Some(MemberShape::Callable(tag)) => tag,
                         _ => super::tags::Tag::Top,
                     };
-                    Inst::CallStdlib { dst, member, args, tag }
+                    Inst::CallStdlib { dst, member, args, tag, kwnames }
                 }
                 // A module used as a value -- passed to a function, or stored --
                 // which pyib has nothing to carry. The emitter refuses it too.

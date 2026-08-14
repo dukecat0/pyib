@@ -783,6 +783,7 @@ pub(crate) fn emit_path_isabs<'ctx>(
     _unit: &mut UnitState<'ctx>,
     _instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let text = args[0].runtime;
     let idx = emit_string_index(state, text, "isabs_idx")?;
@@ -819,6 +820,7 @@ pub(crate) fn emit_path_exists_builtin<'ctx>(
     _unit: &mut UnitState<'ctx>,
     _instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     emit_path_exists(state, args[0].runtime)
 }
@@ -846,6 +848,7 @@ pub(crate) fn emit_path_split<'ctx>(
     unit: &mut UnitState<'ctx>,
     _instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let head = emit_path_dirname(state, args)?;
     let tail = emit_path_basename(state, args)?;
@@ -865,6 +868,7 @@ pub(crate) fn emit_path_splitext<'ctx>(
     unit: &mut UnitState<'ctx>,
     _instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let text = args[0].runtime;
     let idx = emit_string_index(state, text, "splitext_idx")?;
@@ -989,8 +993,9 @@ pub(crate) fn emit_path_abspath<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let cwd = emit_getcwd(state, unit, instruction, &[])?;
+    let cwd = emit_getcwd(state, unit, instruction, &[], &[])?;
     let joined = emit_path_join_step(state, cwd, args[0].runtime)?;
     let joined_arg = [StackValueInfo {
         runtime: joined,

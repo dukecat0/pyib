@@ -506,6 +506,7 @@ pub enum Inst {
         member: String,
         args: Vec<ValueId>,
         tag: super::tags::Tag,
+        kwnames: Vec<String>,
     },
     /// `IMPORT_FROM`: one member off the module `Import` left on the stack,
     /// which it does *not* consume.

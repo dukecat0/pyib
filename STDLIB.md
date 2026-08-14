@@ -229,11 +229,12 @@ being refused as "not a method of any class here".
 
 ## Constraints worth knowing before you pick a function
 
-- **No keyword arguments to builtins.** `Path.mkdir` is the exception and it
-  parses them by hand; a registry function receives positional arguments only.
-  A keyword *is* refused rather than dropped — `csv.reader(f, delimiter=";")` is
-  a compile error naming keyword arguments — so a `fmtparams`-style API can be
-  left out safely without it silently doing the wrong thing.
+- **Keyword arguments are opt-in per member.** A registry function declares the
+  keywords it accepts (`keywords` on its row) and takes them as `names`, the way
+  `Path.mkdir` parses them by hand. `csv.reader(f, delimiter=";")` is the worked
+  example. An *unknown* keyword is refused rather than dropped — the error names
+  the keyword and the function — so a `fmtparams`-style API can be left out
+  safely without silently doing the wrong thing.
 - **Reading a file does not translate newlines.** `Path.open()` reads bytes,
   where CPython's text mode turns `\r\n` into `\n`. It matters for anything
   writing CRLF: a csv round trip through `csv.reader` agrees with CPython, but

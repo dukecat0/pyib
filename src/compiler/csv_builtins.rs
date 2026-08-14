@@ -19,22 +19,53 @@ use super::*;
 //
 // What is deliberately absent, because pyib cannot match CPython:
 //
-//   * `fmtparams` -- `delimiter=';'` and friends. A stdlib call here takes
-//     positional arguments only, and a keyword one is already a compile error,
-//     so these refuse rather than being silently ignored.
+//   * `fmtparams` other than `delimiter` -- `quoting=`, `quotechar=`, `lineterminator=`
+//     and the rest. `delimiter=` is the one keyword modelled, because it is the
+//     one that maps to a single character the runtime already takes; the rest
+//     refuse rather than being silently ignored.
 //   * `Sniffer`, `register_dialect`, `get_dialect` -- dialects are classes and
 //     a registry of them, neither of which a registry function can return.
 //   * `csv.Error` and `field_size_limit` -- both are about raising, and pyib has
 //     no catchable exception.
 
-/// The `excel` dialect's delimiter and quote character, which is the only
-/// dialect reachable from here: `csv.reader(f, dialect)` would need a dialect
-/// *value*, and `delimiter=','` a keyword argument.
-///
-/// Carried as arguments to the runtime rather than baked into it, so that the
-/// day a dialect becomes expressible the C does not change.
+/// The `excel` dialect's delimiter and quote character, which are the defaults
+/// when no `delimiter=` keyword overrides them. The runtime takes them as
+/// arguments, so the C changes the day a dialect becomes expressible.
 const DELIMITER: u64 = b',' as u64;
 const QUOTECHAR: u64 = b'"' as u64;
+
+/// The delimiter byte a `delimiter=` keyword names, or the excel default.
+///
+/// Read by the reader and writer emitters and, for the writer, by codegen, which
+/// records it against the writer's value so a later `writerow` can use it. The
+/// value has to be a one-*byte* string literal: the runtime takes a single char
+/// code, so a multi-byte (non-ASCII) delimiter has no representation.
+pub(crate) fn csv_delimiter<'ctx>(
+    state: &CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<u64, String> {
+    let Some(index) = names.iter().position(|name| name == "delimiter") else {
+        return Ok(DELIMITER);
+    };
+    // The keyword values ride `args` behind the positional prefix, so the value
+    // for `names[index]` is `args[positional + index]`.
+    let value = args[args.len() - names.len() + index];
+    let text = value
+        .known_string_id
+        .or_else(|| const_string_id(state, value.runtime.payload()))
+        .map(|id| state.string_values[id].clone())
+        .ok_or_else(|| error_at(instruction, "csv delimiter must be a string literal"))?;
+    let bytes = text.as_bytes();
+    if bytes.len() != 1 {
+        return Err(error_at(
+            instruction,
+            "csv delimiter must be a single character",
+        ));
+    }
+    Ok(bytes[0] as u64)
+}
 
 /// The rows of a CSV source, as a list of lists of strings.
 ///
@@ -48,6 +79,7 @@ fn emit_reader_rows<'ctx>(
     instruction: &PyInstruction,
     source: StackValueInfo<'ctx>,
     what: &str,
+    delimiter: u64,
 ) -> Result<FloatValue<'ctx>, String> {
     let (function, argument) = match source.known_tag {
         Some(TAG_FILE) => ("pyib_csv_parse", source.runtime.payload()),
@@ -74,7 +106,7 @@ fn emit_reader_rows<'ctx>(
             state.rt.get(function),
             &[
                 argument.into(),
-                state.i32_type.const_int(DELIMITER, false).into(),
+                state.i32_type.const_int(delimiter, false).into(),
                 state.i32_type.const_int(QUOTECHAR, false).into(),
             ],
             "csv_rows",
@@ -92,8 +124,10 @@ pub(crate) fn emit_csv_reader<'ctx>(
     _unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let rows = emit_reader_rows(state, instruction, args[0], "csv.reader()")?;
+    let delimiter = csv_delimiter(state, instruction, args, names)?;
+    let rows = emit_reader_rows(state, instruction, args[0], "csv.reader()", delimiter)?;
     Ok(RuntimeValue::new(rows, tag_const(state, TAG_LIST)))
 }
 
@@ -103,8 +137,10 @@ pub(crate) fn emit_csv_dictreader<'ctx>(
     _unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let rows = emit_reader_rows(state, instruction, args[0], "csv.DictReader()")?;
+    let delimiter = csv_delimiter(state, instruction, args, names)?;
+    let rows = emit_reader_rows(state, instruction, args[0], "csv.DictReader()", delimiter)?;
     let dicts = state
         .builder
         .build_call(
@@ -140,11 +176,16 @@ fn writer_file<'ctx>(
 }
 
 /// `csv.writer(csvfile)`.
+///
+/// A `delimiter=` keyword is read by codegen, which records it against the
+/// returned value, so the emitter here does not look at `names` -- the writer
+/// row itself holds only the file, and the delimiter is carried at write time.
 pub(crate) fn emit_csv_writer<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let file = writer_file(instruction, args[0])?;
     let id = state
@@ -168,6 +209,7 @@ pub(crate) fn emit_csv_dictwriter<'ctx>(
     _unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let file = writer_file(instruction, args[0])?;
     if !matches!(args[1].known_tag, Some(TAG_LIST) | Some(TAG_TUPLE) | None) {
@@ -204,8 +246,9 @@ pub(crate) fn emit_csv_writer_method<'ctx>(
     name: &str,
     receiver: RuntimeValue<'ctx>,
     args: &[StackValueInfo<'ctx>],
+    delimiter: u64,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let delimiter = state.i32_type.const_int(DELIMITER, false);
+    let delimiter = state.i32_type.const_int(delimiter, false);
     let quotechar = state.i32_type.const_int(QUOTECHAR, false);
     let call = |state: &mut CompilerState<'ctx>, function: &str, row: Option<FloatValue<'ctx>>| {
         let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum> =
