@@ -224,6 +224,12 @@ enum Callee {
     /// value stack beneath the arguments, which is where the emitter leaves it
     /// too. `ValueError("x")` reaches its `CALL` this way.
     ExcClassValue,
+    /// `assert x, "why"`. `LOAD_ASSERTION_ERROR` pushes the class with no
+    /// `PUSH_NULL`, and CPython passes the message in the self slot, so the
+    /// `CALL` that follows has an argument count of 0 with the message still on
+    /// the stack above the class -- a shape `ExcClassValue`'s `CALL 0` would
+    /// read as a message-less `raise Cls()` and pop wrongly.
+    AssertionError,
 }
 
 impl Callee {
@@ -237,9 +243,17 @@ impl Callee {
     /// `LOAD_BUILD_CLASS`, with the marker consumed. `ModuleRef` is the odd one
     /// out only in that the callable is still unknown -- it occupies the NULL
     /// and the not-yet-loaded module, which is two slots either way.
+    ///
+    /// The two shapes that push their callable as a *value* are the exceptions
+    /// to the two-slot rule. `ExcClassValue` replaces only the NULL -- the class
+    /// itself travels as a value -- so it is one slot. `ContextExit` and
+    /// `AssertionError` push no NULL at all, so their whole CPython presence is
+    /// already a value and they stand for zero slots.
     fn cpython_slots(&self) -> usize {
         match self {
             Callee::Unresolved => 1,
+            Callee::ExcClassValue => 1,
+            Callee::ContextExit | Callee::AssertionError => 0,
             _ => 2,
         }
     }
@@ -1326,7 +1340,7 @@ fn lower_raise(
 ) -> Result<(), LowerError> {
     // A message-less `assert` raises the class `LOAD_ASSERTION_ERROR` pushed
     // without ever calling it, leaving its marker for this raise to drop.
-    if lowering.last_callee() == Some(&Callee::ExcClassValue) {
+    if lowering.last_callee() == Some(&Callee::AssertionError) {
         lowering.callees.pop();
     }
     let argc = match instruction.opname.as_str() {
@@ -2119,7 +2133,7 @@ fn lower_inst(
                 name: "AssertionError".to_owned(),
             });
             lowering.push(dst);
-            lowering.push_callee(Callee::ExcClassValue);
+            lowering.push_callee(Callee::AssertionError);
         }
         // Nothing, which is exactly what the emitter's arm does. pyib has no
         // unbound binding to leave behind: a name is a slot, and reading a
@@ -2834,17 +2848,22 @@ fn lower_inst(
                 // The class was pushed as a value, so it comes back off the
                 // stack beneath the arguments that were just taken.
                 Callee::ExcClassValue => {
-                    let mut args = args;
-                    // `assert cond, msg`: the message rides in the self slot --
-                    // still on the stack above the class rather than counted as
-                    // an argument -- exactly as the emitter's `AssertionError`
-                    // arm reads it. A `CALL 0` is the only shape that reaches
-                    // here empty, and it is always that one.
-                    if args.is_empty() {
-                        args.push(lowering.pop(instruction)?);
-                    }
                     let cls = lowering.pop(instruction)?;
                     Inst::MakeExc { dst, cls, args }
+                }
+                // `assert cond, msg`: the message rides in the self slot -- on
+                // the stack above the class -- and is never counted as an
+                // argument. `LOAD_ASSERTION_ERROR` pushes no `PUSH_NULL`, so a
+                // message-less `assert` never reaches a `CALL` at all; the one
+                // that does always has the message there to take.
+                Callee::AssertionError => {
+                    let msg = lowering.pop(instruction)?;
+                    let cls = lowering.pop(instruction)?;
+                    Inst::MakeExc {
+                        dst,
+                        cls,
+                        args: vec![msg],
+                    }
                 }
                 Callee::Class(class) => Inst::Construct { dst, class, args, kwnames },
                 // Nothing runs: the class exists already. The placeholder is

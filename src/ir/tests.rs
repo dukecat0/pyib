@@ -2169,7 +2169,7 @@ fn the_three_ways_an_exception_class_reaches_its_call() {
         vec![
             instruction("LOAD_ASSERTION_ERROR"),
             instruction("LOAD_CONST").val(json!("not equal")),
-            instruction("CALL").count(1),
+            instruction("CALL").count(0),
             instruction("RAISE_VARARGS").count(1),
         ],
     );
