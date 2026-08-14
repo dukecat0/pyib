@@ -69,6 +69,11 @@ static const int32_t *pyib_gc_next_exc_id = NULL;
 static const int32_t *pyib_gc_exc_value = NULL;
 static const int32_t *pyib_gc_exc_current_value = NULL;
 
+/* `os.environ` is a dict in a module-internal global rather than a named one,
+ * so it is not in the module-globals table the collector walks. Registered as
+ * its own root, by pointer to the index the generated module stores it under. */
+static const int32_t *pyib_gc_env_dict = NULL;
+
 /* Values live in registers at the safepoint, pushed by the emitted code just
  * before it asks whether to collect and dropped immediately after. A stack
  * rather than a fixed slot because a loop header can carry several parameters.
@@ -101,6 +106,10 @@ void pyib_gc_register_exceptions(double *const *messages, double *const *args,
     pyib_gc_next_exc_id = next_id;
     pyib_gc_exc_value = in_flight;
     pyib_gc_exc_current_value = current;
+}
+
+void pyib_gc_register_environ(const int32_t *env_dict_index) {
+    pyib_gc_env_dict = env_dict_index;
 }
 
 void pyib_gc_root_push(double value, int32_t tag) {
@@ -302,6 +311,11 @@ static void mark_roots(PyibMarks *marks) {
     }
     if (pyib_gc_exc_current_value != NULL) {
         mark_exception(marks, *pyib_gc_exc_current_value);
+    }
+    /* `os.environ`, stored by index (a generation-0 id: the dict lives for the
+     * whole program and is never recycled). */
+    if (pyib_gc_env_dict != NULL && *pyib_gc_env_dict >= 0) {
+        mark_value(marks, (double)(uint32_t)*pyib_gc_env_dict, PYIB_TAG_DICT);
     }
     /* Every row a region is holding for a frame that has not exited. At a
      * module-body safepoint there is no such frame, so this is empty -- it is

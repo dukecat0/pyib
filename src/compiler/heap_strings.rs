@@ -134,18 +134,21 @@ pub(crate) fn emit_string_char_count<'ctx>(
 
 /// Hand the collector everything it cannot find for itself.
 ///
-/// MEMORY.md Layer 2. Three things are registered, and they are exactly the
-/// three the *generated module* owns rather than the runtime: the module
-/// globals, which are the root set a module body's loop is collected against;
-/// the object table, whose `attrs` column is the only way from an instance to
-/// its attribute storage; and the exception tables, which hold a message string
-/// and an args tuple per instance.
+/// MEMORY.md Layer 2. What is registered is exactly what the *generated module*
+/// owns rather than the runtime: the module globals, which are the root set a
+/// module body's loop is collected against; the exception tables, which hold a
+/// message string and an args tuple per instance; and `os.environ`'s dict,
+/// which lives in an internal global rather than a named one. (The object table
+/// used to be registered here too and is the runtime's own now.)
 ///
 /// The globals go across as two arrays of *pointers* rather than as values,
 /// because the collector reads them at every collection and they are rebound
 /// between collections -- what it needs is where they live, not what they hold
 /// at the moment `main` starts.
-pub(crate) fn emit_gc_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
+pub(crate) fn emit_gc_init<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    uses_environ: bool,
+) -> Result<(), String> {
     // A stable order, since a HashMap's is not: two compiles of the same
     // program should produce the same module.
     let mut globals: Vec<(&String, &(PointerValue<'ctx>, PointerValue<'ctx>))> =
@@ -204,6 +207,21 @@ pub(crate) fn emit_gc_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), 
                     state.exc_current_value_ptr.into(),
                 ],
                 "gc_exceptions",
+            )
+            .map_err(builder_error)?;
+    }
+
+    // `os.environ` lives in an internal global rather than a named one, so it
+    // is not in the module-globals table above. Registered by pointer to its
+    // index -- only when the program uses it, since otherwise the global holds
+    // a zero that names some real dict.
+    if uses_environ {
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_gc_register_environ"),
+                &[state.env_dict_ptr.into()],
+                "gc_environ",
             )
             .map_err(builder_error)?;
     }

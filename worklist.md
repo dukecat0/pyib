@@ -246,7 +246,7 @@ python3.12 tests/memory_growth.py     # object_in_call must stay within 5.0
 
 ---
 
-### Task 4: Register the three roots that take a program out of collection
+### Task 4: Register the three roots that take a program out of collection — Done for `os.environ` and argparse; the generator frame is deferred
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/compiler/entry.rs`, `runtime/collect.c`, `src/runtime_api.rs`
@@ -291,6 +291,14 @@ void pyib_gc_register_exceptions(double *const *messages, double *const *args,
 - Do these in order and stop if the generator one gets hard. `os.environ` and
   argparse are small and each independently un-blocks whole programs; the
   generator case is worth its own worklist entry if it grows.
+
+  *Status: `os.environ` (a root registered by pointer to its dict index) and
+  argparse (names were already interned constants) are done and removed from
+  `collector_safe`. The generator frame is deferred: it is two buffers sized per
+  generator kind and holding a mix of tagged values and raw iterator state, with
+  `pyib_gen_sp` written once and never maintained and no per-generator "finished"
+  flag — tracing it is a design change, not a registration call. See the
+  updated bullet in MEMORY.md.*
 
 **4. Verification**
 ```bash

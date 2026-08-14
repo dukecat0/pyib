@@ -433,6 +433,10 @@ void pyib_gc_init(const double *const *global_values, const int32_t *const *glob
 void pyib_gc_register_exceptions(double *const *messages, double *const *args,
                                  const int32_t *const *causes, const int32_t *next_id,
                                  const int32_t *in_flight, const int32_t *current);
+/* `os.environ`: the generated module keeps its dict under an internal global,
+ * so it is registered by pointer to that index rather than through the module
+ * globals table. */
+void pyib_gc_register_environ(const int32_t *env_dict_index);
 void pyib_gc_root_push(double value, int32_t tag);
 void pyib_gc_roots_reset(void);
 void pyib_gc_safepoint(void);

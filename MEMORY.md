@@ -192,6 +192,7 @@ The root set is therefore:
 | region logs | read through `pyib_region_tracked_at`. Empty at a module-body safepoint, and read anyway |
 | generator frames | *not reachable.* The tables are the generated module's, so a program with a generator in it is not collected at all |
 | exception state | `pyib_exc_value`, `pyib_exc_current_value`, and the message, args and cause columns, registered from `main` |
+| `os.environ` | the dict's index, registered by pointer (`pyib_gc_register_environ`) and marked `PYIB_TAG_DICT`. A generation-0 id: the dict lives for the whole program |
 | instances | the object table's `attrs` column, read directly — it is `containers.c`'s own table now, so there is nothing to register. Swept like the other four: a row whose class is negative is free and skipped |
 | interned constants | ids `0..count`, permanently live: the table *borrows* static pointers for these and must never free them |
 
@@ -708,14 +709,19 @@ immediately. The suite is the safety net that makes this tractable.
   structures it wants a fourth column on `Sig`, which is the right place for
   it: one row per runtime function is already the single source of truth the
   emitter and the C agree through.
-- **Three features are not collected**, each because it holds ids somewhere the
-  runtime cannot read: a generator's frame (two buffers the generated module
-  owns), `os.environ` (a dict in a module-internal global rather than a named
-  one), and an argparser (strings in a compile-time registry). A program using
-  any of them gets no safepoint at all. Each is one registration call away from
-  being a root, the way the object and exception tables already are; the reason
-  they are not is that nobody has needed them collected yet, not that they
-  cannot be.
+- ~~**Three features are not collected.**~~ **Two of three are.** `os.environ` is a
+  dict in a module-internal global, and an argparser keeps its argument names in
+  a compile-time registry, so neither was a root the collector could read and a
+  program using either got no safepoint at all. The env dict is now registered
+  by pointer to its index (a generation-0 id, since the dict lives forever) and
+  marked as `PYIB_TAG_DICT`; an argparser's names were already interned string
+  constants, permanently live below the sweep's watermark, so nothing more was
+  needed than dropping the term. A **generator's** frame is still not collected:
+  it is two heap buffers the generated module owns, sized per generator kind and
+  holding a mix of tagged values and raw iterator state, with no maintained
+  stack pointer and no per-generator "finished" flag — tracing it is a real
+  design problem, not a registration call, and it remains its own worklist
+  entry.
 - ~~**The object table is the last one that only grows.**~~ **Done.** It was an
   `i32` class column and a `double` attrs column the generated module owned,
   minted inline by emitted code rather than by a runtime function, so there was

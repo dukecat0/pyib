@@ -230,6 +230,7 @@ runtime_api! {
         in_flight: Ptr,
         current: Ptr,
     ) -> Void;
+    fn pyib_gc_register_environ(env_dict_index: Ptr) -> Void;
     fn pyib_gc_root_push(value: F64, tag: I32) -> Void;
     fn pyib_gc_safepoint() -> Void;
 
