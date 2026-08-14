@@ -211,15 +211,16 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
     "list_in_fn": 5.0,
     "string_in_call": 5.0,
     "dict_in_call": 5.0,
-    # 4-6 B/iter (3168K@50k, 4256K@100k, 6192K@200k, 11088K@400k, 17456K@800k,
-    # 20768K@1600k) -- the noisiest shape, so 15.0 rather than the ~2x the
-    # others get. What is left is the instance's row in the *object* table, one
-    # `int32_t` class column and one `double` attrs column the generated module
-    # owns. It is the one table with no free list and no generation, so it is
-    # the one place an id still means "every one ever handed out"; everything
-    # else about an instance comes back -- its attribute storage is a slots row,
-    # and the string in it is collected.
-    "object_in_call": 15.0,
+    # ~15 B/iter (3488K@50k, 4132K@100k, 5996K@200k, 8876K@400k, 15076K@800k,
+    # 27436K@1600k) -- the object table's row, the one thing that only grows.
+    # One `int32_t` class and one `double` attrs is 12 bytes an instance, and
+    # the table doubles, so over the 800k -> 1600k range (which spans one
+    # doubling, 1M to 2M slots) the RSS grows 12 bytes x 1M = 12MB, or ~15
+    # B/iter. Ceiling 15 x 2 = 30. It is the one table with no free list and no
+    # generation, so it is the one place an id still means "every one ever
+    # handed out"; everything else about an instance comes back -- its attribute
+    # storage is a slots row, and the string in it is collected.
+    "object_in_call": 30.0,
 }
 
 # Below this the slope is noise rather than a leak, and the shape of the line
