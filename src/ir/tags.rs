@@ -329,9 +329,18 @@ pub fn infer_tags_full(
     returns: &ReturnTags,
 ) -> TagInfo {
     let mut values: HashMap<ValueId, Tag> = HashMap::new();
+    // A sequence's element type, when every element agrees -- a list built from
+    // five string constants is a list of strings, and a subscript reads one
+    // back as `Str` rather than `Top`. Recomputed each pass from the item tags
+    // below, which only widen.
+    let mut list_elems: HashMap<ValueId, Tag> = HashMap::new();
     // Entry locals per block. `None` until an edge reaches the block, which is
     // what keeps unreachable code from seeding facts into live code.
     let mut entry_locals: Vec<Option<HashMap<LocalId, Tag>>> = vec![None; func.blocks.len()];
+    // The element type a local holds when the local names a sequence, propagated
+    // the same way `entry_locals` is -- a list stored to a local in one block
+    // and subscripted in another still reads its element type back.
+    let mut entry_local_elems: Vec<Option<HashMap<LocalId, Tag>>> = vec![None; func.blocks.len()];
     // The same per-block flow for globals this function stores itself. A global
     // any unit may write, so the whole-program join (`globals`) is the fallback
     // -- but a *store on the current path* settles the tag for the loads that
@@ -356,12 +365,27 @@ pub fn infer_tags_full(
     }
     entry_locals[0] = Some(start);
 
+    // The local a `LoadLocal` read from, so a `SetSubscript` on the loaded value
+    // can invalidate the local's element type too. Static -- the loads do not
+    // change across passes.
+    let mut local_of: HashMap<ValueId, LocalId> = HashMap::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let Inst::LoadLocal { dst, local } = inst {
+                local_of.insert(*dst, *local);
+            }
+        }
+    }
+
     for _ in 0..MAX_PASSES {
         let mut changed = false;
+        list_elems.clear();
         for (index, block) in func.blocks.iter().enumerate() {
             let Some(mut locals) = entry_locals[index].clone() else {
                 continue;
             };
+            let mut local_elems: HashMap<LocalId, Tag> =
+                entry_local_elems[index].clone().unwrap_or_default();
             let mut globals_flow: HashMap<String, Tag> = entry_globals[index].clone().unwrap_or_default();
 
             for inst in &block.insts {
@@ -380,7 +404,30 @@ pub fn infer_tags_full(
                     _ => {}
                 }
                 match inst {
-                    Inst::Const { dst, value } => changed |= widen(&mut values, *dst, const_tag(value)),
+                    Inst::Const { dst, value } => {
+                        changed |= widen(&mut values, *dst, const_tag(value));
+                        // A constant tuple is built rather than carried, and
+                        // `[a, b, c]` in 3.12 becomes one extended into a list.
+                        // Record its element type so the list and its
+                        // subscripts get it too.
+                        if let Const::Tuple(items) = value {
+                            let mut common = None;
+                            for item in items {
+                                let item_tag = const_tag(item);
+                                match common {
+                                    None => common = Some(item_tag),
+                                    Some(seen) if seen == item_tag => {}
+                                    Some(_) => {
+                                        common = None;
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(element) = common {
+                                list_elems.insert(*dst, element);
+                            }
+                        }
+                    }
                     Inst::Bin { dst, op, lhs, rhs, .. } => {
                         let lhs = values.get(lhs).copied().unwrap_or(Tag::Bottom);
                         let rhs = values.get(rhs).copied().unwrap_or(Tag::Bottom);
@@ -412,6 +459,11 @@ pub fn infer_tags_full(
                         if tag != Tag::Bottom {
                             changed |= widen(&mut values, *dst, tag);
                         }
+                        // The element type the local's sequence holds, so a
+                        // subscript on the loaded value reads it back.
+                        if let Some(element) = local_elems.get(local).copied() {
+                            list_elems.insert(*dst, element);
+                        }
                     }
                     Inst::StoreLocal { local, val } => {
                         let tag = values.get(val).copied().unwrap_or(Tag::Bottom);
@@ -420,6 +472,15 @@ pub fn infer_tags_full(
                         // would keep a type the variable has moved on from.
                         // Merging across paths happens at the block edge below.
                         locals.insert(*local, tag);
+                        // The sequence's element type, when the value is one.
+                        match list_elems.get(val).copied() {
+                            Some(element) => {
+                                local_elems.insert(*local, element);
+                            }
+                            None => {
+                                local_elems.remove(local);
+                            }
+                        }
                     }
                     // Shared between units and written by any of them, so no
                     // single function's view is a fact -- but the whole-program
@@ -485,20 +546,51 @@ pub fn infer_tags_full(
                             Some(Tag::Generator) => {
                                 changed |= widen(&mut values, *dst, Tag::Generator)
                             }
+                            // A range iterator keeps the range's tag, so the
+                            // `ForIter` below can read it back and tag the element
+                            // `Int` -- a range yields the raw counter.
+                            Some(Tag::Range) => changed |= widen(&mut values, *dst, Tag::Range),
                             Some(_) => changed |= widen(&mut values, *dst, Tag::Top),
                         }
                     }
                     Inst::MakeRange { dst, .. } => changed |= widen(&mut values, *dst, Tag::Range),
-                    Inst::BuildSeq { dst, tuple, .. } => {
+                    Inst::BuildSeq { dst, tuple, items, .. } => {
                         let tag = if *tuple { Tag::Tuple } else { Tag::List };
-                        changed |= widen(&mut values, *dst, tag)
+                        changed |= widen(&mut values, *dst, tag);
+                        // The element type, when every item agrees. A list of
+                        // string constants is a list of strings, and the
+                        // `Subscript` below reads an element back as one.
+                        let mut common = None;
+                        for item in items {
+                            let item_tag = values.get(item).copied().unwrap_or(Tag::Bottom);
+                            if item_tag == Tag::Bottom {
+                                common = None;
+                                break;
+                            }
+                            match common {
+                                None => common = Some(item_tag),
+                                Some(seen) if seen == item_tag => {}
+                                Some(_) => {
+                                    common = None;
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(element) = common {
+                            list_elems.insert(*dst, element);
+                        }
                     }
                     Inst::BuildMap { dst, .. } | Inst::BuildConstKeyMap { dst, .. } => {
                         changed |= widen(&mut values, *dst, Tag::Dict)
                     }
-                    // An element holds whatever was put in it; nothing tracks
-                    // what a container's contents are.
-                    Inst::Subscript { dst, .. } => changed |= widen(&mut values, *dst, Tag::Top),
+                    // A subscript reads an element back out of a sequence whose
+                    // elements the `BuildSeq` arm above proved to be one type;
+                    // otherwise the element holds whatever was put in it, which
+                    // nothing tracks.
+                    Inst::Subscript { dst, container, .. } => {
+                        let tag = list_elems.get(container).copied().unwrap_or(Tag::Top);
+                        changed |= widen(&mut values, *dst, tag)
+                    }
                     // A slice of a list is a list and of a tuple a tuple --
                     // `BINARY_SLICE` selects the result tag from the source at
                     // runtime, which is what keeps `args[1:]` a tuple. Anything
@@ -513,8 +605,24 @@ pub fn infer_tags_full(
                         };
                         changed |= widen(&mut values, *dst, tag)
                     }
-                    Inst::SetSubscript { .. } => {}
-                    Inst::ListExtend { .. } | Inst::ListAppend { .. } => {}
+                    Inst::SetSubscript { container, .. } => {
+                        // A store into the sequence breaks "every element is
+                        // one type", so the element type goes away -- from the
+                        // value and from the local that holds it.
+                        list_elems.remove(container);
+                        if let Some(local) = local_of.get(container).copied() {
+                            local_elems.remove(&local);
+                        }
+                    }
+                    // The list being extended takes the source's element type:
+                    // `words` extended with a tuple of strings is a list of
+                    // strings.
+                    Inst::ListExtend { list, source } => {
+                        if let Some(element) = list_elems.get(source).copied() {
+                            list_elems.insert(*list, element);
+                        }
+                    }
+                    Inst::ListAppend { .. } => {}
                     Inst::SetAttr { .. } => {}
                     Inst::StoreGlobal { name, val } => {
                         // The flow view, for the loads that follow in this
@@ -636,9 +744,14 @@ pub fn infer_tags_full(
 
             // The element `ForIter` produces is bound in the body and is not
             // carried by any edge, so it is seeded here rather than by the loop
-            // below. Nothing tracks what a container holds, so it is `Top`.
-            if let Terminator::ForIter { element, .. } = &block.term {
-                changed |= widen(&mut values, *element, Tag::Top);
+            // below. A range iterator yields the raw counter, which is an int;
+            // nothing tracks what a container holds, so anything else is `Top`.
+            if let Terminator::ForIter { iter, element, .. } = &block.term {
+                let tag = match values.get(iter).copied() {
+                    Some(Tag::Range) => Tag::Int,
+                    _ => Tag::Top,
+                };
+                changed |= widen(&mut values, *element, tag);
             }
 
             // Hand the block's locals and its edge arguments to each successor,
@@ -670,6 +783,26 @@ pub fn infer_tags_full(
                     }
                     slot @ None => {
                         *slot = Some(locals.clone());
+                        changed = true;
+                    }
+                }
+                // The element type a local holds travels with the locals.
+                match &mut entry_local_elems[successor] {
+                    Some(existing) => {
+                        for (local, element) in &local_elems {
+                            let merged = existing
+                                .get(local)
+                                .copied()
+                                .unwrap_or(Tag::Bottom)
+                                .join(*element);
+                            if existing.get(local).copied() != Some(merged) {
+                                existing.insert(*local, merged);
+                                changed = true;
+                            }
+                        }
+                    }
+                    slot @ None => {
+                        *slot = Some(local_elems.clone());
                         changed = true;
                     }
                 }

@@ -2142,6 +2142,10 @@ fn emit_inst<'ctx>(
             }
             let result = pop_value(state, scratch)?;
             emit_propagation_check(state, scratch, &instruction)?;
+            // A builtin method that builds a fresh value (`s.upper()`, `xs.split()`)
+            // is this frame's allocation; the rest hand back a value, which
+            // `track` ignores because their `dst` is not a temporary.
+            region.track(state, *dst, result)?;
             values.insert(*dst, result);
         }
         ir::Inst::Construct { dst, class, args, kwnames } => {
@@ -2399,6 +2403,11 @@ fn emit_inst<'ctx>(
                     )
                 }
             };
+            // `str(n)` and the copy builtins allocate a fresh value; the rest
+            // return a number or an existing id, which `track` ignores because
+            // their `dst` is not among the temporaries the escape analysis
+            // named.
+            region.track(state, *dst, result)?;
             values.insert(*dst, result);
         }
         // `xs[a:b]`. Step is always 1 and never omitted: `BINARY_SLICE` is the

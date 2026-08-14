@@ -21,7 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::tags::{Tag, TagInfo};
-use super::types::{BlockId, Const, Func, Inst, LocalId, Terminator, ValueId};
+use super::types::{BlockId, Builtin, Const, Func, Inst, LocalId, Terminator, ValueId};
 
 /// Why a value outlives its region.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -249,6 +249,30 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         // Tag-dependent: an allocation only when the result lives on the heap,
         // which for `+` means string concatenation rather than arithmetic.
         Inst::Bin { dst, .. } => heap(*dst).then_some("string"),
+        // A builtin's result is an allocation only when it provably builds a
+        // fresh one. `str(n)` of a number always renders a fresh string; of a
+        // string it is the value itself, and of an unknown tag it might be
+        // either, so only the number case is one this frame owns. The copy
+        // builtins always build a fresh container. `min`/`max` hand back an
+        // element, and every other builtin returns a number or None, so those
+        // allocate nothing here.
+        Inst::CallBuiltin { builtin, args, .. } => match builtin {
+            Builtin::Str => tags.tag(args[0]).is_number().then_some("string"),
+            Builtin::List | Builtin::Reversed => Some("list"),
+            Builtin::Tuple => Some("tuple"),
+            _ => None,
+        },
+        // A method on a settled receiver is a *builtin* method, and those that
+        // build a fresh value return a concrete heap tag -- `s.upper()` a
+        // string, `xs.split()` a list. One that hands a value back (`d.get`,
+        // `xs.pop`) returns `Top`, and a user method's return was built in the
+        // callee, so neither is this frame's allocation.
+        Inst::CallMethod { dst, .. } => match tags.tag(*dst) {
+            Tag::Str => Some("string"),
+            Tag::List => Some("list"),
+            Tag::Tuple => Some("tuple"),
+            _ => None,
+        },
         // A call *result* is deliberately not an allocation site here. Whatever
         // it is, this frame did not build it: a user function's return value was
         // allocated in the callee's region and promoted, and a builtin's may not
@@ -529,7 +553,12 @@ fn escaping_values_seeded(
                     for arg in args {
                         stored_into.push((*arg, *obj));
                     }
-                    escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                    // A builtin method that builds a fresh value is this frame's
+                    // to track; one that hands a value back, or a user method,
+                    // returns something owned elsewhere.
+                    if allocates(inst, tags).is_none() {
+                        escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                    }
                 }
                 Inst::CallStar { dst, callee, sequence } => {
                     let name = match callee {
@@ -544,8 +573,16 @@ fn escaping_values_seeded(
                 // retains, which is why the `retains` column MEMORY.md wants on
                 // `Sig` is not needed until the analysis crosses into the
                 // runtime's own data structures. The *result* is still treated
-                // as owned elsewhere, since `list(xs)` may hand back `xs`.
-                Inst::CallBuiltin { dst, .. } | Inst::CallStdlib { dst, .. } => {
+                // as owned elsewhere, since `min(xs)` may hand back an element
+                // of `xs` -- except the builtins that provably build a fresh
+                // value here (`str(n)` of a number, `list`/`tuple`/`reversed`),
+                // which `allocates` names and which this frame therefore owns.
+                Inst::CallBuiltin { dst, .. } => {
+                    if allocates(inst, tags).is_none() {
+                        escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                    }
+                }
+                Inst::CallStdlib { dst, .. } => {
                     escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                 }
                 _ => {}
