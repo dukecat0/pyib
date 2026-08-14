@@ -400,7 +400,6 @@ impl<'a> Lowering<'a> {
         // that program want.
         let pending = match self.callees.last().map(|pending| &pending.callee) {
             Some(Callee::Class(name)) => Some(format!("class '{name}'")),
-            Some(Callee::Static(name)) => Some(format!("function '{name}'")),
             Some(Callee::Builtin(builtin)) => Some(format!("builtin '{}'", builtin.name())),
             Some(Callee::Range) => Some("'range'".to_owned()),
             _ => None,
@@ -1785,6 +1784,31 @@ fn lower_inst(
             let callee = if let Some(module_ref) = module_ref {
                 Some(module_ref)
             } else if lowering.functions.contains(&name) {
+                // A function in call position stays a direct call by name. Anywhere
+                // else it is a value -- `f = work`, `return work`, `build(work, x)`
+                // -- carried under `TAG_FUNCTION` and dispatched by `CallValue`. The
+                // same `in_call` split the class arm makes below. A generator has no
+                // value form: calling one builds a frame rather than running a body,
+                // so it keeps refusing.
+                let in_call = lowering.last_callee() == Some(&Callee::Unresolved)
+                    || (instruction.opname == "LOAD_GLOBAL"
+                        && instruction.arg.is_some_and(|arg| arg & 1 == 1));
+                let qualified = lowering.symbols.resolve(&lowering.unit.module, &name);
+                if !in_call {
+                    if lowering.symbols.is_generator(&qualified) {
+                        return Err(lowering.refuse(
+                            Some(instruction),
+                            format!("generator function '{name}' is used as a value, which is not supported"),
+                        ));
+                    }
+                    let dst = lowering.func.new_value();
+                    lowering.func.block_mut(block).insts.push(Inst::FunctionRef {
+                        dst,
+                        func: qualified,
+                    });
+                    lowering.push(dst);
+                    return Ok(());
+                }
                 Some(Callee::Static(name.clone()))
             } else if lowering.classes.contains(&name) {
                 // A class in *call* position -- a `PUSH_NULL` marker is pending
@@ -2763,12 +2787,30 @@ fn lower_inst(
                     lowering.pop(instruction)?;
                 }
             }
+            // The code object's name is the bare function name; resolve it
+            // against this module so the `MakeFunction` carries the qualname the
+            // compile-time function index is keyed on.
+            let name = lowering
+                .func
+                .blocks
+                .iter()
+                .flat_map(|block| &block.insts)
+                .find_map(|inst| match inst {
+                    Inst::Const { dst, value: Const::CodeObject(name) } if *dst == code => {
+                        Some(name.clone())
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| {
+                    lowering.refuse(Some(instruction), "MAKE_FUNCTION without a code object")
+                })?;
+            let qualified = lowering.symbols.resolve(&lowering.unit.module, &name);
             let dst = lowering.func.new_value();
             lowering
                 .func
                 .block_mut(block)
                 .insts
-                .push(Inst::MakeFunction { dst, code });
+                .push(Inst::MakeFunction { dst, func: qualified });
             lowering.push(dst);
         }
         // Names the trailing arguments of the next `CALL`, with no stack

@@ -501,6 +501,140 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
     )
 }
 
+/// Call a function held as a value: a runtime switch over the program's plain
+/// functions, each case a *direct* call, with a trap on the default.
+///
+/// The mirror of `emit_instantiate_dynamic`, and a switch for the same reason:
+/// functions of different arities have different LLVM signatures, so there is no
+/// one pointer type to call through, and a switch keeps every call direct -- a
+/// pointer call would defeat the inliner at every indirect site. The cases are
+/// in index order, so the emitted module is deterministic.
+///
+/// A wrong arity is caught per case, since only the case knows its function's
+/// parameter list; it traps naming the function and the count.
+pub(crate) fn emit_dynamic_function_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    callee: StackValueInfo<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "missing function for a function call"))?;
+
+    let mut candidates: Vec<(u64, String)> = state
+        .function_indices
+        .iter()
+        .map(|(name, &index)| (index, name.clone()))
+        .collect();
+    candidates.sort_by_key(|(index, _)| *index);
+
+    let after_bb = state.context.append_basic_block(function, "func_call_after");
+    let value_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "func_call_value")
+        .map_err(builder_error)?;
+    let tag_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "func_call_tag")
+        .map_err(builder_error)?;
+
+    let trap_bb = state.context.append_basic_block(function, "func_call_not_callable");
+    let is_function = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            callee.runtime.tag(),
+            tag_const(state, TAG_FUNCTION),
+            "func_call_is_function",
+        )
+        .map_err(builder_error)?;
+    let switch_bb = state.context.append_basic_block(function, "func_call_switch");
+    state
+        .builder
+        .build_conditional_branch(is_function, switch_bb, trap_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(switch_bb);
+    let func_id = float_to_i32(state, callee.runtime.payload(), "func_call_id")?;
+    let mut cases = Vec::new();
+    for (index, name) in &candidates {
+        let case_bb = state.context.append_basic_block(function, "func_call_case");
+        cases.push((state.i32_type.const_int(*index, false), case_bb, name.clone()));
+    }
+    state
+        .builder
+        .build_switch(
+            func_id,
+            trap_bb,
+            &cases
+                .iter()
+                .map(|(value, block, _)| (*value, *block))
+                .collect::<Vec<_>>(),
+        )
+        .map_err(builder_error)?;
+
+    for (_, case_bb, name) in &cases {
+        state.builder.position_at_end(*case_bb);
+        // Each case knows its own function's arity, so the wrong-arity trap is
+        // per case. Checked at compile time because `args.len()` is constant --
+        // the check still becomes a runtime trap, in the case body that is only
+        // reached when the runtime index names this function.
+        let params = state.function_params.get(name).map(|p| p.len()).unwrap_or(0);
+        let defaults = state.function_defaults.get(name).map(|d| d.len()).unwrap_or(0);
+        let minimum = params.saturating_sub(defaults);
+        let maximum = if state.function_varargs.contains_key(name) {
+            None
+        } else {
+            Some(params)
+        };
+        let arity_ok = args.len() >= minimum && maximum.is_none_or(|max| args.len() <= max);
+        if !arity_ok {
+            emit_trap(
+                state,
+                &format!(
+                    "pyib: function '{name}' cannot take {} argument(s)",
+                    args.len()
+                ),
+            )?;
+            continue;
+        }
+        let result = emit_direct_call(state, unit, instruction, name, args, None)?;
+        state
+            .builder
+            .build_store(value_ptr, result.payload())
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(tag_ptr, result.tag())
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(trap_bb);
+    emit_trap(state, "pyib: value is not a callable function")?;
+
+    state.builder.position_at_end(after_bb);
+    Ok(RuntimeValue::new(
+        state
+            .builder
+            .build_load(state.f64_type, value_ptr, "func_call_result")
+            .map_err(builder_error)?
+            .into_float_value(),
+        state
+            .builder
+            .build_load(state.i32_type, tag_ptr, "func_call_result_tag")
+            .map_err(builder_error)?
+            .into_int_value(),
+    ))
+}
+
 /// Call a known function unit by qualname, binding arguments the same way a
 /// normal call does. Returns the `{payload, tag}` pair.
 pub(crate) fn emit_direct_call<'ctx>(

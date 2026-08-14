@@ -23,6 +23,11 @@ use std::collections::HashMap;
 /// Imported names alias across modules and so miss here, which only costs a
 /// specialisation -- the read falls back to `Top`, never to a wrong tag.
 pub type GlobalTags = HashMap<(String, String), Tag>;
+/// The element type of a global sequence, keyed `(module, name)`. Parallel to
+/// `GlobalTags`, but for the one fact a `Subscript` reads rather than the value
+/// itself: a global list of functions stays a list of functions however many
+/// calls intervene.
+pub type GlobalElems = HashMap<(String, String), Tag>;
 
 /// A parameter's inferred tag, keyed by `(function qualname, parameter index)`.
 ///
@@ -127,6 +132,13 @@ pub enum Tag {
     /// it for: a `CallValue` whose callee the lattice settled as `Class`
     /// constructs an instance of whichever class the payload names.
     Class,
+    /// A function carried as a value rather than resolved at its load site: what
+    /// `f = work` or `return work` put on the stack.
+    ///
+    /// The payload is a compile-time index over the program's plain functions,
+    /// so the only meaningful use is calling it -- a `CallValue` whose callee the
+    /// lattice settled as `Function` runs whichever function the payload names.
+    Function,
     Top,
 }
 
@@ -165,6 +177,10 @@ impl Tag {
 #[derive(Clone, Debug, Default)]
 pub struct TagInfo {
     values: HashMap<ValueId, Tag>,
+    /// The element type of a sequence value, when every element agrees. Not part
+    /// of `tag()` because a list's tag is `List`; this is what a `Subscript` on
+    /// it reads back.
+    elems: HashMap<ValueId, Tag>,
 }
 
 impl TagInfo {
@@ -176,6 +192,12 @@ impl TagInfo {
     /// specialisation" instead of being mistaken for a fact.
     pub fn tag(&self, value: ValueId) -> Tag {
         self.values.get(&value).copied().unwrap_or(Tag::Bottom)
+    }
+
+    /// The element type of `value` when the pass proved it is a sequence whose
+    /// elements all agree. `None` otherwise.
+    pub fn element_of(&self, value: ValueId) -> Option<Tag> {
+        self.elems.get(&value).copied()
     }
 }
 
@@ -344,7 +366,7 @@ fn widen(values: &mut HashMap<ValueId, Tag>, id: ValueId, tag: Tag) -> bool {
 /// exactly where a hand-built `Func` has no module or callers to seed from.
 #[allow(dead_code)]
 pub fn infer_tags(func: &Func) -> TagInfo {
-    infer_tags_with_globals(func, "", &GlobalTags::new())
+    infer_tags_with_globals(func, "", &GlobalTags::new(), &GlobalElems::new())
 }
 
 /// Infer a tag for every value in `func`, seeding globals but not parameters.
@@ -352,8 +374,13 @@ pub fn infer_tags(func: &Func) -> TagInfo {
 /// `allow(dead_code)`: same as `infer_tags` -- kept for the tests that have a
 /// global env but no call graph. The binary reaches `infer_tags_full`.
 #[allow(dead_code)]
-pub fn infer_tags_with_globals(func: &Func, module: &str, globals: &GlobalTags) -> TagInfo {
-    infer_tags_full(func, module, globals, &ParamTags::new(), &ReturnTags::new())
+pub fn infer_tags_with_globals(
+    func: &Func,
+    module: &str,
+    globals: &GlobalTags,
+    global_elems: &GlobalElems,
+) -> TagInfo {
+    infer_tags_full(func, module, globals, global_elems, &ParamTags::new(), &ReturnTags::new())
 }
 
 /// Infer a tag for every value in `func`, seeding each `LoadGlobal` from
@@ -368,6 +395,7 @@ pub fn infer_tags_full(
     func: &Func,
     module: &str,
     globals: &GlobalTags,
+    global_elems: &GlobalElems,
     params: &ParamTags,
     returns: &ReturnTags,
 ) -> TagInfo {
@@ -394,8 +422,13 @@ pub fn infer_tags_full(
     // flow-sensitive tracking does. A user-function call clears the view,
     // since the callee can `global e` any name.
     let mut entry_globals: Vec<Option<HashMap<String, Tag>>> = vec![None; func.blocks.len()];
+    // The element type of a global sequence, propagated the same way. A list
+    // built and subscripted in one module body -- `fns = [inc, dbl]` then
+    // `fns[0]` -- reads its element back through this, exactly as a local's
+    // element type travels through `entry_local_elems`.
+    let mut entry_global_elems: Vec<Option<HashMap<String, Tag>>> = vec![None; func.blocks.len()];
     if func.blocks.is_empty() {
-        return TagInfo { values };
+        return TagInfo { values, elems: list_elems };
     }
 
     // A parameter arrives holding whatever the callers pass -- `Top` unless the
@@ -430,6 +463,8 @@ pub fn infer_tags_full(
             let mut local_elems: HashMap<LocalId, Tag> =
                 entry_local_elems[index].clone().unwrap_or_default();
             let mut globals_flow: HashMap<String, Tag> = entry_globals[index].clone().unwrap_or_default();
+            let mut global_elems_flow: HashMap<String, Tag> =
+                entry_global_elems[index].clone().unwrap_or_default();
 
             for inst in &block.insts {
                 // A user-function call can write any global (`global x` in the
@@ -443,7 +478,10 @@ pub fn infer_tags_full(
                     | Inst::CallValue { .. }
                     | Inst::CallMethod { .. }
                     | Inst::MakeGenerator { .. }
-                    | Inst::CallStar { .. } => globals_flow.clear(),
+                    | Inst::CallStar { .. } => {
+                        globals_flow.clear();
+                        global_elems_flow.clear();
+                    }
                     _ => {}
                 }
                 match inst {
@@ -547,7 +585,21 @@ pub fn infer_tags_full(
                                     .copied()
                             })
                             .unwrap_or(Tag::Top);
-                        changed |= widen(&mut values, *dst, tag)
+                        changed |= widen(&mut values, *dst, tag);
+                        // A global sequence's element type: the flow view first,
+                        // then the whole-program join -- the same two sources the
+                        // tag above reads.
+                        let element = global_elems_flow
+                            .get(name)
+                            .copied()
+                            .or_else(|| {
+                                global_elems
+                                    .get(&(module.to_owned(), name.clone()))
+                                    .copied()
+                            });
+                        if let Some(element) = element {
+                            list_elems.insert(*dst, element);
+                        }
                     }
                     // An attribute holds whatever was last written to it, from
                     // anywhere; nothing here can narrow that -- except on an
@@ -677,8 +729,20 @@ pub fn infer_tags_full(
                         // revisited next round.
                         let tag = values.get(val).copied().unwrap_or(Tag::Bottom);
                         globals_flow.insert(name.clone(), tag);
+                        // The sequence's element type, when the stored value is
+                        // one, for the loads that follow.
+                        match list_elems.get(val).copied() {
+                            Some(element) => {
+                                global_elems_flow.insert(name.clone(), element);
+                            }
+                            None => {
+                                global_elems_flow.remove(name);
+                            }
+                        }
                     }
-                    Inst::MakeFunction { dst, .. } => changed |= widen(&mut values, *dst, Tag::Number),
+                    Inst::MakeFunction { dst, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::Function)
+                    }
                     // Interprocedural, and not modelled: the emitter has
                     // `function_return_tags` for this and the IR has no
                     // equivalent yet.
@@ -737,6 +801,10 @@ pub fn infer_tags_full(
                     // payload's identity is known at compile time.
                     Inst::ClassRef { dst, .. } => {
                         changed |= widen(&mut values, *dst, Tag::Class)
+                    }
+                    // A function held as a value, the same way.
+                    Inst::FunctionRef { dst, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::Function)
                     }
                     // A call through a value. What it returns depends on what
                     // the callee is: a class constructs an instance, an
@@ -888,6 +956,26 @@ pub fn infer_tags_full(
                         changed = true;
                     }
                 }
+                // The same for a global sequence's element type.
+                match &mut entry_global_elems[successor] {
+                    Some(existing) => {
+                        for (name, element) in &global_elems_flow {
+                            let merged = existing
+                                .get(name)
+                                .copied()
+                                .unwrap_or(Tag::Bottom)
+                                .join(*element);
+                            if existing.get(name).copied() != Some(merged) {
+                                existing.insert(name.clone(), merged);
+                                changed = true;
+                            }
+                        }
+                    }
+                    slot @ None => {
+                        *slot = Some(global_elems_flow.clone());
+                        changed = true;
+                    }
+                }
             }
 
             // A value returned is not passed anywhere, so `Return` needs nothing
@@ -899,7 +987,7 @@ pub fn infer_tags_full(
         }
     }
 
-    TagInfo { values }
+    TagInfo { values, elems: list_elems }
 }
 
 /// Infer one tag per module global, joined over every store in every unit.
@@ -910,11 +998,16 @@ pub fn infer_tags_full(
 /// this is a fixpoint too -- each round re-infers every function against the
 /// globals learned so far, then widens each global by the stores that produced.
 ///
+/// Also infers the element type of a global sequence, the same way: a global
+/// list of functions stays a list of functions however many calls intervene,
+/// where the per-function flow view is cleared by any user call.
+///
 /// Only ever widens, so it terminates for the same reason the inner pass does:
 /// the lattice has finite height. `units` pairs each function with its module,
 /// because a global's key is `(module, name)`.
-pub fn infer_global_tags(units: &[(String, Func)]) -> GlobalTags {
+pub fn infer_global_tags(units: &[(String, Func)]) -> (GlobalTags, GlobalElems) {
     let mut globals = GlobalTags::new();
+    let mut elems = GlobalElems::new();
     // Seed every name any unit stores with `Bottom`, for the reason
     // `infer_param_tags` seeds parameters that way: a missing entry reads `Top`,
     // and a global whose value depends on *another* global would be joined at
@@ -926,6 +1019,7 @@ pub fn infer_global_tags(units: &[(String, Func)]) -> GlobalTags {
             for inst in &block.insts {
                 if let Inst::StoreGlobal { name, .. } = inst {
                     globals.insert((module.clone(), name.clone()), Tag::Bottom);
+                    elems.insert((module.clone(), name.clone()), Tag::Bottom);
                 }
             }
         }
@@ -933,7 +1027,7 @@ pub fn infer_global_tags(units: &[(String, Func)]) -> GlobalTags {
     for _ in 0..MAX_PASSES {
         let mut changed = false;
         for (module, func) in units {
-            let tags = infer_tags_with_globals(func, module, &globals);
+            let tags = infer_tags_with_globals(func, module, &globals, &elems);
             for block in &func.blocks {
                 for inst in &block.insts {
                     if let Inst::StoreGlobal { name, val } = inst {
@@ -951,6 +1045,19 @@ pub fn infer_global_tags(units: &[(String, Func)]) -> GlobalTags {
                                 changed = true;
                             }
                         }
+                        // The element type, joined the same way. `Bottom` claims
+                        // nothing, exactly like the value tag.
+                        if let Some(element) = tags.element_of(*val) {
+                            if element != Tag::Bottom {
+                                let key = (module.clone(), name.clone());
+                                let existing = elems.get(&key).copied().unwrap_or(Tag::Bottom);
+                                let joined = existing.join(element);
+                                if joined != existing {
+                                    elems.insert(key, joined);
+                                    changed = true;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -959,5 +1066,5 @@ pub fn infer_global_tags(units: &[(String, Func)]) -> GlobalTags {
             break;
         }
     }
-    globals
+    (globals, elems)
 }

@@ -96,7 +96,7 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
             format!("{dst} = range({start}, {end}, {step})")
         }
         Inst::SetAttr { obj, name, val } => format!("{obj}.{name} = {val}"),
-        Inst::MakeFunction { dst, code } => format!("{dst} = makefunction {code}"),
+        Inst::MakeFunction { dst, func } => format!("{dst} = makefunction {func}"),
         Inst::StoreGlobal { name, val } => format!("store global {name} = {val}"),
         Inst::CallMethod { dst, obj, name, args, kwnames, generator } => {
             let built = if *generator { "generator " } else { "" };
@@ -109,6 +109,7 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
             format!("{dst} = new {class}({})", render_call_args(args, kwnames))
         }
         Inst::ClassRef { dst, name } => format!("{dst} = class {name}"),
+        Inst::FunctionRef { dst, func } => format!("{dst} = function {func}"),
         Inst::CallValue { dst, callee, args, kwnames } => {
             format!("{dst} = call {callee}({})", render_call_args(args, kwnames))
         }

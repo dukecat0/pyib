@@ -299,7 +299,7 @@ fn a_load_with_the_null_bit_does_not_stack_two_callees() {
     let unit = function(
         "f",
         vec![
-            instruction("LOAD_GLOBAL").val(json!("g")),
+            instruction("LOAD_GLOBAL").count(1).val(json!("g")),
             instruction("CALL").count(0),
             instruction("RETURN_VALUE"),
         ],
@@ -1234,7 +1234,7 @@ fn a_global_and_a_call_are_not_claimed_to_be_anything() {
     let unit = function(
         "f",
         vec![
-            instruction("LOAD_GLOBAL").val(json!("g")),
+            instruction("LOAD_GLOBAL").count(1).val(json!("g")),
             instruction("CALL").count(0),
             instruction("RETURN_VALUE"),
         ],
@@ -1282,13 +1282,13 @@ fn a_global_settles_to_what_the_program_stores_to_it() {
     // _anything` -- but the whole-program pass joins the store into it.
     let writer = stores_global("m", "greeting", Const::Str("hi".to_owned()));
     let (reader, loaded) = loads_global("f", "greeting");
-    let globals = infer_global_tags(&[
+    let (globals, _) = infer_global_tags(&[
         ("__main__".to_owned(), writer),
         ("__main__".to_owned(), reader.clone()),
     ]);
     assert_eq!(globals.get(&("__main__".to_owned(), "greeting".to_owned())), Some(&Tag::Str));
 
-    let tags = infer_tags_with_globals(&reader, "__main__", &globals);
+    let tags = infer_tags_with_globals(&reader, "__main__", &globals, &Default::default());
     assert_eq!(tags.tag(loaded), Tag::Str);
 }
 
@@ -1300,13 +1300,13 @@ fn a_global_written_two_types_widens_to_top() {
     let as_str = stores_global("m", "x", Const::Str("s".to_owned()));
     let as_int = stores_global("g", "x", Const::Int(1));
     let (reader, loaded) = loads_global("f", "x");
-    let globals = infer_global_tags(&[
+    let (globals, _) = infer_global_tags(&[
         ("__main__".to_owned(), as_str),
         ("__main__".to_owned(), as_int),
     ]);
     assert_eq!(globals.get(&("__main__".to_owned(), "x".to_owned())), Some(&Tag::Top));
 
-    let tags = infer_tags_with_globals(&reader, "__main__", &globals);
+    let tags = infer_tags_with_globals(&reader, "__main__", &globals, &Default::default());
     assert_eq!(tags.tag(loaded), Tag::Top);
 }
 
@@ -1316,14 +1316,14 @@ fn a_globals_type_does_not_leak_across_modules() {
     // nothing about `x` in another -- reading the second still yields `Top`.
     let writer = stores_global("a", "x", Const::Str("s".to_owned()));
     let (reader, loaded) = loads_global("b", "x");
-    let globals = infer_global_tags(&[
+    let (globals, _) = infer_global_tags(&[
         ("mod_a".to_owned(), writer),
         ("mod_b".to_owned(), reader.clone()),
     ]);
     assert_eq!(globals.get(&("mod_a".to_owned(), "x".to_owned())), Some(&Tag::Str));
     assert_eq!(globals.get(&("mod_b".to_owned(), "x".to_owned())), None);
 
-    let tags = infer_tags_with_globals(&reader, "mod_b", &globals);
+    let tags = infer_tags_with_globals(&reader, "mod_b", &globals, &Default::default());
     assert_eq!(tags.tag(loaded), Tag::Top);
 }
 
@@ -1351,6 +1351,7 @@ fn a_parameter_takes_the_tag_its_callers_agree_on() {
         &func,
         "__main__",
         &Default::default(),
+        &Default::default(),
         &ParamTags::new(),
         &ReturnTags::new(),
     );
@@ -1361,6 +1362,7 @@ fn a_parameter_takes_the_tag_its_callers_agree_on() {
     let seeded = infer_tags_full(
         &func,
         "__main__",
+        &Default::default(),
         &Default::default(),
         &params,
         &ReturnTags::new(),
@@ -1447,6 +1449,7 @@ fn a_call_takes_the_tag_its_callee_returns() {
         &caller,
         "__main__",
         &Default::default(),
+        &Default::default(),
         &ParamTags::new(),
         &ReturnTags::new(),
     );
@@ -1459,6 +1462,7 @@ fn a_call_takes_the_tag_its_callee_returns() {
     let seeded = infer_tags_full(
         &caller,
         "__main__",
+        &Default::default(),
         &Default::default(),
         &ParamTags::new(),
         &returns,
@@ -2527,7 +2531,7 @@ fn a_base_class_is_an_argument_rather_than_a_callee() {
         vec![
             instruction("PUSH_NULL"),
             instruction("LOAD_BUILD_CLASS"),
-            instruction("LOAD_CONST").val(json!("<code B>")),
+            instruction("LOAD_CONST").val(json!("<code object B at 0x0, file \"m.py\", line 1>")),
             instruction("MAKE_FUNCTION").count(0),
             instruction("LOAD_CONST").val(json!("B")),
             instruction("LOAD_NAME").val(json!("A")),
@@ -2585,7 +2589,7 @@ fn a_global_fixpoint_does_not_poison_a_name_that_depends_on_another() {
     .as_module_body();
 
     let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
-    let globals = infer_global_tags(&[("__main__".to_owned(), func)]);
+    let (globals, _) = infer_global_tags(&[("__main__".to_owned(), func)]);
     assert_eq!(globals[&("__main__".to_owned(), "a".to_owned())], Tag::List);
     assert_eq!(
         globals[&("__main__".to_owned(), "b".to_owned())],

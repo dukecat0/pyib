@@ -515,7 +515,7 @@ CPython, and confirm the two agree — which they do not today.
 
 ## P3 — the largest missing capability
 
-### Task 9: Calling a function held as a value
+### Task 9: Calling a function held as a value — Done
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/ir/lower.rs`, `src/ir/tags.rs`, `src/ir/builtins.rs`,

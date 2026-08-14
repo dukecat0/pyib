@@ -218,12 +218,26 @@ pub enum Inst {
         name: String,
         val: ValueId,
     },
-    /// Bind a nested `def`. Consumes its code object and yields the placeholder
-    /// that stands in for the function value -- pyib has no first-class
-    /// functions, so nothing ever reads it.
+    /// Bind a `def`. Consumes its code object and yields the `TAG_FUNCTION`
+    /// value for the function it names -- the value `f = work` later reads, and
+    /// what a `CallValue` dispatches on.
     MakeFunction {
         dst: ValueId,
-        code: ValueId,
+        /// The function's qualified name (`module:f`), resolved at lowering so
+        /// codegen can look its compile-time index up directly.
+        func: String,
+    },
+    /// A function used as a value rather than called at its load site: what
+    /// `f = work`, `return work`, or `build(work, x)` put on the stack.
+    ///
+    /// The payload is the function's compile-time index, so the only meaningful
+    /// use is calling it -- a `CallValue` whose callee the lattice settled as
+    /// `Function` runs whichever function the payload names.
+    FunctionRef {
+        dst: ValueId,
+        /// The function's qualified name, resolved against the unit's module by
+        /// the lowerer, so codegen can look the index up directly.
+        func: String,
     },
     /// `obj.name`, for a plain attribute read.
     ///
@@ -702,6 +716,7 @@ impl Inst {
             | Inst::BuildConstKeyMap { dst, .. }
             | Inst::Construct { dst, .. }
             | Inst::ClassRef { dst, .. }
+            | Inst::FunctionRef { dst, .. }
             | Inst::CallMethod { dst, .. }
             | Inst::CallStatic { dst, .. }
             | Inst::CallValue { dst, .. }
@@ -807,6 +822,7 @@ impl Inst {
             | Inst::Catch { .. }
             | Inst::ExcClass { .. }
             | Inst::ClassRef { .. }
+            | Inst::FunctionRef { .. }
             | Inst::Reraise
             | Inst::ExcHandled => Vec::new(),
             Inst::Raise { exc } => vec![exc],
@@ -824,7 +840,7 @@ impl Inst {
             | Inst::StoreGlobal { val, .. }
             | Inst::FormatValue { val, .. } => vec![val],
             Inst::BuildString { parts, .. } => parts.iter_mut().collect(),
-            Inst::MakeFunction { code, .. } => vec![code],
+            Inst::MakeFunction { .. } => Vec::new(),
             Inst::GetAttr { obj, .. } => vec![obj],
             Inst::CallStar { sequence, .. } => vec![sequence],
             Inst::ContextExit { manager, .. } => vec![manager],

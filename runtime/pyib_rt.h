@@ -336,6 +336,10 @@ double pyib_str_of(double value, int32_t tag);
  * writer table, which holds the file it writes to and, for a DictWriter, the
  * field order -- two things, where a payload is one number. */
 #define PYIB_TAG_CSVWRITER 20
+/* A function held as a value. The payload is a *compile-time* index over the
+ * program's plain functions, which a `CallValue` dispatch switches on -- the
+ * same shape `PYIB_TAG_CLASS` uses for a class held as a value. */
+#define PYIB_TAG_FUNCTION 21
 
 /* ----------------------------------------------------------- id tables */
 

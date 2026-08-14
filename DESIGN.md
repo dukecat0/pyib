@@ -2421,11 +2421,16 @@ print:
 
 | refusal | units |
 |---|---|
-| the callee is a value, which needs an indirect call | 5 |
 | a handler's depth counts stack slots the IR does not have (a comprehension inside a call) | 4 |
 | `.args`/`__cause__` read on a receiver that may be an Exception | 2 |
 | a block entered with 1 value on one path and 0 on another | 1 |
 | the lowerer's operand stack underflowed | 1 |
+
+*"The callee is a value, which needs an indirect call" was the top of that list
+at 5 units. It is gone: a function held as a value is `TAG_FUNCTION`, and a
+`CallValue` on it switches over the program's functions. What still refuses is
+the same phrase for a **builtin** or **`range`** used as a value, and a generator
+function used as one — those are separate features and keep their own message.*
 
 The last two are shaped like lowerer bugs rather than missing features, and are
 the ones to look at first.

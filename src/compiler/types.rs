@@ -93,6 +93,11 @@ pub(crate) const TAG_WFILE: u64 = 19;
 /// is *two* things and a payload is one number. The tag is what routes
 /// `.writerow()` to the csv emitters rather than to a user method.
 pub(crate) const TAG_CSVWRITER: u64 = 20;
+/// A function held as a value. The payload is a *compile-time* index over the
+/// program's plain functions, which a `CallValue` dispatch switches on -- the
+/// same shape `TAG_CLASS` uses for a class held as a value. Not a heap value:
+/// the payload is a number, not a table row, so nothing ever releases it.
+pub(crate) const TAG_FUNCTION: u64 = 21;
 
 /// The NaN-box layout (DESIGN.md, *Values*).
 ///
@@ -343,6 +348,11 @@ pub(crate) struct CompilerState<'ctx> {
     /// Qualified symbol per `IMPORT_FROM`. See `collect_import_from_symbols`.
     pub(crate) import_from_symbols: HashMap<(String, usize), String>,
     pub(crate) functions: HashMap<String, FunctionValue<'ctx>>,
+    /// Dense compile-time index per plain function, the payload of a
+    /// `TAG_FUNCTION` value. Built in sorted order so the `CallValue` switch and
+    /// the `MakeFunction`/`FunctionRef` sites agree. Excludes the module bodies
+    /// and generators, which cannot be held as a value.
+    pub(crate) function_indices: HashMap<String, u64>,
     /// Positional parameter names per function, in declaration order. Needed to
     /// bind keyword arguments, which arrive by name rather than by position.
     pub(crate) function_params: HashMap<String, Vec<String>>,
@@ -945,6 +955,7 @@ mod tests {
             ("FILE", super::TAG_FILE),
             ("WFILE", super::TAG_WFILE),
             ("CSVWRITER", super::TAG_CSVWRITER),
+            ("FUNCTION", super::TAG_FUNCTION),
             ("GENERATOR", super::TAG_GENERATOR),
             ("ARGPARSER", super::TAG_ARGPARSER),
             ("UNSET", super::TAG_UNSET),

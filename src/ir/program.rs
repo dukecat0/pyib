@@ -36,7 +36,7 @@ use super::lower::{self, LowerError};
 use super::names::extract_name;
 use super::origin::{self, Origins};
 use super::symbols::Symbols;
-use super::tags::{self, GlobalTags, ParamTags, Tag, TagInfo, ReturnTags};
+use super::tags::{self, GlobalElems, GlobalTags, ParamTags, Tag, TagInfo, ReturnTags};
 use super::types::{Func, Inst, Terminator};
 use super::verify::{verify_func, VerifyError};
 use crate::compiler::CodeUnit;
@@ -242,6 +242,7 @@ pub struct Program {
     entries: Vec<Entry>,
     index: HashMap<String, usize>,
     globals: GlobalTags,
+    global_elems: GlobalElems,
     params: ParamTags,
     returns: ReturnTags,
     origins: HashMap<String, Origins>,
@@ -303,6 +304,7 @@ impl Program {
             entries,
             index,
             globals: GlobalTags::new(),
+            global_elems: GlobalElems::new(),
             params: ParamTags::new(),
             returns: ReturnTags::new(),
             origins: HashMap::new(),
@@ -320,7 +322,9 @@ impl Program {
         // argument is often a global load and the reverse -- a global assigned
         // from a parameter -- is rare enough to leave conservative.
         let lowered = program.lowered_pairs();
-        program.globals = tags::infer_global_tags(&lowered);
+        let (globals, global_elems) = tags::infer_global_tags(&lowered);
+        program.globals = globals;
+        program.global_elems = global_elems;
         let hidden = program.hidden_callees(units, symbols);
         // Returns and parameters are mutually dependent and have to be solved
         // together, not in sequence. `def child_of(p, name): return p / name`
@@ -339,6 +343,7 @@ impl Program {
             let returns = infer_return_tags(
                 &lowered,
                 &program.globals,
+                &program.global_elems,
                 &program.params,
                 &hidden,
                 &ReturnTags::new(),
@@ -346,6 +351,7 @@ impl Program {
             let params = infer_param_tags(
                 &lowered,
                 &program.globals,
+                &program.global_elems,
                 &returns,
                 &hidden,
                 symbols,
@@ -370,6 +376,7 @@ impl Program {
                 func,
                 &module,
                 &program.globals,
+                &program.global_elems,
                 &program.params,
                 &program.returns,
             );
@@ -638,6 +645,7 @@ fn sole_global_writers(units: &[CodeUnit]) -> HashSet<String> {
 fn infer_return_tags(
     lowered: &[(String, Func)],
     globals: &GlobalTags,
+    global_elems: &GlobalElems,
     params: &ParamTags,
     hidden_callees: &HashSet<String>,
     seed: &ReturnTags,
@@ -668,7 +676,7 @@ fn infer_return_tags(
             if func.is_generator {
                 continue;
             }
-            let tags = tags::infer_tags_full(func, module, globals, params, &returns);
+            let tags = tags::infer_tags_full(func, module, globals, global_elems, params, &returns);
             for block in &func.blocks {
                 let Terminator::Return(value) = &block.term else {
                     continue;
@@ -699,6 +707,7 @@ fn infer_return_tags(
 fn infer_param_tags(
     lowered: &[(String, Func)],
     globals: &GlobalTags,
+    global_elems: &GlobalElems,
     returns: &ReturnTags,
     hidden_callees: &HashSet<String>,
     symbols: &Symbols,
@@ -726,7 +735,7 @@ fn infer_param_tags(
     for _ in 0..MAX_PASSES {
         let mut changed = false;
         for (module, func) in lowered {
-            let tags = tags::infer_tags_full(func, module, globals, &params, returns);
+            let tags = tags::infer_tags_full(func, module, globals, global_elems, &params, returns);
             for block in &func.blocks {
                 for inst in &block.insts {
                     let Inst::CallStatic { func: callee, args, .. } = inst else {

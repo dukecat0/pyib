@@ -267,6 +267,9 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         // What a `CallValue`'s runtime dispatch reads to tell a class value
         // from anything else -- the same tag the emitter checks first.
         Tag::Class => Some(TAG_CLASS),
+        // What a `CallValue`'s runtime dispatch switches on to run a function
+        // held as a value, the same shape a class value uses.
+        Tag::Function => Some(TAG_FUNCTION),
         // What `emit_get_iter` reads to drive a generator rather than count.
         Tag::Generator => Some(TAG_GENERATOR),
         // What routes `p.name` to the path emitters rather than to an attribute
@@ -608,6 +611,9 @@ fn can_emit(
                     match tags.tag(*callee) {
                         ir::tags::Tag::Class => {}
                         ir::tags::Tag::ExcClass => {}
+                        // A function held as a value, dispatched by a switch
+                        // over the program's functions.
+                        ir::tags::Tag::Function => {}
                         // Unsettled: could be either. The runtime switch over
                         // `TAG_CLASS` needs this program to have classes at all.
                         ir::tags::Tag::Top if !state.classes.is_empty() => {}
@@ -1793,14 +1799,26 @@ fn emit_inst<'ctx>(
                 .into_int_value();
             values.insert(*dst, RuntimeValue::new(value, tag));
         }
-        // Consumes the code object and yields the placeholder the emitter's
-        // `MAKE_FUNCTION` pushes. Nothing reads it: pyib has no first-class
-        // functions, and a call resolves the callee by name.
-        ir::Inst::MakeFunction { dst, .. } => {
-            values.insert(
-                *dst,
-                RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_FLOAT)),
-            );
+        // The function value a `def` produces: its compile-time index under
+        // `TAG_FUNCTION`, so a later `CallValue` on it runs the right body.
+        // `func` is already the qualified name the index is keyed on. A
+        // generator or a class body has no index -- the former is called by
+        // name and never read as a value, the latter is consumed by the class
+        // creation -- so those keep the placeholder the emitter pushed.
+        ir::Inst::MakeFunction { dst, func: qualname } => {
+            match state.function_indices.get(qualname).copied() {
+                Some(index) => values.insert(
+                    *dst,
+                    RuntimeValue::new(
+                        state.f64_type.const_float(index as f64),
+                        tag_const(state, TAG_FUNCTION),
+                    ),
+                ),
+                None => values.insert(
+                    *dst,
+                    RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_FLOAT)),
+                ),
+            };
         }
         ir::Inst::GetAttr { dst, obj, name } => {
             let receiver = lookup(values, *obj, &func.name)?;
@@ -2374,6 +2392,21 @@ fn emit_inst<'ctx>(
                 ),
             );
         }
+        // A function travelling as a value -- `f = work`, `return work` -- is its
+        // compile-time index under `TAG_FUNCTION`, the same shape `ClassRef` uses.
+        ir::Inst::FunctionRef { dst, func: qualname } => {
+            let index = *state
+                .function_indices
+                .get(qualname)
+                .ok_or_else(|| format!("'{qualname}' has no function index"))?;
+            values.insert(
+                *dst,
+                RuntimeValue::new(
+                    state.f64_type.const_float(index as f64),
+                    tag_const(state, TAG_FUNCTION),
+                ),
+            );
+        }
         ir::Inst::CallStatic { dst, func: callee, args, kwnames } => {
             let qualname = resolve_ir_name(state, &scratch.module, callee);
             if !state.functions.contains_key(&qualname) {
@@ -2436,6 +2469,15 @@ fn emit_inst<'ctx>(
                     // After the propagation check, so an instance whose
                     // `__init__` raised is not tracked.
                     region.track_instance(state, scratch, *dst, result)?;
+                    values.insert(*dst, result);
+                }
+                // A function held as a value: run whichever function the payload
+                // names, by a runtime switch. The result is a call result like
+                // any other, so the propagation check follows.
+                ir::tags::Tag::Function => {
+                    let result =
+                        emit_dynamic_function_call(state, scratch, &instruction, callee_info, &bound)?;
+                    emit_propagation_check(state, scratch, &instruction)?;
                     values.insert(*dst, result);
                 }
                 other => return Err(format!("calling a value inferred as {other:?}")),

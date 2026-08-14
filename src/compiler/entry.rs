@@ -610,6 +610,25 @@ fn compile_units_inner(
         functions.insert(MAIN_MODULE_BODY.to_owned(), function);
     }
 
+    // The payload of a `TAG_FUNCTION` value: a dense index per plain function,
+    // in sorted order so the emitted switch is deterministic. A module body has
+    // no value form, and a generator builds a frame rather than running, so
+    // neither is here -- which is what keeps a function value from naming one.
+    let mut callable_function_names: Vec<String> = units
+        .iter()
+        .filter(|unit| !unit.is_module_body)
+        .filter(|unit| !generators.contains_key(&unit.name))
+        .filter(|unit| !classes.contains_key(&unit.name))
+        .map(|unit| unit.name.clone())
+        .collect();
+    callable_function_names.sort();
+    callable_function_names.dedup();
+    let function_indices: HashMap<String, u64> = callable_function_names
+        .into_iter()
+        .enumerate()
+        .map(|(index, name)| (name, index as u64))
+        .collect();
+
     // Module bodies in dependency order: imported modules first, main last.
     let module_bodies: Vec<String> = units
         .iter()
@@ -793,6 +812,7 @@ fn compile_units_inner(
         false_string_id,
         none_string_id,
         functions,
+        function_indices,
         function_params,
         function_varargs,
         function_defaults,
