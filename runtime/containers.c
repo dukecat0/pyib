@@ -1000,3 +1000,119 @@ void pyib_slots_free_all(void) {
     pyib_slots_table_capacity = 0;
     pyib_slots_free_head = -1;
 }
+
+/* ---------------------------------------------------------------- objects
+ *
+ * An instance's row: the class it belongs to, and the id of its attribute
+ * storage in the slots table above.
+ *
+ * These two columns were the *generated module's* until now -- globals the
+ * emitted code minted a row in inline and grew itself. That made this the last
+ * table whose ids only ever went up: there was no runtime function to put a row
+ * on a free list, and no generation column for a stale id to fail against. An
+ * instance the escape analysis proved dead therefore gave back its storage and
+ * kept its row, which is 12 bytes an instance on every program that builds one
+ * in a loop -- measured at 12.4 B/iteration with everything else reclaimed.
+ *
+ * Here it is a table like the other four, and its rows come back.
+ */
+int32_t *pyib_object_class = NULL;
+double *pyib_object_attrs = NULL;
+uint32_t *pyib_object_gens = NULL;
+int32_t pyib_next_object_id = 0;
+int32_t pyib_object_table_capacity = 0;
+
+/* Free rows, threaded through `pyib_object_class` and encoded the way the slots
+ * table encodes its count -- because class 0 is a real class, so "negative"
+ * rather than "zero" has to be what means free. `-2 - next` is negative for
+ * every link including the -1 terminator. */
+static int32_t pyib_objects_free_head = -1;
+
+#define object_free_link(next) (-2 - (next))
+#define object_free_next(encoded) (-2 - (encoded))
+
+#define PYIB_INITIAL_OBJECT_TABLE_CAPACITY 256
+
+/* Out of line for the reason `slots_fresh_row` is: a free-list path and a
+ * growth path together push the caller past the inliner's threshold, and
+ * `pyib_object_new` staying inlined into generated code is worth more than the
+ * call this costs. See MEMORY.md stage 4, where that trade was learned twice. */
+__attribute__((noinline)) static int32_t object_fresh_row(void) {
+    int32_t id = pyib_next_object_id;
+    if (id >= pyib_object_table_capacity) {
+        int32_t capacity =
+            grown_table_capacity(pyib_object_table_capacity, PYIB_INITIAL_OBJECT_TABLE_CAPACITY);
+        pyib_object_class = realloc(pyib_object_class, (size_t)capacity * sizeof(int32_t));
+        pyib_object_attrs = realloc(pyib_object_attrs, (size_t)capacity * sizeof(double));
+        pyib_object_gens = realloc(pyib_object_gens, (size_t)capacity * sizeof(uint32_t));
+        pyib_object_table_capacity = capacity;
+    }
+    pyib_object_gens[id] = 0;
+    pyib_next_object_id = id + 1;
+    pyib_gc_allocated++;
+    return id;
+}
+
+static int32_t object_take_row(void) {
+    int32_t id = pyib_objects_free_head;
+    if (id >= 0) {
+        pyib_objects_free_head = object_free_next(pyib_object_class[id]);
+        return id;
+    }
+    return object_fresh_row();
+}
+
+/* One instance: a row, and the attribute storage that goes with it.
+ *
+ * Both in one call because the emitter has no reason to hold them apart -- the
+ * slot count is a compile-time constant of the class -- so construction is one
+ * call passing two integers where it was a load, an add, a store, a growth
+ * check, two column stores and a second call.
+ *
+ * Storage first, so that the row is taken and filled in one uninterrupted
+ * stretch: `pyib_slots_new` reallocs a different table, and doing it after the
+ * row was taken would leave a row briefly holding a class it does not have. */
+double pyib_object_new(int32_t class_index, int32_t slot_count) {
+    double attrs = pyib_slots_new(slot_count);
+    int32_t id = object_take_row();
+    pyib_object_class[id] = class_index;
+    pyib_object_attrs[id] = attrs;
+    return pyib_id_pack(id, pyib_object_gens[id]);
+}
+
+/* Free an instance: its storage, and then its row.
+ *
+ * The whole instance, unlike the slots-only release this replaces -- which is
+ * the point of the table having moved here. */
+void pyib_object_release(double packed) {
+    int32_t id = (int32_t)pyib_id_index_of(packed);
+    if (id < 0 || id >= pyib_next_object_id) {
+        return;
+    }
+    /* Negative means the row is already on the free list; putting it there
+     * twice would hand one row to two owners. */
+    if (pyib_object_class[id] < 0) {
+        return;
+    }
+    pyib_slots_release(pyib_object_attrs[id]);
+    pyib_object_attrs[id] = 0;
+    /* Bump the generation before the row is reachable again -- see
+     * pyib_slots_release and pyib_id.h. */
+    pyib_object_gens[id] = (uint32_t)((pyib_object_gens[id] + 1) & PYIB_ID_GEN_MASK);
+    pyib_object_class[id] = object_free_link(pyib_objects_free_head);
+    pyib_objects_free_head = id;
+}
+
+void pyib_objects_free_all(void) {
+    /* The rows own nothing but their slots id, and the slots table frees its own
+     * buffers in `pyib_slots_free_all`, so there is nothing to walk here. */
+    free(pyib_object_class);
+    free(pyib_object_attrs);
+    free(pyib_object_gens);
+    pyib_object_class = NULL;
+    pyib_object_attrs = NULL;
+    pyib_object_gens = NULL;
+    pyib_next_object_id = 0;
+    pyib_object_table_capacity = 0;
+    pyib_objects_free_head = -1;
+}

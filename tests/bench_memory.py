@@ -13,6 +13,9 @@ compilers rather than beside a ceiling.
     tests/bench_memory.py                  # the benchmark_* corpus plus fib
     tests/bench_memory.py --all            # every test program
     tests/bench_memory.py --filter dict    # a substring of the name
+    tests/bench_memory.py --no-build       # measure the binary already on disk
+
+The compiler is rebuilt first unless `--no-build` says otherwise.
 
 Codon is found at $CODON, else ~/.codon/bin/codon, else PATH.
 """
@@ -112,11 +115,29 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--all", action="store_true", help="measure every test program")
     parser.add_argument("--filter", help="only programs whose name contains this")
+    parser.add_argument("--no-build", action="store_true",
+                        help="skip `cargo build --release`")
     args = parser.parse_args()
 
     script = Path(__file__).resolve()
     tests_dir = script.parent
     project_root = tests_dir.parent
+
+    # Build first, like `bench_compare.py` and `run_compare.py` do. Measuring
+    # whatever binary happens to be on disk is how this harness once reported
+    # 49.4MB for `benchmark_alloc` -- 400000 x 124 B/iter, the pre-regions
+    # figure -- against a tree where every layer of MEMORY.md had landed. A
+    # memory number is only about the compiler if it was taken from this source.
+    if not args.no_build:
+        print("Building pyib (release)...", file=sys.stderr)
+        build = subprocess.run(
+            ["cargo", "build", "--release"],
+            cwd=str(project_root), capture_output=True, text=True,
+        )
+        if build.returncode != 0:
+            print(build.stderr, file=sys.stderr)
+            return 2
+
     pyib = project_root / "target" / "release" / "pyib"
     if not pyib.exists():
         print(f"compiler not built: {pyib}", file=sys.stderr)

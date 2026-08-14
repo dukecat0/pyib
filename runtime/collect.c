@@ -59,17 +59,7 @@ static double *const *pyib_gc_global_values = NULL;
 static int32_t *const *pyib_gc_global_tags = NULL;
 static int32_t pyib_gc_global_count = 0;
 
-/* The object table, which the *generated module* owns rather than the runtime.
- * Registered as the address of the module's own globals, so a table that
- * reallocs is still read correctly. Null when the program defines no class.
- *
- * Instances are not swept -- the object table has no free list and its ids are
- * not reused -- but they have to be *traced*, because an instance's attribute
- * storage is a row in the runtime's slots table and that one is swept. */
-static double *const *pyib_gc_object_attrs = NULL;
-static const int32_t *pyib_gc_next_object_id = NULL;
-
-/* The same for the exception tables and the in-flight exception. An exception
+/* The exception tables and the in-flight exception. An exception
  * instance holds a message (a string id) and an args tuple (a list id), both of
  * which are sweepable. */
 static double *const *pyib_gc_exc_messages = NULL;
@@ -100,11 +90,6 @@ void pyib_gc_init(const double *const *global_values, const int32_t *const *glob
     pyib_gc_global_values = (double *const *)global_values;
     pyib_gc_global_tags = (int32_t *const *)global_tags;
     pyib_gc_global_count = count;
-}
-
-void pyib_gc_register_objects(double *const *attrs, const int32_t *next_id) {
-    pyib_gc_object_attrs = attrs;
-    pyib_gc_next_object_id = next_id;
 }
 
 void pyib_gc_register_exceptions(double *const *messages, double *const *args,
@@ -277,11 +262,18 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         mark_bit(marks->strings, id);
         return;
     case PYIB_TAG_OBJECT:
-        if (pyib_gc_object_attrs == NULL || *pyib_gc_object_attrs == NULL
-            || pyib_gc_next_object_id == NULL || id < 0 || id >= *pyib_gc_next_object_id) {
+        /* Instances are traced but not swept: there is no object mark bitmap,
+         * so an unreachable row is reclaimed by its region rather than here.
+         * Tracing still matters, because the attribute storage it points at is
+         * a slots row and that table *is* swept.
+         *
+         * A negative class means the row is on the free list -- already
+         * released, its attrs stale -- so there is nothing behind it to mark. */
+        if (pyib_object_class == NULL || id < 0 || id >= pyib_next_object_id
+            || pyib_object_class[id] < 0) {
             return;
         }
-        mark_slots(marks, (*pyib_gc_object_attrs)[id]);
+        mark_slots(marks, pyib_object_attrs[id]);
         return;
     case PYIB_TAG_EXCEPTION:
         mark_exception(marks, id);
@@ -315,11 +307,7 @@ static void mark_roots(PyibMarks *marks) {
         double packed;
         int32_t kind;
         pyib_region_tracked_at(i, &packed, &kind);
-        if (kind < 0) {
-            mark_slots(marks, packed);
-        } else {
-            mark_value(marks, packed, kind);
-        }
+        mark_value(marks, packed, kind);
     }
 }
 

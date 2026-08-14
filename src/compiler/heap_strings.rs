@@ -187,19 +187,9 @@ pub(crate) fn emit_gc_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), 
         )
         .map_err(builder_error)?;
 
-    if state.uses_objects() {
-        state
-            .builder
-            .build_call(
-                state.rt.get("pyib_gc_register_objects"),
-                &[
-                    state.object_attrs_ptr.into(),
-                    state.next_object_id_ptr.into(),
-                ],
-                "gc_objects",
-            )
-            .map_err(builder_error)?;
-    }
+    // The object table needed a registration call here while it was the
+    // generated module's. `collect.c` reads it directly now that it is the
+    // runtime's own, so there is nothing to hand over.
     if state.uses_exceptions {
         state
             .builder

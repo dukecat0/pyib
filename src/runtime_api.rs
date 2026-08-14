@@ -71,15 +71,14 @@ pub(crate) struct Column {
 ///
 /// This is the column-side counterpart of [`RUNTIME_API`]: one list the emitter
 /// reads when it creates the globals, and the header is checked against in the
-/// test. `pyib_object_attrs` has no `extern` in the header -- the runtime
-/// reaches it through `pyib_gc_register_objects`, whose typed parameter is what
-/// pins its width on the C side.
+/// test. Only the exception table is left here -- `pyib_object_attrs` was a
+/// module-owned column until the object table moved into `containers.c`, and a
+/// runtime-owned column needs no entry because the runtime defines it.
 pub(crate) const COLUMNS: &[Column] = &[
     Column { name: "pyib_exc_codes", elem: Elem::I32 },
     Column { name: "pyib_exc_messages", elem: Elem::F64 },
     Column { name: "pyib_exc_args", elem: Elem::F64 },
     Column { name: "pyib_exc_causes", elem: Elem::I32 },
-    Column { name: "pyib_object_attrs", elem: Elem::F64 },
 ];
 
 /// The Rust spelling of an ABI kind.
@@ -191,17 +190,16 @@ runtime_api! {
     // nothing -- see MEMORY.md.
     fn pyib_region_enter() -> I32;
     fn pyib_region_track(id: F64, tag: I32) -> Void;
-    fn pyib_region_track_slots(slots_id: I32) -> Void;
     fn pyib_region_exit(mark: I32) -> Void;
 
     // The collector -- MEMORY.md Layer 2, in runtime/collect.c. Everything the
     // runtime cannot see for itself is registered from `main`: the module
-    // globals, and the object and exception tables, which the generated module
-    // defines. `root_push` spills a loop header's live values immediately
-    // before `safepoint` decides whether to collect, and only a module body's
-    // loop gets one -- see the note at the top of collect.c for why.
+    // globals, and the exception tables, which the generated module defines.
+    // The object table used to be registered here too and is the runtime's own
+    // now, so `collect.c` reads it directly. `root_push` spills a loop header's
+    // live values immediately before `safepoint` decides whether to collect,
+    // and only a module body's loop gets one -- see collect.c for why.
     fn pyib_gc_init(global_values: Ptr, global_tags: Ptr, count: I32) -> Void;
-    fn pyib_gc_register_objects(attrs: Ptr, next_id: Ptr) -> Void;
     fn pyib_gc_register_exceptions(
         messages: Ptr,
         args: Ptr,
@@ -233,6 +231,13 @@ runtime_api! {
     fn pyib_list_append(id: F64, value: F64, tag: I32) -> Void;
     fn pyib_slots_new(count: I32) -> F64;
     fn pyib_slots_free_all() -> Void;
+    // One instance: an object row and the attribute storage that goes with it.
+    // The slot count is a compile-time constant of the class, so this is the
+    // whole of construction -- it replaces a mint, a growth check and two
+    // column stores the emitter used to build inline, back when the object
+    // table was the generated module's.
+    fn pyib_object_new(class_index: I32, slot_count: I32) -> F64;
+    fn pyib_objects_free_all() -> Void;
     fn pyib_list_count(id: F64, needle: F64, needle_tag: I32) -> F64;
     fn pyib_list_find(id: F64, needle: F64, needle_tag: I32) -> F64;
     fn pyib_dict_find(id: F64, key: F64, key_tag: I32) -> I32;
@@ -526,12 +531,17 @@ mod tests {
         static pyib_dict_values: *mut *mut f64;
         static pyib_dict_value_tags: *mut *mut i32;
         static pyib_dict_lengths: *mut i32;
+        // The object table joined these when it moved out of the generated
+        // module; `attrs` is read here to check that releasing an instance
+        // releases its storage too.
+        static pyib_object_attrs: *mut f64;
         // Not in `RUNTIME_API` -- generated code reaches them through
         // `pyib_region_exit` -- so they are named here for the reuse tests.
         fn pyib_list_release(packed: f64);
         fn pyib_dict_release(packed: f64);
         fn pyib_slots_release(packed: f64);
         fn pyib_str_release(packed: f64);
+        fn pyib_object_release(packed: f64);
         // The per-table generation columns `pyib_id_index_checked` reads. A
         // stale id is one whose generation no longer matches its row's, which is
         // exactly what these tests assert against.
@@ -539,6 +549,7 @@ mod tests {
         static pyib_list_gens: *mut u32;
         static pyib_dict_gens: *mut u32;
         static pyib_slot_gens: *mut u32;
+        static pyib_object_gens: *mut u32;
     }
 
     /// Build real lists, one per row, and return their ids as payloads.
@@ -884,6 +895,27 @@ mod tests {
         assert_eq!(row(first), row(second), "the row is handed out again");
         assert_ne!(first, second, "but not under the same id");
         unsafe { assert_stale(pyib_slot_gens, first, row(first)) };
+    }
+
+    /// The newest recycling table, and the one that until recently had no
+    /// generation at all: the object table was the generated module's, so a
+    /// dead instance kept its row forever and a stale object id named exactly
+    /// the instance it was issued for. Releasing an instance releases its slots
+    /// too, which is why this asserts on both columns.
+    #[test]
+    fn a_stale_object_id_is_caught() {
+        let _tables = tables();
+        let first = unsafe { pyib_object_new(1, 3) };
+        let attrs = unsafe { *pyib_object_attrs.add(row(first)) };
+        unsafe { pyib_object_release(first) };
+        let second = unsafe { pyib_object_new(1, 3) };
+        assert_eq!(row(first), row(second), "the row is handed out again");
+        assert_ne!(first, second, "but not under the same id");
+        unsafe { assert_stale(pyib_object_gens, first, row(first)) };
+        // The instance's storage went back with it, so the slots id the dead
+        // instance held is stale as well -- releasing the row alone would leak
+        // the buffers that are the bulk of what an instance costs.
+        unsafe { assert_stale(pyib_slot_gens, attrs, row(attrs)) };
     }
 
     #[test]

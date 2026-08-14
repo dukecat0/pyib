@@ -46,61 +46,22 @@ pub(crate) fn is_list_method(name: &str) -> bool {
     )
 }
 
-/// Reserve an object id and give it a row of unset attribute slots.
+/// Build one instance: an object row, and the attribute storage that goes with
+/// it, as a packed id.
+///
+/// One runtime call. This used to be built inline -- load the next id, add one,
+/// store it back, grow two columns, write the class, call `pyib_slots_new`,
+/// write the attrs id -- because the object table was the *generated module's*
+/// and only emitted code could reach it. That is what kept object ids
+/// monotonic: there was no runtime function to hand a row back to a free list.
+/// The table lives in `containers.c` beside the slots table now, so the whole
+/// construction is `pyib_object_new` and an instance a region reclaims gives
+/// back its row as well as its storage.
+///
+/// The slot count is a compile-time constant -- `assign_attribute_slots` fixed
+/// the layout and a class cannot gain an attribute at run time -- so it goes
+/// across as an argument rather than being looked up.
 pub(crate) fn allocate_object<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &UnitState<'ctx>,
-    class_index: u64,
-) -> Result<IntValue<'ctx>, String> {
-    let id = state
-        .builder
-        .build_load(state.i32_type, unit.next_object_id_ptr, "object_id")
-        .map_err(builder_error)?
-        .into_int_value();
-    let next = state
-        .builder
-        .build_int_add(id, state.i32_type.const_int(1, false), "next_object_id")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(unit.next_object_id_ptr, next)
-        .map_err(builder_error)?;
-    emit_grow_id_table(
-        state,
-        id,
-        unit.object_table_capacity_ptr,
-        &[unit.object_attrs_ptr],
-        &[unit.object_class_ptr],
-        INITIAL_OBJECT_TABLE_CAPACITY,
-        "object",
-    )?;
-
-    let class_slot = emit_object_i32_slot(state, unit.object_class_ptr, id, "object_class_slot")?;
-    state
-        .builder
-        .build_store(class_slot, state.i32_type.const_int(class_index, false))
-        .map_err(builder_error)?;
-
-    let attrs_id = allocate_slots(state, class_index)?;
-    let attrs_slot = emit_id_table_slot(state, unit.object_attrs_ptr, state.f64_type.into(), id, "object_attrs_slot")?;
-    state
-        .builder
-        .build_store(attrs_slot, attrs_id)
-        .map_err(builder_error)?;
-    Ok(id)
-}
-
-/// Allocate the attribute storage for one instance of `class_index`.
-///
-/// The count is a compile-time constant -- `assign_attribute_slots` fixed the
-/// layout, and a class cannot gain an attribute at run time -- so construction
-/// is one call passing one integer.
-///
-/// This was `allocate_dict` followed by a second call that wrote a key column,
-/// hashed every attribute name and built a probe table. Nothing read any of it:
-/// an attribute access indexes the slot the compiler already knows, so the dict
-/// was carrying a lookup structure for lookups that never happened.
-fn allocate_slots<'ctx>(
     state: &mut CompilerState<'ctx>,
     class_index: u64,
 ) -> Result<FloatValue<'ctx>, String> {
@@ -113,14 +74,17 @@ fn allocate_slots<'ctx>(
     Ok(state
         .builder
         .build_call(
-            state.rt.get("pyib_slots_new"),
-            &[state.i32_type.const_int(count as u64, false).into()],
-            "slots_new",
+            state.rt.get("pyib_object_new"),
+            &[
+                state.i32_type.const_int(class_index, false).into(),
+                state.i32_type.const_int(count as u64, false).into(),
+            ],
+            "object_new",
         )
         .map_err(builder_error)?
         .try_as_basic_value()
         .basic()
-        .ok_or_else(|| "pyib_slots_new returned void".to_owned())?
+        .ok_or_else(|| "pyib_object_new returned void".to_owned())?
         .into_float_value())
 }
 
@@ -336,10 +300,11 @@ pub(crate) fn emit_instantiate<'ctx>(
         .get(class_name)
         .cloned()
         .ok_or_else(|| error_at(instruction, format!("class '{class_name}' is undefined")))?;
-    let id = allocate_object(state, unit, info.index)?;
+    // Packed by the runtime, which is the only side that knows the generation
+    // the row is wearing. It used to be packed here with a constant zero,
+    // because the object table never recycled a row and so never had one.
     let object = RuntimeValue::new(
-        // object table id, generation 0 (the object table never recycles)
-        emit_pack_id(state, id, state.i32_type.const_zero(), "object_f64")?,
+        allocate_object(state, info.index)?,
         tag_const(state, TAG_OBJECT),
     );
 

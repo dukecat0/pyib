@@ -308,26 +308,18 @@ fn compile_units_inner(
         gen_table_capacity_ptr = dummy;
     }
 
-    let (
-        object_class_ptr,
-        object_attrs_ptr,
-        next_object_id_ptr,
-        object_table_capacity_ptr,
-    );
-    if !classes.is_empty() {
-        object_class_ptr = internal_global!(&module, ptr_type, "pyib_object_class");
-        object_attrs_ptr =
-            internal_global!(&module, column_ptr_type(&context, "pyib_object_attrs"), "pyib_object_attrs");
-        next_object_id_ptr = internal_global!(&module, i32_type, "pyib_next_object_id");
-        object_table_capacity_ptr =
-            internal_global!(&module, i32_type, "pyib_object_table_capacity");
-    } else {
-        let dummy = internal_global!(&module, ptr_type, "_");
-        object_class_ptr = dummy;
-        object_attrs_ptr = dummy;
-        next_object_id_ptr = dummy;
-        object_table_capacity_ptr = dummy;
-    }
+    // Declarations against runtime/containers.c, like the list and dict columns
+    // above. These were `internal_global!`s that emitted code minted rows in
+    // itself, which is what made the object table the last one whose ids only
+    // went up -- a row had nowhere to go when an instance died. Allocation is
+    // `pyib_object_new` now, and these two are read-only from here: the class
+    // for method dispatch, the attrs id to reach the slots.
+    //
+    // Unconditional, unlike the internal globals they replace. A declaration
+    // nothing references costs nothing in the module, so a program with no
+    // classes needs no dummy to point the unused fields at.
+    let object_class_ptr = extern_global(&module, ptr_type, "pyib_object_class");
+    let object_attrs_ptr = extern_global(&module, ptr_type, "pyib_object_attrs");
 
     // Declarations against runtime/containers.c, for the same reason as the
     // list columns above.
@@ -837,8 +829,6 @@ fn compile_units_inner(
         import_from_symbols,
         object_class_ptr,
         object_attrs_ptr,
-        next_object_id_ptr,
-        object_table_capacity_ptr,
         uses_exceptions,
         exc_type_ptr,
         exc_value_ptr,

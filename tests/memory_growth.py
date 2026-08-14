@@ -211,16 +211,20 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
     "list_in_fn": 5.0,
     "string_in_call": 5.0,
     "dict_in_call": 5.0,
-    # ~15 B/iter (3488K@50k, 4132K@100k, 5996K@200k, 8876K@400k, 15076K@800k,
-    # 27436K@1600k) -- the object table's row, the one thing that only grows.
-    # One `int32_t` class and one `double` attrs is 12 bytes an instance, and
-    # the table doubles, so over the 800k -> 1600k range (which spans one
-    # doubling, 1M to 2M slots) the RSS grows 12 bytes x 1M = 12MB, or ~15
-    # B/iter. Ceiling 15 x 2 = 30. It is the one table with no free list and no
-    # generation, so it is the one place an id still means "every one ever
-    # handed out"; everything else about an instance comes back -- its attribute
-    # storage is a slots row, and the string in it is collected.
-    "object_in_call": 30.0,
+    # 1.3 B/iter (2852K@50k, 2996K@100k, 3676K@200k, 4104K@400k, 5064K@800k,
+    # 6060K@1600k), down from ~15 and a ceiling of 30.
+    #
+    # That 15 was the object table's row -- an `int32_t` class and a `double`
+    # attrs, 12 bytes an instance that nothing ever handed back, because the
+    # table was the generated module's and only emitted code could reach it.
+    # It is `containers.c`'s now, with a free list threaded through the class
+    # column and a generation beside it, so a reclaimed instance gives back its
+    # row as well as its storage. Every table pyib has now recycles.
+    #
+    # Down to 5.0 with the other reclaimed shapes: the ratchet is the point of
+    # this table, and a ceiling left at 30 would not notice the free list
+    # breaking. What is left is the same residue the other four carry.
+    "object_in_call": 5.0,
 }
 
 # Below this the slope is noise rather than a leak, and the shape of the line

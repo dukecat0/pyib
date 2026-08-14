@@ -138,7 +138,6 @@ impl GeneratorInfo {
 }
 /// Unit name of the compiled script's own module body.
 pub(crate) const MAIN_MODULE_BODY: &str = "__main__:<module>";
-pub(crate) const INITIAL_OBJECT_TABLE_CAPACITY: u64 = 256;
 
 /// The low bits of an id that name its table row, with the generation above
 /// them masked off.
@@ -357,12 +356,11 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) module_refs: HashMap<String, String>,
     /// Every module compiled into this binary.
     pub(crate) known_modules: HashSet<String>,
-    /// Class id per object id.
+    /// Class id per object id. Read-only from here: the table is the runtime's,
+    /// and `pyib_object_new` is what writes a row.
     pub(crate) object_class_ptr: PointerValue<'ctx>,
     /// Attribute storage id per object id -- a row in `pyib_slot_values`.
     pub(crate) object_attrs_ptr: PointerValue<'ctx>,
-    pub(crate) next_object_id_ptr: PointerValue<'ctx>,
-    pub(crate) object_table_capacity_ptr: PointerValue<'ctx>,
     pub(crate) uses_exceptions: bool,
     /// Class code of the exception in flight, or 0 when none is.
     pub(crate) exc_type_ptr: PointerValue<'ctx>,
@@ -432,8 +430,6 @@ pub(crate) struct UnitState<'ctx> {
     pub(crate) dict_lengths_ptr: PointerValue<'ctx>,
     pub(crate) object_class_ptr: PointerValue<'ctx>,
     pub(crate) object_attrs_ptr: PointerValue<'ctx>,
-    pub(crate) next_object_id_ptr: PointerValue<'ctx>,
-    pub(crate) object_table_capacity_ptr: PointerValue<'ctx>,
     pub(crate) call_targets: Vec<CallTarget>,
     /// The module this unit belongs to. Bare names in the bytecode resolve
     /// against it, since every symbol is keyed `module:name`.

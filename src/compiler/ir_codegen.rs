@@ -1503,36 +1503,34 @@ impl<'ctx> FrameRegion<'ctx> {
         Ok(())
     }
 
-    /// Hand a freshly constructed instance to the region, by the id of its
-    /// attribute storage.
+    /// Hand a freshly constructed instance to the region.
     ///
-    /// An instance is two things: a row in the module's object table, holding
-    /// its class and the id of its storage, and that storage -- a row in the
-    /// runtime's slots table, `count` values and `count` tags. Only the second
-    /// is freed here. The first is two i32 columns that a monotonic id keeps
-    /// alive whatever happens, exactly as a list's table row is, and the
-    /// storage is where all of an instance's bytes actually are.
+    /// An instance is two things: a row in the object table holding its class
+    /// and the id of its storage, and that storage -- a row in the slots table,
+    /// `count` values and `count` tags. Both come back now, because both tables
+    /// are the runtime's: `pyib_object_release` releases the storage and then
+    /// puts the row on the object free list.
     ///
-    /// Tracking the storage rather than the instance is also what keeps
-    /// `regions.c` from having to read `pyib_object_attrs`, which only a
-    /// program that defines a class emits at all.
+    /// This used to track the *storage* id under a negative pseudo-kind, and
+    /// leave the row behind. That was not a choice about what was worth freeing
+    /// -- it was that the object table belonged to the generated module, so
+    /// `regions.c` could not name it. The row was 12 bytes an instance that
+    /// nothing ever reclaimed.
     fn track_instance(
         &self,
         state: &mut CompilerState<'ctx>,
-        scratch: &UnitState<'ctx>,
+        _scratch: &UnitState<'ctx>,
         dst: ir::ValueId,
         object: RuntimeValue<'ctx>,
     ) -> Result<(), String> {
         if self.mark.is_none() || !self.temporaries.contains(&dst) {
             return Ok(());
         }
-        let slots = emit_object_slots(state, scratch, object)?;
-        let slots_index = emit_id_index(state, slots, "slots_track_index")?;
         state
             .builder
             .build_call(
-                state.rt.get("pyib_region_track_slots"),
-                &[slots_index.into()],
+                state.rt.get("pyib_region_track"),
+                &[object.payload().into(), object.tag().into()],
                 "",
             )
             .map_err(builder_error)?;

@@ -97,7 +97,6 @@ void pyib_region_track(double id, int32_t tag);
  * own. The slots table is the runtime's; the object table is the module's, so
  * this is the form of an instance `regions.c` can free without naming a column
  * only a program with a class in it emits. */
-void pyib_region_track_slots(int32_t slots_id);
 void pyib_region_exit(int32_t mark);
 
 /* What a region exit costs each table. Defined beside the table they empty, so
@@ -408,7 +407,6 @@ void pyib_gc_init(const double *const *global_values, const int32_t *const *glob
  * thing a column mismatch turns wrong, so the parameter carries it and a width
  * change that misses one of these is a compile error in collect.c rather than a
  * silent read at the wrong stride. */
-void pyib_gc_register_objects(double *const *attrs, const int32_t *next_id);
 void pyib_gc_register_exceptions(double *const *messages, double *const *args,
                                  const int32_t *const *causes, const int32_t *next_id,
                                  const int32_t *in_flight, const int32_t *current);
@@ -443,13 +441,30 @@ extern int32_t **pyib_slot_tags;
  * this is its link in the free list. The collector reads it for both. */
 extern int32_t *pyib_slot_counts;
 extern int32_t pyib_next_slots_id;
-/* A packed id like any other, but returned as an `int32_t` because that is
- * where it goes: the object table's `attrs` column, which is `int32_t*`. That
- * column holds the packed id whole, which is what keeping an id inside 31 bits
- * buys -- the alternative was widening a column the generated module defines. */
+/* A packed id like any other -- index and generation -- because that is what
+ * the object table's `attrs` column holds, and what makes a stale attrs id trip
+ * `pyib_slots_index` once its row has been recycled. */
 double pyib_slots_new(int32_t count);
 void pyib_slots_release(double packed);
 void pyib_slots_free_all(void);
+
+/* A class instance: the class it belongs to, and the id of its attribute
+ * storage in the slots table above.
+ *
+ * Both columns were the generated module's, which is what kept object ids
+ * monotonic -- there was nowhere to put a freed row and no generation to
+ * invalidate it with. They are the runtime's now, so an instance a region
+ * reclaims gives back its row as well as its storage.
+ *
+ * `pyib_object_class` doubles as the free list: negative means the row is free
+ * and holds the encoded link to the next one, exactly as `pyib_slot_counts`
+ * does. Readers must treat a negative class as "no such instance". */
+extern int32_t *pyib_object_class;
+extern double *pyib_object_attrs;
+extern int32_t pyib_next_object_id;
+double pyib_object_new(int32_t class_index, int32_t slot_count);
+void pyib_object_release(double packed);
+void pyib_objects_free_all(void);
 
 /* Scans, both by `pyib_deep_equal`, which is what makes them agree with `==`.
  * `count` backs `xs.count(x)` and `x in xs`; `find` backs `xs.index(x)` and

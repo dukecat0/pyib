@@ -23,24 +23,15 @@
  * of this log rather than a structure of its own, so entering one costs a read
  * and leaving one costs a walk of what it added.
  *
- * `kind` is usually the value's tag, but it does not have to be: it names what
- * to release, and one thing worth releasing is not a tagged value at all. See
- * `PYIB_RELEASE_SLOTS`. */
+ * `kind` is the value's tag, and every kind names a table this file can release
+ * whole. That was not always true: an instance used to arrive as the id of its
+ * attribute *storage* under a negative pseudo-kind, because the object table
+ * was the generated module's and this file could not name it. The table is the
+ * runtime's now, so an instance arrives as itself. */
 typedef struct {
     double id;
     int32_t kind;
 } PyibTracked;
-
-/* An instance's attribute storage, tracked by the id of the storage rather than
- * by the id of the instance.
- *
- * Negative, so it cannot collide with a tag however many are added. The
- * alternative was to let this file read `pyib_object_attrs` -- the module-global
- * column mapping an instance to its slots -- which would have made the runtime
- * depend on a table only a program that defines a class emits. Tracking the
- * slots id directly keeps that dependency out: the slots table is the runtime's
- * own, and it is where all of an instance's storage lives. */
-#define PYIB_RELEASE_SLOTS (-1)
 
 static PyibTracked *pyib_region_log = NULL;
 static int32_t pyib_region_log_len = 0;
@@ -90,19 +81,6 @@ void pyib_region_track(double id, int32_t tag) {
     pyib_region_log_push(id, tag);
 }
 
-/* An instance, by the id of its attribute storage.
- *
- * Takes an `int32_t` index rather than a `double` id: the object table's attrs
- * column is now a double (Task 2), but the caller extracts the index before
- * passing it here to avoid carrying the generation through a function that only
- * needs the row. `pyib_slots_release` uses `pyib_id_index_of` (index only, no
- * generation check), so the zero generation this produces is fine for release. */
-void pyib_region_track_slots(int32_t slots_id) {
-    /* slots_id is a table index, not a full id; the cast to double produces
-     * a generation-0 value, which is what release needs. */
-    pyib_region_log_push((double)(uint32_t)slots_id, PYIB_RELEASE_SLOTS);
-}
-
 /* Free one tracked value's buffers and hand its row back.
  *
  * The row is emptied rather than left dangling, and its generation is bumped on
@@ -124,14 +102,12 @@ static void pyib_release(double id, int32_t kind) {
     case PYIB_TAG_STRING:
         pyib_str_release(id);
         break;
-    /* An instance arrives as its attribute storage rather than as itself, so
-     * there is no PYIB_TAG_OBJECT arm and this file still names no table it
-     * does not own. What is *not* freed is the instance's row in the object
-     * table -- its class and its attrs id, two i32 columns the generated module
-     * owns -- for the same reason a list's row is not: ids are monotonic and
-     * reuse is stage 4. The storage is the bulk of what an instance costs. */
-    case PYIB_RELEASE_SLOTS:
-        pyib_slots_release(id);
+    /* Storage *and* row: `pyib_object_release` releases the instance's slots and
+     * then hands the object row back to its own free list. Both halves come
+     * back now that the object table is the runtime's -- it was the last one
+     * whose ids only went up, so an instance used to keep 12 bytes forever. */
+    case PYIB_TAG_OBJECT:
+        pyib_object_release(id);
         break;
     default:
         break;

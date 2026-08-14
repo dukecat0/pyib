@@ -57,5 +57,6 @@ extern uint32_t *pyib_string_gens;
 extern uint32_t *pyib_list_gens;
 extern uint32_t *pyib_dict_gens;
 extern uint32_t *pyib_slot_gens;
+extern uint32_t *pyib_object_gens;
 
 #endif /* PYIB_ID_H */

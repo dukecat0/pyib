@@ -12,8 +12,10 @@ string allocations and behind forever after.
 
 All three layers are built now, on the IR path. What a loop that allocates and
 drops one value per iteration costs went from 124 bytes an iteration to under
-one for every shape the harness measures except instances, which keep 8 — see
-stage 5. The emitter path still reclaims nothing, and that is the last thing
+one for every shape the harness measures except instances, which keep 1.5 — and
+those 1.5 are what is left after the object table stopped being the one table
+whose ids only went up. Every table pyib has recycles its rows; see the open
+questions. The emitter path still reclaims nothing, and that is the last thing
 holding this to one backend.
 
 The goal is one sentence:
@@ -190,7 +192,7 @@ The root set is therefore:
 | region logs | read through `pyib_region_tracked_at`. Empty at a module-body safepoint, and read anyway |
 | generator frames | *not reachable.* The tables are the generated module's, so a program with a generator in it is not collected at all |
 | exception state | `pyib_exc_value`, `pyib_exc_current_value`, and the message, args and cause columns, registered from `main` |
-| instances | the object table's `attrs` column, registered the same way. Instances are not swept — that table has no free list — but their storage is |
+| instances | the object table's `attrs` column, read directly — it is `containers.c`'s own table now, so there is nothing to register. Instances are traced but not swept (no object mark bitmap); their rows come back through regions and their storage is swept |
 | interned constants | ids `0..count`, permanently live: the table *borrows* static pointers for these and must never free them |
 
 Marking walks tags: a `TAG_LIST` id marks the entry and recurses over its value
@@ -581,6 +583,10 @@ immediately. The suite is the safety net that makes this tractable.
    ever handed out". The rest is a string the instance holds, which `__init__`
    stored into `self`; a parameter is the caller's, so the analysis will not
    free it. That one is interprocedural rather than structural.
+
+   *The eight bytes are gone: the object table moved into the runtime and got a
+   free list and a generation like the other four — see the open questions.
+   `object_in_call` measures 1.5 B/iter now.*
 5. **The collector.** *Done, at safepoints — which is not where this document
    said it would run, and the difference is the whole of what was learned.*
 
@@ -652,7 +658,7 @@ immediately. The suite is the safety net that makes this tractable.
    | module globals | two arrays of `(value, tag)` *pointers* the compiler emits and `main` registers, before any module body runs |
    | the loop header's block parameters | pushed by the emitted code, one call each, immediately before the safepoint |
    | the exception state | `pyib_exc_value`, `pyib_exc_current_value`, and the message/args/cause columns, registered the same way |
-   | instances | the object table's `attrs` column, registered; an instance's storage is a slots row and slots rows *are* swept |
+   | instances | the object table's `attrs` column, read directly now that the table is `containers.c`'s own; an instance's storage is a slots row and slots rows *are* swept. A row on the object free list carries a negative class and is skipped |
    | region logs | read through `pyib_region_tracked_at`. Empty at a module-body safepoint by construction — which is a fact about where safepoints go, not about regions, so the collector reads the log rather than assuming |
    | interned constants | string ids below the constant watermark, which `pyib_str_release` refuses |
 
@@ -708,12 +714,35 @@ immediately. The suite is the safety net that makes this tractable.
   being a root, the way the object and exception tables already are; the reason
   they are not is that nobody has needed them collected yet, not that they
   cannot be.
-- **The object table is the last one that only grows.** Its rows are an `i32`
-  class column and a `double` attrs column the generated module owns, minted
-  inline by emitted code rather than by a runtime function, so there is no free
-  list to put them on and no generation to bump. It costs 12 bytes an instance.
-  Moving it into the runtime beside the slots table is the same change
-  `containers.c` already is.
+- ~~**The object table is the last one that only grows.**~~ **Done.** It was an
+  `i32` class column and a `double` attrs column the generated module owned,
+  minted inline by emitted code rather than by a runtime function, so there was
+  no free list to put a row on and no generation to bump — 12 bytes an instance,
+  forever. It is `containers.c`'s now, beside the slots table: `pyib_object_new`
+  takes a row and its storage in one call, `pyib_object_release` gives both back,
+  and the free list is threaded through the class column with a negative value
+  meaning free (class 0 is a real class, so "negative" rather than "zero" has to
+  be the marker — the same encoding `pyib_slot_counts` uses). `object_in_call`
+  went from ~15 B/iter to 1.5, and its ratchet ceiling from 30 to 5. **Every
+  table pyib has now recycles its rows.**
+
+  Two consequences worth recording. A region now tracks an instance *as itself*
+  rather than by the id of its attribute storage: the `PYIB_RELEASE_SLOTS`
+  pseudo-kind existed only because `regions.c` could not name a table the
+  generated module owned, and it is gone. And `pyib_gc_register_objects` is gone
+  too — `collect.c` reads the table directly, the way it already read the list
+  and dict ones.
+
+  What this does *not* fix: an instance that is never reclaimed now costs 4 bytes
+  more than before, for the generation column. That shows only on the shape
+  nothing frees — see the interprocedural bullet below — where it is 4 bytes
+  against a 68-byte leak.
+- **Instances are traced but not swept.** The collector has no object mark
+  bitmap, so an unreachable row comes back through its region rather than
+  through a collection. Tracing still happens, because the storage behind a row
+  is a slots row and that table *is* swept. Adding the bitmap is now the only
+  thing standing between the object table and being swept like the other four,
+  where before it was the whole free list.
 - **Module-level code needs the collector, not regions** — stage 2's finding,
   and it does not reorder the layers. Measured over `platformdirs` 4.2.0, **45
   of 47 allocations (95.7%) are function-scoped**; over `tests/`, 849 of 998
