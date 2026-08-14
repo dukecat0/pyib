@@ -107,31 +107,35 @@ makes a stale id valid again, pointing at a different object — the check would
 pass and read the wrong thing, which is precisely the class of bug it exists to
 catch.
 
-This was budgeted against the NaN box's payload, and when the box was reverted
-the budget was redrawn against something much narrower: **an id has to stay
-inside an `int32_t`**, because three columns already store one — the exception
-table's `messages` and `args`, and the object table's `attrs`. So the layout is
+The id is a `double` holding an exact integer: **32 bits of index under 21 of
+generation**, both under 2^53 so no NaN box is involved and numbers are
+untouched.
 
 ```
- 31  30       24 23                              0
-+---+-----------+---------------------------------+
-| 0 | generation|            index (24 bits)      |
-+---+-----------+---------------------------------+
+ 63                                   32 31           21 20               0
++--------------------------------------+---------------+-----------------+
+|                 0                    |  generation   |  index (32 bits) |
++--------------------------------------+---------------+-----------------+
 ```
 
-with bit 31 left clear so a packed id reads the same signed or unsigned — the
-emitter converts with both. Each table row carries a generation counter beside
-it, bumped on every free. The checked accessor becomes index-in-range *and*
-generation-matches: two compares where there was one, and the result is strictly
-stronger than the old one — it catches a stale id, which the watermark check
-never could.
+The three columns that store an id whole -- the exception table's `messages`
+and `args`, and the object table's `attrs` -- were widened from `int32_t` to
+`double` for exactly this (53cfd2d and the object-table widening), so an id no
+longer has to stay inside 32 bits. An earlier draft drew the budget against
+that constraint instead -- 24 bits of index under 7 of generation, bit 31 left
+clear -- and it was abandoned: the columns were going to be widened anyway, so
+there was no reason to cap every table at 16,777,216 rows and accept a
+generation wrap after 127 reuses. 32+21 costs nothing in payload terms and
+removes both ceilings at once.
 
-Seven bits wraps after 127 reuses of one row, so a use-after-free goes from
-"always caught" to "caught with probability 126/127", and 24 bits of index caps
-a table at 16,777,216 rows. Both are the honest cost, and the second is better
-than it sounds: with reuse the ceiling bounds rows live *at once* rather than
-rows ever handed out, which is a bound this design did not previously have at
-all.
+Each table row carries a generation counter beside it, bumped on every free. The
+checked accessor becomes index-in-range *and* generation-matches: two compares
+where there was one, and the result is strictly stronger than the old one -- it
+catches a stale id, which the watermark check never could.
+
+Twenty-one bits wraps after 2^21 reuses of one row, so a use-after-free goes
+from "always caught" to "caught with probability 1 - 2^-21", and 32 bits of
+index caps a table at 2^32 rows -- beyond any program this compiler is aimed at.
 
 Free ids go on a per-type free list threaded through the id table itself — the
 `lengths` column of a dead entry holds the next free index, so the free list
@@ -461,9 +465,10 @@ immediately. The suite is the safety net that makes this tractable.
    **Instances, and the reason they were the last thing here.** This document
    said objects needed the extern-plus-definition plumbing the exception columns
    use, because their class and attribute columns are defined by the generated
-   module. That stopped being true when attribute storage moved into the
-   runtime's own slots table: an instance is a *row* the module owns — its class
-   and the id of its storage, two i32 columns — and *storage* the runtime owns.
+    module. That stopped being true when attribute storage moved into the
+    runtime's own slots table: an instance is a *row* the module owns — its class
+    (an `int32_t`) and the id of its storage (a `double`) — and *storage* the
+    runtime owns.
    Only the second is worth freeing, and freeing it is `pyib_slots_release`,
    which already existed. So the region tracks an instance by the id of its
    slots (`pyib_region_track_slots`) and `regions.c` still names no table it does
@@ -522,26 +527,27 @@ immediately. The suite is the safety net that makes this tractable.
    one into a `double` meant masking at *49 conversion sites across 10 emitter
    files*. Both halves of that turned out to be wrong.
 
-   **The budget did not need 46 bits.** It needed to keep an id inside an
-   `int32_t`, which is where three columns already store one: the exception
-   table's `messages` and `args`, and the object table's `attrs`. So the layout
-   is **24 bits of index under 7 of generation**, bit 31 left clear so a packed
-   id reads the same signed or unsigned. Those columns go on holding one whole
-   and unchanged, and *that* is what made the change small rather than
-   structural. What it costs is a ceiling of 16,777,216 rows per table — which
-   now bounds rows live *at once* rather than rows ever handed out, a bound this
-   design did not previously have — and a wrap after 127 reuses of one row, so a
-   use-after-free is caught with probability 126/127.
+   **The budget did not need 46 bits, and it did not need to stay inside an
+   `int32_t` either.** An id is a `double`, and 32 bits of index under 21 of
+   generation both fit under 2^53 exactly — so the layout is **32 bits of index
+   under 21 of generation**, and no NaN box is involved. The three columns that
+   store an id whole (the exception table's `messages` and `args`, and the
+   object table's `attrs`) were widened from `int32_t` to `double` for exactly
+   this. An earlier note proposed keeping the id inside `int32_t` — 24 bits of
+   index under 7 of generation, bit 31 clear — to leave those columns untouched;
+   it was abandoned because the columns were going to be widened anyway, and
+   24+7 would have capped every table at 16,777,216 rows and wrapped a
+   generation after 127 reuses for no gain. 32+21 costs nothing and removes both
+   ceilings.
 
-   **And the 49 sites were the wrong end to mask at.** They are the places a
-   *payload* becomes an `i32`, and about a third are not ids at all — a list
+   **And the 49 sites were the wrong end to mask at.** They were the places a
+   *payload* became an `i32`, and about a third were not ids at all — a list
    index, a class code, an iterator position — so masking there would have meant
    classifying every one and would still have missed the case that matters: an
-   id read back out of the exception table's `messages` column arrives as an
-   `i32` already, having never been a payload. The mask belongs at the *table
-   accessors* — `emit_list_value_ptr`, `emit_dict_i32_slot`, `emit_string_ptr`,
-   `emit_slot_base` — where an id becomes a row whatever route it took. Four
-   places, and it covers both.
+   id read back out of the exception table's `messages` column arrives as a
+   widened value already. The mask belongs in one place, the runtime's checked
+   accessor `pyib_id_index_checked`, where an id becomes a row whatever route it
+   took — and that is where it lives now.
 
    **The generation of a fresh row is 1, never 0.** That is a debugging device
    and it earned its keep: every runtime id therefore has a bit set above the
@@ -597,13 +603,12 @@ immediately. The suite is the safety net that makes this tractable.
    Negative and sub-1 figures are the measurement's own noise: three peak-RSS
    readings of a program that does not grow.
 
-   The three module-level shapes keep a residue under the ordinary trigger and
-   lose it under stress, which is the trigger doing its job -- collection is
-   amortised against allocation, so a bounded amount of garbage is always in
-   flight. `object_in_call` is the one that does not go to zero either way, and
-   at exactly **8 bytes an instance** it is not mysterious: that is the object
-   table's two `int32_t` columns, the one table with no free list and no
-   generation.
+    The three module-level shapes keep a residue under the ordinary trigger and
+    lose it under stress, which is the trigger doing its job -- collection is
+    amortised against allocation, so a bounded amount of garbage is always in
+    flight. `object_in_call` is the one that does not go to zero either way: what
+    is left is the instance's row in the *object* table -- an `int32_t` class and
+    a `double` attrs -- the one table with no free list and no generation.
 
    **A note on those numbers, because most of them used to be wrong.** The
    harness measured peak RSS by reaping a child it had forked, and
@@ -703,12 +708,12 @@ immediately. The suite is the safety net that makes this tractable.
   being a root, the way the object and exception tables already are; the reason
   they are not is that nobody has needed them collected yet, not that they
   cannot be.
-- **The object table is the last one that only grows.** Its rows are two `i32`
-  columns the generated module owns, minted inline by emitted code rather than
-  by a runtime function, so there is no free list to put them on and no
-  generation to bump. It costs 8 bytes an instance, which `object_in_call`
-  measures exactly. Moving it into the runtime beside the slots table is the
-  same change `containers.c` already is.
+- **The object table is the last one that only grows.** Its rows are an `i32`
+  class column and a `double` attrs column the generated module owns, minted
+  inline by emitted code rather than by a runtime function, so there is no free
+  list to put them on and no generation to bump. It costs 12 bytes an instance.
+  Moving it into the runtime beside the slots table is the same change
+  `containers.c` already is.
 - **Module-level code needs the collector, not regions** — stage 2's finding,
   and it does not reorder the layers. Measured over `platformdirs` 4.2.0, **45
   of 47 allocations (95.7%) are function-scoped**; over `tests/`, 849 of 998
@@ -728,12 +733,12 @@ immediately. The suite is the safety net that makes this tractable.
 - **The NaN box was recorded here as a dependency, and it was not one.** Layer
   1's bit budget was drawn against the box's payload, and when the box was
   built, measured and reverted (DESIGN.md's *Stage 4*) this document concluded
-  that generations were blocked. They were not: an id only ever needed to stay
-  inside an `int32_t`, which is 24 bits of index under 7 of generation and
-  leaves every column that already stores an id untouched. Stage 4 has the
-  full account. The lesson is narrower than "measure before building" — it is
-  that a budget drawn against a change that did not happen should be redrawn
-  rather than treated as a blocker.
+  that generations were blocked. They were not: an id is a `double`, so 32 bits
+  of index under 21 of generation both fit under 2^53, and the three columns
+  that store an id whole were widened to `double` for exactly that. The lesson
+  is narrower than "measure before building" — it is that a budget drawn against
+  a change that did not happen should be redrawn rather than treated as a
+  blocker.
 - **Generator frames are the interesting case for regions.** A generator's frame
   outlives the call that made it by construction, so *everything* a generator
   captures escapes. The analysis should get that right by treating the frame as

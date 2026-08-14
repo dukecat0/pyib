@@ -462,11 +462,11 @@ it not enough.** It was sound only because ids were never reused: the watermark
 rose monotonically, so an id below it always named the object it named when it
 was handed out. Handing a row back makes a stale id valid again — in range, and
 pointing at a different object — which is precisely the class of bug the check
-exists to catch. So an id now carries a generation beside its index (24 bits and
-7, inside an `int32_t`), the row carries the generation it is on, and the
-accessor checks both. Strictly stronger than what it replaces: the old check
+exists to catch. So an id now carries a generation beside its index (32 bits and
+21, both under 2^53 in a `double`), the row carries the generation it is on, and
+the accessor checks both. Strictly stronger than what it replaces: the old check
 could never catch a stale id at all. MEMORY.md's Layer 1 has the layout and what
-the seven bits cost.
+the 21 bits cost.
 
 A tracing GC over the whole program is still the wrong fix, and not only on cost
 grounds: locals are allocas and the operand stack is an alloca, so after mem2reg

@@ -32,11 +32,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-# Iteration counts to measure at. Three points rather than two so linearity can
-# be checked: a leak per allocation is a straight line, and anything else (a
-# table doubling, a one-off buffer) is not, and would make a two-point slope a
-# fiction.
-COUNTS = (100_000, 200_000, 400_000)
+# Iteration counts to measure at. Six points rather than three so the slope can
+# settle: a per-allocation leak is a straight line, but the id tables double, so
+# the truth is a staircase and where a handful of points land on it moves the
+# slope. The figure only settles past ~800k, which is why the lower four points
+# exist to show convergence rather than to drive the ceiling.
+COUNTS = (50_000, 100_000, 200_000, 400_000, 800_000, 1_600_000)
 
 # name -> loop body
 #
@@ -175,48 +176,50 @@ SHAPES_WHOLE_PROGRAM: dict[str, str] = {
 # when the helper returns, the loop region frees `list_in_fn`'s at the top of
 # the next iteration. *Reuse* hands the table row itself back, which is what the
 # region could not do while ids had to stay monotonic.
+#
+# Measured at 50k/100k/200k/400k/800k/1.6M iterations, and the settled slope is
+# the 800k -> 1.6M pair: the figure only settles past ~800k, because the id
+# tables double and a three-point figure lands wherever the doublings put it --
+# which is exactly what made an earlier `string` ceiling wrong (12.2 B/iter on
+# three points, 0.8 settled). Each ceiling is the settled figure rounded up to a
+# round number, at least 5.0; the noise on a flat shape is ~0.02 B/iter.
 CEILINGS_WITH_REGIONS: dict[str, float] = {
-    # THESE NUMBERS MOVED WHEN THE HARNESS WAS FIXED, NOT WHEN THE COMPILER WAS.
-    # `peak_rss_bytes` used to read a floor of 10-13MB -- this interpreter's own
-    # RSS, inherited by every child it forked -- so any program that stayed
-    # under it reported three identical peaks and a slope of 0.0. Several of
-    # these shapes were passing on a number nobody had measured. The ceilings
-    # below are what they cost once the floor was removed, plus headroom.
-    #
     # The three module-level shapes are the ones the collector reaches: `xs =
     # [...]` in a module body stores into a *global*, which no region rolls
     # back, and a safepoint at the top of that loop is the only place a
     # collection can run. See runtime/collect.c.
-    "string": 10.0,
-    # 12.2, against 124 with nothing reclaimed. Not zero, and the residue is the
-    # trigger rather than a leak: collection happens once allocation since the
-    # last one passes a threshold, so a bounded amount of garbage is always in
-    # flight. Collecting at every safepoint (`PYIB_GC_STRESS=1`) takes it to
-    # about 1.
-    "list": 25.0,
-    # 33.0, against 353. Highest of the three for the same reason and more of
-    # it: a dict is nine table columns and six buffers, so a fixed amount of
-    # garbage in flight is a larger number of bytes.
-    "dict": 60.0,
+    #
+    # Settles at 0.8 B/iter (2192K@50k, 2688K@100k, 3488K@200k, 3872K@400k,
+    # 5664K@800k, 6288K@1600k). Not zero -- collection is triggered by
+    # allocation volume, so a bounded amount of garbage is always in flight --
+    # and collecting at every safepoint (`PYIB_GC_STRESS=1`) takes it to ~0.
+    "string": 5.0,
+    # 4.6 B/iter (3520K@50k, 4608K@100k, 6400K@200k, 8256K@400k, 11728K@800k,
+    # 15392K@1600k). 4.6 * 2 = 9.2, rounded to 10.0.
+    "list": 10.0,
+    # 13.5 B/iter (7504K@50k, 10512K@100k, 15072K@200k, 20384K@400k,
+    # 29808K@800k, 40576K@1600k). Highest of the three for the same reason and
+    # more of it: a dict is nine table columns and six buffers.
+    "dict": 30.0,
     # The function-scoped shapes, which regions and reuse handle between them
     # and the collector never sees -- a loop inside a function gets no
-    # safepoint. All three measure under 1 B/iter against 124, 124 and 72.
-    #
-    # A region frees the buffers when the frame or the iteration ends; reuse
-    # hands the row back so the table stops growing. Neither alone was enough:
-    # regions left 24 B/iter of string table and 180 of dict table behind, and
-    # those were the rows.
-    "list_in_call": 10.0,
-    "list_in_fn": 10.0,
-    "string_in_call": 10.0,
-    "dict_in_call": 10.0,
-    # 12.2, against 141. What is left is the instance's row in the *object*
-    # table -- class and attrs, two i32 columns the generated module owns. It is
-    # the one table with no free list and no generation, so it is the one place
-    # an id still means "every one ever handed out". Everything else about an
-    # instance comes back: its attribute storage is a slots row, and the string
-    # in it is collected.
-    "object_in_call": 25.0,
+    # safepoint. All four settle at 0.0: their RSS is flat at every count
+    # (~1264K / 1264K / 1280K / 1312K). The 5.0 ceiling is a regression
+    # threshold, not a cost -- a region or a free list that stopped reclaiming
+    # would push one of these past it.
+    "list_in_call": 5.0,
+    "list_in_fn": 5.0,
+    "string_in_call": 5.0,
+    "dict_in_call": 5.0,
+    # 4-6 B/iter (3168K@50k, 4256K@100k, 6192K@200k, 11088K@400k, 17456K@800k,
+    # 20768K@1600k) -- the noisiest shape, so 15.0 rather than the ~2x the
+    # others get. What is left is the instance's row in the *object* table, one
+    # `int32_t` class column and one `double` attrs column the generated module
+    # owns. It is the one table with no free list and no generation, so it is
+    # the one place an id still means "every one ever handed out"; everything
+    # else about an instance comes back -- its attribute storage is a slots row,
+    # and the string in it is collected.
+    "object_in_call": 15.0,
 }
 
 # Below this the slope is noise rather than a leak, and the shape of the line
@@ -224,10 +227,10 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
 FLAT_SLOPE = 4.0
 
 # A leak per allocation is a straight line, but the id tables double, so the
-# truth is a staircase and where the three measurement points land on it moves
-# the middle one -- the string shape bends 19% for that reason alone. Only a
-# bend far past that is evidence the slope describes something other than a
-# per-allocation cost.
+# truth is a staircase and where the measurement points land on it moves the
+# slope -- the string shape bends 39% over the settled region for that reason
+# alone. Only a bend far past that is evidence the slope describes something
+# other than a per-allocation cost.
 MAX_BEND = 0.5
 
 
@@ -255,12 +258,31 @@ def peak_rss_bytes(args: list[str], cwd: Path) -> int:
     That is the worst possible failure for a ratchet: it passes.
 
     `/usr/bin/time` is a ~1MB process doing the same `wait4`, which puts the
-    floor below anything worth measuring. Where it is missing the old path is
-    used and the floor is reported, so a 0.0 that means "too small to see" is
-    not mistaken for one that means "nothing leaked".
+    floor below anything worth measuring. Two binaries share that name: GNU
+    time (`-f %M`, kilobytes) on Linux, BSD time (`-l`, bytes) on macOS, so the
+    flag and the unit differ. Where it is missing the old path is used and the
+    floor is reported, so a 0.0 that means "too small to see" is not mistaken
+    for one that means "nothing leaked".
     """
     if os.path.exists(GNU_TIME):
-        # `%M` is peak RSS in kilobytes, on its own line at the end of stderr.
+        if sys.platform == "darwin":
+            # BSD time: `-l` prints `maximum resident set size` in bytes on its
+            # own line at the end of stderr.
+            result = subprocess.run(
+                [GNU_TIME, "-l", *args],
+                cwd=str(cwd),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(f"{args[0]} exited with status {result.returncode}")
+            for line in result.stderr.splitlines():
+                if "maximum resident set size" in line:
+                    return int(line.split()[0])
+            raise RuntimeError(f"BSD time did not report a peak RSS for {args[0]}")
+        # GNU time: `%M` is peak RSS in kilobytes, on its own line at the end of
+        # stderr.
         result = subprocess.run(
             [GNU_TIME, "-f", "%M", "--", *args],
             cwd=str(cwd),
@@ -285,23 +307,32 @@ def peak_rss_bytes(args: list[str], cwd: Path) -> int:
 
 def measurement_floor(cwd: Path) -> int:
     """The smallest peak this harness can distinguish from nothing."""
-    return peak_rss_bytes(["/bin/true"], cwd)
+    # `true` rather than a hard path: it is `/usr/bin/true` on macOS and a
+    # shell builtin or `/bin/true` on Linux, and `/bin/true` does not exist on
+    # macOS.
+    return peak_rss_bytes(["true"], cwd)
 
 
 def slope(points: list[tuple[int, int]]) -> float:
-    """Bytes per iteration, from the first and last points."""
-    (low_n, low_rss), (high_n, high_rss) = points[0], points[-1]
+    """Bytes per iteration, over the settled region.
+
+    The slope only settles past ~800k iterations, once the id-table doublings
+    have averaged out, so it is taken between the last two points (800k and
+    1.6M) rather than across the whole series. The lower points exist to show
+    the convergence, not to drive the number.
+    """
+    (low_n, low_rss), (high_n, high_rss) = points[-2], points[-1]
     return (high_rss - low_rss) / (high_n - low_n)
 
 
 def linearity(points: list[tuple[int, int]]) -> float:
-    """How far the middle point sits from the line through the outer two.
+    """How far the settled middle point sits from the line through its neighbours.
 
-    Reported as a fraction of the total rise. A per-allocation leak is a
-    straight line; a large deviation means the slope above is describing
-    something else, and the number should not be trusted.
+    Reported as a fraction of the rise, and taken over the last three points
+    (400k, 800k, 1.6M), where the slope has settled -- the lower points bend on
+    purpose as the id tables double, so they are not part of the check.
     """
-    (low_n, low_rss), (mid_n, mid_rss), (high_n, high_rss) = points
+    (low_n, low_rss), (mid_n, mid_rss), (high_n, high_rss) = points[-3], points[-2], points[-1]
     rise = high_rss - low_rss
     if rise <= 0:
         return 0.0
