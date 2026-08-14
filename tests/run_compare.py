@@ -116,6 +116,7 @@ def main() -> int:
         script_path.name,
         "bench_summary.py",
         "bench_compare.py",
+        "bench_memory.py",
         MEMORY_HARNESS,
     }
     tests = sorted(

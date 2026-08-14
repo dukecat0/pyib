@@ -1,4 +1,4 @@
-.PHONY: test bench compare compare-all
+.PHONY: test bench compare compare-all compare-mem compare-mem-all
 
 # Where `bench` collects hyperfine's JSON exports for the summary table.
 BENCH_EXPORTS := tests/.bench
@@ -44,3 +44,11 @@ compare:
 # column is which programs each compiler refused.
 compare-all:
 	@python3.12 tests/bench_compare.py --all --runs 5 --json $(COMPARE_EXPORTS)
+
+# Three-way *memory*: peak RSS of CPython vs pyib vs Codon, one number per
+# program. `compare` times them; this weighs them.
+compare-mem:
+	@python3.12 tests/bench_memory.py
+
+compare-mem-all:
+	@python3.12 tests/bench_memory.py --all
