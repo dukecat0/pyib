@@ -165,32 +165,7 @@ pub(crate) fn emit_path_method<'ctx>(
                     "Path.open() takes at most a mode; buffering and encoding are not modelled",
                 ));
             }
-            // The mode has to be a literal. The tag depends on it -- a read
-            // gives back the contents, a write gives back a handle -- and the
-            // lattice settles that before any code is emitted, so a mode only
-            // known at runtime has no tag to settle to. `open_mode` is the same
-            // classification `src/ir/tags.rs` read to pick it.
-            let mode = match args.first() {
-                None => crate::ir::builtins::OpenMode::Read,
-                Some(arg) => {
-                    let text = arg
-                        .known_string_id
-                        .or_else(|| const_string_id(state, arg.runtime.payload()))
-                        .map(|id| state.string_values[id].clone())
-                        .ok_or_else(|| {
-                            error_at(instruction, "Path.open() needs a literal mode")
-                        })?;
-                    crate::ir::builtins::open_mode(&text).ok_or_else(|| {
-                        error_at(
-                            instruction,
-                            format!(
-                                "Path.open() does not model mode '{text}'; \
-                                 pyib has 'r', 'w' and 'a' (with optional 'b'/'t')"
-                            ),
-                        )
-                    })?
-                }
-            };
+            let mode = open_mode_arg(state, instruction, args.first(), "Path.open()")?;
             match mode {
                 crate::ir::builtins::OpenMode::Read => emit_path_open(state, instruction, receiver),
                 crate::ir::builtins::OpenMode::Write => emit_path_open_write(state, receiver, false),

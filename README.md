@@ -130,8 +130,10 @@ exits, since there is no `OSError` to raise.
 
 `Path.open()` reads the whole file at open time, so the value it returns *is*
 the contents: `.read()` is a retag and `.close()` has nothing to release. A file
-is therefore a snapshot, not a stream — no incremental reads, no writing, and no
-global `open()`. `with` blocks work over one (`with p.open() as f:`); user
+opened for reading is therefore a snapshot, not a stream — no incremental reads.
+`Path.open("w")` (or the builtin `open(p, "w")`) hands back a live write handle,
+and the two spellings reach the same emitters. `with` blocks work over a file
+(`with p.open() as f:`); user
 defined context managers do not, since pyib does not model `__enter__`/`__exit__`.
 Sizing uses `ftell`, so a procfs file, which reports size 0, reads as empty. Attribute loads dispatch on the
 tag at runtime when it is not known at compile time, so `.name`/`.parent` work

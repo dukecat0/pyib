@@ -625,6 +625,10 @@ pub enum Builtin {
     /// which is why it is the one builtin here that evaluates to nothing a
     /// caller can use.
     Exit,
+    /// `open(path, mode)`: read a file's contents or open a live write handle.
+    /// The result tag depends on the mode, so unlike every other builtin this
+    /// one is settled from its argument -- see `open_result` in tags.rs.
+    Open,
 }
 
 impl Builtin {
@@ -644,6 +648,7 @@ impl Builtin {
             Builtin::Tuple => "tuple",
             Builtin::Reversed => "reversed",
             Builtin::Exit => "exit",
+            Builtin::Open => "open",
         }
     }
 
@@ -670,6 +675,7 @@ impl Builtin {
             // guards them against `LOAD_FAST`, because a local called `exit` is
             // a value -- the same exception `emit_load` makes.
             "exit" | "quit" => Some(Builtin::Exit),
+            "open" => Some(Builtin::Open),
             _ => None,
         }
     }

@@ -761,12 +761,19 @@ fn can_emit(
                             args.len()
                         ));
                     }
-                    if !matches!(builtin, ir::Builtin::Print | ir::Builtin::Exit)
+                    if !matches!(builtin, ir::Builtin::Print | ir::Builtin::Exit | ir::Builtin::Open)
                         && args.len() != 1
                     {
                         return Err(format!(
                             "{} takes one argument, got {}",
                             builtin.name(),
+                            args.len()
+                        ));
+                    }
+                    // `open` takes a path and an optional literal mode.
+                    if matches!(builtin, ir::Builtin::Open) && !(1..=2).contains(&args.len()) {
+                        return Err(format!(
+                            "open takes a path and an optional mode, got {}",
                             args.len()
                         ));
                     }
@@ -2494,6 +2501,26 @@ fn emit_inst<'ctx>(
                         .map_err(builder_error)?,
                         tag_const(state, TAG_BOOL),
                     )
+                }
+                // `open(path)` reads the whole file; `open(path, "w")` opens a
+                // live write handle. The path is a string or a `Path`, both of
+                // which carry a string id -- the payload both emitters read. The
+                // mode is the same classification `Path.open` uses, shared so the
+                // two spellings cannot disagree about which mode means what.
+                ir::Builtin::Open => {
+                    let instruction = placeholder_instruction("CALL", 0);
+                    let mode = open_mode_arg(state, &instruction, bound.get(1), "open()")?;
+                    match mode {
+                        crate::ir::builtins::OpenMode::Read => {
+                            emit_path_open(state, &instruction, bound[0].runtime)?
+                        }
+                        crate::ir::builtins::OpenMode::Write => {
+                            emit_path_open_write(state, bound[0].runtime, false)?
+                        }
+                        crate::ir::builtins::OpenMode::Append => {
+                            emit_path_open_write(state, bound[0].runtime, true)?
+                        }
+                    }
                 }
                 // The one builtin that does not come back. The emitter follows
                 // its `exit` call with an `unreachable`; this does not, because

@@ -426,7 +426,7 @@ and confirm an unknown keyword still refuses with a message naming it.
 
 ---
 
-### Task 7: A builtin `open()`
+### Task 7: A builtin `open()` — Done
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/ir/builtins.rs`, `src/compiler/calls.rs`

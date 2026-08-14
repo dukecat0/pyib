@@ -2822,6 +2822,16 @@ fn lower_inst(
                         | Callee::Stdlib(_)
                 )
             {
+                // `open` is the one builtin worth a specific message: its
+                // fmtparams are the most common way a keyword reaches a builtin
+                // call, and the generic refusal says nothing about which.
+                if matches!(callee, Callee::Builtin(Builtin::Open)) {
+                    return Err(lowering.refuse(
+                        Some(instruction),
+                        "open() takes a path and a mode; newline=, encoding= and buffering= \
+                         are not modelled",
+                    ));
+                }
                 return Err(lowering.refuse(
                     Some(instruction),
                     "keyword arguments are only supported on user functions, classes and methods",

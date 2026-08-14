@@ -531,6 +531,39 @@ pub(crate) fn emit_path_open<'ctx>(
     Ok(RuntimeValue::new(id, tag_const(state, TAG_FILE)))
 }
 
+/// The mode a single string-literal argument names, or the default read when
+/// there is none.
+///
+/// Shared by `Path.open` and the builtin `open`, which reach the same two
+/// emitters. The value has to be a literal because the result *tag* is settled
+/// from it -- see `open_result_from` in `src/ir/tags.rs` -- so a mode only
+/// known at runtime has no tag to settle to. `caller` names the function in the
+/// refusal.
+pub(crate) fn open_mode_arg<'ctx>(
+    state: &CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    arg: Option<&StackValueInfo<'ctx>>,
+    caller: &str,
+) -> Result<crate::ir::builtins::OpenMode, String> {
+    let Some(arg) = arg else {
+        return Ok(crate::ir::builtins::OpenMode::Read);
+    };
+    let text = arg
+        .known_string_id
+        .or_else(|| const_string_id(state, arg.runtime.payload()))
+        .map(|id| state.string_values[id].clone())
+        .ok_or_else(|| error_at(instruction, format!("{caller} needs a literal mode")))?;
+    crate::ir::builtins::open_mode(&text).ok_or_else(|| {
+        error_at(
+            instruction,
+            format!(
+                "{caller} does not model mode '{text}'; \
+                 pyib has 'r', 'w' and 'a' (with optional 'b'/'t')"
+            ),
+        )
+    })
+}
+
 /// `Path.open("w")` / `Path.open("a")`: a live handle rather than a snapshot.
 ///
 /// The mirror of `emit_path_open`, and deliberately not built the same way. A

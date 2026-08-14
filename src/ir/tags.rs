@@ -211,6 +211,8 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         // what the value left on the stack has to be tagged as, and because it
         // is what CPython's `exit` would return if it returned.
         Builtin::Exit => Tag::None,
+        // Settled from the mode argument instead -- see the `CallBuiltin` arm.
+        Builtin::Open => Tag::File,
     }
 }
 
@@ -225,14 +227,14 @@ fn builtin_tag(builtin: Builtin) -> Tag {
 /// The reason it is worth having: `path.strip().upper()` chains, and without a
 /// result tag the second call sees an unknown receiver and the whole unit falls
 /// back over a method the first call already proved was a string's.
-/// What `Path.open(...)` gives back, which is decided by its mode argument.
+/// What `Path.open(...)` or `open(...)` gives back, decided by its mode argument.
 ///
 /// No argument is `"r"`, so the common `p.open()` keeps the tag it always had.
 /// A mode that is not a literal, or is one pyib does not model, settles as
-/// `File` here and is refused by `can_emit` — the refusal is the honest answer
+/// `File` here and is refused at emission — the refusal is the honest answer
 /// and it wants a message naming the mode, which this has no way to produce.
-fn open_result(func: &Func, args: &[ValueId]) -> Tag {
-    let Some(mode) = args.first() else {
+fn open_result_from(func: &Func, mode: Option<&ValueId>) -> Tag {
+    let Some(mode) = mode else {
         return Tag::File;
     };
     match const_str(func, *mode).and_then(super::builtins::open_mode) {
@@ -722,7 +724,7 @@ pub fn infer_tags_full(
                                 // `can_emit` refuses anything else — so reading
                                 // it here is reading a constant, not guessing.
                                 match (receiver, name.as_str()) {
-                                    (Tag::Path, "open") => open_result(func, args),
+                                    (Tag::Path, "open") => open_result_from(func, args.first()),
                                     _ => method_result(receiver, name),
                                 }
                             }
@@ -750,8 +752,17 @@ pub fn infer_tags_full(
                         };
                         changed |= widen(&mut values, *dst, tag)
                     }
-                    Inst::CallBuiltin { dst, builtin, .. } => {
-                        changed |= widen(&mut values, *dst, builtin_tag(*builtin))
+                    Inst::CallBuiltin { dst, builtin, args, .. } => {
+                        // `open` is the one builtin whose result tag depends on
+                        // an argument: the mode picks a read snapshot or a write
+                        // handle. Read as a literal, exactly as `Path.open`'s
+                        // arm above does; a non-literal mode settles as `File`
+                        // and is refused at emission.
+                        let tag = match builtin {
+                            Builtin::Open => open_result_from(func, args.get(1)),
+                            _ => builtin_tag(*builtin),
+                        };
+                        changed |= widen(&mut values, *dst, tag)
                     }
                     // Both render text, whatever they were handed.
                     Inst::FormatValue { dst, .. } | Inst::BuildString { dst, .. } => {

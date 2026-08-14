@@ -41,6 +41,15 @@ with target.open("a") as handle:
     handle.write("appended\n")
 print(target.open().read())
 
+# The builtin `open()` reaches the same two emitters the method does, so the
+# two spellings produce the same file. A string path and a `Path` path both
+# carry a string id, which is the whole of what either emitter reads.
+builtin_file = root / "builtin.txt"
+with open(builtin_file, "w") as handle:
+    handle.write("via builtin\n")
+print(open(builtin_file).read())
+print(open(builtin_file).read() == builtin_file.open().read())
+
 # Without `with`, closing by hand. Closing twice is a no-op, as in CPython.
 manual = root / "manual.txt"
 handle = manual.open("w")
