@@ -584,9 +584,10 @@ immediately. The suite is the safety net that makes this tractable.
    stored into `self`; a parameter is the caller's, so the analysis will not
    free it. That one is interprocedural rather than structural.
 
-   *The eight bytes are gone: the object table moved into the runtime and got a
-   free list and a generation like the other four — see the open questions.
-   `object_in_call` measures 1.5 B/iter now.*
+   *Both halves are gone. The object table moved into the runtime and got a free
+   list and a generation like the other four, and the interprocedural half —
+   reclaiming a call result at the store that kills it — landed after it. See
+   the open questions; `object_in_call` measures 1.5 B/iter now.*
 5. **The collector.** *Done, at safepoints — which is not where this document
    said it would run, and the difference is the whole of what was learned.*
 
@@ -733,10 +734,10 @@ immediately. The suite is the safety net that makes this tractable.
   too — `collect.c` reads the table directly, the way it already read the list
   and dict ones.
 
-  What this does *not* fix: an instance that is never reclaimed now costs 4 bytes
-  more than before, for the generation column. That shows only on the shape
-  nothing frees — see the interprocedural bullet below — where it is 4 bytes
-  against a 68-byte leak.
+  What this did *not* fix, at the time: an instance that is never reclaimed cost
+  4 bytes more than before, for the generation column, which showed on the one
+  shape nothing freed — `benchmark_objects` went 28.0MB to 29.8MB. The
+  interprocedural bullet below closed that shape, and the 4 bytes with it.
 - **Instances are traced but not swept.** The collector has no object mark
   bitmap, so an unreachable row comes back through its region rather than
   through a collection. Tracing still happens, because the storage behind a row
@@ -756,9 +757,66 @@ immediately. The suite is the safety net that makes this tractable.
   the caller's region*, reclaimed by the caller's `RegionExit`; the analysis
   reports the intraprocedural truth because that is what it can see. A later
   refinement should distinguish "promoted to the caller" from "escapes the
-  program" so the report stops understating itself. The same imprecision cuts
-  the other way for call *results*, which are treated as owned elsewhere and so
-  never reclaimed by their caller — the interprocedural step fixes both.
+  program" so the report stops understating itself. The report still
+  understates; the *reclamation* half is done — see below.
+- ~~**Call results are never reclaimed by their caller.**~~ **Done, for the one
+  shape that mattered.** `p = p.shifted(...)` in a loop allocated in the callee,
+  returned it, and rebound — so the callee's region could not take it (returned)
+  and the caller's would not (a call result is owned elsewhere). Nothing freed
+  it: `benchmark_objects` grew by 68 bytes an iteration, 28MB over 400,000, and
+  it was the last program in the corpus not flat.
+
+  The obvious fix is wrong, and worth recording. Tracking the call result in the
+  *loop* region frees it while `p` is still live — `p` is read at the top of the
+  next iteration, which is exactly the `across_a_loop` miscompile stage 3
+  records. Tracking it in the *frame* region is sound and useless: it frees at
+  the return, 400,000 instances too late. The value does not die at either
+  boundary. It dies **at the store**, which is where the free now goes:
+  `pyib_release_value`, the only reclamation in the compiler that is not a
+  region.
+
+  Two things make it sound, and both are conservative by construction:
+
+  * `returns_fresh` — the second interprocedural summary, one walk per function
+    beside `retains_receiver`. A method qualifies when every value it returns
+    *is* an allocation of its own frame and nothing but the return ever mentions
+    it. Keyed by bare method name, like `Receivers`, so one implementation that
+    hands back something it borrowed disqualifies the name everywhere.
+  * `rebind_reclaimable_locals` — a local qualifies when it is not a parameter,
+    every value stored into it is fresh and that store is the value's only use,
+    and every value *loaded* out of it is only ever read. "Only ever read" is a
+    whitelist of two — an attribute access, and a call to a method that provably
+    does not keep its receiver — defaulting to no. Anything else is a possible
+    second name and is refused without being enumerated.
+
+  The last occupant is released at the frame's exit rather than by a rebind that
+  never comes; `tests/memory_growth.py`'s `object_in_call` ratchet caught that
+  omission immediately, going 1.5 → 21.8 B/iter the moment those values stopped
+  being region temporaries. One owner per value is the invariant: a value a
+  reclaimed local owns is removed from the region's set, or the second release
+  would land on a row the first one freed and something else has since been
+  given.
+
+  `benchmark_objects`: 28.8MB → **2.05MB**, and 8.4ms → **6.9ms** — a table that
+  stops growing stays in cache. `tests/object_rebind.py` is the adversarial
+  half: eight shapes that each make a second name for the instance by a
+  different route, of which exactly three are reclaimed and five refused.
+
+  Still narrow, deliberately. `return p` after a local does not qualify (the
+  return has to *be* the allocation), and only `CallMethod` results can be taken
+  — a `CallStatic` name may be bare or qualified and resolving it needs the
+  calling unit's module, which is the same line `Receivers` draws.
+- **A constructor that keeps `self` was not an escape, and that was a
+  segfault.** Found while writing the tests above, and older than any of this
+  work. `CallMethod` consults `Receivers` before letting a receiver stay, but
+  `Construct` is its own instruction and never asked — so `registry.append(self)`
+  inside an `__init__` left the instance reported as dying with the frame that
+  built it. The region freed it, and reading one back out of the global crashed.
+  Three lines: a `Construct` whose `__init__` can retain now escapes, and so
+  does a `CallValue` on a class. `tests/object_rebind_retained_init.py` holds
+  it. The lesson is about the *shape* of the hole rather than the hole: every
+  other route by which an instance can leave asks the summary, and the one that
+  did not was the one that is not a call.
 - **The NaN box was recorded here as a dependency, and it was not one.** Layer
   1's bit budget was drawn against the box's payload, and when the box was
   built, measured and reverted (DESIGN.md's *Stage 4*) this document concluded

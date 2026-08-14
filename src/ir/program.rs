@@ -120,6 +120,38 @@ struct Entry {
 ///
 /// A unit that did not lower is disqualifying for the same reason: there is no
 /// body to summarise, so the honest answer about it is "might".
+/// Method names whose every implementation hands back an allocation of its own.
+///
+/// Same shape and same conservatism as [`safe_receivers`]: by bare name because
+/// `CallMethod` dispatches on one, and a single implementation that returns
+/// something it did not build disqualifies the name for every class.
+///
+/// Methods only. A plain function's name in `CallStatic` may be bare or already
+/// qualified, and resolving it needs the calling unit's module — so a static
+/// call's result is still treated as owned elsewhere. That is the same line
+/// `Receivers` draws, and widening both is one change rather than two.
+fn fresh_returns(program: &Program) -> BTreeSet<String> {
+    let mut fresh: BTreeSet<String> = BTreeSet::new();
+    let mut borrowed: BTreeSet<String> = BTreeSet::new();
+    for entry in &program.entries {
+        let Some(method) = method_name(&entry.name) else {
+            continue;
+        };
+        match &entry.lowered {
+            Lowered::Ok { func, tags, .. }
+                if escape::returns_fresh(func, tags, program.receivers()) =>
+            {
+                fresh.insert(method.to_owned());
+            }
+            _ => {
+                borrowed.insert(method.to_owned());
+            }
+        }
+    }
+    fresh.retain(|method| !borrowed.contains(method));
+    fresh
+}
+
 fn safe_receivers(program: &Program) -> BTreeSet<String> {
     let mut safe: BTreeSet<String> = BTreeSet::new();
     let mut retaining: BTreeSet<String> = BTreeSet::new();
@@ -200,6 +232,7 @@ pub struct Program {
     returns: ReturnTags,
     origins: HashMap<String, Origins>,
     receivers: escape::Receivers,
+    fresh: escape::Fresh,
 }
 
 impl Program {
@@ -260,8 +293,10 @@ impl Program {
             returns: ReturnTags::new(),
             origins: HashMap::new(),
             // Nothing summarised yet, and until something is, every method is
-            // assumed to keep its receiver.
+            // assumed to keep its receiver and to hand back something it
+            // borrowed.
             receivers: escape::Receivers::Unknown,
+            fresh: escape::Fresh::Unknown,
         };
 
         // A global's type is whatever any unit writes to it, and a parameter's
@@ -352,6 +387,10 @@ impl Program {
         // tags -- a method body's own allocations are judged by the same
         // lattice as everything else.
         program.receivers = escape::Receivers::KnownSafe(safe_receivers(&program));
+        // After the receivers, and reading them: whether a constructed instance
+        // may be given away depends on whether `__init__` kept it, which is a
+        // receiver question. One direction only, so no fixpoint between them.
+        program.fresh = escape::Fresh::KnownFresh(fresh_returns(&program));
 
         program
     }
@@ -454,6 +493,14 @@ impl Program {
     /// the frame that built it. Everything not named is assumed to keep it.
     pub fn receivers(&self) -> &escape::Receivers {
         &self.receivers
+    }
+
+    /// Which methods provably hand back an allocation the caller may own.
+    ///
+    /// What lets a call result be reclaimed at all — without it, `p = f()` in a
+    /// loop is a value no region on either side of the call will take.
+    pub fn fresh(&self) -> &escape::Fresh {
+        &self.fresh
     }
 
     /// Every unit and its outcome, in the order the units arrived.

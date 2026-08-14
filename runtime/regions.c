@@ -114,6 +114,23 @@ static void pyib_release(double id, int32_t kind) {
     }
 }
 
+/* Free one value the compiler proved dead, outside any region.
+ *
+ * The region log is the wrong instrument for a value that dies *during* an
+ * iteration rather than at its end. `p = p.shifted(...)` kills the instance `p`
+ * held the moment the slot is rewritten, but `p` is live at the loop header --
+ * so the iteration's rollback must not take it, and the frame's rollback comes
+ * 400,000 instances too late. The compiler emits a call here instead, at the
+ * store, having proved the slot was the value's only name.
+ *
+ * Nothing is logged, so this is the one release with no region behind it: what
+ * makes that sound is the proof at the call site, not anything visible here. A
+ * tag with no table behind it -- a number, a bool, the zero a local starts life
+ * holding -- falls through the switch and costs a compare. */
+void pyib_release_value(double id, int32_t tag) {
+    pyib_release(id, tag);
+}
+
 void pyib_region_exit(int32_t mark) {
     if (mark < 0 || mark > pyib_region_log_len) {
         return;

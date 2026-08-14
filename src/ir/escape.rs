@@ -137,6 +137,278 @@ impl Receivers {
     }
 }
 
+/// Which methods hand back a value the caller may treat as its own.
+///
+/// The counterpart of [`Receivers`], and the second interprocedural fact the
+/// analysis knows. `Receivers` asks whether a call keeps something; this asks
+/// whether it *gives* something away outright — whether the value it returns
+/// was built in the callee's own frame and is reachable from nowhere else.
+///
+/// It exists for one shape, and the shape is the reason `benchmark_objects`
+/// kept 68 bytes an iteration when everything else in the corpus was flat:
+///
+/// ```python
+/// p = p.shifted(...)   # in a loop
+/// ```
+///
+/// The instance is allocated in `shifted`, which returns it — so `shifted`'s
+/// region cannot take it. It arrives in the caller as a *call result*, which
+/// the analysis treats as owned elsewhere, so the caller's region will not
+/// either. Nothing frees it, and the loop grows by one instance an iteration.
+/// Knowing the callee built it fresh is what lets the caller take ownership.
+///
+/// By bare method name, for the same reason `Receivers` is: `CallMethod`
+/// dispatches on one, so two classes with a `copy()` are one entry and either
+/// of them returning something it did not build disqualifies both.
+#[derive(Clone, Debug, Default)]
+pub enum Fresh {
+    /// Nothing summarised, so no call result may be taken. The safe default,
+    /// and what every call result was before this existed.
+    #[default]
+    Unknown,
+    /// These provably hand back an allocation of their own. Anything not named
+    /// is assumed not to.
+    KnownFresh(BTreeSet<String>),
+}
+
+impl Fresh {
+    fn gives_away(&self, method: &str) -> bool {
+        match self {
+            Fresh::Unknown => false,
+            Fresh::KnownFresh(names) => names.contains(method),
+        }
+    }
+}
+
+/// The instruction that defines `value`, if any does.
+fn defining_inst<'a>(func: &'a Func, value: ValueId) -> Option<&'a Inst> {
+    func.blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .find(|inst| inst.defined_value() == Some(value))
+}
+
+/// Whether `value` is an allocation this frame made and nothing else can reach
+/// through the act of making it.
+///
+/// The `__init__` clause is the one that is not obvious. `Construct` records
+/// its *arguments* as escaping, but says nothing about the instance — and an
+/// `__init__` that does `registry.append(self)` has put the instance somewhere
+/// the caller cannot see. `Receivers` already summarises exactly that question
+/// for every method including `__init__`, so this asks it rather than assuming.
+fn is_fresh_allocation(
+    func: &Func,
+    tags: &TagInfo,
+    receivers: &Receivers,
+    value: ValueId,
+) -> bool {
+    let Some(inst) = defining_inst(func, value) else {
+        return false;
+    };
+    if allocates(inst, tags).is_none() {
+        return false;
+    }
+    let constructs_instance = matches!(inst, Inst::Construct { .. })
+        || matches!(inst, Inst::CallValue { callee, .. } if tags.tag(*callee) == Tag::Class);
+    if constructs_instance && receivers.can_retain("__init__") {
+        return false;
+    }
+    true
+}
+
+/// Whether the only thing that ever looks at `value` is a `Return` of it.
+///
+/// Deliberately blunt. A returned allocation that is *also* stored in a global,
+/// appended to a list or passed along an edge is reachable by a second route,
+/// and the caller taking ownership of it would free something still named. The
+/// cheapest sound way to rule all of that out at once is to require that
+/// nothing but the return ever mentions it.
+fn used_only_by_returns(func: &Func, value: ValueId) -> bool {
+    for block in &func.blocks {
+        if block
+            .insts
+            .iter()
+            .any(|inst| inst.used_values().contains(&value))
+        {
+            return false;
+        }
+        // Edge arguments count as uses, so a value carried into a block
+        // parameter fails here rather than silently qualifying.
+        if block.term.used_values().contains(&value)
+            && !matches!(&block.term, Terminator::Return(returned) if *returned == value)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether this function's every return hands back an allocation of its own.
+///
+/// One walk, like [`retains_receiver`], and deliberately not a fixpoint: a
+/// function whose return came from a call it made is answered "no", which is
+/// the safe direction.
+///
+/// Narrow on purpose. The returned value has to *be* the allocation, so
+/// `return Point(x, y)` qualifies and `p = Point(x, y); return p` does not —
+/// the second is a store and a load, and joining them is the kind of precision
+/// that wants proving rather than asserting. Widening it is future work; every
+/// case it misses simply leaks as it does today.
+pub fn returns_fresh(func: &Func, tags: &TagInfo, receivers: &Receivers) -> bool {
+    if func.is_generator {
+        return false;
+    }
+    let mut returns_anything = false;
+    for block in &func.blocks {
+        let Terminator::Return(value) = &block.term else {
+            continue;
+        };
+        returns_anything = true;
+        if !is_fresh_allocation(func, tags, receivers, *value)
+            || !used_only_by_returns(func, *value)
+        {
+            return false;
+        }
+    }
+    returns_anything
+}
+
+/// Whether every use of `value` merely *reads* the thing it names.
+///
+/// A whitelist of two, defaulting to no, because this is the guard that decides
+/// whether a second reference to an instance can exist. Reading an attribute
+/// and calling a method that provably does not keep its receiver are the two
+/// uses that provably create no alias; anything else — a store into another
+/// local, an append, an edge argument, a return — might, and is refused
+/// without being enumerated.
+fn uses_are_reads_only(func: &Func, receivers: &Receivers, value: ValueId) -> bool {
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if !inst.used_values().contains(&value) {
+                continue;
+            }
+            let reads_only = match inst {
+                Inst::GetAttr { obj, .. } => *obj == value,
+                Inst::CallMethod { obj, name, args, generator, .. } => {
+                    *obj == value
+                        && !*generator
+                        && !receivers.can_retain(name)
+                        && !args.contains(&value)
+                }
+                _ => false,
+            };
+            if !reads_only {
+                return false;
+            }
+        }
+        if block.term.used_values().contains(&value) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Locals whose previous value dies the moment they are reassigned.
+///
+/// MEMORY.md's interprocedural case. A region cannot reclaim `p` in
+/// `p = p.shifted(...)`: `p` is live at the loop header, so the value the
+/// previous iteration left in it is still readable and rolling the iteration
+/// back would free it. But the moment `p` is *rebound*, the value it held is
+/// unreachable — provided nothing else ever got hold of it, which is what the
+/// conditions below establish.
+///
+/// A local qualifies when all of:
+///
+///   * it is not a parameter, so what it holds is not the caller's;
+///   * every value stored into it is a fresh allocation — this frame's, or one
+///     a `Fresh` method handed over — and that store is the value's only use,
+///     so no other name for it was ever made;
+///   * every value loaded out of it is only ever read: an attribute access, or
+///     a call to a method that provably does not keep its receiver.
+///
+/// The conservative direction is refusing, which leaks exactly as today.
+///
+/// This is *not* a general last-use analysis and does not try to be. It answers
+/// one question — "can the slot's previous occupant still be named?" — and the
+/// answer is no only when the value never left the slot.
+pub fn rebind_reclaimable_locals(
+    func: &Func,
+    tags: &TagInfo,
+    receivers: &Receivers,
+    fresh: &Fresh,
+) -> BTreeSet<LocalId> {
+    // A module body's locals are globals, and a generator's frame outlives the
+    // call — in both, the slot's previous occupant can still be named by
+    // something this function cannot see.
+    if func.is_module_body || func.is_generator {
+        return BTreeSet::new();
+    }
+    let caller_owned: BTreeSet<LocalId> = (0..func.param_count as u32)
+        .map(LocalId)
+        .chain(func.vararg)
+        .collect();
+
+    let mut stored: BTreeMap<LocalId, Vec<ValueId>> = BTreeMap::new();
+    let mut loaded: BTreeMap<LocalId, Vec<ValueId>> = BTreeMap::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            match inst {
+                Inst::StoreLocal { local, val } => stored.entry(*local).or_default().push(*val),
+                Inst::LoadLocal { dst, local } => loaded.entry(*local).or_default().push(*dst),
+                _ => {}
+            }
+        }
+    }
+
+    stored
+        .iter()
+        .filter(|(local, _)| !caller_owned.contains(local))
+        .filter(|(local, values)| {
+            values.iter().all(|value| {
+                let owned = match defining_inst(func, *value) {
+                    Some(Inst::CallMethod { name, generator, .. }) => {
+                        !*generator && fresh.gives_away(name)
+                    }
+                    _ => is_fresh_allocation(func, tags, receivers, *value),
+                };
+                // The store into this local has to be the whole life of the
+                // value: anything else that mentions it is a second name.
+                owned && stores_only_into(func, *value, **local)
+            })
+        })
+        .filter(|(local, _)| {
+            loaded
+                .get(local)
+                .map(|loads| {
+                    loads
+                        .iter()
+                        .all(|load| uses_are_reads_only(func, receivers, *load))
+                })
+                .unwrap_or(true)
+        })
+        .map(|(local, _)| *local)
+        .collect()
+}
+
+/// Whether `value`'s only use is being stored into `local`.
+fn stores_only_into(func: &Func, value: ValueId, local: LocalId) -> bool {
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if !inst.used_values().contains(&value) {
+                continue;
+            }
+            match inst {
+                Inst::StoreLocal { local: target, val } if *val == value && *target == local => {}
+                _ => return false,
+            }
+        }
+        if block.term.used_values().contains(&value) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Whether this function lets the receiver it was called on outlive the call.
 ///
 /// Asked of a method, whose receiver is its first parameter. The body is walked
@@ -460,7 +732,18 @@ fn escaping_values_seeded(
                     for arg in args {
                         escape(&mut escaping, *arg, Reason::PassedTo(class.clone()));
                     }
-                    let _ = dst;
+                    // The instance itself leaves if `__init__` put it
+                    // somewhere. `registry.append(self)` in a constructor is
+                    // the same hazard `CallMethod` consults `receivers` about,
+                    // and nothing at the construction site says it happened --
+                    // but a `Construct` is its own instruction, so it did not
+                    // ask, and an instance a constructor had registered was
+                    // reported as dying with the frame that built it. The
+                    // region then freed it while a global still named it, and
+                    // reading one back segfaulted.
+                    if receivers.can_retain("__init__") {
+                        escape(&mut escaping, *dst, Reason::PassedTo(class.clone()));
+                    }
                 }
                 // A call through a value. A known class callee constructs a
                 // fresh instance in this frame, exactly like `Construct` -- the
@@ -479,7 +762,15 @@ fn escaping_values_seeded(
                                     Reason::PassedTo("a class value".to_owned()),
                                 );
                             }
-                            let _ = dst;
+                            // Same as `Construct` above: a constructor that
+                            // keeps `self` takes the instance with it.
+                            if receivers.can_retain("__init__") {
+                                escape(
+                                    &mut escaping,
+                                    *dst,
+                                    Reason::PassedTo("a class value".to_owned()),
+                                );
+                            }
                         }
                         Tag::ExcClass => {
                             for arg in args {

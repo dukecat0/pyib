@@ -825,6 +825,7 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         &origins,
         program.degen(&unit.name),
         program.receivers(),
+        program.fresh(),
     )?;
     Ok(None)
 }
@@ -841,6 +842,10 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // this function. Without it an instance passed to any method at all has to
     // be assumed to have left.
     receivers: &ir::escape::Receivers,
+    // Whether a method hands back an allocation of its own, so a call result
+    // can be owned by the caller rather than by nobody. The second
+    // whole-program fact, and what makes `p = p.shifted(...)` reclaimable.
+    fresh: &ir::escape::Fresh,
 ) -> Result<(), String> {
     let function = *state
         .functions
@@ -982,7 +987,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // analysis calls frame-local is still reachable from a local after the next
     // resume, so freeing at the step's return would be a use-after-free. Both
     // are exclusions of the region, not of the analysis -- see MEMORY.md.
-    let region = frame_region(state, func, tags, receivers)?;
+    let region = frame_region(state, func, tags, receivers, fresh)?;
     // Where the collector may run in this unit. Empty for everything but a
     // module body, and empty there too unless the program's roots are all
     // reachable -- `safepoint_blocks` decides both.
@@ -1184,6 +1189,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             generator.as_ref().map(|(_, frame)| frame.state_ptr),
             degen,
             &region,
+            &slots,
         )?;
 
         // The pad, once the block that raises into it is complete: it hands the
@@ -1391,15 +1397,35 @@ fn frame_region<'ctx>(
     func: &ir::Func,
     tags: &ir::tags::TagInfo,
     receivers: &ir::escape::Receivers,
+    fresh: &ir::escape::Fresh,
 ) -> Result<FrameRegion<'ctx>, String> {
     if func.is_generator || func.is_module_body {
         return Ok(FrameRegion {
             mark: None,
             temporaries: Default::default(),
+            reclaimed_locals: Default::default(),
             loop_marks: HashMap::new(),
         });
     }
     let sites = ir::escape::analyse(func, tags, receivers);
+    // Locals whose previous occupant dies at every rebind. These are freed at
+    // the store rather than by any region -- see `release_before_rebind`.
+    let reclaimed_locals = ir::escape::rebind_reclaimable_locals(func, tags, receivers, fresh);
+    // An allocation that a reclaimed local takes ownership of must *not* also be
+    // a region temporary, or it would be released twice: once at the rebind and
+    // again when the frame rolls back. The second release would land on a row
+    // the first one freed and something else has since been given, which is a
+    // live instance freed -- the one way this optimisation could corrupt rather
+    // than leak. One owner per value, and the rebind is the earlier one.
+    let owned_by_a_local: std::collections::BTreeSet<ir::ValueId> = func
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .filter_map(|inst| match inst {
+            ir::Inst::StoreLocal { local, val } if reclaimed_locals.contains(local) => Some(*val),
+            _ => None,
+        })
+        .collect();
     // One log serves both region kinds, which is what keeps the runtime from
     // needing to know they exist -- but only if everything appended during an
     // iteration is safe for that iteration's exit to free. So an allocation
@@ -1414,13 +1440,15 @@ fn frame_region<'ctx>(
             false => site.escapes_frame.is_none(),
         })
         .map(|site| site.value)
+        .filter(|value| !owned_by_a_local.contains(value))
         .collect();
-    if temporaries.is_empty() {
+    if temporaries.is_empty() && reclaimed_locals.is_empty() {
         // Nothing to free, so nothing to open. Keeps a call out of every
         // function that merely does arithmetic.
         return Ok(FrameRegion {
             mark: None,
             temporaries,
+            reclaimed_locals,
             loop_marks: HashMap::new(),
         });
     }
@@ -1443,17 +1471,26 @@ fn frame_region<'ctx>(
             .map_err(builder_error)?;
         loop_marks.insert(header, slot);
     }
-    let mark = state
-        .builder
-        .build_call(state.rt.get("pyib_region_enter"), &[], "region_mark")
-        .map_err(builder_error)?
-        .try_as_basic_value()
-        .basic()
-        .ok_or_else(|| "pyib_region_enter returned void".to_owned())?
-        .into_int_value();
+    // A function with reclaimed locals and no temporaries needs no region at
+    // all: a rebind release is a call at a store, with nothing logged and
+    // nothing to roll back.
+    let mark = match temporaries.is_empty() {
+        true => None,
+        false => Some(
+            state
+                .builder
+                .build_call(state.rt.get("pyib_region_enter"), &[], "region_mark")
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_region_enter returned void".to_owned())?
+                .into_int_value(),
+        ),
+    };
     Ok(FrameRegion {
-        mark: Some(mark),
+        mark,
         temporaries,
+        reclaimed_locals,
         loop_marks,
     })
 }
@@ -1471,6 +1508,12 @@ fn frame_region<'ctx>(
 struct FrameRegion<'ctx> {
     mark: Option<inkwell::values::IntValue<'ctx>>,
     temporaries: std::collections::BTreeSet<ir::ValueId>,
+    /// Locals whose previous occupant is released at every rebind, because the
+    /// analysis proved the slot was that value's only name. Freed at the store
+    /// and never logged, so these are outside the region system entirely --
+    /// which is the point: what dies here dies mid-iteration, and a region can
+    /// only free at a boundary.
+    reclaimed_locals: std::collections::BTreeSet<ir::types::LocalId>,
     /// A slot per loop header holding that loop's mark, so an iteration can
     /// free what the previous one left. An alloca rather than an SSA value
     /// because the header is reached both from outside the loop and from its
@@ -1497,6 +1540,60 @@ impl<'ctx> FrameRegion<'ctx> {
             .build_call(
                 state.rt.get("pyib_region_track"),
                 &[value.payload().into(), value.tag().into()],
+                "",
+            )
+            .map_err(builder_error)?;
+        Ok(())
+    }
+
+    /// Release what a local holds, immediately before it is overwritten.
+    ///
+    /// The whole of MEMORY.md's interprocedural case, and the only reclamation
+    /// in the compiler that is not a region: `p = p.shifted(...)` kills the
+    /// instance `p` held at the store, which is neither the end of the
+    /// iteration (the loop rolls back before the store, and `p` is live across
+    /// the header anyway) nor the end of the frame (400,000 iterations too
+    /// late). So the free goes exactly where the death is.
+    ///
+    /// What makes it sound is entirely `rebind_reclaimable_locals`: the slot is
+    /// the value's only name, so overwriting the slot is the last reference
+    /// going away. Nothing is checked here, the same division regions keep.
+    ///
+    /// The slot's tag is what decides -- a local starts life zeroed, which is
+    /// `TAG_FLOAT`, so the first rebind releases nothing without needing a
+    /// branch to say so.
+    fn release_before_rebind(
+        &self,
+        state: &CompilerState<'ctx>,
+        local: ir::types::LocalId,
+        slot: &Slot<'ctx>,
+    ) -> Result<(), String> {
+        if !self.reclaimed_locals.contains(&local) {
+            return Ok(());
+        }
+        self.release_slot(state, slot)
+    }
+
+    /// Release whatever a slot currently holds.
+    ///
+    /// Shared by the rebind and by the frame's exit, which are the two moments
+    /// a reclaimed local's occupant dies: overwritten, or gone with the frame.
+    fn release_slot(&self, state: &CompilerState<'ctx>, slot: &Slot<'ctx>) -> Result<(), String> {
+        let previous = state
+            .builder
+            .build_load(state.f64_type, slot.value, "dead_value")
+            .map_err(builder_error)?
+            .into_float_value();
+        let tag = state
+            .builder
+            .build_load(state.i32_type, slot.tag, "dead_value_tag")
+            .map_err(builder_error)?
+            .into_int_value();
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_release_value"),
+                &[previous.into(), tag.into()],
                 "",
             )
             .map_err(builder_error)?;
@@ -1578,7 +1675,21 @@ impl<'ctx> FrameRegion<'ctx> {
     /// Free everything the frame allocated and did not let out. Emitted before
     /// a `Return`; a frame left by an exception simply does not reach one, and
     /// leaks its region rather than unbalancing anyone else's.
-    fn exit(&self, state: &CompilerState<'ctx>) -> Result<(), String> {
+    ///
+    /// A reclaimed local's *last* occupant is freed here rather than by the
+    /// region, because the region does not own it -- the rebind release does,
+    /// and the last one never gets rebound. Without this the shape that only
+    /// ever stores the local once per call leaks every instance it builds,
+    /// which is precisely what the `object_in_call` ratchet caught: 1.5 B/iter
+    /// became 21.8 the moment these values stopped being region temporaries.
+    ///
+    /// Releasing at the return is sound for exactly the reason the rebind is:
+    /// the slot was the value's only name, and `uses_are_reads_only` refused
+    /// the local outright if anything returned it or passed it along an edge.
+    fn exit(&self, state: &CompilerState<'ctx>, slots: &[Slot<'ctx>]) -> Result<(), String> {
+        for local in &self.reclaimed_locals {
+            self.release_slot(state, &slots[local.0 as usize])?;
+        }
         let Some(mark) = self.mark else {
             return Ok(());
         };
@@ -1743,6 +1854,10 @@ fn emit_inst<'ctx>(
         ir::Inst::StoreLocal { local, val } => {
             let runtime = lookup(values, *val, &func.name)?;
             let slot = &slots[local.0 as usize];
+            // Before the store, while the slot still names the dying value --
+            // and after `val` was computed, so a value built *from* the old one
+            // is already in hand.
+            region.release_before_rebind(state, *local, slot)?;
             state
                 .builder
                 .build_store(slot.value, runtime.payload())
@@ -2697,6 +2812,7 @@ fn emit_terminator<'ctx>(
     gen_state_ptr: Option<PointerValue<'ctx>>,
     degen: Option<&ir::degen::Degen>,
     region: &FrameRegion<'ctx>,
+    slots: &[Slot<'ctx>],
 ) -> Result<(), String> {
     match term {
         ir::Terminator::Jump { target, args } => {
@@ -2737,7 +2853,7 @@ fn emit_terminator<'ctx>(
             // Before the return itself, and after the value is in hand: what is
             // being returned escapes by definition, so it is not tracked, and
             // freeing the frame's temporaries cannot touch it.
-            region.exit(state)?;
+            region.exit(state, slots)?;
             // A generator returning means it is *exhausted*, not that it
             // produced a value, and the flag is what the driving loop reads to
             // stop -- `emit_unit_return`'s generator path, which this cannot

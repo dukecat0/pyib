@@ -427,6 +427,10 @@ extern int32_t pyib_gc_disabled;
  * on behalf of a frame that has not exited, and at a module-body safepoint
  * there is no such frame -- but that is a fact about where safepoints go, not
  * about regions, so the collector reads the log rather than assuming it. */
+/* Release one value by tag, with no region involved -- emitted at a store that
+ * the compiler proved kills the slot's previous occupant. See regions.c. */
+void pyib_release_value(double id, int32_t tag);
+
 int32_t pyib_region_tracked_count(void);
 void pyib_region_tracked_at(int32_t index, double *out_id, int32_t *out_kind);
 

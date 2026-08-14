@@ -191,6 +191,9 @@ runtime_api! {
     fn pyib_region_enter() -> I32;
     fn pyib_region_track(id: F64, tag: I32) -> Void;
     fn pyib_region_exit(mark: I32) -> Void;
+    // Outside any region: the value a store is about to overwrite, when the
+    // analysis proved the slot was its only name. See `rebind_reclaimable_locals`.
+    fn pyib_release_value(id: F64, tag: I32) -> Void;
 
     // The collector -- MEMORY.md Layer 2, in runtime/collect.c. Everything the
     // runtime cannot see for itself is registered from `main`: the module
