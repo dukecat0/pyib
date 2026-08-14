@@ -30,12 +30,12 @@ pub(crate) const TAG_PATH: u64 = 12;
 /// named directly; this tag exists for the case where the class travels --
 /// returned from a function, stored in a variable, and only then called.
 pub(crate) const TAG_CLASS: u64 = 13;
-/// An open file. The payload is the string id of its *contents*, read in full
-/// by `Path.open()`, so `.read()` is a retag and `.close()` has nothing to do.
-/// That makes a file a snapshot rather than a stream: incremental reads and
-/// writing are not modelled, and a file changed between open and read is not
-/// observed. It covers `with p.open() as f: f.read()`, which is the shape
-/// config-reading code uses.
+/// An open file being *read*. The payload is the string id of its contents,
+/// read in full by `Path.open()`, so `.read()` is a retag and `.close()` has
+/// nothing to do. That makes a read file a snapshot rather than a stream:
+/// incremental reads are not modelled, and a file changed between open and read
+/// is not observed. It covers `with p.open() as f: f.read()`, which is the
+/// shape config-reading code uses.
 pub(crate) const TAG_FILE: u64 = 14;
 /// A suspended generator. The payload is an id indexing the `pyib_gen_*`
 /// tables: which generator function it belongs to, where in that function to
@@ -72,6 +72,27 @@ pub(crate) const TAG_UNSET: u64 = 17;
 /// move a value around. It also fixes the range at the double's: integers are
 /// exact to 2^53 and `emit_integer_range_check` traps past it.
 pub(crate) const TAG_INT: u64 = 18;
+/// A file open for *writing*: what `Path.open("w")` returns.
+///
+/// The payload indexes `runtime/files.c`'s table of live `FILE *` handles,
+/// which is the one place pyib holds an OS resource open across statements.
+/// Reading could avoid that by slurping the file and handing back its contents
+/// -- see `TAG_FILE`, whose payload is a string id -- and writing cannot, since
+/// the bytes have to go somewhere as they are produced.
+///
+/// A separate tag rather than a mode flag on `TAG_FILE` because the *payload*
+/// means something different, and every reader of a file value has to know
+/// which: `.read()` on a read file is a retag, and on a write file there is
+/// nothing to retag to.
+pub(crate) const TAG_WFILE: u64 = 19;
+/// A `csv.writer` or `csv.DictWriter`. The payload indexes `runtime/csv.c`'s
+/// writer table, which holds the file being written and, for a `DictWriter`,
+/// the field order.
+///
+/// A table rather than making the payload the file id, because a `DictWriter`
+/// is *two* things and a payload is one number. The tag is what routes
+/// `.writerow()` to the csv emitters rather than to a user method.
+pub(crate) const TAG_CSVWRITER: u64 = 20;
 
 /// The NaN-box layout (DESIGN.md, *Values*).
 ///
@@ -922,6 +943,8 @@ mod tests {
             ("PATH", super::TAG_PATH),
             ("CLASS", super::TAG_CLASS),
             ("FILE", super::TAG_FILE),
+            ("WFILE", super::TAG_WFILE),
+            ("CSVWRITER", super::TAG_CSVWRITER),
             ("GENERATOR", super::TAG_GENERATOR),
             ("ARGPARSER", super::TAG_ARGPARSER),
             ("UNSET", super::TAG_UNSET),

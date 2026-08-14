@@ -193,6 +193,21 @@ double pyib_str_adopt(char *buffer, int32_t length);
  * counts UTF-8 lead bytes. See the definition for why the field is bytes. */
 int32_t pyib_str_char_count(double id);
 
+/* ------------------------------------------------------------ open files */
+
+/* Files open for writing -- runtime/files.c. A `PYIB_TAG_WFILE` payload indexes
+ * this table; a *read* file is not here at all, because reading slurps the
+ * contents and hands back a string id.
+ *
+ * Deliberately not in this header's usual pattern of exposing a table's
+ * columns: the column is `FILE **`, and declaring it here would put <stdio.h>
+ * in every runtime file that includes this one. Nothing outside files.c has any
+ * business reaching a handle, so only the three operations cross. */
+double pyib_file_open_write(double path_id, int32_t append);
+double pyib_file_write(double file_id, double text_id);
+void pyib_file_writelines(double file_id, double list_id);
+void pyib_file_close(double file_id);
+
 /* The `index`-th character as a fresh one-character string. `index` counts
  * characters and must already be in range. */
 double pyib_str_char_at(double subject, int32_t index);
@@ -310,6 +325,15 @@ double pyib_str_of(double value, int32_t tag);
  * is of *type*, not of storage, which is what keeps mixed arithmetic free. See
  * `TAG_INT` in src/compiler/types.rs. */
 #define PYIB_TAG_INT 18
+/* A file open for *writing*. The payload indexes runtime/files.c's handle
+ * table, where PYIB_TAG_FILE's payload is a string id -- the whole contents,
+ * because reading slurps. Two tags rather than one because the payloads mean
+ * different things and every reader of a file value has to know which. */
+#define PYIB_TAG_WFILE 19
+/* A `csv.writer` or `csv.DictWriter`. The payload indexes runtime/csv.c's
+ * writer table, which holds the file it writes to and, for a DictWriter, the
+ * field order -- two things, where a payload is one number. */
+#define PYIB_TAG_CSVWRITER 20
 
 /* ----------------------------------------------------------- id tables */
 

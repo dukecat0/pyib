@@ -107,6 +107,11 @@ pub(crate) enum MemberKind {
     /// A float constant. `math.pi` is why this exists; `Text` and `Bool` were
     /// the only constant kinds while no module exposed a number.
     Float(f64),
+    /// An integer constant. Distinct from `Float` because the tag is what the
+    /// printer reads: CPython's `csv.QUOTE_ALL` is `1`, and a float constant
+    /// would print as `1.0`. The payload is a double either way -- the split is
+    /// of type, not of storage. See `TAG_INT`.
+    Integer(i64),
     /// A value built where it is read, rather than a constant. `tag` is what it
     /// evaluates to, which the lattice needs in order to route a method call on
     /// it -- `os.environ.get(...)` is a dict method, and without the tag it is
@@ -195,6 +200,11 @@ fn boolean(name: &'static str, value: bool) -> StdlibMember {
 /// A float constant: `math.pi`.
 fn number(name: &'static str, value: f64) -> StdlibMember {
     member(name, MemberKind::Float(value))
+}
+
+/// An integer constant: `csv.QUOTE_ALL`.
+fn integer(name: &'static str, value: i64) -> StdlibMember {
+    member(name, MemberKind::Integer(value))
 }
 
 /// A value built where it is read: `os.environ`.
@@ -372,6 +382,59 @@ fn build_registry() -> Vec<StdlibModule> {
                 function("Path", Arity::AtLeast(1), TAG_PATH, call_pathlib_path)
                     .posix()
                     .with_lists(),
+            ],
+        ),
+        // `csv`. The parsing is runtime/csv.c; see src/compiler/csv_builtins.rs
+        // for what is deliberately absent and why -- in short, anything needing
+        // a keyword argument, a dialect object, or a catchable exception.
+        //
+        // `reader` and `DictReader` return the rows already parsed rather than a
+        // lazy iterator, so they are lists. `for row in csv.reader(f)` and
+        // `list(csv.reader(f))` behave exactly as in CPython; `next(reader)` and
+        // `reader.line_num` are absent rather than approximated.
+        module(
+            "csv",
+            vec![
+                function("reader", Arity::Exactly(1), TAG_LIST, emit_csv_reader)
+                    .posix()
+                    .with_lists(),
+                function(
+                    "DictReader",
+                    Arity::Exactly(1),
+                    TAG_LIST,
+                    emit_csv_dictreader,
+                )
+                .posix()
+                .with_lists()
+                .with_dicts(),
+                function("writer", Arity::Exactly(1), TAG_CSVWRITER, emit_csv_writer)
+                    .posix()
+                    .with_lists(),
+                function(
+                    "DictWriter",
+                    Arity::Exactly(2),
+                    TAG_CSVWRITER,
+                    emit_csv_dictwriter,
+                )
+                .posix()
+                .with_lists()
+                .with_dicts(),
+                // `list_dialects`, `get_dialect` and `register_dialect` are
+                // absent rather than partial. CPython registers `excel`,
+                // `excel-tab` and `unix`; pyib can honour only the first, so
+                // the honest list is one name and the accurate one is three
+                // names of which two do not work. Neither is worth returning.
+                //
+                // The quoting constants. Only QUOTE_MINIMAL is reachable --
+                // selecting another needs `quoting=` -- but they are the
+                // module's documented values and a program that names one in a
+                // comparison should get the right answer rather than an error.
+                integer("QUOTE_MINIMAL", 0),
+                integer("QUOTE_ALL", 1),
+                integer("QUOTE_NONNUMERIC", 2),
+                integer("QUOTE_NONE", 3),
+                integer("QUOTE_STRINGS", 4),
+                integer("QUOTE_NOTNULL", 5),
             ],
         ),
         // Pure data, and the simplest possible module: no emitters at all.
@@ -577,6 +640,7 @@ pub(crate) fn member_shapes() -> HashMap<String, crate::ir::MemberShape> {
                 MemberKind::Text(_) => MemberShape::Value(crate::ir::tags::Tag::Str),
                 MemberKind::Bool(_) => MemberShape::Value(crate::ir::tags::Tag::Bool),
                 MemberKind::Float(_) => MemberShape::Value(crate::ir::tags::Tag::Float),
+                MemberKind::Integer(_) => MemberShape::Value(crate::ir::tags::Tag::Int),
                 MemberKind::Value { tag, .. } => MemberShape::Value(lattice_tag(tag)),
                 MemberKind::Function { returns, .. } => {
                     MemberShape::Callable(lattice_tag(returns))
@@ -601,6 +665,8 @@ fn lattice_tag(returns: Option<u64>) -> crate::ir::tags::Tag {
         Some(TAG_DICT) => Tag::Dict,
         Some(TAG_PATH) => Tag::Path,
         Some(TAG_FILE) => Tag::File,
+        Some(TAG_WFILE) => Tag::WFile,
+        Some(TAG_CSVWRITER) => Tag::CsvWriter,
         Some(TAG_ARGPARSER) => Tag::Argparser,
         _ => Tag::Top,
     }
@@ -735,6 +801,14 @@ pub(crate) fn emit_builtin_member<'ctx>(
         MemberKind::Float(value) => {
             push_number(state, unit, state.f64_type.const_float(value))
         }
+        MemberKind::Integer(value) => push_value(
+            state,
+            unit,
+            RuntimeValue::new(
+                state.f64_type.const_float(value as f64),
+                tag_const(state, TAG_INT),
+            ),
+        ),
         MemberKind::Value { emit, .. } => {
             check_needs(state, instruction, &nested, found)?;
             let value = emit(state)?;

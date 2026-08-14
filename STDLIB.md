@@ -91,8 +91,14 @@ Where the emitter goes:
 | `os.path` | `src/compiler/path_builtins.rs` |
 | `os` (process state: `getcwd`, `getuid`) | `src/compiler/os_builtins.rs` |
 | `os.environ`, `os.getenv`, `expanduser` | `src/compiler/env_builtins.rs` |
-| `pathlib` | `src/compiler/pathlib_builtins.rs` |
+| `pathlib`, and open files | `src/compiler/pathlib_builtins.rs` |
+| `csv` | `src/compiler/csv_builtins.rs` |
 | a new module | a new `src/compiler/<name>_builtins.rs`, declared in `src/compiler.rs` |
+
+An emitter that is mostly a *byte scan* belongs in `runtime/` instead, with the
+emitter reduced to the call: `runtime/csv.c` is the CSV parser and `strings.c`
+is `split`/`join`, for the same reason. Writing a quote-state machine as builder
+calls would be a great deal of code testable only by running a compiled program.
 
 The submodules form one flat namespace (`use super::*` in each, everything
 re-exported from `src/compiler.rs`), so an emitter may call any helper in any of
@@ -193,10 +199,45 @@ smallest example of the three-line pattern. Keep to calls whose whole interface
 is a path, a buffer, and an int: anything needing a C struct means depending on
 its layout.
 
+## Returning something that is not a value
+
+Most members return a number, a string or a container. Two shapes need more, and
+both are in the tree now as worked examples.
+
+**A live OS resource.** `Path.open("w")` hands back a file that later statements
+write to, so a descriptor has to outlive the call. `TAG_WFILE`'s payload indexes
+a table of `FILE *` handles in `runtime/files.c`. Reading needs none of this —
+`Path.open()` slurps the file and the payload is the string id of its contents —
+which is why the two are separate tags rather than one tag with a mode: the
+payload means a different thing, and every reader of a file value has to know
+which.
+
+**An object with methods.** `csv.writer(f)` then `w.writerow(...)` is two
+statements, so the writer has to carry the file between them. `TAG_CSVWRITER`'s
+payload indexes a table in `runtime/csv.c` holding the file and, for a
+`DictWriter`, the field order — two things, where a payload is one number.
+
+Adding a tag means touching, in order: `runtime/pyib_rt.h` (the `PYIB_TAG_*`
+define), `src/compiler/types.rs` (the constant *and* the list in the
+`tags_match_the_runtime_header` test), `src/ir/tags.rs` (the `Tag` variant),
+`src/ir/builtins.rs` (its methods), `src/compiler/ir_codegen.rs`
+(`known_tag_of`, `builtin_method_kind`, and a `BuiltinMethod` arm), and
+`lattice_tag` in `stdlib.rs` if a registry function returns it. `cargo build`
+names all but the last, which is silent — a member whose declared tag has no
+`lattice_tag` row settles as `Top`, and the first symptom is a method call on it
+being refused as "not a method of any class here".
+
 ## Constraints worth knowing before you pick a function
 
 - **No keyword arguments to builtins.** `Path.mkdir` is the exception and it
   parses them by hand; a registry function receives positional arguments only.
+  A keyword *is* refused rather than dropped — `csv.reader(f, delimiter=";")` is
+  a compile error naming keyword arguments — so a `fmtparams`-style API can be
+  left out safely without it silently doing the wrong thing.
+- **Reading a file does not translate newlines.** `Path.open()` reads bytes,
+  where CPython's text mode turns `\r\n` into `\n`. It matters for anything
+  writing CRLF: a csv round trip through `csv.reader` agrees with CPython, but
+  comparing the file's raw bytes does not.
 - **A trap is not an exception.** pyib has no `OSError`, so a failing syscall
   writes a line to stderr and exits rather than raising something catchable.
   A function whose contract is "raises on failure" cannot be faithfully

@@ -153,6 +153,8 @@ fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<BuiltinMethod> 
         Tag::Dict => Some(BuiltinMethod::Dict),
         Tag::Path => Some(BuiltinMethod::Path),
         Tag::File => Some(BuiltinMethod::File),
+        Tag::WFile => Some(BuiltinMethod::WFile),
+        Tag::CsvWriter => Some(BuiltinMethod::CsvWriter),
         Tag::Argparser => Some(BuiltinMethod::Argparser),
         _ => None,
     }
@@ -170,6 +172,10 @@ enum BuiltinMethod {
     Path,
     /// `file.read`, `file.close`.
     File,
+    /// `file.write`, `file.writelines`, `file.close` on a file open for writing.
+    WFile,
+    /// `writer.writerow`, `.writerows`, `.writeheader`.
+    CsvWriter,
     /// `parser.add_argument`, `parser.parse_args`.
     Argparser,
     /// `"{}".format(x)`. Not a string method in pyib's sense -- it substitutes
@@ -267,6 +273,12 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         // slot, and what lets `with` see the file it requires.
         Tag::Path => Some(TAG_PATH),
         Tag::File => Some(TAG_FILE),
+        // The payload is a handle in runtime/files.c rather than the contents,
+        // so this is what keeps `.write()` off the read-file arm.
+        Tag::WFile => Some(TAG_WFILE),
+        // What routes `.writerow()` to the csv emitters rather than to a user
+        // method, the same way the argparser tag routes `add_argument`.
+        Tag::CsvWriter => Some(TAG_CSVWRITER),
         Tag::Argparser => Some(TAG_ARGPARSER),
         Tag::Top | Tag::Bottom => None,
     }
@@ -440,7 +452,13 @@ fn can_emit(
                 // The lowerer runs before the lattice, so the check lands here,
                 // on the tag `Path.open()` carries.
                 ir::Inst::ContextExit { manager, .. } => {
-                    if tags.tag(*manager) != ir::tags::Tag::File {
+                    // Both file tags: a read file's `__exit__` has nothing to
+                    // release, a write file's closes the handle, and `with` is
+                    // the one place the two are treated alike.
+                    if !matches!(
+                        tags.tag(*manager),
+                        ir::tags::Tag::File | ir::tags::Tag::WFile
+                    ) {
                         return Err(format!(
                             "`with` on a {:?}, which has no __exit__",
                             tags.tag(*manager)
@@ -2140,9 +2158,15 @@ fn emit_inst<'ctx>(
         // the tag comes back on the value.
         ir::Inst::CallMethod { dst, obj, name, args, kwnames, .. } => {
             let receiver = lookup(values, *obj, &func.name)?;
+            // Tagged, like the stdlib call arm below: an emitter that has to
+            // tell one argument *shape* from another has nothing else to read.
+            // It is what routes `writer.writerow(mapping)` to the DictWriter
+            // path instead of handing a dict's id to the list one.
             let bound: Vec<StackValueInfo<'ctx>> = args
                 .iter()
-                .map(|arg| lookup(values, *arg, &func.name).map(tagged))
+                .map(|arg| {
+                    lookup(values, *arg, &func.name).map(|value| tagged_by(value, tags, *arg))
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             // All four emitters pop the receiver off the stack and push their
             // result, so the shape is the same whichever one this is.
@@ -2229,6 +2253,24 @@ fn emit_inst<'ctx>(
                             tag_const(state, TAG_STRING),
                         ),
                     };
+                    push_value(state, scratch, value)?
+                }
+                Some(BuiltinMethod::WFile) => {
+                    let receiver = pop_value(state, scratch)?;
+                    let value = emit_wfile_method(
+                        state,
+                        scratch,
+                        &instruction,
+                        name,
+                        receiver,
+                        &bound,
+                    )?;
+                    push_value(state, scratch, value)?
+                }
+                Some(BuiltinMethod::CsvWriter) => {
+                    let receiver = pop_value(state, scratch)?;
+                    let value =
+                        emit_csv_writer_method(state, &instruction, name, receiver, &bound)?;
                     push_value(state, scratch, value)?
                 }
                 Some(BuiltinMethod::Path) => {
@@ -2568,9 +2610,14 @@ fn emit_inst<'ctx>(
             values.insert(*dst, value);
         }
         ir::Inst::CallStdlib { dst, member, args, .. } => {
+            // `tagged_by` rather than `tagged`: a stdlib emitter often has to
+            // know what it was handed. `csv.writer(f)` has to tell a file open
+            // for writing from one open for reading, and the tag is the only
+            // thing that says which -- both are files, and only one can be
+            // written to.
             let bound: Vec<StackValueInfo<'ctx>> = args
                 .iter()
-                .map(|arg| lookup(values, *arg, &func.name).map(tagged))
+                .map(|arg| lookup(values, *arg, &func.name).map(|value| tagged_by(value, tags, *arg)))
                 .collect::<Result<Vec<_>, _>>()?;
             let instruction = placeholder_instruction("CALL", 0);
             let result = emit_builtin_call(state, scratch, &instruction, member, &bound)?;
@@ -2680,7 +2727,23 @@ fn emit_inst<'ctx>(
             values.insert(*dst, result);
         }
         ir::Inst::ContextExit { dst, manager } => {
-            let _ = lookup(values, *manager, &func.name)?;
+            let value = lookup(values, *manager, &func.name)?;
+            // A read file's `__exit__` has nothing to do -- the contents were
+            // slurped at `open` and no descriptor survived the call. A write
+            // file's holds a live handle, and closing it is the whole reason
+            // `with` is the idiom for writing: without this the bytes sit in
+            // stdio's buffer and a read later in the same program sees an empty
+            // file.
+            if tags.tag(*manager) == ir::tags::Tag::WFile {
+                state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_file_close"),
+                        &[value.payload().into()],
+                        "",
+                    )
+                    .map_err(builder_error)?;
+            }
             values.insert(
                 *dst,
                 RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_BOOL)),

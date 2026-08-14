@@ -531,6 +531,145 @@ pub(crate) fn emit_path_open<'ctx>(
     Ok(RuntimeValue::new(id, tag_const(state, TAG_FILE)))
 }
 
+/// `Path.open("w")` / `Path.open("a")`: a live handle rather than a snapshot.
+///
+/// The mirror of `emit_path_open`, and deliberately not built the same way. A
+/// read can finish inside the call -- slurp the bytes, hand back a string, let
+/// the descriptor go -- so it is emitted inline over `fopen`/`fread`/`fclose`.
+/// A write cannot: the bytes arrive across later statements, so the handle has
+/// to outlive this call, and something has to own it. That owner is
+/// `runtime/files.c`, so all of this is one runtime call.
+///
+/// A path is a string id, which is what `pyib_file_open_write` wants, so
+/// nothing has to be copied for libc here either -- the table's buffers are
+/// already NUL-terminated.
+pub(crate) fn emit_path_open_write<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    path: RuntimeValue<'ctx>,
+    append: bool,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let text = path_as_string(state, path);
+    let id = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_file_open_write"),
+            &[
+                text.payload().into(),
+                state.i32_type.const_int(append as u64, false).into(),
+            ],
+            "file_open_write",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_file_open_write returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_WFILE)))
+}
+
+/// `f.write(s)`, `f.writelines(xs)` and `f.close()` on a file open for writing.
+///
+/// `write` answers the character count, matching CPython -- not the byte count
+/// that went to the stream, which is what the runtime actually wrote. The two
+/// differ for non-ASCII text and it is the character count a program can check
+/// against `len()`.
+///
+/// `writelines` is a loop over the sequence with no separator added, which is
+/// the part of its contract people get wrong: it is not `write` with newlines,
+/// it is `for line in lines: write(line)`.
+pub(crate) fn emit_wfile_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    receiver: RuntimeValue<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    match name {
+        "close" => {
+            if !args.is_empty() {
+                return Err(error_at(instruction, "file.close() takes no arguments"));
+            }
+            state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_file_close"),
+                    &[receiver.payload().into()],
+                    "",
+                )
+                .map_err(builder_error)?;
+            Ok(none_value(state))
+        }
+        "write" => {
+            let [text] = args else {
+                return Err(error_at(
+                    instruction,
+                    format!("file.write() takes one argument, got {}", args.len()),
+                ));
+            };
+            let written = emit_wfile_write_one(state, receiver, text.runtime)?;
+            let int_tag = tag_const(state, TAG_INT);
+            Ok(RuntimeValue::new(written, int_tag))
+        }
+        "writelines" => {
+            let [lines] = args else {
+                return Err(error_at(
+                    instruction,
+                    format!("file.writelines() takes one argument, got {}", args.len()),
+                ));
+            };
+            emit_wfile_writelines(state, receiver, lines.runtime)?;
+            Ok(none_value(state))
+        }
+        _ => Err(error_at(
+            instruction,
+            format!("a file open for writing has no '{name}'"),
+        )),
+    }
+}
+
+/// One `pyib_file_write`, returning the character count it answered.
+fn emit_wfile_write_one<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    file: RuntimeValue<'ctx>,
+    text: RuntimeValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    Ok(state
+        .builder
+        .build_call(
+            state.rt.get("pyib_file_write"),
+            &[file.payload().into(), text.payload().into()],
+            "file_write",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_file_write returned void".to_owned())?
+        .into_float_value())
+}
+
+/// `f.writelines(xs)`: every element written in order, nothing between them.
+///
+/// The walk is `pyib_file_writelines` rather than an emitted loop, for the same
+/// reason `pyib_str_join` is C: it is a scan over a list's columns, which the
+/// runtime already reaches, and doing it here would mean threading the unit's
+/// column pointers through closures that hold the builder.
+fn emit_wfile_writelines<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    file: RuntimeValue<'ctx>,
+    lines: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_file_writelines"),
+            &[file.payload().into(), lines.payload().into()],
+            "",
+        )
+        .map_err(builder_error)?;
+    Ok(())
+}
+
 /// A NUL-terminated copy of a heap string, for handing to libc.
 ///
 /// pyib's strings are `(pointer, length)` with no terminator, so every one of

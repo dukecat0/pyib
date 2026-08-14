@@ -86,9 +86,20 @@ pub enum Tag {
     /// instance -- without this tag, `p.name` and any *class* attribute called
     /// `name` are indistinguishable and both have to be refused.
     Path,
-    /// An open file, which for pyib is a snapshot of its contents: what
-    /// `Path.open()` returns, and the only thing `with` accepts.
+    /// An open file being read, which for pyib is a snapshot of its contents:
+    /// what `Path.open()` returns.
     File,
+    /// A `csv.writer` or `csv.DictWriter`: a file plus a dialect, and for a
+    /// DictWriter a field order too. The payload indexes a runtime table rather
+    /// than being the file id, because two things do not fit in one number.
+    CsvWriter,
+    /// A file open for writing: what `Path.open("w")` returns.
+    ///
+    /// Separate from `File` because the payload is a different thing — a live
+    /// handle in `runtime/files.c` rather than the string id of the contents —
+    /// so no method of one is a method of the other. Both are context managers,
+    /// which is the one place they are treated alike.
+    WFile,
     /// `argparse.ArgumentParser`. The payload is a *compile-time* id indexing a
     /// registry of argument definitions, so this tag is what tells codegen the
     /// payload is one -- and its methods are emitted from that registry rather
@@ -214,6 +225,36 @@ fn builtin_tag(builtin: Builtin) -> Tag {
 /// The reason it is worth having: `path.strip().upper()` chains, and without a
 /// result tag the second call sees an unknown receiver and the whole unit falls
 /// back over a method the first call already proved was a string's.
+/// What `Path.open(...)` gives back, which is decided by its mode argument.
+///
+/// No argument is `"r"`, so the common `p.open()` keeps the tag it always had.
+/// A mode that is not a literal, or is one pyib does not model, settles as
+/// `File` here and is refused by `can_emit` — the refusal is the honest answer
+/// and it wants a message naming the mode, which this has no way to produce.
+fn open_result(func: &Func, args: &[ValueId]) -> Tag {
+    let Some(mode) = args.first() else {
+        return Tag::File;
+    };
+    match const_str(func, *mode).and_then(super::builtins::open_mode) {
+        Some(mode) => mode.tag(),
+        None => Tag::File,
+    }
+}
+
+/// The text of a string constant, when `value` is defined by one.
+///
+/// A scan rather than a map because it is asked once per `Path.open` in a
+/// program, and building an index for that would cost more than it saves.
+fn const_str(func: &Func, value: ValueId) -> Option<&str> {
+    func.blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .find_map(|inst| match inst {
+            Inst::Const { dst, value: Const::Str(text) } if *dst == value => Some(text.as_str()),
+            _ => None,
+        })
+}
+
 fn method_result(receiver: Tag, name: &str) -> Tag {
     // No receiver tag yet, so no answer yet -- not "could be anything".
     if receiver == Tag::Bottom {
@@ -668,12 +709,22 @@ pub fn infer_tags_full(
                     // decide, which the lowerer put on the instruction: a name
                     // every class implements with a generator builds one
                     // whichever class it turns out to be.
-                    Inst::CallMethod { dst, obj, name, generator, .. } => {
+                    Inst::CallMethod { dst, obj, name, args, generator, .. } => {
                         let tag = match generator {
                             true => Tag::Generator,
                             false => {
                                 let receiver = values.get(obj).copied().unwrap_or(Tag::Bottom);
-                                method_result(receiver, name)
+                                // `Path.open` is the one method whose result
+                                // type depends on an *argument* rather than on
+                                // the receiver: opening for writing gives back
+                                // a live handle, opening for reading gives back
+                                // the contents. The mode has to be a literal —
+                                // `can_emit` refuses anything else — so reading
+                                // it here is reading a constant, not guessing.
+                                match (receiver, name.as_str()) {
+                                    (Tag::Path, "open") => open_result(func, args),
+                                    _ => method_result(receiver, name),
+                                }
                             }
                         };
                         changed |= widen(&mut values, *dst, tag)

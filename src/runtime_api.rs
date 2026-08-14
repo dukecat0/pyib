@@ -185,6 +185,26 @@ runtime_api! {
     // emitted inline, so they never appear here.
     fn pyib_math_factorial(n: F64) -> F64;
 
+    // Files open for writing -- the one value pyib backs with a live OS
+    // resource. Reading needs nothing here: it slurps the file and hands back
+    // the contents as a string id.
+    fn pyib_file_open_write(path: F64, append: I32) -> F64;
+    fn pyib_file_write(file: F64, text: F64) -> F64;
+    fn pyib_file_writelines(file: F64, list: F64) -> Void;
+    fn pyib_file_close(file: F64) -> Void;
+
+    // `csv` -- runtime/csv.c. The delimiter and quote character travel as
+    // arguments so the C needs no change the day a dialect becomes expressible.
+    fn pyib_csv_parse(text: F64, delim: I32, quote: I32) -> F64;
+    fn pyib_csv_parse_lines(list: F64, delim: I32, quote: I32) -> F64;
+    fn pyib_csv_rows_to_dicts(rows: F64) -> F64;
+    fn pyib_csv_writer_new(file: F64) -> F64;
+    fn pyib_csv_dictwriter_new(file: F64, fieldnames: F64) -> F64;
+    fn pyib_csv_write_row(writer: F64, row: F64, delim: I32, quote: I32) -> Void;
+    fn pyib_csv_write_rows(writer: F64, rows: F64, delim: I32, quote: I32) -> Void;
+    fn pyib_csv_write_dict(writer: F64, row: F64, delim: I32, quote: I32) -> Void;
+    fn pyib_csv_write_header(writer: F64, delim: I32, quote: I32) -> Void;
+
     // Frame regions. Only allocation sites the escape analysis proved local are
     // tracked, so the runtime frees exactly what it is handed and decides
     // nothing -- see MEMORY.md.

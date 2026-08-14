@@ -116,13 +116,88 @@ static PATH: BuiltinType = BuiltinType {
     attributes: &[("parent", Tag::Path), ("name", Tag::Str)],
 };
 
-/// An open file, which for pyib is its contents: `.read()` is a retag and
-/// `.close()` has nothing to release.
+/// An open file being read, which for pyib is its contents: `.read()` is a
+/// retag and `.close()` has nothing to release.
 static FILE: BuiltinType = BuiltinType {
     tag: Tag::File,
     methods: &[method("read", Tag::Str), method("close", Tag::None)],
     attributes: &[],
 };
+
+/// A file open for writing. No `read`: the handle is write-only, and a `.read()`
+/// that returned the empty string would be a fabricated answer rather than a
+/// missing feature.
+///
+/// `write` answers the character count, which is what CPython returns and what
+/// a program can compare against `len()` — not the byte count that actually
+/// went to the stream.
+static WFILE: BuiltinType = BuiltinType {
+    tag: Tag::WFile,
+    methods: &[
+        method("write", Tag::Int),
+        method("writelines", Tag::None),
+        method("close", Tag::None),
+    ],
+    attributes: &[],
+};
+
+/// `csv.writer` and `csv.DictWriter`.
+///
+/// One table for both, because the tag does not distinguish them — the runtime
+/// row does, by whether it carries field names. Calling `writeheader` on a
+/// plain writer is therefore a runtime error rather than a compile one, which
+/// is the price of one tag; the alternative was a second tag whose only job was
+/// to make that one mistake earlier.
+static CSVWRITER: BuiltinType = BuiltinType {
+    tag: Tag::CsvWriter,
+    methods: &[
+        method("writerow", Tag::None),
+        method("writerows", Tag::None),
+        method("writeheader", Tag::None),
+    ],
+    attributes: &[],
+};
+
+/// How a `Path.open(mode)` call means to use the file.
+///
+/// Only the modes pyib can honour are here. `"r+"`, `"w+"` and `"x"` are absent
+/// rather than approximated: the first two need a handle that reads *and*
+/// writes, which the two file tags deliberately cannot express, and `"x"` needs
+/// an exclusive-create failure to be catchable, which needs `OSError`. Naming
+/// one is a compile error, which is information; treating it as `"w"` would
+/// silently truncate a file the program meant to protect.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpenMode {
+    Read,
+    Write,
+    Append,
+}
+
+impl OpenMode {
+    /// The tag a file opened this way wears.
+    pub fn tag(self) -> Tag {
+        match self {
+            OpenMode::Read => Tag::File,
+            OpenMode::Write | OpenMode::Append => Tag::WFile,
+        }
+    }
+}
+
+/// The mode a `Path.open` argument names, or `None` if pyib does not model it.
+///
+/// `"b"` and `"t"` are accepted and ignored, which is honest for pyib rather
+/// than lax: a string *is* its bytes here, so the two modes cannot differ. The
+/// suffix is stripped rather than matched exactly so `"rb"` and `"br"` both
+/// work, as they do in CPython.
+pub fn open_mode(text: &str) -> Option<OpenMode> {
+    let base: String = text.chars().filter(|c| *c != 'b' && *c != 't').collect();
+    match base.as_str() {
+        "" | "r" => Some(OpenMode::Read),
+        "w" => Some(OpenMode::Write),
+        "a" => Some(OpenMode::Append),
+        _ => None,
+    }
+}
 
 /// `argparse.ArgumentParser`. Both methods are emitted from a compile-time
 /// registry indexed by the parser's id rather than called, which is why the tag
@@ -144,7 +219,8 @@ static EXCEPTION: BuiltinType = BuiltinType {
     attributes: &[("args", Tag::Tuple), ("__cause__", Tag::Top)],
 };
 
-static TYPES: &[&BuiltinType] = &[&STR, &LIST, &DICT, &PATH, &FILE, &ARGPARSER, &EXCEPTION];
+static TYPES: &[&BuiltinType] =
+    &[&STR, &LIST, &DICT, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION];
 
 /// The table for a settled receiver tag, if it names a builtin type.
 ///

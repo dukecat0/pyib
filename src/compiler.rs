@@ -25,6 +25,7 @@ use std::path::Path;
 // analysis passes had nowhere to put unit tests.
 mod analysis;
 mod argparse_builtins;
+mod csv_builtins;
 mod calls;
 mod dicts;
 mod entry;
@@ -65,6 +66,7 @@ pub use types::CodeUnit;
 
 use analysis::*;
 use argparse_builtins::*;
+use csv_builtins::*;
 use calls::*;
 use dicts::*;
 use env_builtins::*;

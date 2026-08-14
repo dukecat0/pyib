@@ -2,12 +2,15 @@
 #
 # `Path.open()` reads the whole file at open time, so the value it returns *is*
 # the contents: `.read()` is a retag and `.close()` has nothing to release.
-# That makes a file a snapshot rather than a stream -- no incremental reads, no
-# writing, and a file changed between open and read is not observed. It covers
+# That makes a read file a snapshot rather than a stream -- no incremental
+# reads, and a file changed between open and read is not observed. It covers
 # `with p.open() as f: f.read()`, which is the shape config-reading code uses.
 #
-# There is no way to *write* a file from pyib, so this reads one that is already
-# there and guards on its existence rather than creating its own input.
+# Writing is a different value with its own tag, because a write cannot finish
+# inside `open()` the way a read can -- see `file_writing.py`. This test reads a
+# file that is already there and guards on its existence, which is what it did
+# when writing was impossible and is still the right shape for reading something
+# pyib did not produce.
 
 from pathlib import Path
 
