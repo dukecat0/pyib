@@ -355,15 +355,12 @@ extern int32_t *pyib_exc_codes;
 extern double *pyib_exc_messages;
 extern double *pyib_exc_args;
 
-/* The generated module writes these columns; nothing links the two spellings,
- * because they are declared by hand here rather than through `RUNTIME_API`,
- * whose whole point is that a mismatch is a link error. Until they move under
- * it, this is the guard: widen the id encoding past a double and the runtime
- * stops compiling instead of reading a column at the wrong stride. */
-_Static_assert(sizeof(*pyib_exc_messages) == sizeof(double),
-               "pyib_exc_messages must match the width the emitter stores");
-_Static_assert(sizeof(*pyib_exc_args) == sizeof(double),
-               "pyib_exc_args must match the width the emitter stores");
+/* The generated module writes these columns, and the spelling here is checked
+ * against `COLUMNS` in `src/runtime_api.rs` by `columns_match_the_runtime_header`
+ * -- the column-side counterpart of `RUNTIME_API`'s function link guard. A
+ * column cannot be a link error (C names a global without its type), so the
+ * test parses these declarations instead; a width that drifts between the two
+ * sides fails `cargo test` naming the column. */
 
 /* The id watermark for each table: one past the highest *row* handed out, so a
  * row exists exactly when its index is below. These are what `pyib_id_index_checked`
@@ -407,10 +404,14 @@ void pyib_list_append(double id, double value, int32_t tag);
  * values just before `pyib_gc_safepoint` decides whether to collect. */
 void pyib_gc_init(const double *const *global_values, const int32_t *const *global_tags,
                   int32_t count);
-void pyib_gc_register_objects(const void *attrs, const void *next_id);
-void pyib_gc_register_exceptions(const void *messages, const void *args, const void *causes,
-                                 const void *next_id, const void *in_flight,
-                                 const void *current);
+/* Typed, unlike the `const void *` they used to take: the element width is the
+ * thing a column mismatch turns wrong, so the parameter carries it and a width
+ * change that misses one of these is a compile error in collect.c rather than a
+ * silent read at the wrong stride. */
+void pyib_gc_register_objects(double *const *attrs, const int32_t *next_id);
+void pyib_gc_register_exceptions(double *const *messages, double *const *args,
+                                 const int32_t *const *causes, const int32_t *next_id,
+                                 const int32_t *in_flight, const int32_t *current);
 void pyib_gc_root_push(double value, int32_t tag);
 void pyib_gc_roots_reset(void);
 void pyib_gc_safepoint(void);

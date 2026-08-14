@@ -32,6 +32,56 @@ pub(crate) struct Sig {
     pub(crate) ret: Ty,
 }
 
+/// The element type of a module-owned column -- the width that matters.
+///
+/// A column is a global the generated module allocates and reallocs, declared
+/// `extern` in `runtime/pyib_rt.h` (or reached through a `pyib_gc_register_*`
+/// call) and read by the runtime. Its element width is exactly what the
+/// 53cfd2d bug was about: the emitter widened `pyib_exc_messages`/`args` to
+/// `double` while the header and its readers still said `int32_t`, and nothing
+/// failed to build. A function has `LINK_GUARD` to catch that drift; a column
+/// cannot -- C names globals without their type -- so the two sides are pinned
+/// by `columns_match_the_runtime_header` instead.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Elem {
+    /// Ids and doubles. Widened from `int32_t` when an id stopped fitting one.
+    F64,
+    /// Codes, counts and causes -- plain integers that are not ids.
+    I32,
+}
+
+impl Elem {
+    /// The C spelling, so the header check can compare text.
+    fn c_type(self) -> &'static str {
+        match self {
+            Elem::F64 => "double",
+            Elem::I32 => "int32_t",
+        }
+    }
+}
+
+/// A module-owned column: a global the generated module defines and the
+/// runtime reads, with the element type of its rows.
+pub(crate) struct Column {
+    pub(crate) name: &'static str,
+    pub(crate) elem: Elem,
+}
+
+/// The module-owned columns the runtime reads.
+///
+/// This is the column-side counterpart of [`RUNTIME_API`]: one list the emitter
+/// reads when it creates the globals, and the header is checked against in the
+/// test. `pyib_object_attrs` has no `extern` in the header -- the runtime
+/// reaches it through `pyib_gc_register_objects`, whose typed parameter is what
+/// pins its width on the C side.
+pub(crate) const COLUMNS: &[Column] = &[
+    Column { name: "pyib_exc_codes", elem: Elem::I32 },
+    Column { name: "pyib_exc_messages", elem: Elem::F64 },
+    Column { name: "pyib_exc_args", elem: Elem::F64 },
+    Column { name: "pyib_exc_causes", elem: Elem::I32 },
+    Column { name: "pyib_object_attrs", elem: Elem::F64 },
+];
+
 /// The Rust spelling of an ABI kind.
 ///
 /// Declarations below name the *ABI kind*, not the Rust type, and this derives
@@ -780,5 +830,39 @@ mod tests {
         let count = names.len();
         names.dedup();
         assert_eq!(names.len(), count, "duplicate name in RUNTIME_API");
+    }
+
+    /// The column counterpart of the function link guard.
+    ///
+    /// A function missing or mistyped on either side of the ABI is a link error;
+    /// a column cannot be checked that way -- C names a global without its
+    /// element type -- so the header's `extern` declaration is parsed and
+    /// compared against [`COLUMNS`] here. The 53cfd2d bug (widen on the emitter,
+    /// still `int32_t` in the header and its readers) is exactly what this
+    /// catches: change the header's spelling and this names the column.
+    #[test]
+    fn columns_match_the_runtime_header() {
+        let header = include_str!("../runtime/pyib_rt.h");
+        for column in COLUMNS {
+            let declared = header.lines().find_map(|line| {
+                let rest = line.trim().strip_prefix("extern ")?;
+                let rest = rest.split(';').next()?.trim();
+                let name = format!("*{}", column.name);
+                rest.strip_suffix(&name).map(str::trim)
+            });
+            // Register-only columns have no `extern`: their width is pinned by
+            // the typed parameter of the `pyib_gc_register_*` call that reaches
+            // them, not by a declaration here.
+            let Some(ty) = declared else {
+                continue;
+            };
+            assert_eq!(
+                ty,
+                column.elem.c_type(),
+                "{} is declared as {ty} in runtime/pyib_rt.h but COLUMNS says {}",
+                column.name,
+                column.elem.c_type()
+            );
+        }
     }
 }

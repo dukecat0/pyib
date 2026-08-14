@@ -102,6 +102,21 @@ macro_rules! shared_global {
     }};
 }
 
+/// The LLVM pointer type for a module-owned column, read from the single
+/// `crate::runtime_api::COLUMNS` table -- so the emitter and the runtime header
+/// cannot disagree about a column's element width the way they did in 53cfd2d.
+fn column_ptr_type<'ctx>(context: &'ctx Context, name: &str) -> PointerType<'ctx> {
+    let elem = crate::runtime_api::COLUMNS
+        .iter()
+        .find(|column| column.name == name)
+        .map(|column| column.elem)
+        .unwrap_or_else(|| panic!("module-owned column {name} is not in COLUMNS"));
+    match elem {
+        crate::runtime_api::Elem::F64 => context.f64_type().ptr_type(AddressSpace::default()),
+        crate::runtime_api::Elem::I32 => context.i32_type().ptr_type(AddressSpace::default()),
+    }
+}
+
 /// What a successful compile produced.
 pub struct Compiled {
     pub llvm_ir: String,
@@ -301,7 +316,8 @@ fn compile_units_inner(
     );
     if !classes.is_empty() {
         object_class_ptr = internal_global!(&module, ptr_type, "pyib_object_class");
-        object_attrs_ptr = internal_global!(&module, ptr_type, "pyib_object_attrs");
+        object_attrs_ptr =
+            internal_global!(&module, column_ptr_type(&context, "pyib_object_attrs"), "pyib_object_attrs");
         next_object_id_ptr = internal_global!(&module, i32_type, "pyib_next_object_id");
         object_table_capacity_ptr =
             internal_global!(&module, i32_type, "pyib_object_table_capacity");
@@ -361,10 +377,12 @@ fn compile_units_inner(
     // Exception instances, in the id-table shape lists and dicts use: four
     // parallel columns grown together, starting empty.
     // The three the runtime printer reads are shared; causes stay internal.
-    let exc_codes_ptr = shared_global!(&module, ptr_type, "pyib_exc_codes");
-    let exc_messages_ptr = shared_global!(&module, ptr_type, "pyib_exc_messages");
-    let exc_args_ptr = shared_global!(&module, ptr_type, "pyib_exc_args");
-    let exc_causes_ptr = internal_global!(&module, ptr_type, "pyib_exc_causes");
+    let exc_codes_ptr = shared_global!(&module, column_ptr_type(&context, "pyib_exc_codes"), "pyib_exc_codes");
+    let exc_messages_ptr =
+        shared_global!(&module, column_ptr_type(&context, "pyib_exc_messages"), "pyib_exc_messages");
+    let exc_args_ptr = shared_global!(&module, column_ptr_type(&context, "pyib_exc_args"), "pyib_exc_args");
+    let exc_causes_ptr =
+        internal_global!(&module, column_ptr_type(&context, "pyib_exc_causes"), "pyib_exc_causes");
     let next_exc_id_ptr = shared_global!(&module, i32_type, "pyib_next_exc_id");
     let exc_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_exc_table_capacity");
     let new_exception_fn = module.add_function(

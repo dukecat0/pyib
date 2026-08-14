@@ -102,20 +102,20 @@ void pyib_gc_init(const double *const *global_values, const int32_t *const *glob
     pyib_gc_global_count = count;
 }
 
-void pyib_gc_register_objects(const void *attrs, const void *next_id) {
-    pyib_gc_object_attrs = (double *const *)attrs;
-    pyib_gc_next_object_id = (const int32_t *)next_id;
+void pyib_gc_register_objects(double *const *attrs, const int32_t *next_id) {
+    pyib_gc_object_attrs = attrs;
+    pyib_gc_next_object_id = next_id;
 }
 
-void pyib_gc_register_exceptions(const void *messages, const void *args, const void *causes,
-                                 const void *next_id, const void *in_flight,
-                                 const void *current) {
-    pyib_gc_exc_messages = (double *const *)messages;
-    pyib_gc_exc_args = (double *const *)args;
-    pyib_gc_exc_causes = (const int32_t *const *)causes;
-    pyib_gc_next_exc_id = (const int32_t *)next_id;
-    pyib_gc_exc_value = (const int32_t *)in_flight;
-    pyib_gc_exc_current_value = (const int32_t *)current;
+void pyib_gc_register_exceptions(double *const *messages, double *const *args,
+                                 const int32_t *const *causes, const int32_t *next_id,
+                                 const int32_t *in_flight, const int32_t *current) {
+    pyib_gc_exc_messages = messages;
+    pyib_gc_exc_args = args;
+    pyib_gc_exc_causes = causes;
+    pyib_gc_next_exc_id = next_id;
+    pyib_gc_exc_value = in_flight;
+    pyib_gc_exc_current_value = current;
 }
 
 void pyib_gc_root_push(double value, int32_t tag) {
