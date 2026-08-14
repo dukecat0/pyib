@@ -141,3 +141,27 @@ void pyib_file_close(double file_id) {
         exit(1);
     }
 }
+
+/* Translate the universal-newline sequence on the way in, in place.
+ *
+ * CPython's text mode turns `\r\n` and a bare `\r` into `\n` as it reads; this
+ * is that, over a buffer the caller has already read and will adopt as a string.
+ * In place because the output is never longer than the input, so the caller's
+ * buffer already fits it. Returns the new length. Binary mode skips this.
+ */
+int32_t pyib_newline_translate(char *data, int32_t length) {
+    int32_t out = 0;
+    for (int32_t i = 0; i < length; i++) {
+        if (data[i] == '\r') {
+            data[out++] = '\n';
+            /* A following \n is the second half of the same line ending; skip it
+             * so `\r\n` collapses to one \n rather than two. */
+            if (i + 1 < length && data[i + 1] == '\n') {
+                i++;
+            }
+        } else {
+            data[out++] = data[i];
+        }
+    }
+    return out;
+}

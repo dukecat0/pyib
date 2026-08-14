@@ -235,10 +235,10 @@ being refused as "not a method of any class here".
   example. An *unknown* keyword is refused rather than dropped — the error names
   the keyword and the function — so a `fmtparams`-style API can be left out
   safely without silently doing the wrong thing.
-- **Reading a file does not translate newlines.** `Path.open()` reads bytes,
-  where CPython's text mode turns `\r\n` into `\n`. It matters for anything
-  writing CRLF: a csv round trip through `csv.reader` agrees with CPython, but
-  comparing the file's raw bytes does not.
+- **Reading in text mode translates newlines.** A file opened without `b` turns
+  `\r\n` and a bare `\r` into `\n` on the way in, as CPython does; `"rb"` keeps
+  the bytes. Writing is unaffected: pyib writes the bytes given, which is what
+  CPython does under `newline=""` and what a `csv` writer needs.
 - **A trap is not an exception.** pyib has no `OSError`, so a failing syscall
   writes a line to stderr and exits rather than raising something catchable.
   A function whose contract is "raises on failure" cannot be faithfully

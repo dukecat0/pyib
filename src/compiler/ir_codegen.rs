@@ -2509,10 +2509,11 @@ fn emit_inst<'ctx>(
                 // two spellings cannot disagree about which mode means what.
                 ir::Builtin::Open => {
                     let instruction = placeholder_instruction("CALL", 0);
-                    let mode = open_mode_arg(state, &instruction, bound.get(1), "open()")?;
+                    let (mode, binary) =
+                        open_mode_arg(state, &instruction, bound.get(1), "open()")?;
                     match mode {
                         crate::ir::builtins::OpenMode::Read => {
-                            emit_path_open(state, &instruction, bound[0].runtime)?
+                            emit_path_open(state, &instruction, bound[0].runtime, binary)?
                         }
                         crate::ir::builtins::OpenMode::Write => {
                             emit_path_open_write(state, bound[0].runtime, false)?

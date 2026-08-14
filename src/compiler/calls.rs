@@ -165,9 +165,11 @@ pub(crate) fn emit_path_method<'ctx>(
                     "Path.open() takes at most a mode; buffering and encoding are not modelled",
                 ));
             }
-            let mode = open_mode_arg(state, instruction, args.first(), "Path.open()")?;
+            let (mode, binary) = open_mode_arg(state, instruction, args.first(), "Path.open()")?;
             match mode {
-                crate::ir::builtins::OpenMode::Read => emit_path_open(state, instruction, receiver),
+                crate::ir::builtins::OpenMode::Read => {
+                    emit_path_open(state, instruction, receiver, binary)
+                }
                 crate::ir::builtins::OpenMode::Write => emit_path_open_write(state, receiver, false),
                 crate::ir::builtins::OpenMode::Append => emit_path_open_write(state, receiver, true),
             }

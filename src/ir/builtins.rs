@@ -185,10 +185,11 @@ impl OpenMode {
 
 /// The mode a `Path.open` argument names, or `None` if pyib does not model it.
 ///
-/// `"b"` and `"t"` are accepted and ignored, which is honest for pyib rather
-/// than lax: a string *is* its bytes here, so the two modes cannot differ. The
-/// suffix is stripped rather than matched exactly so `"rb"` and `"br"` both
-/// work, as they do in CPython.
+/// `"b"` and `"t"` are accepted; the suffix is stripped rather than matched
+/// exactly so `"rb"` and `"br"` both work, as they do in CPython. The two do
+/// not collapse to the same behaviour, though: `open_binary` reads the `b`
+/// back out, and a text-mode read translates newlines where a binary one does
+/// not.
 pub fn open_mode(text: &str) -> Option<OpenMode> {
     let base: String = text.chars().filter(|c| *c != 'b' && *c != 't').collect();
     match base.as_str() {
@@ -197,6 +198,13 @@ pub fn open_mode(text: &str) -> Option<OpenMode> {
         "a" => Some(OpenMode::Append),
         _ => None,
     }
+}
+
+/// Whether a mode string asks for *binary*, so a read must not translate
+/// newlines. The one fact `open_mode` deliberately drops: a string is bytes
+/// either way, but text mode turns `\r\n` into `\n` on the way in.
+pub fn open_binary(text: &str) -> bool {
+    text.contains('b')
 }
 
 /// `argparse.ArgumentParser`. Both methods are emitted from a compile-time

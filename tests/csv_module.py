@@ -82,14 +82,14 @@ print(list(csv.reader(["a", "", "b"])))
 # But a lone delimiter is two empty fields.
 print(list(csv.reader([","])))
 # And a single empty field is written as `""` so it does not read back as a
-# blank line -- the one case where the writer quotes something harmless. Checked
-# by reading it back rather than by comparing the file's bytes: CPython opens in
-# text mode and translates the `\r\n` a csv writer emits, where pyib reads the
-# bytes as they are, so the raw contents legitimately differ.
+# blank line -- the one case where the writer quotes something harmless. The
+# writer emits `\r\n`, and both pyib and CPython translate it to `\n` on the
+# way in, so this can now compare the file's bytes directly.
 single = root / "single.csv"
 with single.open("w") as handle:
     csv.writer(handle).writerow([""])
 print(list(csv.reader(single.open())))
+print(single.open().read() == '""\n')
 
 # A quoted field containing a doubled quote is one quote.
 print(list(csv.reader(['"a""b",c'])))

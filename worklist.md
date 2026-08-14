@@ -473,7 +473,7 @@ and confirm both forms produce the same file.
 
 ---
 
-### Task 8: Translate newlines when reading a file in text mode
+### Task 8: Translate newlines when reading a file in text mode — Done
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/compiler/pathlib_builtins.rs`, `runtime/files.c`

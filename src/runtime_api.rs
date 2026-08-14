@@ -191,6 +191,8 @@ runtime_api! {
     fn pyib_file_write(file: F64, text: F64) -> F64;
     fn pyib_file_writelines(file: F64, list: F64) -> Void;
     fn pyib_file_close(file: F64) -> Void;
+    // Text-mode newline translation on a freshly read buffer.
+    fn pyib_newline_translate(data: Ptr, length: I32) -> I32;
 
     // `csv` -- runtime/csv.c. The delimiter and quote character travel as
     // arguments so the C needs no change the day a dialect becomes expressible.

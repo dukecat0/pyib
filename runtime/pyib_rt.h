@@ -207,6 +207,9 @@ double pyib_file_open_write(double path_id, int32_t append);
 double pyib_file_write(double file_id, double text_id);
 void pyib_file_writelines(double file_id, double list_id);
 void pyib_file_close(double file_id);
+/* Text-mode newline translation, applied to a buffer a read just filled: `\r\n`
+ * and a bare `\r` become `\n`, in place, and the new length is returned. */
+int32_t pyib_newline_translate(char *data, int32_t length);
 
 /* The `index`-th character as a fresh one-character string. `index` counts
  * characters and must already be in range. */

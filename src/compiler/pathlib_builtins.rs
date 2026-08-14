@@ -408,6 +408,7 @@ pub(crate) fn emit_path_open<'ctx>(
     state: &mut CompilerState<'ctx>,
     instruction: &PyInstruction,
     path: RuntimeValue<'ctx>,
+    binary: bool,
 ) -> Result<RuntimeValue<'ctx>, String> {
     let function = state
         .builder
@@ -527,12 +528,32 @@ pub(crate) fn emit_path_open<'ctx>(
         .builder
         .build_int_truncate(got, state.i32_type, "file_read")
         .map_err(builder_error)?;
-    let id = emit_register_string(state, buffer, got_i32)?;
+    // Text mode translates `\r\n` and a bare `\r` to `\n`, in the runtime and
+    // in place -- the translated string is never longer, so the buffer already
+    // fits it. Binary mode ("rb") keeps the bytes as they are.
+    let length = if binary {
+        got_i32
+    } else {
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_newline_translate"),
+                &[buffer.into(), got_i32.into()],
+                "newline_translate",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_newline_translate returned void".to_owned())?
+            .into_int_value()
+    };
+    let id = emit_register_string(state, buffer, length)?;
     Ok(RuntimeValue::new(id, tag_const(state, TAG_FILE)))
 }
 
 /// The mode a single string-literal argument names, or the default read when
-/// there is none.
+/// there is none -- and whether that mode is binary, which decides newline
+/// translation on the read.
 ///
 /// Shared by `Path.open` and the builtin `open`, which reach the same two
 /// emitters. The value has to be a literal because the result *tag* is settled
@@ -544,16 +565,16 @@ pub(crate) fn open_mode_arg<'ctx>(
     instruction: &PyInstruction,
     arg: Option<&StackValueInfo<'ctx>>,
     caller: &str,
-) -> Result<crate::ir::builtins::OpenMode, String> {
+) -> Result<(crate::ir::builtins::OpenMode, bool), String> {
     let Some(arg) = arg else {
-        return Ok(crate::ir::builtins::OpenMode::Read);
+        return Ok((crate::ir::builtins::OpenMode::Read, false));
     };
     let text = arg
         .known_string_id
         .or_else(|| const_string_id(state, arg.runtime.payload()))
         .map(|id| state.string_values[id].clone())
         .ok_or_else(|| error_at(instruction, format!("{caller} needs a literal mode")))?;
-    crate::ir::builtins::open_mode(&text).ok_or_else(|| {
+    let mode = crate::ir::builtins::open_mode(&text).ok_or_else(|| {
         error_at(
             instruction,
             format!(
@@ -561,7 +582,8 @@ pub(crate) fn open_mode_arg<'ctx>(
                  pyib has 'r', 'w' and 'a' (with optional 'b'/'t')"
             ),
         )
-    })
+    })?;
+    Ok((mode, crate::ir::builtins::open_binary(&text)))
 }
 
 /// `Path.open("w")` / `Path.open("a")`: a live handle rather than a snapshot.
