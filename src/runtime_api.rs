@@ -526,9 +526,19 @@ mod tests {
         static pyib_dict_values: *mut *mut f64;
         static pyib_dict_value_tags: *mut *mut i32;
         static pyib_dict_lengths: *mut i32;
-        // Not in `RUNTIME_API` -- generated code reaches it through
-        // `pyib_region_exit` -- so it is named here for the reuse test.
+        // Not in `RUNTIME_API` -- generated code reaches them through
+        // `pyib_region_exit` -- so they are named here for the reuse tests.
         fn pyib_list_release(packed: f64);
+        fn pyib_dict_release(packed: f64);
+        fn pyib_slots_release(packed: f64);
+        fn pyib_str_release(packed: f64);
+        // The per-table generation columns `pyib_id_index_checked` reads. A
+        // stale id is one whose generation no longer matches its row's, which is
+        // exactly what these tests assert against.
+        static pyib_string_gens: *mut u32;
+        static pyib_list_gens: *mut u32;
+        static pyib_dict_gens: *mut u32;
+        static pyib_slot_gens: *mut u32;
     }
 
     /// Build real lists, one per row, and return their ids as payloads.
@@ -819,6 +829,72 @@ mod tests {
         let third = unsafe { pyib_list_new() };
         let fourth = unsafe { pyib_list_new() };
         assert_ne!(row(third), row(fourth), "one release, one row back");
+    }
+
+    /// The generation a packed id carries, matching `pyib_id_gen_of`.
+    fn gen_of(id: f64) -> u32 {
+        ((id as u64) >> 32) as u32
+    }
+
+    /// Assert that a stale id no longer names its row: the row's generation
+    /// column has moved on, which is the exact mismatch `pyib_id_index_checked`
+    /// compares and traps on. Checked here rather than by calling the checked
+    /// accessor, because the accessor is a `static inline` that would `exit(1)`
+    /// the test process on the very trap it is proving exists.
+    unsafe fn assert_stale(gens: *mut u32, stale: f64, index: usize) {
+        assert_ne!(
+            *gens.add(index),
+            gen_of(stale),
+            "the stale id still matches its row's generation, so the check would not catch it"
+        );
+    }
+
+    /// One per recycling table: allocate, release, allocate again -- the row
+    /// comes back, the id does not, and the stale id would be trapped. Before
+    /// the generation bumps landed (Tasks 1-3) this failed vacuously, because
+    /// the recycled row wore the same generation the stale id was issued with.
+    #[test]
+    fn a_stale_list_id_is_caught() {
+        let _tables = tables();
+        let first = unsafe { pyib_list_new() };
+        unsafe { pyib_list_release(first) };
+        let second = unsafe { pyib_list_new() };
+        assert_eq!(row(first), row(second), "the row is handed out again");
+        assert_ne!(first, second, "but not under the same id");
+        unsafe { assert_stale(pyib_list_gens, first, row(first)) };
+    }
+
+    #[test]
+    fn a_stale_dict_id_is_caught() {
+        let _tables = tables();
+        let first = unsafe { pyib_dict_new() };
+        unsafe { pyib_dict_release(first) };
+        let second = unsafe { pyib_dict_new() };
+        assert_eq!(row(first), row(second), "the row is handed out again");
+        assert_ne!(first, second, "but not under the same id");
+        unsafe { assert_stale(pyib_dict_gens, first, row(first)) };
+    }
+
+    #[test]
+    fn a_stale_slots_id_is_caught() {
+        let _tables = tables();
+        let first = unsafe { pyib_slots_new(3) };
+        unsafe { pyib_slots_release(first) };
+        let second = unsafe { pyib_slots_new(3) };
+        assert_eq!(row(first), row(second), "the row is handed out again");
+        assert_ne!(first, second, "but not under the same id");
+        unsafe { assert_stale(pyib_slot_gens, first, row(first)) };
+    }
+
+    #[test]
+    fn a_stale_string_id_is_caught() {
+        let _tables = tables();
+        let first = unsafe { pyib_str_new(b"stale".as_ptr(), 5) };
+        unsafe { pyib_str_release(first) };
+        let second = unsafe { pyib_str_new(b"fresh".as_ptr(), 5) };
+        assert_eq!(row(first), row(second), "the row is handed out again");
+        assert_ne!(first, second, "but not under the same id");
+        unsafe { assert_stale(pyib_string_gens, first, row(first)) };
     }
 
     /// The emitter looks functions up by name, so a duplicate row would make
