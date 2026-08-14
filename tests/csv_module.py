@@ -37,13 +37,13 @@ with target.open("w") as handle:
     writer.writerow(["name", "note", "n"])
     writer.writerows(rows)
 
-# Read it back. Newlines inside a field survive the round trip, but pyib and
-# CPython disagree on how a control character *prints* inside a list, so the one
-# field that has one is shown with the newline swapped for a pipe. A backslash
-# would not do: the two also disagree on printing one of those.
+# Read it back. The newline in a field survives the round trip and prints
+# escaped, exactly as CPython prints it -- the repr() escaping in runtime/print.c
+# is what lets this print the field directly rather than swapping the newline
+# for a pipe first.
 with target.open() as handle:
     for row in csv.reader(handle):
-        print([cell.replace("\n", "|") for cell in row])
+        print(row)
 
 # The same rows, compared rather than printed: the round trip is exact.
 with target.open() as handle:

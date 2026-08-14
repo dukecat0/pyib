@@ -166,7 +166,6 @@ runtime_api! {
         arg: F64,
         suffix: Ptr,
         suffix_len: I32,
-        extra_chars: I32,
     ) -> F64;
     // The two that cross into the list tables.
     fn pyib_str_split(subject: F64, separator: F64) -> F64;

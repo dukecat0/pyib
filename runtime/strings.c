@@ -21,12 +21,9 @@
 /* ------------------------------------------------------- buffer allocation */
 
 /* String buffers come from pool.c, with their size carried in four bytes ahead
- * of the data.
- *
- * The pool wants the block's size back when it is freed, and a string is the
- * one caller that cannot supply it: `pyib_str_format` overwrites the recorded
- * length with a *character* count, which for a non-ASCII template is smaller
- * than the bytes allocated. So the size is stored where nothing can rewrite it.
+ * of the data, because `pyib_pool_free` needs the block's size back and the
+ * string table records only a logical length. The header is where nothing can
+ * rewrite it.
  *
  * It costs less than it looks like. This platform's `malloc` rounds a small
  * request up to a 16-byte grain of its own, so a seven-byte string occupied 16
@@ -1004,15 +1001,9 @@ double pyib_str_from_number(double value) {
  * table, and interning them would mean teaching the constant collector to
  * perform the same split, giving two places that have to agree about where it
  * happens.
- *
- * `extra_chars` is the two halves measured in *characters*, which is not their
- * length in bytes. That is deliberate, not a rounding of the ASCII-only rule:
- * the table records a constant's length in characters and a runtime string's in
- * bytes, so `len(f"e{x}")` counts the constant part the way Python does. The
- * buffer is still sized and terminated in bytes.
  */
 double pyib_str_format(const char *prefix, int32_t prefix_len, double arg, const char *suffix,
-                       int32_t suffix_len, int32_t extra_chars) {
+                       int32_t suffix_len) {
     int32_t arg_len = pyib_str_length(arg);
     int32_t total = prefix_len + arg_len + suffix_len;
 
@@ -1021,13 +1012,12 @@ double pyib_str_format(const char *prefix, int32_t prefix_len, double arg, const
     memcpy(buffer + prefix_len, pyib_str_buffer(arg), (size_t)arg_len);
     memcpy(buffer + prefix_len + arg_len, suffix, (size_t)suffix_len);
 
-    /* Adopt with the byte count so the terminator lands at the end of the
-     * bytes, then correct the recorded length to the character count. Doing it
-     * in one step would put the terminator at the character offset and truncate
-     * a non-ASCII template. */
-    double id = pyib_str_adopt(buffer, total);
-    pyib_string_lengths[pyib_str_index(id)] = arg_len + extra_chars;
-    return id;
+    /* Adopt with the byte count, and leave the character count to
+     * `pyib_str_char_count`, which fills it lazily. The caller used to ship a
+     * `extra_chars` character count here, and this function overwrote the byte
+     * length with it -- so a non-ASCII template read its trailing characters
+     * short whenever the byte length was consulted. */
+    return pyib_str_adopt(buffer, total);
 }
 
 /* ----------------------------------------------------------- split / join */

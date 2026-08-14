@@ -272,10 +272,9 @@ int32_t pyib_format_int(char *out, double value);
 double pyib_math_factorial(double n);
 
 /* One substitution into a constant template: `prefix + str(arg) + suffix`. The
- * halves are pointers into the generated module, not string ids; `extra_chars`
- * is their combined length in characters. See the definition for why both. */
+ * halves are pointers into the generated module, not string ids. */
 double pyib_str_format(const char *prefix, int32_t prefix_len, double arg, const char *suffix,
-                       int32_t suffix_len, int32_t extra_chars);
+                       int32_t suffix_len);
 
 /* The two that cross into the list tables: `split` returns a fresh list of
  * pieces, `join` consumes one. Declared after the id tables below in spirit --

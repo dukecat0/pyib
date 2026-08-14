@@ -26,8 +26,59 @@ static void print_text(const char *text) {
     printf("%s", text);
 }
 
+/* One string. A bare print writes the bytes as they are; a repr() wraps them in
+ * the quote CPython would pick and escapes what CPython escapes, so a list of
+ * strings with control characters prints something that can be read back.
+ *
+ * Written with an explicit length rather than `printf("%s")`: a pyib string is
+ * (pointer, length) with no terminator guarantee for its interior, and the
+ * escaping loop has to visit every byte anyway. */
 static void print_string_id(double id, int32_t repr) {
-    printf(repr ? "'%s'" : "%s", pyib_str_buffer(id));
+    const char *buffer = pyib_str_buffer(id);
+    int32_t length = pyib_str_length(id);
+
+    if (!repr) {
+        fwrite(buffer, 1, (size_t)length, stdout);
+        return;
+    }
+
+    /* The quote CPython picks: single, unless the string contains a single
+     * quote and no double quote. Only the enclosing quote is escaped inside. */
+    bool has_single = false;
+    bool has_double = false;
+    for (int32_t i = 0; i < length; i++) {
+        if (buffer[i] == '\'') {
+            has_single = true;
+        } else if (buffer[i] == '"') {
+            has_double = true;
+        }
+    }
+    char quote = (has_single && !has_double) ? '"' : '\'';
+
+    putchar(quote);
+    for (int32_t i = 0; i < length; i++) {
+        unsigned char c = (unsigned char)buffer[i];
+        if (c == (unsigned char)quote) {
+            putchar('\\');
+            putchar(quote);
+        } else if (c == '\\') {
+            fputs("\\\\", stdout);
+        } else if (c == '\n') {
+            fputs("\\n", stdout);
+        } else if (c == '\r') {
+            fputs("\\r", stdout);
+        } else if (c == '\t') {
+            fputs("\\t", stdout);
+        } else if (c < 0x20 || c == 0x7f) {
+            /* Any other control byte, as \xNN. Bytes at or above 0x80 are UTF-8
+             * continuation bytes of characters pyib stores whole, and pass
+             * through as CPython passes printable non-ASCII. */
+            printf("\\x%02x", c);
+        } else {
+            putchar(c);
+        }
+    }
+    putchar(quote);
 }
 
 /* One container element. CPython renders elements with repr(), and passing 1

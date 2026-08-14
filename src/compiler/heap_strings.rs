@@ -551,11 +551,6 @@ pub(crate) fn emit_format_substitute<'ctx>(
     let prefix_ptr = half(state, prefix, "fmt_prefix")?;
     let suffix_ptr = half(state, suffix, "fmt_suffix")?;
 
-    // Bytes for the buffer, characters for the recorded length: the table
-    // measures a constant in characters, so the constant halves contribute
-    // their character counts.
-    let extra_chars = (prefix.chars().count() + suffix.chars().count()) as u64;
-
     let value = state
         .builder
         .build_call(
@@ -566,7 +561,6 @@ pub(crate) fn emit_format_substitute<'ctx>(
                 arg_string.payload().into(),
                 suffix_ptr.into(),
                 state.i32_type.const_int(suffix.len() as u64, false).into(),
-                state.i32_type.const_int(extra_chars, false).into(),
             ],
             "str_format",
         )

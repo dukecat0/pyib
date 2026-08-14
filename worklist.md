@@ -117,7 +117,7 @@ adding it to the differential glob, or split each shape into its own file that
 
 ---
 
-### Task 2: Make `repr` escape what CPython escapes
+### Task 2: Make `repr` escape what CPython escapes — Done
 
 **1. Target Module & Interfaces**
 - Target File / Path: `runtime/print.c`
@@ -505,7 +505,116 @@ CPython, and confirm the two agree — which they do not today.
 
 ---
 
-## P3 — language features, unrelated to the above
+## P3 — the largest missing capability
+
+### Task 9: Calling a function held as a value
+
+**1. Target Module & Interfaces**
+- Target File / Path: `src/ir/lower.rs`, `src/ir/tags.rs`, `src/ir/builtins.rs`,
+  `src/compiler/types.rs`, `src/compiler/ir_codegen.rs`, `runtime/pyib_rt.h`
+- Signatures & Types Needed:
+```rust
+// lower.rs:411 -- the refusal. A function is resolved by *name* at its call
+// site, so binding one to anything is unrepresentable:
+//   "function 'work' is used as a value, which needs an indirect call"
+//
+// types.rs:56 -- `MakeFunction` consumes a `Const::CodeObject` and produces a
+// placeholder number. That placeholder is what has to become a real value.
+Inst::MakeFunction { dst: ValueId, code: ValueId }
+
+// The precedent to copy, in every particular. A class held as a value is
+// `TAG_CLASS` carrying the class id, and `CallValue` dispatches it through a
+// runtime switch over this program's classes:
+pub(crate) fn emit_instantiate_dynamic<'ctx>(   // objects.rs:361
+    state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction, callee: StackValueInfo<'ctx>,
+    args: &[StackValueInfo<'ctx>], kw_names: Option<&[String]>,
+) -> Result<(), String>;
+```
+
+**2. Implementation Requirements**
+1. Add `TAG_FUNCTION` / `Tag::Function`, carrying a compile-time function index
+   the way `TAG_CLASS` carries a class index. `STDLIB.md`'s *Returning something
+   that is not a value* section lists every file a new tag touches and which one
+   fails silently — read it first; `lattice_tag` is the one the compiler does
+   not catch.
+2. `MakeFunction` produces that value instead of a placeholder, and the lattice
+   settles its `dst` as `Tag::Function`.
+3. `CallValue` gains a `Tag::Function` arm: a switch over the program's
+   functions in index order, each case a *direct* call to that function, with a
+   trap on the default. Mirror `emit_instantiate_dynamic` — it sorts candidates
+   by id so the cases are stable, which is what keeps the emitted module
+   deterministic.
+4. Delete the `Callee::Static` arm of the refusal at `lower.rs:411`. Leave the
+   others: a builtin or `range` used as a value is a different feature and
+   should keep refusing with its own message.
+5. A call whose argument count does not match the chosen function must trap with
+   a message naming the function and both counts. That check is per switch case,
+   because each case knows its own arity.
+
+**3. Constraints & Edge Cases**
+- **A switch, not a function pointer.** pyib passes each parameter as a
+  `(double, i32)` pair, so functions of different arities have different LLVM
+  signatures and there is no one type to point at. The switch also keeps every
+  call *direct*, which is what lets the inliner keep working — a pointer call
+  would defeat it at every indirect site. This is the same reason
+  `emit_instantiate_dynamic` is a switch.
+- **The corpus has zero coverage.** No program under `tests/` reaches this
+  refusal today — I checked every `tests/*.py` and `tests/*/main.py` by grepping
+  their `PYIB_EMIT_IR` reports. So `DESIGN.md:2424`'s table claiming *"the
+  callee is a value, which needs an indirect call — 5 units"* is stale; re-derive
+  the number and fix the table. It also means the differential suite will not
+  tell you this works: the tests are the deliverable, not an afterthought.
+- **A function value is not heap-allocated.** Its payload is a compile-time
+  index, so `Tag::Function` must *not* join `on_the_heap` in
+  `src/ir/escape.rs` — a region would otherwise try to release it as if it were
+  a table row.
+- **Specialisation.** `specialize.rs` compiles argument-tag-specialised copies of
+  a function. An indirect call does not know its argument tags at the call site,
+  so the switch must reach the general version. If a function exists *only* as a
+  specialisation, that is the case to find before writing the switch, not after.
+- **A generator function used as a value is out of scope.** `MakeGenerator` is a
+  separate instruction and calling one builds a frame rather than running a body;
+  keep refusing it and say so in the message.
+- **A bound method (`obj.method` as a value) is also out of scope.** It needs a
+  receiver carried beside the function index, which is a second payload and
+  therefore a second design. Keep refusing it.
+- This is the prerequisite for any threading API — `Thread(target=worker)` has
+  no representation without it — but do not build toward that here, and do not
+  read it as threading becoming close. The runtime has 60 mutable process-global
+  variables and no locks or thread-local storage at all (`DESIGN.md:644` records
+  that as a deliberate choice), the region log is a single global array whose
+  `enter`/`exit` pair assumes one stack of frames, and the collector's whole
+  argument for needing no shadow stack is that no user frame is live at a
+  safepoint. A callable value is the first of many prerequisites, not the last.
+
+**4. Verification**
+```bash
+cargo build --release && cargo test --release && python3.12 tests/run_compare.py
+```
+Write `tests/function_values.py` covering, at minimum: a function bound to a
+local and called; passed as an argument and called by the callee; returned from
+a function and called; stored in a list and called out of it; the same name
+rebound to a second function between calls; and a recursive function reached
+indirectly. Each must match CPython.
+
+Then confirm the refusal is gone but still reachable for the shapes that keep
+it:
+```bash
+printf 'def w():\n    return 1\nf = w\nprint(f())\n' > /tmp/fv.py
+./target/release/pyib /tmp/fv.py /tmp/fv && /tmp/fv        # must print 1
+printf 'f = len\nprint(f([1,2]))\n' > /tmp/fb.py
+./target/release/pyib /tmp/fb.py /tmp/fb 2>&1 | tail -1    # must still refuse
+```
+And confirm the wrong-arity trap fires rather than reading a garbage frame:
+```bash
+printf 'def w(a):\n    return a\nf = w\nprint(f())\n' > /tmp/fa.py
+./target/release/pyib /tmp/fa.py /tmp/fa >/dev/null 2>&1 && /tmp/fa; echo "exit=$?"
+```
+
+---
+
+## P4 — smaller language items
 
 Open items in `TODO.md`. None blocks anything above. Two entries from the
 previous worklist's table are gone because they landed: the list methods
@@ -540,6 +649,8 @@ Task 5                                  (independent of 3 and 4)
 
 Task 6 ─┬─> Task 7
         └─> Task 8
+
+Task 9                                  (independent; the biggest of the nine)
 ```
 
 - **Task 1 first, alone.** It is the only item here that is a memory-safety hole
@@ -556,3 +667,8 @@ Task 6 ─┬─> Task 7
   it, and both are half-features until keyword arguments exist. `open(p, "w")`
   without `newline=` and text-mode reading without `newline=""` each leave the
   obvious next question unanswerable.
+- **Task 9 depends on nothing and nothing here depends on it**, which is why it
+  is last rather than first. It is also the largest, and the only one whose
+  tests do not exist yet in any form — budget for writing the corpus, not just
+  the feature. Take it when there is room for a whole task rather than slotting
+  it between two others.
