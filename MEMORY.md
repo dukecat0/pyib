@@ -811,10 +811,13 @@ immediately. The suite is the safety net that makes this tractable.
   half: eight shapes that each make a second name for the instance by a
   different route, of which exactly three are reclaimed and five refused.
 
-  Still narrow, deliberately. `return p` after a local does not qualify (the
-  return has to *be* the allocation), and only `CallMethod` results can be taken
-  — a `CallStatic` name may be bare or qualified and resolving it needs the
-  calling unit's module, which is the same line `Receivers` draws.
+  Still narrow, deliberately. `return p` qualifies for one level of local
+  indirection — `p` not a parameter, every value stored into it a fresh
+  allocation used nowhere else — but a store-and-load around a *call* result
+  still does not, since that would join a call result to its callee and wants
+  proving rather than asserting. `CallStatic` results are taken too now: the
+  name at the call site is resolved the way codegen resolves it, and keyed by
+  the resolved unit name. Each case it misses simply leaks as it did before.
 - **A constructor that keeps `self` was not an escape, and that was a
   segfault.** Found while writing the tests above, and older than any of this
   work. `CallMethod` consults `Receivers` before letting a receiver stay, but

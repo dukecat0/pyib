@@ -313,7 +313,7 @@ grep -c '@pyib_gc_safepoint' /tmp/oe.ll     # must be > 0
 
 ---
 
-### Task 5: Widen the interprocedural reclamation
+### Task 5: Widen the interprocedural reclamation — Done
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/ir/escape.rs`, `src/ir/program.rs`

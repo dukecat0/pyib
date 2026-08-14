@@ -20,6 +20,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::symbols::Symbols;
 use super::tags::{Tag, TagInfo};
 use super::types::{BlockId, Builtin, Const, Func, Inst, LocalId, Terminator, ValueId};
 
@@ -137,7 +138,7 @@ impl Receivers {
     }
 }
 
-/// Which methods hand back a value the caller may treat as its own.
+/// Which calls hand back a value the caller may treat as its own.
 ///
 /// The counterpart of [`Receivers`], and the second interprocedural fact the
 /// analysis knows. `Receivers` asks whether a call keeps something; this asks
@@ -157,9 +158,13 @@ impl Receivers {
 /// either. Nothing frees it, and the loop grows by one instance an iteration.
 /// Knowing the callee built it fresh is what lets the caller take ownership.
 ///
-/// By bare method name, for the same reason `Receivers` is: `CallMethod`
-/// dispatches on one, so two classes with a `copy()` are one entry and either
-/// of them returning something it did not build disqualifies both.
+/// Two key spaces, because the two call shapes name their callee differently.
+/// `CallMethod` dispatches on a bare method name, so two classes with a
+/// `copy()` are one entry and either of them returning something it did not
+/// build disqualifies both. `CallStatic` names a unit directly, but the name at
+/// the call site may be bare or already qualified, so it is resolved against
+/// the calling unit's module — the same resolution codegen does — and keyed by
+/// the resolved unit name.
 #[derive(Clone, Debug, Default)]
 pub enum Fresh {
     /// Nothing summarised, so no call result may be taken. The safe default,
@@ -168,15 +173,41 @@ pub enum Fresh {
     Unknown,
     /// These provably hand back an allocation of their own. Anything not named
     /// is assumed not to.
-    KnownFresh(BTreeSet<String>),
+    KnownFresh {
+        /// Bare method names, for `CallMethod`.
+        methods: BTreeSet<String>,
+        /// Resolved unit names, for `CallStatic`.
+        units: BTreeSet<String>,
+    },
 }
 
 impl Fresh {
-    fn gives_away(&self, method: &str) -> bool {
+    fn gives_away_method(&self, name: &str) -> bool {
         match self {
             Fresh::Unknown => false,
-            Fresh::KnownFresh(names) => names.contains(method),
+            Fresh::KnownFresh { methods, .. } => methods.contains(name),
         }
+    }
+
+    fn gives_away_unit(&self, name: &str) -> bool {
+        match self {
+            Fresh::Unknown => false,
+            Fresh::KnownFresh { units, .. } => units.contains(name),
+        }
+    }
+}
+
+/// The unit name a `CallStatic::func` names, resolved the way codegen does.
+///
+/// The name at the call site may be bare (`helper`) or already qualified
+/// (`m:helper`); `Symbols` resolves a bare one against the calling module and
+/// follows aliases for a qualified one, which is what `resolve_ir_name` in
+/// `ir_codegen.rs` does with the same two entry points.
+fn resolve_static_target(symbols: &Symbols, module: &str, name: &str) -> String {
+    if name.contains(':') {
+        symbols.resolve_key(name)
+    } else {
+        symbols.resolve(module, name)
     }
 }
 
@@ -216,6 +247,33 @@ fn is_fresh_allocation(
     true
 }
 
+/// Whether `value` is one this frame owns outright: a fresh allocation, or the
+/// result of a call whose callee provably hands back an allocation of its own.
+///
+/// The shared predicate behind both `returns_fresh`'s local-indirection arm and
+/// `rebind_reclaimable_locals`'s stored-value arm. The two call shapes are the
+/// two halves of `Fresh`: a `CallMethod` is keyed by bare method name, a
+/// `CallStatic` by its resolved unit name.
+fn value_is_owned(
+    func: &Func,
+    tags: &TagInfo,
+    receivers: &Receivers,
+    fresh: &Fresh,
+    symbols: &Symbols,
+    module: &str,
+    value: ValueId,
+) -> bool {
+    match defining_inst(func, value) {
+        Some(Inst::CallMethod { name, generator, .. }) => {
+            !*generator && fresh.gives_away_method(name)
+        }
+        Some(Inst::CallStatic { func: callee, .. }) => {
+            fresh.gives_away_unit(&resolve_static_target(symbols, module, callee))
+        }
+        _ => is_fresh_allocation(func, tags, receivers, value),
+    }
+}
+
 /// Whether the only thing that ever looks at `value` is a `Return` of it.
 ///
 /// Deliberately blunt. A returned allocation that is *also* stored in a global,
@@ -243,30 +301,63 @@ fn used_only_by_returns(func: &Func, value: ValueId) -> bool {
     true
 }
 
+/// Whether every value stored into `local` satisfies `owned`, and the store is
+/// each value's only use. The shared half of `returns_fresh`'s local
+/// indirection and `rebind_reclaimable_locals`'s stored-value arm: both ask
+/// "can this slot's contents be named anywhere else", and the answer is no only
+/// when every stored value has no other name.
+fn all_stored_owned_and_sole(
+    func: &Func,
+    local: LocalId,
+    mut owned: impl FnMut(ValueId) -> bool,
+) -> bool {
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let Inst::StoreLocal { local: target, val } = inst {
+                if *target == local && (!owned(*val) || !stores_only_into(func, *val, local)) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Whether this function's every return hands back an allocation of its own.
 ///
 /// One walk, like [`retains_receiver`], and deliberately not a fixpoint: a
 /// function whose return came from a call it made is answered "no", which is
 /// the safe direction.
 ///
-/// Narrow on purpose. The returned value has to *be* the allocation, so
-/// `return Point(x, y)` qualifies and `p = Point(x, y); return p` does not —
-/// the second is a store and a load, and joining them is the kind of precision
-/// that wants proving rather than asserting. Widening it is future work; every
-/// case it misses simply leaks as it does today.
+/// The returned value has to be the allocation itself, or one level of local
+/// indirection around it: `return Point(x, y)` qualifies, and so does
+/// `p = Point(x, y); return p`, where `p` is not a parameter and every value
+/// stored into it is a fresh allocation used nowhere else. A store-and-load
+/// around a *call* result does not — that is still future work, and each case
+/// it misses simply leaks as it does today.
 pub fn returns_fresh(func: &Func, tags: &TagInfo, receivers: &Receivers) -> bool {
     if func.is_generator {
         return false;
     }
+    let caller_owned: BTreeSet<LocalId> = (0..func.param_count as u32)
+        .map(LocalId)
+        .chain(func.vararg)
+        .collect();
     let mut returns_anything = false;
     for block in &func.blocks {
         let Terminator::Return(value) = &block.term else {
             continue;
         };
         returns_anything = true;
-        if !is_fresh_allocation(func, tags, receivers, *value)
-            || !used_only_by_returns(func, *value)
-        {
+        let fresh = match defining_inst(func, *value) {
+            Some(Inst::LoadLocal { local, .. }) if !caller_owned.contains(local) => {
+                all_stored_owned_and_sole(func, *local, |stored| {
+                    is_fresh_allocation(func, tags, receivers, stored)
+                })
+            }
+            _ => is_fresh_allocation(func, tags, receivers, *value),
+        };
+        if !fresh || !used_only_by_returns(func, *value) {
             return false;
         }
     }
@@ -336,6 +427,8 @@ pub fn rebind_reclaimable_locals(
     tags: &TagInfo,
     receivers: &Receivers,
     fresh: &Fresh,
+    symbols: &Symbols,
+    module: &str,
 ) -> BTreeSet<LocalId> {
     // A module body's locals are globals, and a generator's frame outlives the
     // call — in both, the slot's previous occupant can still be named by
@@ -365,15 +458,10 @@ pub fn rebind_reclaimable_locals(
         .filter(|(local, _)| !caller_owned.contains(local))
         .filter(|(local, values)| {
             values.iter().all(|value| {
-                let owned = match defining_inst(func, *value) {
-                    Some(Inst::CallMethod { name, generator, .. }) => {
-                        !*generator && fresh.gives_away(name)
-                    }
-                    _ => is_fresh_allocation(func, tags, receivers, *value),
-                };
                 // The store into this local has to be the whole life of the
                 // value: anything else that mentions it is a second name.
-                owned && stores_only_into(func, *value, **local)
+                value_is_owned(func, tags, receivers, fresh, symbols, module, *value)
+                    && stores_only_into(func, *value, **local)
             })
         })
         .filter(|(local, _)| {

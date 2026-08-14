@@ -120,36 +120,50 @@ struct Entry {
 ///
 /// A unit that did not lower is disqualifying for the same reason: there is no
 /// body to summarise, so the honest answer about it is "might".
-/// Method names whose every implementation hands back an allocation of its own.
+/// Call targets whose every implementation hands back an allocation of its own.
 ///
-/// Same shape and same conservatism as [`safe_receivers`]: by bare name because
-/// `CallMethod` dispatches on one, and a single implementation that returns
-/// something it did not build disqualifies the name for every class.
+/// Same shape and same conservatism as [`safe_receivers`]: a single
+/// implementation that returns something it did not build disqualifies the
+/// target for every caller.
 ///
-/// Methods only. A plain function's name in `CallStatic` may be bare or already
-/// qualified, and resolving it needs the calling unit's module — so a static
-/// call's result is still treated as owned elsewhere. That is the same line
-/// `Receivers` draws, and widening both is one change rather than two.
-fn fresh_returns(program: &Program) -> BTreeSet<String> {
-    let mut fresh: BTreeSet<String> = BTreeSet::new();
-    let mut borrowed: BTreeSet<String> = BTreeSet::new();
+/// Two key spaces, matching the two call shapes. `CallMethod` dispatches on a
+/// bare method name, so methods are keyed by that. `CallStatic` names a unit
+/// directly, so plain functions are keyed by their unit name — the name a call
+/// site resolves to against its own module, which is what `resolve_static_target`
+/// in `escape.rs` computes.
+fn fresh_returns(program: &Program, symbols: &Symbols) -> escape::Fresh {
+    let mut fresh_methods: BTreeSet<String> = BTreeSet::new();
+    let mut borrowed_methods: BTreeSet<String> = BTreeSet::new();
+    let mut fresh_units: BTreeSet<String> = BTreeSet::new();
+    let mut borrowed_units: BTreeSet<String> = BTreeSet::new();
     for entry in &program.entries {
-        let Some(method) = method_name(&entry.name) else {
+        let Lowered::Ok { func, tags, .. } = &entry.lowered else {
             continue;
         };
-        match &entry.lowered {
-            Lowered::Ok { func, tags, .. }
-                if escape::returns_fresh(func, tags, program.receivers()) =>
-            {
-                fresh.insert(method.to_owned());
+        let fresh = escape::returns_fresh(func, tags, program.receivers());
+        match method_name(&entry.name) {
+            Some(method) => {
+                if fresh {
+                    fresh_methods.insert(method.to_owned());
+                } else {
+                    borrowed_methods.insert(method.to_owned());
+                }
             }
-            _ => {
-                borrowed.insert(method.to_owned());
+            None => {
+                if fresh {
+                    fresh_units.insert(entry.name.clone());
+                } else {
+                    borrowed_units.insert(entry.name.clone());
+                }
             }
         }
     }
-    fresh.retain(|method| !borrowed.contains(method));
-    fresh
+    fresh_methods.retain(|method| !borrowed_methods.contains(method));
+    fresh_units.retain(|unit| !borrowed_units.contains(unit));
+    escape::Fresh::KnownFresh {
+        methods: fresh_methods,
+        units: fresh_units,
+    }
 }
 
 fn safe_receivers(program: &Program) -> BTreeSet<String> {
@@ -390,7 +404,7 @@ impl Program {
         // After the receivers, and reading them: whether a constructed instance
         // may be given away depends on whether `__init__` kept it, which is a
         // receiver question. One direction only, so no fixpoint between them.
-        program.fresh = escape::Fresh::KnownFresh(fresh_returns(&program));
+        program.fresh = fresh_returns(&program, symbols);
 
         program
     }

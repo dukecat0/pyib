@@ -838,6 +838,7 @@ pub(crate) fn try_emit_from_ir<'ctx>(
     emit_func_from_ir(
         state,
         func,
+        &unit.module,
         spec,
         tags,
         &origins,
@@ -851,6 +852,7 @@ pub(crate) fn try_emit_from_ir<'ctx>(
 pub(crate) fn emit_func_from_ir<'ctx>(
     state: &mut CompilerState<'ctx>,
     func: &ir::Func,
+    module: &str,
     spec: &SpecializationInfo,
     tags: &ir::tags::TagInfo,
     origins: &ir::origin::Origins,
@@ -1005,7 +1007,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // analysis calls frame-local is still reachable from a local after the next
     // resume, so freeing at the step's return would be a use-after-free. Both
     // are exclusions of the region, not of the analysis -- see MEMORY.md.
-    let region = frame_region(state, func, tags, receivers, fresh)?;
+    let region = frame_region(state, func, tags, receivers, fresh, module)?;
     // Where the collector may run in this unit. Empty for everything but a
     // module body, and empty there too unless the program's roots are all
     // reachable -- `safepoint_blocks` decides both.
@@ -1416,6 +1418,7 @@ fn frame_region<'ctx>(
     tags: &ir::tags::TagInfo,
     receivers: &ir::escape::Receivers,
     fresh: &ir::escape::Fresh,
+    module: &str,
 ) -> Result<FrameRegion<'ctx>, String> {
     if func.is_generator || func.is_module_body {
         return Ok(FrameRegion {
@@ -1428,7 +1431,8 @@ fn frame_region<'ctx>(
     let sites = ir::escape::analyse(func, tags, receivers);
     // Locals whose previous occupant dies at every rebind. These are freed at
     // the store rather than by any region -- see `release_before_rebind`.
-    let reclaimed_locals = ir::escape::rebind_reclaimable_locals(func, tags, receivers, fresh);
+    let reclaimed_locals =
+        ir::escape::rebind_reclaimable_locals(func, tags, receivers, fresh, &state.symbols, module);
     // An allocation that a reclaimed local takes ownership of must *not* also be
     // a region temporary, or it would be released twice: once at the rebind and
     // again when the frame rolls back. The second release would land on a row
