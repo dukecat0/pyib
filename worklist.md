@@ -225,7 +225,7 @@ and worth recording as such.
 
 ## P1 — unblocking the emitter's removal
 
-### Task 4: Translate a handler's CPython depth into an IR stack index
+### Task 4: Translate a handler's CPython depth into an IR stack index — Done
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/ir/lower.rs`
@@ -315,7 +315,7 @@ test here. Land Task 5 with this one.
 
 ---
 
-### Task 5: Add a test that raises inside a comprehension inside a call
+### Task 5: Add a test that raises inside a comprehension inside a call — Done
 
 **1. Target Module & Interfaces**
 - Target File / Path: `tests/comprehension_raises.py` (new)
@@ -357,7 +357,7 @@ python3.12 tests/run_compare.py                     # both backends vs CPython
 
 ---
 
-### Task 6: Route every unit through the IR and delete the dispatch loop
+### Task 6: Route every unit through the IR and delete the dispatch loop — Done
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/compiler/entry.rs`, `src/compiler/instruction.rs` (delete),
