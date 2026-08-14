@@ -195,8 +195,19 @@ pub(crate) fn emit_binary_op<'ctx>(
     let rhs = pop_value_info(state, unit)?;
     let lhs = pop_value_info(state, unit)?;
 
-    if state.uses_exceptions && is_division_symbol(symbol) {
-        emit_zero_division_check(state, unit, rhs.runtime.payload(), symbol)?;
+    // `%` is string formatting when its left operand is a string and numeric
+    // modulo otherwise, and the zero-divisor check must only fire on the
+    // latter -- the format values on the right are not a divisor. The condition
+    // is the one the string-formatting arm below tests, hoisted here so the
+    // check does not trap on a string whose id happens to be zero.
+    let percent_formats_string = matches!(symbol, "%" | "%=")
+        && (lhs.known_string_id.is_some() || is_const_string_tag(state, lhs.runtime.tag()));
+    if is_division_symbol(symbol) && !percent_formats_string {
+        if state.uses_exceptions {
+            emit_zero_division_check(state, unit, rhs.runtime.payload(), symbol)?;
+        } else {
+            emit_zero_division_trap(state, rhs.runtime.payload(), symbol)?;
+        }
     }
 
     // A sequence on either side of `*` is repetition, which pyib does not

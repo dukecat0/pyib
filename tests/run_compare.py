@@ -118,6 +118,9 @@ def main() -> int:
         "bench_compare.py",
         "bench_memory.py",
         MEMORY_HARNESS,
+        # Asserts exit codes and stderr rather than stdout, so it cannot be a
+        # differential test -- see the file's header.
+        "unguarded_errors.py",
     }
     tests = sorted(
         p
@@ -229,7 +232,11 @@ def main() -> int:
     # limit shows up in a fuzzer long before any hand-written test crosses it,
     # and skipping them on a red suite is exactly how that run gets lost.
     status = 1 if failures else 0
-    for harness in [*sorted(tests_dir.glob("fuzz_*.py")), tests_dir / MEMORY_HARNESS]:
+    for harness in [
+        *sorted(tests_dir.glob("fuzz_*.py")),
+        tests_dir / MEMORY_HARNESS,
+        tests_dir / "unguarded_errors.py",
+    ]:
         for backend in BACKENDS:
             print(f"\n==> {harness.name} [{backend.name}]")
             result = run_command(

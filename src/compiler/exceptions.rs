@@ -888,13 +888,12 @@ pub(crate) fn emit_raise_builtin<'ctx>(
     emit_raise_transfer(state, unit, instruction)
 }
 
-/// Raise IndexError when a normalised subscript falls outside `0..len`.
+/// Guard a normalised subscript against falling outside `0..len`.
 ///
-/// Like the division check, this only fires in a program that uses exception
-/// constructs somewhere: `pyib_exc_type` is only tested after operations that
-/// can raise, and a program with no handlers emits none of those tests, so a
-/// raise there would set a flag nothing reads. A bad index in such a program
-/// still reads past the end, as it did before.
+/// In a program that models exceptions this raises IndexError; in one that does
+/// not, it traps with the same message. The check is emitted either way — a bad
+/// index must never read past the end, and before Task 1 it did, because the
+/// raise path was compiled out and nothing replaced it. See worklist.md Task 1.
 pub(crate) fn emit_index_bounds_check<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
@@ -903,9 +902,6 @@ pub(crate) fn emit_index_bounds_check<'ctx>(
     length: IntValue<'ctx>,
     message: &str,
 ) -> Result<(), String> {
-    if !state.uses_exceptions {
-        return Ok(());
-    }
     let function = state
         .builder
         .get_insert_block()
@@ -928,22 +924,28 @@ pub(crate) fn emit_index_bounds_check<'ctx>(
         .builder
         .build_and(not_negative, within, "index_in_range")
         .map_err(builder_error)?;
-    let raise_bb = state.context.append_basic_block(function, "index_raise");
+    let bad_bb = state.context.append_basic_block(function, "index_bad");
     let ok_bb = state.context.append_basic_block(function, "index_ok");
     state
         .builder
-        .build_conditional_branch(in_range, ok_bb, raise_bb)
+        .build_conditional_branch(in_range, ok_bb, bad_bb)
         .map_err(builder_error)?;
 
-    state.builder.position_at_end(raise_bb);
-    emit_raise_builtin(state, unit, instruction, EXC_CODE_INDEX, message)?;
+    state.builder.position_at_end(bad_bb);
+    if state.uses_exceptions {
+        emit_raise_builtin(state, unit, instruction, EXC_CODE_INDEX, message)?;
+    } else {
+        emit_trap(state, &format!("pyib: {message}"))?;
+    }
 
     state.builder.position_at_end(ok_bb);
     Ok(())
 }
 
-/// Raise `KeyError(key)` for a dict lookup that found nothing. The key is a
-/// runtime value, so the message is rendered from it rather than fixed.
+/// Guard a dict lookup that found nothing. In a program that models exceptions
+/// this raises `KeyError(key)`; in one that does not, it traps with the same
+/// message. The check is emitted either way — a missing key must never read the
+/// not-found sentinel's row, and before Task 1 it did.
 pub(crate) fn emit_missing_key_check<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
@@ -951,9 +953,6 @@ pub(crate) fn emit_missing_key_check<'ctx>(
     found: IntValue<'ctx>,
     key: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
-    if !state.uses_exceptions {
-        return Ok(());
-    }
     let function = state
         .builder
         .get_insert_block()
@@ -968,30 +967,34 @@ pub(crate) fn emit_missing_key_check<'ctx>(
             "key_missing",
         )
         .map_err(builder_error)?;
-    let raise_bb = state.context.append_basic_block(function, "key_raise");
+    let bad_bb = state.context.append_basic_block(function, "key_bad");
     let ok_bb = state.context.append_basic_block(function, "key_ok");
     state
         .builder
-        .build_conditional_branch(missing, raise_bb, ok_bb)
+        .build_conditional_branch(missing, bad_bb, ok_bb)
         .map_err(builder_error)?;
 
-    state.builder.position_at_end(raise_bb);
-    let code = state.i32_type.const_int(EXC_CODE_KEY, false);
-    let instance = emit_construct_exception(
-        state,
-        unit,
-        code,
-        &[StackValueInfo {
-            runtime: key,
-            known_tag: key.tag().get_zero_extended_constant(),
-            known_string_id: None,
-            known_argparser_id: None,
-        }],
-    )?;
-    // exception table id
-    let instance_id = emit_id_index(state, instance.payload(), "key_error_instance")?;
-    store_raised(state, code, instance_id)?;
-    emit_raise_transfer(state, unit, instruction)?;
+    state.builder.position_at_end(bad_bb);
+    if state.uses_exceptions {
+        let code = state.i32_type.const_int(EXC_CODE_KEY, false);
+        let instance = emit_construct_exception(
+            state,
+            unit,
+            code,
+            &[StackValueInfo {
+                runtime: key,
+                known_tag: key.tag().get_zero_extended_constant(),
+                known_string_id: None,
+                known_argparser_id: None,
+            }],
+        )?;
+        // exception table id
+        let instance_id = emit_id_index(state, instance.payload(), "key_error_instance")?;
+        store_raised(state, code, instance_id)?;
+        emit_raise_transfer(state, unit, instruction)?;
+    } else {
+        emit_trap(state, "pyib: key not found")?;
+    }
 
     state.builder.position_at_end(ok_bb);
     Ok(())
@@ -1155,6 +1158,45 @@ pub(crate) fn emit_zero_division_check<'ctx>(
         .builder
         .build_unconditional_branch(after_bb)
         .map_err(builder_error)?;
+
+    state.builder.position_at_end(after_bb);
+    Ok(())
+}
+
+/// Trap on a zero divisor, for a program that models no exceptions.
+///
+/// The mirror of `emit_zero_division_check` for a program whose raise machinery
+/// is compiled out: the divisor is still checked, and a zero one stops the
+/// program with a message instead of computing `inf` -- which is what it did
+/// before Task 1. See worklist.md Task 1.
+pub(crate) fn emit_zero_division_trap<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    divisor: FloatValue<'ctx>,
+    symbol: &str,
+) -> Result<(), String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while checking for division by zero".to_owned())?;
+    let is_zero = state
+        .builder
+        .build_float_compare(
+            FloatPredicate::OEQ,
+            divisor,
+            state.f64_type.const_float(0.0),
+            "div_zero",
+        )
+        .map_err(builder_error)?;
+    let trap_bb = state.context.append_basic_block(function, "div_zero_trap");
+    let after_bb = state.context.append_basic_block(function, "div_zero_after");
+    state
+        .builder
+        .build_conditional_branch(is_zero, trap_bb, after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(trap_bb);
+    emit_trap(state, &format!("pyib: {}", zero_division_message(symbol)))?;
 
     state.builder.position_at_end(after_bb);
     Ok(())

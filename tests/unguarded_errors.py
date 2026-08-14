@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""A runtime check that fails must stop the program, not read past the end.
+
+worklist.md Task 1. A program with no `try`/`except` anywhere compiles out the
+whole exception machinery -- the tables, the landing pads, the class hierarchy
+-- and until that task, it also compiled out the *checks* that would have
+raised. `print(xs.pop())` on an empty list read uninitialised memory and printed
+it; `d["zz"]` on a missing key read the not-found sentinel's row; `"ab"[5]`
+indexed past the string; `1 // 0` produced `inf`. All four answered wrongly with
+nothing said.
+
+Each shape is now a trap: a line on stderr naming the failure, then exit(1).
+This harness cannot be a differential test -- CPython raises where pyib exits,
+and the two are never going to print the same thing -- so it compiles each shape
+on its own, runs it, and asserts on the *exit code and stderr* instead.
+
+Run directly; `run_compare.py` skips it as a normal test and runs it as a
+harness, the same way it does `memory_growth.py`.
+"""
+from __future__ import annotations
+
+import subprocess
+import sys
+from pathlib import Path
+
+# Each shape is its own program because a program has no `try`/`except` only if
+# *no* file in it does, and a program with one would raise instead of trapping.
+# The expected substring is the CPython wording of the exception it would have
+# raised, which is what lets a user map a trap to the failure it stands for.
+SHAPES = [
+    (
+        "pop_empty_list",
+        "xs = []\nprint(xs.pop())\n",
+        "pyib: pop from empty list",
+    ),
+    (
+        "missing_key",
+        'd = {"a": 1}\nprint(d["zz"])\n',
+        "pyib: key not found",
+    ),
+    (
+        "string_index",
+        'print("ab"[5])\n',
+        "pyib: string index out of range",
+    ),
+    (
+        "division_by_zero",
+        "print(1 // 0)\n",
+        "pyib: integer division or modulo by zero",
+    ),
+]
+
+
+def main() -> int:
+    tests_dir = Path(__file__).resolve().parent
+    project_root = tests_dir.parent
+    pyib = project_root / "target" / "release" / "pyib"
+    if not pyib.exists():
+        print(f"compiler not built: {pyib}", file=sys.stderr)
+        return 2
+
+    artifacts = tests_dir / ".pyib_artifacts"
+    artifacts.mkdir(exist_ok=True)
+
+    failed = False
+    for name, program, expected in SHAPES:
+        source = artifacts / f"unguarded_{name}.py"
+        binary = artifacts / f"unguarded_{name}"
+        source.write_text(program, encoding="utf-8")
+
+        build = subprocess.run(
+            [str(pyib), str(source), str(binary)], capture_output=True, text=True
+        )
+        if build.returncode != 0:
+            print(f"[FAIL] {name}: pyib failed to compile it")
+            print(build.stdout, build.stderr, file=sys.stderr)
+            failed = True
+            continue
+
+        run = subprocess.run(
+            [str(binary)], capture_output=True, text=True, encoding="utf-8"
+        )
+        if run.returncode == 0:
+            print(f"[FAIL] {name}: exited 0, expected a trap")
+            print(f"  stdout: {run.stdout!r}")
+            failed = True
+        elif expected not in run.stderr:
+            print(f"[FAIL] {name}: trap did not name the failure")
+            print(f"  wanted: {expected!r}")
+            print(f"  stderr: {run.stderr!r}")
+            failed = True
+        else:
+            print(f"[PASS] {name}: trapped as expected")
+
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
