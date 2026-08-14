@@ -76,6 +76,15 @@ for i in range(6):
 print(len(registry), registry[3].total(), registry[3].label)
 print(by_name["p5"].total())
 
+# An instance held *directly* in a global rather than through a container. The
+# object row is swept now, so the previous iteration's instance is reclaimed at
+# the safepoint and the current one must survive it -- a missed object root
+# frees the row and the next attribute read traps.
+held_point = None
+for i in range(6):
+    held_point = Point(i, i)
+print(held_point.total(), held_point.label)
+
 # An exception carries a message string and an args tuple, both sweepable, and
 # it is reachable only from a global here.
 held = None

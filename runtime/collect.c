@@ -161,6 +161,7 @@ typedef struct {
     uint8_t *dicts;
     uint8_t *strings;
     uint8_t *slots;
+    uint8_t *objects;
     /* Exceptions are never swept -- their table has no free list -- but they
      * are traced, and `e.__cause__` can be another exception, so the trace
      * needs somewhere to record that it has been here. Without it a cause cycle
@@ -262,15 +263,19 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         mark_bit(marks->strings, id);
         return;
     case PYIB_TAG_OBJECT:
-        /* Instances are traced but not swept: there is no object mark bitmap,
-         * so an unreachable row is reclaimed by its region rather than here.
-         * Tracing still matters, because the attribute storage it points at is
-         * a slots row and that table *is* swept.
+        /* Instances are traced and now swept, like the other four tables: the
+         * object bitmap records the mark, and a row left unmarked after the
+         * trace is released below. Marking the row before its storage is also
+         * what makes a cycle through instance attributes terminate on the object
+         * bitmap rather than relying on the slots one.
          *
          * A negative class means the row is on the free list -- already
          * released, its attrs stale -- so there is nothing behind it to mark. */
         if (pyib_object_class == NULL || id < 0 || id >= pyib_next_object_id
             || pyib_object_class[id] < 0) {
+            return;
+        }
+        if (mark_bit(marks->objects, id)) {
             return;
         }
         mark_slots(marks, pyib_object_attrs[id]);
@@ -349,6 +354,19 @@ static int32_t sweep(PyibMarks *marks) {
         }
         pyib_str_release(pyib_id_pack(id, pyib_string_gens[id]));
     }
+    /* Objects before slots: releasing an object releases its attribute storage
+     * too, so by the time the slots pass runs a swept instance's storage row is
+     * already free and `pyib_slot_counts` is negative, which that pass skips. */
+    for (int32_t id = 0; id < pyib_next_object_id; id++) {
+        if (pyib_object_class[id] < 0) {
+            continue; /* already free */
+        }
+        if (is_marked(marks->objects, id)) {
+            live++;
+            continue;
+        }
+        pyib_object_release(pyib_id_pack(id, pyib_object_gens[id]));
+    }
     for (int32_t id = 0; id < pyib_next_slots_id; id++) {
         if (pyib_slot_counts[id] < 0) {
             continue;
@@ -376,15 +394,17 @@ static void collect(void) {
     marks.dicts = bitmap(pyib_next_dict_id);
     marks.strings = bitmap(pyib_next_string_id);
     marks.slots = bitmap(pyib_next_slots_id);
+    marks.objects = bitmap(pyib_next_object_id);
     marks.exceptions = bitmap(pyib_gc_next_exc_id != NULL ? *pyib_gc_next_exc_id : 0);
     if (marks.lists == NULL || marks.dicts == NULL || marks.strings == NULL
-        || marks.slots == NULL || marks.exceptions == NULL) {
+        || marks.slots == NULL || marks.objects == NULL || marks.exceptions == NULL) {
         /* No bitmap, no mark, and sweeping without one would free everything.
          * Skipping the collection leaks; that is the safe direction. */
         free(marks.lists);
         free(marks.dicts);
         free(marks.strings);
         free(marks.slots);
+        free(marks.objects);
         free(marks.exceptions);
         return;
     }
@@ -396,6 +416,7 @@ static void collect(void) {
     free(marks.dicts);
     free(marks.strings);
     free(marks.slots);
+    free(marks.objects);
     free(marks.exceptions);
 
     /* Collect again once allocation has produced as much as survived, with a

@@ -180,7 +180,7 @@ diff <(python3.12 /tmp/r.py) <(/path/to/pyib /tmp/r.py /tmp/r >/dev/null && /tmp
 questions* section names each one. Read it before starting; every claim in it is
 current as of the last commit.
 
-### Task 3: Sweep object rows in the collector
+### Task 3: Sweep object rows in the collector — Done
 
 **1. Target Module & Interfaces**
 - Target File / Path: `runtime/collect.c`

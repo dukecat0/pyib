@@ -192,11 +192,12 @@ The root set is therefore:
 | region logs | read through `pyib_region_tracked_at`. Empty at a module-body safepoint, and read anyway |
 | generator frames | *not reachable.* The tables are the generated module's, so a program with a generator in it is not collected at all |
 | exception state | `pyib_exc_value`, `pyib_exc_current_value`, and the message, args and cause columns, registered from `main` |
-| instances | the object table's `attrs` column, read directly — it is `containers.c`'s own table now, so there is nothing to register. Instances are traced but not swept (no object mark bitmap); their rows come back through regions and their storage is swept |
+| instances | the object table's `attrs` column, read directly — it is `containers.c`'s own table now, so there is nothing to register. Swept like the other four: a row whose class is negative is free and skipped |
 | interned constants | ids `0..count`, permanently live: the table *borrows* static pointers for these and must never free them |
 
 Marking walks tags: a `TAG_LIST` id marks the entry and recurses over its value
-column using its tag column; a `TAG_OBJECT` marks its attribute slots; a
+column using its tag column; a `TAG_OBJECT` marks the object row and its
+attribute slots; a
 `TAG_EXCEPTION` marks its message string, args tuple and `__cause__`. Sweeping
 is a linear pass per table that frees the buffers of unmarked entries and pushes
 their indices onto the free list, bumping each generation. Mark bits live in a
@@ -738,12 +739,14 @@ immediately. The suite is the safety net that makes this tractable.
   4 bytes more than before, for the generation column, which showed on the one
   shape nothing freed — `benchmark_objects` went 28.0MB to 29.8MB. The
   interprocedural bullet below closed that shape, and the 4 bytes with it.
-- **Instances are traced but not swept.** The collector has no object mark
-  bitmap, so an unreachable row comes back through its region rather than
-  through a collection. Tracing still happens, because the storage behind a row
-  is a slots row and that table *is* swept. Adding the bitmap is now the only
-  thing standing between the object table and being swept like the other four,
-  where before it was the whole free list.
+- ~~**Instances are traced but not swept.**~~ **Done.** The collector now has an
+  object mark bitmap beside the other four, so a row an instance left behind is
+  released at the collection rather than only through its region — a
+  module-level loop that builds and drops instances stops growing. Marking the
+  object row before its storage is also what lets a cycle through instance
+  attributes terminate on the object bitmap. The object pass runs *before* the
+  slots pass, since `pyib_object_release` frees the storage too and a released
+  slot's `pyib_slot_counts` is already negative by the time that pass looks.
 - **Module-level code needs the collector, not regions** — stage 2's finding,
   and it does not reorder the layers. Measured over `platformdirs` 4.2.0, **45
   of 47 allocations (95.7%) are function-scoped**; over `tests/`, 849 of 998
