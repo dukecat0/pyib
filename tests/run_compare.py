@@ -219,14 +219,15 @@ def main() -> int:
     if failures:
         print("\nMismatches found:")
         print("\n\n".join(failures))
-        return 1
-
-    print("\nAll tests matched CPython output.")
+    else:
+        print("\nAll tests matched CPython output.")
 
     # Harnesses generate their own corpus, so they report themselves rather
     # than producing a fixed expected output. Each compiles its own programs by
-    # invoking pyib.
-    status = 0
+    # invoking pyib. They run even when a fixed test failed -- a stack or table
+    # limit shows up in a fuzzer long before any hand-written test crosses it,
+    # and skipping them on a red suite is exactly how that run gets lost.
+    status = 1 if failures else 0
     for harness in [*sorted(tests_dir.glob("fuzz_*.py")), tests_dir / MEMORY_HARNESS]:
         for backend in BACKENDS:
             print(f"\n==> {harness.name} [{backend.name}]")
