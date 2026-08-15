@@ -544,6 +544,56 @@ int32_t pyib_value_cmp(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag)
 void pyib_list_sort(double id);
 void pyib_list_reverse(double id);
 
+/* The P2 builtins, in `builtins.c`. Each takes the same `{ double, i32 }`
+ * value shape everything else does, and the tag where the answer depends on
+ * it -- `pow`'s result tag, for example, depends on the exponent's value. */
+
+/* `sorted(xs)`: a fresh sorted copy, the argument untouched. A copy plus
+ * `pyib_list_sort` -- the sort is stable, so sorted is too. */
+double pyib_sorted(double id);
+
+/* `any(xs)` / `all(xs)`, as a bool payload (0.0 or 1.0). Truthiness is
+ * decided here rather than in the emitter because each element's tag is a
+ * runtime load. */
+double pyib_any_all(double id, int32_t want_all);
+
+/* `round(x[, ndigits])`, as a payload. Half-to-even, always -- never
+ * `llvm.round`, which rounds halves away from zero. The caller tags the
+ * result: no ndigits is an int, with ndigits it follows the argument. */
+double pyib_round_value(double value, double ndigits, int32_t ndigits_some);
+
+/* `pow(a, b)`. The result tag comes back through `out_tag`: both int-like
+ * with a non-negative exponent is an int, anything else a float. */
+double pyib_pow_value(double a, int32_t a_tag, double b, int32_t b_tag,
+                      int32_t *out_tag);
+
+/* `divmod(a, b)`: a fresh two-element tuple wearing the tuple tag. Both
+ * elements carry the same tag: int when both arguments are ints, else float. */
+double pyib_divmod_value(double a, int32_t a_tag, double b, int32_t b_tag);
+
+/* `enumerate(xs)`: a fresh list of `(index, element)` tuples, index ints. */
+double pyib_enumerate(double id);
+
+/* `zip(xs, ys)`: a fresh list of `(x, y)` tuples, truncated to the shorter. */
+double pyib_zip2(double lhs, double rhs);
+
+/* `repr(x)`: the printer's rendering, as a fresh string id instead of a trip
+ * to stdout. The two share one renderer so they cannot disagree about a
+ * corner. */
+double pyib_repr_of(double value, int32_t tag);
+
+/* `isinstance(x, cls)`, as a bool payload. `cls` is a class value whose
+ * payload is the class index; the generated module's class-bases table (below)
+ * is what makes a subclass check work. */
+double pyib_class_is(double value, int32_t tag, double class_payload);
+
+/* `hex(i)`: the lowercase `0x`-prefixed rendering, as a fresh string id. */
+double pyib_hex_value(double value);
+
+/* `ord(s)` / `chr(i)`, in strings.c where the UTF-8 helpers live. */
+double pyib_str_ord(double id);
+double pyib_str_chr(double value);
+
 /* Whole-list scans. Both report a tag through `out_tag`: `min_max` because the
  * winner may be a string, and `sum` because summing ints gives an int and
  * summing anything else gives a float -- a distinction the caller cannot make
@@ -595,6 +645,20 @@ static inline int32_t pyib_exc_index(double id) {
  * unused; a code at or past the count renders as "BaseException". */
 extern const char *const pyib_exc_class_names[];
 extern const int32_t pyib_exc_class_count;
+
+/* The user-class hierarchy, for `isinstance`. The generated module emits it
+ * because class indices are compile-time facts. `pyib_user_class_count` is how
+ * many classes there are; `pyib_user_class_bases_offsets[class]` indexes
+ * `pyib_user_class_bases`, where each class's *direct* bases sit as indices
+ * followed by -1. `pyib_class_is` walks the chain transitively.
+ *
+ * Arrays, not pointers -- the same distinction `pyib_exc_class_names` above
+ * makes, and for the same reason. Both sides emit an array; declaring a pointer
+ * links without complaint and then reads the first two elements *as* an
+ * address, so the first `isinstance` that has to walk the table segfaults. */
+extern const int32_t pyib_user_class_count;
+extern const int32_t pyib_user_class_bases_offsets[];
+extern const int32_t pyib_user_class_bases[];
 
 /* ------------------------------------------------------- print and equal */
 

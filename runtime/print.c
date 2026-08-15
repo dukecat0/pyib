@@ -1,4 +1,4 @@
-/* The recursive value printer.
+/* The recursive value renderer.
  *
  * This was `src/compiler/printing.rs`'s `emit_print_value_function` and the
  * dispatch under it -- about 900 lines of builder calls describing what is,
@@ -12,19 +12,53 @@
  * per program; a precompiled runtime cannot, so every arm is always present and
  * the unreachable ones are simply never taken. See the note on the id tables in
  * pyib_rt.h.
+ *
+ * SINK. Everything renders through a `pyib_render` -- a `write` callback and a
+ * context -- so the same code serves `print()` (a stdout sink) and `repr(x)`
+ * (a buffer sink in `pyib_repr_of` below). Before repr() existed the printer
+ * wrote to stdout directly, and the two paths cannot be allowed to disagree
+ * about a corner: `repr` is literally the printer's element mode, and the
+ * recursion that makes containers render comes from here either way.
  */
 
 #include "pyib_rt.h"
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Where a renderer puts its output. `write` gets the exact bytes and their
+ * length; the context is whatever the sink needs, and only the sink's own
+ * wrapper functions touch it. */
+typedef struct {
+    void (*write)(const char *data, int32_t len, void *ctx);
+    void *ctx;
+} pyib_render;
+
+static void render_text(pyib_render *r, const char *text) {
+    r->write(text, (int32_t)strlen(text), r->ctx);
+}
 
 /* Strings are printed as a "%s" *argument* rather than as the format string, so
  * text containing '%' is safe. A string carrying an embedded NUL would truncate
  * here, which is what the emitted printer did too -- nothing in the supported
  * subset can build one. */
-static void print_text(const char *text) {
-    printf("%s", text);
+static void render_bytes(pyib_render *r, const char *text, int32_t len) {
+    r->write(text, len, r->ctx);
 }
+
+/* The one renderer, declared here because `print_element` recurses through it
+ * from above its definition. */
+static void render_value(pyib_render *r, double value, int32_t tag, int32_t repr);
+
+/* ------------------------------------------------------------ stdout sink */
+
+static void stdout_write(const char *data, int32_t len, void *ctx) {
+    (void)ctx;
+    fwrite(data, 1, (size_t)len, stdout);
+}
+
+static pyib_render stdout_render = {stdout_write, NULL};
 
 /* One string. A bare print writes the bytes as they are; a repr() wraps them in
  * the quote CPython would pick and escapes what CPython escapes, so a list of
@@ -33,12 +67,12 @@ static void print_text(const char *text) {
  * Written with an explicit length rather than `printf("%s")`: a pyib string is
  * (pointer, length) with no terminator guarantee for its interior, and the
  * escaping loop has to visit every byte anyway. */
-static void print_string_id(double id, int32_t repr) {
+static void print_string_id(pyib_render *r, double id, int32_t repr) {
     const char *buffer = pyib_str_buffer(id);
     int32_t length = pyib_str_length(id);
 
     if (!repr) {
-        fwrite(buffer, 1, (size_t)length, stdout);
+        render_bytes(r, buffer, length);
         return;
     }
 
@@ -55,60 +89,63 @@ static void print_string_id(double id, int32_t repr) {
     }
     char quote = (has_single && !has_double) ? '"' : '\'';
 
-    putchar(quote);
+    render_bytes(r, &quote, 1);
+    char escape[8];
     for (int32_t i = 0; i < length; i++) {
         unsigned char c = (unsigned char)buffer[i];
         if (c == (unsigned char)quote) {
-            putchar('\\');
-            putchar(quote);
+            escape[0] = '\\';
+            escape[1] = (char)quote;
+            render_bytes(r, escape, 2);
         } else if (c == '\\') {
-            fputs("\\\\", stdout);
+            render_text(r, "\\\\");
         } else if (c == '\n') {
-            fputs("\\n", stdout);
+            render_text(r, "\\n");
         } else if (c == '\r') {
-            fputs("\\r", stdout);
+            render_text(r, "\\r");
         } else if (c == '\t') {
-            fputs("\\t", stdout);
+            render_text(r, "\\t");
         } else if (c < 0x20 || c == 0x7f) {
             /* Any other control byte, as \xNN. Bytes at or above 0x80 are UTF-8
              * continuation bytes of characters pyib stores whole, and pass
              * through as CPython passes printable non-ASCII. */
-            printf("\\x%02x", c);
+            int32_t written = snprintf(escape, sizeof escape, "\\x%02x", c);
+            render_bytes(r, escape, written);
         } else {
-            putchar(c);
+            render_bytes(r, (const char *)&c, 1);
         }
     }
-    putchar(quote);
+    render_bytes(r, &quote, 1);
 }
 
 /* One container element. CPython renders elements with repr(), and passing 1
  * here is also what lets containers nest arbitrarily deep -- the recursion is
  * at runtime, so `[[1, 2]]` costs no extra code. */
-static void print_element(double value, int32_t tag) {
-    pyib_print_value(value, tag, 1);
+static void print_element(pyib_render *r, double value, int32_t tag) {
+    render_value(r, value, tag, 1);
 }
 
-static void print_sequence(double id_value, bool as_tuple) {
+static void print_sequence(pyib_render *r, double id_value, bool as_tuple) {
     int32_t id = pyib_list_index(id_value);
     int32_t length = pyib_list_lengths[id];
     const double *values = pyib_list_value_ptrs[id];
     const int32_t *tags = pyib_list_tag_ptrs[id];
 
-    print_text(as_tuple ? "(" : "[");
+    render_text(r, as_tuple ? "(" : "[");
     for (int32_t i = 0; i < length; i++) {
         if (i > 0) {
-            print_text(", ");
+            render_text(r, ", ");
         }
-        print_element(values[i], tags[i]);
+        print_element(r, values[i], tags[i]);
     }
     /* CPython renders a single-element tuple with a trailing comma: (1,) */
     if (as_tuple && length == 1) {
-        print_text(",");
+        render_text(r, ",");
     }
-    print_text(as_tuple ? ")" : "]");
+    render_text(r, as_tuple ? ")" : "]");
 }
 
-static void print_dict(double id_value) {
+static void print_dict(pyib_render *r, double id_value) {
     int32_t id = pyib_dict_index(id_value);
     int32_t length = pyib_dict_lengths[id];
     const double *keys = pyib_dict_key_values[id];
@@ -116,33 +153,33 @@ static void print_dict(double id_value) {
     const double *values = pyib_dict_values[id];
     const int32_t *value_tags = pyib_dict_value_tags[id];
 
-    print_text("{");
+    render_text(r, "{");
     for (int32_t i = 0; i < length; i++) {
         if (i > 0) {
-            print_text(", ");
+            render_text(r, ", ");
         }
-        print_element(keys[i], key_tags[i]);
-        print_text(": ");
-        print_element(values[i], value_tags[i]);
+        print_element(r, keys[i], key_tags[i]);
+        render_text(r, ": ");
+        print_element(r, values[i], value_tags[i]);
     }
-    print_text("}");
+    render_text(r, "}");
 }
 
 /* The class name for a code. Code 0 is unused and anything past the table is a
  * class this program does not know, both of which render as the root -- which
  * is what the emitted switch's default arm did. */
-static void print_exception_name(int32_t code) {
+static void print_exception_name(pyib_render *r, int32_t code) {
     const char *name = "BaseException";
     if (code > 0 && code < pyib_exc_class_count) {
         name = pyib_exc_class_names[code];
     }
-    print_text(name);
+    render_text(r, name);
 }
 
 /* str() shows the message CPython would -- nothing for no arguments, the single
  * argument for one, the args tuple for several -- while repr(), which container
  * elements get, shows `ClassName(args...)`. */
-static void print_exception(double id_value, int32_t repr) {
+static void print_exception(pyib_render *r, double id_value, int32_t repr) {
     int32_t id = pyib_exc_index(id_value);
     int32_t code = pyib_exc_codes[id];
     /* Ids, not indices: both columns hold a packed id whose generation lives
@@ -156,27 +193,27 @@ static void print_exception(double id_value, int32_t repr) {
     int32_t arg_count = pyib_list_lengths[args_index];
 
     if (repr) {
-        print_exception_name(code);
-        print_text("(");
+        print_exception_name(r, code);
+        render_text(r, "(");
         const double *values = pyib_list_value_ptrs[args_index];
         const int32_t *tags = pyib_list_tag_ptrs[args_index];
         for (int32_t i = 0; i < arg_count; i++) {
             if (i > 0) {
-                print_text(", ");
+                render_text(r, ", ");
             }
-            print_element(values[i], tags[i]);
+            print_element(r, values[i], tags[i]);
         }
-        print_text(")");
+        render_text(r, ")");
         return;
     }
 
     if (arg_count > 1) {
-        print_sequence(args, true);
+        print_sequence(r, args, true);
         return;
     }
     /* The message was rendered when the instance was built, where the
      * argument's tag was most likely still known; only the id survives here. */
-    print_string_id(message, 0);
+    print_string_id(r, message, 0);
 }
 
 /* How an instance renders, when the program defines `__str__` or `__repr__`.
@@ -211,32 +248,32 @@ double pyib_object_text_of(double object, int32_t repr) {
     return pyib_str_new("<object>", 8);
 }
 
-void pyib_print_value(double value, int32_t tag, int32_t repr) {
+static void render_value(pyib_render *r, double value, int32_t tag, int32_t repr) {
     switch (tag) {
     /* An instance. The callback returns the id of an already-rendered string --
      * `__str__` produced the text, so it is printed as-is rather than quoted
      * the way a string *value* would be inside a container. */
     case PYIB_TAG_OBJECT:
         if (pyib_object_text != NULL) {
-            print_string_id(pyib_object_text(value, repr), 0);
+            print_string_id(r, pyib_object_text(value, repr), 0);
         } else {
-            print_text("<object>");
+            render_text(r, "<object>");
         }
         return;
 
     case PYIB_TAG_INT: {
         char buffer[PYIB_NUMBER_BUFFER];
         pyib_format_int(buffer, value);
-        print_text(buffer);
+        render_text(r, buffer);
         return;
     }
 
     case PYIB_TAG_BOOL:
-        print_text(value != 0.0 ? "True" : "False");
+        render_text(r, value != 0.0 ? "True" : "False");
         return;
 
     case PYIB_TAG_NONE:
-        print_text("None");
+        render_text(r, "None");
         return;
 
     /* `print(Path("/a"))` shows `/a`, but inside a container CPython uses
@@ -244,32 +281,32 @@ void pyib_print_value(double value, int32_t tag, int32_t repr) {
      * wrapper goes around the ordinary string printer, which already quotes. */
     case PYIB_TAG_PATH:
         if (repr) {
-            print_text("PosixPath(");
+            render_text(r, "PosixPath(");
         }
-        print_string_id(value, repr);
+        print_string_id(r, value, repr);
         if (repr) {
-            print_text(")");
+            render_text(r, ")");
         }
         return;
 
     case PYIB_TAG_LIST:
-        print_sequence(value, false);
+        print_sequence(r, value, false);
         return;
 
     case PYIB_TAG_TUPLE:
-        print_sequence(value, true);
+        print_sequence(r, value, true);
         return;
 
     case PYIB_TAG_DICT:
-        print_dict(value);
+        print_dict(r, value);
         return;
 
     case PYIB_TAG_EXCEPTION:
-        print_exception(value, repr);
+        print_exception(r, value, repr);
         return;
 
     case PYIB_TAG_STRING:
-        print_string_id(value, repr);
+        print_string_id(r, value, repr);
         return;
 
     /* Objects, generators, ranges, files, classes: no rendering of their own,
@@ -278,8 +315,56 @@ void pyib_print_value(double value, int32_t tag, int32_t repr) {
     default: {
         char buffer[PYIB_NUMBER_BUFFER];
         pyib_format_number(buffer, value);
-        print_text(buffer);
+        render_text(r, buffer);
         return;
     }
     }
+}
+
+void pyib_print_value(double value, int32_t tag, int32_t repr) {
+    render_value(&stdout_render, value, tag, repr);
+}
+
+/* ------------------------------------------------------- repr()'s sink */
+
+/* A growable byte buffer. `pyib_str_new` copies, so this is an ordinary malloc
+ * buffer rather than a pool block -- it never crosses the pool boundary. */
+typedef struct {
+    char *data;
+    int32_t len;
+    int32_t cap;
+} repr_buffer;
+
+static void repr_write(const char *data, int32_t len, void *ctx) {
+    repr_buffer *buffer = (repr_buffer *)ctx;
+    if (buffer->len + len > buffer->cap) {
+        int32_t cap = buffer->cap == 0 ? 64 : buffer->cap * 2;
+        while (cap < buffer->len + len) {
+            cap *= 2;
+        }
+        char *grown = (char *)realloc(buffer->data, (size_t)cap);
+        if (grown == NULL) {
+            /* Same shape as a failed pool allocation: nothing sensible left
+             * to do but stop. */
+            abort();
+        }
+        buffer->data = grown;
+        buffer->cap = cap;
+    }
+    memcpy(buffer->data + buffer->len, data, (size_t)len);
+    buffer->len += len;
+}
+
+/* `repr(x)`, as a fresh string id. Renders with the same machinery as
+ * `pyib_print_value`, into a buffer sink with element semantics -- which is
+ * exactly what `pyib_print_value(x, tag, 1)` does to stdout, so the two
+ * cannot drift. */
+double pyib_repr_of(double value, int32_t tag) {
+    repr_buffer buffer = {NULL, 0, 0};
+    pyib_render render = {repr_write, &buffer};
+    render_value(&render, value, tag, 1);
+    static const char empty = '\0';
+    double id = pyib_str_new(buffer.len > 0 ? buffer.data : &empty, buffer.len);
+    free(buffer.data);
+    return id;
 }

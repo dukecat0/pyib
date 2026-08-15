@@ -643,6 +643,45 @@ pub enum Builtin {
     /// The result tag depends on the mode, so unlike every other builtin this
     /// one is settled from its argument -- see `open_result` in tags.rs.
     Open,
+    /// `sorted(xs)`: a fresh sorted copy. Unlike `xs.sort()`, the argument is
+    /// untouched.
+    Sorted,
+    /// `any(xs)` / `all(xs)`, both over a list or tuple. The truthiness of
+    /// each element is decided at runtime, so both are runtime functions.
+    Any,
+    All,
+    /// `round(x)` and `round(x, ndigits)`. Half-to-even, always -- the whole
+    /// reason it is a runtime function rather than an emitted `llvm.round`,
+    /// which rounds halves away from zero.
+    Round,
+    /// `pow(a, b)`: int ** int is an int when the exponent is non-negative,
+    /// a float otherwise, and mixed arguments are floats -- the result tag
+    /// depends on the *value* of the exponent, so it is runtime-decided.
+    Pow,
+    /// `divmod(a, b)`: a `(quotient, remainder)` tuple, floor-division
+    /// semantics like `//` and `%`.
+    DivMod,
+    /// `enumerate(xs)`: a fresh list of `(index, element)` tuples.
+    Enumerate,
+    /// `zip(xs, ys)`: a fresh list of `(x, y)` tuples, truncated to the
+    /// shorter argument.
+    Zip,
+    /// `dict()`: a fresh empty dict. The one way a dict appears without a
+    /// literal or a `.items()`-style conversion.
+    Dict,
+    /// `repr(x)`: the same rendering the printer gives a container element,
+    /// as a string value instead of a trip to stdout.
+    Repr,
+    /// `isinstance(x, cls)`: an instance check against a user class. The
+    /// class is the argument's payload, so this needs no special `type`
+    /// support.
+    IsInstance,
+    /// `ord(s)` / `chr(i)` / `hex(i)`: the UTF-8 code point of a character,
+    /// the one-character string for a code point, and the `0x`-prefixed
+    /// lowercase hexadecimal rendering of an int.
+    Ord,
+    Chr,
+    Hex,
 }
 
 impl Builtin {
@@ -663,6 +702,20 @@ impl Builtin {
             Builtin::Reversed => "reversed",
             Builtin::Exit => "exit",
             Builtin::Open => "open",
+            Builtin::Sorted => "sorted",
+            Builtin::Any => "any",
+            Builtin::All => "all",
+            Builtin::Round => "round",
+            Builtin::Pow => "pow",
+            Builtin::DivMod => "divmod",
+            Builtin::Enumerate => "enumerate",
+            Builtin::Zip => "zip",
+            Builtin::Dict => "dict",
+            Builtin::Repr => "repr",
+            Builtin::IsInstance => "isinstance",
+            Builtin::Ord => "ord",
+            Builtin::Chr => "chr",
+            Builtin::Hex => "hex",
         }
     }
 
@@ -690,6 +743,23 @@ impl Builtin {
             // a value -- the same exception `emit_load` makes.
             "exit" | "quit" => Some(Builtin::Exit),
             "open" => Some(Builtin::Open),
+            // Same rule as the others: a user function with the same name is
+            // checked by the lowerer before this table is consulted, so a
+            // shadowing definition wins.
+            "sorted" => Some(Builtin::Sorted),
+            "any" => Some(Builtin::Any),
+            "all" => Some(Builtin::All),
+            "round" => Some(Builtin::Round),
+            "pow" => Some(Builtin::Pow),
+            "divmod" => Some(Builtin::DivMod),
+            "enumerate" => Some(Builtin::Enumerate),
+            "zip" => Some(Builtin::Zip),
+            "dict" => Some(Builtin::Dict),
+            "repr" => Some(Builtin::Repr),
+            "isinstance" => Some(Builtin::IsInstance),
+            "ord" => Some(Builtin::Ord),
+            "chr" => Some(Builtin::Chr),
+            "hex" => Some(Builtin::Hex),
             _ => None,
         }
     }

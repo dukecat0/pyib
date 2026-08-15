@@ -28,6 +28,12 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
                     let name = instr.argrepr.trim();
                     match name {
                         "list" | "tuple" | "reversed" | "sum" | "min" | "max" => uses_list = true,
+                        // The P2 builtins that build or walk a list: `sorted`
+                        // copies, `enumerate`/`zip` build lists of tuples,
+                        // `divmod` builds a tuple, and `any`/`all` walk one.
+                        "sorted" | "enumerate" | "zip" | "any" | "all" | "divmod" => {
+                            uses_list = true
+                        }
                         "dict" => uses_dict = true,
                         _ => {}
                     }
@@ -106,14 +112,21 @@ macro_rules! shared_global {
 /// `crate::runtime_api::COLUMNS` table -- so the emitter and the runtime header
 /// cannot disagree about a column's element width the way they did in 53cfd2d.
 fn column_ptr_type<'ctx>(context: &'ctx Context, name: &str) -> PointerType<'ctx> {
-    let elem = crate::runtime_api::COLUMNS
+    let column = crate::runtime_api::COLUMNS
         .iter()
         .find(|column| column.name == name)
-        .map(|column| column.elem)
         .unwrap_or_else(|| panic!("module-owned column {name} is not in COLUMNS"));
-    match elem {
+    assert_eq!(
+        column.shape,
+        crate::runtime_api::Shape::Pointer,
+        "{name} is an Array column: it is emitted whole, not as a pointer to rows",
+    );
+    match column.elem {
         crate::runtime_api::Elem::F64 => context.f64_type().ptr_type(AddressSpace::default()),
         crate::runtime_api::Elem::I32 => context.i32_type().ptr_type(AddressSpace::default()),
+        crate::runtime_api::Elem::ConstStr => {
+            panic!("{name} holds string constants, which are never a pointer column")
+        }
     }
 }
 
@@ -429,6 +442,63 @@ fn compile_units_inner(
     class_count_global.set_linkage(Linkage::External);
     class_count_global.set_constant(true);
     class_count_global.set_initializer(&i32_type.const_int(class_name_ptrs.len() as u64, false));
+
+    // The user-class hierarchy, for `isinstance` -- the counterpart of the
+    // exception table above, and the one thing `pyib_class_is` needs that is
+    // a compile-time fact: which class a class descends from. Class indices
+    // are `ClassInfo::index` -- the same numbering a `TAG_CLASS` value's
+    // payload and the object table's class column use -- so the runtime walks
+    // this with the numbers it already holds.
+    //
+    // Flattened with -1 terminators and an offset per class, because the
+    // bases are direct bases only; `pyib_class_is` walks the chain
+    // transitively, which is CPython's MRO answer for a grandchild.
+    let user_class_count = classes.len();
+    let mut class_bases_offsets: Vec<u64> = vec![0; user_class_count];
+    let mut class_bases_flat: Vec<u64> = Vec::new();
+    for info in classes.values() {
+        class_bases_offsets[info.index as usize] = class_bases_flat.len() as u64;
+        for base in &info.bases {
+            // A base that never resolved to a live class (an unavailable
+            // module) is dropped: it cannot be the class an instance of this
+            // one is being tested against.
+            if let Some(base_info) = classes.get(base) {
+                class_bases_flat.push(base_info.index);
+            }
+        }
+        class_bases_flat.push(!0); // -1
+    }
+    let user_class_count_global = module.add_global(i32_type, None, "pyib_user_class_count");
+    user_class_count_global.set_linkage(Linkage::External);
+    user_class_count_global.set_constant(true);
+    user_class_count_global
+        .set_initializer(&i32_type.const_int(user_class_count as u64, false));
+    let class_bases_offsets_global = module.add_global(
+        i32_type.array_type(user_class_count as u32),
+        None,
+        "pyib_user_class_bases_offsets",
+    );
+    class_bases_offsets_global.set_linkage(Linkage::External);
+    class_bases_offsets_global.set_constant(true);
+    class_bases_offsets_global.set_initializer(&i32_type.const_array(
+        &class_bases_offsets
+            .iter()
+            .map(|offset| i32_type.const_int(*offset, false))
+            .collect::<Vec<_>>(),
+    ));
+    let class_bases_global = module.add_global(
+        i32_type.array_type(class_bases_flat.len() as u32),
+        None,
+        "pyib_user_class_bases",
+    );
+    class_bases_global.set_linkage(Linkage::External);
+    class_bases_global.set_constant(true);
+    class_bases_global.set_initializer(&i32_type.const_array(
+        &class_bases_flat
+            .iter()
+            .map(|base| i32_type.const_int(*base, false))
+            .collect::<Vec<_>>(),
+    ));
 
     let snprintf_fn = module.add_function(
         "snprintf",

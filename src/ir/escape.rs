@@ -620,6 +620,18 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
             Builtin::Str => tags.tag(args[0]).is_number().then_some("string"),
             Builtin::List | Builtin::Reversed => Some("list"),
             Builtin::Tuple => Some("tuple"),
+            // The new container builders: `sorted` copies, `enumerate`/`zip`
+            // build fresh tuples inside a fresh list, and `divmod` builds a
+            // fresh tuple. All four are this frame's allocation, so they get
+            // released by the region like the copy builtins.
+            Builtin::Sorted | Builtin::Enumerate | Builtin::Zip => Some("list"),
+            Builtin::DivMod => Some("tuple"),
+            Builtin::Dict => Some("dict"),
+            // `repr(x)` renders into a fresh string; `chr`/`hex` build one too.
+            Builtin::Repr | Builtin::Chr | Builtin::Hex => Some("string"),
+            // `any`/`all`/`round`/`pow`/`ord`/`isinstance` answer a number or a
+            // bool, and `min`/`max` hand back an element, so those allocate
+            // nothing here.
             _ => None,
         },
         // A method on a settled receiver is a *builtin* method, and those that

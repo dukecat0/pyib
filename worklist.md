@@ -603,7 +603,32 @@ CPython. Report the count of benchmarks that *run and match*, which is 1 today.
 
 ---
 
-### Task 4: The missing builtins
+### Task 4: The missing builtins ✅ DONE
+
+> `sorted`, `any`, `all`, `round`, `pow`, `divmod`, `enumerate`, `zip`, `repr`,
+> `ord`, `chr`, `hex`, `dict()` and `isinstance` all match CPython across
+> `tests/builtins_more.py`. The loops and formats live in the new
+> `runtime/builtins.c` rather than in builder calls, so they can be read and
+> tested as C.
+>
+> Three bugs were found closing this out, all worth remembering:
+>
+> * **`pow` squared the base after the last bit.** Exponentiation by squaring
+>   computed one base the loop never multiplied in — the *square* of the largest
+>   one it used — so `pow(2, 52)` built 2^64 and tripped the 2^53 guard on a
+>   result well inside the range. Squaring only while bits remain also makes the
+>   guard exact: every base is then `a**(2**k)` with `2**k <= e`, hence never
+>   larger than the answer.
+> * **`round(x, n)` rounded twice.** Scaling by `10**n` and rounding half-to-even
+>   gave `round(2.675, 2) == 2.68`, because `2.675` is really 2.6749999…  but
+>   `2.675 * 100` is *exactly* `267.5`. It now formats to the right number of
+>   significant digits and reads the result back, which is what CPython's dtoa
+>   does. Do not "simplify" this back to scaling.
+> * **`pyib_user_class_bases` was declared a pointer and emitted an array.** That
+>   links silently and reads the first two rows as an address; the first
+>   `isinstance` needing a transitive base walk segfaulted. `COLUMNS` now carries
+>   a `Shape` and `columns_match_the_runtime_header` checks it, so the next one
+>   is a failing test instead of a crash.
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/ir/builtins.rs`, `src/compiler/calls.rs`

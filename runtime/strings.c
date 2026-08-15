@@ -422,6 +422,46 @@ static int32_t utf8_decode(const char *s, int32_t length, int32_t i, uint32_t *c
     return extra + 1;
 }
 
+/* --------------------------------------------------------------- ord, chr */
+
+/* The code-point helpers are defined below (they sit with the case mapping
+ * that uses them); these two only need the signatures. */
+static int32_t utf8_decode(const char *s, int32_t length, int32_t i, uint32_t *cp);
+static int32_t utf8_encode(char *out, uint32_t cp);
+
+/* `ord(s)`: the code point of a single character, as an int payload. A string
+ * of any other length is a TypeError in CPython, which the runtime cannot
+ * raise -- so it traps, with the message CPython would have given.
+ *
+ * The decode is the same helper the case mapping and `pyib_str_char_at` walk
+ * with, and `ord(chr(i))` round-trips for exactly the code points `chr`
+ * accepts -- the two share the boundary checks by construction. */
+double pyib_str_ord(double id) {
+    const char *bytes = pyib_str_buffer(id);
+    int32_t length = pyib_str_length(id);
+    if (length == 0) {
+        pyib_trap_math("ord() expected a character, but got string of length 0");
+    }
+    uint32_t cp;
+    int32_t width = utf8_decode(bytes, length, 0, &cp);
+    if (width != length) {
+        pyib_trap_math("ord() expected a character, but got a string of length 1");
+    }
+    return (double)cp;
+}
+
+/* `chr(i)`: the one-character string for a code point, as a fresh string id.
+ * The accepted range is CPython's: 0..0x10FFFF, surrogates refused. */
+double pyib_str_chr(double value) {
+    int32_t cp = (int32_t)value;
+    if (cp < 0 || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+        pyib_trap_math("chr() arg not in range(0x110000)");
+    }
+    char buffer[4];
+    int32_t width = utf8_encode(buffer, (uint32_t)cp);
+    return pyib_str_new(buffer, width);
+}
+
 /* Encode `cp`, or measure it when `out` is NULL. */
 static int32_t utf8_encode(char *out, uint32_t cp) {
     if (cp < 0x80) {

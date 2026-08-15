@@ -1,0 +1,375 @@
+/* The P2 builtins: the calls the IR lowers to one runtime function each.
+ *
+ * Each of these is a loop or a format over values whose tags are runtime
+ * loads -- exactly the shape that moved out of the emitter, where it was
+ * LLVM builder calls, into C, where it can be tested directly and inlined
+ * through the bitcode link.
+ *
+ * All of them agree with the same tables and helpers the emitter reaches
+ * through `RUNTIME_API`, so a corner cannot be answered two ways. The rules
+ * that live nowhere else are stated at each function, with the CPython
+ * behaviour they match.
+ */
+
+#include "pyib_rt.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* -------------------------------------------------------------- truthiness */
+
+/* Python truthiness for a tag only known at runtime, mirroring the emitter's
+ * `emit_truthy` dispatch: None is false, a number is false at 0.0, a
+ * string/path/list/tuple/dict is false when it is empty, and everything else
+ * -- instances, exceptions, slices, classes -- is true. Defaulting to *true*
+ * is what keeps an instance with object id 0 truthy.
+ *
+ * Backs `any`/`all` below; `if`/`while`/`not` keep their inline path, which
+ * folds to one compare when the tag is known. */
+static bool pyib_truthy(double value, int32_t tag) {
+    switch (tag) {
+    case PYIB_TAG_NONE:
+        return false;
+    case PYIB_TAG_FLOAT:
+    case PYIB_TAG_INT:
+    case PYIB_TAG_BOOL:
+        return value != 0.0;
+    case PYIB_TAG_STRING:
+    case PYIB_TAG_PATH:
+        return pyib_str_length(value) != 0;
+    case PYIB_TAG_LIST:
+    case PYIB_TAG_TUPLE:
+        return pyib_list_lengths[pyib_list_index(value)] != 0;
+    case PYIB_TAG_DICT:
+        return pyib_dict_lengths[pyib_dict_index(value)] != 0;
+    default:
+        return true;
+    }
+}
+
+/* `any(xs)` / `all(xs)`, as a bool payload. Short-circuiting: `any` stops at
+ * the first truthy element, `all` at the first falsey one -- the walk is
+ * element-tagged, so the per-element test is `pyib_truthy`. */
+double pyib_any_all(double id, int32_t want_all) {
+    int32_t list = pyib_list_index(id);
+    int32_t length = pyib_list_lengths[list];
+    for (int32_t i = 0; i < length; i++) {
+        if (pyib_truthy(pyib_list_value_ptrs[list][i],
+                        pyib_list_tag_ptrs[list][i]) != (want_all != 0)) {
+            return want_all ? 0.0 : 1.0;
+        }
+    }
+    return want_all ? 1.0 : 0.0;
+}
+
+/* ---------------------------------------------------------------- sorted */
+
+/* `sorted(xs)`: a fresh sorted copy. A copy followed by `pyib_list_sort`,
+ * which is the same in-place stable merge sort `xs.sort()` uses -- so sorted
+ * inherits its stability, which CPython promises too. */
+double pyib_sorted(double id) {
+    double out = pyib_list_copy(id, false);
+    pyib_list_sort(out);
+    return out;
+}
+
+/* ------------------------------------------------------------------ round */
+
+/* Half-to-even, the way CPython rounds. `floor` plus a half test beats
+ * `llvm.round`, which rounds halves *away* from zero -- `round(2.5)` would
+ * come back 3. A plain `floor(x + 0.5)` is equally wrong on the negative
+ * half: `floor(-2.5 + 0.5)` is -2, where CPython says -2 too but `floor(-3.5
+ * + 0.5)` is -3 and CPython says -4. So the exact-half case is decided by the
+ * parity of the floored value. */
+static double round_half_even(double value) {
+    double floored = floor(value);
+    double diff = value - floored;
+    if (diff < 0.5) {
+        return floored;
+    }
+    if (diff > 0.5) {
+        return floored + 1.0;
+    }
+    return fmod(floored, 2.0) == 0.0 ? floored : floored + 1.0;
+}
+
+/* The decimal exponent of a finite non-zero double: the power of ten of its
+ * leading digit, so `1234.5` gives 3 and `0.006` gives -3.
+ *
+ * Read back off a `%.17e`, which is where the answer already is. 17 significant
+ * digits cannot carry into the next power of ten: a carry would mean the double
+ * rounds to that power at 17 digits, and 17 digits identify a double uniquely,
+ * so it would *be* that power. `%.1e` would have no such guarantee -- `9.99`
+ * formats as `1.0e+01` and would report an exponent of 1 for a value below 10. */
+static int32_t decimal_exponent(double value) {
+    char buffer[40];
+    snprintf(buffer, sizeof(buffer), "%.17e", value);
+    const char *marker = strchr(buffer, 'e');
+    return marker ? (int32_t)strtol(marker + 1, NULL, 10) : 0;
+}
+
+/* `round(x[, ndigits])`, as a payload; the caller tags the result. No ndigits
+ * is an int; with ndigits it follows the argument, which is what lets the
+ * emitter fold the tag rather than pass one back.
+ *
+ * With ndigits, round the *decimal* the double actually is, which is what
+ * CPython does (its `_Py_dg_dtoa` at mode 3). Scaling by 10^n instead rounds
+ * twice -- once into `x * 10^n`, once in the rounding -- and the first one can
+ * land on the half the second then has to decide: `2.675` is really
+ * 2.674999999999999822..., but `2.675 * 100` is *exactly* 267.5, so half-to-even
+ * answered 2.68 where CPython says 2.67.
+ *
+ * `printf` is correctly rounded and rounds halves to even, so formatting to the
+ * right number of digits and reading it back gives the same answer dtoa does,
+ * without the intermediate. `%e` counts significant digits where `ndigits`
+ * counts digits after the point, and `decimal_exponent` is what converts
+ * between the two. */
+double pyib_round_value(double value, double ndigits, int32_t ndigits_some) {
+    if (!ndigits_some) {
+        return round_half_even(value);
+    }
+    /* Tested on the double, before the narrowing cast: `round(x, 1e18)` would
+     * otherwise convert out of `int32_t`'s range. */
+    if (ndigits >= 308.0) {
+        /* Past the last power of ten a double holds, and past any digit its
+         * mantissa distinguishes, so rounding there cannot move it. */
+        return value;
+    }
+    if (ndigits <= -323.0) {
+        /* Every finite double is below half of 10^323, so all of them round to
+         * zero -- the answer CPython gives across this whole range. */
+        return 0.0;
+    }
+    int32_t n = (int32_t)ndigits;
+    if (value == 0.0 || !isfinite(value)) {
+        return value;
+    }
+
+    /* Significant digits to keep: the leading digit sits at 10^exponent and the
+     * rounding place at 10^-n, so the places between them, inclusive. */
+    int32_t keep = decimal_exponent(value) + n + 1;
+    if (keep >= 17) {
+        /* Rounding below the last digit that distinguishes this double from its
+         * neighbours: the rounded decimal reads back as the same double. */
+        return value;
+    }
+    if (keep > 0) {
+        char buffer[64];
+        snprintf(buffer, sizeof(buffer), "%.*e", keep - 1, value);
+        return strtod(buffer, NULL);
+    }
+
+    /* The rounding place is at or above the leading digit, so the only answers
+     * are zero and one unit of that place -- `round(51, -2)` is 100, and
+     * `round(0.006, 2)` is 0.01. Exactly one half rounds to even, and zero is
+     * the even one. The comparison is against a `half` that is itself inexact
+     * whenever 10^-n is, so a value within an ulp of the half can fall the
+     * wrong side; that is a corner of a corner, and the digits-kept path above
+     * -- which every ordinary call takes -- has no such gap. */
+    double unit = pow(10.0, (double)-n);
+    return fabs(value) > unit / 2.0 ? copysign(unit, value) : copysign(0.0, value);
+}
+
+/* ------------------------------------------------------------------- pow */
+
+/* One integer multiplication with the 2^53 check the emitter applies to every
+ * integer arithmetic result -- `>=`, because the check sees the *rounded*
+ * product, and `2**53 + 1` rounds down to exactly 2^53. Shared by both
+ * operands of the squaring loop below. */
+static double int_pow_checked(double value, double factor) {
+    double product = value * factor;
+    if (product >= 9007199254740992.0 || product <= -9007199254740992.0) {
+        pyib_trap_math("integer arithmetic exceeded 2**53, where a float stops "
+                       "representing every integer exactly");
+    }
+    return product;
+}
+
+/* `pow(a, b)`. The result tag comes back through `out_tag`: both int-like
+ * arguments with a non-negative exponent is an int, anything else a float.
+ *
+ * The int case is exponentiation by squaring, O(log b) multiplications, each
+ * through `int_pow_checked` -- so `pow(2, 1000)` traps at the first
+ * intermediate that passes 2^53 rather than taking the thousand
+ * multiplications of a naive loop (and then trapping anyway). The two
+ * float-only refusals are the ones CPython answers with something pyib cannot
+ * build: a complex number, or an exception for `0.0 ** negative`. */
+double pyib_pow_value(double a, int32_t a_tag, double b, int32_t b_tag,
+                      int32_t *out_tag) {
+    bool a_int = a_tag == PYIB_TAG_INT || a_tag == PYIB_TAG_BOOL;
+    bool b_int = b_tag == PYIB_TAG_INT || b_tag == PYIB_TAG_BOOL;
+    if (a_int && b_int && b >= 0.0) {
+        uint64_t e = (uint64_t)b;
+        double result = 1.0;
+        double base = a;
+        while (e > 0) {
+            if (e & 1) {
+                result = int_pow_checked(result, base);
+            }
+            e >>= 1;
+            /* Only square while there are bits left to consume. Squaring
+             * unconditionally computes one base the loop never multiplies in,
+             * and that unused base is the *square* of the largest one that is
+             * used -- so `pow(2, 52)` built 2^64 and trapped on it, for an
+             * answer of 2^52 that is comfortably inside the range. Guarded this
+             * way every base is `a**(2**k)` for some `2**k <= e`, hence never
+             * larger than the result itself, so the check can only fire on an
+             * answer that really is out of range. */
+            if (e > 0) {
+                base = int_pow_checked(base, base);
+            }
+        }
+        *out_tag = PYIB_TAG_INT;
+        return result;
+    }
+
+    *out_tag = PYIB_TAG_FLOAT;
+    if (a == 0.0 && b < 0.0) {
+        pyib_trap_math("0.0 cannot be raised to a negative power");
+    }
+    /* A negative base with a *fractional* exponent is a complex number in
+     * CPython; a negative base with an integral float exponent is a real one
+     * (`pow(-2, 2.0)` is 4.0), which libm answers. */
+    if (a < 0.0 && b != floor(b)) {
+        pyib_trap_math("pow() of a negative base to a fractional exponent is "
+                       "a complex number, which pyib does not have");
+    }
+    return pow(a, b);
+}
+
+/* ----------------------------------------------------------------- divmod */
+
+/* `divmod(a, b)`: a fresh `(quotient, remainder)` tuple. Both elements carry
+ * the same tag: int when both arguments are int-like, else float.
+ *
+ * Quotient and remainder follow pyib's own `//` and `%` -- floor division by
+ * `floor(a / b)` and `a - q * b` -- so `divmod(a, b)` agrees with the
+ * language's two operators by construction, which is the invariant CPython
+ * keeps and the differential suite checks. */
+double pyib_divmod_value(double a, int32_t a_tag, double b, int32_t b_tag) {
+    if (b == 0.0) {
+        pyib_trap_math("divmod: division by zero");
+    }
+    double q = floor(a / b);
+    double r = a - q * b;
+    int32_t element_tag = (a_tag == PYIB_TAG_INT || a_tag == PYIB_TAG_BOOL) &&
+                                  (b_tag == PYIB_TAG_INT || b_tag == PYIB_TAG_BOOL)
+                              ? PYIB_TAG_INT
+                              : PYIB_TAG_FLOAT;
+    double pair = pyib_list_new();
+    pyib_list_append(pair, q, element_tag);
+    pyib_list_append(pair, r, element_tag);
+    return pair;
+}
+
+/* ------------------------------------------------------- enumerate and zip */
+
+/* `enumerate(xs)`: a fresh list of `(index, element)` tuples, indices as
+ * ints. The same shape `pyib_dict_items` builds for `.items()`: a fresh pair
+ * list per element, appended under the tuple tag. */
+double pyib_enumerate(double id) {
+    int32_t list = pyib_list_index(id);
+    int32_t length = pyib_list_lengths[list];
+    double out = pyib_list_new();
+    for (int32_t i = 0; i < length; i++) {
+        /* Re-read the source columns each pass: appending to `out` grows the
+         * outer table, and `pyib_list_new` inside the loop does too -- the
+         * same re-read `pyib_list_extend` makes. */
+        double element = pyib_list_value_ptrs[list][i];
+        int32_t element_tag = pyib_list_tag_ptrs[list][i];
+        double pair = pyib_list_new();
+        pyib_list_append(pair, (double)i, PYIB_TAG_INT);
+        pyib_list_append(pair, element, element_tag);
+        pyib_list_append(out, pair, PYIB_TAG_TUPLE);
+    }
+    return out;
+}
+
+/* `zip(xs, ys)`: a fresh list of `(x, y)` tuples, truncated to the shorter
+ * argument -- which is `min` of the two lengths, so the longer one's tail is
+ * simply never visited. */
+double pyib_zip2(double lhs, double rhs) {
+    int32_t a = pyib_list_index(lhs);
+    int32_t b = pyib_list_index(rhs);
+    int32_t alen = pyib_list_lengths[a];
+    int32_t blen = pyib_list_lengths[b];
+    int32_t length = alen < blen ? alen : blen;
+    double out = pyib_list_new();
+    for (int32_t i = 0; i < length; i++) {
+        double pair = pyib_list_new();
+        pyib_list_append(pair, pyib_list_value_ptrs[a][i], pyib_list_tag_ptrs[a][i]);
+        pyib_list_append(pair, pyib_list_value_ptrs[b][i], pyib_list_tag_ptrs[b][i]);
+        pyib_list_append(out, pair, PYIB_TAG_TUPLE);
+    }
+    return out;
+}
+
+/* -------------------------------------------------------------------- hex */
+
+/* `hex(i)`: the lowercase `0x`-prefixed rendering, as a fresh string id, with
+ * CPython's sign spelling: `hex(-42)` is `-0x2a`, the sign outside the
+ * prefix. The value is an int payload, exact within 2^53, so the int64
+ * conversion cannot lose anything. */
+double pyib_hex_value(double value) {
+    int64_t n = (int64_t)value;
+    char buffer[3 + 14 + 1];
+    int32_t written;
+    if (n < 0) {
+        buffer[0] = '-';
+        buffer[1] = '0';
+        buffer[2] = 'x';
+        written = 3 +
+                  snprintf(buffer + 3, sizeof(buffer) - 3, "%llx",
+                           (unsigned long long)(-(n)));
+    } else {
+        written = snprintf(buffer, sizeof(buffer), "0x%llx", (unsigned long long)n);
+    }
+    return pyib_str_new(buffer, written);
+}
+
+/* ---------------------------------------------------------------- isinstance */
+
+/* `isinstance(x, cls)`, as a bool payload. `cls` is a class *value*, whose
+ * payload is the compile-time class index; `x` is any value, and anything
+ * that is not a live instance is simply false -- CPython's answer for
+ * `isinstance(5, cls)` is False, not an error.
+ *
+ * The hierarchy is the generated module's table: `pyib_user_class_bases` holds
+ * each class's *direct* bases, so a grandchild's check walks the chain
+ * transitively, exactly as CPython walks the MRO. */
+static bool class_has_base(int32_t class_index, int32_t want) {
+    if (class_index < 0 || class_index >= pyib_user_class_count) {
+        return false;
+    }
+    int32_t at = pyib_user_class_bases_offsets[class_index];
+    for (;;) {
+        int32_t base = pyib_user_class_bases[at++];
+        if (base == -1) {
+            return false;
+        }
+        if (base == want || class_has_base(base, want)) {
+            return true;
+        }
+    }
+}
+
+double pyib_class_is(double value, int32_t tag, double class_payload) {
+    if (tag != PYIB_TAG_OBJECT) {
+        return 0.0;
+    }
+    /* A dead instance: the row is on the object free list, so its class is
+     * negative -- "no such instance", and not this class. */
+    int32_t id = pyib_id_index_checked(value, "object", pyib_next_object_id,
+                                       pyib_object_gens);
+    if (pyib_object_class[id] < 0) {
+        return 0.0;
+    }
+    int32_t want = (int32_t)class_payload;
+    return pyib_object_class[id] == want ||
+                   class_has_base(pyib_object_class[id], want)
+               ? 1.0
+               : 0.0;
+}

@@ -235,6 +235,23 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         Builtin::Exit => Tag::None,
         // Settled from the mode argument instead -- see the `CallBuiltin` arm.
         Builtin::Open => Tag::File,
+        // Always a fresh list: `sorted` and `enumerate` build one, and `zip`
+        // builds a list of tuples.
+        Builtin::Sorted | Builtin::Enumerate | Builtin::Zip => Tag::List,
+        // `any`/`all` answer a bool.
+        Builtin::Any | Builtin::All => Tag::Bool,
+        // `round(x)` is an int; `round(x, n)` follows the argument, so the
+        // wider claim covers both.
+        Builtin::Round => Tag::Number,
+        // int ** int is an int only when the exponent is non-negative, which
+        // the lattice cannot see -- `Number` is the widest sound claim.
+        Builtin::Pow => Tag::Number,
+        Builtin::DivMod => Tag::Tuple,
+        Builtin::Dict => Tag::Dict,
+        Builtin::Repr => Tag::Str,
+        Builtin::IsInstance => Tag::Bool,
+        Builtin::Ord => Tag::Int,
+        Builtin::Chr | Builtin::Hex => Tag::Str,
     }
 }
 

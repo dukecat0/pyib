@@ -48,6 +48,9 @@ pub(crate) enum Elem {
     F64,
     /// Codes, counts and causes -- plain integers that are not ids.
     I32,
+    /// A string constant the module owns for the whole run. Only ever an
+    /// `Array` column: the module emits the table, nothing reallocs it.
+    ConstStr,
 }
 
 impl Elem {
@@ -56,8 +59,28 @@ impl Elem {
         match self {
             Elem::F64 => "double",
             Elem::I32 => "int32_t",
+            Elem::ConstStr => "const char *const",
         }
     }
+}
+
+/// How a column is *shaped* on the module side, which the header has to spell
+/// the same way.
+///
+/// The width is not the only thing the two sides can disagree about. A table the
+/// module emits as an array, declared here as a pointer, links without a word
+/// and then reads its first two elements *as an address*: that is what
+/// `pyib_user_class_bases` did, and the first `isinstance` that had to walk a
+/// base chain segfaulted on it. The spellings are distinct in C -- `int32_t *x`
+/// against `int32_t x[]` -- so the check can tell them apart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Shape {
+    /// A global the module allocates and reallocs: the column *is* a pointer,
+    /// and the rows live wherever it points.
+    Pointer,
+    /// A constant table emitted whole, whose contents are compile-time facts.
+    /// The rows are the global.
+    Array,
 }
 
 /// A module-owned column: a global the generated module defines and the
@@ -65,20 +88,27 @@ impl Elem {
 pub(crate) struct Column {
     pub(crate) name: &'static str,
     pub(crate) elem: Elem,
+    pub(crate) shape: Shape,
 }
 
 /// The module-owned columns the runtime reads.
 ///
 /// This is the column-side counterpart of [`RUNTIME_API`]: one list the emitter
 /// reads when it creates the globals, and the header is checked against in the
-/// test. Only the exception table is left here -- `pyib_object_attrs` was a
-/// module-owned column until the object table moved into `containers.c`, and a
-/// runtime-owned column needs no entry because the runtime defines it.
+/// test. `pyib_object_attrs` was a module-owned column until the object table
+/// moved into `containers.c`; a runtime-owned column needs no entry because the
+/// runtime defines it.
 pub(crate) const COLUMNS: &[Column] = &[
-    Column { name: "pyib_exc_codes", elem: Elem::I32 },
-    Column { name: "pyib_exc_messages", elem: Elem::F64 },
-    Column { name: "pyib_exc_args", elem: Elem::F64 },
-    Column { name: "pyib_exc_causes", elem: Elem::I32 },
+    Column { name: "pyib_exc_codes", elem: Elem::I32, shape: Shape::Pointer },
+    Column { name: "pyib_exc_messages", elem: Elem::F64, shape: Shape::Pointer },
+    Column { name: "pyib_exc_args", elem: Elem::F64, shape: Shape::Pointer },
+    Column { name: "pyib_exc_causes", elem: Elem::I32, shape: Shape::Pointer },
+    // The constant tables, whose rows are compile-time facts rather than a
+    // growing side table. They are here for the *shape* check as much as the
+    // width one -- see `Shape`.
+    Column { name: "pyib_exc_class_names", elem: Elem::ConstStr, shape: Shape::Array },
+    Column { name: "pyib_user_class_bases_offsets", elem: Elem::I32, shape: Shape::Array },
+    Column { name: "pyib_user_class_bases", elem: Elem::I32, shape: Shape::Array },
 ];
 
 /// The Rust spelling of an ABI kind.
@@ -288,6 +318,23 @@ runtime_api! {
     fn pyib_list_delete_at(id: F64, index: I32) -> Void;
     fn pyib_list_free_all() -> Void;
     fn pyib_dict_free_all() -> Void;
+
+    // The P2 builtins -- runtime/builtins.c. Each is a loop or a format the
+    // emitter used to have no form for, called with the value shape everything
+    // else uses. The tag rides along where the answer depends on it, and `pow`
+    // reports its result tag through an out-parameter like `pyib_list_sum`.
+    fn pyib_sorted(id: F64) -> F64;
+    fn pyib_any_all(id: F64, want_all: Bool) -> F64;
+    fn pyib_round_value(value: F64, ndigits: F64, ndigits_some: I32) -> F64;
+    fn pyib_pow_value(a: F64, a_tag: I32, b: F64, b_tag: I32, out_tag: Ptr) -> F64;
+    fn pyib_divmod_value(a: F64, a_tag: I32, b: F64, b_tag: I32) -> F64;
+    fn pyib_enumerate(id: F64) -> F64;
+    fn pyib_zip2(lhs: F64, rhs: F64) -> F64;
+    fn pyib_repr_of(value: F64, tag: I32) -> F64;
+    fn pyib_class_is(value: F64, tag: I32, class_payload: F64) -> F64;
+    fn pyib_hex_value(value: F64) -> F64;
+    fn pyib_str_ord(id: F64) -> F64;
+    fn pyib_str_chr(value: F64) -> F64;
 }
 
 // The exception columns are defined by the *generated module*, not by the
@@ -320,6 +367,13 @@ runtime_tables! {
     // that indexes it unreachable in pyib's own binary.
     pyib_exc_class_names: [*const u8; 1] = [std::ptr::null()];
     pyib_exc_class_count: i32 = 0;
+    // The user-class hierarchy is module-defined per program, the same way
+    // the exception columns are; these are the dummies for pyib's own link.
+    // `pyib_user_class_bases` stays null and the count 0, which is what keeps
+    // `pyib_class_is`'s table walk out of reach in pyib's own binary.
+    pyib_user_class_count: i32 = 0;
+    pyib_user_class_bases_offsets: [i32; 1] = [0];
+    pyib_user_class_bases: [i32; 1] = [0];
 }
 
 #[cfg(test)]
@@ -984,24 +1038,54 @@ mod tests {
     fn columns_match_the_runtime_header() {
         let header = include_str!("../runtime/pyib_rt.h");
         for column in COLUMNS {
+            // The declaration the header actually carries, in whichever of the
+            // two shapes it is written -- so a column declared with the *wrong*
+            // one is found here and compared, rather than missed and skipped.
             let declared = header.lines().find_map(|line| {
                 let rest = line.trim().strip_prefix("extern ")?;
                 let rest = rest.split(';').next()?.trim();
-                let name = format!("*{}", column.name);
-                rest.strip_suffix(&name).map(str::trim)
+                if let Some(head) = rest.strip_suffix(&format!("*{}", column.name)) {
+                    return Some((Shape::Pointer, head.trim()));
+                }
+                rest.strip_suffix(&format!("{}[]", column.name))
+                    .map(|head| (Shape::Array, head.trim()))
             });
             // Register-only columns have no `extern`: their width is pinned by
             // the typed parameter of the `pyib_gc_register_*` call that reaches
             // them, not by a declaration here.
-            let Some(ty) = declared else {
+            let Some((shape, ty)) = declared else {
+                assert_ne!(
+                    column.shape,
+                    Shape::Array,
+                    "{} is an Array column, so runtime/pyib_rt.h must declare it \
+                     as `{} {}[]` -- there is no register call to pin it instead",
+                    column.name,
+                    column.elem.c_type(),
+                    column.name
+                );
                 continue;
             };
             assert_eq!(
-                ty,
-                column.elem.c_type(),
-                "{} is declared as {ty} in runtime/pyib_rt.h but COLUMNS says {}",
+                shape, column.shape,
+                "{} is declared {} in runtime/pyib_rt.h but COLUMNS says {:?}. \
+                 The two link either way and disagree at the first read.",
                 column.name,
-                column.elem.c_type()
+                match shape {
+                    Shape::Pointer => "as a pointer",
+                    Shape::Array => "as an array",
+                },
+                column.shape
+            );
+            // `const` is the header's business, not the ABI's: a column the
+            // runtime only reads may be declared const on that side whether or
+            // not the emitter marks the global constant.
+            let ty = ty.strip_prefix("const ").unwrap_or(ty);
+            let want = column.elem.c_type();
+            let want = want.strip_prefix("const ").unwrap_or(want);
+            assert_eq!(
+                ty, want,
+                "{} is declared as {ty} in runtime/pyib_rt.h but COLUMNS says {want}",
+                column.name,
             );
         }
     }

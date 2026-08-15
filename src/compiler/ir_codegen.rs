@@ -847,8 +847,47 @@ fn can_emit(
                             args.len()
                         ));
                     }
-                    if !matches!(builtin, ir::Builtin::Print | ir::Builtin::Exit | ir::Builtin::Open)
-                        && args.len() != 1
+                    if matches!(builtin, ir::Builtin::Dict) && !args.is_empty() {
+                        return Err(format!(
+                            "dict takes no arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    if matches!(builtin, ir::Builtin::Round) && !(1..=2).contains(&args.len()) {
+                        return Err(format!(
+                            "round takes one or two arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    if matches!(
+                        builtin,
+                        ir::Builtin::Pow | ir::Builtin::DivMod | ir::Builtin::Zip
+                    ) && args.len() != 2
+                    {
+                        return Err(format!(
+                            "{} takes two arguments, got {}",
+                            builtin.name(),
+                            args.len()
+                        ));
+                    }
+                    if matches!(builtin, ir::Builtin::IsInstance) && args.len() != 2 {
+                        return Err(format!(
+                            "isinstance takes two arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    if !matches!(
+                        builtin,
+                        ir::Builtin::Print
+                            | ir::Builtin::Exit
+                            | ir::Builtin::Open
+                            | ir::Builtin::Dict
+                            | ir::Builtin::Round
+                            | ir::Builtin::Pow
+                            | ir::Builtin::DivMod
+                            | ir::Builtin::Zip
+                            | ir::Builtin::IsInstance
+                    ) && args.len() != 1
                     {
                         return Err(format!(
                             "{} takes one argument, got {}",
@@ -865,8 +904,103 @@ fn can_emit(
                     }
                     // `str(xs)` refuses a container for the same reason the
                     // f-string arms above do.
-                    if matches!(builtin, ir::Builtin::Str) && !can_stringify(state, tags.tag(args[0])) {
+                    if matches!(builtin, ir::Builtin::Str) && !can_stringify(state, tags.tag(args[0]))
+                    {
                         return Err(format!("str() of a {:?}", tags.tag(args[0])));
+                    }
+                    // The sequence builtins walk the list tables, so they need
+                    // a list or a tuple. `sorted` and `enumerate` are the ones
+                    // CPython would accept a string for, which is why the
+                    // message names the tag.
+                    let sequence = |tag: ir::tags::Tag| {
+                        matches!(tag, ir::tags::Tag::List | ir::tags::Tag::Tuple)
+                    };
+                    if matches!(
+                        builtin,
+                        ir::Builtin::Sorted
+                            | ir::Builtin::Any
+                            | ir::Builtin::All
+                            | ir::Builtin::Enumerate
+                    ) && !sequence(tags.tag(args[0]))
+                    {
+                        return Err(format!(
+                            "{}() of a {:?}",
+                            builtin.name(),
+                            tags.tag(args[0])
+                        ));
+                    }
+                    if matches!(builtin, ir::Builtin::Zip)
+                        && (!sequence(tags.tag(args[0])) || !sequence(tags.tag(args[1])))
+                    {
+                        return Err(format!(
+                            "zip() of a {:?} and a {:?}",
+                            tags.tag(args[0]),
+                            tags.tag(args[1])
+                        ));
+                    }
+                    // The numeric builtins need numbers, and `round`'s ndigits
+                    // refuses a float the way CPython does -- checked first so
+                    // its message is about the right argument.
+                    if matches!(builtin, ir::Builtin::Round)
+                        && args.len() == 2
+                        && !matches!(tags.tag(args[1]), ir::tags::Tag::Int | ir::tags::Tag::Bool)
+                    {
+                        return Err(format!(
+                            "round() ndigits must be an int, got a {:?}",
+                            tags.tag(args[1])
+                        ));
+                    }
+                    let number = |tag: ir::tags::Tag| {
+                        matches!(
+                            tag,
+                            ir::tags::Tag::Int | ir::tags::Tag::Float | ir::tags::Tag::Number | ir::tags::Tag::Bool
+                        )
+                    };
+                    if matches!(builtin, ir::Builtin::Round | ir::Builtin::Pow | ir::Builtin::DivMod)
+                        && (!number(tags.tag(args[0]))
+                            || (args.len() == 2 && !number(tags.tag(args[1]))))
+                    {
+                        let bad = if !number(tags.tag(args[0])) {
+                            tags.tag(args[0])
+                        } else {
+                            tags.tag(args[1])
+                        };
+                        return Err(format!(
+                            "{}() of a {:?}",
+                            builtin.name(),
+                            bad
+                        ));
+                    }
+                    if matches!(builtin, ir::Builtin::Ord) && tags.tag(args[0]) != ir::tags::Tag::Str {
+                        return Err(format!("ord() of a {:?}", tags.tag(args[0])));
+                    }
+                    if matches!(builtin, ir::Builtin::Chr | ir::Builtin::Hex)
+                        && !matches!(tags.tag(args[0]), ir::tags::Tag::Int | ir::tags::Tag::Bool)
+                    {
+                        return Err(format!(
+                            "{}() of a {:?}",
+                            builtin.name(),
+                            tags.tag(args[0])
+                        ));
+                    }
+                    // `isinstance(x, cls)` needs the class as a value -- only
+                    // user classes are values here, so `isinstance(x, int)`
+                    // refused earlier, when `int` failed to load. An exception
+                    // as the subject would silently answer false, so that shape
+                    // is refused too.
+                    if matches!(builtin, ir::Builtin::IsInstance)
+                        && tags.tag(args[1]) != ir::tags::Tag::Class
+                    {
+                        return Err(format!(
+                            "isinstance() with a {:?} class",
+                            tags.tag(args[1])
+                        ));
+                    }
+                    if matches!(builtin, ir::Builtin::IsInstance)
+                        && tags.tag(args[0]) == ir::tags::Tag::Exception
+                    {
+                        return Err("isinstance() of an exception, whose class is \
+                                    not a value in pyib".to_owned());
                     }
                     // A generator can only be driven by a `for` loop, so the
                     // builtins that would otherwise consume one are refused --
@@ -2770,6 +2904,250 @@ fn emit_inst<'ctx>(
                         .into_float_value(),
                         kind,
                     )
+                }
+                // `sorted(xs)`: a fresh sorted copy. `pyib_sorted` in
+                // runtime/builtins.c is a copy plus the same in-place stable
+                // sort `xs.sort()` reaches, so the two cannot disagree.
+                ir::Builtin::Sorted => {
+                    let out = state
+                        .builder
+                        .build_call(state.rt.get("pyib_sorted"), &[bound[0].runtime.payload().into()], "sorted")
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_sorted returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(out, tag_const(state, TAG_LIST))
+                }
+                // `any(xs)` / `all(xs)`: one runtime walk with a truthiness
+                // test per element, whose tags are runtime loads.
+                ir::Builtin::Any | ir::Builtin::All => {
+                    let want_all = matches!(builtin, ir::Builtin::All);
+                    let out = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_any_all"),
+                            &[
+                                bound[0].runtime.payload().into(),
+                                state.context.bool_type().const_int(want_all as u64, false).into(),
+                            ],
+                            "any_all",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_any_all returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(out, tag_const(state, TAG_BOOL))
+                }
+                // `round(x[, ndigits])`. Half-to-even, in the runtime -- never
+                // `llvm.round`, which rounds halves away from zero. The result
+                // tag is the one thing the caller knows statically: no ndigits
+                // is an int, with ndigits it follows the argument.
+                ir::Builtin::Round => {
+                    let has_ndigits = bound.len() > 1;
+                    let ndigits = if has_ndigits {
+                        bound[1].runtime.payload()
+                    } else {
+                        state.f64_type.const_float(0.0)
+                    };
+                    let out = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_round_value"),
+                            &[
+                                bound[0].runtime.payload().into(),
+                                ndigits.into(),
+                                state.i32_type.const_int(u64::from(has_ndigits), false).into(),
+                            ],
+                            "round_value",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_round_value returned void".to_owned())?
+                        .into_float_value();
+                    let tag = if has_ndigits {
+                        bound[0].runtime.tag()
+                    } else {
+                        tag_const(state, TAG_INT)
+                    };
+                    RuntimeValue::new(out, tag)
+                }
+                // `pow(a, b)`. The result tag comes back through an
+                // out-parameter, like `sum`'s: int only when both arguments are
+                // ints *and* the exponent is non-negative, which is a fact
+                // about the exponent's value, not its tag.
+                ir::Builtin::Pow => {
+                    let tag_slot = state
+                        .builder
+                        .build_alloca(state.i32_type, "pow_tag")
+                        .map_err(builder_error)?;
+                    let out = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_pow_value"),
+                            &[
+                                bound[0].runtime.payload().into(),
+                                bound[0].runtime.tag().into(),
+                                bound[1].runtime.payload().into(),
+                                bound[1].runtime.tag().into(),
+                                tag_slot.into(),
+                            ],
+                            "pow_value",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_pow_value returned void".to_owned())?
+                        .into_float_value();
+                    let tag = state
+                        .builder
+                        .build_load(state.i32_type, tag_slot, "pow_tag_load")
+                        .map_err(builder_error)?
+                        .into_int_value();
+                    RuntimeValue::new(out, tag)
+                }
+                // `divmod(a, b)`: a fresh `(quotient, remainder)` tuple, with
+                // the same floor-division semantics `//` and `%` have.
+                ir::Builtin::DivMod => {
+                    let out = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_divmod_value"),
+                            &[
+                                bound[0].runtime.payload().into(),
+                                bound[0].runtime.tag().into(),
+                                bound[1].runtime.payload().into(),
+                                bound[1].runtime.tag().into(),
+                            ],
+                            "divmod_value",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_divmod_value returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(out, tag_const(state, TAG_TUPLE))
+                }
+                // `enumerate(xs)` and `zip(xs, ys)`: fresh lists of fresh
+                // tuples, both built by one runtime walk.
+                ir::Builtin::Enumerate => {
+                    let out = state
+                        .builder
+                        .build_call(state.rt.get("pyib_enumerate"), &[bound[0].runtime.payload().into()], "enumerate")
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_enumerate returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(out, tag_const(state, TAG_LIST))
+                }
+                ir::Builtin::Zip => {
+                    let out = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_zip2"),
+                            &[
+                                bound[0].runtime.payload().into(),
+                                bound[1].runtime.payload().into(),
+                            ],
+                            "zip2",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_zip2 returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(out, tag_const(state, TAG_LIST))
+                }
+                // `dict()`: an empty dict, through the same allocator every
+                // dict literal uses.
+                ir::Builtin::Dict => {
+                    let out = state
+                        .builder
+                        .build_call(state.rt.get("pyib_dict_new"), &[], "dict_new")
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_dict_new returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(out, tag_const(state, TAG_DICT))
+                }
+                // `repr(x)`: the printer's rendering as a fresh string. The
+                // runtime renderer is the one `pyib_print_value` shares, so
+                // `repr` and `print` cannot disagree about a corner.
+                ir::Builtin::Repr => {
+                    let out = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_repr_of"),
+                            &[bound[0].runtime.payload().into(), bound[0].runtime.tag().into()],
+                            "repr_of",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_repr_of returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(out, tag_const(state, TAG_STRING))
+                }
+                // `isinstance(x, cls)`: the class argument is a value whose
+                // payload is the compile-time class index, so the runtime walks
+                // the generated class-bases table with it.
+                ir::Builtin::IsInstance => {
+                    let out = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_class_is"),
+                            &[
+                                bound[0].runtime.payload().into(),
+                                bound[0].runtime.tag().into(),
+                                bound[1].runtime.payload().into(),
+                            ],
+                            "class_is",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_class_is returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(out, tag_const(state, TAG_BOOL))
+                }
+                // `ord(s)` / `chr(i)` / `hex(i)`: character code, one-character
+                // string, and the `0x` rendering -- each one runtime function.
+                ir::Builtin::Ord => {
+                    let out = state
+                        .builder
+                        .build_call(state.rt.get("pyib_str_ord"), &[bound[0].runtime.payload().into()], "str_ord")
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_str_ord returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(out, tag_const(state, TAG_INT))
+                }
+                ir::Builtin::Chr => {
+                    let out = state
+                        .builder
+                        .build_call(state.rt.get("pyib_str_chr"), &[bound[0].runtime.payload().into()], "str_chr")
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_str_chr returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(out, tag_const(state, TAG_STRING))
+                }
+                ir::Builtin::Hex => {
+                    let out = state
+                        .builder
+                        .build_call(state.rt.get("pyib_hex_value"), &[bound[0].runtime.payload().into()], "hex_value")
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_hex_value returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(out, tag_const(state, TAG_STRING))
                 }
             };
             // `str(n)` and the copy builtins allocate a fresh value; the rest
