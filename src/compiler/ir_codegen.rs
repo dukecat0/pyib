@@ -351,6 +351,23 @@ fn tagged_by<'ctx>(
     }
 }
 
+/// Fill in the constant string id `tagged_by` cannot know about.
+///
+/// `tagged_by` reads the *lattice*, which says a value is a string without
+/// saying which one; `push_value` reads the *payload*, which names the constant
+/// but only when the tag operand is itself constant. An operand that has to be
+/// recognised as a particular string literal -- a `%` format template is the
+/// one -- needs both.
+fn with_const_string<'ctx>(
+    state: &CompilerState<'ctx>,
+    mut info: StackValueInfo<'ctx>,
+) -> StackValueInfo<'ctx> {
+    if info.known_string_id.is_none() && is_const_string_tag(state, info.runtime.tag()) {
+        info.known_string_id = const_string_id(state, info.runtime.payload());
+    }
+    info
+}
+
 fn tagged(runtime: RuntimeValue<'_>) -> StackValueInfo<'_> {
     StackValueInfo {
         runtime,
@@ -1932,8 +1949,16 @@ fn emit_inst<'ctx>(
             let rhs_id = *rhs;
             let lhs = lookup(values, lhs_id, &func.name)?;
             let rhs = lookup(values, rhs_id, &func.name)?;
-            push_value_info(state, scratch, tagged_by(lhs, tags, lhs_id))?;
-            push_value_info(state, scratch, tagged_by(rhs, tags, rhs_id))?;
+            // `tagged_by` for the lattice's tag, which is what lets the
+            // sequence-repetition guard see a list -- but with the constant
+            // string id `push_value` would have derived, which it drops. Both
+            // matter here and only here: `"n is %d" % 42` is a *binary op*
+            // whose left operand must be recognised as a string constant, and
+            // without the id it stopped being one and fell through to integer
+            // modulo. `.format()` was unaffected because its template is the
+            // receiver, which is still pushed by `push_value`.
+            push_value_info(state, scratch, with_const_string(state, tagged_by(lhs, tags, lhs_id)))?;
+            push_value_info(state, scratch, with_const_string(state, tagged_by(rhs, tags, rhs_id)))?;
             // The *checked* wrapper, not the bare `emit_binary_op`. It adds two
             // things keyed by the offset -- the 2^53 integer-range trap, and a
             // division's propagation check -- and calling the inner one silently

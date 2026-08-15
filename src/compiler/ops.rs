@@ -467,10 +467,39 @@ pub(crate) fn emit_binary_op<'ctx>(
             "pyib: sequence repetition is not supported; build the sequence with a loop or a comprehension instead",
         )?;
 
+        let numeric_calc_bb = state.context.append_basic_block(function, "mul_numeric_calc");
         state.builder.position_at_end(numeric_bb);
         state
             .builder
-            .build_conditional_branch(either_str, str_bb, after_bb)
+            .build_conditional_branch(either_str, str_bb, numeric_calc_bb)
+            .map_err(builder_error)?;
+
+        // The arm that actually multiplies. It has to store into the same two
+        // slots the string arm does, and it has to exist at all: branching
+        // straight to `after_bb` left both slots holding whatever the alloca
+        // was born with, and the load below then produced a value with a
+        // garbage tag. A tag that happened to be 4 made the payload a string
+        // id, which is how `x * x` in a comprehension came back `['.', '.']`
+        // and how a float benchmark exited with "string id 977010726 is out of
+        // range". The numeric path below this block is unreachable from here --
+        // the block returns -- so it cannot be left to fall through to it.
+        state.builder.position_at_end(numeric_calc_bb);
+        let product = state
+            .builder
+            .build_float_mul(lhs.runtime.payload(), rhs.runtime.payload(), "mul_numeric_product")
+            .map_err(builder_error)?;
+        let product_tag = emit_numeric_result_tag(state, symbol, lhs.runtime, rhs.runtime)?;
+        state
+            .builder
+            .build_store(result_ptr, product)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(result_tag_ptr, product_tag)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
             .map_err(builder_error)?;
 
         state.builder.position_at_end(str_bb);
