@@ -241,6 +241,7 @@ double pyib_str_find(double subject, double needle);
 
 /* Concatenation, and the number rendering `str(n)` and f-strings share. */
 double pyib_str_concat(double lhs, double rhs);
+double pyib_str_repeat(double subject, int32_t count);
 double pyib_str_from_number(double value);
 
 /* Every number pyib renders goes through here, whether it is becoming a string

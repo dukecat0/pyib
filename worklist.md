@@ -1,36 +1,38 @@
 # Worklist
 
-Nine tasks, in dependency order, each standalone: assume the reader has no
-context beyond the repository. Supersedes the previous worklist, whose ten tasks
-all landed — generation bumps, the widened `attrs` column, the id-cast audit,
-the handler-depth translation, the emitter's removal, the column guard, the
-stale-id tests, the re-baselined ceilings, and the always-run harnesses.
+Ten tasks, in dependency order, each standalone: assume the reader has no
+context beyond the repository. Supersedes the previous worklist, whose nine
+tasks all landed — the unguarded-check traps, `repr` escaping, object sweeping,
+two of the three collector roots, the widened interprocedural reclamation,
+keyword arguments for builtins, a builtin `open()`, newline translation, and
+calling a function held as a value.
 
-**Read this first.** Every runtime check that would *raise* is compiled out of a
-program that contains no `try`/`except` anywhere. `uses_exceptions`
-(`src/compiler/entry.rs:853` and the gates listed at Task 1) is a whole-program
-scan, and when it is false the emitter skips the check rather than trapping. The
-result is not a missing error message — it is an unchecked read:
+**Read this first.** Two shapes produce a *wrong answer with no error and exit
+0*, which is the failure mode this compiler has consistently treated as the one
+it refuses to have. Both are Tasks 1 and 2, and both were found by probing rather
+than by a test, because no test covers them:
 
 ```python
-xs = []
-print(xs.pop())      # CPython: IndexError.  pyib: 3.23875e-319
-d = {"a": 1}
-print(d["zz"])       # CPython: KeyError.    pyib: 0.0
-print("ab"[5])       # CPython: IndexError.  pyib: prints nothing
-print(1 // 0)        # CPython: ZeroDivisionError. pyib: inf
+xs = [0] * 3
+print(xs, len(xs))          # CPython: [0, 0, 0] 3      pyib: 0.0 1
+
+class C:
+    def __init__(self, v): self.v = v
+    def __str__(self):      return "cee"
+    def __eq__(self, o):    return self.v == o.v
+print(C(1))                 # CPython: cee              pyib: 0.0
+print(C(1) == C(1))         # CPython: True             pyib: False
 ```
 
-Add `try:`/`except ValueError: pass` anywhere in any of those files and the same
-programs raise correctly, which is how the hole stayed invisible: every test that
-exercises a bounds check also uses exceptions. Task 1 closes it, and nothing else
-here should start before it does.
+`0.0` is the value's raw payload — a list id, or an object id — reaching the
+printer with nothing that knows what to do with it. Nothing else here should
+start before those two.
 
 How to run things:
 
 ```bash
 cargo build --release && cargo test --release
-python3.12 tests/run_compare.py          # the differential suite, 103 programs
+python3.12 tests/run_compare.py          # the differential suite, 107 programs
 python3.12 tests/memory_growth.py        # the allocation ratchet
 make compare-mem                         # CPython vs pyib vs Codon, peak RSS
 ```
@@ -41,642 +43,656 @@ CRLF and WSL's git reports every line of every file as changed.
 
 ---
 
-## P0 — shipped correctness holes
+## P0 — silent wrong answers
 
-### Task 1: Trap on a failed runtime check when the program models no exceptions — Done
+### Task 1: Make the sequence-repetition guard fire ✅ DONE
 
 **1. Target Module & Interfaces**
-- Target File / Path: `src/compiler/exceptions.rs`, `src/compiler/heap_strings.rs`
+- Target File / Path: `src/compiler/ops.rs`, `src/compiler/stack.rs`, `src/compiler/ir_codegen.rs`
 - Signatures & Types Needed:
 ```rust
-// The gates. Each currently returns early, emitting no check at all:
-//   exceptions.rs:906    if !state.uses_exceptions { ... }
-//   exceptions.rs:954    if !state.uses_exceptions { ... }
-//   exceptions.rs:1013   if state.uses_exceptions && is_division_symbol(&symbol)
-//   exceptions.rs:1203   if !state.uses_exceptions { ... }
-//   heap_strings.rs:374  if state.uses_exceptions { ... }
-//
-// The trap already exists and is the right shape -- it writes a line to stderr
-// and exits, which is what pyib does for every unrecoverable failure:
-pub(crate) fn emit_trap<'ctx>(state: &mut CompilerState<'ctx>, message: &str)
-    -> Result<(), String>;
+// ops.rs:219 -- the guard already exists, and its comment already describes
+// exactly the bug that is shipping. It refuses `list * int` because the numeric
+// path below would apply `fmul` to the *id*:
+if matches!(symbol, "*" | "*=") {
+    for side in [lhs, rhs] {
+        let kind = match known_tag_of(side) {
+            Some(TAG_LIST) => "list",
+            Some(TAG_TUPLE) => "tuple",
+            Some(TAG_STRING) => "str",
+            _ => continue,          // <-- falls through when the tag is unknown
+        };
+        return Err(...);
+    }
+}
+
+// stack.rs:25 -- where a pushed value's known tag comes from. It is read off the
+// LLVM constant, not off the lattice:
+let known_tag = value.tag().get_zero_extended_constant();
 ```
 
 **2. Implementation Requirements**
-1. At each gate, the `!uses_exceptions` arm must emit the *check* and branch to
-   `emit_trap` on failure, rather than emitting nothing. The condition being
-   tested does not change — only what happens when it fails.
-2. The message must name the failure the way CPython names it, so a user reading
-   stderr can map it to the exception they would have seen:
-   `pyib: list index out of range`, `pyib: key not found`,
-   `pyib: division by zero`, `pyib: string index out of range`.
-3. Keep the `uses_exceptions` gate itself. When the program *does* model
-   exceptions the existing raise path is correct and must be left alone; this
-   task only replaces "do nothing" with "trap".
-4. Walk every gate in the list above and check for others:
-   `grep -rn 'uses_exceptions' src/compiler/`. Classify each hit as
-   *emits a check* (fix it) or *builds machinery* (leave it) — `entry.rs:255`
-   and `:560` are the second kind, allocating tables and emitting the exception
-   helpers, and must stay conditional.
+1. **First, find where the tag is lost.** The lattice knows the operand is a
+   list — `PYIB_EMIT_IR=1` on `xs = [0] * 3` prints `%1 = [%0] ; List` — but
+   `known_tag_of` sees `None`, so the guard's `_ => continue` arm falls through
+   to `build_float_mul` on the id. Two candidates, and it is worth confirming
+   which before changing anything:
+   - `push_value` (`stack.rs:15`) derives the tag from the tag operand being an
+     LLVM *constant*. A list whose tag arrives through a phi or a load is not
+     one, even though the lattice settled it.
+   - The `Bin` arm (`ir_codegen.rs:1924`) pushes with `push_value` rather than
+     with a tag-carrying push, so the lattice's answer never reaches the stack.
+   The likely fix is to push the lattice tag the way the `CallMethod` and
+   `CallStdlib` arms already pass `tagged_by` — but confirm the diagnosis first
+   and say in the commit message which it was.
+2. Whatever the cause, the guard must fire for `[0] * 3` at module level and
+   inside a function, for a list, a tuple and a string on either side.
+3. A tag the lattice genuinely cannot settle must **trap at runtime** rather than
+   multiply the id. Task 1 of the previous worklist established the pattern:
+   where a compile-time refusal is impossible, emit the check and call
+   `emit_trap`. A wrong answer is the one outcome that is not acceptable here.
 
 **3. Constraints & Edge Cases**
-- A trap is not an exception and cannot be caught. That is the accepted trade
-  and is already documented in `STDLIB.md` — the alternative is compiling the
-  whole exception machinery into every program that indexes a list, which is
-  what the gate exists to avoid. Trapping is strictly better than reading
-  uninitialised memory, which is what happens today.
-- `int("notanumber")` already traps without exceptions (`exit=1`), so at least
-  one path got this right. Use it as the model for the others.
-- Do not "fix" this by forcing `uses_exceptions` on. That compiles the exception
-  tables, the landing pads and the class hierarchy into every program, and the
-  gate is there because most programs need none of it. Measure the binary size
-  before and after if you are tempted.
-- The check itself must stay cheap. These are inner-loop operations; a bounds
-  test is one compare and a cold branch, which is what it already is on the
-  exception path.
+- `"ab" * 2` works today and must keep working — the string path builds a real
+  repetition. Only the list and tuple arms refuse.
+- Do not implement list repetition as part of this task. The guard's message
+  already tells the user to build the sequence with a loop or a comprehension,
+  and turning a silent wrong answer into an honest refusal is the whole job.
+  Implementing it is a fine follow-up and a different commit.
+- The comment at `ops.rs:212` records that `[None] * 5` came back as a
+  one-element list and the `xs[i] = ...` after it wrote past the end — a wrong
+  answer followed by a segfault. That is still reachable; the guard stopped
+  covering it when module bodies moved to the IR path.
+- `len([0] * 3)` returning `1` is the same bug seen from the other end: `0.0` is
+  read back as a list id and the length of row 0 is 1. Do not fix `len`.
 
 **4. Verification**
 ```bash
 cargo build --release && cargo test --release && python3.12 tests/run_compare.py
 ```
-Then confirm each shape traps rather than reading, in a program with no
-`try`/`except` in it:
 ```bash
-cd /tmp && for p in 'xs=[]
-print(xs.pop())' 'd={"a":1}
-print(d["zz"])' 'print("ab"[5])' 'print(1//0)'; do
-  printf '%s\n' "$p" > t.py
-  /path/to/pyib t.py t >/dev/null 2>&1 && ./t; echo "  exit=$?"
-done
+printf 'xs = [0] * 3\nprint(xs)\n' > /tmp/m.py
+./target/release/pyib /tmp/m.py /tmp/m 2>&1 | tail -1     # must refuse, naming 'list * int'
+printf 'def f(n):\n    return [0] * n\nprint(f(3))\n' > /tmp/m2.py
+./target/release/pyib /tmp/m2.py /tmp/m2 2>&1 | tail -1   # must refuse or trap, never print 0.0
 ```
-Every one must exit non-zero with a message. Add `tests/unguarded_errors.py`
-covering the four shapes — it cannot compare against CPython (which raises where
-pyib exits), so assert the *exit code and stderr* from a harness rather than
-adding it to the differential glob, or split each shape into its own file that
-`run_compare.py` skips. Say which you chose and why in the commit message.
+Add `tests/sequence_repetition.py` covering the shapes that *do* work (`"ab"*2`,
+and a loop-built list) so the refusal's neighbours stay tested.
+
+**5. Completion Notes (2026-08-15)**
+- Root cause confirmed: `ir_codegen.rs` Bin arm used `push_value` (reads LLVM
+  constant tag only) instead of `tagged_by(lhs, tags, lhs_id)` (includes lattice
+  tag). Fixed to propagate lattice tag through the Bin arm.
+- Guard at `ops.rs:219` fires for `list * int` and `tuple * int` when the tag
+  is known at compile time. String repetition (`"ab" * 2`, `s * 3`) kept working.
+- Runtime dispatch at `ops.rs:355` traps for list/tuple when neither tag is known
+  at compile time, and does string repetition for strings.
+- Const tuple repetition (`(1, 2) * 3`) compiles because CPython pre-folds it
+  to `RETURN_CONST (1, 2, 1, 2, 1, 2)` — no `BINARY_OP` exists to catch.
+  Non-const tuple repetition (`t * n` where t is a variable) is correctly refused.
+- Added `pyib_str_repeat` in `runtime/strings.c`, `emit_runtime_repeat` in
+  `heap_strings.rs`, and FFI declaration in `runtime_api.rs`.
+- All 164 unit tests pass. Differential suite: `sequence_repetition.py` passes.
+  9 pre-existing failures unchanged (benchmark_dict/float, comprehensions,
+  function_values, object_regions, stdlib_stubs, string_01/strings_format/utf8).
 
 ---
 
-### Task 2: Make `repr` escape what CPython escapes — Done
+### Task 2: Dispatch `__str__`, `__repr__`, `__eq__` and `__len__`
 
 **1. Target Module & Interfaces**
-- Target File / Path: `runtime/print.c`
-- Signatures & Types Needed:
-```c
-/* print.c:29 -- the whole of string repr today. It quotes, and does nothing
- * else: no escaping, and no choice of quote character. */
-static void print_string_id(double id, int32_t repr) {
-    printf(repr ? "'%s'" : "%s", pyib_str_buffer(id));
-}
-```
-
-**2. Implementation Requirements**
-1. Under `repr`, escape as CPython does: `\\` for a backslash, `\n`, `\r`, `\t`,
-   and `\xNN` for any other byte below 0x20 or equal to 0x7f. Bytes above 0x7f
-   are UTF-8 continuation bytes of characters pyib stores whole — pass them
-   through unchanged rather than escaping them, which is what CPython does for
-   printable non-ASCII.
-2. Choose the quote character the way CPython does: single quotes normally,
-   double quotes when the string contains a single quote and no double quote.
-   Only the *enclosing* quote character is escaped inside the string.
-3. `printf("%s")` stops at the first NUL and pyib's strings are
-   `(pointer, length)` with no terminator guarantee for their interior — write
-   the bytes with an explicit length loop rather than a format string.
-4. Non-repr printing (`print(s)`) is unchanged: it writes the bytes as they are.
-
-**3. Constraints & Edge Cases**
-- This is what containers print through. `print(xs)` renders elements with
-  repr(), so the bug shows up on every list of strings with a tab or a backslash
-  in it — and the *quote* half produces genuinely ambiguous output today:
-  ```
-  CPython: ['a\nb', 'c\\d', "e'f", 'g"h', 'i\tj']
-  pyib:    ['a
-  b', 'c\d', 'e'f', 'g"h', 'i^Ij']
-  ```
-  The third element is the serious one: `'e'f'` cannot be read back.
-- `tests/csv_module.py` works around this by swapping newlines for pipes before
-  printing, with a comment saying why. Remove the workaround when this lands and
-  let the test print the field directly — that is the regression test.
-- A `Path` prints as `PosixPath('/a')` under repr and reaches the same helper
-  (`print.c:151`). Its inner string needs the same escaping.
-- Do not change how a string prints *outside* a container. `print("a\nb")` emits
-  a real newline in both, and always has.
-
-**4. Verification**
-```bash
-cargo build --release && python3.12 tests/run_compare.py
-```
-Add the five shapes above to a test and diff against CPython:
-```bash
-printf 'xs = ["a\\nb", "c\\\\d", "e%sf", %sg\\"h%s, "i\\tj"]\nprint(xs)\nprint({"k": xs[0]})\n' "'" "'" "'" > /tmp/r.py
-diff <(python3.12 /tmp/r.py) <(/path/to/pyib /tmp/r.py /tmp/r >/dev/null && /tmp/r)
-```
-
----
-
-## P1 — finishing the memory work
-
-`MEMORY.md` is the design document for all three of these and its *Open
-questions* section names each one. Read it before starting; every claim in it is
-current as of the last commit.
-
-### Task 3: Sweep object rows in the collector — Done
-
-**1. Target Module & Interfaces**
-- Target File / Path: `runtime/collect.c`
-- Signatures & Types Needed:
-```c
-/* collect.c:160-169 -- one bitmap per traced table. Objects have no entry,
- * which is exactly what stops them being swept. */
-typedef struct {
-    uint8_t *lists;
-    uint8_t *dicts;
-    uint8_t *strings;
-    uint8_t *slots;
-    uint8_t *exceptions;   /* traced but never swept: no free list */
-    /* add: uint8_t *objects; */
-} PyibMarks;
-
-/* The object table gained a free list and a generation when it moved into
- * containers.c, so the release side already exists: */
-void pyib_object_release(double packed);
-```
-
-**2. Implementation Requirements**
-1. Add an `objects` bitmap, sized from `pyib_next_object_id`, allocated and
-   freed alongside the others.
-2. `mark_value`'s `PYIB_TAG_OBJECT` arm (`collect.c:264`) currently marks the
-   instance's *slots* and returns. Mark the object row first and return early if
-   it was already marked — that is also what makes a cycle through instance
-   attributes terminate on the object bitmap rather than relying on the slots
-   one.
-3. Add an object pass to `sweep`, matching the four already there: skip a row
-   whose class is negative (already free), skip a marked row, otherwise
-   `pyib_object_release(pyib_id_pack(id, pyib_object_gens[id]))`.
-4. Update `MEMORY.md`'s *Instances are traced but not swept* bullet, which exists
-   only to record this gap.
-
-**3. Constraints & Edge Cases**
-- `pyib_object_release` releases the instance's slots as well as its row, so the
-  slots pass must not also release them. Sweeping objects *before* slots means a
-  swept instance's storage is already free and its `pyib_slot_counts` is
-  negative, which the slots pass skips — check that ordering holds rather than
-  assuming it.
-- An instance reachable only from a region log must not be swept. `mark_roots`
-  already walks the log through `pyib_region_tracked_at`, and a tracked instance
-  arrives there tagged `PYIB_TAG_OBJECT`, so this should work — confirm it does
-  rather than assuming, because the failure mode is a live instance freed.
-- The collector only runs at a safepoint, and a safepoint is only placed at the
-  header of a loop in a *module body*. A test that builds instances inside a
-  function will never exercise this.
-- `PYIB_GC_STRESS=1` collects at every safepoint and is the only way to reach
-  this code in the test suite.
-
-**4. Verification**
-```bash
-cargo build --release && python3.12 tests/run_compare.py
-PYIB_GC_STRESS=1 python3.12 tests/run_compare.py
-```
-`tests/collector_roots.py` keeps a value alive across a module-level loop by
-each route the root table lists; add an instance to it. Then measure: a
-module-level loop building and dropping instances should stop growing.
-```bash
-python3.12 tests/memory_growth.py     # object_in_call must stay within 5.0
-```
-
----
-
-### Task 4: Register the three roots that take a program out of collection — Done for `os.environ` and argparse; the generator frame is deferred
-
-**1. Target Module & Interfaces**
-- Target File / Path: `src/compiler/entry.rs`, `runtime/collect.c`, `src/runtime_api.rs`
+- Target File / Path: `src/compiler/printing.rs`, `src/compiler/ops.rs`, `src/compiler/objects.rs`
 - Signatures & Types Needed:
 ```rust
-// entry.rs:853 -- any one of these and the program gets no safepoint at all,
-// so nothing in it is ever collected:
-collector_safe: !uses_generators && !uses_environ && !uses_argparse_anywhere,
+// objects.rs:1048 -- the machinery to reuse. A method call on an instance is
+// already a runtime switch over the classes that implement the name, because
+// `Tag::Object` deliberately does not track *which* class:
+pub(crate) fn emit_method_call<'ctx>(
+    state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction, name: &str,
+    args: &[StackValueInfo<'ctx>], kw_names: Option<&[String]>,
+) -> Result<(), String>;
+
+// The candidate list it dispatches over, which is what a dunder lookup needs:
+state.member_implementations(name, false)
 ```
 ```c
-/* The pattern to follow -- the exception tables were exactly this problem and
- * are registered from `main` before any module body runs: */
-void pyib_gc_register_exceptions(double *const *messages, double *const *args,
-                                 const int32_t *const *causes, const int32_t *next_id,
-                                 const int32_t *in_flight, const int32_t *current);
+/* runtime/print.c and runtime/equal.c have no PYIB_TAG_OBJECT case at all --
+ * grep for it and you get nothing. That is why an instance prints as its
+ * payload and compares by identity. */
 ```
 
 **2. Implementation Requirements**
-1. Take them one at a time, cheapest first, and land each separately.
-   - **`os.environ`** is a dict in a module-internal global (`pyib_env_dict`).
-     Registering that one id as a root is the whole fix.
-   - **An argparser** holds its strings in a compile-time registry; the ids it
-     names are permanently live, so register them the way the interned string
-     constants are — as a range the sweep refuses rather than as a traced root.
-   - **A generator's frame** is two heap buffers the generated module owns
-     (`pyib_gen_values`, `pyib_gen_tags`) with a per-generator stack pointer.
-     Tracing it means walking the live frames' value/tag pairs, which is the
-     same shape `mark_roots` already walks for the module globals.
-2. Each one removes a term from `collector_safe`. When all three are gone,
-   delete the field and the scan that computes it.
-3. Update the *Three features are not collected* bullet in `MEMORY.md` as each
-   lands, rather than at the end.
+1. Take the four in this order, each independently useful: `__str__`, then
+   `__repr__`, then `__eq__`, then `__len__`. Land them separately.
+2. `print(x)` where `x` may be an instance emits a dispatch to `__str__` over
+   the classes that define one, prints the returned string, and falls back for a
+   class that defines none. Inside a container the same applies with `__repr__`,
+   which is the `repr` flag `pyib_print_value` already carries.
+3. `==` on two instances calls `__eq__` when any class defines one. The rules
+   `emit_runtime_equal` documents at `ops.rs:893` stay exactly as they are for
+   every other tag — this adds an arm, it does not change the others.
+4. `len(x)` on an instance calls `__len__`.
+5. There is **no dunder awareness anywhere in the compiler today** — grepping
+   for `__str__`, `__repr__`, `__eq__` and `__len__` across `src/` returns one
+   comment and no code. Nothing has to be un-picked; this is all new.
 
 **3. Constraints & Edge Cases**
-- The generator frame is the one with a real hazard: a suspended generator's
-  operand stack holds values above its stack pointer that are *dead* but not
-  cleared, so tracing the whole buffer would mark garbage as live. That is safe
-  (it leaks) but defeats the point; trace up to `pyib_gen_sp[id]` and say in a
-  comment that the tail is deliberately not traced.
-- A generator that has finished (`pyib_gen_done`) has a frame that must not be
-  traced at all.
-- Do these in order and stop if the generator one gets hard. `os.environ` and
-  argparse are small and each independently un-blocks whole programs; the
-  generator case is worth its own worklist entry if it grows.
-
-  *Status: `os.environ` (a root registered by pointer to its dict index) and
-  argparse (names were already interned constants) are done and removed from
-  `collector_safe`. The generator frame is deferred: it is two buffers sized per
-  generator kind and holding a mix of tagged values and raw iterator state, with
-  `pyib_gen_sp` written once and never maintained and no per-generator "finished"
-  flag — tracing it is a design change, not a registration call. See the
-  updated bullet in MEMORY.md.*
+- The dispatch must be a compile-time switch over the classes that define the
+  name, exactly as `emit_method_call` does. `Tag::Object` does not carry the
+  class, so there is nothing to resolve statically; the object row's class id is
+  what selects the case at runtime.
+- **A class that defines none of them cannot match CPython and must not
+  pretend to.** `print(C())` in CPython is `<__main__.C object at 0x7f...>`,
+  which contains an address. Print something honest and stable
+  (`<__main__.C object>`), and keep those out of the differential tests —
+  the tests cover classes that *do* define the dunder, where matching is exact.
+- `__eq__` returning a non-bool is legal Python and its truthiness is what `==`
+  yields. Do not assume a bool comes back.
+- CPython falls back to identity when `__eq__` is absent, which is what pyib
+  does today by comparing payloads — that part is already right and is
+  documented at `ops.rs:900`. Keep it as the default case of the switch.
+- Do not do the arithmetic dunders (`__add__`, `__lt__`, …) here. They are the
+  same mechanism and a much larger surface; get the four above landed and
+  tested, then propose the rest as its own task.
+- `@property` already works, so the class machinery is sound — this is about
+  the call sites that never look for a method, not about classes.
 
 **4. Verification**
 ```bash
-cargo build --release && python3.12 tests/run_compare.py
-PYIB_GC_STRESS=1 python3.12 tests/run_compare.py
+cargo build --release && cargo test --release && python3.12 tests/run_compare.py
 ```
-For each feature, confirm a program using it now gets a safepoint:
-```bash
-./target/release/pyib tests/os_environ.py /tmp/oe >/dev/null 2>&1
-grep -c '@pyib_gc_safepoint' /tmp/oe.ll     # must be > 0
-```
+Add `tests/dunder_methods.py` covering, each against CPython: a class with
+`__str__` printed directly and inside a list; a class with `__repr__` only
+(where `print(x)` uses `__repr__` as CPython does); two instances compared with
+`__eq__` both equal and unequal; `__eq__` between different classes; `len()` on
+a class with `__len__`; and a class with none of them compared by identity.
 
 ---
 
-### Task 5: Widen the interprocedural reclamation — Done
+## P1 — the capability that unblocks the most
+
+### Task 3: Closures and nested `def`
 
 **1. Target Module & Interfaces**
-- Target File / Path: `src/ir/escape.rs`, `src/ir/program.rs`
+- Target File / Path: `src/ir/lower.rs`, `src/compiler/ir_codegen.rs`
 - Signatures & Types Needed:
 ```rust
-// escape.rs:257 -- today the returned value has to *be* the allocation, so
-// `return Point(x, y)` qualifies and `p = Point(x, y); return p` does not.
-pub fn returns_fresh(func: &Func, tags: &TagInfo, receivers: &Receivers) -> bool;
-
-// program.rs:133 -- methods only, keyed by bare name. A `CallStatic` target is
-// not summarised at all, so `p = make_point()` in a loop reclaims nothing.
-fn fresh_returns(program: &Program) -> BTreeSet<String>;
+// Two refusals, both in lower.rs, and between them they block a large slice of
+// ordinary Python:
+//   lower.rs:1677  "a code object constant (a nested def) is not lowered to IR yet"
+//                  "closures are not supported"
+//
+// Task 9 of the previous worklist gave a function a value representation
+// (`TAG_FUNCTION`, payload = a compile-time function index) and made `CallValue`
+// dispatch it through a switch. What is missing is making one that *captures*.
 ```
 
 **2. Implementation Requirements**
-1. Let `returns_fresh` see through one level of local indirection: if the
-   returned value is a `LoadLocal` of a slot whose every stored value is a fresh
-   allocation, and the slot is not a parameter, the function still returns
-   something fresh. `rebind_reclaimable_locals` already computes almost this
-   predicate for its own locals — factor the shared half out rather than writing
-   it twice.
-2. Extend the summary to `CallStatic`. The obstacle is naming: `CallStatic::func`
-   may be bare or already qualified (`m:helper`), and resolving it needs the
-   *calling* unit's module, where `Receivers` sidesteps this by keying on a bare
-   method name. Resolve it the way codegen does (`resolve_ir_name`) and key the
-   set by the resolved unit name.
-3. Measure the hit rate over `tests/` before and after, and put the numbers in
-   the commit message: how many locals qualify, and how many did before.
+1. Lower a nested `def` as its own unit, the way a method already is, and give
+   the enclosing scope a way to name it.
+2. A nested function with no free variables needs no capture at all and is the
+   case to land first — it is `TAG_FUNCTION` and the existing switch, and it
+   already covers `def outer(): def inner(): ...; return inner`.
+3. Free variables (`MAKE_CELL`, `LOAD_DEREF`, `STORE_DEREF`, `COPY_FREE_VARS`)
+   need a cell per captured binding and a payload that carries both the function
+   index and its cells — which is a second payload, so it needs a table row the
+   way `csv`'s writer does. Treat it as a second commit, gated on the first.
+4. `nonlocal` is the same mechanism seen from the write side and should land
+   with the cells, not before.
 
 **3. Constraints & Edge Cases**
-- The two guards in `rebind_reclaimable_locals` are what make this sound, and
-  widening the summary does not widen them: a value is still only reclaimable if
-  the slot is its only name. `tests/object_rebind.py` has eight shapes that each
-  make a second name by a different route, of which exactly three are reclaimed
-  and five refused. Re-run it and confirm the same five are still refused — if a
-  refusal turns into a reclamation, that is the bug this task can cause.
-- `tests/object_rebind_retained_init.py` covers the `__init__`-keeps-`self`
-  guard, which is the one whose failure is a segfault rather than a wrong
-  answer.
-- One owner per value: anything a reclaimed local owns is removed from the
-  region's temporaries, or the second release lands on a row already handed to
-  something else. `frame_region` does this today; keep it exact.
-- The conservative direction is refusing. A local that no longer qualifies leaks
-  exactly as it did before this feature existed.
+- This is the largest task here and the one most likely to want splitting. The
+  no-capture case is genuinely useful on its own — decorators that return the
+  function unchanged, and `outer()()` — so land it and stop if the cell work
+  grows.
+- Generator expressions and dict/set comprehensions compile to a nested code
+  object, so they are downstream of this. Do not attempt them here; note in the
+  commit message which of them start working for free.
+- `@property` and `@staticmethod` are *decorator syntax* but are resolved
+  structurally rather than by calling anything, which is why `@property` already
+  works and general decorators do not. Do not conflate them; Task 7 covers the
+  method decorators.
+- A closure that captures a value the region system would reclaim is a live
+  reference the escape analysis cannot see. `MEMORY.md` records the same hazard
+  for generator frames, whose fix was to treat the frame as an escaping store —
+  do the same for cells, and say so in `MEMORY.md`.
 
 **4. Verification**
 ```bash
 cargo build --release && cargo test --release && python3.12 tests/run_compare.py
 python3.12 tests/memory_growth.py
 ```
-Then confirm the new shapes actually reclaim, by checking the release is emitted
-in the function you expect rather than trusting the output:
-```bash
-PYIB_NO_OPT=1 ./target/release/pyib tests/object_rebind.py /tmp/orb >/dev/null 2>&1
-awk '/^define /{fn=$0} /@pyib_release_value/{print fn}' /tmp/orb.ll | sed 's/define.*@//;s/(.*//' | sort | uniq -c
-```
+Add `tests/nested_functions.py`: a nested def returned and called; one passed to
+another function; a decorator that returns its argument unchanged; and — once
+cells land — a counter closing over a local, and `nonlocal` writing through one.
 
 ---
 
-## P2 — the gaps the `csv` work exposed
+## P2 — breadth, cheap per item
 
-### Task 6: Keyword arguments for builtin and stdlib calls — Done
+These four are where a contributor gets fast wins. Each is mostly registry rows
+and emitters against machinery that already exists; none needs a design.
 
-**1. Target Module & Interfaces**
-- Target File / Path: `src/ir/lower.rs`, `src/compiler/stdlib.rs`
-- Signatures & Types Needed:
-```rust
-// lower.rs -- `CallStdlib` is the one call shape that drops `kwnames` on the
-// floor. It is refused rather than mis-lowered, which is why this is a missing
-// feature and not a bug:
-//   "keyword arguments are only supported on user functions, classes and methods"
-Inst::CallStdlib { dst, member, args, tag }   // + kwnames: Vec<String>
-
-// stdlib.rs:35 -- an emitter receives positional arguments only:
-pub(crate) type StdlibCallEmitter = for<'ctx> fn(
-    &mut CompilerState<'ctx>, &mut UnitState<'ctx>,
-    &PyInstruction, &[StackValueInfo<'ctx>],
-) -> Result<RuntimeValue<'ctx>, String>;
-```
-
-**2. Implementation Requirements**
-1. Carry `kwnames` on `CallStdlib` and pass them to the emitter, the way
-   `emit_path_method` already receives `names` and `Path.mkdir` parses them by
-   hand.
-2. Declare the accepted keywords per member in the registry so arity and name
-   checking stay in one place rather than in each emitter. An unknown keyword
-   must remain a compile error naming the keyword and the function.
-3. User functions, classes and methods already support keyword *and* default
-   arguments — this is builtins only. Do not touch the working path.
-
-**3. Constraints & Edge Cases**
-- This unblocks the things `csv` had to leave out: `csv.reader(f,
-  delimiter=';')`, `csv.writer(f, quoting=csv.QUOTE_ALL)`, and
-  `Path.open(mode="w")`. The `csv` runtime already takes the delimiter and quote
-  character as arguments (`runtime/csv.c`) precisely so that this task changes
-  no C.
-- A keyword whose value is not a compile-time constant has to be refused for
-  anything that decides a *tag* — `Path.open`'s mode is the example, and
-  `src/ir/tags.rs`'s `open_result` reads it as a literal.
-- Do not silently accept and ignore a keyword. The current refusal is the honest
-  behaviour and the reason `csv` could leave `fmtparams` out safely; a
-  half-implementation that drops one is worse than no implementation.
-
-**4. Verification**
-```bash
-cargo build --release && cargo test --release && python3.12 tests/run_compare.py
-```
-Extend `tests/csv_module.py` with a non-comma delimiter written and read back,
-and confirm an unknown keyword still refuses with a message naming it.
-
----
-
-### Task 7: A builtin `open()` — Done
+### Task 4: The missing builtins
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/ir/builtins.rs`, `src/compiler/calls.rs`
 - Signatures & Types Needed:
 ```rust
-// `open` is a Path *method* today (builtins.rs, the PATH table). As a bare
-// name it is not a builtin at all, and the error says so unhelpfully:
-//   "'open' has no module-global storage"
-//
-// The two emitters already exist and are what this should reach:
-pub(crate) fn emit_path_open<'ctx>(...) -> Result<RuntimeValue<'ctx>, String>;
-pub(crate) fn emit_path_open_write<'ctx>(
-    state: &mut CompilerState<'ctx>, path: RuntimeValue<'ctx>, append: bool,
-) -> Result<RuntimeValue<'ctx>, String>;
+// `Builtin` is the enum of names resolved at the call site, distinct from the
+// stdlib registry in `stdlib.rs`. Task 6 of the previous worklist added keyword
+// arguments to *registry* calls; these are `Builtin::` and did not get them,
+// which is why `sorted(xs, key=len)` still refuses.
 ```
 
 **2. Implementation Requirements**
-1. Add `open` as a builtin taking a path (a string or a `Path`) and an optional
-   literal mode, dispatching to the same two emitters `Path.open` uses. The mode
-   classification is `ir::builtins::open_mode`, already shared between the
-   lattice and codegen.
-2. The result tag depends on the mode, exactly as `Path.open`'s does — see
-   `open_result` in `src/ir/tags.rs`, which will need the same treatment for a
-   builtin call.
-3. Until Task 6 lands, `newline=`, `encoding=` and `buffering=` are keyword
-   arguments and therefore already a compile error. Say so in the refusal rather
-   than letting the generic keyword message stand, since `open(p, "w",
-   newline="")` is the single most common way this is written.
+1. Verified missing, each checked individually: `sorted`, `round`, `enumerate`,
+   `zip`, `isinstance`, `type`, `divmod`, `any`, `all`, `dict()`, `set()`,
+   `repr`, `ord`, `chr`, `hex`, `pow`.
+2. Verified present, for contrast: `abs`, `min`, `max`, `sum`, `len`, `str`,
+   `int`, `float`, `reversed`, `list`, `tuple`, `bool`.
+3. Order by how often they appear in ordinary code: `sorted`, `enumerate`,
+   `zip`, `any`, `all`, `round`, `isinstance` first; `hex`, `pow`, `ord`, `chr`
+   after; `set()` waits for Task 8 and `type()` needs a class object, which is
+   its own question — leave both out and say so.
+4. `sorted(xs, key=f)` needs a callable argument, so it is downstream of
+   Task 3's no-capture case. `sorted(xs)` is not — land that first.
 
 **3. Constraints & Edge Cases**
-- `open()` is the idiomatic form in nearly all `csv` code, which is the reason
-  this is worth doing at all — `Path("x.csv").open("w")` works today and is the
-  documented way.
-- Do not model file *objects* differently from the two tags that exist.
-  `TAG_FILE` is a snapshot of the contents; `TAG_WFILE` is a live handle. A
-  builtin `open` returns one of those two and nothing new.
+- `enumerate` and `zip` return iterators in CPython. pyib has no lazy iterator
+  outside generators, so returning a list of tuples is the honest shape — and it
+  makes `for i, x in enumerate(xs)` behave identically, which is the only thing
+  nearly all code does with them. Say so in the emitter's comment, the way
+  `csv.reader` does.
+- `round` uses banker's rounding in Python 3 (`round(2.5) == 2`). Do not emit
+  `llvm.round`, which rounds half away from zero.
+- `divmod` returns a tuple and needs `.with_lists()`.
+- `isinstance` needs the class as a value, which `TAG_CLASS` already provides
+  for user classes; `isinstance(x, int)` needs the *builtin* types as values,
+  which is a separate question — support the user-class form and refuse the
+  other with a message saying which.
 
 **4. Verification**
 ```bash
 cargo build --release && python3.12 tests/run_compare.py
 ```
-Add a case to `tests/file_writing.py` using the builtin rather than the method,
-and confirm both forms produce the same file.
+Add `tests/builtins_more.py`. Every one must match CPython exactly, including
+`round`'s half-to-even and `sorted`'s stability.
 
 ---
 
-### Task 8: Translate newlines when reading a file in text mode — Done
+### Task 5: String methods and multi-argument `.format()`
 
 **1. Target Module & Interfaces**
-- Target File / Path: `src/compiler/pathlib_builtins.rs`, `runtime/files.c`
-- Signatures & Types Needed:
-```c
-/* Reading opens "rb" and hands the bytes back untouched. CPython's text mode
- * turns \r\n into \n on the way in, which is universal-newline mode. */
-```
-
-**2. Implementation Requirements**
-1. A file opened in text mode (no `b` in the mode) must have `\r\n` and a bare
-   `\r` translated to `\n` as it is read. A file opened `"rb"` must not.
-2. The translation belongs in the runtime, beside the read, not in the emitter.
-3. Writing is already correct and must not change: pyib opens `"wb"` and writes
-   the bytes given, which is what CPython does under `newline=""` and what a
-   `csv` writer needs.
-
-**3. Constraints & Edge Cases**
-- This is a real divergence today and is documented in `STDLIB.md` under
-  *Constraints worth knowing*: a `csv` round trip through `csv.reader` agrees
-  with CPython, but comparing a written file's raw bytes does not, because
-  CPython's reader translated the `\r\n` a csv writer emits.
-- `tests/csv_module.py` avoids raw-byte comparison for exactly this reason, with
-  a comment saying so. When this lands, those assertions can compare bytes
-  directly — which is the regression test.
-- `tests/file_reading.py` reads `/etc/hostname` and compares against a stripped
-  copy of itself; check it still passes on a file with no CRLF in it.
-- pyib has no `newline=` keyword until Task 6, so text mode is the only mode
-  reachable without one. Do not invent a way to spell `newline=""`.
-
-**4. Verification**
-```bash
-cargo build --release && python3.12 tests/run_compare.py
-```
-Write a file containing `\r\n` with pyib, read it back with both pyib and
-CPython, and confirm the two agree — which they do not today.
-
----
-
-## P3 — the largest missing capability
-
-### Task 9: Calling a function held as a value — Done
-
-**1. Target Module & Interfaces**
-- Target File / Path: `src/ir/lower.rs`, `src/ir/tags.rs`, `src/ir/builtins.rs`,
-  `src/compiler/types.rs`, `src/compiler/ir_codegen.rs`, `runtime/pyib_rt.h`
+- Target File / Path: `src/compiler/string_methods.rs`, `runtime/strings.c`
 - Signatures & Types Needed:
 ```rust
-// lower.rs:411 -- the refusal. A function is resolved by *name* at its call
-// site, so binding one to anything is unrepresentable:
-//   "function 'work' is used as a value, which needs an indirect call"
-//
-// types.rs:56 -- `MakeFunction` consumes a `Const::CodeObject` and produces a
-// placeholder number. That placeholder is what has to become a real value.
-Inst::MakeFunction { dst: ValueId, code: ValueId }
-
-// The precedent to copy, in every particular. A class held as a value is
-// `TAG_CLASS` carrying the class id, and `CallValue` dispatches it through a
-// runtime switch over this program's classes:
-pub(crate) fn emit_instantiate_dynamic<'ctx>(   // objects.rs:361
-    state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction, callee: StackValueInfo<'ctx>,
-    args: &[StackValueInfo<'ctx>], kw_names: Option<&[String]>,
-) -> Result<(), String>;
+// "{}-{}".format(1, 2) refuses today with "format takes one argument, got 2":
+// the emitter substitutes a single `{}` and has no loop over several.
 ```
 
 **2. Implementation Requirements**
-1. Add `TAG_FUNCTION` / `Tag::Function`, carrying a compile-time function index
-   the way `TAG_CLASS` carries a class index. `STDLIB.md`'s *Returning something
-   that is not a value* section lists every file a new tag touches and which one
-   fails silently — read it first; `lattice_tag` is the one the compiler does
-   not catch.
-2. `MakeFunction` produces that value instead of a placeholder, and the lattice
-   settles its `dst` as `Tag::Function`.
-3. `CallValue` gains a `Tag::Function` arm: a switch over the program's
-   functions in index order, each case a *direct* call to that function, with a
-   trap on the default. Mirror `emit_instantiate_dynamic` — it sorts candidates
-   by id so the cases are stable, which is what keeps the emitted module
-   deterministic.
-4. Delete the `Callee::Static` arm of the refusal at `lower.rs:411`. Leave the
-   others: a builtin or `range` used as a value is a different feature and
-   should keep refusing with its own message.
-5. A call whose argument count does not match the chosen function must trap with
-   a message naming the function and both counts. That check is per switch case,
-   because each case knows its own arity.
+1. Missing methods, verified: `partition`, `rpartition`, `zfill`, `center`,
+   `ljust`, `rjust`, `splitlines`, `rsplit`. Add them beside the existing ones;
+   the byte-scanning ones belong in `runtime/strings.c` like `split` and `join`.
+2. `.format()` with several arguments: substitute each `{}` in turn. Positional
+   `{0}` and named `{name}` are separate features — refuse them with a message
+   naming which, rather than mis-substituting.
+3. `partition` returns a 3-tuple, so `.with_lists()` applies to whatever
+   registry-like path it takes.
 
 **3. Constraints & Edge Cases**
-- **A switch, not a function pointer.** pyib passes each parameter as a
-  `(double, i32)` pair, so functions of different arities have different LLVM
-  signatures and there is no one type to point at. The switch also keeps every
-  call *direct*, which is what lets the inliner keep working — a pointer call
-  would defeat it at every indirect site. This is the same reason
-  `emit_instantiate_dynamic` is a switch.
-- **The corpus has zero coverage.** No program under `tests/` reaches this
-  refusal today — I checked every `tests/*.py` and `tests/*/main.py` by grepping
-  their `PYIB_EMIT_IR` reports. So `DESIGN.md:2424`'s table claiming *"the
-  callee is a value, which needs an indirect call — 5 units"* is stale; re-derive
-  the number and fix the table. It also means the differential suite will not
-  tell you this works: the tests are the deliverable, not an afterthought.
-- **A function value is not heap-allocated.** Its payload is a compile-time
-  index, so `Tag::Function` must *not* join `on_the_heap` in
-  `src/ir/escape.rs` — a region would otherwise try to release it as if it were
-  a table row.
-- **Specialisation.** `specialize.rs` compiles argument-tag-specialised copies of
-  a function. An indirect call does not know its argument tags at the call site,
-  so the switch must reach the general version. If a function exists *only* as a
-  specialisation, that is the case to find before writing the switch, not after.
-- **A generator function used as a value is out of scope.** `MakeGenerator` is a
-  separate instruction and calling one builds a frame rather than running a body;
-  keep refusing it and say so in the message.
-- **A bound method (`obj.method` as a value) is also out of scope.** It needs a
-  receiver carried beside the function index, which is a second payload and
-  therefore a second design. Keep refusing it.
-- This is the prerequisite for any threading API — `Thread(target=worker)` has
-  no representation without it — but do not build toward that here, and do not
-  read it as threading becoming close. The runtime has 60 mutable process-global
-  variables and no locks or thread-local storage at all (`DESIGN.md:644` records
-  that as a deliberate choice), the region log is a single global array whose
-  `enter`/`exit` pair assumes one stack of frames, and the collector's whole
-  argument for needing no shadow stack is that no user frame is live at a
-  safepoint. A callable value is the first of many prerequisites, not the last.
+- Strings are UTF-8 byte buffers with a separate length. `center`, `ljust`,
+  `rjust` and `zfill` pad to a *character* count, not a byte count — use
+  `pyib_str_char_count`, not the length field. `tests/strings_utf8.py` compares
+  every code point against CPython and is where a byte/character mix-up shows up.
+- `splitlines` splits on `\n`, `\r\n` and `\r` and drops the terminator, which is
+  not what `split("\n")` does. `runtime/csv.c` already has that exact scan —
+  read it rather than reinventing the rules.
+- `zfill` puts the pad *after* a leading `+` or `-`. That rule is only in
+  CPython's source; port it rather than reasoning from the docstring.
+
+**4. Verification**
+```bash
+cargo build --release && python3.12 tests/run_compare.py
+```
+Extend `tests/strings.py` (or add `tests/string_methods_more.py`) with each new
+method over: an empty string, a string shorter than the width, one already
+longer, and a non-ASCII string where bytes and characters differ.
+
+---
+
+### Task 6: Dict methods
+
+**1. Target Module & Interfaces**
+- Target File / Path: `src/compiler/dicts.rs`, `src/ir/builtins.rs`
+- Signatures & Types Needed:
+```rust
+// Verified missing: update, setdefault, pop. `get`, `keys`, `values` and
+// `items` exist -- see the DICT table in src/ir/builtins.rs.
+```
+
+**2. Implementation Requirements**
+1. `update(other)`, `setdefault(k, default)`, `pop(k)` and `pop(k, default)`.
+2. `pop` without a default raises `KeyError` on a miss, which under the
+   no-exceptions gate becomes a trap — Task 1 of the previous worklist
+   established that pattern and `pyib: key not found` is the existing message.
+3. `setdefault` returns the existing value on a hit and the default on a miss,
+   inserting in the second case only.
+
+**3. Constraints & Edge Cases**
+- Insertion order is observable: `update` must append genuinely new keys in the
+  other dict's order and leave an existing key where it already sits. The dict
+  is nine parallel columns with a probe table (`runtime/containers.c`); reuse
+  `pyib_dict_store`, which already gets this right, rather than writing columns
+  directly.
+- `update` accepts a dict here and nothing else. CPython also takes an iterable
+  of pairs and keyword arguments; refuse both with a message naming them.
+
+**4. Verification**
+```bash
+cargo build --release && python3.12 tests/run_compare.py
+```
+Extend `tests/dicts.py` with insertion-order checks after `update`, and
+`setdefault` on both a hit and a miss.
+
+---
+
+### Task 7: `super()`, `@staticmethod` and `@classmethod`
+
+**1. Target Module & Interfaces**
+- Target File / Path: `src/compiler/objects.rs`, `src/ir/lower.rs`
+- Signatures & Types Needed:
+```rust
+// Both currently fail. `super()` lowers but the unit is refused and becomes a
+// stub that traps at run time; `@staticmethod` fails at compile time with
+// "'s' is not a method of any class here".
+//
+// The MRO is already resolved at compile time -- `resolve_class_bases` and
+// `state.resolve_member(class_name, name, ...)` walk it for `__init__` today.
+```
+
+**2. Implementation Requirements**
+1. `super().m(...)` inside a method of a class whose bases are known resolves to
+   the base's implementation at compile time and calls it directly, passing the
+   same `self`. The zero-argument form is the only one to support; refuse
+   `super(C, self)` with a message.
+2. `@staticmethod` binds a function with no `self`; `@classmethod` binds one
+   whose first parameter is the class. Both are recognised structurally from the
+   decorator name on the method, which is how `@property` already works — read
+   that path first, it is the model.
+3. Calling a static method on the *class* (`C.s()`) and on an *instance*
+   (`C().s()`) must both work.
+
+**3. Constraints & Edge Cases**
+- `@property` works today and is resolved structurally rather than by calling
+  anything. These two are the same shape. General decorators are Task 3 and are
+  a different mechanism — do not build one for the other.
+- `classmethod` needs the class as a first argument, which is `TAG_CLASS`, and
+  that already exists as a value.
+- `super()` in a class with no base, or with a base pyib did not compile, must
+  refuse rather than silently calling the class's own method — that would be
+  infinite recursion.
+
+**4. Verification**
+```bash
+cargo build --release && python3.12 tests/run_compare.py
+```
+Extend `tests/inheritance.py` with `super()` at two levels of depth, and add
+static and class methods called both ways.
+
+---
+
+## P3 — a whole missing type
+
+### Task 8: `set` and `frozenset`
+
+**1. Target Module & Interfaces**
+- Target File / Path: `runtime/containers.c`, `src/ir/lower.rs`, `src/compiler/`
+- Signatures & Types Needed:
+```rust
+// lower.rs:3011 -- the generic "not lowered" refusal. `BUILD_SET` and `SET_ADD`
+// reach it, so there are no set literals, no set comprehensions and no set().
+//   "'BUILD_SET' is not lowered to IR yet"
+```
+
+**2. Implementation Requirements**
+1. A new table in `runtime/containers.c` with its own tag, free list and
+   generation column, following the dict's shape — a set is a dict without the
+   value column, and `pyib_hash_value` and `pyib_deep_equal` already provide
+   the hashing and equality it needs.
+2. `BUILD_SET`, `SET_ADD` (set comprehensions), `set()`, and the methods that
+   earn their place: `add`, `discard`, `remove`, `in`, `len`, and the operators
+   `|`, `&`, `-`.
+3. Printing is order-dependent and CPython's set order is unspecified but
+   deterministic per build. **Do not try to match it.** Print sorted, or keep
+   sets out of printed output in the tests and compare `sorted(s)` instead —
+   decide which and say so, because it determines what the tests can assert.
+
+**3. Constraints & Edge Cases**
+- This is the largest item here after Task 3, and it is a whole type: a table, a
+  tag, hashing, iteration, printing, equality, and the operators. `STDLIB.md`'s
+  *Returning something that is not a value* section lists every file a new tag
+  touches and which one fails silently.
+- `frozenset` is a second tag or a flag on the row; decide before writing the
+  table, not after.
+- Element order for iteration must at least be stable within one run, or
+  `for x in s` is not reproducible and no test can pin it.
 
 **4. Verification**
 ```bash
 cargo build --release && cargo test --release && python3.12 tests/run_compare.py
+python3.12 tests/memory_growth.py     # a new table must not leak
 ```
-Write `tests/function_values.py` covering, at minimum: a function bound to a
-local and called; passed as an argument and called by the callee; returned from
-a function and called; stored in a list and called out of it; the same name
-rebound to a second function between calls; and a recursive function reached
-indirectly. Each must match CPython.
-
-Then confirm the refusal is gone but still reachable for the shapes that keep
-it:
-```bash
-printf 'def w():\n    return 1\nf = w\nprint(f())\n' > /tmp/fv.py
-./target/release/pyib /tmp/fv.py /tmp/fv && /tmp/fv        # must print 1
-printf 'f = len\nprint(f([1,2]))\n' > /tmp/fb.py
-./target/release/pyib /tmp/fb.py /tmp/fb 2>&1 | tail -1    # must still refuse
-```
-And confirm the wrong-arity trap fires rather than reading a garbage frame:
-```bash
-printf 'def w(a):\n    return a\nf = w\nprint(f())\n' > /tmp/fa.py
-./target/release/pyib /tmp/fa.py /tmp/fa >/dev/null 2>&1 && /tmp/fa; echo "exit=$?"
-```
+Add `tests/sets.py`. Compare `sorted(s)` rather than `s` wherever output order
+would otherwise be asserted.
 
 ---
 
-## P4 — smaller language items
+## P4 — finishing started work
 
-Open items in `TODO.md`. None blocks anything above. Two entries from the
-previous worklist's table are gone because they landed: the list methods
-(`insert`, `remove`, `clear`, `extend`, `pop(index)`) all work, and keyword and
-default arguments work for user functions — it is builtins that lack them, which
-is Task 6.
+### Task 9: Generator frames as collector roots
 
-| item | `TODO.md` |
+**1. Target Module & Interfaces**
+- Target File / Path: `src/compiler/entry.rs`, `runtime/collect.c`
+- Signatures & Types Needed:
+```rust
+// entry.rs:865 -- what is left of the previous worklist's Task 4. `os.environ`
+// and argparse were registered; generators were not, so a program containing
+// one is never collected at all:
+collector_safe: !uses_generators,
+```
+
+**2. Implementation Requirements**
+1. A generator's frame is two heap buffers the generated module owns
+   (`pyib_gen_values`, `pyib_gen_tags`) with a per-generator stack pointer.
+   Register them and trace the live frames' `(value, tag)` pairs, the way
+   `mark_roots` already walks the module globals.
+2. Remove the last term from `collector_safe`, then delete the field and the
+   scan that computes it.
+3. Update the *Three features are not collected* bullet in `MEMORY.md`, which by
+   then names only this one.
+
+**3. Constraints & Edge Cases**
+- Trace up to `pyib_gen_sp[id]`, not to the end of the buffer. Above the stack
+  pointer are values that are dead but not cleared; marking them is safe but
+  leaks, and defeats the point. Say in a comment that the tail is deliberately
+  not traced.
+- A generator that has finished (`pyib_gen_done`) must not be traced at all.
+- The frame's *locals* are below the operand stack in the same buffer and are
+  live for as long as the generator is; the layout is in `GeneratorInfo`
+  (`src/compiler/types.rs`). Trace both regions, not just the stack.
+- This is the task the previous worklist said to stop at if it grew. It did.
+  Budget accordingly, and split the registration from the tracing if that helps.
+
+**4. Verification**
+```bash
+cargo build --release && python3.12 tests/run_compare.py
+PYIB_GC_STRESS=1 python3.12 tests/run_compare.py
+```
+```bash
+./target/release/pyib tests/generators.py /tmp/g >/dev/null 2>&1
+grep -c '@pyib_gc_safepoint' /tmp/g.ll        # must be > 0, is 0 today
+```
+Add a generator to `tests/collector_roots.py` holding a value alive across a
+module-level loop.
+
+---
+
+## P5 — performance
+
+### Task 10: A native-integer variant of provably-`int` functions
+
+**1. Target Module & Interfaces**
+- Target File / Path: `src/compiler/entry.rs`, `src/compiler/specialize.rs`, `src/compiler/ir_codegen.rs`, `src/compiler/ops.rs`
+- Signatures & Types Needed:
+```rust
+// entry.rs:590 -- every function has one signature: a `(double, i32)` pair per
+// parameter, returning `{ double, i32 }`. The payload is a double whatever the
+// tag says, which is the thing this task changes for a subset of functions.
+let pair_count = unit.arg_count + usize::from(unit.vararg_name.is_some());
+for _ in 0..pair_count {
+    params.push(f64_type.into());
+    params.push(i32_type.into());
+}
+let function = module.add_function(&function_name, tagged_type.fn_type(&params, false), None);
+
+// specialize.rs:1145 -- the per-function parameter types are already computed,
+// and `AbstractType::Integer` already means "provably a Python int":
+pub(crate) fn infer_parameter_types(...) -> HashMap<String, Vec<AbstractType>>;
+
+// specialize.rs:1151 -- and the eligibility set already exists. `refinable`
+// excludes module bodies, methods (runtime dispatch on the receiver),
+// generators (arguments go into a frame), and `*args` (packed by the caller) --
+// which is exactly the set that could not have an i64 variant either.
+```
+
+**2. Implementation Requirements**
+1. For a `refinable` function whose parameters, locals and return are all
+   `AbstractType::Integer`, emit a *second* LLVM function taking and returning
+   `i64` instead of `(double, i32)`. Keep the existing tagged function for every
+   other caller.
+2. A call site whose arguments are all provably `Integer` calls the i64 variant.
+   **Recursive calls inside the i64 variant must call the i64 variant**, or the
+   win evaporates on exactly the shape that motivates the task.
+3. Arithmetic in the i64 variant is `add`/`sub`/`mul`/`icmp`, not `fadd`/`fcmp`.
+4. Convert at the boundary only: `sitofp` on the way out to a tagged caller,
+   `fptosi` on the way in. The boundary is wherever a value meets a container,
+   the runtime, or a non-integer caller.
+
+**3. Constraints & Edge Cases**
+- **The 2^53 trap must not move.** pyib traps when integer arithmetic leaves the
+  exactly-representable range, and `tests/fuzz_int_overflow.py` pins that at
+  "6 trap, 10 match CPython". An i64 variant can represent up to 2^63, so the
+  check has to stay at ±2^53 explicitly rather than becoming an i64 overflow
+  test — otherwise programs that trap today would silently start succeeding,
+  which is a behaviour change disguised as an optimisation.
+- **The indirect-call switch must reach the tagged variant.** Task 9 of the
+  previous worklist made a function a value dispatched through a switch of
+  direct calls; those call sites have no proof about their arguments, so they
+  take the tagged function. An i64 variant that the switch could reach would be
+  called with garbage.
+- The runtime ABI is `double` throughout — `runtime/pyib_rt.h` says so at the
+  top, and every table column stores a double payload. Nothing in `runtime/`
+  changes; the conversion happens on pyib's side of the call.
+- Emitting two copies of a function costs binary size and compile time. Measure
+  both, and gate the variant on the function actually being called with integers
+  somewhere — a variant nothing calls is pure cost.
+- `AbstractType::Number` (an int on one path, a float on another) is **not**
+  eligible. Its own doc comment at `specialize.rs:6` explains why it stays
+  unboxable. Only `Integer` qualifies.
+
+**4. Verification**
+
+This task exists because of a measurement, and it is only worth landing if it
+reproduces one. On this machine, `fib(40)`:
+
+| | time | what it isolates |
+|---|---|---|
+| C, `long` | 171.7 ms | the native-integer floor |
+| Codon | 209.8 ms | |
+| C, `double` | 295.7 ms | the double-representation floor |
+| pyib today | 296.1 ms | |
+
+pyib is *within noise of hand-written C in the same representation*, which is
+the finding that scopes this task: the tag parameter, the result-tag `select`,
+the string-concat branch on every `+` and the two range checks per call together
+cost approximately nothing, because they are off the critical path. There is no
+win available in removing them. The whole 1.72x is `fadd` latency against `add`.
+
+So the bar is: **`fib` moves toward 171.7 ms, or the task is not worth its
+disruption and should be reverted.** Report the number either way.
+
+```bash
+cargo build --release && cargo test --release && python3.12 tests/run_compare.py
+./target/release/pyib tests/fib.py /tmp/fib && hyperfine --warmup 3 -N /tmp/fib
+make compare                             # the three-way table, load average noted
+```
+`tests/fuzz_int_overflow.py` must report exactly what it reports today. Check
+binary size and compile time on a class-heavy program as well as on `fib`, since
+those pay for the second copy without using it.
+
+Worth knowing before weighting `fib` heavily: Codon's startup floor is 17.5 ms
+against pyib's 0.32 ms, so every other benchmark in the corpus is short enough
+that startup dominates and pyib wins by 2–8x for reasons that have nothing to do
+with this task. `fib` is the only program long enough to measure compute.
+
+---
+
+## P6 — smaller items
+
+Open in `TODO.md`, plus two refusals found while probing. None blocks anything
+above.
+
+| item | where |
 |---|---|
-| Runtime error messages — type guards and unsupported paths | `:59` |
-| Slice assignment (`STORE_SLICE`) — still refused at compile time | `:401` |
-| Fix or document the Windows build (`llvm-sys` under MSVC) | `:1237` |
-| Differential fuzzing — generate small random programs | `:1255` |
+| Dict comprehensions — `MAP_ADD` is not lowered | `lower.rs:3011` |
+| Slice assignment (`STORE_SLICE`) | `TODO.md:401` |
+| Runtime error messages — type guards and unsupported paths | `TODO.md:59` |
+| Fix or document the Windows build (`llvm-sys` under MSVC) | `TODO.md:1237` |
+| Differential fuzzing — generate small random programs | `TODO.md:1255` |
+| `**kwargs` on user functions — `'f' has no parameter named 'x'` | probe |
+| `generator.throw()` | `lower.rs` refusal |
 
-The `csv` module has its own list of what it deliberately does not model, at the
-top of `src/compiler/csv_builtins.rs`: `Sniffer`, `register_dialect`,
-`get_dialect`, `list_dialects`, `csv.Error`, `field_size_limit`, and a lazy
-`reader`. Each needs something pyib does not have yet — a catchable exception, a
-dialect object, or a generator whose frame is a parser's state — so none is a
-`csv` task, and each should be reconsidered when its blocker lands rather than
-attempted now.
+The `csv` module keeps its own list of what it deliberately does not model, at
+the top of `src/compiler/csv_builtins.rs`. Each entry there needs a catchable
+exception, a dialect object, or a lazy iterator, so none is a `csv` task; revisit
+each when its blocker lands.
 
 ---
 
 ## Sequencing
 
 ```
-Task 1 ──> Task 2                      (independent of everything below)
+Task 1 ──> Task 2                 (both are wrong answers; nothing else first)
 
-Task 3 ──> Task 4                      (MEMORY.md's remaining edges)
-Task 5                                  (independent of 3 and 4)
+Task 3 ─┬─> Task 4 (sorted(key=)) (closures unblock callables and comprehensions)
+        └─> P5's dict comprehensions
 
-Task 6 ─┬─> Task 7
-        └─> Task 8
+Task 4, 5, 6, 7                   (independent of each other; fast wins)
 
-Task 9                                  (independent; the biggest of the nine)
+Task 8                            (a whole type; take it alone)
+Task 9                            (independent; finishes the collector)
+Task 10                           (performance; independent, and optional)
 ```
 
-- **Task 1 first, alone.** It is the only item here that is a memory-safety hole
-  in shipped behaviour, and every other task's verification runs the suite that
-  the hole hides in.
-- Task 2 next, while `print.c` is fresh, and because two tests currently work
-  around it.
-- Tasks 3 and 4 are one subject and share `collect.c`; do 3 first, since 4's
-  verification wants a collector that sweeps everything else.
-- Task 5 touches only the escape analysis and can go at any point, but its
-  verification is the memory ratchet, so it wants Task 3 landed if both are in
-  flight.
-- **Task 6 gates 7 and 8 in practice**, not in code: both are reachable without
-  it, and both are half-features until keyword arguments exist. `open(p, "w")`
-  without `newline=` and text-mode reading without `newline=""` each leave the
-  obvious next question unanswerable.
-- **Task 9 depends on nothing and nothing here depends on it**, which is why it
-  is last rather than first. It is also the largest, and the only one whose
-  tests do not exist yet in any form — budget for writing the corpus, not just
-  the feature. Take it when there is room for a whole task rather than slotting
-  it between two others.
+- **Tasks 1 and 2 first.** They are the only items that produce wrong output
+  with no signal, and every other task's verification runs the suite they hide
+  in. Task 1 is small; Task 2 is not, but it is the one a user of classes hits
+  immediately.
+- Task 3 is the largest unlock and the most likely to need splitting — the
+  no-capture half stands alone and is worth landing on its own.
+- Tasks 4–7 are independent of each other and of Task 3, except
+  `sorted(xs, key=f)`, which wants a callable. Any of them is a good first task
+  for someone new to the compiler: each is a registry row and an emitter against
+  machinery that already works.
+- Task 8 wants a clear run: it is a table, a tag, hashing, printing, iteration
+  and operators, and `STDLIB.md` lists the files a new tag touches.
+- Task 9 is independent of all of it and closes the previous worklist's one
+  unfinished item.
+- **Task 10 is the only optional one**, and it is last on purpose. It is a
+  performance change that touches the calling convention, it is justified by a
+  measurement rather than by a bug, and its own verification section says to
+  revert it if the number does not move. Do not start it while anything in P0 is
+  open: it would be optimising a compiler that still prints `0.0` for a list.

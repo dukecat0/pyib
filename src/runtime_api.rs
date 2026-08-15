@@ -159,6 +159,7 @@ runtime_api! {
     fn pyib_str_count(subject: F64, needle: F64) -> F64;
     fn pyib_str_find(subject: F64, needle: F64) -> F64;
     fn pyib_str_concat(lhs: F64, rhs: F64) -> F64;
+    fn pyib_str_repeat(subject: F64, count: I32) -> F64;
     fn pyib_str_from_number(value: F64) -> F64;
     fn pyib_str_format(
         prefix: Ptr,

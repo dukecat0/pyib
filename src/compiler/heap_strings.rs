@@ -614,3 +614,28 @@ pub(crate) fn emit_runtime_concat<'ctx>(
         .into_float_value();
     Ok(RuntimeValue::new(value, tag_const(state, TAG_STRING)))
 }
+
+/// `s * n` on a string. `pyib_str_repeat` in runtime/strings.c.
+pub(crate) fn emit_runtime_repeat<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    subject: RuntimeValue<'ctx>,
+    count: FloatValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let count_i32 = state
+        .builder
+        .build_float_to_signed_int(count, state.i32_type, "repeat_count")
+        .map_err(builder_error)?;
+    let value = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_str_repeat"),
+            &[subject.payload().into(), count_i32.into()],
+            "str_repeat",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_repeat returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(value, tag_const(state, TAG_STRING)))
+}

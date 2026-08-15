@@ -733,6 +733,23 @@ double pyib_str_concat(double lhs, double rhs) {
     return pyib_str_adopt(buffer, total);
 }
 
+double pyib_str_repeat(double subject, int32_t count) {
+    if (count <= 0) {
+        return pyib_str_adopt(pyib_str_alloc(1), 0);
+    }
+    int32_t src_len = str_len(subject);
+    if (src_len == 0) {
+        return pyib_str_adopt(pyib_str_alloc(1), 0);
+    }
+    int32_t total = src_len * count;
+    char *buffer = pyib_str_alloc(total + 1);
+    const char *src = str_ptr(subject);
+    for (int32_t i = 0; i < count; i++) {
+        memcpy(buffer + i * src_len, src, (size_t)src_len);
+    }
+    return pyib_str_adopt(buffer, total);
+}
+
 /* --------------------------------------------------------- number rendering */
 
 /* Lay out digits with the decimal point `decpt` places in from the left, in the

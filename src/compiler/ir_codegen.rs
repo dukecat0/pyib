@@ -1928,10 +1928,12 @@ fn emit_inst<'ctx>(
             rhs,
             offset,
         } => {
-            let lhs = lookup(values, *lhs, &func.name)?;
-            let rhs = lookup(values, *rhs, &func.name)?;
-            push_value(state, scratch, lhs)?;
-            push_value(state, scratch, rhs)?;
+            let lhs_id = *lhs;
+            let rhs_id = *rhs;
+            let lhs = lookup(values, lhs_id, &func.name)?;
+            let rhs = lookup(values, rhs_id, &func.name)?;
+            push_value_info(state, scratch, tagged_by(lhs, tags, lhs_id))?;
+            push_value_info(state, scratch, tagged_by(rhs, tags, rhs_id))?;
             // The *checked* wrapper, not the bare `emit_binary_op`. It adds two
             // things keyed by the offset -- the 2^53 integer-range trap, and a
             // division's propagation check -- and calling the inner one silently

@@ -221,7 +221,6 @@ pub(crate) fn emit_binary_op<'ctx>(
             let kind = match known_tag_of(side) {
                 Some(TAG_LIST) => "list",
                 Some(TAG_TUPLE) => "tuple",
-                Some(TAG_STRING) => "str",
                 _ => continue,
             };
             return Err(format!(
@@ -339,6 +338,179 @@ pub(crate) fn emit_binary_op<'ctx>(
     {
         let value = emit_percent_string_format(state, lhs, rhs)?;
         return push_value(state, unit, value);
+    }
+
+    // String repetition: `s * n` or `n * s`. The string side is the subject,
+    // the integer side is the count.
+    if matches!(symbol, "*" | "*=") {
+        if known_or_const_tag(lhs, TAG_STRING) {
+            let value = emit_runtime_repeat(state, lhs.runtime, rhs.runtime.payload())?;
+            return push_value(state, unit, value);
+        }
+        if known_or_const_tag(rhs, TAG_STRING) {
+            let value = emit_runtime_repeat(state, rhs.runtime, lhs.runtime.payload())?;
+            return push_value(state, unit, value);
+        }
+    }
+
+    // When `*` reaches here, neither operand's tag was known at compile time.
+    // A list or tuple on either side would be repetition, which pyib does not
+    // build -- and the numeric path below would apply `fmul` to the id. Trap
+    // at runtime rather than silently producing a wrong answer. A string on
+    // either side is string repetition, which is supported.
+    if matches!(symbol, "*" | "*=") && known_tag_of(lhs).is_none() && known_tag_of(rhs).is_none()
+    {
+        let list_tag = tag_const(state, TAG_LIST);
+        let tuple_tag = tag_const(state, TAG_TUPLE);
+        let string_tag = tag_const(state, TAG_STRING);
+        let function = state
+            .builder
+            .get_insert_block()
+            .and_then(|block| block.get_parent())
+            .ok_or_else(|| "missing function in mul guard".to_owned())?;
+        let str_bb = state.context.append_basic_block(function, "mul_str");
+        let trap_bb = state.context.append_basic_block(function, "mul_trap");
+        let numeric_bb = state.context.append_basic_block(function, "mul_numeric");
+        let after_bb = state.context.append_basic_block(function, "mul_after");
+        let result_ptr = state
+            .builder
+            .build_alloca(state.f64_type, "mul_result")
+            .map_err(builder_error)?;
+        let result_tag_ptr = state
+            .builder
+            .build_alloca(state.i32_type, "mul_result_tag")
+            .map_err(builder_error)?;
+
+        // Check if either operand is a list or tuple (refuse) or a string (repeat).
+        let lhs_is_list = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                lhs.runtime.tag(),
+                list_tag,
+                "mul_lhs_list",
+            )
+            .map_err(builder_error)?;
+        let lhs_is_tuple = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                lhs.runtime.tag(),
+                tuple_tag,
+                "mul_lhs_tuple",
+            )
+            .map_err(builder_error)?;
+        let lhs_is_seq = state
+            .builder
+            .build_or(lhs_is_list, lhs_is_tuple, "mul_lhs_seq")
+            .map_err(builder_error)?;
+        let rhs_is_list = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                rhs.runtime.tag(),
+                list_tag,
+                "mul_rhs_list",
+            )
+            .map_err(builder_error)?;
+        let rhs_is_tuple = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                rhs.runtime.tag(),
+                tuple_tag,
+                "mul_rhs_tuple",
+            )
+            .map_err(builder_error)?;
+        let rhs_is_seq = state
+            .builder
+            .build_or(rhs_is_list, rhs_is_tuple, "mul_rhs_seq")
+            .map_err(builder_error)?;
+        let either_seq = state
+            .builder
+            .build_or(lhs_is_seq, rhs_is_seq, "mul_either_seq")
+            .map_err(builder_error)?;
+
+        // Check if either operand is a string.
+        let lhs_is_str = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                lhs.runtime.tag(),
+                string_tag,
+                "mul_lhs_str",
+            )
+            .map_err(builder_error)?;
+        let rhs_is_str = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                rhs.runtime.tag(),
+                string_tag,
+                "mul_rhs_str",
+            )
+            .map_err(builder_error)?;
+        let either_str = state
+            .builder
+            .build_or(lhs_is_str, rhs_is_str, "mul_either_str")
+            .map_err(builder_error)?;
+
+        // First check for sequence (trap), then string (repeat), then numeric.
+        state
+            .builder
+            .build_conditional_branch(either_seq, trap_bb, numeric_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(trap_bb);
+        emit_trap(
+            state,
+            "pyib: sequence repetition is not supported; build the sequence with a loop or a comprehension instead",
+        )?;
+
+        state.builder.position_at_end(numeric_bb);
+        state
+            .builder
+            .build_conditional_branch(either_str, str_bb, after_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(str_bb);
+        // Determine which side is the string and which is the count.
+        let subject = state
+            .builder
+            .build_select(lhs_is_str, lhs.runtime.payload(), rhs.runtime.payload(), "mul_subject")
+            .map_err(builder_error)?
+            .into_float_value();
+        let count = state
+            .builder
+            .build_select(lhs_is_str, rhs.runtime.payload(), lhs.runtime.payload(), "mul_count")
+            .map_err(builder_error)?
+            .into_float_value();
+        let repeated = emit_runtime_repeat(state, RuntimeValue::new(subject, string_tag), count)?;
+        state
+            .builder
+            .build_store(result_ptr, repeated.payload())
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(result_tag_ptr, repeated.tag())
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(after_bb);
+        let result = state
+            .builder
+            .build_load(state.f64_type, result_ptr, "mul_result")
+            .map_err(builder_error)?
+            .into_float_value();
+        let result_tag = state
+            .builder
+            .build_load(state.i32_type, result_tag_ptr, "mul_result_tag")
+            .map_err(builder_error)?
+            .into_int_value();
+        return push_value(state, unit, RuntimeValue::new(result, result_tag));
     }
 
     let out = match symbol {
