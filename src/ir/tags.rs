@@ -347,6 +347,28 @@ const MAX_PASSES: usize = 64;
 /// Only ever widens, which is what makes the fixpoint terminate: the lattice has
 /// finite height, so a value can move up it a bounded number of times and never
 /// back down.
+/// Values this instruction hands to a callee, which may therefore mutate them.
+///
+/// Not the same question as "which values does this use". A receiver is
+/// excluded on purpose — see the call site — and so is everything that only
+/// *reads* its operands.
+fn mutable_arguments(inst: &Inst) -> &[ValueId] {
+    match inst {
+        Inst::CallStatic { args, .. }
+        | Inst::CallMethod { args, .. }
+        | Inst::CallValue { args, .. }
+        | Inst::CallBuiltin { args, .. }
+        | Inst::CallStdlib { args, .. }
+        | Inst::MakeGenerator { args, .. }
+        | Inst::Construct { args, .. }
+        | Inst::MakeExc { args, .. } => args,
+        // A star call hands the whole sequence over, and the callee sees it as
+        // its own arguments.
+        Inst::CallStar { sequence, .. } => std::slice::from_ref(sequence),
+        _ => &[],
+    }
+}
+
 fn widen(values: &mut HashMap<ValueId, Tag>, id: ValueId, tag: Tag) -> bool {
     let existing = values.get(&id).copied().unwrap_or(Tag::Bottom);
     let joined = existing.join(tag);
@@ -444,6 +466,18 @@ pub fn infer_tags_full(
     // The local a `LoadLocal` read from, so a `SetSubscript` on the loaded value
     // can invalidate the local's element type too. Static -- the loads do not
     // change across passes.
+    // The same for a global, so handing one to a callee can invalidate its
+    // element type too. At module scope every binding is a global, which is
+    // where the local-only version of this let `mixed[1] + 1` compile as string
+    // concatenation after a callee appended a number to `mixed`.
+    let mut global_of: HashMap<ValueId, String> = HashMap::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let Inst::LoadGlobal { dst, name } = inst {
+                global_of.insert(*dst, name.clone());
+            }
+        }
+    }
     let mut local_of: HashMap<ValueId, LocalId> = HashMap::new();
     for block in &func.blocks {
         for inst in &block.insts {
@@ -683,8 +717,23 @@ pub fn infer_tags_full(
                     // otherwise the element holds whatever was put in it, which
                     // nothing tracks.
                     Inst::Subscript { dst, container, .. } => {
-                        let tag = list_elems.get(container).copied().unwrap_or(Tag::Top);
-                        changed |= widen(&mut values, *dst, tag)
+                        // Only when the element type is *known*. `widen` joins,
+                        // and `Top` joined with anything is `Top` -- so a single
+                        // pass that ran before the element type had settled
+                        // would pin this value at `Top` permanently, and no
+                        // later pass could recover it. That is what kept a list
+                        // built by `.append()` in a loop reading as `Top` even
+                        // once the append propagated: the element type arrives a
+                        // pass or two after the first subscript is visited.
+                        //
+                        // Contributing nothing leaves the value at `Bottom`
+                        // until it is known, and `Bottom` and `Top` are the same
+                        // answer to codegen -- `known_tag_of` maps both to
+                        // `None` -- so an element type that never settles costs
+                        // exactly what it did before.
+                        if let Some(tag) = list_elems.get(container).copied() {
+                            changed |= widen(&mut values, *dst, tag)
+                        }
                     }
                     // A slice of a list is a list and of a tuple a tuple --
                     // `BINARY_SLICE` selects the result tag from the source at
@@ -717,7 +766,33 @@ pub fn infer_tags_full(
                             list_elems.insert(*list, element);
                         }
                     }
-                    Inst::ListAppend { .. } => {}
+                    // `xs.append(v)` makes `xs` a sequence of whatever `v` is,
+                    // *joined* with whatever it already held. A join rather
+                    // than the replace `ListExtend` does: extend takes an
+                    // element type that is already settled, where a run of
+                    // appends has to widen across all of them, so a list
+                    // appended a str on one path and an int on another comes
+                    // out `Top` rather than believing the last one.
+                    //
+                    // This was a no-op, and the cost was not precision but
+                    // *memory*: with no element type, `xs[i]` is `Top`, so a
+                    // `+` or `.split()` on it is `Top`, so `escape::allocates`
+                    // recognises neither -- it keys on the result being a heap
+                    // tag -- so the region system never tracks them and nothing
+                    // is ever freed. The same loop over a list built by
+                    // `.append()` peaked at 663MB against 2MB over a literal.
+                    Inst::ListAppend { list, value } => {
+                        let element = values.get(value).copied().unwrap_or(Tag::Bottom);
+                        let joined = list_elems
+                            .get(list)
+                            .copied()
+                            .unwrap_or(Tag::Bottom)
+                            .join(element);
+                        list_elems.insert(*list, joined);
+                        if let Some(local) = local_of.get(list).copied() {
+                            local_elems.insert(local, joined);
+                        }
+                    }
                     Inst::SetAttr { .. } => {}
                     Inst::StoreGlobal { name, val } => {
                         // The flow view, for the loads that follow in this
@@ -793,7 +868,31 @@ pub fn infer_tags_full(
                                 }
                             }
                         };
-                        changed |= widen(&mut values, *dst, tag)
+                        changed |= widen(&mut values, *dst, tag);
+
+                        // `xs.append(v)` is a *method call*, not the
+                        // `ListAppend` instruction -- that one is the
+                        // comprehension opcode. So this is where an
+                        // append-built list gets its element type, and it is
+                        // the shape almost every list has.
+                        //
+                        // Joined, not replaced: appends of a str and an int to
+                        // the same list widen to `Top` rather than the analysis
+                        // believing whichever it saw last.
+                        if name == "append" && !*generator {
+                            if let Some(value) = args.first() {
+                                let element = values.get(value).copied().unwrap_or(Tag::Bottom);
+                                let joined = list_elems
+                                    .get(obj)
+                                    .copied()
+                                    .unwrap_or(Tag::Bottom)
+                                    .join(element);
+                                list_elems.insert(*obj, joined);
+                                if let Some(local) = local_of.get(obj).copied() {
+                                    local_elems.insert(local, joined);
+                                }
+                            }
+                        }
                     }
                     // The one call whose result type is known.
                     Inst::Construct { dst, .. } => changed |= widen(&mut values, *dst, Tag::Object),
@@ -869,6 +968,41 @@ pub fn infer_tags_full(
                     | Inst::Raise { .. }
                     | Inst::Reraise
                     | Inst::ExcHandled => {}
+                }
+
+                // A callee can mutate a sequence it was handed, and nothing at
+                // the call site says so. `xs = ["a"]; mutate(xs)` where
+                // `mutate` does `xs.append(5)` leaves this analysis believing
+                // the elements are still strings, and the `xs[1] + 1` after it
+                // compiled as *string concatenation*: CPython prints 6, pyib
+                // printed "a".
+                //
+                // That was reachable before appends propagated anything, and
+                // propagating them makes it far more reachable -- an
+                // append-built list is most lists -- so the two belong in one
+                // change. Dropping the element type at the boundary is the
+                // conservative direction: the worst case is `Top`, which is
+                // where every list was until now.
+                //
+                // Arguments only, not a method's receiver: `xs.sort()` and
+                // `xs.reverse()` permute a list without changing what is in it,
+                // and clearing there would give back the memory bug this pass
+                // exists to fix.
+                for argument in mutable_arguments(inst) {
+                    list_elems.remove(argument);
+                    if let Some(local) = local_of.get(argument).copied() {
+                        local_elems.remove(&local);
+                    }
+                    if let Some(name) = global_of.get(argument) {
+                        // `Top` rather than a removal. `LoadGlobal` falls back
+                        // to the *whole-program* element join when the flow view
+                        // has no entry, and that join is built from stores --
+                        // it cannot see a callee appending through a parameter,
+                        // which is exactly what happened here. Recording the
+                        // element type as unknown is what stops the fallback
+                        // reinstating the stale answer.
+                        global_elems_flow.insert(name.clone(), Tag::Top);
+                    }
                 }
             }
 

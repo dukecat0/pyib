@@ -1,6 +1,6 @@
 # Worklist
 
-Ten tasks, in dependency order, each standalone: assume the reader has no
+Eleven tasks, in dependency order, each standalone: assume the reader has no
 context beyond the repository. Supersedes the previous worklist, whose nine
 tasks all landed — the unguarded-check traps, `repr` escaping, object sweeping,
 two of the three collector roots, the widened interprocedural reclamation,
@@ -25,8 +25,19 @@ print(C(1) == C(1))         # CPython: True             pyib: False
 ```
 
 `0.0` is the value's raw payload — a list id, or an object id — reaching the
-printer with nothing that knows what to do with it. Nothing else here should
-start before those two.
+printer with nothing that knows what to do with it.
+
+**And read this second.** A list built by `.append()` — which is how almost
+every Python list is built — carries no element type, so indexing one yields
+`Top`, so the escape analysis cannot see the allocations made from it, so the
+region system never frees them. The same loop over a literal-built list peaks at
+**2.0 MB** and over an append-built one at **663 MB**. That is Task 11, it is a
+small change in `src/ir/tags.rs`, and it should go first.
+
+The two have the same shape, which is worth naming: the compiler is correct
+about what it can see, and nothing made it look. The missing bounds checks were
+invisible because every test that exercised one also used exceptions; the leak
+was invisible because every benchmark was too small for 663 MB to show.
 
 How to run things:
 
@@ -43,7 +54,136 @@ CRLF and WSL's git reports every line of every file as changed.
 
 ---
 
-## P0 — silent wrong answers
+## P0 — silent failures
+
+Task 11 is numbered last and belongs first. It was found after the rest, by
+writing a benchmark large enough to notice — which is the point of it.
+
+### Task 11: Give a list built by `.append()` an element type ✅ DONE
+
+**Outcome, and it differs from what this task predicted.** Three things were
+wrong in the spec below, all found by doing it:
+
+1. **`Inst::ListAppend` is not `xs.append(v)`.** It is the list-comprehension
+   opcode. An explicit `.append()` is a `CallMethod`, so the fix went there.
+2. **A monotonic `widen` was poisoning the result.** Even with the element type
+   propagating, a pass that ran before it settled widened the subscript to
+   `Top`, and `Top.join(Str)` is `Top` — permanently. The `Subscript` arm now
+   contributes nothing when the element type is unknown, letting a later pass
+   widen up from `Bottom`. `Bottom` and `Top` are the same answer to codegen
+   (`known_tag_of` maps both to `None`), so this costs nothing.
+3. **The soundness hole was worse than described.** Clearing the element type on
+   a call had to cover *globals* as well as locals, and had to record `Top`
+   rather than remove the entry — `LoadGlobal` falls back to the whole-program
+   element join, which is built from stores and cannot see a callee appending
+   through a parameter. Without that, module-level code kept the stale answer.
+
+**Results.** The pre-existing miscompile is fixed: `xs = ["a"]; mutate(xs);
+print(xs[1] + 1)` printed `a`, now prints `6`. The append-built loop went from
+**4 allocation sites and 665 MB to 7 sites and 180 MB** — landing exactly on the
+second leak's floor, as predicted.
+
+**`tests/benchmark_dataset.py` did not move**, and the reason is worth carrying
+forward: its list is a *parameter* (`parse_records(names, count)`), and element
+types do not cross a parameter boundary at all. That is the follow-up — the
+whole-program parameter fixpoint carries a tag per parameter but no element tag.
+Doing it needs the same care as point 3 above, because a parameter's element
+type is only as good as every caller's.
+
+`tests/list_element_types.py` is the regression test, with the miscompile and
+the shapes that must *not* keep an element type.
+
+---
+
+### The original specification
+
+**1. Target Module & Interfaces**
+- Target File / Path: `src/ir/tags.rs`
+- Signatures & Types Needed:
+```rust
+// tags.rs:720 -- the whole bug. `ListExtend` (tags.rs:715) propagates the
+// element type; `append` does nothing at all, so a list built the way almost
+// every Python list is built has no element type:
+Inst::ListAppend { .. } => {}
+
+// The mechanism already exists and already works. This is the map it fills:
+let mut list_elems: HashMap<ValueId, Tag> = HashMap::new();   // tags.rs:407
+```
+
+**2. Implementation Requirements**
+1. `ListAppend { list, value }` joins the appended value's tag into the list's
+   element type, the way `ListExtend` takes the source's. A list appended with a
+   `Str` is a list of `Str`; one appended with a `Str` on one path and an `Int`
+   on another widens to `Top`.
+2. It must be a **join, not a replace**. `ListExtend` replaces, which is
+   correct there because it takes an already-settled element type from another
+   sequence; a sequence of individual appends has to widen across all of them.
+3. The element type has to reach the local as well as the value, the way
+   `SetSubscript` (tags.rs:703) clears both. `local_of` maps a value to the
+   local holding it.
+4. `list_elems.clear()` at tags.rs:458 restarts the map each pass of the
+   fixpoint, so a join within a pass converges without extra machinery.
+
+**3. Constraints & Edge Cases**
+- **This is a memory bug, not a tag-precision nicety.** The chain: `append`
+  leaves the element type unknown → `xs[i]` is `Top` → a `+` or `.split()` on
+  it is `Top` → `escape::allocates()` recognises neither (it keys on the result
+  being a heap tag) → the region system never tracks them → they are never
+  freed. Measured on `tests/benchmark_dataset.py`, the *same loop* over a
+  literal-built list against an append-built one:
+
+  | list built by | element tag at `xs[i]` | allocation sites seen | peak RSS |
+  |---|---|---|---|
+  | `["a", "b", "c"]` | `Str` | 3 | **2.0 MB** |
+  | `.append()` in a loop | `Top` | 1 | **663 MB** |
+
+  Same work, same iteration count, 330x the memory.
+- Widening to `Top` must stay sound in the *other* direction: nothing may
+  conclude an element is a `Str` when a later append made it something else.
+  The join is what guarantees that; a replace would not.
+- Do not attempt to fix this by making `allocates()` treat `Top` as a heap tag.
+  That would track allocations that are not allocations, and hand the region
+  system ids that are numbers.
+- A dict has the same shape (`dict_elems` does not exist) and a `.append()` on a
+  list held in an attribute or a global is the same question one level out.
+  Neither is in scope here — do the direct case, measure, and propose the rest
+  separately if the numbers justify it.
+- **A second, independent leak sits behind this one.** With list indexing
+  removed entirely, the same loop still peaks at 180 MB rather than going flat:
+  `record.split(":")` builds a list *and two strings*, and releasing the list
+  frees its row and buffers but not its elements. That is the collector's job
+  and the collector only runs at module-body safepoints. Expect this task to
+  take the benchmark from 663 MB to roughly 180 MB, not to 2 MB, and say so in
+  the commit message rather than reporting a partial win as a whole one.
+
+**4. Verification**
+```bash
+cargo build --release && cargo test --release && python3.12 tests/run_compare.py
+```
+`tests/benchmark_dataset.py` exists for this. It is a 20M-record group-by sized
+so that Codon's ~17 ms startup floor is under 2% of the run — at 100 ms it was
+15%, with a run-to-run spread wider than any difference worth reporting.
+
+Before:
+
+| | time | peak RSS |
+|---|---|---|
+| CPython 3.12 | 2.77 s | 10.5 MB |
+| pyib | 1.19 s | **663.7 MB** |
+| Codon | 0.95 s | 13.1 MB |
+
+```bash
+./target/release/pyib tests/benchmark_dataset.py /tmp/ds && \
+  /usr/bin/time -f 'peak=%MKB' /tmp/ds
+PYIB_EMIT_IR=1 ./target/release/pyib tests/benchmark_dataset.py /tmp/ds >/dev/null
+grep 'parse_records allocates' /tmp/ds.ir    # 1 today; must rise
+```
+The allocation-site count is the direct signal and the one to quote — peak RSS
+is downstream of it and moves for other reasons too.
+
+---
+
+### The wrong-answer pair
 
 ### Task 1: Make the sequence-repetition guard fire ✅ DONE
 
@@ -665,6 +805,8 @@ each when its blocker lands.
 ## Sequencing
 
 ```
+Task 11                           (smallest, largest effect; do it first)
+
 Task 1 ──> Task 2                 (both are wrong answers; nothing else first)
 
 Task 3 ─┬─> Task 4 (sorted(key=)) (closures unblock callables and comprehensions)
@@ -677,10 +819,12 @@ Task 9                            (independent; finishes the collector)
 Task 10                           (performance; independent, and optional)
 ```
 
-- **Tasks 1 and 2 first.** They are the only items that produce wrong output
-  with no signal, and every other task's verification runs the suite they hide
-  in. Task 1 is small; Task 2 is not, but it is the one a user of classes hits
-  immediately.
+- **Task 11 first**, ahead of its own number. It is the smallest change here and
+  the largest measured effect — a 330x difference in peak memory on the shape
+  every list-building program has — and it needs nothing from anything else.
+- **Then Tasks 1 and 2.** They produce wrong output with no signal, and every
+  other task's verification runs the suite they hide in. Task 1 is small;
+  Task 2 is not, but it is the one a user of classes hits immediately.
 - Task 3 is the largest unlock and the most likely to need splitting — the
   no-capture half stands alone and is worth landing on its own.
 - Tasks 4–7 are independent of each other and of Task 3, except
