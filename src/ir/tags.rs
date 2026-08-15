@@ -681,6 +681,15 @@ pub fn infer_tags_full(
                             Some(Tag::Range) => changed |= widen(&mut values, *dst, Tag::Range),
                             Some(_) => changed |= widen(&mut values, *dst, Tag::Top),
                         }
+                        // The sequence's element type travels with the iterator,
+                        // so `ForIter` can tag the loop variable with it. Without
+                        // this the iterator widens to `Top` and every `for x in
+                        // xs` loses what the list was known to hold -- which is
+                        // how `str(point)` over a list of instances rendered the
+                        // object id as a number instead of calling `__str__`.
+                        if let Some(element) = list_elems.get(iterable).copied() {
+                            list_elems.insert(*dst, element);
+                        }
                     }
                     Inst::MakeRange { dst, .. } => changed |= widen(&mut values, *dst, Tag::Range),
                     Inst::BuildSeq { dst, tuple, items, .. } => {
@@ -891,6 +900,13 @@ pub fn infer_tags_full(
                                 if let Some(local) = local_of.get(obj).copied() {
                                     local_elems.insert(local, joined);
                                 }
+                                // And the global, because at module scope every
+                                // binding is one -- a list built by appending at
+                                // module level would otherwise lose its element
+                                // type at the next load.
+                                if let Some(name) = global_of.get(obj) {
+                                    global_elems_flow.insert(name.clone(), joined);
+                                }
                             }
                         }
                     }
@@ -1011,11 +1027,16 @@ pub fn infer_tags_full(
             // below. A range iterator yields the raw counter, which is an int;
             // nothing tracks what a container holds, so anything else is `Top`.
             if let Terminator::ForIter { iter, element, .. } = &block.term {
-                let tag = match values.get(iter).copied() {
-                    Some(Tag::Range) => Tag::Int,
-                    _ => Tag::Top,
-                };
-                changed |= widen(&mut values, *element, tag);
+                // A range yields the raw counter; a sequence yields whatever it
+                // was proved to hold. Anything else is left alone rather than
+                // widened to `Top`, for the reason the `Subscript` arm records:
+                // `widen` joins, so a pass that ran before the element type
+                // settled would pin the loop variable at `Top` permanently.
+                match (values.get(iter).copied(), list_elems.get(iter).copied()) {
+                    (Some(Tag::Range), _) => changed |= widen(&mut values, *element, Tag::Int),
+                    (_, Some(known)) => changed |= widen(&mut values, *element, known),
+                    _ => {}
+                }
             }
 
             // Hand the block's locals and its edge arguments to each successor,

@@ -466,6 +466,15 @@ extern int32_t pyib_gc_disabled;
  * the compiler proved kills the slot's previous occupant. See regions.c. */
 void pyib_release_value(double id, int32_t tag);
 
+/* How an instance renders. The generated module registers a function that
+ * dispatches on the object's class id and calls `__str__` or `__repr__`; this
+ * file cannot, because which class implements which is a compile-time fact.
+ * Registered before any module body runs. See print.c. */
+void pyib_register_object_text(double (*fn)(double, int32_t));
+/* The rendered text of an instance, as a string id. Shared by the printer and
+ * by , so both render an instance the same way. */
+double pyib_object_text_of(double object, int32_t repr);
+
 int32_t pyib_region_tracked_count(void);
 void pyib_region_tracked_at(int32_t index, double *out_id, int32_t *out_kind);
 

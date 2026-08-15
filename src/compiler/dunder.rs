@@ -1,0 +1,372 @@
+use super::*;
+
+// Dispatching the dunder methods a class defines.
+//
+// `Tag::Object` deliberately does not record *which* class an instance is --
+// the attribute slot table is indexed by class id at run time, so codegen only
+// ever needs to know it is an instance. That makes every dunder a runtime
+// dispatch on the class id, the same switch `emit_method_call` builds for an
+// ordinary method call.
+//
+// The part that is not obvious is *where* the dispatch has to live. `print(a)`
+// could be decided at the call site, but `print([a, b])` renders its elements
+// inside `runtime/print.c`, walking the list columns with the emitter long
+// gone. So the module emits one function that takes an object and a repr flag
+// and returns the id of the rendered string, registers it with the runtime
+// before any module body runs, and the printer calls back into it. Both the
+// direct and the nested case then go through the same code, which is the only
+// way they cannot disagree.
+//
+// CPython's fallback order is reproduced exactly, because it is observable:
+//
+//   * `str(x)` uses `__str__`, falling back to `__repr__`, then to the default;
+//   * `repr(x)` uses `__repr__`, then the default.
+//
+// The default is `<ClassName object>`. CPython writes
+// `<__main__.C object at 0x7f...>`, which carries an address no compiled binary
+// can reproduce, so a program printing an instance of a class with neither
+// method cannot match CPython and is not meant to -- see `tests/dunder.py`,
+// which only covers classes that define one.
+
+/// Emit the function `runtime/print.c` calls to render an instance.
+///
+/// `double (*)(double object, int32_t repr) -> double string_id`.
+pub(crate) fn emit_object_text_function<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<Option<FunctionValue<'ctx>>, String> {
+    if state.classes.is_empty() {
+        return Ok(None);
+    }
+    // Nothing to dispatch to and nothing to fall back from: every instance
+    // would render as the default, which the runtime already does on its own
+    // when no function is registered.
+    if state.member_implementations("__str__", false).is_empty()
+        && state.member_implementations("__repr__", false).is_empty()
+    {
+        return Ok(None);
+    }
+
+    let function = state.module.add_function(
+        "pyib_object_text_dispatch",
+        state
+            .f64_type
+            .fn_type(&[state.f64_type.into(), state.i32_type.into()], false),
+        None,
+    );
+    function.set_linkage(Linkage::Internal);
+    let entry_bb = state.context.append_basic_block(function, "entry");
+    state.builder.position_at_end(entry_bb);
+
+    let object = function
+        .get_nth_param(0)
+        .ok_or("object text dispatch is missing its object")?
+        .into_float_value();
+    let repr = function
+        .get_nth_param(1)
+        .ok_or("object text dispatch is missing its repr flag")?
+        .into_int_value();
+    let receiver = RuntimeValue::new(object, tag_const(state, TAG_OBJECT));
+
+    // A scratch unit, because the method call machinery works through the
+    // operand stack. Nothing on it survives this function.
+    let mut unit = helper_unit_state(state)?;
+    let instruction = placeholder_instruction("CALL", 0);
+    let class_id = emit_object_class(state, &unit, receiver)?;
+
+    // Every class that defines either method, in class-id order so the emitted
+    // chain is deterministic.
+    let mut classes: Vec<(u64, Option<String>, Option<String>)> = Vec::new();
+    for (index, name) in state.classes.iter().map(|(name, info)| (info.index, name.clone())) {
+        let str_impl = state.resolve_member(&name, "__str__", false);
+        let repr_impl = state.resolve_member(&name, "__repr__", false);
+        if str_impl.is_some() || repr_impl.is_some() {
+            classes.push((index, str_impl, repr_impl));
+        }
+    }
+    classes.sort_by_key(|(index, _, _)| *index);
+
+    let default_bb = state.context.append_basic_block(function, "text_default");
+    for (index, str_impl, repr_impl) in &classes {
+        let hit_bb = state.context.append_basic_block(function, "text_hit");
+        let next_bb = state.context.append_basic_block(function, "text_next");
+        let matches = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                class_id,
+                state.i32_type.const_int(*index, false),
+                "text_class_eq",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_conditional_branch(matches, hit_bb, next_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(hit_bb);
+        // `repr` picks `__repr__` when the class has one; `str` prefers
+        // `__str__` and falls back to `__repr__`, which is CPython's rule and
+        // the reason a class defining only `__repr__` prints through it.
+        let rendered = match (str_impl, repr_impl) {
+            (Some(as_str), None) => emit_dunder_result(state, &mut unit, &instruction, as_str, receiver)?,
+            (None, Some(as_repr)) => {
+                emit_dunder_result(state, &mut unit, &instruction, as_repr, receiver)?
+            }
+            (Some(as_str), Some(as_repr)) => {
+                let repr_bb = state.context.append_basic_block(function, "text_repr");
+                let str_bb = state.context.append_basic_block(function, "text_str");
+                let join_bb = state.context.append_basic_block(function, "text_join");
+                let want_repr = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::NE,
+                        repr,
+                        state.i32_type.const_zero(),
+                        "want_repr",
+                    )
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_conditional_branch(want_repr, repr_bb, str_bb)
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(repr_bb);
+                let from_repr = emit_dunder_result(state, &mut unit, &instruction, as_repr, receiver)?;
+                let repr_from = state.builder.get_insert_block().unwrap();
+                state
+                    .builder
+                    .build_unconditional_branch(join_bb)
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(str_bb);
+                let from_str = emit_dunder_result(state, &mut unit, &instruction, as_str, receiver)?;
+                let str_from = state.builder.get_insert_block().unwrap();
+                state
+                    .builder
+                    .build_unconditional_branch(join_bb)
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(join_bb);
+                let phi = state
+                    .builder
+                    .build_phi(state.f64_type, "text_choice")
+                    .map_err(builder_error)?;
+                phi.add_incoming(&[(&from_repr, repr_from), (&from_str, str_from)]);
+                phi.as_basic_value().into_float_value()
+            }
+            (None, None) => unreachable!("only classes defining one are in the list"),
+        };
+        state
+            .builder
+            .build_return(Some(&rendered))
+            .map_err(builder_error)?;
+        state.builder.position_at_end(next_bb);
+    }
+    state
+        .builder
+        .build_unconditional_branch(default_bb)
+        .map_err(builder_error)?;
+
+    // A class with neither method. `<object>` rather than CPython's
+    // `<__main__.C object at 0x...>`, whose address nothing here can produce.
+    state.builder.position_at_end(default_bb);
+    let fallback = string_id(state, "<object>")?;
+    let value = runtime_string_value(state, fallback)?;
+    state
+        .builder
+        .build_return(Some(&value.payload()))
+        .map_err(builder_error)?;
+    Ok(Some(function))
+}
+
+/// Emit the function `runtime/equal.c` calls to compare two instances.
+///
+/// `bool (*)(double lhs, double rhs)`. Dispatches on the *left* operand's
+/// class, which is what Python does before considering the reflected operation.
+pub(crate) fn emit_object_eq_function<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<Option<FunctionValue<'ctx>>, String> {
+    let candidates = state.member_implementations("__eq__", false);
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+
+    let function = state.module.add_function(
+        "pyib_object_eq_dispatch",
+        state
+            .context
+            .bool_type()
+            .fn_type(&[state.f64_type.into(), state.f64_type.into()], false),
+        None,
+    );
+    function.set_linkage(Linkage::Internal);
+    let entry_bb = state.context.append_basic_block(function, "entry");
+    state.builder.position_at_end(entry_bb);
+
+    let lhs = function
+        .get_nth_param(0)
+        .ok_or("object eq dispatch is missing its left operand")?
+        .into_float_value();
+    let rhs = function
+        .get_nth_param(1)
+        .ok_or("object eq dispatch is missing its right operand")?
+        .into_float_value();
+    let object_tag = tag_const(state, TAG_OBJECT);
+    let receiver = RuntimeValue::new(lhs, object_tag);
+
+    let mut unit = helper_unit_state(state)?;
+    let instruction = placeholder_instruction("COMPARE_OP", 0);
+    let class_id = emit_object_class(state, &unit, receiver)?;
+    let default_bb = state.context.append_basic_block(function, "eq_default");
+
+    for (index, qualname) in &candidates {
+        let hit_bb = state.context.append_basic_block(function, "eq_hit");
+        let next_bb = state.context.append_basic_block(function, "eq_next");
+        let matches = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                class_id,
+                state.i32_type.const_int(*index, false),
+                "eq_class_eq",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_conditional_branch(matches, hit_bb, next_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(hit_bb);
+        let args = [
+            StackValueInfo {
+                runtime: receiver,
+                known_string_id: None,
+                known_tag: Some(TAG_OBJECT),
+                known_argparser_id: None,
+            },
+            StackValueInfo {
+                runtime: RuntimeValue::new(rhs, object_tag),
+                known_string_id: None,
+                known_tag: Some(TAG_OBJECT),
+                known_argparser_id: None,
+            },
+        ];
+        let result = emit_direct_call(state, &mut unit, &instruction, qualname, &args, None)?;
+        // `__eq__` may return anything, and its *truthiness* is the answer --
+        // returning a non-bool is legal Python, so this must not assume one.
+        let truth = emit_truthy(
+            state,
+            &unit,
+            StackValueInfo {
+                runtime: result,
+                known_string_id: None,
+                known_tag: None,
+                known_argparser_id: None,
+            },
+        )?;
+        state
+            .builder
+            .build_return(Some(&truth))
+            .map_err(builder_error)?;
+        state.builder.position_at_end(next_bb);
+    }
+    state
+        .builder
+        .build_unconditional_branch(default_bb)
+        .map_err(builder_error)?;
+
+    // A class with no `__eq__` compares by identity, which is CPython's
+    // default. The payloads are object ids, so equal payloads is the same
+    // instance -- and `pyib_deep_equal` already returned true for that before
+    // reaching here, so this arm is only ever the *unequal* case.
+    state.builder.position_at_end(default_bb);
+    let identical = state
+        .builder
+        .build_float_compare(inkwell::FloatPredicate::OEQ, lhs, rhs, "eq_identity")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_return(Some(&identical))
+        .map_err(builder_error)?;
+    Ok(Some(function))
+}
+
+/// `str(x)` where `x` is an instance.
+///
+/// Reaches the *same* dispatch function the printer was handed, looked up on
+/// the module rather than rebuilt, so `str(a)` and `print(a)` cannot render an
+/// instance differently. `None` when the program defines neither method, in
+/// which case the caller keeps whatever it did before.
+pub(crate) fn emit_dunder_str<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    receiver: RuntimeValue<'ctx>,
+) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    let Some(dispatch) = state.module.get_function("pyib_object_text_dispatch") else {
+        return Ok(None);
+    };
+    let text = state
+        .builder
+        .build_call(
+            dispatch,
+            &[receiver.payload().into(), state.i32_type.const_zero().into()],
+            "object_str",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "object text dispatch returned void".to_owned())?
+        .into_float_value();
+    Ok(Some(RuntimeValue::new(text, tag_const(state, TAG_STRING))))
+}
+
+/// `len(x)` where `x` is an instance: dispatch to `__len__`.
+///
+/// Emitted at the call site rather than registered with the runtime, because
+/// nothing recurses into it — the printer walks a container's elements and the
+/// comparer walks two, but neither ever needs an element's *length*.
+pub(crate) fn emit_dunder_len<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    push_value(state, unit, receiver)?;
+    emit_method_call(state, unit, instruction, "__len__", &[], None)?;
+    let result = pop_value(state, unit)?;
+    // CPython requires `__len__` to return an int and raises otherwise; pyib has
+    // no exception to raise, so the payload is taken as the length and retagged.
+    Ok(RuntimeValue::new(result.payload(), tag_const(state, TAG_INT)))
+}
+
+/// Call one dunder and take its result as a string id.
+///
+/// Coerced through `pyib_str_of` rather than trusted: `__str__` returning a
+/// non-string is a TypeError in CPython, and pyib has no exception to raise, so
+/// rendering whatever came back beats reading a number as a string id.
+fn emit_dunder_result<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    qualname: &str,
+    receiver: RuntimeValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    let args = [StackValueInfo {
+        runtime: receiver,
+        known_string_id: None,
+        known_tag: Some(TAG_OBJECT),
+        known_argparser_id: None,
+    }];
+    let result = emit_direct_call(state, unit, instruction, qualname, &args, None)?;
+    Ok(state
+        .builder
+        .build_call(
+            state.rt.get("pyib_str_of"),
+            &[result.payload().into(), result.tag().into()],
+            "dunder_text",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_of returned void".to_owned())?
+        .into_float_value())
+}

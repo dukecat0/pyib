@@ -1168,6 +1168,14 @@ double pyib_str_of(double value, int32_t tag) {
     case PYIB_TAG_NONE:
         return (double)wellknown_none_id;
 
+    /* An instance, through the dispatch function the module registered. This
+     * arm is what makes `str(x)` right when the *lattice* could not prove `x`
+     * was an instance -- a loop variable over a list, say. The emitter
+     * dispatches directly when it knows the tag; this catches the rest, so the
+     * two together cover every path rather than only the provable ones. */
+    case PYIB_TAG_OBJECT:
+        return pyib_object_text_of(value, 0);
+
     case PYIB_TAG_EXCEPTION:
         /* Already a packed string id, so it travels whole -- casting it through
          * `uint32_t` would drop the generation the string table checks. */

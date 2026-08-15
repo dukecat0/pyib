@@ -1,6 +1,6 @@
 # Worklist
 
-Eleven tasks, in dependency order, each standalone: assume the reader has no
+Thirteen tasks, in dependency order, each standalone: assume the reader has no
 context beyond the repository. Supersedes the previous worklist, whose nine
 tasks all landed — the unguarded-check traps, `repr` escaping, object sweeping,
 two of the three collector roots, the widened interprocedural reclamation,
@@ -278,7 +278,51 @@ and a loop-built list) so the refusal's neighbours stay tested.
 
 ---
 
-### Task 2: Dispatch `__str__`, `__repr__`, `__eq__` and `__len__`
+### Task 2: Dispatch `__str__`, `__repr__`, `__eq__` and `__len__` ✅ DONE
+
+**Outcome.** All four land, in `src/compiler/dunder.rs`, and the shape is worth
+recording because the spec below only half-anticipated it.
+
+Two of the four **cannot be decided at the call site**. `print([a, b])` renders
+its elements inside `runtime/print.c` and `[a] == [b]` recurses into
+`pyib_deep_equal`, both with the emitter long gone. So the module emits two
+dispatch functions — one returning an instance's rendered text, one comparing
+two instances — and registers them with the runtime before any module body runs,
+the way the exception tables already were. `__len__` needs none of that: nothing
+ever asks for the length of an element it is walking, so it dispatches at the
+call site.
+
+Three things the spec missed, each found by a failing test:
+
+1. **`str(x)` and f-strings needed it too**, not just `print`. Both route
+   through `emit_to_string`, which refused `TAG_OBJECT` outright — so the fix
+   belongs there, reaching the *same* dispatch function the printer holds, or
+   `str(a)` and `print(a)` could disagree.
+2. **`can_stringify` had to learn about instances**, or the refusal fired in
+   `can_emit` before emission was reached.
+3. **The lattice cannot always prove it.** A loop variable over a list of
+   instances arrives as `Bottom`, because element types do not cross a *block
+   parameter* — `list_elems` is not propagated along edges. Rather than chase
+   that, `pyib_str_of` gained a `TAG_OBJECT` arm calling the same dispatcher, so
+   the runtime covers what the lattice cannot prove. Both paths reach one
+   function, which is what stops them drifting.
+
+**Not done, deliberately**, exactly as the spec said to leave it: the arithmetic
+dunders (`__add__`, `__lt__`, …). Same mechanism, much larger surface, and worth
+proposing on its own now that the dispatch machinery exists.
+
+**Residual precision gap worth its own task:** element types do not survive a
+block parameter, so `for x in xs` loses what `xs` was known to hold. The runtime
+fallback makes that correct but not *fast* — every such `str(x)` is a call
+rather than a direct dispatch. Propagating `list_elems` across edges in
+`src/ir/tags.rs` is the fix.
+
+`tests/dunder_methods.py` covers all four directly, inside lists, tuples, dicts,
+nested containers, through a function parameter, and over a loop variable.
+
+---
+
+### The original specification
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/compiler/printing.rs`, `src/compiler/ops.rs`, `src/compiler/objects.rs`
@@ -413,6 +457,151 @@ cells land — a counter closing over a local, and `nonlocal` writing through on
 
 These four are where a contributor gets fast wins. Each is mostly registry rows
 and emitters against machinery that already exists; none needs a design.
+
+### Task 12: A range bound to a variable, and a shadowed builtin
+
+**1. Target Module & Interfaces**
+- Target File / Path: `src/compiler/ir_codegen.rs`, `src/compiler/types.rs`, `src/ir/lower.rs`
+- Signatures & Types Needed:
+```rust
+// ir_codegen.rs:559 -- the refusal. A range is only iterable in the block that
+// built it, because a range value that crosses an edge carries only its stop:
+ir::Inst::GetIter { iterable, .. } => {
+    if tags.tag(*iterable) == ir::tags::Tag::Range
+        && !block.insts.iter().any(|earlier| {
+            matches!(earlier, ir::Inst::MakeRange { dst, .. } if dst == iterable)
+        })
+    {
+        return Err("a range whose bounds were built elsewhere".to_owned());
+    }
+}
+```
+
+**2. Implementation Requirements**
+1. **The range.** `TAG_RANGE`'s payload does not carry start and step, so a
+   range that crossed a block boundary would silently iterate from 0 by 1 —
+   which is why the refusal exists and why it must not simply be deleted. Give a
+   range a payload that carries all three, the way every other non-immediate
+   value indexes a table, and then let `GetIter` read them wherever the value
+   arrived from. The comment above the refusal spells out the failure it is
+   guarding against; keep that reasoning in whatever replaces it.
+2. **The shadowed builtin.** A local or global named after a builtin makes the
+   lowerer produce a malformed block. Both repros are five lines:
+   ```python
+   nums = range(10)          # "a range whose bounds were built elsewhere"
+   total = 0
+   for k in nums:
+       total = total + k
+   print(total)
+   ```
+   ```python
+   sum = 0                   # "bb1 is entered with 1 value(s) on one path and 0 on another"
+   for k in range(10):
+       sum = sum + k
+   print(sum)
+   ```
+   The second is a lowerer bug, not a missing feature — `DESIGN.md`'s refusal
+   table already calls that message "shaped like a lowerer bug". Find where the
+   name resolves as a call target on one path and as a binding on the other.
+3. Land them separately. They are unrelated; they share this task only because
+   the same five-line program hits both.
+
+**3. Constraints & Edge Cases**
+- `xs = range(n)` then `for k in xs` is ordinary Python, not a corner. It is why
+  two of Codon's thirteen benchmarks refuse (`sum`, `spectral_norm`) and it is
+  the single most common shape this compiler turns away.
+- Shadowing a builtin (`sum`, `list`, `id`, `max`) is common in scripts and
+  legal Python. `scan_list_dict_usage` also reads those names to decide whether
+  a program needs the list tables, so check that a shadowed `sum` does not
+  additionally turn on machinery the program never uses.
+- Do not widen the `GetIter` refusal's *reach* while fixing it. It exists
+  because iterating a half-represented range is a wrong answer, and a wrong
+  answer is worse than the refusal.
+
+**4. Verification**
+```bash
+cargo build --release && cargo test --release && python3.12 tests/run_compare.py
+```
+Both repros must run and match CPython. Add `tests/range_binding.py` covering a
+range bound to a local, to a global, passed to a function, and one with an
+explicit start and step (`range(2, 10, 3)`) bound before use — that last is the
+case the refusal was protecting, so it is the one that proves the fix.
+
+---
+
+### Task 13: Run Codon's benchmark suite
+
+**1. Target Module & Interfaces**
+- Target File / Path: `src/compiler/stdlib.rs`, `src/compiler/ops.rs`,
+  `src/compiler/string_methods.rs`, `src/ir/builtins.rs`
+- Signatures & Types Needed: none new — this is a campaign against an external
+  corpus, not a single change. Its value is the countable target.
+
+**2. Implementation Requirements**
+
+Codon ships thirteen benchmarks at `bench/codon/` in its repository. Measured
+against the current compiler, **one of them runs**: `primes`. Unmodified,
+*none* of them compiles — every one dies on its first line, `import time` (11 of
+13) or `import random` (2 of 13), because they self-time.
+
+The blockers, each verified by compiling the benchmark:
+
+| benchmark | blocker |
+|---|---|
+| `primes` | — runs, matches CPython |
+| `binary_trees`, `mandelbrot` | `**` |
+| `sum`, `spectral_norm` | a range bound to a variable — **Task 12** |
+| `fannkuch` | two-argument `max(a, b)` |
+| `word_count` | `str.split()` with no separator (split on whitespace) |
+| `float` | `list * int` |
+| `chaos`, `go` | `random` |
+| `taq` | `statistics` |
+| `nbody` | a default argument whose value is a module global |
+| `set_partition` | a generator taking keyword arguments |
+
+plus `time.time()` for 11 of them and `sys.argv` for 5.
+
+1. Do the shallow ones, in this order: `time.time()` and `sys.argv` (registry
+   rows, and they unblock every benchmark's harness), then `**`, two-argument
+   `max`, whitespace `str.split()`, and list repetition.
+2. `list * int` is currently a deliberate *refusal* (Task 1). Implementing
+   repetition replaces that refusal — the guard's own message tells the user to
+   build the sequence with a loop, which is the thing to stop saying. Do not
+   remove the guard for tuples in the same change unless tuple repetition is
+   implemented too.
+3. Keep the adapted benchmarks out of `tests/`. They are a coverage probe, not a
+   differential corpus: several are slow, and their outputs are floats whose
+   digits pyib and CPython need not agree on. A script under `tests/` that
+   fetches, adapts and reports is the right shape if this is to be repeatable.
+
+**3. Constraints & Edge Cases**
+- **The target is 8 of 13**, not 13. The remaining five need real work: `random`
+  and `statistics` are modules, `nbody` needs defaults evaluated from globals
+  *and* nested tuple unpacking in a `for` target, and `set_partition` needs
+  generators with keyword arguments. Say which of the eight actually landed
+  rather than reporting the campaign as done.
+- Compiling is not running. Two of the three that compile today
+  (`binary_trees`, `spectral_norm`) stub their hot function and exit(1) when it
+  is called — a deferred refusal looks like success until the program runs.
+  Count only benchmarks that **run and produce CPython's answer**.
+- This corpus is harsher than `tests/`, and deliberately so: it was written for
+  a compiler with a full type system and stdlib, by someone with no interest in
+  pyib's subset. That is what makes it worth measuring against.
+- `**` on integers has to keep the 2^53 trap that every other integer operation
+  has, and `2 ** 0.5` is a float. Do not implement it as repeated multiplication.
+
+**4. Verification**
+```bash
+mkdir -p /tmp/cb && cd /tmp/cb
+for f in binary_trees chaos fannkuch float go mandelbrot nbody primes \
+         set_partition spectral_norm sum taq word_count; do
+  curl -sS -o $f.py https://raw.githubusercontent.com/exaloop/codon/develop/bench/codon/$f.py
+done
+```
+Adapt away `time` and `sys.argv`, then for each: compile, run, and diff against
+CPython. Report the count of benchmarks that *run and match*, which is 1 today.
+
+---
 
 ### Task 4: The missing builtins
 
@@ -812,6 +1001,8 @@ Task 1 ──> Task 2                 (both are wrong answers; nothing else firs
 Task 3 ─┬─> Task 4 (sorted(key=)) (closures unblock callables and comprehensions)
         └─> P5's dict comprehensions
 
+Task 12 ──> Task 13               (12 unblocks 2 of the 13 benchmarks)
+
 Task 4, 5, 6, 7                   (independent of each other; fast wins)
 
 Task 8                            (a whole type; take it alone)
@@ -827,6 +1018,13 @@ Task 10                           (performance; independent, and optional)
   Task 2 is not, but it is the one a user of classes hits immediately.
 - Task 3 is the largest unlock and the most likely to need splitting — the
   no-capture half stands alone and is worth landing on its own.
+- **Task 12 before Task 13**, and probably before Tasks 4–7: `xs = range(n)`
+  then `for k in xs` is the most common shape this compiler refuses, and it is
+  two of the thirteen benchmarks on its own.
+- **Task 13 is a campaign, not a change.** Its worth is the countable target —
+  1 of 13 running today, 8 reachable — and it is the only task here measured
+  against a corpus nobody wrote for pyib. Treat the count as the deliverable and
+  the individual features as the means.
 - Tasks 4–7 are independent of each other and of Task 3, except
   `sorted(xs, key=f)`, which wants a callable. Any of them is a good first task
   for someone new to the compiler: each is a registry row and an emitter against

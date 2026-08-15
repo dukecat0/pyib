@@ -77,6 +77,15 @@ static bool dict_equal(double lhs, double rhs) {
     return true;
 }
 
+/* How two instances compare, when the program defines `__eq__`. See the
+ * `PYIB_TAG_OBJECT` arm below, and `pyib_register_object_text` in print.c for
+ * the same arrangement on the printing side. */
+static bool (*pyib_object_eq)(double, double) = NULL;
+
+void pyib_register_object_eq(bool (*fn)(double, double)) {
+    pyib_object_eq = fn;
+}
+
 bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
     if (is_numeric_tag(lhs_tag) && is_numeric_tag(rhs_tag)) {
         return lhs == rhs;
@@ -98,6 +107,19 @@ bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
     /* Both tags are equal from here, so testing one is enough. A Path compares
      * by text like a string; its payload is a string id. */
     switch (lhs_tag) {
+    /* An instance, when the program defines `__eq__` for its class. Registered
+     * by the generated module for the same reason the printer's renderer is:
+     * which class implements it is a compile-time fact, and `[a] == [b]`
+     * recurses to here with the emitter long gone.
+     *
+     * Unregistered, the identity test above is the answer -- which is CPython's
+     * default `__eq__`, so falling through costs nothing. */
+    case PYIB_TAG_OBJECT:
+        if (pyib_object_eq != NULL) {
+            return pyib_object_eq(lhs, rhs);
+        }
+        return false;
+
     case PYIB_TAG_STRING:
     case PYIB_TAG_PATH:
         return pyib_string_eq(lhs, rhs);

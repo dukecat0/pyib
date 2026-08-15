@@ -179,8 +179,51 @@ static void print_exception(double id_value, int32_t repr) {
     print_string_id(message, 0);
 }
 
+/* How an instance renders, when the program defines `__str__` or `__repr__`.
+ *
+ * A callback rather than something this file can work out, because the answer
+ * is *generated code*: which method a class implements is a compile-time fact,
+ * and calling one means dispatching on the object's class id through a switch
+ * only the emitter can build. The module registers one function here before any
+ * module body runs, exactly as it registers the exception tables.
+ *
+ * It has to be a callback rather than a compile-time decision at each `print`
+ * for one reason: `print([a, b])` renders its elements *here*, walking the list
+ * columns, and the emitter is nowhere in sight by then. Routing both the direct
+ * and the nested case through this keeps them from disagreeing.
+ */
+static double (*pyib_object_text)(double, int32_t) = NULL;
+
+void pyib_register_object_text(double (*fn)(double, int32_t)) {
+    pyib_object_text = fn;
+}
+
+/* The rendered text of an instance, as a string id.
+ *
+ * Shared with `pyib_str_of` in strings.c, so `str(x)` and `print(x)` render an
+ * instance the same way even when they reach it by different routes -- the
+ * emitter dispatches directly where it knows the tag, and both of these catch
+ * the paths where it does not. */
+double pyib_object_text_of(double object, int32_t repr) {
+    if (pyib_object_text != NULL) {
+        return pyib_object_text(object, repr);
+    }
+    return pyib_str_new("<object>", 8);
+}
+
 void pyib_print_value(double value, int32_t tag, int32_t repr) {
     switch (tag) {
+    /* An instance. The callback returns the id of an already-rendered string --
+     * `__str__` produced the text, so it is printed as-is rather than quoted
+     * the way a string *value* would be inside a container. */
+    case PYIB_TAG_OBJECT:
+        if (pyib_object_text != NULL) {
+            print_string_id(pyib_object_text(value, repr), 0);
+        } else {
+            print_text("<object>");
+        }
+        return;
+
     case PYIB_TAG_INT: {
         char buffer[PYIB_NUMBER_BUFFER];
         pyib_format_int(buffer, value);

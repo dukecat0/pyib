@@ -478,6 +478,14 @@ pub(crate) fn emit_to_string<'ctx>(
             let message = emit_exc_value_field(state, state.exc_messages_ptr, id, "str_exc_message")?;
             Ok(RuntimeValue::new(message, tag_const(state, TAG_STRING)))
         }
+        // An instance renders through `__str__`, falling back to `__repr__`,
+        // which is the same dispatch function the printer holds -- so `str(a)`,
+        // `f"{a}"` and `print(a)` cannot disagree. A program whose classes
+        // define neither has no dispatch function and keeps the refusal.
+        Some(TAG_OBJECT) => match emit_dunder_str(state, value.runtime)? {
+            Some(text) => Ok(text),
+            None => Err("str() of an instance whose class defines no __str__".to_owned()),
+        },
         Some(other) => Err(format!(
             "str() of a value with tag {other} is not supported"
         )),

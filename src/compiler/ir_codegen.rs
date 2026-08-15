@@ -91,7 +91,7 @@ fn keywords(kwnames: &[String]) -> Option<&[String]> {
 
 /// A synthetic instruction for the emitter helpers that take one only to build
 /// an error message. Nothing reads its operands.
-fn placeholder_instruction(name: &str, offset: usize) -> PyInstruction {
+pub(crate) fn placeholder_instruction(name: &str, offset: usize) -> PyInstruction {
     PyInstruction {
         opname: name.to_owned(),
         arg: None,
@@ -321,8 +321,14 @@ fn import_source(state: &CompilerState<'_>, unit_name: &str, module: &str, offse
 /// Its known-tag arms, read the other way round. `None` from `known_tag_of` is a
 /// tag it does not carry, which routes to the runtime dispatch -- and that
 /// handles every tag, so it is safe rather than merely unproven.
-fn can_stringify(tag: ir::tags::Tag) -> bool {
+fn can_stringify(state: &CompilerState<'_>, tag: ir::tags::Tag) -> bool {
     match known_tag_of(tag) {
+        // An instance stringifies when some class defines `__str__` or
+        // `__repr__`; the dispatch function is emitted only then.
+        Some(TAG_OBJECT) => {
+            !state.member_implementations("__str__", false).is_empty()
+                || !state.member_implementations("__repr__", false).is_empty()
+        }
         Some(TAG_STRING) | Some(TAG_PATH) | Some(TAG_BOOL) | Some(TAG_FLOAT) | Some(TAG_INT)
         | Some(TAG_NONE) | Some(TAG_EXCEPTION) => true,
         Some(_) => false,
@@ -818,13 +824,13 @@ fn can_emit(
                 // caught here or it becomes a hard compile error where the
                 // emitter would have fallen back to a stub.
                 ir::Inst::FormatValue { val, .. } => {
-                    if !can_stringify(tags.tag(*val)) {
+                    if !can_stringify(state, tags.tag(*val)) {
                         return Err(format!("str() of a {:?}", tags.tag(*val)));
                     }
                 }
                 ir::Inst::BuildString { parts, .. } => {
                     for part in parts {
-                        if !can_stringify(tags.tag(*part)) {
+                        if !can_stringify(state, tags.tag(*part)) {
                             return Err(format!("an f-string part inferred as {:?}", tags.tag(*part)));
                         }
                     }
@@ -859,7 +865,7 @@ fn can_emit(
                     }
                     // `str(xs)` refuses a container for the same reason the
                     // f-string arms above do.
-                    if matches!(builtin, ir::Builtin::Str) && !can_stringify(tags.tag(args[0])) {
+                    if matches!(builtin, ir::Builtin::Str) && !can_stringify(state, tags.tag(args[0])) {
                         return Err(format!("str() of a {:?}", tags.tag(args[0])));
                     }
                     // A generator can only be driven by a `for` loop, so the
@@ -2606,9 +2612,13 @@ fn emit_inst<'ctx>(
             values.insert(*dst, generator);
         }
         ir::Inst::CallBuiltin { dst, builtin, args } => {
+            // Tagged, like the method and stdlib arms: `len(x)` has to tell an
+            // instance from a sequence, because an instance means `__len__`.
             let bound: Vec<StackValueInfo<'ctx>> = args
                 .iter()
-                .map(|arg| lookup(values, *arg, &func.name).map(tagged))
+                .map(|arg| {
+                    lookup(values, *arg, &func.name).map(|value| tagged_by(value, tags, *arg))
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             // Each of these reaches the same helper the emitter's `CallTarget`
             // arm does, so the two paths cannot disagree about a corner. Arity
@@ -2619,9 +2629,29 @@ fn emit_inst<'ctx>(
                     // `print` evaluates to None.
                     none_value(state)
                 }
+                // `len(x)` on an instance is `x.__len__()`. Decided here rather
+                // than through a registered callback the way `__str__` and
+                // `__eq__` are, because nothing recurses into it: the runtime
+                // never has to take the length of an element it is walking.
+                ir::Builtin::Len
+                    if bound[0].known_tag == Some(TAG_OBJECT)
+                        && !state.member_implementations("__len__", false).is_empty() =>
+                {
+                    let instruction = placeholder_instruction("CALL", 0);
+                    emit_dunder_len(state, scratch, &instruction, bound[0].runtime)?
+                }
                 ir::Builtin::Len => {
                     let len = emit_len_value(state, scratch, bound[0])?;
                     RuntimeValue::new(len, tag_const(state, TAG_INT))
+                }
+                // `str(x)` on an instance is `x.__str__()`, through the same
+                // dispatch function the printer holds -- so `str(a)` and
+                // `print(a)` cannot disagree about how an instance renders.
+                ir::Builtin::Str if bound[0].known_tag == Some(TAG_OBJECT) => {
+                    match emit_dunder_str(state, bound[0].runtime)? {
+                        Some(text) => text,
+                        None => emit_to_string(state, bound[0])?,
+                    }
                 }
                 ir::Builtin::Str => emit_to_string(state, bound[0])?,
                 ir::Builtin::Sum => emit_list_sum(state, scratch, bound[0].runtime)?,

@@ -224,6 +224,12 @@ runtime_api! {
     // now, so `collect.c` reads it directly. `root_push` spills a loop header's
     // live values immediately before `safepoint` decides whether to collect,
     // and only a module body's loop gets one -- see collect.c for why.
+    // How an instance renders. The module registers a dispatch function here
+    // because which class implements `__str__` is a compile-time fact, and
+    // `print([a, b])` renders its elements inside the runtime.
+    fn pyib_register_object_text(dispatch: Ptr) -> Void;
+    fn pyib_register_object_eq(dispatch: Ptr) -> Void;
+
     fn pyib_gc_init(global_values: Ptr, global_tags: Ptr, count: I32) -> Void;
     fn pyib_gc_register_exceptions(
         messages: Ptr,

@@ -549,6 +549,12 @@ fn compile_units_inner(
     // The empty string is seeded either way: it is the message an argument-less
     // exception carries, and other paths want it too.
     intern_string(&mut string_ids, &mut string_values, "");
+    // What an instance of a class defining neither `__str__` nor `__repr__`
+    // renders as. Reserved here because the table is frozen before any unit is
+    // compiled, and the dispatch function in `dunder.rs` is emitted after that.
+    if !classes.is_empty() {
+        intern_string(&mut string_ids, &mut string_values, "<object>");
+    }
     if uses_exceptions {
         for text in exception_message_texts() {
             intern_string(&mut string_ids, &mut string_values, text);
@@ -871,6 +877,13 @@ fn compile_units_inner(
 
     emit_new_exception_function(&mut state)?;
     emit_exc_matches_function(&mut state)?;
+    // Emitted here, before `main`, because it *calls* the class methods and so
+    // needs them declared -- which the loop above did -- while their bodies
+    // come later in the compile loop. `None` when no class defines `__str__` or
+    // `__repr__`, in which case nothing is registered and the runtime keeps its
+    // own default.
+    let object_text_dispatch = emit_object_text_function(&mut state)?;
+    let object_eq_dispatch = emit_object_eq_function(&mut state)?;
     // pyib_string_eq, pyib_string_cmp, pyib_print_value and pyib_deep_equal
     // used to be emitted here. They are C now (runtime/strings.c, print.c,
     // equal.c), so there is nothing to build -- the declarations from
@@ -1007,6 +1020,26 @@ fn compile_units_inner(
     let entry = state.context.append_basic_block(main_fn, "entry");
     state.builder.position_at_end(entry);
     emit_string_table_init(&mut state)?;
+    // How an instance renders, handed to the printer before anything can print
+    // one. Emitted as a function rather than decided at each `print`, because
+    // `print([a, b])` renders its elements inside runtime/print.c -- see
+    // src/compiler/dunder.rs.
+    for (dispatch, register) in [
+        (object_text_dispatch, "pyib_register_object_text"),
+        (object_eq_dispatch, "pyib_register_object_eq"),
+    ] {
+        let Some(dispatch) = dispatch else {
+            continue;
+        };
+        state
+            .builder
+            .build_call(
+                state.rt.get(register),
+                &[dispatch.as_global_value().as_pointer_value().into()],
+                "",
+            )
+            .map_err(builder_error)?;
+    }
     // Before any module body runs, so a collection at the first safepoint
     // already sees every root.
     emit_gc_init(&mut state, uses_environ)?;
