@@ -1624,6 +1624,28 @@ fn lower_for_iter(
     Ok(())
 }
 
+/// The unit a `MAKE_FUNCTION` inside this one names, when the enclosing scope
+/// qualifies it.
+///
+/// CPython keys a nested unit by qualname: a `def` inside a function is
+/// `outer.<locals>.inner`, and one inside a class body is `Class.method`. Both
+/// shapes are tried, and the answer is taken only when it names a unit that was
+/// actually emitted — so a `def` at module scope falls through to the ordinary
+/// module-level resolution.
+fn nested_unit_name(lowering: &Lowering<'_>, simple: &str) -> Option<String> {
+    let module = &lowering.unit.module;
+    let (_, scope) = lowering.unit.name.split_once(':')?;
+    if scope == "<module>" {
+        return None;
+    }
+    [
+        format!("{module}:{scope}.<locals>.{simple}"),
+        format!("{module}:{scope}.{simple}"),
+    ]
+    .into_iter()
+    .find(|candidate| lowering.symbols.is_static_callee(candidate))
+}
+
 fn const_from(instruction: &PyInstruction) -> Option<Const> {
     match &instruction.argval {
         JsonValue::Null => Some(Const::None),
@@ -1781,9 +1803,16 @@ fn lower_inst(
                 .then(|| lowering.symbols.module_ref(&lowering.unit.module, &name))
                 .flatten()
                 .map(|source| Callee::ModuleRef(source.to_owned()));
+            // `LOAD_FAST` names a local slot, and a local of the same name as a
+            // module function is not that function: a nested `def helper()`, or
+            // a parameter called `helper`, shadows the module's `helper` for the
+            // whole body. Resolving the name against the module regardless of
+            // the opcode called the *outer* one, silently and with no refusal --
+            // the only way to get a wrong answer out of a name that shadows.
+            let names_a_local = instruction.opname == "LOAD_FAST";
             let callee = if let Some(module_ref) = module_ref {
                 Some(module_ref)
-            } else if lowering.functions.contains(&name) {
+            } else if !names_a_local && lowering.functions.contains(&name) {
                 // A function in call position stays a direct call by name. Anywhere
                 // else it is a value -- `f = work`, `return work`, `build(work, x)`
                 // -- carried under `TAG_FUNCTION` and dispatched by `CallValue`. The
@@ -2804,7 +2833,19 @@ fn lower_inst(
                 .ok_or_else(|| {
                     lowering.refuse(Some(instruction), "MAKE_FUNCTION without a code object")
                 })?;
-            let qualified = lowering.symbols.resolve(&lowering.unit.module, &name);
+            // A nested `def` is a unit of its own, keyed by CPython's
+            // *qualname* -- `outer.<locals>.inner` inside a function. The code
+            // object's repr carries only the bare `inner`, so the enclosing
+            // unit supplies the rest. Resolving the bare name against the
+            // module instead produced `__main__:inner`, which names nothing, so
+            // the function value carried an index the `CallValue` switch had no
+            // case for and calling a nested function trapped with "value is not
+            // a callable function".
+            //
+            // The same composition `analysis.rs` does when it reads defaults
+            // off a `MAKE_FUNCTION`, and for the same reason.
+            let qualified = nested_unit_name(lowering, &name)
+                .unwrap_or_else(|| lowering.symbols.resolve(&lowering.unit.module, &name));
             let dst = lowering.func.new_value();
             lowering
                 .func

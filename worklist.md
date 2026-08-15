@@ -396,7 +396,26 @@ a class with `__len__`; and a class with none of them compared by identity.
 
 ## P1 — the capability that unblocks the most
 
-### Task 3: Closures and nested `def`
+### Task 3: Closures and nested `def` — 🟡 HALF DONE (step 2 landed; steps 3–4 open)
+
+> **Landed:** a nested `def` that captures nothing now compiles and runs
+> (`tests/nested_functions.py`). Two fixes in `src/ir/lower.rs`:
+>
+> * `nested_unit_name()` — CPython keys a unit by *qualname*
+>   (`outer.<locals>.inner`) while `MAKE_FUNCTION` sees only the bare `inner`.
+>   Resolving the bare name against the module named no unit, so the function
+>   value carried an index `CallValue`'s switch had no case for. Do **not** fix
+>   this in `python_bridge.rs` — `analysis.rs:611 code_object_name` splits the
+>   repr on a space and expects a bare name, so qualifying at the bridge breaks
+>   `classes.py`, `call_arguments.py` and `string_methods.py`.
+> * A `LOAD_FAST` no longer resolves to a module-level function of the same
+>   name. A nested `def helper()` (or a parameter named `helper`) shadows the
+>   module's `helper`; resolving against the module called the *outer* one,
+>   silently. This was a latent wrong answer, not new.
+>
+> **Still open:** capture. Steps 3 and 4 below are untouched, and a capturing
+> nested `def`, a decorator, and `nonlocal` all still refuse at compile time —
+> which is the right failure while the cells are missing.
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/ir/lower.rs`, `src/compiler/ir_codegen.rs`
@@ -607,9 +626,9 @@ CPython. Report the count of benchmarks that *run and match*, which is 1 today.
 
 > `sorted`, `any`, `all`, `round`, `pow`, `divmod`, `enumerate`, `zip`, `repr`,
 > `ord`, `chr`, `hex`, `dict()` and `isinstance` all match CPython across
-> `tests/builtins_more.py`. The loops and formats live in the new
-> `runtime/builtins.c` rather than in builder calls, so they can be read and
-> tested as C.
+> `tests/builtins_more.py` (115 lines of output). The loops and formats live in
+> the new `runtime/builtins.c` rather than in builder calls, so they can be read
+> and tested as C.
 >
 > Three bugs were found closing this out, all worth remembering:
 >
