@@ -760,6 +760,7 @@ fn compile_units_inner(
     });
 
     let mut state = CompilerState {
+        int_functions: HashMap::new(),
         context: &context,
         module,
         builder,
@@ -897,6 +898,23 @@ fn compile_units_inner(
         if let Some(func) = ir_program.func(name) {
             info.local_count = info.local_count.max(func.locals.len());
         }
+    }
+
+    // The native-integer variants. Declared before any body is emitted, because
+    // a variant calls other variants -- a recursive one calls itself -- and
+    // `plan` is a fixpoint for exactly that reason. Emitted immediately after,
+    // so a call site in a tagged body can find the function it redirects to.
+    let int_units = int_specialize::plan(&ir_program);
+    state.int_functions =
+        int_specialize::declare(state.context, &state.module, &ir_program, &int_units);
+    for name in &int_units {
+        let (Some(func), Some(spec)) = (
+            ir_program.func(name),
+            unit_specializations.get(name).cloned().or_else(|| Some(Default::default())),
+        ) else {
+            continue;
+        };
+        int_specialize::emit(&mut state, name, func, &spec.integer_ops)?;
     }
 
     for unit in units {

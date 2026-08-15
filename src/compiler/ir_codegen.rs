@@ -351,6 +351,63 @@ fn tagged_by<'ctx>(
     }
 }
 
+/// Call the native-integer variant of `qualname`, when one exists and this site
+/// can prove every argument is an integer.
+///
+/// `None` means "no variant applies here", and the caller falls through to the
+/// ordinary tagged call. The conversions are the price of the boundary: the
+/// caller holds doubles, the variant wants `i64`s, and one `fptosi` per
+/// argument plus one `sitofp` on the result buys native arithmetic for the
+/// whole callee -- including, for a recursive function, every call beneath it.
+#[allow(clippy::too_many_arguments)]
+fn emit_int_variant_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    qualname: &str,
+    args: &[ir::ValueId],
+    kwnames: &[String],
+    values: &HashMap<ir::ValueId, RuntimeValue<'ctx>>,
+    tags: &ir::tags::TagInfo,
+    unit: &str,
+) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    let Some(variant) = state.int_functions.get(qualname) else {
+        return Ok(None);
+    };
+    if !kwnames.is_empty() || args.len() != variant.params {
+        return Ok(None);
+    }
+    if !args.iter().all(|arg| tags.tag(*arg) == ir::tags::Tag::Int) {
+        return Ok(None);
+    }
+    let function = variant.function;
+    let i64_type = state.context.i64_type();
+    let mut arguments: Vec<inkwell::values::BasicMetadataValueEnum> = Vec::new();
+    for arg in args {
+        let value = lookup(values, *arg, unit)?;
+        arguments.push(
+            state
+                .builder
+                .build_float_to_signed_int(value.payload(), i64_type, "int_arg")
+                .map_err(builder_error)?
+                .into(),
+        );
+    }
+    let raw = state
+        .builder
+        .build_call(function, &arguments, "int_call")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| format!("{qualname}'s i64 variant returned void"))?
+        .into_int_value();
+    let payload = state
+        .builder
+        .build_signed_int_to_float(raw, state.f64_type, "int_result")
+        .map_err(builder_error)?;
+    // Nothing in the subset raises -- no handlers, no allocation, no calls out
+    // of it -- so there is no propagation check to emit here.
+    Ok(Some(RuntimeValue::new(payload, tag_const(state, TAG_INT))))
+}
+
 /// Fill in the constant string id `tagged_by` cannot know about.
 ///
 /// `tagged_by` reads the *lattice*, which says a value is a string without
@@ -2438,6 +2495,17 @@ fn emit_inst<'ctx>(
             let qualname = resolve_ir_name(state, &scratch.module, callee);
             if !state.functions.contains_key(&qualname) {
                 return Err(format!("IR call target '{callee}' is not a compiled unit"));
+            }
+            // The native-integer variant, when there is one and this call site
+            // can prove its arguments are integers. Everything inside the
+            // variant then stays in `i64` -- including its recursive calls,
+            // which is where the win is: converting per operation would cost
+            // more than the double arithmetic it replaced.
+            if let Some(result) =
+                emit_int_variant_call(state, &qualname, args, kwnames, values, tags, &func.name)?
+            {
+                values.insert(*dst, result);
+                return Ok(());
             }
             let bound: Vec<StackValueInfo<'ctx>> = args
                 .iter()

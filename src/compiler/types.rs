@@ -348,6 +348,12 @@ pub(crate) struct CompilerState<'ctx> {
     /// Qualified symbol per `IMPORT_FROM`. See `collect_import_from_symbols`.
     pub(crate) import_from_symbols: HashMap<(String, usize), String>,
     pub(crate) functions: HashMap<String, FunctionValue<'ctx>>,
+    /// The native-integer variant of each function whose every value the
+    /// lattice proved is a Python `int` -- see `int_specialize.rs`. A function
+    /// with an entry here has *two* bodies: the tagged one every caller can
+    /// reach, and this one, which a call site takes when it can prove its
+    /// arguments are integers.
+    pub(crate) int_functions: HashMap<String, crate::compiler::int_specialize::IntVariant<'ctx>>,
     /// Dense compile-time index per plain function, the payload of a
     /// `TAG_FUNCTION` value. Built in sorted order so the `CallValue` switch and
     /// the `MakeFunction`/`FunctionRef` sites agree. Excludes the module bodies
