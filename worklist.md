@@ -477,7 +477,7 @@ cells land — a counter closing over a local, and `nonlocal` writing through on
 These four are where a contributor gets fast wins. Each is mostly registry rows
 and emitters against machinery that already exists; none needs a design.
 
-### Task 12: A range bound to a variable, and a shadowed builtin
+### Task 12: A range bound to a variable, and a shadowed builtin ✅ DONE
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/compiler/ir_codegen.rs`, `src/compiler/types.rs`, `src/ir/lower.rs`
@@ -695,7 +695,7 @@ Add `tests/builtins_more.py`. Every one must match CPython exactly, including
 
 ---
 
-### Task 5: String methods and multi-argument `.format()`
+### Task 5: String methods and multi-argument `.format()` ✅ DONE
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/compiler/string_methods.rs`, `runtime/strings.c`
