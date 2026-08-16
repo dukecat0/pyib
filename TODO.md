@@ -135,8 +135,9 @@ iteration, printing).
   `tests/strings_format.py`. Limitations: strings are immutable and never freed
   (leaked at exit); numbers render with `%.15g` (matching `print`, not always
   CPython's `repr`); f-string format specs (`{x:.2f}`) and `!r`/`!s` conversions
-  are ignored; multi-argument/tuple `%`/`.format` is still unsupported; and
-  length is counted in bytes (ASCII-correct only).
+  are ignored; `.format()` substitutes every `{}` but refuses positional `{0}`
+  and named `{name}`; and tuple `%` and multi-argument `%s` formatting are still
+  unsupported.
 - [x] **Content-based string comparison.** String ids are not canonical -- the
   same text can be interned as a constant *and* rebuilt on the heap -- so
   comparing payloads compared ids, and `("hel" + "lo") == "hello"` was false.
@@ -264,8 +265,11 @@ iteration, printing).
   not `RETURN_CONST`, so `def f(): return "yes"` never interned "yes", and the
   `unwrap_or_else` in the `RETURN_CONST` arm turned the failed lookup into a
   silent `return 0`. Both are fixed -- the arm now propagates the error.
-- [x] **`range(start, stop[, step])`.** `range` accepts exactly one argument
-  today.
+- [x] **`range(start, stop[, step])`.** All three forms are lowered, and a
+  range bound to a variable is iterable wherever `for` works — the fixed
+  `range(10)` form was the easy case; a range in a local, a global, a function
+  argument, or built with an explicit step is now covered too
+  (`tests/range_binding.py`).
 - [x] **List comprehensions.** "Mostly reuses existing machinery" turned out to
   be right, for a reason worth recording. 3.12 *inlines* a comprehension into
   the enclosing frame rather than giving it its own code object, so everything
@@ -344,8 +348,9 @@ iteration, printing).
   path when a tag was known at compile time, so `a + b` on two parameters added
   string *ids*; `emit_dynamic_add` now dispatches on the tag at runtime.
 - [x] **String methods.** `startswith`, `endswith`, `lower`, `upper`, `strip`,
-  `lstrip`, `rstrip`, `split`, `join`, `replace`, `count`, and `index` are
-  lowered over the heap
+  `lstrip`, `rstrip`, `split`, `join`, `replace`, `count`, `index`,
+  `partition`, `rpartition`, `rsplit`, `splitlines`, `center`, `ljust`,
+  `rjust`, and `zfill` are lowered over the heap
   string table (`src/compiler/string_methods.rs`), emitted inline since the
   tables are module globals. `join` and `replace` size the output buffer in a
   counting pass before allocating, so each result is one `malloc`. Dispatch is
@@ -367,7 +372,17 @@ iteration, printing).
   `strip`/`lstrip`/`rstrip` now take the character-set argument too, scanned
   linearly per byte examined — the argument is a handful of characters in every
   real use, so a lookup table would cost more to build than the scan saves.
-  Config files need it for unquoting (`value.strip('"')`).
+  Config files need it for unquoting (`value.strip('"')`). The second batch —
+  `partition`, `rpartition`, `rsplit`, `splitlines`, `center`, `ljust`,
+  `rjust`, and `zfill` — landed with the multi-argument `.format()` work, all
+  pinned against CPython in `tests/string_methods_more.py`. `partition` and
+  `rpartition` return the 3-tuple around the first/last hit, or `("", "", s)`
+  on a miss; `splitlines` splits on `\n`, `\r\n`, and `\r` with a `keepends`
+  flag; `center` uses CPython's `left = extra/2 + (extra & width & 1)`; and
+  `zfill` puts the zeros after a leading sign. New limitations: `partition` and
+  `rpartition` trap on an empty separator (CPython raises `ValueError`), the
+  padding methods trap on a fill longer than one character, and `rsplit` takes
+  no `maxsplit`.
 - [x] **`with` blocks and reading a file.** `BEFORE_WITH` pops the context
   manager and pushes its bound `__exit__` followed by `__enter__()`'s result.
   pyib has no objects carrying those methods, so the only managers it accepts
