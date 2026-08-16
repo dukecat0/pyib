@@ -229,6 +229,52 @@ pub(crate) fn emit_binary_op<'ctx>(
         }
     }
 
+    // `a ** b` is the one operator whose result type is a property of the
+    // exponent's *value*, not the operands' tags: `2 ** 3` is an int, `2 ** -1`
+    // is a float. So it goes through `pyib_pow_value`, which decides the tag
+    // from the exponent at runtime and keeps the 2^53 trap for int ** int. A
+    // settled non-number is a TypeError in Python, refused here rather than
+    // silently raising the string's id to a power.
+    if matches!(symbol, "**" | "**=") {
+        for (info, name) in [(lhs, "left"), (rhs, "right")] {
+            if let Some(tag) = known_tag_of(info) {
+                if !is_numeric_tag(tag) {
+                    return Err(format!(
+                        "'**' needs numbers; the {name} operand is a tag-{tag} value"
+                    ));
+                }
+            }
+        }
+        let tag_slot = state
+            .builder
+            .build_alloca(state.i32_type, "pow_result_tag")
+            .map_err(builder_error)?;
+        let out = state
+            .builder
+            .build_call(
+                state.rt.get("pyib_pow_value"),
+                &[
+                    lhs.runtime.payload().into(),
+                    lhs.runtime.tag().into(),
+                    rhs.runtime.payload().into(),
+                    rhs.runtime.tag().into(),
+                    tag_slot.into(),
+                ],
+                "pow_value",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_pow_value returned void".to_owned())?
+            .into_float_value();
+        let tag = state
+            .builder
+            .build_load(state.i32_type, tag_slot, "pow_result_tag_load")
+            .map_err(builder_error)?
+            .into_int_value();
+        return push_value(state, unit, RuntimeValue::new(out, tag));
+    }
+
     let numeric = |info: StackValueInfo<'ctx>| known_tag_of(info).filter(|tag| is_numeric_tag(*tag));
     let both_numbers = numeric(lhs).is_some() && numeric(rhs).is_some();
     if both_numbers {

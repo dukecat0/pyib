@@ -66,6 +66,7 @@ pub enum BinOp {
     TrueDiv,
     FloorDiv,
     Mod,
+    Pow,
 }
 
 impl BinOp {
@@ -78,6 +79,7 @@ impl BinOp {
             BinOp::TrueDiv => "/",
             BinOp::FloorDiv => "//",
             BinOp::Mod => "%",
+            BinOp::Pow => "**",
         }
     }
 
@@ -92,6 +94,7 @@ impl BinOp {
             "/" => Some(BinOp::TrueDiv),
             "//" => Some(BinOp::FloorDiv),
             "%" => Some(BinOp::Mod),
+            "**" => Some(BinOp::Pow),
             _ => None,
         }
     }

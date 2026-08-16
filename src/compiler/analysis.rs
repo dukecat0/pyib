@@ -490,6 +490,11 @@ pub(crate) fn infer_binary_result_tag(symbol: &str, lhs: Option<u64>, rhs: Optio
         // True division answers a float whatever it divides, so `4 / 2` is
         // `2.0` -- but only once the left side is known to be numeric at all.
         "/" | "/=" => matches!(lhs, Some(TAG_FLOAT) | Some(TAG_INT)).then_some(TAG_FLOAT),
+        // `int ** int` is an int or a float depending on the exponent's *sign*,
+        // which this pass does not track, so only a float operand warrants a
+        // claim -- everything else stays unsettled rather than guessing an int.
+        "**" | "**=" if lhs == Some(TAG_FLOAT) || rhs == Some(TAG_FLOAT) => Some(TAG_FLOAT),
+        "**" | "**=" => None,
         // Everything else follows its operands: two ints give an int, a float
         // anywhere gives a float, and an operand whose tag never settled leaves
         // the result unsettled. Claiming TAG_FLOAT unconditionally is what made

@@ -346,6 +346,10 @@ fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
         BinOp::TrueDiv if lhs == Tag::Path => Tag::Path,
         // True division is float even when it divides evenly: `4 / 2` is `2.0`.
         BinOp::TrueDiv if lhs.is_number() && rhs.is_number() => Tag::Float,
+        // `int ** int` is an int only when the exponent is non-negative, which
+        // the lattice cannot see -- `Number` is the widest sound claim, the
+        // same answer the `pow()` builtin gives below.
+        BinOp::Pow if lhs.is_number() && rhs.is_number() => Tag::Number,
         _ if lhs == Tag::Int && rhs == Tag::Int => Tag::Int,
         _ if lhs.is_number() && rhs.is_number() => Tag::Number,
         _ => Tag::Top,

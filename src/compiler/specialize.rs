@@ -407,6 +407,18 @@ pub(crate) fn transfer_instruction(
                 // True division is the one arm that leaves the integers behind:
                 // `3 / 2` is 1.5, and even `4 / 2` is a float in Python.
                 "/" | "/=" if lhs.is_number() && rhs.is_number() => AbstractType::Float,
+                // `int ** int` is an int only when the exponent is
+                // non-negative, so two integers leave the kind unknown. It is
+                // deliberately not magnitude-growing either: `pyib_pow_value`
+                // keeps the 2^53 trap itself, so the range check has nothing
+                // to add.
+                "**" | "**=" if lhs.is_number() && rhs.is_number() => {
+                    if lhs == AbstractType::Float || rhs == AbstractType::Float {
+                        AbstractType::Float
+                    } else {
+                        AbstractType::Number
+                    }
+                }
                 "+" | "+=" | "-" | "-=" | "*" | "*=" | "//" | "//=" | "%" | "%="
                     if both_integers =>
                 {
