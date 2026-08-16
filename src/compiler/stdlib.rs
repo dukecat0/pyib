@@ -306,6 +306,15 @@ fn build_registry() -> Vec<StdlibModule> {
                     .with_dicts(),
                 function("getuid", Arity::Exactly(0), TAG_FLOAT, emit_getuid).posix(),
                 function("getcwd", Arity::Exactly(0), TAG_STRING, emit_getcwd).posix(),
+                function("uname", Arity::Exactly(0), TAG_TUPLE, emit_os_uname)
+                    .posix()
+                    .with_lists(),
+                function("times", Arity::Exactly(0), TAG_TUPLE, emit_os_times)
+                    .posix()
+                    .with_lists(),
+                function("getloadavg", Arity::Exactly(0), TAG_TUPLE, emit_os_getloadavg)
+                    .posix()
+                    .with_lists(),
             ],
         ),
         // Everything here answers what CPython answers, including the *type*:

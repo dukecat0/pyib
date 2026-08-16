@@ -348,6 +348,14 @@ runtime_api! {
     fn pyib_hex_value(value: F64) -> F64;
     fn pyib_str_ord(id: F64) -> F64;
     fn pyib_str_chr(value: F64) -> F64;
+
+    // `os.uname`, `os.times`, `os.getloadavg` -- runtime/os.c. Each fills a C
+    // struct (`struct utsname`, `struct tms`) or a bare buffer, builds the
+    // result tuple in the list tables, and returns its id; the emitter tags it
+    // `TAG_TUPLE`. Traps on failure, since pyib has no `OSError`.
+    fn pyib_os_uname() -> F64;
+    fn pyib_os_times() -> F64;
+    fn pyib_os_getloadavg() -> F64;
 }
 
 // The exception columns are defined by the *generated module*, not by the

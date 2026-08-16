@@ -36,6 +36,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/files.c",
     "runtime/csv.c",
     "runtime/builtins.c",
+    "runtime/os.c",
 ];
 
 fn main() {

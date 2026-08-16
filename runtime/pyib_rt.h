@@ -692,6 +692,16 @@ extern const int32_t pyib_user_class_count;
 extern const int32_t pyib_user_class_bases_offsets[];
 extern const int32_t pyib_user_class_bases[];
 
+/* -------------------------------------------------- process-state tuples */
+
+/* `os.uname`, `os.times` and `os.getloadavg`, in runtime/os.c. Each fills a C
+ * struct or buffer whose layout the emitter must not assume, so the answer is
+ * built here and handed back as a list id the emitter tags `TAG_TUPLE` -- the
+ * same arrangement as `pyib_str_partition`. */
+double pyib_os_uname(void);
+double pyib_os_times(void);
+double pyib_os_getloadavg(void);
+
 /* ------------------------------------------------------- print and equal */
 
 /* Print one value with no separator and no trailing newline.
