@@ -568,9 +568,10 @@ The blockers, each verified by compiling the benchmark:
 | benchmark | blocker |
 |---|---|
 | `primes` | — runs, matches CPython |
-| `binary_trees`, `mandelbrot` | `**` |
+| `binary_trees` | `**`, `map(fn, xs)`, two-argument `max` — **all done**; runs |
+| `mandelbrot` | complex numbers (`complex()`, `0j`, `abs(z)`) — not building |
 | `sum`, `spectral_norm` | a range bound to a variable — **Task 12** |
-| `fannkuch` | two-argument `max(a, b)` |
+| `fannkuch` | two-argument `max(a, b)` — **done** |
 | `word_count` | `str.split()` with no separator (split on whitespace) |
 | `float` | `list * int` |
 | `chaos`, `go` | `random` |
@@ -578,11 +579,17 @@ The blockers, each verified by compiling the benchmark:
 | `nbody` | a default argument whose value is a module global |
 | `set_partition` | a generator taking keyword arguments |
 
-plus `time.time()` for 11 of them and `sys.argv` for 5.
+plus `time.time()` for 11 of them and `sys.argv` for 5 — **both done**.
 
 1. Do the shallow ones, in this order: `time.time()` and `sys.argv` (registry
    rows, and they unblock every benchmark's harness), then `**`, two-argument
    `max`, whitespace `str.split()`, and list repetition.
+2. `map(fn, xs)` arrived while running `binary_trees`: it emits a loop that
+   dispatches each element through the `CallValue` function switch, collecting
+   into a fresh list (not lazy like CPython's, but a list is the shape
+   `sum`/`for` consume). `binary_trees` also needed a small adaptation:
+   `make_check`'s defaults are *functions* (`make=make_tree, check=check_tree`)
+   and pyib records only constant defaults, so they were inlined into the body.
 2. `list * int` is currently a deliberate *refusal* (Task 1). Implementing
    repetition replaces that refusal — the guard's own message tells the user to
    build the sequence with a loop, which is the thing to stop saying. Do not
@@ -602,7 +609,10 @@ plus `time.time()` for 11 of them and `sys.argv` for 5.
 - Compiling is not running. Two of the three that compile today
   (`binary_trees`, `spectral_norm`) stub their hot function and exit(1) when it
   is called — a deferred refusal looks like success until the program runs.
-  Count only benchmarks that **run and produce CPython's answer**.
+  Count only benchmarks that **run and produce CPython's answer**. `binary_trees`
+  no longer stubs: it runs (`n=8`) and prints the five report lines CPython
+  prints, byte for byte — the sixth is its own elapsed time. The report lines
+  diff against CPython with the timing line excluded.
 - This corpus is harsher than `tests/`, and deliberately so: it was written for
   a compiler with a full type system and stdlib, by someone with no interest in
   pyib's subset. That is what makes it worth measuring against.
