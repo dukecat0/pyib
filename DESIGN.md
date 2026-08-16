@@ -1376,6 +1376,20 @@ built in a different block — where codegen would no longer hold them.
 explicit starts, explicit steps, negative steps, empty ranges, and bounds
 computed from expressions.
 
+**Later: the refusal's one case went to the table.** The side channel above is
+still the fast path, but a range that *crossed* an edge has nowhere to carry
+`start` and `step` — a local from another block is the same IR value and so is
+fine, but a module global, a parameter, or a phi arrives as a different value
+and `MakeRange`'s bounds are gone. `MakeRange` now also mints a row in a
+grow-only **range table** in `containers.c` — three `double` columns, start,
+end and step, indexed by a row id that is the range's payload, the way every
+other non-immediate value indexes a table. `GetIter` reads the bounds back out
+wherever the value arrived from: the same-block case still uses the compile-time
+map, and everything else reads the row. The refusal that used to cover the
+lost-bound case is kept, narrowed to the one shape that still has no row to
+read — a value tagged a range that no `MakeRange` minted, which cannot occur
+while `MakeRange` is the sole producer of the tag.
+
 **This is what moved the number that had not moved.** Whole-program coverage sat
 at 8 of 81 for five increments while unit coverage climbed 84 → 157, because a
 program needs *every* unit and almost every module body has a `for i in

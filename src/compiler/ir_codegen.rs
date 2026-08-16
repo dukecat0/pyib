@@ -1,7 +1,7 @@
 use super::*;
 use crate::ir;
 use inkwell::values::PhiValue;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 // Codegen from the IR.
 //
@@ -488,6 +488,7 @@ fn can_emit(
     module: &str,
     tags: &ir::tags::TagInfo,
     origins: &ir::origin::Origins,
+    range_dsts: &HashSet<ir::ValueId>,
 ) -> Result<(), String> {
     // A generator body reaches its frame through the id it was called with, and
     // the layout it reads has to be the one the *call site* built -- which is
@@ -556,21 +557,27 @@ fn can_emit(
                         return Err(format!("'{name}' is not an exception class here"));
                     }
                 }
-                // A range must have been built in *this* block, so codegen still
-                // holds its bounds. One that crossed an edge arrives carrying
-                // only its stop value -- the emitter's representation -- and the
-                // loop would silently start from zero with a step of one, so
-                // `range(2, 10, 3)` would iterate the wrong numbers rather than
-                // fail. Refusing keeps that unreachable.
-                ir::Inst::GetIter { iterable, .. } => {
-                    if tags.tag(*iterable) == ir::tags::Tag::Range
-                        && !block.insts.iter().any(|earlier| {
-                            matches!(earlier, ir::Inst::MakeRange { dst, .. } if dst == iterable)
-                        })
-                    {
-                        return Err("a range whose bounds were built elsewhere".to_owned());
-                    }
-                }
+                // A range carries start, end and step in a row of the range table, and its
+// payload is that row's id -- so `GetIter` reads them back out wherever the
+// value arrived from, and a loop over `nums = range(2, 10, 3)` counts the
+// real numbers even when the range crossed an edge to get there. The
+// refusal below is the gate that used to stand in for the missing bounds:
+// a range that crossed an edge carried only its stop, and iterating it
+// silently started at zero with a step of one, so `range(2, 10, 3)` would
+// iterate the wrong numbers rather than fail. The table is what replaced
+// the need for that gate, and the refusal is kept for the one shape that
+// still has no row to read -- a value tagged a range that no `MakeRange`
+// minted. It cannot be reached, because `MakeRange` is the sole producer
+// of `Range` tags and it mints a row for every value it tags; if a future
+// path ever produces one without, refusing is still cheaper than iterating
+// a half-represented range.
+ir::Inst::GetIter { iterable, .. } => {
+    if tags.tag(*iterable) == ir::tags::Tag::Range
+        && !has_range_row(range_dsts, func, origins, *iterable)
+    {
+        return Err("a range whose bounds were built elsewhere".to_owned());
+    }
+}
                 ir::Inst::CallMethod { obj, name, args, kwnames, .. } => {
                     // `format` substitutes into a template that has to be a
                     // compile-time constant, and takes exactly one argument.
@@ -1059,7 +1066,25 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         .origins(&unit.name)
         .cloned()
         .unwrap_or_default();
-    if let Err(reason) = can_emit(state, func, &unit.module, tags, &origins) {
+    // Every `MakeRange` result in the whole program, for the refusal's proof
+    // that a range-tagged value has a row to read. A result in another unit --
+    // the module body a function reads a global from -- is as much a row as
+    // one in this function, so the set is collected program-wide.
+    let range_dsts = program
+        .units()
+        .filter_map(|(_, lowered)| match lowered {
+            crate::ir::program::Lowered::Ok { func, .. } => Some(func),
+            crate::ir::program::Lowered::Refused { .. }
+            | crate::ir::program::Lowered::Skipped { .. } => None,
+        })
+        .flat_map(|func| func.blocks.iter())
+        .flat_map(|block| block.insts.iter())
+        .filter_map(|inst| match inst {
+            ir::Inst::MakeRange { dst, .. } => Some(*dst),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
+    if let Err(reason) = can_emit(state, func, &unit.module, tags, &origins, &range_dsts) {
         return Ok(Some(reason));
     }
     emit_func_from_ir(
@@ -1074,6 +1099,56 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         program.fresh(),
     )?;
     Ok(None)
+}
+
+/// Whether a range-tagged value has a row in the range table to read its
+/// bounds from.
+///
+/// `MakeRange` is the sole producer of `Range` tags and mints a row for every
+/// value it tags, so a row exists for the whole set the analysis ever marks
+/// `Range`; this is how `can_emit` proves the refusal above unreachable without
+/// having to name the row itself. The shapes that reach a `GetIter`:
+///
+///  * the value *is* a `MakeRange` result -- anywhere in the program, since
+///    `range_dsts` is collected from every unit. A value is one `ValueId` for
+///    its whole function, and `emit_range_bounds` / the `ranges` map key off
+///    it, so the block doesn't matter;
+///  * a use that `origins` can follow back to such a result -- a load of a
+///    sole-written global (its store could be in another function), a phi that
+///    folded to one path, anything that crossed an edge as a value rather than
+///    a parameter;
+///  * a parameter. Its row was minted at a call site this function cannot see;
+///    the tag could only have come from a `Range` argument, so the row exists;
+///  * a local or global load. It reads a slot, which `origins` does not follow;
+///    the slot held a `Range` the analysis already proved row-backed.
+fn has_range_row(
+    range_dsts: &HashSet<ir::ValueId>,
+    func: &ir::Func,
+    origins: &ir::origin::Origins,
+    value: ir::ValueId,
+) -> bool {
+    // `range_dsts` is every `MakeRange` result in the whole program, so a
+    // result minted in another function -- a module body a global was read back
+    // from -- is in it. The `origins` hop is what gets from the *use* to that
+    // result: a load of a sole-written global, a phi that folded to one path.
+    //
+    // A parameter, and a local or global load, are the shapes `origins` does
+    // not resolve: a `load items` reads a slot, and a `load global nums` reads
+    // a store that lives in a different function. All three are still row-
+    // backed -- the tag could only have come from a `Range` argument or a
+    // `MakeRange` somewhere, and the payload that reaches the loop is that
+    // row's id.
+    range_dsts.contains(&value)
+        || origins.of(value).is_some_and(|src| range_dsts.contains(&src))
+        || func.blocks.iter().any(|block| block.params.contains(&value))
+        || func.blocks.iter().any(|block| {
+            block.insts.iter().any(|inst| match inst {
+                ir::Inst::LoadLocal { dst, .. } | ir::Inst::LoadGlobal { dst, .. } => {
+                    *dst == value
+                }
+                _ => false,
+            })
+        })
 }
 
 pub(crate) fn emit_func_from_ir<'ctx>(
@@ -1256,10 +1331,12 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // without the propagation the body would step a fresh unwritten one and
     // loop forever.
     let mut iters: HashMap<ir::ValueId, IteratorSlots<'ctx>> = HashMap::new();
-    // A range's real bounds. The emitter keeps `start`/`step` in a compile-time
-    // side channel and lets the runtime value carry only `stop`; the IR names
-    // all three, and this is where they wait for the `GetIter` that consumes
-    // them. `can_emit` has already checked that consumer is in the same block.
+    // A range's real bounds, in the same block. Every `MakeRange` also mints a
+    // row in the runtime range table (its payload is the row id), so these
+    // compile-time values are only a shortcut for the common case -- a range
+    // that crossed an edge arrives as a different value and reads its bounds
+    // back out of the table instead. `can_emit` has already checked the value
+    // is iterable here.
     let mut ranges: HashMap<ir::ValueId, (FloatValue<'ctx>, FloatValue<'ctx>, FloatValue<'ctx>)> =
         HashMap::new();
     // The parser ids this function mints, keyed by the value that built each.
@@ -2307,11 +2384,14 @@ fn emit_inst<'ctx>(
             let end = lookup(values, *end, &func.name)?.payload();
             let step = lookup(values, *step, &func.name)?.payload();
             ranges.insert(*dst, (start, end, step));
-            // The runtime value is the emitter's: the stop bound, tagged RANGE.
-            values.insert(
-                *dst,
-                RuntimeValue::new(end, tag_const(state, TAG_RANGE)),
-            );
+            // The value is a row in the range table, carrying all three bounds;
+            // the row id is the payload, the way every other non-immediate
+            // value indexes a table. `GetIter` keeps the compile-time side
+            // channel for a range that stays in its block and reads the table
+            // for one that crossed an edge -- see DESIGN.md, *A range's
+            // payload*.
+            let row = emit_range_new(state, start, end, step)?;
+            values.insert(*dst, RuntimeValue::new(row, tag_const(state, TAG_RANGE)));
         }
         ir::Inst::GetIter { dst, iterable } => {
             let value = lookup(values, *iterable, &func.name)?;
@@ -2392,6 +2472,15 @@ fn emit_inst<'ctx>(
             // character count.
             let (start, end, step) = match ranges.get(iterable).copied() {
                 Some(bounds) => bounds,
+                // A range that crossed an edge to get here: `ranges` only saw
+                // the `MakeRange` that built it in this same function, and this
+                // value is a different name for that range -- a local from
+                // another block, a module global, a parameter, a phi. Its row
+                // is in the range table, so the payload is a row id and the
+                // bounds are a read away.
+                None if tags.tag(*iterable) == ir::tags::Tag::Range => {
+                    emit_range_bounds(state, value)?
+                }
                 None => (
                     state.f64_type.const_float(0.0),
                     emit_runtime_iter_end(state, scratch, value)?,
@@ -3403,6 +3492,56 @@ fn emit_inst<'ctx>(
         ir::Inst::ExcHandled => store_exc_type(state, state.i32_type.const_zero())?,
     }
     Ok(())
+}
+
+/// Mint a row in the range table holding `start`, `end` and `step`, returning
+/// the id a `TAG_RANGE` value wears as its payload. `pyib_range_new` in
+/// runtime/containers.c; a row is grow-only and owns nothing, so there is no
+/// release to match it with.
+fn emit_range_new<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    start: FloatValue<'ctx>,
+    end: FloatValue<'ctx>,
+    step: FloatValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    Ok(state
+        .builder
+        .build_call(
+            state.rt.get("pyib_range_new"),
+            &[start.into(), end.into(), step.into()],
+            "range_new",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_range_new returned void".to_owned())?
+        .into_float_value())
+}
+
+/// A range's three bounds, read back out of the table its `MakeRange` minted.
+///
+/// Only for a range that crossed an edge: the same-block case keeps the values
+/// in `ranges`. The payload is a row id with no generation, so `emit_id_index`
+/// is the whole of decoding it; the columns are declared against
+/// runtime/containers.c and grown lazily by `pyib_range_new`.
+fn emit_range_bounds<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<(FloatValue<'ctx>, FloatValue<'ctx>, FloatValue<'ctx>), String> {
+    let id = emit_id_index(state, value.payload(), "range_id")?;
+    let read = |column: PointerValue<'ctx>, name: &str| -> Result<FloatValue<'ctx>, String> {
+        let slot = emit_id_table_slot(state, column, state.f64_type.into(), id, name)?;
+        Ok(state
+            .builder
+            .build_load(state.f64_type, slot, name)
+            .map_err(builder_error)?
+            .into_float_value())
+    };
+    Ok((
+        read(state.range_starts_ptr, "range_start_value")?,
+        read(state.range_ends_ptr, "range_end_value")?,
+        read(state.range_steps_ptr, "range_step_value")?,
+    ))
 }
 
 fn emit_const<'ctx>(

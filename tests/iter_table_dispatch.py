@@ -2,10 +2,10 @@
 #
 # The loop setup has to turn the iterable into a count to stop at, and which
 # table holds that count depends on the tag: a list or tuple ends at its
-# length, a dict at its key count, a string at its character count, and
-# anything else is a range carrying its own stop bound. Each of those is read
-# by indexing a table with the iterable's *payload*, which is only an index
-# into that table when the tag agrees.
+# length, a dict at its key count, a string at its character count, and a
+# range at the end bound in its table row. Each of those is read by indexing a
+# table with the iterable's *payload*, which is only an index into that table
+# when the tag agrees.
 #
 # So every arm has to be a branch. Computing all of them and selecting the
 # right one reads the wrong tables too, and the read is what faults -- long

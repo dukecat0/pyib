@@ -18,8 +18,12 @@
 //!
 //! What it deliberately does *not* do is make an LLVM value defined in one block
 //! usable in another. `MakeRange`'s bounds are runtime values, and reaching them
-//! across an edge is a dominance question rather than an identity one; that
-//! refusal stays where it is.
+//! across an edge is a dominance question rather than an identity one. The
+//! range table answers that question now -- `MakeRange` mints a row and a
+//! `GetIter` reads it back -- so this module is not how a cross-edge range gets
+//! its bounds; it is still how `can_emit` proves the row exists. The refusal
+//! that used to stand in for the missing table stays in codegen, narrowed to
+//! the one shape that has no row at all.
 //!
 //! Like the rest of `src/ir/`, this depends on nothing but `std`.
 

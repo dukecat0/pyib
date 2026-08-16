@@ -263,6 +263,13 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) dict_values_ptr: PointerValue<'ctx>,
     pub(crate) dict_value_tags_ptr: PointerValue<'ctx>,
     pub(crate) dict_lengths_ptr: PointerValue<'ctx>,
+    /// The range table's three columns, one `double` per row (in containers.c).
+    /// `MakeRange` mints a row and leaves the id in the range's payload;
+    /// `GetIter` reads the bounds back out here, which is how a range that
+    /// crossed an edge to reach a loop keeps its real start and step.
+    pub(crate) range_starts_ptr: PointerValue<'ctx>,
+    pub(crate) range_ends_ptr: PointerValue<'ctx>,
+    pub(crate) range_steps_ptr: PointerValue<'ctx>,
     /// An instance's attribute storage, indexed by the id in `pyib_object_attrs`
     /// and by a compile-time slot. On `CompilerState` only, not on `UnitState`:
     /// the two go through `objects.rs`, which has the whole state, and there is

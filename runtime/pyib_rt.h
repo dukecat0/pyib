@@ -368,6 +368,16 @@ extern int32_t *pyib_dict_lengths;
 extern int32_t *pyib_dict_capacities;
 extern int32_t pyib_dict_table_capacity;
 
+/* Ranges: three flat `double` columns indexed by a row id that is the range's
+ * payload -- `pyib_range_starts[id]` etc. Grow-only and generationless (see
+ * containers.c); a payload carries nothing above the index, so `emit_id_index`
+ * is the whole of decoding it. */
+extern double *pyib_range_starts;
+extern double *pyib_range_ends;
+extern double *pyib_range_steps;
+extern int32_t pyib_next_range_id;
+extern int32_t pyib_range_table_capacity;
+
 /* Exception instances: parallel columns indexed by instance id. Still defined
  * by the generated module.
  *
@@ -413,6 +423,13 @@ extern int32_t pyib_next_exc_id;
  * id would put the packing in the one place that must not get it wrong. */
 double pyib_list_new(void);
 double pyib_dict_new(void);
+
+/* Mint a range row holding start, end and step, and return its id. A range is
+ * the one container-like value with no memory of its own, so unlike the two
+ * above there is no release and no recycle -- the row lives for the life of
+ * the program, and `pyib_range_new` is the only place a `TAG_RANGE` payload
+ * comes from. */
+double pyib_range_new(double start, double end, double step);
 
 /* Make room to write at `index`, growing the element buffers if needed. `id` is
  * the container's payload, so it goes through the checked accessor. */
@@ -618,6 +635,7 @@ void pyib_list_delete_at(double id, int32_t index);
  * emitter's end-of-unit cleanup, which runs when nothing can still hold an id. */
 void pyib_list_free_all(void);
 void pyib_dict_free_all(void);
+void pyib_range_free_all(void);
 
 /* Named for the tables above, so a trap message says which one. The first
  * four recycle their rows, so they check the generation as well as the

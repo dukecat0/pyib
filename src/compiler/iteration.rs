@@ -10,8 +10,9 @@ use super::*;
 /// so. A select computes both sides, so the read happens whatever the tag is,
 /// and there are two ways that faults:
 ///
-///   * the payload is not an id at all. A range carries its stop bound there,
-///     so `for i in range(1000000)` indexes the table a million entries in.
+///   * the payload is not an id for the table the arm indexes. A range's
+///     payload names a row in the *range* table, so indexing the list table
+///     with it reads the range's row as a list id, and vice versa.
 ///   * the table was never allocated. `uses_dict` means the program *could*
 ///     build a dict, not that it did -- an instance stores its attributes in
 ///     one, so defining a class sets the flag, and a class that is never
@@ -21,6 +22,10 @@ use super::*;
 /// Both read a value the program immediately discards, which is what made the
 /// select look free. The string arm was already a branch for the first reason;
 /// the second is why the list and dict arms are now branches too.
+///
+/// `length` supplies the value to store in place of `end`. It is a float
+/// already: the sequence arms convert their integer lengths to one, and the
+/// range arm reads a float straight out of its table.
 fn emit_tagged_iter_end<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
@@ -31,7 +36,7 @@ fn emit_tagged_iter_end<'ctx>(
     length: impl FnOnce(
         &mut CompilerState<'ctx>,
         &UnitState<'ctx>,
-    ) -> Result<IntValue<'ctx>, String>,
+    ) -> Result<FloatValue<'ctx>, String>,
 ) -> Result<FloatValue<'ctx>, String> {
     let function = state
         .builder
@@ -83,13 +88,9 @@ fn emit_tagged_iter_end<'ctx>(
 
     state.builder.position_at_end(read_bb);
     let length = length(state, unit)?;
-    let length_f64 = state
-        .builder
-        .build_unsigned_int_to_float(length, state.f64_type, &format!("{label}_iter_len_f64"))
-        .map_err(builder_error)?;
     state
         .builder
-        .build_store(end_ptr, length_f64)
+        .build_store(end_ptr, length)
         .map_err(builder_error)?;
     state
         .builder
@@ -108,9 +109,11 @@ fn emit_tagged_iter_end<'ctx>(
 /// The end bound for an iterable whose tag is only known at runtime.
 ///
 /// A sequence ends at its length, a dict at its key count, a string at its
-/// character count, and anything else falls back to treating the raw payload as
-/// a stop bound -- which is what a range not recognised by the specializer
-/// stores directly.
+/// character count, a range at the end bound in its table row, and anything
+/// else falls back to treating the raw payload as a stop bound -- the
+/// representation a range used to carry directly, which this dispatch is the
+/// only thing that still recognises. The range arm reads the table instead,
+/// because a range's payload is a row id now.
 ///
 /// Extracted so the IR codegen can reach the same dispatch rather than growing
 /// a second copy of it. Each arm is a branch, not a select; see
@@ -129,7 +132,13 @@ pub(crate) fn emit_runtime_iter_end<'ctx>(
             end,
             &[TAG_LIST, TAG_TUPLE],
             "seq",
-            |state, unit| emit_list_length(state, unit, iterable),
+            |state, unit| {
+                let length = emit_list_length(state, unit, iterable)?;
+                Ok(state
+                    .builder
+                    .build_unsigned_int_to_float(length, state.f64_type, "seq_iter_len_f64")
+                    .map_err(builder_error)?)
+            },
         )?;
     }
     if state.uses_dict {
@@ -140,9 +149,44 @@ pub(crate) fn emit_runtime_iter_end<'ctx>(
             end,
             &[TAG_DICT],
             "dict",
-            |state, unit| emit_dict_length(state, unit, iterable),
+            |state, unit| {
+                let length = emit_dict_length(state, unit, iterable)?;
+                Ok(state
+                    .builder
+                    .build_unsigned_int_to_float(length, state.f64_type, "dict_iter_len_f64")
+                    .map_err(builder_error)?)
+            },
         )?;
     }
+    // Unconditional, like the string arm: no table can be read unless the tag
+    // matches, so a program with no ranges at all simply never takes this one.
+    // A range reaching a loop this way was iterated by its raw payload as a
+    // stop bound before the table existed; the payload is a row id now, so the
+    // bound comes from `pyib_range_ends`, and iterating it counts the real
+    // numbers instead of starting at zero.
+    end = emit_tagged_iter_end(
+        state,
+        unit,
+        iterable,
+        end,
+        &[TAG_RANGE],
+        "range",
+        |state, _| {
+            let id = emit_id_index(state, iterable.payload(), "range_iter_id")?;
+            let slot = emit_id_table_slot(
+                state,
+                state.range_ends_ptr,
+                state.f64_type.into(),
+                id,
+                "range_end",
+            )?;
+            Ok(state
+                .builder
+                .build_load(state.f64_type, slot, "range_iter_end")
+                .map_err(builder_error)?
+                .into_float_value())
+        },
+    )?;
     emit_tagged_iter_end(
         state,
         unit,
@@ -154,7 +198,13 @@ pub(crate) fn emit_runtime_iter_end<'ctx>(
         // `pyib_str_char_at` indexes by. This arm is the one `yield from` and a
         // loop over an untagged value take, so a byte count here yielded one
         // item per *byte*.
-        |state, _| emit_string_char_count(state, iterable.payload()),
+        |state, _| {
+            let chars = emit_string_char_count(state, iterable.payload())?;
+            Ok(state
+                .builder
+                .build_unsigned_int_to_float(chars, state.f64_type, "str_iter_len_f64")
+                .map_err(builder_error)?)
+        },
     )
 }
 

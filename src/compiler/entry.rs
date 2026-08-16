@@ -334,6 +334,14 @@ fn compile_units_inner(
     let dict_value_tags_ptr = extern_global(&module, ptr_type, "pyib_dict_value_tags");
     let dict_lengths_ptr = extern_global(&module, ptr_type, "pyib_dict_lengths");
 
+    // Declarations against runtime/containers.c, for the same reason as the
+    // list columns above: the range table lives there, and a program that never
+    // builds a range never calls the function that would grow it. Unconditional,
+    // like the object table's -- a declaration nothing references costs nothing.
+    let range_starts_ptr = extern_global(&module, ptr_type, "pyib_range_starts");
+    let range_ends_ptr = extern_global(&module, ptr_type, "pyib_range_ends");
+    let range_steps_ptr = extern_global(&module, ptr_type, "pyib_range_steps");
+
     // Attribute storage, same arrangement: defined in runtime/containers.c and
     // named here. An instance used to keep its attributes in a dict, which meant
     // building a key column, hashing every name and laying out a probe table at
@@ -854,6 +862,9 @@ fn compile_units_inner(
         dict_values_ptr,
         dict_value_tags_ptr,
         dict_lengths_ptr,
+        range_starts_ptr,
+        range_ends_ptr,
+        range_steps_ptr,
         slot_values_ptr,
         slot_tags_ptr,
         floor_fn,

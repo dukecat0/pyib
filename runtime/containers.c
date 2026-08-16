@@ -863,6 +863,67 @@ void pyib_dict_free_all(void) {
     pyib_dict_table_capacity = 0;
 }
 
+/* --------------------------------------------------------------- ranges */
+
+/* The range table: three columns, grow-only, and deliberately not a container
+ * like the two above.
+ *
+ * A range value is `TAG_RANGE` with a payload that is a row id here -- start,
+ * end and step side by side -- instead of the single stop bound it used to
+ * carry. That is what lets `for x in nums` count the real numbers when the
+ * range crossed an edge to get there: `MakeRange` minted the row where the
+ * bounds were built, and `GetIter` reads them back out wherever the value
+ * arrived from. See DESIGN.md, *A range's payload*.
+ *
+ * SHAPE. Three `double` columns, `pyib_range_starts[id]` etc. The payload is
+ * the row id with generation 0, which makes it a bare index -- no guard bits,
+ * because the row is never handed out twice. The table is grow-only: a range
+ * row owns no memory of its own, so there is nothing to reclaim, no free list
+ * to hand a row back to, and no generation to bump on the way out;
+ * `pyib_next_range_id` really is every range ever built. That is also why the
+ * rows are not allocation the collector's trigger counts: `pyib_gc_allocated`
+ * grows with *objects* the collector may be asked to free, and a row with
+ * nothing to free is not one of them.
+ *
+ * The growth is the same one-doubling as the containers above; ids are handed
+ * out one at a time, so `id` is never more than one past the end. */
+double *pyib_range_starts = NULL;
+double *pyib_range_ends = NULL;
+double *pyib_range_steps = NULL;
+int32_t pyib_next_range_id = 0;
+int32_t pyib_range_table_capacity = 0;
+
+/* Matches INITIAL_RANGE_TABLE_CAPACITY in src/compiler/types.rs. */
+#define PYIB_INITIAL_RANGE_TABLE_CAPACITY 256
+
+double pyib_range_new(double start, double end, double step) {
+    int32_t id = pyib_next_range_id;
+    if (id >= pyib_range_table_capacity) {
+        int32_t capacity =
+            grown_table_capacity(pyib_range_table_capacity, PYIB_INITIAL_RANGE_TABLE_CAPACITY);
+        pyib_range_starts = realloc(pyib_range_starts, (size_t)capacity * sizeof(double));
+        pyib_range_ends = realloc(pyib_range_ends, (size_t)capacity * sizeof(double));
+        pyib_range_steps = realloc(pyib_range_steps, (size_t)capacity * sizeof(double));
+        pyib_range_table_capacity = capacity;
+    }
+    pyib_range_starts[id] = start;
+    pyib_range_ends[id] = end;
+    pyib_range_steps[id] = step;
+    pyib_next_range_id = id + 1;
+    return pyib_id_pack(id, 0);
+}
+
+void pyib_range_free_all(void) {
+    free(pyib_range_starts);
+    free(pyib_range_ends);
+    free(pyib_range_steps);
+    pyib_range_starts = NULL;
+    pyib_range_ends = NULL;
+    pyib_range_steps = NULL;
+    pyib_next_range_id = 0;
+    pyib_range_table_capacity = 0;
+}
+
 /* ---------------------------------------------------- attribute slots */
 
 /* Where a class instance keeps its attributes.

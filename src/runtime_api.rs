@@ -288,6 +288,10 @@ runtime_api! {
     // put the packing in the one place that must not get it wrong.
     fn pyib_list_new() -> F64;
     fn pyib_dict_new() -> F64;
+    // A range's row, carrying start, end and step in three columns the module
+    // reads back through the externs. It is the one row that owns no memory, so
+    // there is no release -- see containers.c.
+    fn pyib_range_new(start: F64, end: F64, step: F64) -> F64;
     fn pyib_list_reserve(id: F64, index: I32) -> Void;
     fn pyib_dict_reserve(id: F64, index: I32) -> Void;
     fn pyib_list_append(id: F64, value: F64, tag: I32) -> Void;
@@ -318,6 +322,7 @@ runtime_api! {
     fn pyib_list_delete_at(id: F64, index: I32) -> Void;
     fn pyib_list_free_all() -> Void;
     fn pyib_dict_free_all() -> Void;
+    fn pyib_range_free_all() -> Void;
 
     // The P2 builtins -- runtime/builtins.c. Each is a loop or a format the
     // emitter used to have no form for, called with the value shape everything
