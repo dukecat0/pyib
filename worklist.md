@@ -1339,7 +1339,82 @@ with this task. `fib` is the only program long enough to measure compute.
 
 ---
 
-### Task 16: Carry the i64 subset across a list access — *only if a number moves*
+### Task 16: Carry the i64 subset across a list access — 🟢 GATE PASSED, not yet built
+
+> **The measurement this task was gated on has been taken, and it says do it.**
+> But it also says the spec below was wrong about *why*, and wrong about the
+> shape of the change. Both corrections are here; the spec is kept underneath
+> because its structure still holds.
+>
+> Five programs, n-queens at size 13, `clang -O2`, hyperfine 12 runs, σ ≤ 3 ms.
+> Each C version is a faithful model of one thing pyib does, built up in layers:
+>
+> | | time | what it adds |
+> |---|---|---|
+> | C, plain `double` arrays | 245.1 ms | the double-representation floor |
+> | C, `long` scalars, plain arrays | 192.3 ms | — the naive comparison |
+> | C + pyib's access path (bounds check, tag load, tag store, the three side tables) | 257.9 ms | **+12.8 ms** |
+> | C + that + the ±2^53 check on every result | 383.3 ms | **+125.4 ms** |
+> | **pyib today** | **410.6 ms** | +27.3 ms unaccounted |
+> | C, `long` scalars, *same access path, same 2^53 check* | **219.5 ms** | — the target |
+>
+> **The prize is 1.75x, not the 1.27x the naive `long`-against-`double` pair
+> suggests, and the reason is the overflow check rather than the arithmetic.**
+> pyib must trap when an integer result leaves ±2^53. On a double that is
+> `fabs` plus `fcmp` on the critical dependency chain — 125 ms, five times what
+> the entire tagged access path costs. On an i64 it is one `icmp` against a
+> constant on a value already in a general register. The check is mandatory
+> either way, so the representation that makes it cheap wins twice.
+>
+> Two things the layered table settles that guesswork got wrong:
+>
+> * **The access path is not the problem.** Bounds check, per-element tag load,
+>   tag store and the pointer-table indirection together cost 12.8 ms of 410.
+>   Building the same program with `-fno-strict-aliasing` — no alias-based
+>   hoisting of the table base pointers — changed nothing (257.8 against 257.3),
+>   so the base reloads are not it either.
+> * **`pyib_deep_equal` is not the problem.** `cols[col] == 0` compiles to an
+>   unconditional call to it, because the element type does not survive the
+>   parameter boundary — and rewriting the program's three comparisons to `< 1`
+>   to avoid that call moved 411.1 ms to 405.7 ms. 5 ms.
+>
+> And pyib at 410.6 is within 7% of 383.3, the faithful C model of everything it
+> emits. Task 10's finding — that pyib sits at its representation's floor and
+> the tags cost approximately nothing — **holds for this shape too**. There is
+> no overhead to hunt here. There is only the representation.
+>
+> **The implementation shape changes, and this is the part to read before
+> starting.** Requirement 1 below says to admit a subscript "on a list whose
+> element type is `AbstractType::Integer`". *No list in the target program has
+> one.* `cols` reaches `solve` as a parameter, and element types do not cross a
+> parameter boundary — which is Task 11's own recorded follow-up, and is exactly
+> why the tag is loaded at runtime and handed to `pyib_deep_equal`. Written as
+> specified, this task compiles to nothing on the program that motivates it.
+>
+> The route that does work needs no element types at all: **let the element stay
+> tagged.** In the target shape a loaded element is only ever compared against a
+> constant and only ever stored to from one, so the variant can load
+> `(double, i32)` and hand it to the same comparison helper the tagged path
+> uses, and `sitofp` an i64 on the way into a store. Only the *index* and the
+> scalars become i64 — which is where all 125 ms of the check lives. Arithmetic
+> *on* an element (`total = total + xs[k]`) stays out until element types cross
+> parameters, and that is then a second task with its own measurement.
+>
+> **What it costs to build**, in the order it has to happen:
+> 1. `IntVariant` carries a per-parameter kind rather than a count, and
+>    `declare` builds a mixed signature — `i64` for scalars, `double` for a list
+>    id. `emit_int_variant_call` converts per kind and only redirects when every
+>    argument matches.
+> 2. `eligible` admits a value tagged `List` as something the variant carries,
+>    plus `Subscript`, `SetSubscript`, and a `Cmp` whose operand is a subscript
+>    result of unknown tag.
+> 3. `emit` grows a second value domain for list ids beside `values:
+>    HashMap<ValueId, IntValue>`, and reuses `lists.rs`'s
+>    `emit_list_load_index` / `emit_list_store_index` and the tagged path's
+>    bounds check rather than open-coding either.
+>
+> None of that is deep, but it is the calling convention and the delicate half
+> of the compiler, so it wants its own run and the full suite twice.
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/compiler/int_specialize.rs`
@@ -1389,6 +1464,13 @@ python3.12 tests/fuzz_int_overflow.py       # must report exactly what it does t
 make compare
 ```
 Report the n-queens number and the C floor beside it. Revert if it did not move.
+
+The five C programs the table above was measured from are worth rebuilding
+rather than trusting: n-queens at size 13, each adding one layer of what pyib
+emits (plain doubles → pyib's access path → the ±2^53 check), plus the `long`
+version carrying the same access path and check. **411 ms → ~220 ms is the
+target**, and anything that lands above ~300 has not moved the thing the
+measurement says is there.
 
 ---
 
