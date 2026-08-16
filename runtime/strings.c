@@ -761,6 +761,108 @@ double pyib_str_replace(double subject, double from, double to) {
     return pyib_str_adopt(buffer, total);
 }
 
+/* -------------------------------------------------- padding (center, ljust, rjust, zfill) */
+
+/* The width is a *character* count, so the pad is `width - characters`, not
+ * `width - bytes`. The pad argument is validated by `pad_impl`, which is the
+ * only place the fill string is read, so a one-byte default can share the
+ * space, and a pad argument of more than one character is the TypeError CPython
+ * raises -- which the runtime cannot, so it traps with the same words. */
+static double pad_impl(double subject, int32_t width, double pad, bool has_pad, int32_t left,
+                       int32_t right) {
+    int32_t chars = pyib_str_char_count(subject);
+    if (width <= chars) {
+        return pyib_str_new(str_ptr(subject), str_len(subject));
+    }
+    const char *pad_bytes;
+    int32_t pad_len;
+    if (has_pad) {
+        pad_bytes = str_ptr(pad);
+        pad_len = str_len(pad);
+        if (pyib_str_char_count(pad) != 1) {
+            pyib_trap_math("The fill character must be exactly one character long");
+        }
+    } else {
+        pad_bytes = " ";
+        pad_len = 1;
+    }
+    int32_t source_len = str_len(subject);
+    int32_t total = source_len + (left + right) * pad_len;
+    char *buffer = pyib_str_alloc(total + 1);
+    int32_t out = 0;
+    for (int32_t i = 0; i < left; i++) {
+        memcpy(buffer + out, pad_bytes, (size_t)pad_len);
+        out += pad_len;
+    }
+    memcpy(buffer + out, str_ptr(subject), (size_t)source_len);
+    out += source_len;
+    for (int32_t i = 0; i < right; i++) {
+        memcpy(buffer + out, pad_bytes, (size_t)pad_len);
+        out += pad_len;
+    }
+    return pyib_str_adopt(buffer, total);
+}
+
+/* `s.ljust(width[, fill])`. */
+double pyib_str_ljust(double subject, int32_t width, bool has_pad, double pad) {
+    int32_t chars = pyib_str_char_count(subject);
+    if (width <= chars) {
+        return pyib_str_new(str_ptr(subject), str_len(subject));
+    }
+    return pad_impl(subject, width, pad, has_pad, 0, width - chars);
+}
+
+/* `s.rjust(width[, fill])`. */
+double pyib_str_rjust(double subject, int32_t width, bool has_pad, double pad) {
+    int32_t chars = pyib_str_char_count(subject);
+    if (width <= chars) {
+        return pyib_str_new(str_ptr(subject), str_len(subject));
+    }
+    return pad_impl(subject, width, pad, has_pad, width - chars, 0);
+}
+
+/* `s.center(width[, fill])`. The left pad is `extra / 2` plus one more when
+ * *both* the shortfall and the width are odd -- CPython's `left = extra / 2 +
+ * (extra & width & 1)` -- so the surplus pad lands on the left, not the right. */
+double pyib_str_center(double subject, int32_t width, bool has_pad, double pad) {
+    int32_t chars = pyib_str_char_count(subject);
+    if (width <= chars) {
+        return pyib_str_new(str_ptr(subject), str_len(subject));
+    }
+    int32_t extra = width - chars;
+    int32_t left = extra / 2 + (extra & width & 1);
+    return pad_impl(subject, width, pad, has_pad, left, extra - left);
+}
+
+/* `s.zfill(width)`.
+ *
+ * The pad goes *after* a leading `+` or `-`, which is the rule in CPython's
+ * source and not what the docstring says; both a bare `+` and a bare `-` get
+ * their zeros. */
+double pyib_str_zfill(double subject, int32_t width) {
+    const char *source = str_ptr(subject);
+    int32_t length = str_len(subject);
+    if (width <= pyib_str_char_count(subject)) {
+        return pyib_str_new(source, length);
+    }
+    int32_t leading = 0;
+    if (length > 0 && (source[0] == '+' || source[0] == '-')) {
+        leading = 1;
+    }
+    int32_t zeros = width - pyib_str_char_count(subject);
+    int32_t total = length + zeros;
+    char *buffer = pyib_str_alloc(total + 1);
+    int32_t out = 0;
+    if (leading) {
+        buffer[out++] = source[0];
+    }
+    for (int32_t i = 0; i < zeros; i++) {
+        buffer[out++] = '0';
+    }
+    memcpy(buffer + out, source + leading, (size_t)(length - leading));
+    return pyib_str_adopt(buffer, total);
+}
+
 /* ------------------------------------------------------------- building */
 
 double pyib_str_concat(double lhs, double rhs) {
@@ -1156,6 +1258,143 @@ double pyib_str_join(double separator, double items) {
         out += element_len;
     }
     return pyib_str_adopt(buffer, total);
+}
+
+/* `s.partition(sep)` and `s.rpartition(sep)`: the 3-tuple CPython shapes, as a
+ * list id the emitter tags `TAG_TUPLE`. An empty separator is the ValueError
+ * CPython raises ("empty separator") -- the runtime cannot, so it traps. Both
+ * scan with `pyib_str_find`, partition from the left and rpartition from the
+ * right (the last hit, found by remembering each match as the cursor walks). */
+double pyib_str_partition(double subject, double sep) {
+    int32_t length = str_len(subject);
+    int32_t sep_len = str_len(sep);
+    if (sep_len <= 0) {
+        pyib_trap_math("empty separator");
+    }
+    int32_t found = (int32_t)pyib_str_find(subject, sep);
+    int32_t hit = found < 0 ? length : found;
+    double list = pyib_list_new();
+    pyib_list_append(list, pyib_str_new(str_ptr(subject), hit), PYIB_TAG_STRING);
+    if (found < 0) {
+        pyib_list_append(list, pyib_str_new(str_ptr(subject), 0), PYIB_TAG_STRING);
+        pyib_list_append(list, pyib_str_new(str_ptr(subject), 0), PYIB_TAG_STRING);
+    } else {
+        pyib_list_append(list, pyib_str_new(str_ptr(subject) + hit, sep_len), PYIB_TAG_STRING);
+        pyib_list_append(list, pyib_str_new(str_ptr(subject) + hit + sep_len, length - hit - sep_len),
+                         PYIB_TAG_STRING);
+    }
+    return list;
+}
+
+double pyib_str_rpartition(double subject, double sep) {
+    const char *source = str_ptr(subject);
+    int32_t length = str_len(subject);
+    int32_t sep_len = str_len(sep);
+    if (sep_len <= 0) {
+        pyib_trap_math("empty separator");
+    }
+    int32_t last = -1;
+    int32_t cursor = 0;
+    while (cursor + sep_len <= length) {
+        int32_t found = (int32_t)pyib_str_find(
+            pyib_str_new(source + cursor, length - cursor), sep);
+        if (found < 0) {
+            break;
+        }
+        last = found + cursor;
+        cursor = last + sep_len;
+    }
+    double list = pyib_list_new();
+    if (last < 0) {
+        /* CPython's no-hit shape: `("", "", s)` -- the whole string is the
+         * "after" piece, which reads back the same way partition's `(s, "", "")`
+         * does when the pieces are printed rather than indexed. */
+        pyib_list_append(list, pyib_str_new(source, 0), PYIB_TAG_STRING);
+        pyib_list_append(list, pyib_str_new(source, 0), PYIB_TAG_STRING);
+        pyib_list_append(list, pyib_str_new(source, length), PYIB_TAG_STRING);
+    } else {
+        pyib_list_append(list, pyib_str_new(source, last), PYIB_TAG_STRING);
+        pyib_list_append(list, pyib_str_new(source + last, sep_len), PYIB_TAG_STRING);
+        pyib_list_append(list, pyib_str_new(source + last + sep_len, length - last - sep_len),
+                         PYIB_TAG_STRING);
+    }
+    return list;
+}
+
+/* `s.splitlines([keepends])`. CPython's `stringlib_splitlines`: a newline ends
+ * the line it follows, so a trailing one contributes no empty final piece, and
+ * `"\n".splitlines()` is `[""]` (the empty line before the terminator), while
+ * `"a\n"` is `["a"]`. With `keepends` the terminator is kept on the piece it
+ * follows. */
+double pyib_str_splitlines(double subject, bool keepends) {
+    const char *source = str_ptr(subject);
+    int32_t length = str_len(subject);
+    double list = pyib_list_new();
+    int32_t line_start = 0;
+    int32_t index = 0;
+    while (index < length) {
+        int32_t end = index + 1;
+        if (source[index] == '\r') {
+            if (index + 1 < length && source[index + 1] == '\n') {
+                end = index + 2;
+            }
+        } else if (source[index] != '\n') {
+            index++;
+            continue;
+        }
+        /* The piece runs from the start of the line to the terminator it
+         * follows, terminator included only under `keepends`. */
+        int32_t piece_end = keepends ? end : index;
+        pyib_list_append(list, pyib_str_new(source + line_start, piece_end - line_start),
+                         PYIB_TAG_STRING);
+        line_start = end;
+        index = end;
+    }
+    /* The trailing rule above: when the scan reached `length` (a terminator as
+     * the last byte, or none at all), `line_start` is already at the end, so
+     * there is no empty final piece to append. `"\n"` on the other hand left
+     * `line_start` after the newline -- still inside the string, so the empty
+     * line before it is emitted here. */
+    if (line_start < length) {
+        pyib_list_append(list, pyib_str_new(source + line_start, length - line_start),
+                         PYIB_TAG_STRING);
+    }
+    return list;
+}
+
+/* `s.rsplit(sep)`: the same pieces as `split` in the same order, scanned from
+ * the right and reversed into the list with direct writes into the backing
+ * arrays (the emitter reads them back as element ids). */
+double pyib_str_rsplit(double subject, double separator) {
+    const char *source = str_ptr(subject);
+    int32_t length = str_len(subject);
+    int32_t sep_len = str_len(separator);
+    double list = pyib_list_new();
+    int32_t end = length;
+    int32_t cursor = length;
+    while (cursor >= sep_len) {
+        if (matches_at(source, cursor - sep_len, str_ptr(separator), sep_len)) {
+            pyib_list_append(list, pyib_str_new(source + cursor, end - cursor), PYIB_TAG_STRING);
+            end = cursor - sep_len;
+            cursor = end;
+        } else {
+            cursor--;
+        }
+    }
+    pyib_list_append(list, pyib_str_new(source, end), PYIB_TAG_STRING);
+    /* The pieces were appended in reverse order; swap them in place. */
+    int32_t count = pyib_list_lengths[(int32_t)pyib_list_index(list)];
+    double *values = pyib_list_value_ptrs[(int32_t)pyib_list_index(list)];
+    int32_t *tags = pyib_list_tag_ptrs[(int32_t)pyib_list_index(list)];
+    for (int32_t i = 0; i < count / 2; i++) {
+        double tmp_value = values[i];
+        values[i] = values[count - 1 - i];
+        values[count - 1 - i] = tmp_value;
+        int32_t tmp_tag = tags[i];
+        tags[i] = tags[count - 1 - i];
+        tags[count - 1 - i] = tmp_tag;
+    }
+    return list;
 }
 
 /* Ids of "None", "True" and "False" in the constant table.

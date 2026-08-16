@@ -186,6 +186,14 @@ runtime_api! {
     fn pyib_str_strip_ws(subject: F64, left: Bool, right: Bool) -> F64;
     fn pyib_str_strip_chars(subject: F64, chars: F64, left: Bool, right: Bool) -> F64;
     fn pyib_str_replace(subject: F64, from: F64, to: F64) -> F64;
+    fn pyib_str_partition(subject: F64, sep: F64) -> F64;
+    fn pyib_str_rpartition(subject: F64, sep: F64) -> F64;
+    fn pyib_str_splitlines(subject: F64, keepends: Bool) -> F64;
+    fn pyib_str_rsplit(subject: F64, separator: F64) -> F64;
+    fn pyib_str_center(subject: F64, width: I32, has_pad: Bool, pad: F64) -> F64;
+    fn pyib_str_ljust(subject: F64, width: I32, has_pad: Bool, pad: F64) -> F64;
+    fn pyib_str_rjust(subject: F64, width: I32, has_pad: Bool, pad: F64) -> F64;
+    fn pyib_str_zfill(subject: F64, width: I32) -> F64;
     fn pyib_str_count(subject: F64, needle: F64) -> F64;
     fn pyib_str_find(subject: F64, needle: F64) -> F64;
     fn pyib_str_concat(lhs: F64, rhs: F64) -> F64;
@@ -552,6 +560,58 @@ mod tests {
         assert_eq!(text(unsafe { pyib_str_join(comma, joined[1]) }), "", "no elements, no separators");
         assert_eq!(text(unsafe { pyib_str_join(comma, joined[2]) }), "he", "one element, no separators");
         assert_eq!(text(unsafe { pyib_str_join(empty, joined[0]) }), "helo");
+
+        // partition / rpartition: the 3-tuple around the first / last hit, and
+        // the `(s, "", "")` / `("", "", s)` shapes when the separator is absent.
+        assert_eq!(pieces(unsafe { pyib_str_partition(a_b_c, comma) }), ["a", ",", "b,c"]);
+        assert_eq!(pieces(unsafe { pyib_str_partition(a_trail, comma) }), ["a", ",", ""]);
+        assert_eq!(pieces(unsafe { pyib_str_partition(hello, comma) }), ["hello", "", ""]);
+        assert_eq!(pieces(unsafe { pyib_str_rpartition(a_b_c, comma) }), ["a,b", ",", "c"]);
+        assert_eq!(pieces(unsafe { pyib_str_rpartition(a_gap_b, comma) }), ["a,", ",", "b"]);
+        assert_eq!(pieces(unsafe { pyib_str_rpartition(hello, comma) }), ["", "", "hello"]);
+
+        // rsplit: the same pieces as `split`, scanned from the end.
+        assert_eq!(pieces(unsafe { pyib_str_rsplit(a_b_c, comma) }), ["a", "b", "c"]);
+        assert_eq!(pieces(unsafe { pyib_str_rsplit(a_gap_b, comma) }), ["a", "", "b"]);
+        assert_eq!(pieces(unsafe { pyib_str_rsplit(hello, comma) }), ["hello"]);
+
+        // splitlines on the three terminators, terminator dropped or kept. The
+        // boundary rule is CPython's `stringlib_splitlines`: a trailing newline
+        // contributes no empty last line, so `"a\n"` is one line while `"\n"`
+        // is two empties.
+        let a_nl_b = unsafe { pyib_str_new(b"a\nb".as_ptr(), 3) };
+        assert_eq!(pieces(unsafe { pyib_str_splitlines(a_nl_b, false) }), ["a", "b"]);
+        let a_crlf_b = unsafe { pyib_str_new(b"a\r\nb".as_ptr(), 4) };
+        assert_eq!(pieces(unsafe { pyib_str_splitlines(a_crlf_b, false) }), ["a", "b"]);
+        let a_crlf_b_kept = unsafe { pyib_str_new(b"a\r\nb".as_ptr(), 4) };
+        assert_eq!(pieces(unsafe { pyib_str_splitlines(a_crlf_b_kept, true) }), ["a\r\n", "b"]);
+        let bare_nl = unsafe { pyib_str_new(b"\n".as_ptr(), 1) };
+        assert_eq!(pieces(unsafe { pyib_str_splitlines(bare_nl, false) }), [""]);
+        let trailing_nl = unsafe { pyib_str_new(b"a\n".as_ptr(), 2) };
+        assert_eq!(pieces(unsafe { pyib_str_splitlines(trailing_nl, false) }), ["a"]);
+        assert_eq!(pieces(unsafe { pyib_str_splitlines(empty, false) }), Vec::<String>::new());
+
+        // Padding counts *characters*, so the two-byte "é" is one: `ljust(3)`
+        // adds two spaces, not one.
+        let e_acute = unsafe { pyib_str_new(b"\xc3\xa9".as_ptr(), 2) };
+        assert_eq!(text(unsafe { pyib_str_ljust(e_acute, 3, false, 0.0) }), "é  ");
+        assert_eq!(text(unsafe { pyib_str_rjust(e_acute, 3, false, 0.0) }), "  é");
+        assert_eq!(text(unsafe { pyib_str_center(e_acute, 3, false, 0.0) }), " é ");
+        assert_eq!(text(unsafe { pyib_str_center(e_acute, 4, false, 0.0) }), " é  ");
+        // An explicit one-character fill, and a width already met (a fresh copy).
+        assert_eq!(text(unsafe { pyib_str_ljust(hello, 10, true, x) }), "helloxxxxx");
+        assert_eq!(text(unsafe { pyib_str_rjust(hello, 10, true, x) }), "xxxxxhello");
+        assert_eq!(text(unsafe { pyib_str_ljust(hello, 5, false, 0.0) }), "hello");
+
+        // zfill: the zeros go after a leading sign, which is CPython's rule and
+        // not what the docstring says.
+        assert_eq!(text(unsafe { pyib_str_zfill(hello, 8) }), "000hello");
+        assert_eq!(text(unsafe { pyib_str_zfill(a_b_c, 6) }), "0a,b,c");
+        let signed = unsafe { pyib_str_new(b"-42".as_ptr(), 3) };
+        assert_eq!(text(unsafe { pyib_str_zfill(signed, 6) }), "-00042");
+        let signed_plus = unsafe { pyib_str_new(b"+7".as_ptr(), 2) };
+        assert_eq!(text(unsafe { pyib_str_zfill(signed_plus, 4) }), "+007");
+        assert_eq!(text(unsafe { pyib_str_zfill(hello, 3) }), "hello");
 
         // Concatenation and number rendering: nine and two call sites in the
         // emitter respectively, and neither had any coverage below the

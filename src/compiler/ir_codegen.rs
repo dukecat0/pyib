@@ -580,19 +580,28 @@ ir::Inst::GetIter { iterable, .. } => {
 }
                 ir::Inst::CallMethod { obj, name, args, kwnames, .. } => {
                     // `format` substitutes into a template that has to be a
-                    // compile-time constant, and takes exactly one argument.
-                    // Both are `emit_string_format`'s errors, which on this path
-                    // would be fatal rather than a fallback.
+                    // compile-time constant, and validates the whole template
+                    // -- the placeholder count, the refusal of positional
+                    // `{0}` and named `{name}` -- with the same checker the
+                    // emitter uses. Both are `emit_string_format`'s errors,
+                    // which on this path would be fatal rather than a
+                    // fallback.
                     if matches!(method_kind(state, tags.tag(*obj), name), Some(BuiltinMethod::Format))
                     {
-                        if args.len() != 1 {
-                            return Err(format!("format takes one argument, got {}", args.len()));
-                        }
-                        if !block.insts.iter().any(|earlier| {
-                            matches!(earlier, ir::Inst::Const { dst, value: ir::Const::Str(_) } if dst == obj)
-                        }) {
+                        let template = block.insts.iter().find_map(|earlier| {
+                            match earlier {
+                                ir::Inst::Const { dst, value: ir::Const::Str(text) }
+                                    if dst == obj =>
+                                {
+                                    Some(text.as_str())
+                                }
+                                _ => None,
+                            }
+                        });
+                        let Some(template_text) = template else {
                             return Err("format on a template that is not a constant".to_owned());
-                        }
+                        };
+                        check_format_template(template_text, args.len())?;
                     }
                     // A settled tag wins over the user-method rules, which is
                     // the order `emit_load_attr` uses -- and it has to be: a
@@ -2531,11 +2540,11 @@ fn emit_inst<'ctx>(
                     emit_shared_method(state, scratch, &instruction, name, bound)?
                 }
                 // The template is the receiver and has to be a constant, which
-                // `can_emit` already checked; the emitter pops both itself.
+                // `can_emit` already checked; the emitter pops it and reads all
+                // the arguments.
                 Some(BuiltinMethod::Format) => {
                     let template = pop_value_info(state, scratch)?;
-                    let formatted =
-                        emit_string_format(state, &instruction, template, bound[0])?;
+                    let formatted = emit_string_format(state, &instruction, template, &bound)?;
                     push_value(state, scratch, formatted)?
                 }
                 Some(BuiltinMethod::List) => {

@@ -173,7 +173,7 @@ pub(crate) fn emit_string_format<'ctx>(
     state: &mut CompilerState<'ctx>,
     instruction: &PyInstruction,
     template: StackValueInfo<'ctx>,
-    arg: StackValueInfo<'ctx>,
+    args: &[StackValueInfo<'ctx>],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let Some(template_id) = template
         .known_string_id
@@ -184,17 +184,169 @@ pub(crate) fn emit_string_format<'ctx>(
             "format template must be a known string constant",
         ));
     };
-    if let Some(arg_id) = arg
-        .known_string_id
-        .or_else(|| const_string_id(state, arg.runtime.payload()))
-    {
-        let rendered =
-            state.string_values[template_id].replacen("{}", &state.string_values[arg_id], 1);
-        return runtime_string_value(state, string_id(state, &rendered)?);
-    }
-    // The argument is only known at runtime; substitute on the heap.
     let template_text = state.string_values[template_id].clone();
-    emit_format_substitute(state, &template_text, "{}", arg)
+    let pieces =
+        split_format_template(&template_text).map_err(|message| error_at(instruction, message))?;
+    if pieces.len() - 1 != args.len() {
+        return Err(error_at(
+            instruction,
+            format!(
+                "format template has {} placeholder(s) but {} argument(s)",
+                pieces.len() - 1,
+                args.len()
+            ),
+        ));
+    }
+
+    // Every argument a compile-time constant lets the whole template fold to
+    // one constant -- but only if that exact combination was interned up front
+    // (`interned_fold_id`). A miss is a fallback rather than an error: the heap
+    // path below builds the same string.
+    let arg_texts: Option<Vec<&str>> = args
+        .iter()
+        .map(|arg| {
+            let id = arg
+                .known_string_id
+                .or_else(|| const_string_id(state, arg.runtime.payload()))?;
+            Some(state.string_values[id].as_str())
+        })
+        .collect();
+    if let Some(texts) = arg_texts {
+        let mut combined = pieces[0].clone();
+        for (index, text) in texts.iter().enumerate() {
+            combined.push_str(text);
+            combined.push_str(&pieces[index + 1]);
+        }
+        if let Some(id) = interned_fold_id(state, &combined) {
+            return runtime_string_value(state, id);
+        }
+    }
+
+    // At least one argument is only known at runtime. Build the string on the
+    // heap from the same interleaving `emit_string_parts` gives an f-string:
+    // each literal piece becomes a fresh heap string, the arguments sit between
+    // them (each converted with `str()`), and the whole is concatenated left
+    // to right.
+    let mut parts: Vec<StackValueInfo<'ctx>> = Vec::with_capacity(pieces.len() + args.len());
+    for (index, piece) in pieces.iter().enumerate() {
+        parts.push(literal_string_info(state, piece)?);
+        if index < args.len() {
+            parts.push(args[index]);
+        }
+    }
+    emit_string_parts(state, parts)
+}
+
+/// Split a `str.format` template into its literal pieces, one more than the
+/// number of `{}` placeholders. `{{` and `}}` unescape to a literal brace, the
+/// way CPython's mini-language writes one.
+///
+/// The shapes `format` refuses are rejected here with a message naming which:
+/// a positional `{0}` and a named `{name}` are separate features pyib does not
+/// implement, and a lone `{` or `}` cannot be a placeholder.
+fn split_format_template(template: &str) -> Result<Vec<String>, String> {
+    let bytes = template.as_bytes();
+    let mut pieces = Vec::new();
+    let mut literal_start = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'{' {
+            if index + 1 < bytes.len() && bytes[index + 1] == b'{' {
+                index += 2;
+                continue;
+            }
+            let mut end = index + 1;
+            while end < bytes.len() && bytes[end] != b'}' {
+                end += 1;
+            }
+            if end >= bytes.len() {
+                return Err("format template has a single '{'".to_owned());
+            }
+            let field = &template[index + 1..end];
+            if !field.is_empty() {
+                let named = field.chars().any(|c| !c.is_ascii_digit());
+                let kind = if named { "named field" } else { "positional index" };
+                return Err(format!("format {kind} '{{{field}}}' is not supported"));
+            }
+            pieces.push(unescape_format_literal(&template[literal_start..index]));
+            index = end + 1;
+            literal_start = index;
+        } else if bytes[index] == b'}' {
+            if index + 1 < bytes.len() && bytes[index + 1] == b'}' {
+                index += 2;
+                continue;
+            }
+            return Err("format template has a single '}'".to_owned());
+        } else {
+            index += 1;
+        }
+    }
+    pieces.push(unescape_format_literal(&template[literal_start..]));
+    Ok(pieces)
+}
+
+/// A literal span of a format template: `{{` and `}}` collapse to a single
+/// brace. The span is only ever sliced between placeholders, so every `{{` or
+/// `}}` inside it is an escape rather than a boundary.
+fn unescape_format_literal(text: &str) -> String {
+    text.replace("{{", "{").replace("}}", "}")
+}
+
+/// The `format` checks `can_emit` has to run before emission: the template
+/// parses, and the placeholder count matches the argument count. Emission
+/// errors are fatal on the IR path rather than a fallback, so the two share one
+/// validator instead of letting a template `can_emit` accepted reach
+/// `emit_string_format` and fail there.
+pub(crate) fn check_format_template(template: &str, argc: usize) -> Result<(), String> {
+    let pieces = split_format_template(template)?;
+    if pieces.len() - 1 == argc {
+        Ok(())
+    } else {
+        Err(format!(
+            "format template has {} placeholder(s) but {} argument(s)",
+            pieces.len() - 1,
+            argc
+        ))
+    }
+}
+
+/// A literal segment of a format template as a `StackValueInfo` whose runtime
+/// value is a fresh heap string. Template pieces are not interned constants --
+/// only the whole template is -- so they cross to the runtime as pointers to
+/// module globals, the same way `emit_format_substitute` ships its halves.
+fn literal_string_info<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    text: &str,
+) -> Result<StackValueInfo<'ctx>, String> {
+    let ptr = state
+        .builder
+        .build_global_string_ptr(text, "fmt_literal")
+        .map_err(builder_error)?
+        .as_pointer_value();
+    let id = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_str_new"),
+            &[
+                ptr.into(),
+                state
+                    .i32_type
+                    .const_int(text.len() as u64, false)
+                    .into(),
+            ],
+            "fmt_literal_new",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_new returned void".to_owned())?
+        .into_float_value();
+    Ok(StackValueInfo {
+        runtime: RuntimeValue::new(id, tag_const(state, TAG_STRING)),
+        known_string_id: None,
+        known_tag: Some(TAG_STRING),
+        known_argparser_id: None,
+    })
 }
 
 pub(crate) fn push_string_id<'ctx>(

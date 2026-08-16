@@ -626,6 +626,14 @@ pub(crate) fn is_string_method(name: &str) -> bool {
             | "split"
             | "join"
             | "replace"
+            | "partition"
+            | "rpartition"
+            | "zfill"
+            | "center"
+            | "ljust"
+            | "rjust"
+            | "splitlines"
+            | "rsplit"
     )
 }
 
@@ -730,6 +738,137 @@ pub(crate) fn emit_string_method<'ctx>(
                     args[1].runtime.payload().into(),
                 ],
                 TAG_STRING,
+            )?
+        }
+        // partition / rpartition hand the emitter a list id holding three
+        // pieces, which is tagged `TAG_TUPLE` -- the tuple and the list share
+        // the same row tables, so no tuple-specific machinery exists.
+        "partition" => {
+            expect(1)?;
+            if !state.uses_list {
+                return Err(error_at(
+                    instruction,
+                    "str.partition() needs list support, which this program does not enable",
+                ));
+            }
+            emit_rt_string(
+                state,
+                "pyib_str_partition",
+                &[receiver.payload().into(), args[0].runtime.payload().into()],
+                TAG_TUPLE,
+            )?
+        }
+        "rpartition" => {
+            expect(1)?;
+            if !state.uses_list {
+                return Err(error_at(
+                    instruction,
+                    "str.rpartition() needs list support, which this program does not enable",
+                ));
+            }
+            emit_rt_string(
+                state,
+                "pyib_str_rpartition",
+                &[receiver.payload().into(), args[0].runtime.payload().into()],
+                TAG_TUPLE,
+            )?
+        }
+        "zfill" => {
+            expect(1)?;
+            emit_rt_string(
+                state,
+                "pyib_str_zfill",
+                &[
+                    receiver.payload().into(),
+                    state
+                        .builder
+                        .build_float_to_signed_int(args[0].runtime.payload(), state.i32_type, "zfill_width")
+                        .map_err(builder_error)?
+                        .into(),
+                ],
+                TAG_STRING,
+            )?
+        }
+        "center" | "ljust" | "rjust" => {
+            if args.len() > 2 {
+                return Err(error_at(
+                    instruction,
+                    format!("str.{name}() takes at most two arguments, got {}", args.len()),
+                ));
+            }
+            // The width is an int; the optional second argument is the fill
+            // character, passed with a flag rather than a sentinel id.
+            let (has_pad, pad_payload) = match args.len() {
+                2 => (
+                    state.context.bool_type().const_int(1, false),
+                    args[1].runtime.payload(),
+                ),
+                _ => (
+                    state.context.bool_type().const_int(0, false),
+                    state.f64_type.const_float(0.0),
+                ),
+            };
+            emit_rt_string(
+                state,
+                &format!("pyib_str_{name}"),
+                &[
+                    receiver.payload().into(),
+                    state
+                        .builder
+                        .build_float_to_signed_int(args[0].runtime.payload(), state.i32_type, "pad_width")
+                        .map_err(builder_error)?
+                        .into(),
+                    has_pad.into(),
+                    pad_payload.into(),
+                ],
+                TAG_STRING,
+            )?
+        }
+        "splitlines" => {
+            if args.len() > 1 {
+                return Err(error_at(
+                    instruction,
+                    format!("str.splitlines() takes at most one argument, got {}", args.len()),
+                ));
+            }
+            if !state.uses_list {
+                return Err(error_at(
+                    instruction,
+                    "str.splitlines() needs list support, which this program does not enable",
+                ));
+            }
+            let keepends = match args.first() {
+                Some(arg) => state
+                    .builder
+                    .build_float_compare(
+                        FloatPredicate::ONE,
+                        arg.runtime.payload(),
+                        state.f64_type.const_float(0.0),
+                        "splitlines_keepends",
+                    )
+                    .map_err(builder_error)?,
+                None => state.context.bool_type().const_zero(),
+            };
+            emit_rt_string(
+                state,
+                "pyib_str_splitlines",
+                &[receiver.payload().into(), keepends.into()],
+                TAG_LIST,
+            )?
+        }
+        "rsplit" => {
+            expect(1)?;
+            if !state.uses_list {
+                return Err(error_at(
+                    instruction,
+                    "str.rsplit() needs list support, which this program does not enable",
+                ));
+            }
+            emit_rt_string(
+                state,
+                "pyib_str_rsplit",
+                &[receiver.payload().into(), args[0].runtime.payload().into()],
+                TAG_LIST,
             )?
         }
         // CPython also takes optional `start`/`end` bounds; `expect` rejects

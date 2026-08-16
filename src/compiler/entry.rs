@@ -54,10 +54,13 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
                         "append" | "pop" | "count" | "index" | "sort" | "reverse" => {
                             uses_list = true
                         }
-                        // `split` builds a list and `join` consumes one. Both
-                        // are string methods here; the `os.path` functions of
-                        // the same names are the registry's business below.
-                        "split" | "join" => uses_list = true,
+                        // `split`/`rsplit`/`splitlines` build a list (and
+                        // `partition`/`rpartition` a tuple, which lives in the
+                        // same tables); `join` consumes one. All are string
+                        // methods here; the `os.path` functions of the same
+                        // names are the registry's business below.
+                        "split" | "join" | "partition" | "rpartition" | "splitlines"
+                        | "rsplit" => uses_list = true,
                         // `.keys()`/`.values()`/`.items()` build a fresh list
                         // (`.items()` a list of tuples), regardless of whether
                         // the program otherwise ever builds one.

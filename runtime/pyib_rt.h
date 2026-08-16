@@ -234,6 +234,20 @@ double pyib_str_upper(double subject);
 double pyib_str_strip_ws(double subject, bool left, bool right);
 double pyib_str_strip_chars(double subject, double chars, bool left, bool right);
 double pyib_str_replace(double subject, double from, double to);
+/* Splitting around a separator: `partition`/`rpartition` return a 3-piece list
+ * id the emitter tags `TAG_TUPLE`; `splitlines` drops (or keeps, with
+ * `keepends`) each line terminator; `rsplit` is `split` scanned from the right. */
+double pyib_str_partition(double subject, double sep);
+double pyib_str_rpartition(double subject, double sep);
+double pyib_str_splitlines(double subject, bool keepends);
+double pyib_str_rsplit(double subject, double separator);
+/* Padding family. `width` is a *character* count, so non-ASCII pads by more
+ * than its byte length would suggest; the optional `pad` is a string id the
+ * caller passes along with a `has_pad` flag (no sentinel id for "none"). */
+double pyib_str_center(double subject, int32_t width, bool has_pad, double pad);
+double pyib_str_ljust(double subject, int32_t width, bool has_pad, double pad);
+double pyib_str_rjust(double subject, int32_t width, bool has_pad, double pad);
+double pyib_str_zfill(double subject, int32_t width);
 /* Number of non-overlapping occurrences, as a number payload. */
 double pyib_str_count(double subject, double needle);
 /* Byte offset of the first occurrence, or -1. The caller raises ValueError. */
