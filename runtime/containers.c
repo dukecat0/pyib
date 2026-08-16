@@ -440,6 +440,17 @@ double pyib_list_min_max(double id_value, bool want_max, int32_t *out_tag) {
     return best;
 }
 
+/* `min(a, b)` / `max(a, b)`: the two-argument form. The winning element's tag
+ * goes out through `out_tag`, exactly as the list form does, and equal elements
+ * keep the first argument -- which is what CPython returns. */
+double pyib_pair_min_max(double a, int32_t a_tag, double b, int32_t b_tag,
+                         bool want_max, int32_t *out_tag) {
+    int32_t order = pyib_value_cmp(b, b_tag, a, a_tag);
+    bool b_wins = want_max ? order > 0 : order < 0;
+    *out_tag = b_wins ? b_tag : a_tag;
+    return b_wins ? b : a;
+}
+
 /* Copy every element into a fresh list, optionally back to front. Backs
  * `list(xs)`, `tuple(xs)`, `xs.copy()` and `reversed(xs)`; the caller tags the
  * result, which is what makes the list and tuple cases the same code. */

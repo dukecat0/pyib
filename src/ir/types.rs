@@ -685,6 +685,10 @@ pub enum Builtin {
     Ord,
     Chr,
     Hex,
+    /// `map(fn, xs)`: a fresh list of `fn(x)` for each element, in order. Not
+    /// lazy like CPython's `map`, but a list is the shape every consumer pyib
+    /// has (`sum`, a `for` loop) expects, so that is what it builds.
+    Map,
 }
 
 impl Builtin {
@@ -719,6 +723,7 @@ impl Builtin {
             Builtin::Ord => "ord",
             Builtin::Chr => "chr",
             Builtin::Hex => "hex",
+            Builtin::Map => "map",
         }
     }
 
@@ -763,6 +768,7 @@ impl Builtin {
             "ord" => Some(Builtin::Ord),
             "chr" => Some(Builtin::Chr),
             "hex" => Some(Builtin::Hex),
+            "map" => Some(Builtin::Map),
             _ => None,
         }
     }

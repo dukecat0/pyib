@@ -624,7 +624,7 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
             // build fresh tuples inside a fresh list, and `divmod` builds a
             // fresh tuple. All four are this frame's allocation, so they get
             // released by the region like the copy builtins.
-            Builtin::Sorted | Builtin::Enumerate | Builtin::Zip => Some("list"),
+            Builtin::Sorted | Builtin::Enumerate | Builtin::Zip | Builtin::Map => Some("list"),
             Builtin::DivMod => Some("tuple"),
             Builtin::Dict => Some("dict"),
             // `repr(x)` renders into a fresh string; `chr`/`hex` build one too.

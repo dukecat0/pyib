@@ -1273,3 +1273,126 @@ pub(crate) fn emit_list_min_max<'ctx>(
     Ok(RuntimeValue::new(value, tag))
 }
 
+/// `min(a, b)` / `max(a, b)`, the two-argument form. The winning element's tag
+/// is the same property of the winner as the list form's, so it comes back the
+/// same way -- through `out_tag`.
+pub(crate) fn emit_pair_min_max<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &UnitState<'ctx>,
+    a: RuntimeValue<'ctx>,
+    b: RuntimeValue<'ctx>,
+    want_max: bool,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let tag_slot = state
+        .builder
+        .build_alloca(state.i32_type, "pair_min_max_tag")
+        .map_err(builder_error)?;
+    let value = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_pair_min_max"),
+            &[
+                a.payload().into(),
+                a.tag().into(),
+                b.payload().into(),
+                b.tag().into(),
+                state.context.bool_type().const_int(want_max as u64, false).into(),
+                tag_slot.into(),
+            ],
+            "pair_min_max",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_pair_min_max returned void".to_owned())?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_slot, "pair_min_max_tag_load")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue::new(value, tag))
+}
+
+/// `map(fn, xs)`: call `fn` once per element and collect the results into a
+/// fresh list, in order. The callee is a runtime `TAG_FUNCTION` value, so each
+/// call dispatches through the same switch `CallValue` uses; if the callee
+/// raises, the propagation check sends it onward exactly as a direct call
+/// would. The result is a list even when `xs` is a tuple, so `sum(map(...))`
+/// composes unchanged.
+pub(crate) fn emit_map_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    callee: StackValueInfo<'ctx>,
+    iterable: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let out = allocate_list(state, unit)?;
+    let out_rv = RuntimeValue::new(out, tag_const(state, TAG_LIST));
+    let length = emit_list_length(state, unit, iterable)?;
+
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "missing function for map loop"))?;
+    let loop_cond = state.context.append_basic_block(function, "map_loop_cond");
+    let loop_body = state.context.append_basic_block(function, "map_loop_body");
+    let loop_after = state.context.append_basic_block(function, "map_loop_after");
+
+    let index_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "map_index")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(loop_cond)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(loop_cond);
+    let index = state
+        .builder
+        .build_load(state.i32_type, index_ptr, "map_index_load")
+        .map_err(builder_error)?
+        .into_int_value();
+    let in_range = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SLT, index, length, "map_in_range")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(in_range, loop_body, loop_after)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(loop_body);
+    let item = emit_list_load_index(state, unit, iterable, index)?;
+    let arg = StackValueInfo {
+        runtime: item,
+        known_string_id: None,
+        known_tag: None,
+        known_argparser_id: None,
+    };
+    let result = emit_dynamic_function_call(state, unit, instruction, callee, &[arg])?;
+    emit_propagation_check(state, unit, instruction)?;
+    emit_list_append_value(state, unit, out_rv, result)?;
+    let next = state
+        .builder
+        .build_int_add(index, state.i32_type.const_int(1, false), "map_index_next")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(index_ptr, next)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(loop_cond)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(loop_after);
+    Ok(out_rv)
+}
+

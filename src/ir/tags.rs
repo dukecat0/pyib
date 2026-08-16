@@ -237,7 +237,7 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         Builtin::Open => Tag::File,
         // Always a fresh list: `sorted` and `enumerate` build one, and `zip`
         // builds a list of tuples.
-        Builtin::Sorted | Builtin::Enumerate | Builtin::Zip => Tag::List,
+        Builtin::Sorted | Builtin::Enumerate | Builtin::Zip | Builtin::Map => Tag::List,
         // `any`/`all` answer a bool.
         Builtin::Any | Builtin::All => Tag::Bool,
         // `round(x)` is an int; `round(x, n)` follows the argument, so the

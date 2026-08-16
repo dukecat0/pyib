@@ -877,7 +877,7 @@ ir::Inst::GetIter { iterable, .. } => {
                     }
                     if matches!(
                         builtin,
-                        ir::Builtin::Pow | ir::Builtin::DivMod | ir::Builtin::Zip
+                        ir::Builtin::Pow | ir::Builtin::DivMod | ir::Builtin::Zip | ir::Builtin::Map
                     ) && args.len() != 2
                     {
                         return Err(format!(
@@ -892,6 +892,19 @@ ir::Inst::GetIter { iterable, .. } => {
                             args.len()
                         ));
                     }
+                    // `min`/`max` take a sequence or two values, and the two
+                    // forms emit differently (`emit_pair_min_max` vs
+                    // `emit_list_min_max`), so the arity is checked and then
+                    // branched on at emission.
+                    if matches!(builtin, ir::Builtin::Min | ir::Builtin::Max)
+                        && !(1..=2).contains(&args.len())
+                    {
+                        return Err(format!(
+                            "{} takes one or two arguments, got {}",
+                            builtin.name(),
+                            args.len()
+                        ));
+                    }
                     if !matches!(
                         builtin,
                         ir::Builtin::Print
@@ -903,6 +916,9 @@ ir::Inst::GetIter { iterable, .. } => {
                             | ir::Builtin::DivMod
                             | ir::Builtin::Zip
                             | ir::Builtin::IsInstance
+                            | ir::Builtin::Min
+                            | ir::Builtin::Max
+                            | ir::Builtin::Map
                     ) && args.len() != 1
                     {
                         return Err(format!(
@@ -2889,7 +2905,17 @@ fn emit_inst<'ctx>(
                 ir::Builtin::Sum => emit_list_sum(state, scratch, bound[0].runtime)?,
                 ir::Builtin::Min | ir::Builtin::Max => {
                     let want_max = matches!(builtin, ir::Builtin::Max);
-                    emit_list_min_max(state, scratch, bound[0].runtime, want_max)?
+                    if args.len() == 2 {
+                        emit_pair_min_max(
+                            state,
+                            scratch,
+                            bound[0].runtime,
+                            bound[1].runtime,
+                            want_max,
+                        )?
+                    } else {
+                        emit_list_min_max(state, scratch, bound[0].runtime, want_max)?
+                    }
                 }
                 ir::Builtin::Bool => {
                     let bit = emit_truthy(state, scratch, bound[0])?;
@@ -3158,6 +3184,13 @@ fn emit_inst<'ctx>(
                         .ok_or_else(|| "pyib_zip2 returned void".to_owned())?
                         .into_float_value();
                     RuntimeValue::new(out, tag_const(state, TAG_LIST))
+                }
+                // `map(fn, xs)`: call `fn` once per element, collecting the
+                // results into a fresh list. The loop is emitted here because
+                // the callee is a runtime function value -- see emit_map_call.
+                ir::Builtin::Map => {
+                    let instruction = placeholder_instruction("CALL", 0);
+                    emit_map_call(state, scratch, &instruction, bound[0], bound[1].runtime)?
                 }
                 // `dict()`: an empty dict, through the same allocator every
                 // dict literal uses.
