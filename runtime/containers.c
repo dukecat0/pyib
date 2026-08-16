@@ -754,6 +754,64 @@ void pyib_dict_store(double id_value, double key, int32_t key_tag, double value,
     dict_index_insert(id, length, hash);
 }
 
+/* `update(src)`: merge every entry of `src` into this dict. Each entry goes
+ * through `pyib_dict_store`, which already gets insertion order right -- an
+ * existing key is updated where it sits, a genuinely new one appends at the
+ * end in `src`'s order -- so a walk of `src`'s columns is all this needs to
+ * be. There is nothing to do when `src` is empty, and the walk reads `src`'s
+ * own columns while `pyib_dict_store` may grow this dict's, which is safe
+ * because the two share no storage. */
+void pyib_dict_update(double dst_value, double src_value) {
+    int32_t src = pyib_dict_index(src_value);
+    int32_t length = pyib_dict_lengths[src];
+    for (int32_t i = 0; i < length; i++) {
+        pyib_dict_store(dst_value,
+                        pyib_dict_key_values[src][i], pyib_dict_key_tags[src][i],
+                        pyib_dict_values[src][i], pyib_dict_value_tags[src][i]);
+    }
+}
+
+/* `setdefault(key, default)`: the existing value when `key` is there,
+ * otherwise `default`, which is inserted first. The answer's tag comes back
+ * through `*out_tag`, the payload as the return value, the same shape
+ * `pyib_list_sum` uses. */
+double pyib_dict_setdefault(double id_value, double key, int32_t key_tag,
+                            double default_value, int32_t default_tag,
+                            int32_t *out_tag) {
+    int32_t id = pyib_dict_index(id_value);
+    uint32_t hash = (uint32_t)pyib_hash_value(key, key_tag);
+    int32_t found = dict_find_hashed(id, key, key_tag, hash);
+    if (found >= 0) {
+        *out_tag = pyib_dict_value_tags[id][found];
+        return pyib_dict_values[id][found];
+    }
+    pyib_dict_store(id_value, key, key_tag, default_value, default_tag);
+    *out_tag = default_tag;
+    return default_value;
+}
+
+/* `pop`'s removal half: drop the entry at `index`, shifting the columns down
+ * one and rebuilding the probe table, whose stored entry indices all moved.
+ * The caller already read the value and tag out of the columns before this
+ * runs, so nothing needs to come back. An out-of-range `index` (the miss
+ * sentinel u32::MAX, which is -1 as an i32) is a no-op. */
+void pyib_dict_remove_at(double id_value, int32_t index) {
+    int32_t id = pyib_dict_index(id_value);
+    int32_t length = pyib_dict_lengths[id];
+    if (index < 0 || index >= length) {
+        return;
+    }
+    for (int32_t i = index + 1; i < length; i++) {
+        pyib_dict_key_values[id][i - 1] = pyib_dict_key_values[id][i];
+        pyib_dict_key_tags[id][i - 1] = pyib_dict_key_tags[id][i];
+        pyib_dict_key_hashes[id][i - 1] = pyib_dict_key_hashes[id][i];
+        pyib_dict_values[id][i - 1] = pyib_dict_values[id][i];
+        pyib_dict_value_tags[id][i - 1] = pyib_dict_value_tags[id][i];
+    }
+    pyib_dict_lengths[id] = length - 1;
+    dict_rebuild_index(id, length - 1);
+}
+
 /* `.keys()` / `.values()` as a fresh list, in insertion order -- which is what
  * the entry columns are, so this is a straight walk of 0..length. */
 double pyib_dict_keys_or_values(double id_value, bool want_keys) {

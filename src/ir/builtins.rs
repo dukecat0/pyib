@@ -100,9 +100,13 @@ static LIST: BuiltinType = BuiltinType {
 static DICT: BuiltinType = BuiltinType {
     tag: Tag::Dict,
     methods: &[
-        // `.get` returns a *value*, which is not tracked; the views are lists,
-        // built fresh by `emit_dict_keys_or_values` and `emit_dict_items`.
+        // `.get`, `.setdefault` and `.pop` return a *value*, which is not
+        // tracked; the views are lists, built fresh by
+        // `emit_dict_keys_or_values` and `emit_dict_items`.
         method("get", Tag::Top),
+        method("setdefault", Tag::Top),
+        method("pop", Tag::Top),
+        method("update", Tag::None),
         method("keys", Tag::List),
         method("values", Tag::List),
         method("items", Tag::List),

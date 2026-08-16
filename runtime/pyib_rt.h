@@ -562,6 +562,20 @@ int32_t pyib_dict_find(double id, double key, int32_t key_tag);
  * key appends, an existing one is updated where it already sits. */
 void pyib_dict_store(double id, double key, int32_t key_tag, double value, int32_t value_tag);
 
+/* `update(src)` merges every entry of `src` through `pyib_dict_store`, which is
+ * how the insertion-order guarantee above is inherited. */
+void pyib_dict_update(double dst, double src);
+
+/* `setdefault(key, default)`: the existing value when `key` is there, otherwise
+ * `default`, inserted first. The tag comes back through `*out_tag`, the payload
+ * as the return value. */
+double pyib_dict_setdefault(double id, double key, int32_t key_tag, double default_value, int32_t default_tag, int32_t *out_tag);
+
+/* `pop`'s removal half: drop the entry at `index`, shifting the columns and
+ * rebuilding the index table. An out-of-range index (the u32::MAX miss
+ * sentinel, -1 as an i32) is a no-op. */
+void pyib_dict_remove_at(double id, int32_t index);
+
 /* Hash agreeing with `pyib_deep_equal`; see the note above the definition in
  * equal.c. Exposed for the test that checks the two agree. */
 int32_t pyib_hash_value(double value, int32_t tag);

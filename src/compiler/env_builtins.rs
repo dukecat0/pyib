@@ -618,6 +618,237 @@ pub(crate) fn emit_dict_method<'ctx>(
                 RuntimeValue::new(selected, selected_tag),
             )
         }
+        "update" => {
+            if args.len() != 1 {
+                return Err(error_at(
+                    instruction,
+                    format!("dict.update() takes one argument, got {}", args.len()),
+                ));
+            }
+            // `update` accepts a dict here and nothing else. CPython also takes
+            // an iterable of pairs and keyword arguments; both are refused.
+            // Keywords were refused upstream by `can_emit`; a non-dict argument
+            // is refused here -- at compile time when its tag is known, at
+            // runtime otherwise.
+            if let Some(tag) = args[0].known_tag {
+                if tag != TAG_DICT {
+                    return Err(error_at(
+                        instruction,
+                        "dict.update() here takes a dict, not an iterable of pairs",
+                    ));
+                }
+            } else {
+                let function = state
+                    .builder
+                    .get_insert_block()
+                    .and_then(|block| block.get_parent())
+                    .ok_or_else(|| error_at(instruction, "no current function for dict.update"))?;
+                let is_dict = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        args[0].runtime.tag(),
+                        tag_const(state, TAG_DICT),
+                        "update_is_dict",
+                    )
+                    .map_err(builder_error)?;
+                let ok_bb = state.context.append_basic_block(function, "update_dict_ok");
+                let bad_bb = state.context.append_basic_block(function, "update_dict_bad");
+                state
+                    .builder
+                    .build_conditional_branch(is_dict, ok_bb, bad_bb)
+                    .map_err(builder_error)?;
+                state.builder.position_at_end(bad_bb);
+                emit_trap(state, "pyib: dict.update() here takes a dict, not an iterable of pairs")?;
+                state.builder.position_at_end(ok_bb);
+            }
+            state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_dict_update"),
+                    &[receiver.payload().into(), args[0].runtime.payload().into()],
+                    "dict_update",
+                )
+                .map_err(builder_error)?;
+            push_value(state, unit, none_value(state))
+        }
+        "setdefault" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(error_at(
+                    instruction,
+                    format!(
+                        "dict.setdefault() takes one or two arguments, got {}",
+                        args.len()
+                    ),
+                ));
+            }
+            let default = args
+                .get(1)
+                .map(|arg| arg.runtime)
+                .unwrap_or_else(|| none_value(state));
+            // `pyib_dict_setdefault` returns the payload and writes the tag
+            // through an out-parameter, the same shape as `list.sum`.
+            let tag_slot = state
+                .builder
+                .build_alloca(state.i32_type, "setdefault_tag")
+                .map_err(builder_error)?;
+            let value = state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_dict_setdefault"),
+                    &[
+                        receiver.payload().into(),
+                        args[0].runtime.payload().into(),
+                        args[0].runtime.tag().into(),
+                        default.payload().into(),
+                        default.tag().into(),
+                        tag_slot.into(),
+                    ],
+                    "dict_setdefault",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_dict_setdefault returned void".to_owned())?
+                .into_float_value();
+            let tag = state
+                .builder
+                .build_load(state.i32_type, tag_slot, "setdefault_tag_load")
+                .map_err(builder_error)?
+                .into_int_value();
+            push_value(state, unit, RuntimeValue::new(value, tag))
+        }
+        "pop" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(error_at(
+                    instruction,
+                    format!("dict.pop() takes one or two arguments, got {}", args.len()),
+                ));
+            }
+            // dict table id
+            let id = emit_id_index(state, receiver.payload(), "pop_dict_id")?;
+            let index = emit_dict_find_index(state, unit, receiver.payload(), args[0].runtime)?;
+            match args.get(1) {
+                Some(default) => {
+                    // The miss sentinel is u32::MAX, so the found check must be
+                    // unsigned -- as a signed i32 that sentinel is -1.
+                    let len = emit_dict_length(state, unit, receiver)?;
+                    let found = state
+                        .builder
+                        .build_int_compare(inkwell::IntPredicate::ULT, index, len, "pop_found")
+                        .map_err(builder_error)?;
+                    let function = state
+                        .builder
+                        .get_insert_block()
+                        .and_then(|block| block.get_parent())
+                        .ok_or_else(|| error_at(instruction, "no current function for dict.pop"))?;
+                    let result_ptr = state
+                        .builder
+                        .build_alloca(state.f64_type, "pop_result")
+                        .map_err(builder_error)?;
+                    let result_tag_ptr = state
+                        .builder
+                        .build_alloca(state.i32_type, "pop_result_tag")
+                        .map_err(builder_error)?;
+                    let found_bb = state.context.append_basic_block(function, "pop_found");
+                    let miss_bb = state.context.append_basic_block(function, "pop_miss");
+                    let after_bb = state.context.append_basic_block(function, "pop_after");
+                    state
+                        .builder
+                        .build_conditional_branch(found, found_bb, miss_bb)
+                        .map_err(builder_error)?;
+
+                    state.builder.position_at_end(found_bb);
+                    let value_ptr = emit_dict_value_ptr(state, unit, id, index)?;
+                    let tag_ptr = emit_dict_value_tag_ptr(state, unit, id, index)?;
+                    let value = state
+                        .builder
+                        .build_load(state.f64_type, value_ptr, "pop_value")
+                        .map_err(builder_error)?
+                        .into_float_value();
+                    let tag = state
+                        .builder
+                        .build_load(state.i32_type, tag_ptr, "pop_tag")
+                        .map_err(builder_error)?
+                        .into_int_value();
+                    state
+                        .builder
+                        .build_store(result_ptr, value)
+                        .map_err(builder_error)?;
+                    state
+                        .builder
+                        .build_store(result_tag_ptr, tag)
+                        .map_err(builder_error)?;
+                    // Only the found branch removes the entry.
+                    state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_dict_remove_at"),
+                            &[receiver.payload().into(), index.into()],
+                            "dict_pop_remove",
+                        )
+                        .map_err(builder_error)?;
+                    state
+                        .builder
+                        .build_unconditional_branch(after_bb)
+                        .map_err(builder_error)?;
+
+                    state.builder.position_at_end(miss_bb);
+                    state
+                        .builder
+                        .build_store(result_ptr, default.runtime.payload())
+                        .map_err(builder_error)?;
+                    state
+                        .builder
+                        .build_store(result_tag_ptr, default.runtime.tag())
+                        .map_err(builder_error)?;
+                    state
+                        .builder
+                        .build_unconditional_branch(after_bb)
+                        .map_err(builder_error)?;
+
+                    state.builder.position_at_end(after_bb);
+                    let result = state
+                        .builder
+                        .build_load(state.f64_type, result_ptr, "pop_result_load")
+                        .map_err(builder_error)?
+                        .into_float_value();
+                    let result_tag = state
+                        .builder
+                        .build_load(state.i32_type, result_tag_ptr, "pop_result_tag_load")
+                        .map_err(builder_error)?
+                        .into_int_value();
+                    push_value(state, unit, RuntimeValue::new(result, result_tag))
+                }
+                None => {
+                    // A miss without a default raises KeyError (or traps). The
+                    // check leaves the builder at the ok block with `index`
+                    // valid, just like `emit_dict_load_key`.
+                    emit_missing_key_check(state, unit, instruction, index, args[0].runtime)?;
+                    let value_ptr = emit_dict_value_ptr(state, unit, id, index)?;
+                    let tag_ptr = emit_dict_value_tag_ptr(state, unit, id, index)?;
+                    let value = state
+                        .builder
+                        .build_load(state.f64_type, value_ptr, "pop_value")
+                        .map_err(builder_error)?
+                        .into_float_value();
+                    let tag = state
+                        .builder
+                        .build_load(state.i32_type, tag_ptr, "pop_tag")
+                        .map_err(builder_error)?
+                        .into_int_value();
+                    state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_dict_remove_at"),
+                            &[receiver.payload().into(), index.into()],
+                            "dict_pop_remove",
+                        )
+                        .map_err(builder_error)?;
+                    push_value(state, unit, RuntimeValue::new(value, tag))
+                }
+            }
+        }
         "keys" | "values" => {
             if !args.is_empty() {
                 return Err(error_at(

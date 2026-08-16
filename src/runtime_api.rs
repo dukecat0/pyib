@@ -316,6 +316,14 @@ runtime_api! {
     fn pyib_list_find(id: F64, needle: F64, needle_tag: I32) -> F64;
     fn pyib_dict_find(id: F64, key: F64, key_tag: I32) -> I32;
     fn pyib_dict_store(id: F64, key: F64, key_tag: I32, value: F64, value_tag: I32) -> Void;
+    // `update` merges one dict into another through `pyib_dict_store`, so the
+    // insertion-order contract above holds. `setdefault` returns the entry's
+    // payload and writes its tag through `*out_tag`, the same shape as `sum`.
+    // `remove_at` drops one entry by index, shifting the columns, and treats an
+    // out-of-range index -- the miss sentinel u32::MAX -- as a no-op.
+    fn pyib_dict_update(dst: F64, src: F64) -> Void;
+    fn pyib_dict_setdefault(id: F64, key: F64, key_tag: I32, default_value: F64, default_tag: I32, out_tag: Ptr) -> F64;
+    fn pyib_dict_remove_at(id: F64, index: I32) -> Void;
     fn pyib_hash_value(value: F64, tag: I32) -> I32;
     fn pyib_value_cmp(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32) -> I32;
     fn pyib_list_sort(id: F64) -> Void;
