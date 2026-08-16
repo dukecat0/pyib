@@ -34,10 +34,13 @@ use std::collections::HashMap as StdHashMap;
 //
 // What is deliberately outside the subset, and why:
 //
-//   * `//` and `%` -- they divide, and division by zero is a raise in the
-//     tagged path and undefined behaviour in `sdiv`. Supporting them means
-//     reproducing the raise, which needs the exception state this subset does
-//     not touch.
+//   * `//` and `%` -- supported, but only in a program with no exceptions:
+//     Python's floor semantics are reproduced with `sdiv`/`srem` plus a sign
+//     adjustment, and a zero divisor traps exactly as the tagged path does.
+//     Where the tagged path would *raise* ZeroDivisionError (the program uses
+//     exceptions) division is excluded, because the raise needs the exception
+//     state this subset does not touch. `/` is out by construction: its result
+//     is a float, never an int.
 //   * anything that allocates, calls a builtin, or touches a global -- all of
 //     it reaches the runtime, whose ABI is `double` throughout.
 //   * any block with an exception handler.
@@ -76,6 +79,7 @@ fn eligible(
     func: &ir::Func,
     tags: &ir::tags::TagInfo,
     callable: &BTreeSet<String>,
+    uses_exceptions: bool,
 ) -> bool {
     // The same exclusions `specialize.rs`'s `refinable` draws, and for the same
     // reasons: a module body is the program, a method is reached by runtime
@@ -110,7 +114,18 @@ fn eligible(
                 ir::Inst::LoadLocal { dst, .. } => is_int(*dst),
                 ir::Inst::StoreLocal { val, .. } => is_int(*val),
                 ir::Inst::Bin { dst, op, lhs, rhs, .. } => {
-                    matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+                    // `//` and `%` divide, and a zero divisor raises in the
+                    // tagged path when the program uses exceptions -- a raise
+                    // an i64 variant has no state to reproduce, so division is
+                    // only eligible where the tagged path would trap. `/` needs
+                    // no clause: its result is a float, so `is_int(*dst)` below
+                    // excludes it.
+                    let divides = matches!(op, BinOp::FloorDiv | BinOp::Mod);
+                    (!divides || !uses_exceptions)
+                        && matches!(
+                            op,
+                            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod
+                        )
                         && is_int(*dst)
                         && is_int(*lhs)
                         && is_int(*rhs)
@@ -179,7 +194,7 @@ fn eligible(
 /// if the call it makes to itself is to an eligible function. Starting with
 /// every candidate and removing the ones that fail converges, where starting
 /// empty and adding would never admit a recursive function at all.
-pub(crate) fn plan(program: &ir::Program) -> BTreeSet<String> {
+pub(crate) fn plan(program: &ir::Program, uses_exceptions: bool) -> BTreeSet<String> {
     let mut callable: BTreeSet<String> = program
         .units()
         .filter_map(|(name, lowered)| match lowered {
@@ -196,7 +211,7 @@ pub(crate) fn plan(program: &ir::Program) -> BTreeSet<String> {
                 removed = true;
                 continue;
             };
-            if !eligible(&name, func, tags, &callable) {
+            if !eligible(&name, func, tags, &callable, uses_exceptions) {
                 callable.remove(&name);
                 removed = true;
             }
@@ -353,6 +368,95 @@ pub(crate) fn emit<'ctx>(
                         BinOp::Add => state.builder.build_int_add(left, right, "i64_add"),
                         BinOp::Sub => state.builder.build_int_sub(left, right, "i64_sub"),
                         BinOp::Mul => state.builder.build_int_mul(left, right, "i64_mul"),
+                        // Python's floor division and modulo. `sdiv`/`srem`
+                        // truncate toward zero; Python floors, so when the
+                        // operands' signs differ and the remainder is nonzero,
+                        // the result is bumped by one. A zero divisor traps
+                        // with the tagged path's message -- the one correct
+                        // answer, because a variant containing division is only
+                        // built when the program has no exceptions.
+                        BinOp::FloorDiv | BinOp::Mod => {
+                            emit_zero_divisor_trap_i64(state, variant, right, *op)?;
+                            let truncated = match op {
+                                BinOp::FloorDiv => state
+                                    .builder
+                                    .build_int_signed_div(left, right, "i64_sdiv"),
+                                _ => state
+                                    .builder
+                                    .build_int_signed_rem(left, right, "i64_srem"),
+                            }
+                            .map_err(builder_error)?;
+                            let remainder = state
+                                .builder
+                                .build_int_signed_rem(left, right, "i64_srem")
+                                .map_err(builder_error)?;
+                            let nonzero = state
+                                .builder
+                                .build_int_compare(
+                                    inkwell::IntPredicate::NE,
+                                    remainder,
+                                    i64_type.const_zero(),
+                                    "i64_mod_nonzero",
+                                )
+                                .map_err(builder_error)?;
+                            let rem_negative = state
+                                .builder
+                                .build_int_compare(
+                                    inkwell::IntPredicate::SLT,
+                                    remainder,
+                                    i64_type.const_zero(),
+                                    "i64_mod_rem_neg",
+                                )
+                                .map_err(builder_error)?;
+                            let rhs_negative = state
+                                .builder
+                                .build_int_compare(
+                                    inkwell::IntPredicate::SLT,
+                                    right,
+                                    i64_type.const_zero(),
+                                    "i64_mod_rhs_neg",
+                                )
+                                .map_err(builder_error)?;
+                            let signs_differ = state
+                                .builder
+                                .build_xor(rem_negative, rhs_negative, "i64_mod_signs_differ")
+                                .map_err(builder_error)?;
+                            let adjust = state
+                                .builder
+                                .build_and(nonzero, signs_differ, "i64_mod_adjust")
+                                .map_err(builder_error)?;
+                            match op {
+                                // `a // b`: one less than the truncated
+                                // quotient when it rounded the wrong way.
+                                BinOp::FloorDiv => {
+                                    let one_down = state
+                                        .builder
+                                        .build_int_sub(
+                                            truncated,
+                                            i64_type.const_int(1, false),
+                                            "i64_floor_adj",
+                                        )
+                                        .map_err(builder_error)?;
+                                    state
+                                        .builder
+                                        .build_select(adjust, one_down, truncated, "i64_floor")
+                                        .map(|value| value.into_int_value())
+                                }
+                                // `a % b`: the remainder takes the divisor's
+                                // sign, so add the divisor back when it is
+                                // wrong.
+                                _ => {
+                                    let bumped = state
+                                        .builder
+                                        .build_int_add(remainder, right, "i64_mod_adj")
+                                        .map_err(builder_error)?;
+                                    state
+                                        .builder
+                                        .build_select(adjust, bumped, remainder, "i64_mod")
+                                        .map(|value| value.into_int_value())
+                                }
+                            }
+                        }
                         other => {
                             return Err(format!("{name}: {other:?} is not in the i64 subset"))
                         }
@@ -470,6 +574,42 @@ fn lookup_int<'ctx>(
         .get(&id)
         .copied()
         .ok_or_else(|| format!("{name}: i64 value {id} was never defined"))
+}
+
+/// Trap on a zero divisor, matching the tagged path's behaviour without
+/// exceptions (`emit_zero_division_trap`): the same check and the same message,
+/// because a variant containing division is only built when the program has no
+/// exceptions -- see `eligible`.
+fn emit_zero_divisor_trap_i64<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    function: FunctionValue<'ctx>,
+    divisor: IntValue<'ctx>,
+    op: BinOp,
+) -> Result<(), String> {
+    let i64_type = state.context.i64_type();
+    let is_zero = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            divisor,
+            i64_type.const_zero(),
+            "i64_div_zero",
+        )
+        .map_err(builder_error)?;
+    let trap_bb = state.context.append_basic_block(function, "i64_div_zero_trap");
+    let ok_bb = state.context.append_basic_block(function, "i64_div_zero_ok");
+    state
+        .builder
+        .build_conditional_branch(is_zero, trap_bb, ok_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(trap_bb);
+    let symbol = match op {
+        BinOp::Mod => "%",
+        _ => "//",
+    };
+    emit_trap(state, &format!("pyib: {}", zero_division_message(symbol)))?;
+    state.builder.position_at_end(ok_bb);
+    Ok(())
 }
 
 /// Trap when an integer leaves the range a double represents exactly.

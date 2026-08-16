@@ -1001,7 +1001,7 @@ fn compile_units_inner(
     // a variant calls other variants -- a recursive one calls itself -- and
     // `plan` is a fixpoint for exactly that reason. Emitted immediately after,
     // so a call site in a tagged body can find the function it redirects to.
-    let int_units = int_specialize::plan(&ir_program);
+    let int_units = int_specialize::plan(&ir_program, state.uses_exceptions);
     state.int_functions =
         int_specialize::declare(state.context, &state.module, &ir_program, &int_units);
     for name in &int_units {
