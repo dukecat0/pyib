@@ -373,6 +373,21 @@ impl<'a> Lowering<'a> {
         });
     }
 
+    /// Whether `name` is bound as a variable in this unit.
+    ///
+    /// A local slot (`varnames`) or a module global with storage is a value a
+    /// load reads, not a callable or constructor that happens to share the
+    /// name -- the same shadowing the `functions` and `classes` sets above
+    /// already implement, for the names a plain assignment binds. The module
+    /// global half is whole-program: a `LOAD_GLOBAL` in a function reads a
+    /// global the module body or a `global` declaration assigned.
+    fn is_bound_name(&self, name: &str) -> bool {
+        self.unit.varnames.iter().any(|local| local == name)
+            || self
+                .symbols
+                .is_module_global(&self.symbols.resolve(&self.unit.module, name))
+    }
+
     /// Take the top pending callee, returning just the `Callee`.
     fn pop_callee(&mut self) -> Option<Callee> {
         self.callees.pop().map(|pending| pending.callee)
@@ -1864,18 +1879,25 @@ fn lower_inst(
                     return Ok(());
                 }
                 Some(Callee::Class(name.clone()))
+            } else if lowering.is_bound_name(&name) {
+                // A name bound in this unit -- a local slot, or a module
+                // global with storage -- is a *value*, never the builtin or
+                // `range` constructor it happens to share a name with. CPython
+                // already chose the opcode by that binding: `LOAD_FAST` names
+                // a varname, and `LOAD_NAME`/`LOAD_GLOBAL` reach a module
+                // global, so the builtins are only the fallback for a name
+                // nothing binds. Without this, `sum = 0` then `sum + k`
+                // resolved the `LOAD_NAME sum` to a `Builtin::Sum` pending
+                // callee -- a slot on the callee stack where the `BINARY_OP`
+                // owed a value -- and the loop's two entry paths came out at
+                // different heights. This also subsumes the `exit` guard, which
+                // was the one builtin a `LOAD_FAST` did not resolve to for
+                // exactly this reason.
+                None
             } else if name == "range" {
                 Some(Callee::Range)
             } else {
-                Builtin::from_name(&name)
-                    // `exit` is the one builtin a `LOAD_FAST` must not resolve
-                    // to: a local of that name is an ordinary value, and
-                    // `emit_load` makes exactly this exception. Every other
-                    // builtin here would be shadowed by a user function first.
-                    .filter(|builtin| {
-                        *builtin != Builtin::Exit || instruction.opname != "LOAD_FAST"
-                    })
-                    .map(Callee::Builtin)
+                Builtin::from_name(&name).map(Callee::Builtin)
             };
             if let Some(callee) = callee {
                 // Replace the marker `PUSH_NULL` (or the NULL bit on this very
