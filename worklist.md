@@ -736,7 +736,7 @@ longer, and a non-ASCII string where bytes and characters differ.
 
 ---
 
-### Task 6: Dict methods
+### Task 6: Dict methods ✅ DONE
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/compiler/dicts.rs`, `src/ir/builtins.rs`
