@@ -399,7 +399,22 @@ fn build_registry() -> Vec<StdlibModule> {
                     .with_lists(),
             ],
         ),
-        module("sys", vec![text("platform", target_platform())]),
+        module(
+            "sys",
+            vec![
+                text("platform", target_platform()),
+                // A fresh list of the command-line arguments, rebuilt on each
+                // read (runtime/process.c). argv[0] is the compiled binary, not
+                // the script name -- the one deliberate divergence, and only
+                // visible to a program that prints it.
+                value("argv", TAG_LIST, emit_sys_argv_member).with_lists(),
+            ],
+        ),
+        module(
+            "time",
+            vec![function("time", Arity::Exactly(0), TAG_FLOAT, call_time_time)
+                .posix()],
+        ),
         module(
             "pathlib",
             vec![
@@ -530,6 +545,38 @@ fn emit_environ_member<'ctx>(
     state: &mut CompilerState<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     emit_environ_value(state)
+}
+
+fn emit_sys_argv_member<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let list = state
+        .builder
+        .build_call(state.rt.get("pyib_sys_argv"), &[], "sys_argv")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_sys_argv returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)))
+}
+
+fn call_time_time<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    _args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let value = state
+        .builder
+        .build_call(state.rt.get("pyib_time_time"), &[], "time_time")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_time_time returned void"))?
+        .into_float_value();
+    Ok(RuntimeValue::new(value, tag_const(state, TAG_FLOAT)))
 }
 
 fn call_os_getenv<'ctx>(

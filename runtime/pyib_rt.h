@@ -645,6 +645,8 @@ double pyib_str_chr(double value);
  * for itself, since it depends on every element. */
 double pyib_list_sum(double id, int32_t *out_tag);
 double pyib_list_min_max(double id, bool want_max, int32_t *out_tag);
+double pyib_pair_min_max(double a, int32_t a_tag, double b, int32_t b_tag,
+                         bool want_max, int32_t *out_tag);
 
 /* Build a fresh list: a copy (optionally reversed), or a dict's key, value or
  * item column. The caller tags the result, which is what lets one copy serve
@@ -715,6 +717,17 @@ extern const int32_t pyib_user_class_bases[];
 double pyib_os_uname(void);
 double pyib_os_times(void);
 double pyib_os_getloadavg(void);
+
+/* --------------------------------------------- the process: clock and argv */
+
+/* `time.time()`: wall-clock seconds. `sys.argv`: a fresh list of the
+ * command-line arguments, rebuilt on each read (see process.c). The generated
+ * `main` stores its `argc`/`argv` into the two globals here, so the emitter
+ * never names a `char **`. */
+extern int32_t pyib_argc;
+extern char **pyib_argv;
+double pyib_time_time(void);
+double pyib_sys_argv(void);
 
 /* ------------------------------------------------------- print and equal */
 

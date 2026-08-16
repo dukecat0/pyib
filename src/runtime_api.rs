@@ -330,6 +330,7 @@ runtime_api! {
     fn pyib_list_reverse(id: F64) -> Void;
     fn pyib_list_sum(id: F64, out_tag: Ptr) -> F64;
     fn pyib_list_min_max(id: F64, want_max: Bool, out_tag: Ptr) -> F64;
+    fn pyib_pair_min_max(a: F64, a_tag: I32, b: F64, b_tag: I32, want_max: Bool, out_tag: Ptr) -> F64;
     fn pyib_list_copy(id: F64, reverse: Bool) -> F64;
     fn pyib_list_extend(list: F64, source: F64) -> Void;
     fn pyib_dict_keys_or_values(id: F64, want_keys: Bool) -> F64;
@@ -364,6 +365,14 @@ runtime_api! {
     fn pyib_os_uname() -> F64;
     fn pyib_os_times() -> F64;
     fn pyib_os_getloadavg() -> F64;
+
+    // `time.time()` and `sys.argv` -- runtime/process.c. The wall clock is one
+    // libc call with no buffer; `sys.argv` is built in the list tables from the
+    // argc/argv `main` stored into the runtime-owned `pyib_argc`/`pyib_argv`
+    // globals (the module declares them extern, so the compiler never has to
+    // name a `char **` type).
+    fn pyib_time_time() -> F64;
+    fn pyib_sys_argv() -> F64;
 }
 
 // The exception columns are defined by the *generated module*, not by the

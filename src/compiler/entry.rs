@@ -1100,9 +1100,45 @@ fn compile_units_inner(
 
     let main_fn = state
         .module
-        .add_function("main", state.i32_type.fn_type(&[], false), None);
+        .add_function(
+            "main",
+            state
+                .i32_type
+                .fn_type(
+                    &[
+                        state.i32_type.into(),
+                        state
+                            .ptr_type
+                            .ptr_type(AddressSpace::default())
+                            .into(),
+                    ],
+                    false,
+                ),
+            None,
+        );
     let entry = state.context.append_basic_block(main_fn, "entry");
     state.builder.position_at_end(entry);
+    // Hand the runtime the process's argument vector before anything else can
+    // run, so `sys.argv` builds its list from the real `main`'s `argc`/`argv`.
+    // Both globals are runtime-owned (runtime/process.c), so the collector
+    // never needs to see them: they are set once and never change.
+    let argc = main_fn
+        .get_nth_param(0)
+        .ok_or_else(|| "main missing argc".to_owned())?
+        .into_int_value();
+    let argv = main_fn
+        .get_nth_param(1)
+        .ok_or_else(|| "main missing argv".to_owned())?
+        .into_pointer_value();
+    let argv_ptr_type = state.ptr_type.ptr_type(AddressSpace::default());
+    state
+        .builder
+        .build_store(extern_global(&state.module, state.i32_type, "pyib_argc"), argc)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(extern_global(&state.module, argv_ptr_type, "pyib_argv"), argv)
+        .map_err(builder_error)?;
     emit_string_table_init(&mut state)?;
     // How an instance renders, handed to the printer before anything can print
     // one. Emitted as a function rather than decided at each `print`, because
