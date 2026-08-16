@@ -381,7 +381,13 @@ fn emit_int_variant_call<'ctx>(
     if !kwnames.is_empty() || args.len() != variant.params {
         return Ok(None);
     }
-    if !args.iter().all(|arg| tags.tag(*arg) == ir::tags::Tag::Int) {
+    // A list argument travels as its id, which is an integer under 2^53 -- the
+    // same `fptosi` an int takes below recovers it exactly, so the variant needs
+    // no second parameter kind. `plan` has already established this callee
+    // treats that parameter as a list and nothing else.
+    if !args.iter().all(|arg| {
+        matches!(tags.tag(*arg), ir::tags::Tag::Int | ir::tags::Tag::List)
+    }) {
         return Ok(None);
     }
     let function = variant.function;

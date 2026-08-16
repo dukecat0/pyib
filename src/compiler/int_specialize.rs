@@ -48,8 +48,33 @@ use std::collections::HashMap as StdHashMap;
 //     pre-header, and `ForIter` turns into compare-and-increment arithmetic
 //     exactly as the tagged path's counted loop does. Anything else iterable
 //     is out.
-//   * anything that allocates, calls a builtin, or touches a global -- all of
-//     it reaches the runtime, whose ABI is `double` throughout.
+//   * `xs[i]` and `xs[i] = v` on a list -- admitted, and the reason is worth
+//     recording, because the obvious framing is wrong. Measured against C at
+//     n-queens size 13, pyib's whole tagged *access* path -- bounds check,
+//     per-element tag load, tag store, the three side tables -- costs 12.8 ms
+//     of 410. The +/-2^53 check on every arithmetic result costs 125.4 ms, and
+//     that is what an i64 makes cheap: one `icmp` against a constant, where a
+//     double needs `fabs` and `fcmp` on the critical dependency chain. So a
+//     list access earns its place here not by getting faster itself, but by
+//     letting the arithmetic *around* it into the subset.
+//
+//     A list id rides in the same i64 domain as everything else: it is an index
+//     under a generation, exact well under 2^53, so `fptosi` at the call site
+//     and a mask here recover it without a second signature.
+//
+//     The element does **not**. A list's element type does not survive a
+//     parameter boundary (Task 11's follow-up), so `xs[i]` yields the
+//     `(payload, tag)` pair the tagged path loads, and the only thing the
+//     subset does with one is compare it -- through `pyib_deep_equal`, the same
+//     call the tagged path makes. Arithmetic on an element stays out until an
+//     element type can be proved. `subscript_uses_ok` enforces exactly that.
+//
+//     An out-of-range index *raises* IndexError where the program models
+//     exceptions, which this subset has no state to do, so subscripts are
+//     admitted only where the tagged path would trap -- the same gate `//` and
+//     `%` take.
+//   * anything else that allocates, calls a builtin, or touches a global -- all
+//     of it reaches the runtime, whose ABI is `double` throughout.
 //   * any block with an exception handler.
 
 /// A function that can be compiled against `i64`.
@@ -116,6 +141,27 @@ fn eligible(
     // can carry one anyway: its bounds live in `flow`, so a block parameter
     // that receives one is simply a parameter the variant has no phi for.
     let flow = range_flow(func);
+    // A list travels as its id, which is an integer, so it needs no domain of
+    // its own -- but it is not an *int* either, and must never reach
+    // arithmetic. `is_list` is where the two part company: it says a value may
+    // be carried and passed, and every arm that computes still asks `is_int`.
+    let is_list = |value: ir::ValueId| tags.tag(value) == ir::tags::Tag::List;
+    let carried = |value: ir::ValueId| is_int_or_bool(value) || is_list(value);
+    // What a `Subscript` produced. These stay tagged -- a payload and a runtime
+    // tag -- so they have no i64 form, and `subscript_uses_ok` is what keeps
+    // one from reaching anything but an equality test.
+    let subscripts: HashSet<ir::ValueId> = func
+        .blocks
+        .iter()
+        .flat_map(|block| block.insts.iter())
+        .filter_map(|inst| match inst {
+            ir::Inst::Subscript { dst, .. } => Some(*dst),
+            _ => None,
+        })
+        .collect();
+    if !subscript_uses_ok(func, &subscripts) {
+        return false;
+    }
     let mut return_kind: Option<ir::tags::Tag> = None;
 
     for block in &func.blocks {
@@ -125,7 +171,7 @@ fn eligible(
             return false;
         }
         for param in &block.params {
-            if !is_int_or_bool(*param) && !carries_range(&flow, *param) {
+            if !carried(*param) && !carries_range(&flow, *param) {
                 return false;
             }
         }
@@ -135,8 +181,8 @@ fn eligible(
                     matches!(value, ir::Const::Int(_) | ir::Const::Bool(_))
                         && is_int_or_bool(*dst)
                 }
-                ir::Inst::LoadLocal { dst, .. } => is_int_or_bool(*dst),
-                ir::Inst::StoreLocal { val, .. } => is_int_or_bool(*val),
+                ir::Inst::LoadLocal { dst, .. } => carried(*dst),
+                ir::Inst::StoreLocal { val, .. } => carried(*val),
                 ir::Inst::Bin { dst, op, lhs, rhs, .. } => {
                     // `//` and `%` divide, and a zero divisor raises in the
                     // tagged path when the program uses exceptions -- a raise
@@ -169,24 +215,54 @@ fn eligible(
                 }
                 // A comparison's result is an `i1` here rather than a tagged
                 // bool, so it may only feed a `Branch` -- checked below. The
-                // operands may be ints or bools (a bool compares as 0/1).
+                // operands may be ints or bools (a bool compares as 0/1), or a
+                // list element, which is where the two shapes part: an element
+                // has no i64 form, so it compares through `pyib_deep_equal` and
+                // equality is the only question that call answers. Ordering on
+                // one would want the runtime's comparison helper and a second
+                // value domain to feed it, so it stays out.
                 ir::Inst::Cmp { op, lhs, rhs, .. } => {
-                    matches!(
-                        op,
-                        CmpOp::Eq
-                            | CmpOp::Ne
-                            | CmpOp::Lt
-                            | CmpOp::Le
-                            | CmpOp::Gt
-                            | CmpOp::Ge
-                    ) && is_int_or_bool(*lhs)
-                        && is_int_or_bool(*rhs)
+                    if subscripts.contains(lhs) || subscripts.contains(rhs) {
+                        matches!(op, CmpOp::Eq | CmpOp::Ne)
+                            && [lhs, rhs]
+                                .iter()
+                                .all(|value| subscripts.contains(value) || is_int_or_bool(**value))
+                    } else {
+                        matches!(
+                            op,
+                            CmpOp::Eq
+                                | CmpOp::Ne
+                                | CmpOp::Lt
+                                | CmpOp::Le
+                                | CmpOp::Gt
+                                | CmpOp::Ge
+                        ) && is_int_or_bool(*lhs)
+                            && is_int_or_bool(*rhs)
+                    }
+                }
+                // A list element read and write. The container is a list id, the
+                // index an int; the element itself stays tagged on the way out
+                // and is `sitofp`'d back on the way in. Only where the tagged
+                // path would *trap* on a bad index, since an i64 variant has no
+                // exception state to raise IndexError from -- the gate `//` and
+                // `%` take, for the same reason.
+                ir::Inst::Subscript { container, index, .. } => {
+                    !uses_exceptions && is_list(*container) && is_int(*index)
+                }
+                // The stored value is an int and not a bool, deliberately. The
+                // variant carries both as a 0/1 i64, but the *tag* written
+                // beside the payload is what `print` and `==` read back, and
+                // `xs[i] = True` must leave `True` in the list rather than `1`.
+                // Storing a bool would need the bool tag, and the subset has no
+                // way to tell the two apart once they are i64s.
+                ir::Inst::SetSubscript { container, index, value } => {
+                    !uses_exceptions && is_list(*container) && is_int(*index) && is_int(*value)
                 }
                 ir::Inst::CallStatic { dst, func: callee, args, kwnames } => {
                     kwnames.is_empty()
                         && callable.contains(&qualify(unit, callee))
                         && is_int_or_bool(*dst)
-                        && args.iter().all(|arg| is_int_or_bool(*arg))
+                        && args.iter().all(|arg| carried(*arg))
                 }
                 _ => false,
             };
@@ -210,7 +286,7 @@ fn eligible(
             ir::Terminator::Jump { args, .. } => {
                 if !args
                     .iter()
-                    .all(|arg| is_int_or_bool(*arg) || carries_range(&flow, *arg))
+                    .all(|arg| carried(*arg) || carries_range(&flow, *arg))
                 {
                     return false;
                 }
@@ -226,10 +302,10 @@ fn eligible(
                 if !from_cmp
                     || !then_args
                         .iter()
-                        .all(|arg| is_int_or_bool(*arg) || carries_range(&flow, *arg))
+                        .all(|arg| carried(*arg) || carries_range(&flow, *arg))
                     || !else_args
                         .iter()
-                        .all(|arg| is_int_or_bool(*arg) || carries_range(&flow, *arg))
+                        .all(|arg| carried(*arg) || carries_range(&flow, *arg))
                 {
                     return false;
                 }
@@ -242,15 +318,81 @@ fn eligible(
                 if !carries_range(&flow, *iter)
                     || !body_args
                         .iter()
-                        .all(|arg| is_int_or_bool(*arg) || carries_range(&flow, *arg))
+                        .all(|arg| carried(*arg) || carries_range(&flow, *arg))
                     || !exit_args
                         .iter()
-                        .all(|arg| is_int_or_bool(*arg) || carries_range(&flow, *arg))
+                        .all(|arg| carried(*arg) || carries_range(&flow, *arg))
                 {
                     return false;
                 }
             }
             _ => return false,
+        }
+    }
+    true
+}
+
+/// Whether every use of a list element is one the subset can emit.
+///
+/// A `Subscript` yields the `(payload, tag)` pair the tagged path loads, not an
+/// i64 -- nothing proves an element is an int, because element types do not
+/// cross a parameter boundary. So such a value may appear in exactly one place:
+/// as an operand of an equality test, which becomes the `pyib_deep_equal` call
+/// the tagged path would have made anyway. Anywhere else -- arithmetic, a
+/// store, an argument, a return, an edge -- it would need an i64 form it does
+/// not have.
+///
+/// A separate walk rather than a clause in each arm of `eligible`, because the
+/// question is about a value's *uses* and the arms are about its definition.
+/// Missing a use would be silent: the emitter would look the value up in
+/// `values`, find nothing, and fail the compile -- so this is what keeps a
+/// refusal at the eligibility gate, where it belongs.
+fn subscript_uses_ok(func: &ir::Func, subscripts: &HashSet<ir::ValueId>) -> bool {
+    if subscripts.is_empty() {
+        return true;
+    }
+    let untagged = |value: &ir::ValueId| !subscripts.contains(value);
+    for block in &func.blocks {
+        for inst in &block.insts {
+            let ok = match inst {
+                // The one permitted use, and only for equality -- `eligible`'s
+                // `Cmp` arm draws the same line and rejects ordering.
+                ir::Inst::Cmp { op, .. } if matches!(op, CmpOp::Eq | CmpOp::Ne) => true,
+                ir::Inst::Cmp { lhs, rhs, .. } => untagged(lhs) && untagged(rhs),
+                ir::Inst::StoreLocal { val, .. } => untagged(val),
+                ir::Inst::Bin { lhs, rhs, .. } => untagged(lhs) && untagged(rhs),
+                ir::Inst::MakeRange { start, end, step, .. } => {
+                    untagged(start) && untagged(end) && untagged(step)
+                }
+                ir::Inst::GetIter { iterable, .. } => untagged(iterable),
+                ir::Inst::CallStatic { args, .. } => args.iter().all(untagged),
+                ir::Inst::Subscript { container, index, .. } => {
+                    untagged(container) && untagged(index)
+                }
+                ir::Inst::SetSubscript { container, index, value } => {
+                    untagged(container) && untagged(index) && untagged(value)
+                }
+                // Every other instruction is already outside the subset, so
+                // `eligible` has refused the function before this matters.
+                _ => true,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        let ok = match &block.term {
+            ir::Terminator::Return(value) => untagged(value),
+            ir::Terminator::Jump { args, .. } => args.iter().all(untagged),
+            ir::Terminator::Branch { cond, then_args, else_args, .. } => {
+                untagged(cond) && then_args.iter().all(untagged) && else_args.iter().all(untagged)
+            }
+            ir::Terminator::ForIter { iter, body_args, exit_args, .. } => {
+                untagged(iter) && body_args.iter().all(untagged) && exit_args.iter().all(untagged)
+            }
+            _ => true,
+        };
+        if !ok {
+            return false;
         }
     }
     true
@@ -562,6 +704,10 @@ pub(crate) fn emit<'ctx>(
 
     let mut values: StdHashMap<ir::ValueId, IntValue<'ctx>> = StdHashMap::new();
     let mut conditions: StdHashMap<ir::ValueId, IntValue<'ctx>> = StdHashMap::new();
+    // List elements, which have no i64 form: a payload and the tag the table
+    // held beside it, exactly as the tagged path loads them. `eligible` has
+    // already established the only consumer is an equality test.
+    let mut elements: StdHashMap<ir::ValueId, RuntimeValue<'ctx>> = StdHashMap::new();
     for block in &func.blocks {
         for param in &block.params {
             if let Some(phi) = phis.get(param) {
@@ -736,6 +882,49 @@ pub(crate) fn emit<'ctx>(
                     }
                     values.insert(*dst, out);
                 }
+                // An element on either side makes this the tagged comparison --
+                // `pyib_deep_equal`, the same call the tagged path emits, with
+                // the int side rebuilt as the `(payload, TAG_INT)` pair it
+                // would have been there. `Ne` is the negation of the answer,
+                // which is what the tagged path does with it too.
+                ir::Inst::Cmp { dst, op, lhs, rhs }
+                    if elements.contains_key(lhs) || elements.contains_key(rhs) =>
+                {
+                    let mut operand = |value: ir::ValueId| -> Result<RuntimeValue<'ctx>, String> {
+                        match elements.get(&value) {
+                            Some(element) => Ok(*element),
+                            None => {
+                                let raw = lookup_int(&values, value, name)?;
+                                let payload = state
+                                    .builder
+                                    .build_signed_int_to_float(raw, state.f64_type, "i64_cmp_num")
+                                    .map_err(builder_error)?;
+                                Ok(RuntimeValue::new(payload, tag_const(state, TAG_INT)))
+                            }
+                        }
+                    };
+                    let left = operand(*lhs)?;
+                    let right = operand(*rhs)?;
+                    let equal = emit_deep_equal_call(state, left, right)?;
+                    let out = match op {
+                        CmpOp::Eq => equal,
+                        CmpOp::Ne => state
+                            .builder
+                            .build_not(equal, "i64_elem_ne")
+                            .map_err(builder_error)?,
+                        other => {
+                            return Err(format!(
+                                "{name}: {other:?} on a list element is not in the i64 subset"
+                            ))
+                        }
+                    };
+                    conditions.insert(*dst, out);
+                    let widened = state
+                        .builder
+                        .build_int_z_extend(out, i64_type, "i64_elem_bool")
+                        .map_err(builder_error)?;
+                    values.insert(*dst, widened);
+                }
                 ir::Inst::Cmp { dst, op, lhs, rhs } => {
                     let left = lookup_int(&values, *lhs, name)?;
                     let right = lookup_int(&values, *rhs, name)?;
@@ -763,6 +952,65 @@ pub(crate) fn emit<'ctx>(
                         .build_int_z_extend(out, i64_type, "i64_bool")
                         .map_err(builder_error)?;
                     values.insert(*dst, widened);
+                }
+                ir::Inst::Subscript { dst, container, index } => {
+                    let id = lookup_int(&values, *container, name)?;
+                    let raw = lookup_int(&values, *index, name)?;
+                    let (table, offset) = emit_list_offset(
+                        state,
+                        function,
+                        id,
+                        raw,
+                        "pyib: list index out of range",
+                    )?;
+                    let value_ptr =
+                        emit_element_ptr(state, state.list_value_ptrs_ptr, table, offset, true)?;
+                    let tag_ptr =
+                        emit_element_ptr(state, state.list_tag_ptrs_ptr, table, offset, false)?;
+                    let payload = state
+                        .builder
+                        .build_load(state.f64_type, value_ptr, "i64_list_value")
+                        .map_err(builder_error)?
+                        .into_float_value();
+                    let tag = state
+                        .builder
+                        .build_load(state.i32_type, tag_ptr, "i64_list_tag")
+                        .map_err(builder_error)?
+                        .into_int_value();
+                    elements.insert(*dst, RuntimeValue::new(payload, tag));
+                }
+                ir::Inst::SetSubscript { container, index, value } => {
+                    let id = lookup_int(&values, *container, name)?;
+                    let raw = lookup_int(&values, *index, name)?;
+                    let stored = lookup_int(&values, *value, name)?;
+                    let (table, offset) = emit_list_offset(
+                        state,
+                        function,
+                        id,
+                        raw,
+                        "pyib: list assignment index out of range",
+                    )?;
+                    let value_ptr =
+                        emit_element_ptr(state, state.list_value_ptrs_ptr, table, offset, true)?;
+                    let tag_ptr =
+                        emit_element_ptr(state, state.list_tag_ptrs_ptr, table, offset, false)?;
+                    // Back to the runtime's representation: the payload is the
+                    // double every table column holds, and `TAG_INT` is what
+                    // the tagged path writes beside it. `eligible` admits only
+                    // an int here, so the tag is a constant rather than a
+                    // question -- see the note there about `True`.
+                    let payload = state
+                        .builder
+                        .build_signed_int_to_float(stored, state.f64_type, "i64_list_store_value")
+                        .map_err(builder_error)?;
+                    state
+                        .builder
+                        .build_store(value_ptr, payload)
+                        .map_err(builder_error)?;
+                    state
+                        .builder
+                        .build_store(tag_ptr, tag_const(state, TAG_INT))
+                        .map_err(builder_error)?;
                 }
                 ir::Inst::CallStatic { dst, func: callee, args, .. } => {
                     let callee_variant = state
@@ -1004,6 +1252,138 @@ fn lookup_int<'ctx>(
 /// exceptions (`emit_zero_division_trap`): the same check and the same message,
 /// because a variant containing division is only built when the program has no
 /// exceptions -- see `eligible`.
+/// A list access's two coordinates: the table row the id names, and the offset
+/// within it, with Python's negative-index convention applied and the bounds
+/// checked.
+///
+/// The i64 mirror of `emit_normalize_list_index` plus `emit_index_bounds_check`
+/// on the tagged path, and it must stay a mirror: same negative adjustment,
+/// same message, same trap. It is written here rather than reused because those
+/// take a `UnitState` -- a frame this variant does not have -- and because the
+/// bounds failure raises IndexError there, which is exactly the case `eligible`
+/// has already excluded (a variant is only built for a program with no
+/// exceptions).
+fn emit_list_offset<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    function: FunctionValue<'ctx>,
+    id: IntValue<'ctx>,
+    index: IntValue<'ctx>,
+    message: &str,
+) -> Result<(IntValue<'ctx>, IntValue<'ctx>), String> {
+    let i64_type = state.context.i64_type();
+    // The row the id names. `ops.rs`'s `emit_id_index` does this from the
+    // double payload; here the id is already an integer, so it is the mask
+    // alone -- the generation lives above bit 32 and is not part of the row.
+    let masked = state
+        .builder
+        .build_and(id, i64_type.const_int(ID_INDEX_MASK, false), "i64_list_id_masked")
+        .map_err(builder_error)?;
+    let table = state
+        .builder
+        .build_int_truncate(masked, state.i32_type, "i64_list_id")
+        .map_err(builder_error)?;
+
+    let lengths = state.list_lengths_ptr;
+    let length_ptr =
+        emit_id_table_slot(state, lengths, state.i32_type.into(), table, "i64_list_length_ptr")?;
+    let length = state
+        .builder
+        .build_load(state.i32_type, length_ptr, "i64_list_len")
+        .map_err(builder_error)?
+        .into_int_value();
+
+    let raw = state
+        .builder
+        .build_int_truncate(index, state.i32_type, "i64_list_index_raw")
+        .map_err(builder_error)?;
+    let is_negative = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SLT,
+            raw,
+            state.i32_type.const_zero(),
+            "i64_list_index_neg",
+        )
+        .map_err(builder_error)?;
+    let adjusted = state
+        .builder
+        .build_int_add(raw, length, "i64_list_index_plus_len")
+        .map_err(builder_error)?;
+    let offset = state
+        .builder
+        .build_select(is_negative, adjusted, raw, "i64_list_index")
+        .map_err(builder_error)?
+        .into_int_value();
+
+    let not_negative = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SGE,
+            offset,
+            state.i32_type.const_zero(),
+            "i64_list_index_ok_low",
+        )
+        .map_err(builder_error)?;
+    let within = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SLT,
+            offset,
+            length,
+            "i64_list_index_ok_high",
+        )
+        .map_err(builder_error)?;
+    let in_range = state
+        .builder
+        .build_and(not_negative, within, "i64_list_index_in_range")
+        .map_err(builder_error)?;
+    let bad_bb = state.context.append_basic_block(function, "i64_list_index_bad");
+    let ok_bb = state.context.append_basic_block(function, "i64_list_index_ok");
+    state
+        .builder
+        .build_conditional_branch(in_range, ok_bb, bad_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(bad_bb);
+    emit_trap(state, message)?;
+    state.builder.position_at_end(ok_bb);
+    Ok((table, offset))
+}
+
+/// One element slot: the per-list base pointer out of `base_table`, then the
+/// offset within it. `payload` picks the element type -- a `double` for the
+/// value column, an `i32` for the tag column.
+fn emit_element_ptr<'ctx>(
+    state: &CompilerState<'ctx>,
+    base_table: PointerValue<'ctx>,
+    table: IntValue<'ctx>,
+    offset: IntValue<'ctx>,
+    payload: bool,
+) -> Result<PointerValue<'ctx>, String> {
+    let slot = emit_id_table_slot(
+        state,
+        base_table,
+        state.ptr_type.into(),
+        table,
+        "i64_list_base_slot",
+    )?;
+    let base = state
+        .builder
+        .build_load(state.ptr_type, slot, "i64_list_base")
+        .map_err(builder_error)?
+        .into_pointer_value();
+    let element = if payload {
+        state.f64_type.into()
+    } else {
+        BasicTypeEnum::from(state.i32_type)
+    };
+    unsafe {
+        state
+            .builder
+            .build_in_bounds_gep(element, base, &[offset], "i64_list_element_ptr")
+            .map_err(builder_error)
+    }
+}
+
 fn emit_zero_divisor_trap_i64<'ctx>(
     state: &mut CompilerState<'ctx>,
     function: FunctionValue<'ctx>,

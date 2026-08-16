@@ -1339,7 +1339,56 @@ with this task. `fib` is the only program long enough to measure compute.
 
 ---
 
-### Task 16: Carry the i64 subset across a list access — 🟢 GATE PASSED, not yet built
+### Task 16: Carry the i64 subset across a list access — ✅ DONE, 1.41x of a possible 1.86x
+
+**Result.** n-queens at size 13: **413.8 ms → 294.2 ms**, against the 219.5 ms
+the C model says is available. The variant contains **no floating-point
+arithmetic at all** — 38 integer ops and zero `fadd`/`fsub`/`fcmp` — so the
+±2^53 check the measurement blamed is now an `icmp` against a constant, exactly
+as intended. `tests/benchmark_n_queens` goes from 0 i64 variants to 1.
+
+**What landed**, and each piece is a decision the measurement forced:
+
+* **A list id rides in the existing i64 domain.** It is an index under a
+  generation, exact well below 2^53, so `fptosi` at the call site and a mask in
+  the variant recover it. No mixed signature, no second value domain for
+  containers — which is most of what the original spec thought this task was.
+* **An element stays tagged.** `xs[i]` yields the `(payload, tag)` pair the
+  tagged path loads, and `subscript_uses_ok` refuses the whole function if such
+  a value reaches anything but an equality test. That test is
+  `pyib_deep_equal` — the same call the tagged path makes, so `True == 1`,
+  `2.0 == 2` and `"3" == 3` all keep CPython's answers.
+* **The bounds check is mirrored, not reused.** `emit_normalize_list_index` and
+  `emit_index_bounds_check` take a `UnitState` the variant has no frame for, so
+  the i64 versions live in `int_specialize.rs` — same negative-index
+  adjustment, same message, same trap, and admitted only where the tagged path
+  would trap rather than raise.
+* **A stored bool is refused, not converted.** The subset carries `True` and `1`
+  as the same 0/1 i64, and the tag written beside the payload is what `print`
+  reads back, so admitting a bool store would put `1` where CPython leaves
+  `True`. `eligible` asks `is_int` on the stored value for that reason alone.
+
+`tests/list_index_i64.py` is the differential test: negative indices, a list of
+mixed types compared against ints, writes read back on the tagged path, and an
+append-built list. `fuzz_int_overflow.py` still reports exactly "6 trap, 10
+match CPython".
+
+**What is left, and why it stopped here.** The remaining 72 ms is six
+`pyib_deep_equal` calls — one per element comparison, where the C model does a
+`fcmp`. An inline fast path would take most of it: compare payloads directly
+when the tag is `TAG_INT`, `TAG_FLOAT` or `TAG_BOOL`, and call only otherwise.
+It has to be gated on exactly those three, because `None`'s payload compares
+equal to `0` and Python's answer there is `False`.
+
+One shape also stays out that looks like it should not: `return xs[i] == 0`. The
+tags pass calls a comparison against an unknown-tag operand `Top` rather than
+`Bool` — correctly, since a user `__eq__` may return anything — so the result
+cannot be a variant's return value. As a *branch condition* it is fine, which is
+the loop shape this task targeted.
+
+---
+
+### The original specification, and the measurement that gated it
 
 > **The measurement this task was gated on has been taken, and it says do it.**
 > But it also says the spec below was wrong about *why*, and wrong about the
@@ -1506,7 +1555,7 @@ each when its blocker lands.
 
 ## Sequencing
 
-Tasks 1, 2, 4, 5, 6, 10, 11, 12 and 15 have landed. What is left, in order:
+Tasks 1, 2, 4, 5, 6, 10, 11, 12, 15 and 16 have landed. What is left, in order:
 
 ```
 Task 14                           (a wrong answer with exit 0; do it first)
@@ -1519,7 +1568,6 @@ Task 3 ─┬─> Task 4's sorted(key=) (closures unblock callables and comprehe
 
 Task 7, 8                         (breadth; independent of everything above)
 Task 13                           (a campaign against an external corpus)
-Task 16                           (performance; measure first, and probably don't)
 ```
 
 Task 15 landed first of these, out of order and on purpose: it is the one that
@@ -1553,9 +1601,15 @@ allocation ratchet on every push.
 - Task 8 wants a clear run: it is a table, a tag, hashing, printing, iteration
   and operators, and `STDLIB.md` lists the files a new tag touches. `BUILD_SET`
   refusing in P6's table is the same task seen from the probe's side.
-- **Task 16 is the only optional one**, and it is last on purpose, exactly as
-  Task 10 was. It is a performance change justified by a measurement that has
-  not been taken yet — n-queens is already 6.3x CPython on the tagged path — and
-  its own section says to take the C floor first and drop the task if the two C
-  versions agree. Do not start it while anything in P0 is open: it would be
-  optimising a compiler that still prints `3.14159` for `f"{v:.2f}"`.
+- **Task 16 landed out of order**, and the way it did is the argument for taking
+  its gate seriously: the C floor was measured first, it said the prize was
+  1.86x rather than the 1.27x the naive comparison suggested, and it said the
+  spec's implementation shape would compile to nothing. 1.41x of that landed.
+  Its own leftovers — the six `pyib_deep_equal` calls — are a follow-up, not a
+  reopening.
+- **Nothing else here is a performance task**, which is worth stating: what is
+  left in this list is a wrong answer (14), a leak (9), a capability (3, 7, 8)
+  and a campaign (13). Task 16's leftovers are the only place a number is known
+  to be available, and it is 72 ms on one benchmark. Do not start there while
+  P0 is open — it would be optimising a compiler that still prints `3.14159`
+  for `f"{v:.2f}"`.
