@@ -41,6 +41,13 @@ use std::collections::HashMap as StdHashMap;
 //     exceptions) division is excluded, because the raise needs the exception
 //     state this subset does not touch. `/` is out by construction: its result
 //     is a float, never an int.
+//   * `for i in range(a, b, step)` -- a range's bounds are integers, so the
+//     loop can be a plain i64 counter rather than a runtime range object. The
+//     bounds stay compile-time ids (`range_flow` resolves any range value back
+//     to the `MakeRange` that built it), `GetIter` seeds the counter in the
+//     pre-header, and `ForIter` turns into compare-and-increment arithmetic
+//     exactly as the tagged path's counted loop does. Anything else iterable
+//     is out.
 //   * anything that allocates, calls a builtin, or touches a global -- all of
 //     it reaches the runtime, whose ABI is `double` throughout.
 //   * any block with an exception handler.
@@ -50,6 +57,9 @@ pub(crate) struct IntVariant<'ctx> {
     pub(crate) function: FunctionValue<'ctx>,
     /// Parameter count, so a call site can check arity before converting.
     pub(crate) params: usize,
+    /// The function's return is `Bool` -- a comparison -- so the variant
+    /// returns `i1` rather than `i64`, and a call site tags the result `bool`.
+    pub(crate) returns_bool: bool,
 }
 
 /// A callee name as the unit table keys it.
@@ -94,6 +104,19 @@ fn eligible(
     }
 
     let is_int = |value: ir::ValueId| tags.tag(value) == ir::tags::Tag::Int;
+    // A bool is an int here in everything but its tag: the subset carries it
+    // as a 0/1 i64, `Cmp` widens the `i1` it makes, and a branch reads the
+    // `i1` back. The distinction that survives is the return type -- a
+    // function of only bool returns returns `i1` -- so the two are kept apart
+    // in `return_kind` below.
+    let is_int_or_bool = |value: ir::ValueId| {
+        matches!(tags.tag(value), ir::tags::Tag::Int | ir::tags::Tag::Bool)
+    };
+    // A range iterator is not an int -- it has no i64 value -- but the subset
+    // can carry one anyway: its bounds live in `flow`, so a block parameter
+    // that receives one is simply a parameter the variant has no phi for.
+    let flow = range_flow(func);
+    let mut return_kind: Option<ir::tags::Tag> = None;
 
     for block in &func.blocks {
         // A handler means a raise can land here, and the subset has no
@@ -102,17 +125,18 @@ fn eligible(
             return false;
         }
         for param in &block.params {
-            if !is_int(*param) {
+            if !is_int_or_bool(*param) && !carries_range(&flow, *param) {
                 return false;
             }
         }
         for inst in &block.insts {
             let ok = match inst {
                 ir::Inst::Const { dst, value } => {
-                    matches!(value, ir::Const::Int(_)) && is_int(*dst)
+                    matches!(value, ir::Const::Int(_) | ir::Const::Bool(_))
+                        && is_int_or_bool(*dst)
                 }
-                ir::Inst::LoadLocal { dst, .. } => is_int(*dst),
-                ir::Inst::StoreLocal { val, .. } => is_int(*val),
+                ir::Inst::LoadLocal { dst, .. } => is_int_or_bool(*dst),
+                ir::Inst::StoreLocal { val, .. } => is_int_or_bool(*val),
                 ir::Inst::Bin { dst, op, lhs, rhs, .. } => {
                     // `//` and `%` divide, and a zero divisor raises in the
                     // tagged path when the program uses exceptions -- a raise
@@ -130,8 +154,22 @@ fn eligible(
                         && is_int(*lhs)
                         && is_int(*rhs)
                 }
+                // A range with integer bounds: the loop the subset can emit.
+                // The result is `Range`, not an int, so the result tag is not
+                // checked -- the bounds are the part that has to be integral.
+                ir::Inst::MakeRange { start, end, step, .. } => {
+                    is_int(*start) && is_int(*end) && is_int(*step)
+                }
+                ir::Inst::GetIter { iterable, .. } => {
+                    // The subset reads a range's bounds from its `MakeRange`,
+                    // so the iterable has to be a range this function itself
+                    // built. A range from elsewhere -- a parameter, a global --
+                    // has no bounds to resolve to, so it is out.
+                    carries_range(&flow, *iterable)
+                }
                 // A comparison's result is an `i1` here rather than a tagged
-                // bool, so it may only feed a `Branch` -- checked below.
+                // bool, so it may only feed a `Branch` -- checked below. The
+                // operands may be ints or bools (a bool compares as 0/1).
                 ir::Inst::Cmp { op, lhs, rhs, .. } => {
                     matches!(
                         op,
@@ -141,14 +179,14 @@ fn eligible(
                             | CmpOp::Le
                             | CmpOp::Gt
                             | CmpOp::Ge
-                    ) && is_int(*lhs)
-                        && is_int(*rhs)
+                    ) && is_int_or_bool(*lhs)
+                        && is_int_or_bool(*rhs)
                 }
                 ir::Inst::CallStatic { dst, func: callee, args, kwnames } => {
                     kwnames.is_empty()
                         && callable.contains(&qualify(unit, callee))
-                        && is_int(*dst)
-                        && args.iter().all(|arg| is_int(*arg))
+                        && is_int_or_bool(*dst)
+                        && args.iter().all(|arg| is_int_or_bool(*arg))
                 }
                 _ => false,
             };
@@ -158,12 +196,22 @@ fn eligible(
         }
         match &block.term {
             ir::Terminator::Return(value) => {
-                if !is_int(*value) {
+                if !is_int_or_bool(*value) {
                     return false;
+                }
+                // A variant's return type is one answer, so a function may not
+                // mix int and bool returns -- its signature cannot be both.
+                let kind = tags.tag(*value);
+                match return_kind {
+                    Some(previous) if previous != kind => return false,
+                    _ => return_kind = Some(kind),
                 }
             }
             ir::Terminator::Jump { args, .. } => {
-                if !args.iter().all(|arg| is_int(*arg)) {
+                if !args
+                    .iter()
+                    .all(|arg| is_int_or_bool(*arg) || carries_range(&flow, *arg))
+                {
                     return false;
                 }
             }
@@ -176,8 +224,28 @@ fn eligible(
                     |inst| matches!(inst, ir::Inst::Cmp { dst, .. } if dst == cond),
                 );
                 if !from_cmp
-                    || !then_args.iter().all(|arg| is_int(*arg))
-                    || !else_args.iter().all(|arg| is_int(*arg))
+                    || !then_args
+                        .iter()
+                        .all(|arg| is_int_or_bool(*arg) || carries_range(&flow, *arg))
+                    || !else_args
+                        .iter()
+                        .all(|arg| is_int_or_bool(*arg) || carries_range(&flow, *arg))
+                {
+                    return false;
+                }
+            }
+            // A range loop. The step defines the element -- no edge carries it
+            // -- so it is exempt here, and the tags pass has already tagged it
+            // `Int` (a range yields the raw counter). Everything the loop
+            // carries besides it must be an int, or another carried range.
+            ir::Terminator::ForIter { iter, body_args, exit_args, .. } => {
+                if !carries_range(&flow, *iter)
+                    || !body_args
+                        .iter()
+                        .all(|arg| is_int_or_bool(*arg) || carries_range(&flow, *arg))
+                    || !exit_args
+                        .iter()
+                        .all(|arg| is_int_or_bool(*arg) || carries_range(&flow, *arg))
                 {
                     return false;
                 }
@@ -186,6 +254,114 @@ fn eligible(
         }
     }
     true
+}
+
+/// The bounds of every range iterator in `func`, resolved to its `MakeRange`.
+///
+/// The tagged path keeps a range's bounds in a runtime table a `GetIter` reads
+/// back; the i64 subset has no table, so the bounds have to be found at compile
+/// time. A value carries a range if it is a `MakeRange` result, a `GetIter`
+/// over one, or a block parameter that receives one across an edge, and each
+/// resolves to the bounds of the `MakeRange` that started the flow. `ForIter`
+/// reads this to turn the loop into plain i64 arithmetic.
+///
+/// A range is resolvable only when every edge that carries it agrees on the
+/// bounds. A phi fed two different ranges has no single answer, so it is marked
+/// conflicted -- `None` -- which is what excludes the function from the subset:
+/// `GetIter` over a conflicted value has no bounds to emit. The map is a
+/// three-state lattice -- absent, resolved, conflicted -- that only moves
+/// forward, which is what makes the fixpoint terminate even when a parameter
+/// is fed conflicting bounds.
+fn range_flow(
+    func: &ir::Func,
+) -> StdHashMap<ir::ValueId, Option<(ir::ValueId, ir::ValueId, ir::ValueId)>> {
+    let mut bounds = StdHashMap::new();
+    loop {
+        let mut changed = false;
+        for block in &func.blocks {
+            for inst in &block.insts {
+                match inst {
+                    ir::Inst::MakeRange { dst, start, end, step } => {
+                        changed |= merge_range_bounds(
+                            &mut bounds,
+                            *dst,
+                            Some((*start, *end, *step)),
+                        );
+                    }
+                    ir::Inst::GetIter { dst, iterable } => {
+                        if let Some(known) = bounds.get(iterable).copied().flatten() {
+                            changed |= merge_range_bounds(&mut bounds, *dst, Some(known));
+                        } else if let Some(state) = bounds.get(iterable).copied() {
+                            // The iterable is a conflicted range: its iterator
+                            // has no bounds either.
+                            changed |= merge_range_bounds(&mut bounds, *dst, state);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // A value carried across an edge reaches the target's parameter with
+            // the bounds it already has. `edges` excludes `ForIter`'s element,
+            // which is the one body parameter no edge supplies and is never a
+            // range anyway.
+            for (target, args) in block.term.edges() {
+                for (arg, param) in args.iter().zip(&func.blocks[target.0 as usize].params) {
+                    if let Some(state) = bounds.get(arg).copied() {
+                        changed |= merge_range_bounds(&mut bounds, *param, state);
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    bounds
+}
+
+/// Merge one incoming range state into a value's, moving the lattice forward.
+///
+/// `incoming` is `Some` when the edge supplies resolved bounds and `None` when
+/// it supplies a conflicted range. The merge agrees on equal bounds, narrows a
+/// disagreement to conflicted, and never reverses a conflicted value -- the
+/// property that terminates the fixpoint.
+fn merge_range_bounds(
+    bounds: &mut StdHashMap<ir::ValueId, Option<(ir::ValueId, ir::ValueId, ir::ValueId)>>,
+    value: ir::ValueId,
+    incoming: Option<(ir::ValueId, ir::ValueId, ir::ValueId)>,
+) -> bool {
+    match bounds.get(&value) {
+        // Absent: this is the value's first contact with a range.
+        None => {
+            bounds.insert(value, incoming);
+            true
+        }
+        Some(previous) if *previous == incoming => false,
+        // A value already unresolvable stays so -- it cannot flip back to
+        // resolved, and re-conflicting it every pass would never terminate.
+        Some(&None) => false,
+        // A different resolved range narrows to conflicted.
+        Some(_) => {
+            bounds.insert(value, None);
+            true
+        }
+    }
+}
+
+/// The resolved bounds of a range value, if its flow is unambiguous.
+fn resolvable_bounds(
+    flow: &StdHashMap<ir::ValueId, Option<(ir::ValueId, ir::ValueId, ir::ValueId)>>,
+    value: ir::ValueId,
+) -> Option<(ir::ValueId, ir::ValueId, ir::ValueId)> {
+    flow.get(&value).copied().flatten()
+}
+
+/// Whether `value` carries a range whose bounds are resolvable.
+fn carries_range(
+    flow: &StdHashMap<ir::ValueId, Option<(ir::ValueId, ir::ValueId, ir::ValueId)>>,
+    value: ir::ValueId,
+) -> bool {
+    flow.get(&value).is_some_and(|state| state.is_some())
 }
 
 /// Which units get a variant, as a fixpoint.
@@ -238,15 +414,24 @@ pub(crate) fn declare<'ctx>(
         };
         let params: Vec<inkwell::types::BasicMetadataTypeEnum> =
             (0..func.param_count).map(|_| i64_type.into()).collect();
+        // A function whose returns join to `Bool` returns `i1`; `plan` has
+        // already kept every variant's returns to one of the two, so `Top` and
+        // `Number` cannot reach here.
+        let returns_bool = program.returns(name) == Some(ir::tags::Tag::Bool);
+        let return_int = if returns_bool {
+            context.bool_type()
+        } else {
+            i64_type
+        };
         let function = module.add_function(
             &format!("py_fn_{}_i64", sanitize_ident(name)),
-            i64_type.fn_type(&params, false),
+            return_int.fn_type(&params, false),
             None,
         );
         function.set_linkage(Linkage::Internal);
         declared.insert(
             name.clone(),
-            IntVariant { function, params: func.param_count },
+            IntVariant { function, params: func.param_count, returns_bool },
         );
     }
     declared
@@ -262,8 +447,9 @@ pub(crate) fn emit<'ctx>(
     let variant = state
         .int_functions
         .get(name)
-        .ok_or_else(|| format!("no i64 variant declared for {name}"))?
-        .function;
+        .ok_or_else(|| format!("no i64 variant declared for {name}"))?;
+    let function = variant.function;
+    let returns_bool = variant.returns_bool;
     let i64_type = state.context.i64_type();
 
     // The entry block first: LLVM takes a function's *first* block as its
@@ -271,12 +457,12 @@ pub(crate) fn emit<'ctx>(
     // blocks ahead of it made block 0 the entry and the back edge of any loop
     // its predecessor, which fails verification with "Entry block to function
     // must not have predecessors".
-    let entry = state.context.append_basic_block(variant, "i64_entry");
+    let entry = state.context.append_basic_block(function, "i64_entry");
     let blocks: Vec<BasicBlock<'ctx>> = (0..func.blocks.len())
         .map(|index| {
             state
                 .context
-                .append_basic_block(variant, &format!("i64_bb{index}"))
+                .append_basic_block(function, &format!("i64_bb{index}"))
         })
         .collect();
     state.builder.position_at_end(entry);
@@ -297,7 +483,7 @@ pub(crate) fn emit<'ctx>(
             .map_err(builder_error)?;
     }
     for index in 0..func.param_count {
-        let param = variant
+        let param = function
             .get_nth_param(index as u32)
             .ok_or_else(|| format!("{name} is missing i64 parameter {index}"))?
             .into_int_value();
@@ -306,32 +492,81 @@ pub(crate) fn emit<'ctx>(
             .build_store(slots[index], param)
             .map_err(builder_error)?;
     }
+
+    // Which values carry a range iterator, resolved to their bounds -- read by
+    // the phi loop below (a carried iterator gets no phi) and by `ForIter`.
+    let flow = range_flow(func);
+
+    // A range loop's counter: one alloca per `GetIter`, seeded with the range's
+    // start in the pre-header. Created here so the allocas hoist with the
+    // locals, then threaded through the CFG so a block parameter that receives
+    // an iterator shares the alloca of the `GetIter` that minted it.
+    let mut iters: StdHashMap<ir::ValueId, PointerValue<'ctx>> = StdHashMap::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let ir::Inst::GetIter { dst, .. } = inst {
+                iters.insert(
+                    *dst,
+                    state
+                        .builder
+                        .build_alloca(i64_type, "i64_iter_current")
+                        .map_err(builder_error)?,
+                );
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for block in &func.blocks {
+            for (target, args) in block.term.edges() {
+                for (arg, param) in args.iter().zip(&func.blocks[target.0 as usize].params) {
+                    if let Some(ptr) = iters.get(arg).copied() {
+                        let inserted = iters.insert(*param, ptr);
+                        changed |= match inserted {
+                            None => true,
+                            Some(previous) => previous != ptr,
+                        };
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
     state
         .builder
         .build_unconditional_branch(blocks[0])
         .map_err(builder_error)?;
 
-    // A phi per block parameter, filled in from each edge afterwards.
-    let mut phis: Vec<Vec<inkwell::values::PhiValue<'ctx>>> = Vec::new();
+    // A phi per block parameter, filled in from each edge afterwards. A block
+    // parameter that carries a range iterator gets none: the iterator has no
+    // i64 value, its bounds live in `flow`, and `ForIter` reads them there.
+    let mut phis: StdHashMap<ir::ValueId, inkwell::values::PhiValue<'ctx>> = StdHashMap::new();
     for (index, block) in func.blocks.iter().enumerate() {
         state.builder.position_at_end(blocks[index]);
-        let mut row = Vec::new();
         for param in &block.params {
-            row.push(
+            if carries_range(&flow, *param) {
+                continue;
+            }
+            phis.insert(
+                *param,
                 state
                     .builder
                     .build_phi(i64_type, &format!("i64_phi{}", param.0))
                     .map_err(builder_error)?,
             );
         }
-        phis.push(row);
     }
 
     let mut values: StdHashMap<ir::ValueId, IntValue<'ctx>> = StdHashMap::new();
     let mut conditions: StdHashMap<ir::ValueId, IntValue<'ctx>> = StdHashMap::new();
-    for (index, block) in func.blocks.iter().enumerate() {
-        for (slot, param) in block.params.iter().enumerate() {
-            values.insert(*param, phis[index][slot].as_basic_value().into_int_value());
+    for block in &func.blocks {
+        for param in &block.params {
+            if let Some(phi) = phis.get(param) {
+                values.insert(*param, phi.as_basic_value().into_int_value());
+            }
         }
     }
 
@@ -341,10 +576,16 @@ pub(crate) fn emit<'ctx>(
         for inst in &block.insts {
             match inst {
                 ir::Inst::Const { dst, value } => {
-                    let ir::Const::Int(number) = value else {
-                        return Err(format!("{name}: non-int constant in an i64 variant"));
+                    let constant = match value {
+                        ir::Const::Int(number) => i64_type.const_int(*number as u64, true),
+                        // A bool is a 0/1 int here; only a `Branch` or a
+                        // `Return` turns it back into an `i1`.
+                        ir::Const::Bool(flag) => i64_type.const_int(*flag as u64, false),
+                        _ => {
+                            return Err(format!("{name}: non-int constant in an i64 variant"));
+                        }
                     };
-                    values.insert(*dst, i64_type.const_int(*number as u64, true));
+                    values.insert(*dst, constant);
                 }
                 ir::Inst::LoadLocal { dst, local } => {
                     let loaded = state
@@ -359,6 +600,28 @@ pub(crate) fn emit<'ctx>(
                     state
                         .builder
                         .build_store(slots[local.0 as usize], value)
+                        .map_err(builder_error)?;
+                }
+                ir::Inst::MakeRange { .. } => {
+                    // No runtime row to mint and no value to carry: the bounds
+                    // are ordinary i64 values already in `values`, and `flow`
+                    // resolves this range to them for `ForIter`.
+                }
+                ir::Inst::GetIter { dst, iterable } => {
+                    // Seed the loop's counter with the range's start. `GetIter`
+                    // sits in the pre-header, which runs once -- the counter is
+                    // then carried by the alloca across every iteration.
+                    let Some((start, _, _)) = resolvable_bounds(&flow, *iterable) else {
+                        return Err(format!("{name}: {iterable} is not a resolvable range"));
+                    };
+                    let start = lookup_int(&values, start, name)?;
+                    let current = iters
+                        .get(dst)
+                        .copied()
+                        .ok_or_else(|| format!("{name}: {dst} has no iterator counter"))?;
+                    state
+                        .builder
+                        .build_store(current, start)
                         .map_err(builder_error)?;
                 }
                 ir::Inst::Bin { dst, op, lhs, rhs, offset } => {
@@ -376,7 +639,7 @@ pub(crate) fn emit<'ctx>(
                         // answer, because a variant containing division is only
                         // built when the program has no exceptions.
                         BinOp::FloorDiv | BinOp::Mod => {
-                            emit_zero_divisor_trap_i64(state, variant, right, *op)?;
+                            emit_zero_divisor_trap_i64(state, function, right, *op)?;
                             let truncated = match op {
                                 BinOp::FloorDiv => state
                                     .builder
@@ -469,7 +732,7 @@ pub(crate) fn emit<'ctx>(
                     // an i64 variant run further would be a behaviour change
                     // disguised as an optimisation.
                     if integer_ops.contains(offset) {
-                        emit_range_trap(state, variant, out)?;
+                        emit_range_trap(state, function, out)?;
                     }
                     values.insert(*dst, out);
                 }
@@ -491,14 +754,22 @@ pub(crate) fn emit<'ctx>(
                         .builder
                         .build_int_compare(predicate, left, right, "i64_cmp")
                         .map_err(builder_error)?;
+                    // The `i1` feeds a `Branch`; a bool value -- feeding a
+                    // load, an edge, a call, a return -- is that `i1` widened
+                    // to a 0/1 i64.
                     conditions.insert(*dst, out);
+                    let widened = state
+                        .builder
+                        .build_int_z_extend(out, i64_type, "i64_bool")
+                        .map_err(builder_error)?;
+                    values.insert(*dst, widened);
                 }
                 ir::Inst::CallStatic { dst, func: callee, args, .. } => {
-                    let target = state
+                    let callee_variant = state
                         .int_functions
                         .get(&qualify(name, callee))
-                        .ok_or_else(|| format!("{name}: no i64 variant for '{callee}'"))?
-                        .function;
+                        .ok_or_else(|| format!("{name}: no i64 variant for '{callee}'"))?;
+                    let target = callee_variant.function;
                     let arguments: Vec<inkwell::values::BasicMetadataValueEnum> = args
                         .iter()
                         .map(|arg| lookup_int(&values, *arg, name).map(Into::into))
@@ -511,7 +782,17 @@ pub(crate) fn emit<'ctx>(
                         .basic()
                         .ok_or_else(|| format!("{name}: i64 call returned void"))?
                         .into_int_value();
-                    values.insert(*dst, out);
+                    // A bool-returning callee answers `i1`; as a value it is the
+                    // 0/1 i64 every other bool is.
+                    if callee_variant.returns_bool {
+                        let widened = state
+                            .builder
+                            .build_int_z_extend(out, i64_type, "i64_call_bool")
+                            .map_err(builder_error)?;
+                        values.insert(*dst, widened);
+                    } else {
+                        values.insert(*dst, out);
+                    }
                 }
                 other => return Err(format!("{name}: {other:?} is not in the i64 subset")),
             }
@@ -520,7 +801,17 @@ pub(crate) fn emit<'ctx>(
         match &block.term {
             ir::Terminator::Return(value) => {
                 let out = lookup_int(&values, *value, name)?;
-                state.builder.build_return(Some(&out)).map_err(builder_error)?;
+                // A bool-returning variant answers `i1` -- the 0/1 i64 narrows
+                // back to it -- and a call site widens it again.
+                if returns_bool {
+                    let flag = state
+                        .builder
+                        .build_int_truncate(out, state.context.bool_type(), "i64_ret_bool")
+                        .map_err(builder_error)?;
+                    state.builder.build_return(Some(&flag)).map_err(builder_error)?;
+                } else {
+                    state.builder.build_return(Some(&out)).map_err(builder_error)?;
+                }
             }
             ir::Terminator::Jump { target, .. } => {
                 state
@@ -542,11 +833,118 @@ pub(crate) fn emit<'ctx>(
                     )
                     .map_err(builder_error)?;
             }
+            // A range loop: a counted i64 loop, the analogue of the tagged
+            // path's counted range loop. The bounds come from `flow`, the
+            // counter from the alloca `GetIter` seeded, and the element from
+            // the pre-increment counter -- a range yields the raw counter.
+            ir::Terminator::ForIter {
+                iter,
+                element,
+                body,
+                body_args,
+                exit,
+                exit_args,
+                ..
+            } => {
+                let Some((start, end, step)) = resolvable_bounds(&flow, *iter) else {
+                    return Err(format!("{name}: {iter} has no resolvable range bounds"));
+                };
+                let start = lookup_int(&values, start, name)?;
+                let end = lookup_int(&values, end, name)?;
+                let step = lookup_int(&values, step, name)?;
+                let current_ptr = iters
+                    .get(iter)
+                    .copied()
+                    .ok_or_else(|| format!("{name}: {iter} has no iterator counter"))?;
+                let current = state
+                    .builder
+                    .build_load(i64_type, current_ptr, "i64_iter_current")
+                    .map_err(builder_error)?
+                    .into_int_value();
+                let next = state
+                    .builder
+                    .build_int_add(current, step, "i64_iter_next")
+                    .map_err(builder_error)?;
+                // A range counts toward its end, up or down.
+                let step_positive = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::SGT,
+                        step,
+                        i64_type.const_zero(),
+                        "i64_iter_step_pos",
+                    )
+                    .map_err(builder_error)?;
+                let has_next_pos = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::SLT,
+                        current,
+                        end,
+                        "i64_iter_has_next_pos",
+                    )
+                    .map_err(builder_error)?;
+                let has_next_neg = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::SGT,
+                        current,
+                        end,
+                        "i64_iter_has_next_neg",
+                    )
+                    .map_err(builder_error)?;
+                let has_next = state
+                    .builder
+                    .build_select(step_positive, has_next_pos, has_next_neg, "i64_iter_has_next")
+                    .map_err(builder_error)?
+                    .into_int_value();
+
+                let function = state
+                    .builder
+                    .get_insert_block()
+                    .and_then(|block| block.get_parent())
+                    .ok_or_else(|| format!("{name}: no function while stepping a loop"))?;
+                let yield_bb = state.context.append_basic_block(function, "i64_iter_yield");
+
+                // The exhausted edge leaves from here, before the branch.
+                wire_i64_edge(&phis, &values, &flow, func, *exit, exit_args, blocks[index], name)?;
+                state
+                    .builder
+                    .build_conditional_branch(has_next, yield_bb, blocks[exit.0 as usize])
+                    .map_err(builder_error)?;
+
+                state.builder.position_at_end(yield_bb);
+                state
+                    .builder
+                    .build_store(current_ptr, next)
+                    .map_err(builder_error)?;
+                // The element is the body's last parameter, produced by the
+                // step rather than carried by an edge.
+                values.insert(*element, current);
+                let mut body_args_with_element = body_args.clone();
+                body_args_with_element.push(*element);
+                wire_i64_edge(
+                    &phis,
+                    &values,
+                    &flow,
+                    func,
+                    *body,
+                    &body_args_with_element,
+                    yield_bb,
+                    name,
+                )?;
+                state
+                    .builder
+                    .build_unconditional_branch(blocks[body.0 as usize])
+                    .map_err(builder_error)?;
+            }
             other => return Err(format!("{name}: {other:?} is not in the i64 subset")),
         }
     }
 
-    // Wire the phis, now that every block's values exist.
+    // Wire the phis, now that every block's values exist. `ForIter` is absent
+    // on purpose: its edges were wired while it was emitted, because the body
+    // edge leaves from the yield block the step created.
     for (index, block) in func.blocks.iter().enumerate() {
         let edges: Vec<(ir::BlockId, &Vec<ir::ValueId>)> = match &block.term {
             ir::Terminator::Jump { target, args } => vec![(*target, args)],
@@ -556,11 +954,37 @@ pub(crate) fn emit<'ctx>(
             _ => Vec::new(),
         };
         for (target, args) in edges {
-            for (slot, arg) in args.iter().enumerate() {
-                let value = lookup_int(&values, *arg, name)?;
-                phis[target.0 as usize][slot].add_incoming(&[(&value, blocks[index])]);
-            }
+            wire_i64_edge(&phis, &values, &flow, func, target, args, blocks[index], name)?;
         }
+    }
+    Ok(())
+}
+
+/// Add the incoming phi values an edge supplies, from `from`.
+///
+/// A range iterator travels in an edge's arguments without being an int, so a
+/// parameter that carries one is skipped -- the iterator has no phi. `ForIter`'
+/// element also appears in `args`; it is the one parameter no edge carries, the
+/// step defines it, and wiring happens with the element already in `values`.
+fn wire_i64_edge<'ctx>(
+    phis: &StdHashMap<ir::ValueId, inkwell::values::PhiValue<'ctx>>,
+    values: &StdHashMap<ir::ValueId, IntValue<'ctx>>,
+    flow: &StdHashMap<ir::ValueId, Option<(ir::ValueId, ir::ValueId, ir::ValueId)>>,
+    func: &ir::Func,
+    target: ir::BlockId,
+    args: &[ir::ValueId],
+    from: BasicBlock<'ctx>,
+    name: &str,
+) -> Result<(), String> {
+    for (arg, param) in args.iter().zip(&func.blocks[target.0 as usize].params) {
+        if carries_range(flow, *param) {
+            continue;
+        }
+        let Some(phi) = phis.get(param) else {
+            return Err(format!("{name}: {param} has no i64 phi"));
+        };
+        let value = lookup_int(values, *arg, name)?;
+        phi.add_incoming(&[(&value, from)]);
     }
     Ok(())
 }

@@ -405,13 +405,25 @@ fn emit_int_variant_call<'ctx>(
         .basic()
         .ok_or_else(|| format!("{qualname}'s i64 variant returned void"))?
         .into_int_value();
+    // A bool-returning variant answers `i1`; widen it to the 0/1 i64 the
+    // tagged path's bools are, and tag the result `bool`.
+    let raw = if variant.returns_bool {
+        state
+            .builder
+            .build_int_z_extend(raw, i64_type, "int_result")
+            .map_err(builder_error)?
+    } else {
+        raw
+    };
     let payload = state
         .builder
         .build_signed_int_to_float(raw, state.f64_type, "int_result")
         .map_err(builder_error)?;
     // Nothing in the subset raises -- no handlers, no allocation, no calls out
     // of it -- so there is no propagation check to emit here.
-    Ok(Some(RuntimeValue::new(payload, tag_const(state, TAG_INT))))
+
+    let tag = if variant.returns_bool { TAG_BOOL } else { TAG_INT };
+    Ok(Some(RuntimeValue::new(payload, tag_const(state, tag))))
 }
 
 /// Fill in the constant string id `tagged_by` cannot know about.

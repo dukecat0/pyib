@@ -491,6 +491,13 @@ impl Program {
         }
     }
 
+    /// What `unit` returns, joined over every `Return` in it -- `None` when it
+    /// returns nowhere the pass could see. The i64 subset reads this to choose
+    /// a variant's return type (`i1` when the join is `Bool`).
+    pub fn returns(&self, unit: &str) -> Option<Tag> {
+        self.returns.get(unit).copied()
+    }
+
     /// Which definition each of `unit`'s uses sees.
     ///
     /// Empty rather than absent for a unit that refused, so a consumer asking
