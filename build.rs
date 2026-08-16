@@ -24,6 +24,30 @@ use std::process::Command;
 /// happens to be first on PATH.
 const INKWELL_LLVM_MAJOR: &str = "18";
 
+/// What `PYIB_SANITIZE=1` adds to every compile of the runtime.
+///
+/// `-fno-sanitize-recover=all` is what makes this usable from a test harness:
+/// UBSan's default is to print to stderr and carry on, and a diagnostic that
+/// does not change the exit status is one a green suite can hide. Aborting
+/// turns every finding into a failed test. (`run_compare.py` compares stderr as
+/// well as stdout, so an ASan report fails the run either way -- but the
+/// harnesses that only check an exit code would not.)
+const SANITIZE_FLAGS: &[&str] = &[
+    "-fsanitize=address,undefined",
+    "-fno-omit-frame-pointer",
+    "-fno-sanitize-recover=all",
+];
+
+/// Whether this build instruments the runtime.
+///
+/// Off by default and deliberately not a cargo feature: it has to reach the
+/// `clang` that links a *compiled program* as well as the one that builds the
+/// runtime, and `main.rs` reads it as a `cfg` this sets. It also changes every
+/// timing in `tests/`, so it must never be what a benchmark is measured under.
+fn sanitizing() -> bool {
+    std::env::var("PYIB_SANITIZE").is_ok_and(|value| value == "1")
+}
+
 const RUNTIME_SOURCES: &[&str] = &[
     "runtime/pool.c",
     "runtime/strings.c",
@@ -43,7 +67,39 @@ const RUNTIME_SOURCES: &[&str] = &[
 fn main() {
     println!("cargo:rerun-if-changed=runtime");
     println!("cargo:rerun-if-env-changed=PYIB_RT_CLANG");
+    println!("cargo:rerun-if-env-changed=PYIB_SANITIZE");
+    println!("cargo::rustc-check-cfg=cfg(pyib_sanitize)");
 
+    if sanitizing() {
+        println!("cargo:rustc-cfg=pyib_sanitize");
+    }
+
+    archive("pyib_rt", false);
+    // A second archive, instrumented, and *not* linked into pyib: it is the one
+    // `runtime.rs` embeds for compiled programs to link against.
+    //
+    // Why two rather than one instrumented copy. pyib links the archive itself
+    // -- that is how `runtime_api.rs`'s `extern "C"` block is checked at build
+    // time -- and rustc invokes the linker driver with `-nodefaultlibs`, which
+    // suppresses exactly the libraries `-fsanitize` tells the driver to add. So
+    // an instrumented archive linked into pyib fails with a screen of
+    // `undefined symbol: __asan_report_store4`. Building the copy pyib links
+    // uninstrumented sidesteps that, and costs nothing real: pyib is Rust, and
+    // the C it links is there to be *resolved*, not run. The clang in `main.rs`
+    // that links a compiled program is an ordinary driver with no such
+    // suppression, so that half needs no special handling.
+    if sanitizing() {
+        archive("pyib_rt_san", true);
+    }
+
+    emit_bitcode();
+}
+
+/// Compile the runtime into `lib<name>.a` in OUT_DIR.
+///
+/// `instrumented` both adds the sanitizer flags and takes the archive *off*
+/// pyib's own link line, since the two always go together -- see the call site.
+fn archive(name: &str, instrumented: bool) {
     let mut build = cc::Build::new();
     build
         .include("runtime")
@@ -58,12 +114,16 @@ fn main() {
         // optimizer, before any of this reaches a linker.
         .flag_if_supported("-ffunction-sections")
         .flag_if_supported("-fdata-sections");
+    if instrumented {
+        build.cargo_metadata(false);
+        for flag in SANITIZE_FLAGS {
+            build.flag(flag);
+        }
+    }
     for source in RUNTIME_SOURCES {
         build.file(source);
     }
-    build.compile("pyib_rt");
-
-    emit_bitcode();
+    build.compile(name);
 }
 
 /// Compile each runtime source to `<name>.bc` in OUT_DIR, and write the list of
@@ -88,6 +148,29 @@ fn emit_bitcode() {
         println!("cargo:warning={reason}");
         std::fs::write(&manifest, "&[]").expect("writing the bitcode manifest");
     };
+
+    // Instrumented bitcode must not be linked *into* the generated module.
+    // Tried, and it does not work: ASan pairs its instrumentation with an
+    // `asan.module_ctor` in `llvm.global_ctors` that registers the module's
+    // globals and brings up the shadow mapping, and thirteen such modules
+    // linked together and then run through pyib's own pipeline lose it --
+    // `tests/fib.py` dies with a SEGV inside `pyib_str_table_init`, reading a
+    // pointer built out of string-table bytes, before it prints anything. The
+    // archive path has no such coupling: each object keeps its own constructor
+    // and the system linker runs them all.
+    //
+    // So a sanitized build links the runtime as an archive. That costs
+    // cross-module inlining, which is a *performance* property, and a
+    // sanitized build is not one anything is timed under.
+    if sanitizing() {
+        give_up(
+            "PYIB_SANITIZE=1: building without runtime bitcode, since instrumented \
+             bitcode linked into the generated module loses ASan's module constructor. \
+             Compiled programs link the instrumented archive instead."
+                .to_owned(),
+        );
+        return;
+    }
 
     let Some(clang) = matching_clang() else {
         give_up(format!(

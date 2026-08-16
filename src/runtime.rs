@@ -18,7 +18,17 @@ use std::io;
 use std::path::PathBuf;
 
 /// The C runtime, compiled by `build.rs`.
+#[cfg(not(pyib_sanitize))]
 const ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libpyib_rt.a"));
+
+/// The same runtime, instrumented, under `PYIB_SANITIZE=1`.
+///
+/// A separate archive because pyib links `libpyib_rt.a` into itself and cannot
+/// link an instrumented one -- `build.rs` has the account. A compiled program
+/// gets this one, and `main.rs` passes the matching `-fsanitize` to clang so
+/// the sanitizer runtime is there to resolve it.
+#[cfg(pyib_sanitize)]
+const ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libpyib_rt_san.a"));
 
 /// The same runtime as LLVM bitcode, one module per source file, in the order
 /// `build.rs` compiled them.

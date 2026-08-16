@@ -225,6 +225,24 @@ rejected with an error naming the construct; there is no launcher fallback, so
 cargo build --release
 ```
 
+`PYIB_SANITIZE=1` builds the C runtime with AddressSanitizer and
+UndefinedBehaviorSanitizer, and every program that build compiles links the
+instrumented copy — so an out-of-bounds table index or a use-after-free inside
+`runtime/` aborts the program that provoked it, with a stack:
+
+```bash
+PYIB_SANITIZE=1 ASAN_OPTIONS=detect_leaks=0 python3.12 tests/run_compare.py
+```
+
+The harness builds the compiler itself, so that one command is the whole
+procedure. What it covers is the runtime's own memory accesses; code pyib
+emits is not instrumented, since it is generated LLVM IR rather than compiled
+C. A sanitized build links the runtime as an archive rather than as bitcode
+(instrumented bitcode linked into the generated module loses ASan's module
+constructor — `build.rs` has the account), so it is slower by design and is not
+what any benchmark should be timed under. Leak detection is off in CI for a
+reason recorded in `.github/workflows/ci.yml`.
+
 ## Run
 
 Prompt mode:

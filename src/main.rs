@@ -147,6 +147,16 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
     if let Some(sdk) = macos_sdk_path() {
         command.arg("-isysroot").arg(sdk);
     }
+    // A pyib built with `PYIB_SANITIZE=1` carries an instrumented runtime, so
+    // every program it compiles has to link the sanitizer runtime that
+    // instrumentation calls into. Set at build time rather than read from the
+    // environment here: the two have to agree, and the archive was already
+    // decided when pyib was built.
+    #[cfg(pyib_sanitize)]
+    command
+        .arg("-fsanitize=address,undefined")
+        .arg("-fno-omit-frame-pointer")
+        .arg("-fno-sanitize-recover=all");
     command
         .arg(&clang_opt)
         // Per-function sections on the generated module too, not just on the

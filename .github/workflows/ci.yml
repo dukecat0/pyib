@@ -60,5 +60,65 @@ jobs:
       - name: Run unit tests
         run: cargo test
 
-      - name: Run differential tests against CPython
+      # This one step is three checks. `run_compare.py` compiles and diffs every
+      # program against CPython, runs each compiled binary a *second* time with
+      # `PYIB_GC_STRESS=1` (collect at every safepoint -- a difference between
+      # the two runs is a collector that freed something live), then runs the
+      # fuzz harnesses and `memory_growth.py`, whose per-allocation ceilings it
+      # folds into this exit code. See the harness's own comments.
+      - name: Run differential tests, GC stress and the allocation ratchet
+        run: python3 tests/run_compare.py
+
+  sanitized:
+    name: ASan + UBSan (Linux, LLVM 18, Python 3.12)
+    runs-on: ubuntu-24.04
+
+    env:
+      LLVM_SYS_181_PREFIX: /usr/lib/llvm-18
+      # The half of the suite this job adds: the 6,700 lines of hand-written C
+      # in `runtime/` are compiled instrumented and every compiled program links
+      # them, so an out-of-bounds table index or a use-after-free inside the
+      # runtime aborts the program that provoked it. `run_compare.py` compares
+      # stderr as well as stdout, so a sanitizer report is a failed test even
+      # where the exit code survives.
+      PYIB_SANITIZE: '1'
+      # Leak detection is off *for now*, and deliberately. A region holds ids
+      # that nothing references until `RegionExit`, and a compiled program does
+      # not free its tables at exit, so LSan would report the design rather than
+      # a bug. Bounds and use-after-free are what this job is for; leaks are
+      # their own piece of work.
+      ASAN_OPTIONS: detect_leaks=0
+      UBSAN_OPTIONS: print_stacktrace=1
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 18 and Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18-dev libpolly-18-dev clang-18
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=/usr/lib/llvm-18/lib:${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # A separate cache key: `PYIB_SANITIZE` changes what `build.rs` emits, so
+      # sharing the other job's cache would mean each run invalidating the
+      # other's.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sanitize
+
+      - name: Build pyib with an instrumented runtime
+        run: cargo build --release
+
+      # The ratchet skips itself here rather than failing: peak RSS under ASan
+      # is redzones and shadow memory, not the number its ceilings describe.
+      # The job above is where that measurement is taken.
+      - name: Run the differential suite against the instrumented runtime
         run: python3 tests/run_compare.py

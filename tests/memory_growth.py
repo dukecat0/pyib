@@ -353,6 +353,18 @@ def main() -> int:
         print(f"compiler not built: {pyib}", file=sys.stderr)
         return 2
 
+    # A sanitized build is not measurable here and must not be reported as if it
+    # were. ASan gives every allocation a redzone and maps a shadow byte for
+    # every eight of the program's, so peak RSS is several times the real
+    # figure -- and the ceilings below are absolute numbers, not ratios. Running
+    # anyway would fail every shape for a reason that has nothing to do with
+    # what leaked, which is the ratchet crying wolf. See `.github/workflows/ci.yml`,
+    # where the sanitized job and the measuring job are deliberately separate.
+    if os.environ.get("PYIB_SANITIZE") == "1":
+        print("skipped: PYIB_SANITIZE=1 -- peak RSS under a sanitizer is not this")
+        print("         harness's number. Run the ratchet on an ordinary build.")
+        return 0
+
     artifacts = tests_dir / ".pyib_artifacts"
     artifacts.mkdir(exist_ok=True)
 

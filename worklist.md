@@ -1,43 +1,45 @@
 # Worklist
 
-Thirteen tasks, in dependency order, each standalone: assume the reader has no
+Sixteen tasks, in dependency order, each standalone: assume the reader has no
 context beyond the repository. Supersedes the previous worklist, whose nine
 tasks all landed — the unguarded-check traps, `repr` escaping, object sweeping,
 two of the three collector roots, the widened interprocedural reclamation,
 keyword arguments for builtins, a builtin `open()`, newline translation, and
 calling a function held as a value.
 
-**Read this first.** Two shapes produce a *wrong answer with no error and exit
-0*, which is the failure mode this compiler has consistently treated as the one
-it refuses to have. Both are Tasks 1 and 2, and both were found by probing rather
-than by a test, because no test covers them:
+Tasks 14, 15 and 16 were added later than the rest, by re-running the probe that
+found Tasks 1, 2 and 11 against the compiler those three left behind. Each is a
+measurement first and a task second, and the measurements are in them.
+
+**Read this first.** The wrong-answer pair this list opened with — `[0] * 3`
+printing `0.0 1`, and a class with `__str__` printing its object id — is fixed,
+and so is the append-built list that never got collected. The same probe rerun
+against the current compiler finds a third shape of exactly the same kind, and
+it is **Task 14**:
 
 ```python
-xs = [0] * 3
-print(xs, len(xs))          # CPython: [0, 0, 0] 3      pyib: 0.0 1
-
-class C:
-    def __init__(self, v): self.v = v
-    def __str__(self):      return "cee"
-    def __eq__(self, o):    return self.v == o.v
-print(C(1))                 # CPython: cee              pyib: 0.0
-print(C(1) == C(1))         # CPython: True             pyib: False
+v = 3.14159
+print(f"{v:.2f}")           # CPython: 3.14             pyib: 3.14159
 ```
 
-`0.0` is the value's raw payload — a list id, or an object id — reaching the
-printer with nothing that knows what to do with it.
+Every f-string format spec is dropped and the program exits 0. The same spec
+through `"{:.2f}".format(v)` or `"%.2f" % v` is refused by name, so it is only
+the f-string path that is silent — and the f-string is how the spec is almost
+always written.
 
-**And read this second.** A list built by `.append()` — which is how almost
-every Python list is built — carries no element type, so indexing one yields
-`Top`, so the escape analysis cannot see the allocations made from it, so the
-region system never frees them. The same loop over a literal-built list peaks at
-**2.0 MB** and over an append-built one at **663 MB**. That is Task 11, it is a
-small change in `src/ir/tags.rs`, and it should go first.
+All three share a shape worth naming, because Task 14 has it too: the compiler
+is correct about what it can see, and nothing made it look. The missing bounds
+checks were invisible because every test that exercised one also used
+exceptions; the append-built leak was invisible because every benchmark was too
+small for 663 MB to show; the format spec is invisible because every test that
+uses an f-string interpolates a bare name.
 
-The two have the same shape, which is worth naming: the compiler is correct
-about what it can see, and nothing made it look. The missing bounds checks were
-invisible because every test that exercised one also used exceptions; the leak
-was invisible because every benchmark was too small for 663 MB to show.
+**And read this second.** A program that builds generators in a loop grows
+without bound — 200,000 of them cost 26 MB and 800,000 cost 99.6 MB against
+CPython's flat 10.3 MB — and, separately, emits *no safepoints at all*, so
+nothing else in it is collected either. That is **Task 9**, which has been open
+since the previous worklist, and the measurement is the argument for closing it
+now rather than later.
 
 How to run things:
 
@@ -56,8 +58,90 @@ CRLF and WSL's git reports every line of every file as changed.
 
 ## P0 — silent failures
 
-Task 11 is numbered last and belongs first. It was found after the rest, by
-writing a benchmark large enough to notice — which is the point of it.
+Three of the four landed. Task 14 is numbered last and belongs first, for the
+same reason Task 11 did: it was found after the rest, by probing a shape no test
+covered.
+
+### Task 14: Honour an f-string's format spec
+
+**1. Target Module & Interfaces**
+- Target File / Path: `src/ir/lower.rs`, `src/compiler/heap_strings.rs`,
+  `runtime/strings.c`
+- Signatures & Types Needed:
+```rust
+// lower.rs:2437 -- the spec is popped and thrown away, and the comment says so.
+// Its reason has expired: it was written to keep two backends agreeing about
+// every program, and `next.md` records that the emitter is gone and there is
+// one backend now.
+"FORMAT_VALUE" => {
+    let flags = instruction.arg.unwrap_or(0);
+    if flags & 0x04 != 0 {
+        lowering.pop(instruction)?;      // <-- the format spec
+    }
+    let val = lowering.pop(instruction)?;
+    ...push(Inst::FormatValue { dst, val });
+}
+
+// Bits 0-1 of the same oparg are the conversion (`!s`, `!r`, `!a`), ignored on
+// the same line and for the same expired reason.
+```
+
+**2. Implementation Requirements**
+1. **Refuse before implementing.** The one-line version — a spec present and
+   `Err(lowering.refuse(...))` naming it — turns five wrong answers into five
+   compile errors and can land on its own, in the same commit as the tests. Do
+   that first even if the rest follows immediately; it is the difference between
+   a compiler that is incomplete and one that lies.
+2. Then implement the specs that carry the weight, all measured against CPython:
+   `.Nf`, a width with `<`/`>`/`^` and an optional fill, `,` grouping, `%`,
+   `+`/`-` sign, and the integer presentations `d`/`x`/`X`/`o`/`b`. A spec
+   outside that set stays refused by name rather than approximated.
+3. A **constant** spec is the common case by a wide margin and is knowable at
+   lower time: it arrives as a string constant pushed above the value. Take it
+   as a compile-time string and pick the emitter from it. A computed spec
+   (`f"{v:.{n}f}"`) is a runtime string — refuse it until the constant case is
+   done, and say which it is in the message.
+4. `!r` and `!s` belong here too: `!s` is what already happens, `!r` is the
+   `repr` the printer already has (Task 4's `repr` and `runtime/print.c`), so it
+   is a dispatch rather than new rendering.
+
+**3. Constraints & Edge Cases**
+- `pyib_format_number` already reproduces CPython's `repr` shortest-round-trip
+  rendering, and `.Nf` is *not* that — it is fixed-point at N digits, with
+  CPython's round-half-even. Do not reuse the bisection; libc's `%.*f` rounds
+  the same way and is already linked.
+- `{:5d}` on a value that is not an int is a `ValueError` in CPython. pyib's
+  tags are not always known at compile time, so the honest options are a
+  compile-time refusal when the tag is unknown, or a runtime trap — not a
+  silent fallback to `str()`, which is the bug being fixed.
+- `,` grouping and `%` both change the digits, not just the padding, so they
+  belong in the runtime beside `pyib_format_number` rather than in a builder
+  loop over an already-rendered string.
+- Whatever lands, `"{:.2f}".format(v)` and `"%.2f" % v` must reach the same
+  renderer. They refuse today, which is honest, but three spellings of one
+  operation must not become three implementations.
+
+**4. Verification**
+```bash
+cargo build --release && cargo test --release && python3.12 tests/run_compare.py
+```
+Add `tests/format_specs.py`: each supported spec against a positive, a negative,
+a zero and a float that rounds at the boundary; and a fuzz harness in the shape
+of `tests/fuzz_float_repr.py` — generate `(value, spec)` pairs and diff pyib
+against CPython, since this is a rendering surface and rendering surfaces are
+where the existing fuzzers found their bugs.
+
+The five that are wrong today, and what CPython prints:
+
+| program | pyib | CPython |
+|---|---|---|
+| `f"{v:.2f}"`, `v = 3.14159` | `3.14159` | `3.14` |
+| `f"[{n:5d}]"`, `n = 7` | `[7]` | `[    7]` |
+| `f"[{s:>6}]"`, `s = "hi"` | `[hi]` | `[    hi]` |
+| `f"{n:,}"`, `n = 1234567` | `1234567` | `1,234,567` |
+| `f"{v:.1%}"`, `v = 0.25` | `0.25` | `25.0%` |
+
+---
 
 ### Task 11: Give a list built by `.append()` an element type ✅ DONE
 
@@ -416,6 +500,22 @@ a class with `__len__`; and a class with none of them compared by identity.
 > **Still open:** capture. Steps 3 and 4 below are untouched, and a capturing
 > nested `def`, a decorator, and `nonlocal` all still refuse at compile time —
 > which is the right failure while the cells are missing.
+>
+> **How much this blocks, measured.** Five ordinary shapes, five refusals, one
+> root cause. Each was compiled against the current build:
+>
+> | program | refusal |
+> |---|---|
+> | a closure over a parameter | `calling a value inferred as Top` |
+> | a decorator | `call with no resolved callee (offset 14)` |
+> | `sum(x * x for x in range(5))` | `call with no resolved callee (offset 46)` |
+> | `{k: k * 2 for k in range(3)}` | `'MAP_ADD' is not lowered to IR yet` |
+> | `sorted(xs, key=lambda v: -v)` | `keyword arguments are only supported on user functions, classes and methods` |
+>
+> The last three are the ones the spec below predicts come free or nearly free:
+> a generator expression and a dict comprehension are nested code objects, and
+> `key=` wants a callable. `MAP_ADD` is P6's own entry and is the one that still
+> needs work of its own after the cells land.
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/ir/lower.rs`, `src/compiler/ir_codegen.rs`
@@ -474,8 +574,10 @@ cells land — a counter closing over a local, and `nonlocal` writing through on
 
 ## P2 — breadth, cheap per item
 
-These four are where a contributor gets fast wins. Each is mostly registry rows
-and emitters against machinery that already exists; none needs a design.
+These are where a contributor gets fast wins. Each is mostly registry rows and
+emitters against machinery that already exists; none needs a design. Four of the
+six have landed — Task 7 is the one left, and Task 13 is the campaign that keeps
+finding more of them.
 
 ### Task 12: A range bound to a variable, and a shadowed builtin ✅ DONE
 
@@ -875,13 +977,46 @@ would otherwise be asserted.
 
 ## P4 — finishing started work
 
+Two collector items: the one that finishes it, and the one that watches it.
+Task 15 has landed; Task 9 is what is left, and it is the leak Task 15's ratchet
+would have caught had a ratchet shape existed for a generator — which is now
+part of Task 9's verification.
+
 ### Task 9: Generator frames as collector roots
 
+> **Measured, and it is worse than "not collected".** A generator's frame is
+> never *freed* either, because ids come from a monotonic counter with no free
+> list (`generators.rs:109`, `pyib_next_gen_id`), so a program that makes
+> generators in a loop grows without bound:
+>
+> | generators created | pyib peak RSS | CPython |
+> |---|---|---|
+> | 200,000 | 26.0 MB | 10.3 MB |
+> | 800,000 | 99.6 MB | 10.3 MB |
+>
+> Linear, at roughly 124 bytes each, on a program whose live set is one
+> generator at a time. `grep -c pyib_gc_safepoint` on its IR is `0`, so the
+> collector could not reclaim them even if it could read them. **This task is
+> therefore two things**: register and trace the frames (below), *and* give the
+> generator table a free list, the way every other table in the compiler now
+> has one — `pyib_object_new`/`pyib_object_release` in `runtime/containers.c` is
+> the pattern, and MEMORY.md's object-table bullet is the account of doing it.
+>
+> **One correction to MEMORY.md**, which calls tracing "a real design problem"
+> because the frames have "no maintained stack pointer and no per-generator
+> finished flag". Half of that is now stale: `pyib_gen_sp` is a per-id table
+> (`entry.rs:303`) and is maintained. What is genuinely missing is the finished
+> flag — `pyib_gen_done` is a *single* i32 global (`entry.rs:290`), the result of
+> the last step rather than a per-generator state — so the "a finished generator
+> must not be traced" constraint below needs a per-id flag minted first. Budget
+> for that, not for the whole design.
+
 **1. Target Module & Interfaces**
-- Target File / Path: `src/compiler/entry.rs`, `runtime/collect.c`
+- Target File / Path: `src/compiler/entry.rs`, `src/compiler/generators.rs`,
+  `runtime/collect.c`, `runtime/containers.c`
 - Signatures & Types Needed:
 ```rust
-// entry.rs:865 -- what is left of the previous worklist's Task 4. `os.environ`
+// entry.rs:956 -- what is left of the previous worklist's Task 4. `os.environ`
 // and argparse were registered; generators were not, so a program containing
 // one is never collected at all:
 collector_safe: !uses_generators,
@@ -894,8 +1029,14 @@ collector_safe: !uses_generators,
    `mark_roots` already walks the module globals.
 2. Remove the last term from `collector_safe`, then delete the field and the
    scan that computes it.
-3. Update the *Three features are not collected* bullet in `MEMORY.md`, which by
-   then names only this one.
+3. Give the generator table a free list and a per-id `done` flag, so a frame a
+   finished generator left behind is released and its row reused. Splitting this
+   from the tracing is fine and probably right — the free list alone flattens
+   the growth measured above, and it is the half that does not need the
+   collector at all.
+4. Update the *Three features are not collected* bullet in `MEMORY.md`, which by
+   then names only this one, and correct its "no maintained stack pointer"
+   claim while there.
 
 **3. Constraints & Edge Cases**
 - Trace up to `pyib_gen_sp[id]`, not to the end of the buffer. Above the stack
@@ -919,13 +1060,188 @@ PYIB_GC_STRESS=1 python3.12 tests/run_compare.py
 grep -c '@pyib_gc_safepoint' /tmp/g.ll        # must be > 0, is 0 today
 ```
 Add a generator to `tests/collector_roots.py` holding a value alive across a
-module-level loop.
+module-level loop, and a generator-in-a-loop ratchet to
+`tests/memory_growth.py` — the shape measured above, whose ceiling is the
+number this task is for:
+
+```python
+def counter(n):
+    i = 0
+    while i < n:
+        yield i
+        i = i + 1
+
+total = 0
+k = 0
+while k < 200000:
+    for v in counter(3):
+        total = total + v
+    k = k + 1
+print(total)
+```
+`/usr/bin/time -v` on it reports 26.0 MB today against CPython's 10.3, and the
+same program at 800,000 reports 99.6 MB against the same 10.3. Flat is the bar;
+report the number either way.
+
+---
+
+### Task 15: Run the runtime under sanitizers, and the ratchets in CI ✅ DONE
+
+**Two of the three requirements below were already met, and the spec was wrong
+to claim otherwise.** Worth recording, because the mistake was reading
+`ci.yml` — which does look like build, `cargo test`, `run_compare.py` — without
+reading `run_compare.py`, which is three checks in a trench coat:
+
+* **`PYIB_GC_STRESS=1` already runs on every test.** `run_compare.py:189` runs
+  each compiled binary a second time with it set and fails when the two runs
+  disagree, so every program in the suite is already checked against a collector
+  that runs at every safepoint.
+* **The allocation ratchet already fails the build.** `memory_growth.py` returns
+  1 when a shape exceeds its ceiling, `run_compare.py:246` folds that into its
+  own exit code, and CI runs it. There was nothing to add.
+
+So what landed is the sanitizer half, which was genuinely missing:
+
+* **`PYIB_SANITIZE=1`** builds the runtime with `-fsanitize=address,undefined
+  -fno-sanitize-recover=all`, and `main.rs` passes the matching flags to the
+  clang that links a compiled program. `build.rs` sets a `pyib_sanitize` cfg the
+  two halves agree through, rather than reading the environment twice.
+* **A second CI job**, `sanitized`, running the whole differential suite —
+  fuzzers and GC stress included — against the instrumented runtime.
+  `ASAN_OPTIONS=detect_leaks=0`, for the reason the spec gives below.
+* **`memory_growth.py` skips itself** under `PYIB_SANITIZE=1` rather than
+  failing eight shapes: ASan's redzones and shadow mapping are most of the peak
+  RSS, and the ceilings are absolute numbers.
+
+**Result: the suite is green under ASan and UBSan.** 123 programs, five fuzz
+harnesses, the GC-stress run of every program, and the trap tests — no
+sanitizer finding. That is the outcome to want from a new guard and the least
+interesting one to report, so the number worth carrying forward is the coverage:
+the runtime's 6,748 lines of C are now checked on every push, and the code pyib
+*emits* still is not.
+
+It costs almost nothing in wall time: **3m10s sanitized against 3m03s
+ordinary**, on the machine this was written on. The two are near-identical for
+opposite reasons — the sanitized run skips the ratchet's 54 compiles and
+1.6M-iteration runs, and spends what it saved on instrumented execution.
+
+**Two things learned by doing it**, both now in comments where they will be hit
+again:
+
+1. **An instrumented archive cannot be linked into pyib itself.** pyib links
+   `libpyib_rt.a` to check `runtime_api.rs`'s `extern "C"` block, and rustc
+   invokes the linker driver with `-nodefaultlibs`, which suppresses exactly the
+   libraries `-fsanitize` asks the driver to add — a screen of `undefined
+   symbol: __asan_report_store4`. `build.rs` builds two archives now: an
+   uninstrumented one for pyib, an instrumented one for compiled programs.
+2. **Instrumented bitcode must not be linked into the generated module.** ASan
+   pairs its instrumentation with an `asan.module_ctor` that registers globals
+   and brings up the shadow mapping; thirteen such modules linked together and
+   run through pyib's own pipeline lose it, and `tests/fib.py` dies with a SEGV
+   inside `pyib_str_table_init` before printing anything. A sanitized build
+   takes the archive path, which costs cross-module inlining and nothing else
+   that matters here.
+
+**Two things left open, each its own task.**
+
+* **Leak detection.** `detect_leaks=0` is set because a region deliberately
+  holds ids until `RegionExit` and a compiled program never frees its tables at
+  exit, so LSan would report the design. Turning it on means teaching it which
+  of those are intentional.
+* **Instrumenting emitted code.** ASan's pass instruments functions carrying the
+  `sanitize_address` attribute, and pyib's emitted functions carry none, so the
+  GEPs *emitted code* makes into the id tables are unchecked — the runtime's own
+  accesses to the same tables are not. Adding the attribute under the
+  `pyib_sanitize` cfg is a small change with an unknown blast radius, which is
+  why it is not in this one.
+
+---
+
+### The original specification
+
+**1. Target Module & Interfaces**
+- Target File / Path: `.github/workflows/ci.yml`, `build.rs`, `src/main.rs`
+- Signatures & Types Needed:
+```yaml
+# ci.yml today is four steps: build, `cargo test`, `run_compare.py`. Neither
+# memory ratchet runs, the collector is never stressed, and the 6,748 lines of
+# hand-written C in `runtime/` are never checked by anything but the compiler's
+# warnings. `grep -rn "sanitize\|valgrind" .` finds nothing outside
+# `sanitize_ident`.
+```
+```rust
+// build.rs:47 -- where the runtime's flags are set, and where an opt-in
+// `-fsanitize=address,undefined` belongs. Note that it builds *twice* (archive
+// and bitcode) and that compiled programs link one of the two, so a sanitized
+// runtime means sanitized *generated programs* -- which is the point: the ids,
+// the id-indexed tables and the region logs are all addressed by emitted code.
+```
+
+**2. Implementation Requirements**
+1. A `PYIB_SANITIZE=1` build: `-fsanitize=address,undefined
+   -fno-omit-frame-pointer` on the runtime, and the matching flag on the `clang`
+   invocation in `main.rs` that links a compiled program, so the emitted code is
+   instrumented too. Off by default — it changes the ABI of nothing, but it does
+   change the timings every benchmark here reports.
+2. Add to CI, as separate steps so a failure names itself: `python3.12
+   tests/memory_growth.py` (the allocation ratchet), `PYIB_GC_STRESS=1
+   python3.12 tests/run_compare.py` (the collector, which an ordinary test run
+   never triggers — MEMORY.md says so at the stage-5 bullet), and one sanitized
+   pass of `run_compare.py`.
+3. The ratchet needs a *ceiling per program* to fail against, not just a report.
+   `tests/memory_growth.py` already derives its numbers from a six-point
+   measurement; make exceeding one an exit code.
+
+**3. Constraints & Edge Cases**
+- A sanitized `run_compare.py` will be several times slower and may need its own
+  job rather than a step. Splitting it is fine; skipping it is not, because it
+  is the only thing here that reads the runtime's memory the way a fuzzer would.
+- ASan and the region system will disagree about *leaks* by construction — a
+  region deliberately holds ids that nothing references until `RegionExit`. Run
+  with `detect_leaks=0` first and treat leak checking as its own follow-up;
+  bounds and use-after-free are what this task is for.
+- The bitcode path and the archive path are different binaries. Sanitize the one
+  a compiled program actually links, and check which that is on the CI image
+  (`build.rs` falls back to the archive when no matching clang is found, and
+  says so with a `cargo:warning`).
+- Do not sanitize the `cargo test` build. Those tests exercise the *compiler*,
+  which is Rust; the C is only reached through compiled programs.
+
+**4. Verification**
+```bash
+PYIB_SANITIZE=1 cargo build --release
+python3.12 tests/run_compare.py                    # must still be all-PASS
+PYIB_GC_STRESS=1 python3.12 tests/run_compare.py
+python3.12 tests/memory_growth.py
+```
+A green sanitized suite is the deliverable. If it is not green, the findings
+are, and they outrank everything else in this list.
 
 ---
 
 ## P5 — performance
 
-### Task 10: A native-integer variant of provably-`int` functions
+### Task 10: A native-integer variant of provably-`int` functions ✅ DONE
+
+**Outcome.** It reproduced the measurement: `fib(40)` went **296 ms → 172 ms**,
+landing on hand-written C with `long`, which is the bar this task set for
+itself. It lives in `src/compiler/int_specialize.rs` as a restricted pass that
+*bails* rather than a second emitter — plan, declare, emit — and it has since
+grown `//` and `%` (native `sdiv`/`srem` with Python's floor adjustment, gated
+on the program using no exceptions) and counted `range` loops with `i1` returns,
+which is what put `primes` on the native path: 0.24 s against CPython's 0.51 s
+and Codon's 0.27 s.
+
+**What it reaches, measured.** One program in the benchmark corpus. Compiling
+each with `PYIB_EMIT_IR=1` and counting `define .*_i64` against `define`:
+
+| program | i64 variants / functions |
+|---|---|
+| `fib` | 1 / 5 |
+| `benchmark_n_queens`, `benchmark_knapsack`, `benchmark_sort`, `benchmark_dict`, `benchmark_objects`, `benchmark_strings`, `benchmark_alloc`, `benchmark_generators`, `benchmark_float` | 0 |
+
+That is the subset working as designed — anything that allocates, calls a
+builtin, or touches a global is out — and it is also Task 16.
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/compiler/entry.rs`, `src/compiler/specialize.rs`, `src/compiler/ir_codegen.rs`, `src/compiler/ops.rs`
@@ -1023,20 +1339,81 @@ with this task. `fib` is the only program long enough to measure compute.
 
 ---
 
+### Task 16: Carry the i64 subset across a list access — *only if a number moves*
+
+**1. Target Module & Interfaces**
+- Target File / Path: `src/compiler/int_specialize.rs`
+- Signatures & Types Needed:
+```rust
+// int_specialize.rs, the header comment's own list of what is outside the
+// subset: "anything that allocates, calls a builtin, or touches a global -- all
+// of it reaches the runtime, whose ABI is `double` throughout." A list *element
+// access* is the cheapest member of that set to admit: only the index and the
+// element cross, both provably `Integer`, so the conversion is one `sitofp` on
+// the index and one `fptosi` on the result -- at the access, not per operation.
+```
+
+**2. Implementation Requirements**
+1. Admit `Subscript` and its store on a list whose element type is
+   `AbstractType::Integer` (Task 11 is what makes an append-built list carry
+   one), plus `len()` of such a list. Nothing else from the runtime.
+2. The list id itself stays a `double` — it is an id, not arithmetic — so a
+   parameter that is a list stays a tagged parameter and only the *integers*
+   change representation. That means a mixed signature, which the current
+   all-or-nothing eligibility check does not express and is the real work here.
+3. The 2^53 trap does not move, and the bounds check does not move: an out-of-
+   range index raises or traps exactly as the tagged path does, from the same
+   helper.
+
+**3. Constraints & Edge Cases**
+- **This task is a measurement with a fallback, like Task 10 was.** The shape it
+  targets is `solve(row, size, cols, diag_down, diag_up)` in
+  `tests/benchmark_n_queens.py` — all-int scalars, list reads and writes at int
+  indices, recursive. n-queens at size 12 runs **0.07 s against CPython's
+  0.44 s** today, on the tagged path, so the compiler is already 6.3x there. The
+  bar is whether i64 moves *that* number, and the honest possibility is that it
+  does not: unlike `fib`, the loop is not a chain of dependent `fadd`s, it is
+  memory-bound on three lists.
+- Measure before implementing. Hand-write the same function in C twice, `long`
+  and `double`, the way Task 10's table was built. If the two C versions are
+  within noise of each other, **do not do this task** — the whole argument for
+  Task 10 was that the gap between them was 1.72x.
+- The Codon corpus is where the payoff would show if it exists: `spectral_norm`,
+  `mandelbrot` and `fannkuch` are all array-indexing loops at real sizes, and
+  Task 13 is already measuring them.
+
+**4. Verification**
+```bash
+cargo build --release && cargo test --release && python3.12 tests/run_compare.py
+python3.12 tests/fuzz_int_overflow.py       # must report exactly what it does today
+make compare
+```
+Report the n-queens number and the C floor beside it. Revert if it did not move.
+
+---
+
 ## P6 — smaller items
 
-Open in `TODO.md`, plus two refusals found while probing. None blocks anything
-above.
+Open in `TODO.md`, plus the refusals found while probing. None blocks anything
+above. Every "probe" row was compiled against the current build and refused with
+the message given.
 
 | item | where |
 |---|---|
 | Dict comprehensions — `MAP_ADD` is not lowered | `lower.rs:3011` |
-| Slice assignment (`STORE_SLICE`) | `TODO.md:401` |
+| Slice assignment — `'STORE_SLICE' is not lowered to IR yet` | `TODO.md:401`, probe |
+| `{1, 2, 3}` — `'BUILD_SET' is not lowered to IR yet` | probe (and Task 8) |
 | Runtime error messages — type guards and unsupported paths | `TODO.md:59` |
 | Fix or document the Windows build (`llvm-sys` under MSVC) | `TODO.md:1237` |
 | Differential fuzzing — generate small random programs | `TODO.md:1255` |
-| `**kwargs` on user functions — `'f' has no parameter named 'x'` | probe |
+| `**kwargs` on user functions — `'f' has no parameter named 'a'` | probe |
+| `super().__init__()` — `'COPY_FREE_VARS' is not lowered` at runtime, via a stub | probe (and Task 7) |
+| `@staticmethod` — `'f' is not a method of any class here` | probe (and Task 7) |
 | `generator.throw()` | `lower.rs` refusal |
+
+What the same probe run found *working*, which is worth recording because none
+of it is obvious from the refusals above: `xs[1:]`, `"ab" * 3`, `for k, v in
+d.items()`, `for a, b in pairs`, and `while ... else`.
 
 The `csv` module keeps its own list of what it deliberately does not model, at
 the top of `src/compiler/csv_builtins.rs`. Each entry there needs a catchable
@@ -1047,48 +1424,56 @@ each when its blocker lands.
 
 ## Sequencing
 
+Tasks 1, 2, 4, 5, 6, 10, 11, 12 and 15 have landed. What is left, in order:
+
 ```
-Task 11                           (smallest, largest effect; do it first)
+Task 14                           (a wrong answer with exit 0; do it first)
 
-Task 1 ──> Task 2                 (both are wrong answers; nothing else first)
+Task 9                            (the one unbounded leak; two halves, split them)
 
-Task 3 ─┬─> Task 4 (sorted(key=)) (closures unblock callables and comprehensions)
-        └─> P5's dict comprehensions
+Task 3 ─┬─> Task 4's sorted(key=) (closures unblock callables and comprehensions)
+        ├─> generator expressions
+        └─> P6's dict comprehensions
 
-Task 12 ──> Task 13               (12 unblocks 2 of the 13 benchmarks)
-
-Task 4, 5, 6, 7                   (independent of each other; fast wins)
-
-Task 8                            (a whole type; take it alone)
-Task 9                            (independent; finishes the collector)
-Task 10                           (performance; independent, and optional)
+Task 7, 8                         (breadth; independent of everything above)
+Task 13                           (a campaign against an external corpus)
+Task 16                           (performance; measure first, and probably don't)
 ```
 
-- **Task 11 first**, ahead of its own number. It is the smallest change here and
-  the largest measured effect — a 330x difference in peak memory on the shape
-  every list-building program has — and it needs nothing from anything else.
-- **Then Tasks 1 and 2.** They produce wrong output with no signal, and every
-  other task's verification runs the suite they hide in. Task 1 is small;
-  Task 2 is not, but it is the one a user of classes hits immediately.
-- Task 3 is the largest unlock and the most likely to need splitting — the
-  no-capture half stands alone and is worth landing on its own.
-- **Task 12 before Task 13**, and probably before Tasks 4–7: `xs = range(n)`
-  then `for k in xs` is the most common shape this compiler refuses, and it is
-  two of the thirteen benchmarks on its own.
+Task 15 landed first of these, out of order and on purpose: it is the one that
+watches the others. Tasks 9 and 3 both add roots the collector has to read,
+which is the class of bug a sanitized run finds and a green suite does not, and
+both now land against a CI that runs ASan, UBSan, the GC stress pass and the
+allocation ratchet on every push.
+
+- **Task 14 first.** It is the smallest change here and the only one that is
+  currently *lying*: five spellings of a format spec print an unformatted value
+  and exit 0. The refusal alone is one line, so there is no version of this that
+  is too large to start.
+- **Then Task 9.** It is the only measured unbounded leak — 99.6 MB where
+  CPython holds 10.3 — and it also switches the collector off for the whole
+  program, so every other memory number from a program with a generator in it is
+  uninterpretable until it lands. Its free-list half is separable and flattens
+  the growth on its own.
+- Task 3 is the largest completeness unlock and the most likely to need
+  splitting — the no-capture half already landed on its own. The five refusals
+  in its table are five idioms for one piece of work.
+- **Task 15 landed already**, ahead of both, so the guard is in place before the
+  roots move.
 - **Task 13 is a campaign, not a change.** Its worth is the countable target —
-  1 of 13 running today, 8 reachable — and it is the only task here measured
-  against a corpus nobody wrote for pyib. Treat the count as the deliverable and
-  the individual features as the means.
-- Tasks 4–7 are independent of each other and of Task 3, except
-  `sorted(xs, key=f)`, which wants a callable. Any of them is a good first task
-  for someone new to the compiler: each is a registry row and an emitter against
-  machinery that already works.
+  the shallow blockers landed and `binary_trees` now runs, so the count is what
+  to re-measure before doing anything else to it. It is the only task here
+  measured against a corpus nobody wrote for pyib. Treat the count as the
+  deliverable and the individual features as the means.
+- Task 7 is what is left of P2's fast wins: a registry row and an emitter
+  against machinery that already works, and a good first task for someone new to
+  the compiler.
 - Task 8 wants a clear run: it is a table, a tag, hashing, printing, iteration
-  and operators, and `STDLIB.md` lists the files a new tag touches.
-- Task 9 is independent of all of it and closes the previous worklist's one
-  unfinished item.
-- **Task 10 is the only optional one**, and it is last on purpose. It is a
-  performance change that touches the calling convention, it is justified by a
-  measurement rather than by a bug, and its own verification section says to
-  revert it if the number does not move. Do not start it while anything in P0 is
-  open: it would be optimising a compiler that still prints `0.0` for a list.
+  and operators, and `STDLIB.md` lists the files a new tag touches. `BUILD_SET`
+  refusing in P6's table is the same task seen from the probe's side.
+- **Task 16 is the only optional one**, and it is last on purpose, exactly as
+  Task 10 was. It is a performance change justified by a measurement that has
+  not been taken yet — n-queens is already 6.3x CPython on the tagged path — and
+  its own section says to take the C floor first and drop the task if the two C
+  versions agree. Do not start it while anything in P0 is open: it would be
+  optimising a compiler that still prints `3.14159` for `f"{v:.2f}"`.
