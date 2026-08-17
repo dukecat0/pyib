@@ -214,6 +214,29 @@ fn compile_units_inner(
     // again afterwards because the bindings a dead arm made must not survive
     // it. Everything downstream sees only the pruned units.
     let mut units = units.to_vec();
+    // A name defined twice in one scope leaves one definition, and it is the
+    // last: `class C` with two `def v` ends up with the second, exactly as
+    // rebinding a module-level name does. The bridge hands over both, because
+    // both are code objects in `co_consts`.
+    //
+    // Keeping both was two bugs. `infer_function_return_tags` alternated
+    // between their answers and never terminated -- a silent spin, fixed in
+    // `analysis.rs`. Past that, both units claimed one LLVM function and only
+    // one body was emitted, so the module failed verification with "Global is
+    // external, but doesn't have external or weak linkage". `@property` plus
+    // `@x.setter` is the shape that produces it, which is why real code hits it.
+    {
+        let mut last: HashMap<String, usize> = HashMap::new();
+        for (position, unit) in units.iter().enumerate() {
+            last.insert(unit.name.clone(), position);
+        }
+        let mut position = 0;
+        units.retain(|unit| {
+            let keep = last.get(&unit.name) == Some(&position);
+            position += 1;
+            keep
+        });
+    }
     let (branch_aliases, branch_module_refs) = collect_import_aliases(&units, &known_modules);
     prune_dead_code(&mut units, &branch_aliases, &branch_module_refs);
     prune_unused_modules(&mut units);
@@ -783,6 +806,7 @@ fn compile_units_inner(
             .collect();
 
     check_import_shadowing(units, &aliases, &module_refs, &function_names, &classes)?;
+    check_property_setters(units, &classes)?;
 
     let mut function_return_tags = infer_function_return_tags(units);
     // Calling a generator function yields a generator, whatever the `return`s

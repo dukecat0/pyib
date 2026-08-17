@@ -82,25 +82,52 @@ pub(crate) fn none_value<'ctx>(state: &CompilerState<'ctx>) -> RuntimeValue<'ctx
 /// it isn't. Seeding with `None` (rather than a concrete tag) keeps the fixpoint
 /// conservative for mutually recursive functions.
 pub(crate) fn infer_function_return_tags(units: &[CodeUnit]) -> HashMap<String, Option<u64>> {
+    // How many times the fixpoint may go round. The lattice here is two levels
+    // deep -- "no tag" and one tag -- so a well-formed program settles in far
+    // fewer; the bound is a backstop, matching `analyze_unit` and the IR's
+    // `MAX_PASSES`. It is what stops a *hang*, and the join below is what stops
+    // the oscillation the hang came from.
+    const MAX_PASSES: usize = 64;
+
     let mut tags = units
         .iter()
         .filter(|unit| !unit.is_module_body)
         .map(|unit| (unit.name.clone(), None))
         .collect::<HashMap<_, _>>();
 
-    loop {
-        let mut changed = false;
+    for _ in 0..MAX_PASSES {
+        // Built fresh each round and *joined* across units, rather than written
+        // through one at a time. Two units can share a qualname -- a class that
+        // defines a name twice, which is exactly what `@property` plus
+        // `@x.setter` compiles to -- and writing through meant the second
+        // overwrote the first's answer every round, so `changed` was true
+        // forever and the compile never terminated. It spun silently: no
+        // output, no exit. 15 of 198 stdlib modules reach that shape.
+        //
+        // Joining says what is actually true of a name with two definitions:
+        // they agree, or there is no single tag. Both are stable, so the round
+        // that computes them is the round it settles.
+        let mut next: HashMap<String, Option<u64>> = HashMap::new();
         for unit in units.iter().filter(|unit| !unit.is_module_body) {
             let tag = infer_unit_return_tag(unit, &tags);
-            if tags.get(&unit.name).copied() != Some(tag) {
-                tags.insert(unit.name.clone(), tag);
-                changed = true;
+            match next.get(&unit.name) {
+                None => {
+                    next.insert(unit.name.clone(), tag);
+                }
+                Some(seen) if *seen == tag => {}
+                // Disagreement is "no compile-time tag", which is what `None`
+                // already means to every consumer: the tag travels at runtime in
+                // the `{payload, tag}` pair instead.
+                Some(_) => {
+                    next.insert(unit.name.clone(), None);
+                }
             }
         }
 
-        if !changed {
+        if next == tags {
             break;
         }
+        tags = next;
     }
 
     tags
@@ -816,6 +843,46 @@ fn resolve_import_name(unit: &CodeUnit, level: usize, raw: &str) -> String {
 /// where you are in the module body. pyib resolves names statically and has no
 /// notion of that ordering, so either choice would be wrong somewhere. Failing
 /// is the only answer that is never silently wrong.
+/// Refuse a class that builds a property with a setter (or deleter).
+///
+/// `@property` on its own is fine and stays fine: pyib reaches it as a method
+/// on attribute access, which is what a getter does. The pair is different.
+/// `@v.setter` makes `v` a *property object* holding two functions, and pyib
+/// has no such object -- both definitions arrive as code objects with one
+/// qualname, and whichever is kept is wrong for half the uses. Keeping the
+/// setter breaks every read (it wants an argument); keeping the getter makes
+/// `p.v = x` store an attribute the getter never looks at, so the write is
+/// silently lost.
+///
+/// So this refuses by name rather than picking. A plain redefinition -- the same
+/// `def` written twice with no decorators -- is *not* refused: there the last
+/// one wins, which is exactly what Python does, and the compile loop drops the
+/// earlier unit.
+pub(crate) fn check_property_setters(units: &[CodeUnit], classes: &HashMap<String, ClassInfo>) -> Result<(), String> {
+    for unit in units {
+        if !classes.contains_key(&unit.name) {
+            continue;
+        }
+        for instruction in &unit.instructions {
+            if !matches!(instruction.opname.as_str(), "LOAD_ATTR" | "LOAD_METHOD") {
+                continue;
+            }
+            // `argrepr` carries a method bit in 3.12, so the name is the last
+            // word rather than the whole string.
+            let member = instruction.argrepr.rsplit(' ').next().unwrap_or("").trim();
+            if matches!(member, "setter" | "deleter") {
+                let class = unit.name.rsplit(':').next().unwrap_or(&unit.name);
+                return Err(format!(
+                    "class '{class}' defines a property {member}, which pyib cannot model \
+                     (a property here is reached as a method, and there is no property object \
+                     to hold a second function)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_import_shadowing(
     units: &[CodeUnit],
     aliases: &HashMap<String, String>,
