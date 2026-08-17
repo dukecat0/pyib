@@ -627,6 +627,11 @@ double pyib_zip2(double lhs, double rhs);
  * corner. */
 double pyib_repr_of(double value, int32_t tag);
 
+/* Apply one constant f-string format spec. `conversion` is 0 for the ordinary
+ * value, 1 for `!s`, and 2 for `!r`. */
+double pyib_str_format_value(double value, int32_t tag, const char *spec,
+                             int32_t spec_len, int32_t conversion);
+
 /* `isinstance(x, cls)`, as a bool payload. `cls` is a class value whose
  * payload is the class index; the generated module's class-bases table (below)
  * is what makes a subclass check work. */

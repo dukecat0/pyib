@@ -2329,11 +2329,11 @@ fn a_delete_lowers_to_nothing_and_leaves_the_stack_alone() {
 }
 
 #[test]
-fn an_f_string_drops_its_format_spec_and_concatenates_the_rest() {
+fn an_f_string_keeps_its_format_spec_outside_the_concatenation() {
     // `f"n={x:>3}"`: a literal chunk, then the substitution, whose spec sits
-    // *above* the value on the stack. Bit 2 of the oparg is what says so, and
-    // leaving the spec on the stack would put it in the concatenation -- so the
-    // check that matters is that `concat` has two parts and not three.
+    // *above* the value on the stack. Bit 2 of the oparg is what says so. The
+    // spec belongs to `format`, not the concatenation, which still has two
+    // parts and not three.
     let unit = function(
         "f",
         vec![
@@ -2350,7 +2350,7 @@ fn an_f_string_drops_its_format_spec_and_concatenates_the_rest() {
     let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
     verify_func(&func).expect("should verify");
     let text = print_func(&func);
-    assert!(text.contains("%3 = format %1"), "got {text}");
+    assert!(text.contains("%3 = format %1 spec=Some"), "got {text}");
     assert!(text.contains("%4 = concat %0, %3"), "got {text}");
 }
 

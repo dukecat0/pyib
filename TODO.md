@@ -133,9 +133,7 @@ iteration, printing).
   (see `collect_jump_targets`) so a string rebuilt in a loop is reloaded rather
   than pinned to its first value. Covered by `tests/strings_runtime.py` and
   `tests/strings_format.py`. Limitations: strings are immutable and never freed
-  (leaked at exit); numbers render with `%.15g` (matching `print`, not always
-  CPython's `repr`); f-string format specs (`{x:.2f}`) and `!r`/`!s` conversions
-  are ignored; `.format()` substitutes every `{}` but refuses positional `{0}`
+  (leaked at exit); `.format()` substitutes every `{}` but refuses positional `{0}`
   and named `{name}`; and tuple `%` and multi-argument `%s` formatting are still
   unsupported.
 - [x] **Content-based string comparison.** String ids are not canonical -- the

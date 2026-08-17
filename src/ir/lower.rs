@@ -2430,22 +2430,31 @@ fn lower_inst(
         // constants already on the stack.
         //
         // Bit 2 of the oparg says a format spec was pushed above the value.
-        // Dropping it renders `{x:.2f}` as `str(x)`, which is what the emitter
-        // does; matching that is deliberate, since the two paths have to agree
-        // about every program before either can replace the other. Conversions
-        // (`!r`/`!s`, bits 0-1) are ignored on both paths for the same reason.
+        // Keep it in the IR so emission can distinguish constant from computed
+        // specs. Bits 0-1 are `!s`/`!r`/`!a`.
         "FORMAT_VALUE" => {
             let flags = instruction.arg.unwrap_or(0);
-            if flags & 0x04 != 0 {
-                lowering.pop(instruction)?;
+            let conversion = (flags & 0x03) as u8;
+            if conversion == 3 {
+                return Err(lowering.refuse(Some(instruction), "f-string !a conversion is not supported"));
             }
+            let spec = if flags & 0x04 != 0 {
+                Some(lowering.pop(instruction)?)
+            } else {
+                None
+            };
             let val = lowering.pop(instruction)?;
             let dst = lowering.func.new_value();
             lowering
                 .func
                 .block_mut(block)
                 .insts
-                .push(Inst::FormatValue { dst, val });
+                .push(Inst::FormatValue {
+                    dst,
+                    val,
+                    spec,
+                    conversion,
+                });
             lowering.push(dst);
         }
         "BUILD_STRING" => {

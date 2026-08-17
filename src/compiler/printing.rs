@@ -310,6 +310,81 @@ pub(crate) fn check_format_template(template: &str, argc: usize) -> Result<(), S
     }
 }
 
+/// Validate the constant subset implemented by f-string formatting. Runtime
+/// specs are refused before codegen: silently treating one as an empty spec was
+/// the original wrong answer.
+pub(crate) fn validate_fstring_spec(spec: &str) -> Result<(), String> {
+    if !spec.is_ascii() {
+        return Err("non-ASCII f-string format specs are not supported".to_owned());
+    }
+    let bytes = spec.as_bytes();
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let mut index = 0;
+    if bytes.len() >= 2 && matches!(bytes[1], b'<' | b'>' | b'^') {
+        index = 2;
+    } else if matches!(bytes[0], b'<' | b'>' | b'^') {
+        index = 1;
+    }
+    if index < bytes.len() && matches!(bytes[index], b'+' | b'-') {
+        index += 1;
+    }
+    let width_start = index;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+    }
+    let has_width = index != width_start;
+    let mut has_grouping = false;
+    if index < bytes.len() && bytes[index] == b',' {
+        has_grouping = true;
+        index += 1;
+    }
+    let mut has_precision = false;
+    if index < bytes.len() && bytes[index] == b'.' {
+        has_precision = true;
+        index += 1;
+        let precision_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if precision_start == index {
+            return Err("f-string format precision needs digits".to_owned());
+        }
+    }
+    let kind = if index < bytes.len() {
+        let kind = bytes[index];
+        index += 1;
+        Some(kind)
+    } else {
+        None
+    };
+    if index != bytes.len() {
+        return Err(format!("unsupported f-string format spec '{spec}'"));
+    }
+    match kind {
+        None => {
+            if has_precision {
+                return Err(format!("unsupported f-string format spec '{spec}'"));
+            }
+        }
+        Some(b'f') | Some(b'%') => {}
+        Some(b'd') | Some(b'x') | Some(b'X') | Some(b'o') | Some(b'b') => {
+            if has_precision {
+                return Err(format!("unsupported f-string format spec '{spec}'"));
+            }
+        }
+        Some(_) => return Err(format!("unsupported f-string format spec '{spec}'")),
+    }
+    if has_grouping && matches!(kind, Some(b'x' | b'X' | b'o' | b'b')) {
+        return Err(format!("unsupported f-string format spec '{spec}'"));
+    }
+    if !has_width && kind.is_none() && !has_grouping && !has_precision {
+        return Err(format!("unsupported f-string format spec '{spec}'"));
+    }
+    Ok(())
+}
+
 /// A literal segment of a format template as a `StackValueInfo` whose runtime
 /// value is a fresh heap string. Template pieces are not interned constants --
 /// only the whole template is -- so they cross to the runtime as pointers to

@@ -474,16 +474,18 @@ pub enum Inst {
         builtin: Builtin,
         args: Vec<ValueId>,
     },
-    /// One `{...}` substitution of an f-string, rendered with `str()`.
+    /// One `{...}` substitution of an f-string.
     ///
     /// Kept apart from `CallBuiltin(Builtin::Str)`, which it renders identically
     /// today, because the opcode is not a call -- no callee was ever pushed --
     /// and a format spec (`{x:.2f}`) belongs on this instruction rather than on
-    /// the builtin. The spec is dropped at lowering for now, exactly as the
-    /// emitter drops it.
+    /// the builtin. `conversion` is CPython's FORMAT_VALUE low two bits:
+    /// 0 means no explicit conversion, 1 is `!str`, and 2 is `!repr`.
     FormatValue {
         dst: ValueId,
         val: ValueId,
+        spec: Option<ValueId>,
+        conversion: u8,
     },
     /// `IMPORT_NAME`. pyib has no module objects at runtime -- an import is
     /// resolved entirely at compile time, and what reaches here only has to
@@ -916,8 +918,14 @@ impl Inst {
             Inst::Bin { lhs, rhs, .. } | Inst::Cmp { lhs, rhs, .. } => vec![lhs, rhs],
             Inst::Un { val, .. }
             | Inst::StoreLocal { val, .. }
-            | Inst::StoreGlobal { val, .. }
-            | Inst::FormatValue { val, .. } => vec![val],
+            | Inst::StoreGlobal { val, .. } => vec![val],
+            Inst::FormatValue { val, spec, .. } => {
+                let mut used = vec![val];
+                if let Some(spec) = spec {
+                    used.push(spec);
+                }
+                used
+            }
             Inst::BuildString { parts, .. } => parts.iter_mut().collect(),
             Inst::MakeFunction { .. } => Vec::new(),
             Inst::GetAttr { obj, .. } => vec![obj],

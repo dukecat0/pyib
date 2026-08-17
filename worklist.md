@@ -62,7 +62,7 @@ Three of the four landed. Task 14 is numbered last and belongs first, for the
 same reason Task 11 did: it was found after the rest, by probing a shape no test
 covered.
 
-### Task 14: Honour an f-string's format spec
+### Task 14: Honour an f-string's format spec ✅ DONE
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/ir/lower.rs`, `src/compiler/heap_strings.rs`,
@@ -130,6 +130,13 @@ a zero and a float that rounds at the boundary; and a fuzz harness in the shape
 of `tests/fuzz_float_repr.py` — generate `(value, spec)` pairs and diff pyib
 against CPython, since this is a rendering surface and rendering surfaces are
 where the existing fuzzers found their bugs.
+
+**Completion notes (2026-08-17).** `FORMAT_VALUE` now retains constant specs and
+`!s`/`!r` conversions. Supported specs share `pyib_str_format_value` in
+`runtime/strings.c`: fixed-point, width/alignment/fill, grouping, percent, signs,
+and integer `d`/`x`/`X`/`o`/`b`. Computed specs, `!a`, and unsupported grammar refuse
+by name before emission. `tests/format_specs.py` and `tests/fuzz_format_specs.py`
+match CPython.
 
 The five that are wrong today, and what CPython prints:
 

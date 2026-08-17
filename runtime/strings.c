@@ -14,6 +14,7 @@
 #include "pool.h"
 
 #include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1134,6 +1135,222 @@ int32_t pyib_format_int(char *out, double value) {
     }
     out[written] = '\0';
     return written;
+}
+
+typedef struct {
+    char fill;
+    char align;
+    char sign;
+    char kind;
+    int32_t width;
+    int32_t precision;
+    bool grouping;
+} pyib_format_spec;
+
+static void format_spec_error(const char *message) {
+    pyib_trap_math(message);
+}
+
+static bool parse_format_spec(const char *text, int32_t length, pyib_format_spec *out) {
+    int32_t at = 0;
+    out->fill = ' ';
+    out->align = 0;
+    out->sign = 0;
+    out->kind = 0;
+    out->width = 0;
+    out->precision = -1;
+    out->grouping = false;
+    if (length >= 2 && (text[1] == '<' || text[1] == '>' || text[1] == '^')) {
+        out->fill = text[0];
+        out->align = text[1];
+        at = 2;
+    } else if (length >= 1 && (text[0] == '<' || text[0] == '>' || text[0] == '^')) {
+        out->align = text[0];
+        at = 1;
+    }
+    if (at < length && (text[at] == '+' || text[at] == '-')) {
+        out->sign = text[at++];
+    }
+    while (at < length && text[at] >= '0' && text[at] <= '9') {
+        if (out->width > 1000000 / 10) {
+            return false;
+        }
+        out->width = out->width * 10 + text[at++] - '0';
+    }
+    if (at < length && text[at] == ',') {
+        out->grouping = true;
+        at++;
+    }
+    if (at < length && text[at] == '.') {
+        out->precision = 0;
+        at++;
+        if (at == length || text[at] < '0' || text[at] > '9') {
+            return false;
+        }
+        while (at < length && text[at] >= '0' && text[at] <= '9') {
+            if (out->precision > 400) {
+                return false;
+            }
+            out->precision = out->precision * 10 + text[at++] - '0';
+        }
+    }
+    if (at < length) {
+        out->kind = text[at++];
+    }
+    return at == length &&
+           (out->kind == 0 || out->kind == 'f' || out->kind == '%' ||
+            out->kind == 'd' || out->kind == 'x' || out->kind == 'X' ||
+            out->kind == 'o' || out->kind == 'b');
+}
+
+static int32_t format_integer_digits(char *out, uint64_t value, int32_t base, bool upper) {
+    char reversed[64];
+    int32_t count = 0;
+    const char *digits = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+    do {
+        reversed[count++] = digits[value % (uint64_t)base];
+        value /= (uint64_t)base;
+    } while (value != 0);
+    for (int32_t i = 0; i < count; i++) {
+        out[i] = reversed[count - i - 1];
+    }
+    out[count] = '\0';
+    return count;
+}
+
+static int32_t format_grouped(char *out, const char *digits, int32_t length) {
+    int32_t dot = length;
+    for (int32_t i = 0; i < length; i++) {
+        if (digits[i] == '.' || digits[i] == 'e' || digits[i] == 'E') {
+            dot = i;
+            break;
+        }
+    }
+    int32_t written = 0;
+    for (int32_t i = 0; i < length; i++) {
+        if (i < dot && i > 0 && (dot - i) % 3 == 0) {
+            out[written++] = ',';
+        }
+        out[written++] = digits[i];
+    }
+    out[written] = '\0';
+    return written;
+}
+
+/* One constant f-string spec. The compiler validates the same grammar before
+ * emission; this parser remains defensive because generated code is an ABI
+ * boundary. */
+double pyib_str_format_value(double value, int32_t tag, const char *spec, int32_t spec_len,
+                             int32_t conversion) {
+    double base_id;
+    bool rendered_string = false;
+    if (conversion == 1) {
+        base_id = pyib_str_of(value, tag);
+        rendered_string = true;
+    } else if (conversion == 2) {
+        base_id = pyib_repr_of(value, tag);
+        rendered_string = true;
+    } else if (tag == PYIB_TAG_STRING || tag == PYIB_TAG_PATH) {
+        base_id = value;
+        rendered_string = true;
+    } else {
+        base_id = 0.0;
+    }
+
+    if (spec_len == 0) {
+        if (rendered_string) {
+            return base_id;
+        }
+        return pyib_str_of(value, tag);
+    }
+
+    pyib_format_spec parsed;
+    if (!parse_format_spec(spec, spec_len, &parsed)) {
+        format_spec_error("unsupported f-string format spec");
+    }
+    if (parsed.kind == 'd' || parsed.kind == 'x' || parsed.kind == 'X' ||
+        parsed.kind == 'o' || parsed.kind == 'b') {
+        if (!(tag == PYIB_TAG_INT || tag == PYIB_TAG_BOOL) || rendered_string) {
+            format_spec_error("integer f-string format spec requires an int");
+        }
+    } else if (!rendered_string &&
+               !(tag == PYIB_TAG_INT || tag == PYIB_TAG_BOOL || tag == PYIB_TAG_FLOAT)) {
+        format_spec_error("numeric f-string format spec requires a number");
+    }
+    if (rendered_string && (parsed.sign != 0 || parsed.grouping || parsed.kind != 0)) {
+        format_spec_error("numeric f-string format spec requires a number");
+    }
+
+    char base[512];
+    int32_t base_len;
+    bool negative = false;
+    if (rendered_string) {
+        base_len = pyib_str_length(base_id);
+        const char *source = pyib_str_buffer(base_id);
+        if (base_len >= (int32_t)sizeof(base)) {
+            format_spec_error("f-string value is too long");
+        }
+        memcpy(base, source, (size_t)base_len);
+        base[base_len] = '\0';
+    } else {
+        negative = signbit(value);
+        double magnitude = negative ? -value : value;
+        if (parsed.kind == 'd' || parsed.kind == 'x' || parsed.kind == 'X' ||
+            parsed.kind == 'o' || parsed.kind == 'b') {
+            uint64_t integer = (uint64_t)(int64_t)magnitude;
+            int32_t radix = parsed.kind == 'x' || parsed.kind == 'X' ? 16 :
+                            parsed.kind == 'o' ? 8 : parsed.kind == 'b' ? 2 : 10;
+            base_len = format_integer_digits(base, integer, radix, parsed.kind == 'X');
+        } else if (parsed.kind == 'f' || parsed.kind == '%') {
+            int32_t precision = parsed.precision >= 0 ? parsed.precision : 6;
+            base_len = (int32_t)snprintf(base, sizeof(base), "%.*f", (int)precision,
+                                         parsed.kind == '%' ? magnitude * 100.0 : magnitude);
+            if (parsed.kind == '%') {
+                base[base_len++] = '%';
+                base[base_len] = '\0';
+            }
+        } else if (tag == PYIB_TAG_INT || tag == PYIB_TAG_BOOL) {
+            base_len = pyib_format_int(base, magnitude);
+        } else {
+            base_len = pyib_format_number(base, magnitude);
+        }
+        if (negative) {
+            memmove(base + 1, base, (size_t)base_len + 1);
+            base[0] = '-';
+            base_len++;
+        } else if (parsed.sign == '+') {
+            memmove(base + 1, base, (size_t)base_len + 1);
+            base[0] = '+';
+            base_len++;
+        }
+    }
+
+    char grouped[512];
+    if (parsed.grouping) {
+        int32_t sign_offset = (base[0] == '-' || base[0] == '+') ? 1 : 0;
+        int32_t grouped_len = format_grouped(grouped, base + sign_offset, base_len - sign_offset);
+        if (sign_offset != 0) {
+            grouped_len = format_grouped(grouped + 1, base + 1, base_len - 1) + 1;
+            grouped[0] = base[0];
+        }
+        memcpy(base, grouped, (size_t)grouped_len + 1);
+        base_len = grouped_len;
+    }
+
+    int32_t content_width = rendered_string ? pyib_str_char_count(base_id) : base_len;
+    int32_t padding = parsed.width > content_width ? parsed.width - content_width : 0;
+    char align = parsed.align != 0 ? parsed.align : (rendered_string ? '<' : '>');
+    int32_t total = base_len + padding;
+    char *out = pyib_str_alloc(total + 1);
+    int32_t left = align == '^' ? padding / 2 : align == '>' ? padding : 0;
+    int32_t right = padding - left;
+    int32_t at = 0;
+    for (int32_t i = 0; i < left; i++) out[at++] = parsed.fill;
+    memcpy(out + at, base, (size_t)base_len);
+    at += base_len;
+    for (int32_t i = 0; i < right; i++) out[at++] = parsed.fill;
+    out[at] = '\0';
+    return pyib_str_adopt(out, total);
 }
 
 /* `str(n)`, and the rendering every f-string interpolation of a number goes

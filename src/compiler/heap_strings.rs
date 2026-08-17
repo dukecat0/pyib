@@ -329,6 +329,40 @@ pub(crate) fn emit_number_to_string<'ctx>(
     Ok(RuntimeValue::new(id, tag_const(state, TAG_STRING)))
 }
 
+/// Apply a constant f-string format spec. Parsing and rendering live in the C
+/// runtime so fixed-point, grouping and integer bases share one implementation.
+pub(crate) fn emit_format_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: StackValueInfo<'ctx>,
+    spec: &str,
+    conversion: u8,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let spec_ptr = state
+        .builder
+        .build_global_string_ptr(spec, "fstring_spec")
+        .map_err(builder_error)?
+        .as_pointer_value();
+    let id = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_str_format_value"),
+            &[
+                value.runtime.payload().into(),
+                value.runtime.tag().into(),
+                spec_ptr.into(),
+                state.i32_type.const_int(spec.len() as u64, false).into(),
+                state.i32_type.const_int(conversion as u64, false).into(),
+            ],
+            "format_value",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_format_value returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_STRING)))
+}
+
 /// `int(s)` / `float(s)`: parse a string's bytes into a number.
 ///
 /// Both used to truncate the payload as a float, and a string's payload is its

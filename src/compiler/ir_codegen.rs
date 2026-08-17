@@ -336,6 +336,15 @@ fn can_stringify(state: &CompilerState<'_>, tag: ir::tags::Tag) -> bool {
     }
 }
 
+fn format_spec_text<'a>(func: &'a ir::Func, id: ir::ValueId) -> Option<&'a str> {
+    func.blocks.iter().flat_map(|block| block.insts.iter()).find_map(|inst| {
+        match inst {
+            ir::Inst::Const { dst, value: ir::Const::Str(text) } if *dst == id => Some(text.as_str()),
+            _ => None,
+        }
+    })
+}
+
 /// A value carrying whatever the lattice proved about it.
 fn tagged_by<'ctx>(
     runtime: RuntimeValue<'ctx>,
@@ -857,8 +866,22 @@ ir::Inst::GetIter { iterable, .. } => {
                 // emitter's own `str()` refuses it too. A refusal has to be
                 // caught here or it becomes a hard compile error where the
                 // emitter would have fallen back to a stub.
-                ir::Inst::FormatValue { val, .. } => {
-                    if !can_stringify(state, tags.tag(*val)) {
+                ir::Inst::FormatValue { val, spec, conversion, .. } => {
+                    if *conversion > 2 {
+                        return Err("f-string !a conversion is not supported".to_owned());
+                    }
+                    let spec_text = match spec {
+                        Some(id) => Some(format_spec_text(func, *id).ok_or_else(|| {
+                            "computed f-string format spec is not supported".to_owned()
+                        })?),
+                        None => None,
+                    };
+                    if let Some(text) = spec_text {
+                        validate_fstring_spec(text)?;
+                    } else if *conversion == 2 {
+                        // repr() is defined for containers and runtime-tagged
+                        // values, so no compile-time str() gate is needed.
+                    } else if !can_stringify(state, tags.tag(*val)) {
                         return Err(format!("str() of a {:?}", tags.tag(*val)));
                     }
                 }
@@ -3408,9 +3431,32 @@ fn emit_inst<'ctx>(
         // The same helper `str()` reaches, which is what makes an f-string
         // substitution and an explicit `str(x)` render identically here as they
         // already do on the emitter's path.
-        ir::Inst::FormatValue { dst, val } => {
+        ir::Inst::FormatValue { dst, val, spec, conversion } => {
             let value = lookup(values, *val, &func.name)?;
-            let rendered = emit_to_string(state, tagged_by(value, tags, *val))?;
+            let value = tagged_by(value, tags, *val);
+            let rendered = match spec {
+                Some(spec) => {
+                    let text = format_spec_text(func, *spec)
+                        .ok_or_else(|| "computed f-string format spec reached codegen".to_owned())?;
+                    emit_format_value(state, value, text, *conversion)?
+                }
+                None if *conversion == 2 => {
+                    let id = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_repr_of"),
+                            &[value.runtime.payload().into(), value.runtime.tag().into()],
+                            "format_repr",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_repr_of returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(id, tag_const(state, TAG_STRING))
+                }
+                None => emit_to_string(state, value)?,
+            };
             region.track(state, *dst, rendered)?;
             values.insert(*dst, rendered);
         }
