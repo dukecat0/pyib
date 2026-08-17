@@ -67,6 +67,12 @@ pub enum BinOp {
     FloorDiv,
     Mod,
     Pow,
+    /// `|`, `&`, `^`. Modelled because they are real Python operators and a set
+    /// uses all three; codegen accepts them only between two sets, since pyib
+    /// has no integer type to do bit arithmetic on -- an `int` is a double.
+    BitOr,
+    BitAnd,
+    BitXor,
 }
 
 impl BinOp {
@@ -80,6 +86,9 @@ impl BinOp {
             BinOp::FloorDiv => "//",
             BinOp::Mod => "%",
             BinOp::Pow => "**",
+            BinOp::BitOr => "|",
+            BinOp::BitAnd => "&",
+            BinOp::BitXor => "^",
         }
     }
 
@@ -95,6 +104,9 @@ impl BinOp {
             "//" => Some(BinOp::FloorDiv),
             "%" => Some(BinOp::Mod),
             "**" => Some(BinOp::Pow),
+            "|" => Some(BinOp::BitOr),
+            "&" => Some(BinOp::BitAnd),
+            "^" => Some(BinOp::BitXor),
             _ => None,
         }
     }
@@ -345,6 +357,29 @@ pub enum Inst {
     BuildMap {
         dst: ValueId,
         pairs: Vec<(ValueId, ValueId)>,
+    },
+    /// `{a, b}`.
+    ///
+    /// Its own instruction rather than a third flavour of `BuildSeq`, because a
+    /// set is not a sequence: it deduplicates on the way in, and the order it
+    /// comes out in is a function of its members rather than of this list. A
+    /// `tuple: bool` widened to a three-way enum would have said otherwise at
+    /// every match arm that reads it.
+    BuildSet {
+        dst: ValueId,
+        items: Vec<ValueId>,
+    },
+    /// `SET_ADD`: one element into the set a comprehension is filling, and what
+    /// `s.add(x)` lowers to. Produces no value, exactly like `ListAppend`.
+    SetAdd {
+        set: ValueId,
+        value: ValueId,
+    },
+    /// `SET_UPDATE`: every member of `source` into `set`. What a set display
+    /// with a `*rest` in it compiles to, and what `s.update(t)` lowers to.
+    SetUpdate {
+        set: ValueId,
+        source: ValueId,
     },
     /// `LIST_EXTEND`: append everything in `source` to `list`, in place. The
     /// list stays where it is on the stack, so this produces no value.
@@ -674,6 +709,8 @@ pub enum Builtin {
     /// `dict()`: a fresh empty dict. The one way a dict appears without a
     /// literal or a `.items()`-style conversion.
     Dict,
+    /// `set()` and `set(xs)`: a fresh set, empty or filled from a sequence.
+    Set,
     /// `repr(x)`: the same rendering the printer gives a container element,
     /// as a string value instead of a trip to stdout.
     Repr,
@@ -720,6 +757,7 @@ impl Builtin {
             Builtin::Enumerate => "enumerate",
             Builtin::Zip => "zip",
             Builtin::Dict => "dict",
+            Builtin::Set => "set",
             Builtin::Repr => "repr",
             Builtin::IsInstance => "isinstance",
             Builtin::Ord => "ord",
@@ -765,6 +803,7 @@ impl Builtin {
             "enumerate" => Some(Builtin::Enumerate),
             "zip" => Some(Builtin::Zip),
             "dict" => Some(Builtin::Dict),
+            "set" => Some(Builtin::Set),
             "repr" => Some(Builtin::Repr),
             "isinstance" => Some(Builtin::IsInstance),
             "ord" => Some(Builtin::Ord),
@@ -794,6 +833,7 @@ impl Inst {
             | Inst::Subscript { dst, .. }
             | Inst::Slice { dst, .. }
             | Inst::BuildMap { dst, .. }
+            | Inst::BuildSet { dst, .. }
             | Inst::BuildConstKeyMap { dst, .. }
             | Inst::Construct { dst, .. }
             | Inst::ClassRef { dst, .. }
@@ -820,6 +860,8 @@ impl Inst {
             | Inst::SetAttr { .. }
             | Inst::ListExtend { .. }
             | Inst::ListAppend { .. }
+            | Inst::SetAdd { .. }
+            | Inst::SetUpdate { .. }
             | Inst::SetSubscript { .. }
             | Inst::SetCause { .. }
             | Inst::Raise { .. }
@@ -934,6 +976,7 @@ impl Inst {
             Inst::GetIter { iterable, .. } => vec![iterable],
             Inst::MakeRange { start, end, step, .. } => vec![start, end, step],
             Inst::BuildSeq { items, .. } => items.iter_mut().collect(),
+            Inst::BuildSet { items, .. } => items.iter_mut().collect(),
             Inst::Subscript { container, index, .. } => vec![container, index],
             Inst::Slice { container, start, end, step, .. } => {
                 vec![container, start, end, step]
@@ -950,6 +993,8 @@ impl Inst {
                 .collect(),
             Inst::ListExtend { list, source } => vec![list, source],
             Inst::ListAppend { list, value } => vec![list, value],
+            Inst::SetAdd { set, value } => vec![set, value],
+            Inst::SetUpdate { set, source } => vec![set, source],
             Inst::SetAttr { obj, val, .. } => vec![obj, val],
             Inst::CallStatic { args, .. }
             | Inst::CallBuiltin { args, .. }

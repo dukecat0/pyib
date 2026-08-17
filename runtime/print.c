@@ -145,6 +145,35 @@ static void print_sequence(pyib_render *r, double id_value, bool as_tuple) {
     render_text(r, as_tuple ? ")" : "]");
 }
 
+/* `{1, 2, 3}`, in slot order, and `set()` when there is nothing to brace --
+ * CPython has no empty-set literal to print, so it prints the constructor.
+ *
+ * The order is the table's, which is the whole reason runtime/sets.c is laid
+ * out the way it is. Reached through `pyib_set_to_list` rather than by walking
+ * the slots here, so the printer and the interpreter loop cannot disagree about
+ * which members a set has. */
+static void print_set(pyib_render *r, double id_value) {
+    if (pyib_set_length(id_value) == 0) {
+        render_text(r, "set()");
+        return;
+    }
+    double members = pyib_set_to_list(id_value);
+    int32_t id = pyib_list_index(members);
+    int32_t length = pyib_list_lengths[id];
+    const double *values = pyib_list_value_ptrs[id];
+    const int32_t *tags = pyib_list_tag_ptrs[id];
+
+    render_text(r, "{");
+    for (int32_t i = 0; i < length; i++) {
+        if (i > 0) {
+            render_text(r, ", ");
+        }
+        print_element(r, values[i], tags[i]);
+    }
+    render_text(r, "}");
+    pyib_list_release(members);
+}
+
 static void print_dict(pyib_render *r, double id_value) {
     int32_t id = pyib_dict_index(id_value);
     int32_t length = pyib_dict_lengths[id];
@@ -299,6 +328,10 @@ static void render_value(pyib_render *r, double value, int32_t tag, int32_t repr
 
     case PYIB_TAG_DICT:
         print_dict(r, value);
+        return;
+
+    case PYIB_TAG_SET:
+        print_set(r, value);
         return;
 
     case PYIB_TAG_EXCEPTION:

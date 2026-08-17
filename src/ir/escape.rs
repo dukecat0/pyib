@@ -592,6 +592,10 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         // a loop was building and dropping a tuple nobody counted.
         Inst::Const { value: Const::Tuple(_), .. } => Some("tuple"),
         Inst::BuildMap { .. } | Inst::BuildConstKeyMap { .. } => Some("dict"),
+        // A set literal allocates a row and a slot table, both reclaimable by
+        // the region exactly as a dict's are. The `set()` builtin is covered
+        // by the builtin arm below.
+        Inst::BuildSet { .. } => Some("set"),
         Inst::BuildString { .. } | Inst::FormatValue { .. } => Some("string"),
         Inst::Construct { .. } => Some("instance"),
         Inst::MakeExc { .. } => Some("exception"),
@@ -627,6 +631,7 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
             Builtin::Sorted | Builtin::Enumerate | Builtin::Zip | Builtin::Map => Some("list"),
             Builtin::DivMod => Some("tuple"),
             Builtin::Dict => Some("dict"),
+            Builtin::Set => Some("set"),
             // `repr(x)` renders into a fresh string; `chr`/`hex` build one too.
             Builtin::Repr | Builtin::Chr | Builtin::Hex => Some("string"),
             // `any`/`all`/`round`/`pow`/`ord`/`isinstance` answer a number or a

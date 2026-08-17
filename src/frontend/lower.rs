@@ -510,6 +510,12 @@ impl Lowerer {
                 });
                 dst
             }
+            hir::Expr::Set { items, .. } => {
+                let items = self.operands(items);
+                let dst = self.value();
+                self.push(Inst::BuildSet { dst, items });
+                dst
+            }
             hir::Expr::Seq { items, tuple, .. } => {
                 let items = self.operands(items);
                 let dst = self.value();
@@ -717,7 +723,7 @@ fn branches(expr: &hir::Expr) -> bool {
         hir::Expr::Range {
             start, end, step, ..
         } => branches(start) || branches(end) || branches(step),
-        hir::Expr::Seq { items, .. } => items.iter().any(branches),
+        hir::Expr::Set { items, .. } | hir::Expr::Seq { items, .. } => items.iter().any(branches),
         hir::Expr::Subscript {
             container, index, ..
         } => branches(container) || branches(index),

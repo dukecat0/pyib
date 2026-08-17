@@ -75,6 +75,13 @@ def normalize(value):
         return value
     if isinstance(value, (tuple, list)):
         return [normalize(item) for item in value]
+    # A set literal is constant-folded to a frozenset the module loads and
+    # `SET_UPDATE`s. Handing it over as its elements *in this interpreter's
+    # iteration order* is what makes the compiled program's table come out the
+    # way CPython's does -- the order is a property of the hashes, and here we
+    # are running the interpreter whose hashes they are.
+    if isinstance(value, (set, frozenset)):
+        return [normalize(item) for item in value]
     return repr(value)
 
 

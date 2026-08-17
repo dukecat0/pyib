@@ -1062,6 +1062,9 @@ pub(crate) fn emit_len_value<'ctx>(
             }
             emit_dict_length(state, unit, value.runtime)?
         }
+        // A set's length is its live count, which is not its table size -- the
+        // holes and the tombstones are exactly the difference.
+        Some(TAG_SET) => emit_set_length(state, value.runtime)?,
         Some(_) => {
             if !state.uses_list {
                 return Err("len on non-list value without list support".to_owned());

@@ -776,6 +776,9 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "BUILD_LIST"
             | "BUILD_TUPLE"
             | "BUILD_MAP"
+            | "BUILD_SET"
+            | "SET_ADD"
+            | "SET_UPDATE"
             | "LIST_EXTEND"
             | "BINARY_SUBSCR"
             | "BUILD_SLICE"
@@ -2490,6 +2493,64 @@ fn lower_inst(
                 tuple: instruction.opname == "BUILD_TUPLE",
             });
             lowering.push(dst);
+        }
+        // `{a, b}`. Unlike `BUILD_LIST` this is not a sequence being built --
+        // duplicates fold and the order is the table's -- so it gets its own
+        // instruction rather than a third flavour of `BuildSeq`.
+        "BUILD_SET" => {
+            let count = instruction
+                .arg
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(0);
+            if lowering.stack.len() < count {
+                return Err(lowering.refuse(Some(instruction), "set has too few elements"));
+            }
+            let items = lowering.stack.split_off(lowering.stack.len() - count);
+            let dst = lowering.func.new_value();
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::BuildSet { dst, items });
+            lowering.push(dst);
+        }
+        // `SET_ADD(n)` is `LIST_APPEND(n)` for a set comprehension: the set sits
+        // `n` slots down and stays there, and only the element is consumed.
+        "SET_ADD" => {
+            let depth = instruction
+                .arg
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|value| *value >= 1)
+                .ok_or_else(|| lowering.refuse(Some(instruction), "SET_ADD has an invalid depth"))?;
+            let value = lowering.pop(instruction)?;
+            if lowering.stack.len() < depth {
+                return Err(lowering.refuse(Some(instruction), "SET_ADD reaches below the stack"));
+            }
+            let set = lowering.stack[lowering.stack.len() - depth];
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::SetAdd { set, value });
+        }
+        // `SET_UPDATE(n)`: the same shape as `LIST_EXTEND`, and what a set
+        // display with a constant part in it compiles to -- CPython folds
+        // `{1, 2, 3}` to a frozenset constant plus this.
+        "SET_UPDATE" => {
+            let depth = instruction
+                .arg
+                .and_then(|value| usize::try_from(value).ok())
+                .unwrap_or(1);
+            let source = lowering.pop(instruction)?;
+            if lowering.stack.len() < depth {
+                return Err(lowering.refuse(Some(instruction), "SET_UPDATE reaches below the stack"));
+            }
+            let set = lowering.stack[lowering.stack.len() - depth];
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::SetUpdate { set, source });
         }
         "BUILD_MAP" => {
             let count = instruction

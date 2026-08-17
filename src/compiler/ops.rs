@@ -923,13 +923,18 @@ pub(crate) fn emit_contains_op<'ctx>(
             }
             emit_sequence_contains(state, unit, container.runtime, needle)?
         }
+        // The one membership test that is a probe rather than a scan, which is
+        // the reason to reach for a set in the first place.
+        Some(TAG_SET) => emit_set_contains(state, container.runtime, needle)?,
         // `sub in s` is a substring test, not an element test -- the one case
         // where `in` does not mean "is one of the items".
         Some(TAG_STRING) => emit_string_contains(state, container.runtime, needle)?,
         Some(other) => {
             return Err(error_at(
                 instruction,
-                format!("'in' is only supported for strings, lists, tuples, and dicts (tag {other})"),
+                format!(
+                    "'in' is only supported for strings, lists, tuples, dicts, and sets (tag {other})"
+                ),
             ));
         }
         None => emit_contains_dynamic(state, unit, instruction, container.runtime, needle)?,

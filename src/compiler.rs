@@ -7,7 +7,9 @@ use inkwell::module::{Linkage, Module};
 use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine};
 use inkwell::types::{ArrayType, BasicTypeEnum, FloatType, IntType, PointerType, StructType};
-use inkwell::values::{FloatValue, FunctionValue, IntValue, PointerValue, StructValue};
+use inkwell::values::{
+    BasicMetadataValueEnum, FloatValue, FunctionValue, IntValue, PointerValue, StructValue,
+};
 use inkwell::{AddressSpace, FloatPredicate, OptimizationLevel};
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -51,6 +53,9 @@ mod pruning;
 // Declarations for the linked C runtime (`runtime/`), as opposed to the
 // helpers below that the emitter still builds itself.
 mod runtime_decls;
+/// `set` codegen. Its own module rather than a corner of `dicts.rs` because the
+/// set is not a dict here -- see runtime/sets.c.
+mod sets;
 mod specialize;
 mod stack;
 // The registry of natively provided stdlib modules. Adding a function is a row
@@ -89,6 +94,7 @@ use pathlib_builtins::*;
 use printing::*;
 use pruning::*;
 use runtime_decls::*;
+use sets::*;
 use specialize::*;
 use stack::*;
 use stdlib::*;

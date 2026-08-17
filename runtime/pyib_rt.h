@@ -355,6 +355,12 @@ double pyib_str_of(double value, int32_t tag);
  * program's plain functions, which a `CallValue` dispatch switches on -- the
  * same shape `PYIB_TAG_CLASS` uses for a class held as a value. */
 #define PYIB_TAG_FUNCTION 21
+/* A `set`. The payload is an id into the tables in runtime/sets.c, which are
+ * laid out like CPython's `setobject.c` rather than like the dict next door --
+ * a set has no insertion order to preserve, only the slot order its hashes
+ * produce, and reproducing that order is what lets `print({8, 1})` agree with
+ * CPython. See the header comment there. */
+#define PYIB_TAG_SET 22
 
 /* ----------------------------------------------------------- id tables */
 
@@ -437,6 +443,35 @@ extern int32_t pyib_next_exc_id;
  * id would put the packing in the one place that must not get it wrong. */
 double pyib_list_new(void);
 double pyib_dict_new(void);
+
+/* Sets -- runtime/sets.c. The columns are the whole slot table, holes included,
+ * so walking them 0..mask is what gives iteration its order. `pyib_set_used` is
+ * the live count and doubles as the free-list link on a released row. */
+extern double **pyib_set_keys;
+extern int32_t **pyib_set_tags;
+extern int32_t *pyib_set_masks;
+extern int32_t *pyib_set_used;
+extern uint32_t *pyib_set_gens;
+extern int32_t pyib_next_set_id;
+extern int32_t pyib_set_table_capacity;
+
+double pyib_set_new(void);
+bool pyib_set_add(double id, double key, int32_t tag);
+bool pyib_set_contains(double id, double key, int32_t tag);
+bool pyib_set_discard(double id, double key, int32_t tag);
+int32_t pyib_set_length(double id);
+void pyib_set_clear(double id);
+double pyib_set_to_list(double id);
+double pyib_set_from_list(double list);
+void pyib_set_update(double dst, double src);
+void pyib_set_update_from_list(double dst, double list);
+double pyib_set_union(double a, double b);
+double pyib_set_intersection(double a, double b);
+double pyib_set_difference(double a, double b);
+double pyib_set_symmetric_difference(double a, double b);
+bool pyib_set_issubset(double a, double b);
+bool pyib_set_equal(double a, double b);
+void pyib_set_release(double packed);
 
 /* Mint a range row holding start, end and step, and return its id. A range is
  * the one container-like value with no memory of its own, so unlike the two
@@ -670,6 +705,7 @@ void pyib_list_delete_at(double id, int32_t index);
  * emitter's end-of-unit cleanup, which runs when nothing can still hold an id. */
 void pyib_list_free_all(void);
 void pyib_dict_free_all(void);
+void pyib_set_free_all(void);
 void pyib_range_free_all(void);
 
 /* Named for the tables above, so a trap message says which one. The first
@@ -682,6 +718,10 @@ static inline int32_t pyib_list_index(double id) {
 
 static inline int32_t pyib_dict_index(double id) {
     return pyib_id_index_checked(id, "dict", pyib_next_dict_id, pyib_dict_gens);
+}
+
+static inline int32_t pyib_set_index(double id) {
+    return pyib_id_index_checked(id, "set", pyib_next_set_id, pyib_set_gens);
 }
 
 static inline int32_t pyib_slots_index(double id) {

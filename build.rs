@@ -55,6 +55,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/equal.c",
     "runtime/trap.c",
     "runtime/containers.c",
+    "runtime/sets.c",
     "runtime/regions.c",
     "runtime/collect.c",
     "runtime/files.c",
