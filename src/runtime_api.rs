@@ -322,6 +322,28 @@ runtime_api! {
     // payload and writes its tag through `*out_tag`, the same shape as `sum`.
     // `remove_at` drops one entry by index, shifting the columns, and treats an
     // out-of-range index -- the miss sentinel u32::MAX -- as a no-op.
+    // Sets -- runtime/sets.c. A set is not a dict without values here: it is
+    // CPython's slot table, so that iteration and printing come out in the order
+    // CPython prints. `to_list` is how every walk reaches it, which is what
+    // keeps a second iterator protocol out of codegen.
+    fn pyib_set_new() -> F64;
+    fn pyib_set_add(id: F64, key: F64, tag: I32) -> Bool;
+    fn pyib_set_contains(id: F64, key: F64, tag: I32) -> Bool;
+    fn pyib_set_discard(id: F64, key: F64, tag: I32) -> Bool;
+    fn pyib_set_length(id: F64) -> I32;
+    fn pyib_set_clear(id: F64) -> Void;
+    fn pyib_set_to_list(id: F64) -> F64;
+    fn pyib_set_from_list(list: F64) -> F64;
+    fn pyib_set_update(dst: F64, src: F64) -> Void;
+    fn pyib_set_update_from_list(dst: F64, list: F64) -> Void;
+    fn pyib_set_union(a: F64, b: F64) -> F64;
+    fn pyib_set_intersection(a: F64, b: F64) -> F64;
+    fn pyib_set_difference(a: F64, b: F64) -> F64;
+    fn pyib_set_symmetric_difference(a: F64, b: F64) -> F64;
+    fn pyib_set_issubset(a: F64, b: F64) -> Bool;
+    fn pyib_set_equal(a: F64, b: F64) -> Bool;
+    fn pyib_set_release(packed: F64) -> Void;
+    fn pyib_set_free_all() -> Void;
     fn pyib_dict_update(dst: F64, src: F64) -> Void;
     fn pyib_dict_setdefault(id: F64, key: F64, key_tag: I32, default_value: F64, default_tag: I32, out_tag: Ptr) -> F64;
     fn pyib_dict_remove_at(id: F64, index: I32) -> Void;
@@ -696,6 +718,7 @@ mod tests {
     const TAG_TUPLE: i32 = 7;
     const TAG_NONE: i32 = 10;
     const TAG_INT: i32 = 18;
+    const TAG_SET: i32 = 22;
 
     // The container tables live in C now, so reach them the way generated code
     // does rather than defining them here.
@@ -792,6 +815,155 @@ mod tests {
     /// only by compiling a program and diffing its stdout. It deliberately
     /// touches no strings, because the string table is process-global and the
     /// test above owns it -- these run in the same process, in parallel.
+    /// Build a set of ints and read its members back in slot order.
+    fn set_of(values: &[f64]) -> Vec<f64> {
+        let set = unsafe { pyib_set_new() };
+        for value in values {
+            unsafe { pyib_set_add(set, *value, TAG_INT) };
+        }
+        let list = unsafe { pyib_set_to_list(set) };
+        unsafe {
+            let index = row(list);
+            let length = *pyib_list_lengths.add(index) as usize;
+            let items = *pyib_list_value_ptrs.add(index);
+            (0..length).map(|i| *items.add(i)).collect()
+        }
+    }
+
+    /// The point of runtime/sets.c, checked against real CPython output.
+    ///
+    /// Every expectation here was produced by running `list({...})` under
+    /// CPython 3.12 rather than derived from the algorithm, which is what makes
+    /// this a test of fidelity rather than of self-consistency. `[8, 1]` and
+    /// `[7, 15, 23, 31]` are the ones that would pass under any insertion-order
+    /// implementation and fail under a merely plausible hash: 8 lands in slot 0
+    /// before 1, and the four multiples-of-eight-plus-seven collide and get
+    /// laid out by the perturbation.
+    #[test]
+    fn a_set_iterates_in_cpythons_order() {
+        let _tables = tables();
+        for (input, expected) in [
+            (vec![1.0, 2.0, 3.0], vec![1.0, 2.0, 3.0]),
+            (vec![3.0, 1.0, 2.0], vec![1.0, 2.0, 3.0]),
+            (vec![8.0, 1.0], vec![8.0, 1.0]),
+            (vec![1.0, 8.0], vec![8.0, 1.0]),
+            (vec![0.0, 8.0, 16.0], vec![0.0, 8.0, 16.0]),
+            (vec![10.0, 2.0, 7.0], vec![10.0, 2.0, 7.0]),
+            (vec![5.0, 4.0, 3.0, 2.0, 1.0], vec![1.0, 2.0, 3.0, 4.0, 5.0]),
+            (vec![-1.0, -2.0, -3.0], vec![-3.0, -1.0, -2.0]),
+            (vec![100.0, 200.0, 300.0], vec![200.0, 100.0, 300.0]),
+            (vec![7.0, 15.0, 23.0, 31.0], vec![31.0, 15.0, 23.0, 7.0]),
+        ] {
+            assert_eq!(set_of(&input), expected, "for {input:?}");
+        }
+        // Twenty entries force two resizes, and the order has to survive both.
+        let twenty: Vec<f64> = (0..20).map(|i| i as f64).collect();
+        assert_eq!(set_of(&twenty), twenty);
+    }
+
+    /// Numbers compare and hash across their tags, so a set holds one of them.
+    #[test]
+    fn a_set_folds_equal_numbers_of_different_tags() {
+        let _tables = tables();
+        let set = unsafe { pyib_set_new() };
+        assert!(unsafe { pyib_set_add(set, 1.0, TAG_INT) });
+        assert!(!unsafe { pyib_set_add(set, 1.0, TAG_FLOAT) });
+        assert!(!unsafe { pyib_set_add(set, 1.0, TAG_BOOL) });
+        assert_eq!(unsafe { pyib_set_length(set) }, 1);
+        assert!(unsafe { pyib_set_contains(set, 1.0, TAG_BOOL) });
+    }
+
+    /// A removed slot becomes a dummy rather than a hole, so a probe that ran
+    /// past it still finds what is behind it. `16` sits behind `8`, which sits
+    /// behind `0`, so removing the middle one is the case that breaks if a
+    /// discard clears the slot outright.
+    #[test]
+    fn a_discard_leaves_the_probe_chain_walkable() {
+        let _tables = tables();
+        let set = unsafe { pyib_set_new() };
+        for value in [0.0, 8.0, 16.0] {
+            unsafe { pyib_set_add(set, value, TAG_INT) };
+        }
+        assert!(unsafe { pyib_set_discard(set, 8.0, TAG_INT) });
+        assert!(!unsafe { pyib_set_discard(set, 8.0, TAG_INT) });
+        assert!(unsafe { pyib_set_contains(set, 16.0, TAG_INT) });
+        assert!(unsafe { pyib_set_contains(set, 0.0, TAG_INT) });
+        assert_eq!(unsafe { pyib_set_length(set) }, 2);
+        // The dummy is reusable: adding it back takes the slot it vacated, so
+        // the order is the one it had before.
+        unsafe { pyib_set_add(set, 8.0, TAG_INT) };
+        let list = unsafe { pyib_set_to_list(set) };
+        let items = unsafe {
+            let index = row(list);
+            let length = *pyib_list_lengths.add(index) as usize;
+            let values = *pyib_list_value_ptrs.add(index);
+            (0..length).map(|i| *values.add(i)).collect::<Vec<f64>>()
+        };
+        assert_eq!(items, vec![0.0, 8.0, 16.0]);
+    }
+
+    /// Equality is membership both ways, never slot by slot -- two equal sets
+    /// built in different orders can have different tables.
+    #[test]
+    fn set_equality_ignores_the_table() {
+        let _tables = tables();
+        let a = unsafe { pyib_set_new() };
+        let b = unsafe { pyib_set_new() };
+        for value in [1.0, 8.0, 3.0] {
+            unsafe { pyib_set_add(a, value, TAG_INT) };
+        }
+        for value in [3.0, 1.0, 8.0] {
+            unsafe { pyib_set_add(b, value, TAG_INT) };
+        }
+        assert!(unsafe { pyib_set_equal(a, b) });
+        unsafe { pyib_set_add(b, 9.0, TAG_INT) };
+        assert!(!unsafe { pyib_set_equal(a, b) });
+        assert!(unsafe { pyib_set_issubset(a, b) });
+        assert!(!unsafe { pyib_set_issubset(b, a) });
+    }
+
+    #[test]
+    fn set_operators_agree_with_python() {
+        let _tables = tables();
+        let a = unsafe { pyib_set_new() };
+        let b = unsafe { pyib_set_new() };
+        for value in [1.0, 2.0, 3.0] {
+            unsafe { pyib_set_add(a, value, TAG_INT) };
+        }
+        for value in [2.0, 3.0, 4.0] {
+            unsafe { pyib_set_add(b, value, TAG_INT) };
+        }
+        let members = |set: f64| -> Vec<f64> {
+            let list = unsafe { pyib_set_to_list(set) };
+            unsafe {
+                let index = row(list);
+                let length = *pyib_list_lengths.add(index) as usize;
+                let values = *pyib_list_value_ptrs.add(index);
+                (0..length).map(|i| *values.add(i)).collect()
+            }
+        };
+        assert_eq!(members(unsafe { pyib_set_union(a, b) }), vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(members(unsafe { pyib_set_intersection(a, b) }), vec![2.0, 3.0]);
+        assert_eq!(members(unsafe { pyib_set_difference(a, b) }), vec![1.0]);
+        assert_eq!(
+            members(unsafe { pyib_set_symmetric_difference(a, b) }),
+            vec![1.0, 4.0]
+        );
+    }
+
+    /// A released row comes back, and the id that named it stops working.
+    #[test]
+    fn a_released_set_row_is_recycled() {
+        let _tables = tables();
+        let first = unsafe { pyib_set_new() };
+        unsafe { pyib_set_add(first, 5.0, TAG_INT) };
+        unsafe { pyib_set_release(first) };
+        let second = unsafe { pyib_set_new() };
+        assert_eq!(row(first), row(second));
+        assert_ne!(first, second);
+        assert_eq!(unsafe { pyib_set_length(second) }, 0);
+    }
+
     #[test]
     fn deep_equality() {
         let _tables = tables();

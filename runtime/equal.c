@@ -131,6 +131,12 @@ bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
     case PYIB_TAG_DICT:
         return dict_equal(lhs, rhs);
 
+    /* Membership both ways, never slot by slot: two equal sets built in
+     * different orders can have different tables, which is exactly the case a
+     * positional walk gets wrong. */
+    case PYIB_TAG_SET:
+        return pyib_set_equal(lhs, rhs);
+
     /* Objects, generators, ranges, files: the payload compare is identity,
      * which is what Python's default `__eq__` does. Reaching here means the
      * payloads already differ, so this is false -- kept explicit because that

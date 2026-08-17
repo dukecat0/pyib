@@ -151,6 +151,7 @@ fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<BuiltinMethod> 
         Tag::Str => Some(BuiltinMethod::Str),
         Tag::List | Tag::Tuple => Some(BuiltinMethod::List),
         Tag::Dict => Some(BuiltinMethod::Dict),
+        Tag::Set => Some(BuiltinMethod::Set),
         Tag::Path => Some(BuiltinMethod::Path),
         Tag::File => Some(BuiltinMethod::File),
         Tag::WFile => Some(BuiltinMethod::WFile),
@@ -165,6 +166,7 @@ enum BuiltinMethod {
     Str,
     List,
     Dict,
+    Set,
     /// `count`/`index`, which both `str` and `list` define: the emitter defers
     /// the choice to a runtime tag test rather than assuming list.
     Shared,
@@ -249,6 +251,7 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         Tag::List => Some(TAG_LIST),
         Tag::Tuple => Some(TAG_TUPLE),
         Tag::Dict => Some(TAG_DICT),
+        Tag::Set => Some(TAG_SET),
         Tag::Object => Some(TAG_OBJECT),
         Tag::Bool => Some(TAG_BOOL),
         Tag::Range => Some(TAG_RANGE),
@@ -321,6 +324,30 @@ fn import_source(state: &CompilerState<'_>, unit_name: &str, module: &str, offse
 /// Its known-tag arms, read the other way round. `None` from `known_tag_of` is a
 /// tag it does not carry, which routes to the runtime dispatch -- and that
 /// handles every tag, so it is safe rather than merely unproven.
+/// Whether this builtin reads its argument by walking it, which is what decides
+/// whether a set has to be materialised into a list before the call.
+///
+/// `len` is deliberately not here: a set's length is a field, so converting for
+/// it would allocate a list to throw away.
+fn walks_a_sequence(builtin: &ir::Builtin) -> bool {
+    matches!(
+        builtin,
+        ir::Builtin::Sorted
+            | ir::Builtin::Any
+            | ir::Builtin::All
+            | ir::Builtin::Enumerate
+            | ir::Builtin::Zip
+            | ir::Builtin::Sum
+            | ir::Builtin::Min
+            | ir::Builtin::Max
+            | ir::Builtin::List
+            | ir::Builtin::Tuple
+            | ir::Builtin::Reversed
+            | ir::Builtin::Map
+            | ir::Builtin::Set
+    )
+}
+
 fn can_stringify(state: &CompilerState<'_>, tag: ir::tags::Tag) -> bool {
     match known_tag_of(tag) {
         // An instance stringifies when some class defines `__str__` or
@@ -952,6 +979,8 @@ ir::Inst::GetIter { iterable, .. } => {
                             | ir::Builtin::Exit
                             | ir::Builtin::Open
                             | ir::Builtin::Dict
+                            // `set()` is empty, `set(xs)` is from a sequence.
+                            | ir::Builtin::Set
                             | ir::Builtin::Round
                             | ir::Builtin::Pow
                             | ir::Builtin::DivMod
@@ -967,6 +996,9 @@ ir::Inst::GetIter { iterable, .. } => {
                             builtin.name(),
                             args.len()
                         ));
+                    }
+                    if matches!(builtin, ir::Builtin::Set) && args.len() > 1 {
+                        return Err(format!("set takes at most one argument, got {}", args.len()));
                     }
                     // `open` takes a path and an optional literal mode.
                     if matches!(builtin, ir::Builtin::Open) && !(1..=2).contains(&args.len()) {
@@ -985,8 +1017,15 @@ ir::Inst::GetIter { iterable, .. } => {
                     // a list or a tuple. `sorted` and `enumerate` are the ones
                     // CPython would accept a string for, which is why the
                     // message names the tag.
+                    // A set is accepted wherever a sequence is, and reaches
+                    // the same emitters: `walks_a_sequence` below materialises
+                    // its members into a list first, so nothing downstream has
+                    // to know a set can arrive.
                     let sequence = |tag: ir::tags::Tag| {
-                        matches!(tag, ir::tags::Tag::List | ir::tags::Tag::Tuple)
+                        matches!(
+                            tag,
+                            ir::tags::Tag::List | ir::tags::Tag::Tuple | ir::tags::Tag::Set
+                        )
                     };
                     if matches!(
                         builtin,
@@ -2289,6 +2328,17 @@ fn emit_inst<'ctx>(
             let rhs_id = *rhs;
             let lhs = lookup(values, lhs_id, &func.name)?;
             let rhs = lookup(values, rhs_id, &func.name)?;
+            // Set algebra, taken before anything is pushed: `a - b` is a
+            // difference rather than a subtraction, and `|`/`&`/`^` have no
+            // arithmetic meaning in pyib at all -- an `int` is a double, so
+            // there are no bits to operate on.
+            if tags.tag(lhs_id) == ir::tags::Tag::Set && tags.tag(rhs_id) == ir::tags::Tag::Set {
+                if let Some(result) = emit_set_binary(state, op.symbol(), lhs, rhs)? {
+                    region.track(state, *dst, result)?;
+                    values.insert(*dst, result);
+                    return Ok(());
+                }
+            }
             // `tagged_by` for the lattice's tag, which is what lets the
             // sequence-repetition guard see a list -- but with the constant
             // string id `push_value` would have derived, which it drops. Both
@@ -2313,11 +2363,17 @@ fn emit_inst<'ctx>(
             region.track(state, *dst, result)?;
             values.insert(*dst, result);
         }
-        ir::Inst::Cmp { dst, op, lhs, rhs } => {
-            let lhs = lookup(values, *lhs, &func.name)?;
-            let rhs = lookup(values, *rhs, &func.name)?;
-            push_value(state, scratch, lhs)?;
-            push_value(state, scratch, rhs)?;
+        ir::Inst::Cmp { dst, op, lhs: lhs_id, rhs: rhs_id } => {
+            let lhs = lookup(values, *lhs_id, &func.name)?;
+            let rhs = lookup(values, *rhs_id, &func.name)?;
+            // Tagged, not bare. `emit_contains_op` routes `x in c` on the
+            // container's tag, and a container that arrived through a global
+            // load carries its tag in a register rather than as a constant --
+            // so without the lattice's answer travelling with it, every `in`
+            // on a set fell through to the runtime dispatch, which knows
+            // sequences and dicts and answered `False`.
+            push_value_info(state, scratch, tagged_by(lhs, tags, *lhs_id))?;
+            push_value_info(state, scratch, tagged_by(rhs, tags, *rhs_id))?;
             // `is` and `in` are not orderings and have their own emitters; the
             // oparg carries the negation, which is how `is not` and `not in`
             // reach the same two.
@@ -2435,6 +2491,64 @@ fn emit_inst<'ctx>(
             region.track(state, *dst, result)?;
             values.insert(*dst, result);
         }
+        ir::Inst::BuildSet { dst, items } => {
+            // Through a list, which is what `pyib_set_from_list` takes: the
+            // members are already values here, and building the sequence the
+            // emitter knows how to build keeps the deduplication and the
+            // ordering in the one place that owns them.
+            for item in items {
+                let value = lookup(values, *item, &func.name)?;
+                push_value(state, scratch, value)?;
+            }
+            let mut instruction = placeholder_instruction("BUILD_LIST", 0);
+            instruction.arg = Some(items.len() as i64);
+            emit_build_sequence(state, scratch, &instruction, TAG_LIST)?;
+            let list = pop_value(state, scratch)?;
+            let result = emit_set_from_list(state, list)?;
+            region.track(state, *dst, result)?;
+            values.insert(*dst, result);
+        }
+        ir::Inst::SetAdd { set, value } => {
+            let set = lookup(values, *set, &func.name)?;
+            let element = lookup(values, *value, &func.name)?;
+            let element = tagged_by(element, tags, *value);
+            state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_set_add"),
+                    &[
+                        set.payload().into(),
+                        element.runtime.payload().into(),
+                        element.runtime.tag().into(),
+                    ],
+                    "ir_set_add",
+                )
+                .map_err(builder_error)?;
+        }
+        ir::Inst::SetUpdate { set, source } => {
+            let set_value = lookup(values, *set, &func.name)?;
+            let source_value = lookup(values, *source, &func.name)?;
+            // Which of the two the source is decides which runtime function
+            // this is, and a set literal takes the *sequence* one: CPython
+            // folds `{1, 2, 3}` to a frozenset constant plus a `SET_UPDATE`,
+            // and the bridge hands that constant over as a tuple.
+            let from_sequence = matches!(
+                known_tag_of(tags.tag(*source)),
+                Some(TAG_LIST) | Some(TAG_TUPLE)
+            );
+            let name = match from_sequence {
+                true => "pyib_set_update_from_list",
+                false => "pyib_set_update",
+            };
+            state
+                .builder
+                .build_call(
+                    state.rt.get(name),
+                    &[set_value.payload().into(), source_value.payload().into()],
+                    "ir_set_update",
+                )
+                .map_err(builder_error)?;
+        }
         ir::Inst::ListExtend { list, source } => {
             let list = lookup(values, *list, &func.name)?;
             let source = lookup(values, *source, &func.name)?;
@@ -2460,7 +2574,15 @@ fn emit_inst<'ctx>(
             values.insert(*dst, RuntimeValue::new(row, tag_const(state, TAG_RANGE)));
         }
         ir::Inst::GetIter { dst, iterable } => {
-            let value = lookup(values, *iterable, &func.name)?;
+            let mut value = lookup(values, *iterable, &func.name)?;
+            // A set has nothing to count between: its members sit in slots with
+            // holes between them, and the hole pattern is the table's business.
+            // So the walk is over a list of them, materialised once here -- the
+            // same route the printer takes, which is what stops the two from
+            // ever disagreeing about which members a set has.
+            if tags.tag(*iterable) == ir::tags::Tag::Set {
+                value = emit_set_to_list(state, value)?;
+            }
             // A generator is already its own iterator: there is no length to
             // count to and no position to keep, only "step it again", which is
             // what `StepGen` does with the value this passes through. The
@@ -2609,6 +2731,9 @@ fn emit_inst<'ctx>(
                 }
                 Some(BuiltinMethod::Dict) => {
                     emit_dict_method(state, scratch, &instruction, name, bound)?
+                }
+                Some(BuiltinMethod::Set) => {
+                    emit_set_method(state, scratch, &instruction, name, bound)?
                 }
                 // The receiver comes off the scratch stack the way every other
                 // builtin method's does, and the helper takes it explicitly.
@@ -2909,6 +3034,25 @@ fn emit_inst<'ctx>(
                     lookup(values, *arg, &func.name).map(|value| tagged_by(value, tags, *arg))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            // A set argument to anything that walks a sequence becomes a list
+            // of its members here, once, so every one of those emitters keeps
+            // reading the list tables it already reads. The alternative is a
+            // set arm in each of `sorted`, `any`, `all`, `sum`, `min`, `max`,
+            // `enumerate`, `zip`, `map`, `list`, `tuple` and `reversed`.
+            let bound = match walks_a_sequence(builtin) {
+                false => bound,
+                true => bound
+                    .into_iter()
+                    .map(|arg| match arg.known_tag == Some(TAG_SET) {
+                        false => Ok(arg),
+                        true => emit_set_to_list(state, arg.runtime).map(|list| StackValueInfo {
+                            runtime: list,
+                            known_tag: Some(TAG_LIST),
+                            ..arg
+                        }),
+                    })
+                    .collect::<Result<Vec<_>, String>>()?,
+            };
             // Each of these reaches the same helper the emitter's `CallTarget`
             // arm does, so the two paths cannot disagree about a corner. Arity
             // was settled by `can_emit`.
@@ -3235,6 +3379,12 @@ fn emit_inst<'ctx>(
                 }
                 // `dict()`: an empty dict, through the same allocator every
                 // dict literal uses.
+                // `set()` and `set(xs)`. The no-argument form is the one way
+                // an empty set appears -- `{}` is a dict, as it is in Python.
+                ir::Builtin::Set => match bound.first() {
+                    None => emit_set_new(state)?,
+                    Some(sequence) => emit_set_from_list(state, sequence.runtime)?,
+                },
                 ir::Builtin::Dict => {
                     let out = state
                         .builder

@@ -168,6 +168,7 @@ static int32_t gc_stress(void) {
 typedef struct {
     uint8_t *lists;
     uint8_t *dicts;
+    uint8_t *sets;
     uint8_t *strings;
     uint8_t *slots;
     uint8_t *objects;
@@ -258,6 +259,27 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         for (int32_t i = 0; i < length; i++) {
             mark_value(marks, pyib_dict_key_values[id][i], pyib_dict_key_tags[id][i]);
             mark_value(marks, pyib_dict_values[id][i], pyib_dict_value_tags[id][i]);
+        }
+        return;
+    }
+    /* Walked by slot, holes included, because that is where a set's members
+     * live -- there is no insertion array beside the table the way a dict has
+     * one. See runtime/sets.c. */
+    case PYIB_TAG_SET: {
+        if (id < 0 || id >= pyib_next_set_id || mark_bit(marks->sets, id)) {
+            return;
+        }
+        if (pyib_set_keys[id] == NULL) {
+            return;
+        }
+        int32_t slots = pyib_set_masks[id] + 1;
+        for (int32_t i = 0; i < slots; i++) {
+            /* The two markers are negative and no real tag is, so this is the
+             * whole liveness test for a slot. */
+            if (pyib_set_tags[id][i] < 0) {
+                continue;
+            }
+            mark_value(marks, pyib_set_keys[id][i], pyib_set_tags[id][i]);
         }
         return;
     }
@@ -356,6 +378,16 @@ static int32_t sweep(PyibMarks *marks) {
         }
         pyib_dict_release(pyib_id_pack(id, pyib_dict_gens[id]));
     }
+    for (int32_t id = 0; id < pyib_next_set_id; id++) {
+        if (pyib_set_keys[id] == NULL) {
+            continue;
+        }
+        if (is_marked(marks->sets, id)) {
+            live++;
+            continue;
+        }
+        pyib_set_release(pyib_id_pack(id, pyib_set_gens[id]));
+    }
     /* Constants are skipped rather than merely refused: their rows are borrowed
      * from the generated module and are live for the whole program. */
     for (int32_t id = pyib_string_constant_count; id < pyib_next_string_id; id++) {
@@ -406,16 +438,19 @@ static void collect(void) {
     PyibMarks marks;
     marks.lists = bitmap(pyib_next_list_id);
     marks.dicts = bitmap(pyib_next_dict_id);
+    marks.sets = bitmap(pyib_next_set_id);
     marks.strings = bitmap(pyib_next_string_id);
     marks.slots = bitmap(pyib_next_slots_id);
     marks.objects = bitmap(pyib_next_object_id);
     marks.exceptions = bitmap(pyib_gc_next_exc_id != NULL ? *pyib_gc_next_exc_id : 0);
-    if (marks.lists == NULL || marks.dicts == NULL || marks.strings == NULL
-        || marks.slots == NULL || marks.objects == NULL || marks.exceptions == NULL) {
+    if (marks.lists == NULL || marks.dicts == NULL || marks.sets == NULL
+        || marks.strings == NULL || marks.slots == NULL || marks.objects == NULL
+        || marks.exceptions == NULL) {
         /* No bitmap, no mark, and sweeping without one would free everything.
          * Skipping the collection leaks; that is the safe direction. */
         free(marks.lists);
         free(marks.dicts);
+        free(marks.sets);
         free(marks.strings);
         free(marks.slots);
         free(marks.objects);
@@ -428,6 +463,7 @@ static void collect(void) {
 
     free(marks.lists);
     free(marks.dicts);
+    free(marks.sets);
     free(marks.strings);
     free(marks.slots);
     free(marks.objects);

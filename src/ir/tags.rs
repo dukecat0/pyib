@@ -71,6 +71,11 @@ pub enum Tag {
     List,
     Tuple,
     Dict,
+    /// A `set`. Its own tag rather than a flavour of `Dict` because everything
+    /// downstream keys on it: membership goes to a hash probe rather than a
+    /// scan, iteration goes through `pyib_set_to_list`, and printing has to
+    /// brace it. See runtime/sets.c for why it is not a dict without values.
+    Set,
     Range,
     None,
     /// An instance of some class. Which class is deliberately not tracked: the
@@ -248,6 +253,7 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         Builtin::Pow => Tag::Number,
         Builtin::DivMod => Tag::Tuple,
         Builtin::Dict => Tag::Dict,
+        Builtin::Set => Tag::Set,
         Builtin::Repr => Tag::Str,
         Builtin::IsInstance => Tag::Bool,
         Builtin::Ord => Tag::Int,
@@ -350,6 +356,15 @@ fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
         // the lattice cannot see -- `Number` is the widest sound claim, the
         // same answer the `pow()` builtin gives below.
         BinOp::Pow if lhs.is_number() && rhs.is_number() => Tag::Number,
+        // Set algebra: `|`, `&`, `-` and `^` between two sets produce a fresh
+        // set. `-` is the one that overlaps with arithmetic, and it is the
+        // operand tags that tell the two apart -- there is no separate
+        // instruction, because there was no separate opcode.
+        BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor | BinOp::Sub
+            if lhs == Tag::Set && rhs == Tag::Set =>
+        {
+            Tag::Set
+        }
         _ if lhs == Tag::Int && rhs == Tag::Int => Tag::Int,
         _ if lhs.is_number() && rhs.is_number() => Tag::Number,
         _ => Tag::Top,
@@ -742,6 +757,10 @@ pub fn infer_tags_full(
                     Inst::BuildMap { dst, .. } | Inst::BuildConstKeyMap { dst, .. } => {
                         changed |= widen(&mut values, *dst, Tag::Dict)
                     }
+                    Inst::BuildSet { dst, .. } => changed |= widen(&mut values, *dst, Tag::Set),
+                    // Neither produces a value: they mutate the set in place,
+                    // exactly as `ListAppend` and `ListExtend` do.
+                    Inst::SetAdd { .. } | Inst::SetUpdate { .. } => {}
                     // A subscript reads an element back out of a sequence whose
                     // elements the `BuildSeq` arm above proved to be one type;
                     // otherwise the element holds whatever was put in it, which

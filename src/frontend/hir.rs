@@ -219,6 +219,12 @@ pub enum Expr {
         step: Box<Expr>,
         span: Span,
     },
+    /// `{a, b}`. Not a `Seq`: duplicates fold and the order is the table's,
+    /// which is why the IR gives it a separate instruction too.
+    Set {
+        items: Vec<Expr>,
+        span: Span,
+    },
     /// `[a, b]` and `(a, b)`: the same allocation, differing in the tag.
     Seq {
         items: Vec<Expr>,
@@ -246,6 +252,7 @@ impl Expr {
             | Expr::CallStatic { span, .. }
             | Expr::CallBuiltin { span, .. }
             | Expr::Range { span, .. }
+            | Expr::Set { span, .. }
             | Expr::Seq { span, .. }
             | Expr::Subscript { span, .. } => *span,
         }

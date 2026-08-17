@@ -83,6 +83,7 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "list assignment index out of range",
         "pop from empty list",
         "list.remove(x): x not in list",
+        "set.remove(x): x not in set",
         "substring not found",
         "string index out of range",
         // `int(s)`/`float(s)` name the offending text, so these are the prefix

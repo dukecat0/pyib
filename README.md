@@ -172,6 +172,16 @@ function may return a different type on each path (`return "yes"` on one branch,
 inference is kept only as a hint: when every return agrees, the call site still
 gets a compile-time tag and the specializer can still unbox the result.
 
+`set` is supported: literals, `set()`/`set(xs)`, set comprehensions, `in`,
+`len`, iteration, `add`/`discard`/`remove`/`clear`/`update`/`copy`, the
+`union`/`intersection`/`difference`/`symmetric_difference` methods and their
+`|`/`&`/`-`/`^` spellings, `issubset`/`issuperset`, and equality. The table in
+`runtime/sets.c` reproduces CPython's, so a set prints in CPython's order rather
+than in insertion order -- exactly, for every set built at runtime. A set
+*literal* whose members collide is the exception: CPython folds one to a
+marshalled frozenset constant and copies its table wholesale, and that layout
+cannot be recovered from the members. See DESIGN.md, *Sets*.
+
 `try`/`except` is lowered from CPython 3.12's exception table. Bare, typed, and
 tuple `except` clauses, `except ... as e`, `else`, `finally`, `raise`, bare
 re-raise, `assert`, and propagation across user-function calls are supported.

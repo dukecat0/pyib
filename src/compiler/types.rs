@@ -98,6 +98,11 @@ pub(crate) const TAG_CSVWRITER: u64 = 20;
 /// same shape `TAG_CLASS` uses for a class held as a value. Not a heap value:
 /// the payload is a number, not a table row, so nothing ever releases it.
 pub(crate) const TAG_FUNCTION: u64 = 21;
+/// A `set`. The payload is an id into runtime/sets.c's slot tables -- laid out
+/// like CPython's rather than like the dict's, because a set's only order is
+/// the one its hashes produce and reproducing that is what makes `print({8, 1})`
+/// agree with CPython.
+pub(crate) const TAG_SET: u64 = 22;
 
 /// The NaN-box layout (DESIGN.md, *Values*).
 ///
@@ -972,6 +977,7 @@ mod tests {
             ("GENERATOR", super::TAG_GENERATOR),
             ("ARGPARSER", super::TAG_ARGPARSER),
             ("UNSET", super::TAG_UNSET),
+            ("SET", super::TAG_SET),
         ];
 
         for (name, value) in expected {

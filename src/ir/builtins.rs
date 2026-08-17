@@ -114,6 +114,28 @@ static DICT: BuiltinType = BuiltinType {
     attributes: &[],
 };
 
+/// `set`. Every mutator answers `Top` because none of them produces anything a
+/// caller uses; the four that build a new set answer `Set`, which is what lets
+/// `a.union(b) | c` stay resolved rather than falling to a runtime dispatch.
+static SET: BuiltinType = BuiltinType {
+    tag: Tag::Set,
+    methods: &[
+        method("add", Tag::None),
+        method("discard", Tag::None),
+        method("remove", Tag::None),
+        method("clear", Tag::None),
+        method("update", Tag::None),
+        method("union", Tag::Set),
+        method("intersection", Tag::Set),
+        method("difference", Tag::Set),
+        method("symmetric_difference", Tag::Set),
+        method("issubset", Tag::Bool),
+        method("issuperset", Tag::Bool),
+        method("copy", Tag::Set),
+    ],
+    attributes: &[],
+};
+
 /// `pathlib.Path`. `open` reads the file in full, so what comes back is a
 /// snapshot rather than a handle -- and it is the only thing `with` accepts.
 static PATH: BuiltinType = BuiltinType {
@@ -240,7 +262,7 @@ static EXCEPTION: BuiltinType = BuiltinType {
 };
 
 static TYPES: &[&BuiltinType] =
-    &[&STR, &LIST, &DICT, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION];
+    &[&STR, &LIST, &DICT, &SET, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION];
 
 /// The table for a settled receiver tag, if it names a builtin type.
 ///

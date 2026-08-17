@@ -64,6 +64,10 @@ pub struct Resolver<'a> {
     /// inside the subset -- a dict literal is refused -- but the flag has to be
     /// right for the one that can.
     pub uses_dict: bool,
+    /// Whether it builds a set. Nothing in the compile gates on this yet -- the
+    /// set tables live in the runtime and cost a program that never touches
+    /// them nothing -- so it is carried for the report rather than for codegen.
+    pub uses_set: bool,
 }
 
 /// Resolve a parsed module into HIR.
@@ -79,6 +83,7 @@ pub fn resolve(source: &Source, module_name: &str, tree: &ast::ModModule) -> Fal
         seen_strings: HashSet::new(),
         uses_list: false,
         uses_dict: false,
+        uses_set: false,
     };
 
     // The module body first, then each `def`, which is the order the bytecode
@@ -107,6 +112,7 @@ pub fn resolve(source: &Source, module_name: &str, tree: &ast::ModModule) -> Fal
         strings: resolver.strings,
         uses_list: resolver.uses_list,
         uses_dict: resolver.uses_dict,
+        uses_set: resolver.uses_set,
     })
 }
 
@@ -117,6 +123,7 @@ pub struct Resolved {
     pub strings: Vec<String>,
     pub uses_list: bool,
     pub uses_dict: bool,
+    pub uses_set: bool,
 }
 
 fn collect_module_scope(source: &Source, body: &[ast::Stmt]) -> Fallible<ModuleScope> {
@@ -583,7 +590,19 @@ impl<'a> Resolver<'a> {
                 self.refuse(span, "a comprehension is not supported yet")
             }
             ast::Expr::Dict(_) => self.refuse(span, "a dict literal is not supported yet"),
-            ast::Expr::Set(_) => self.refuse(span, "a set is not supported"),
+            ast::Expr::Set(set) => {
+                // A set holds its members in the list tables only while they are
+                // on their way in -- `pyib_set_from_list` takes a list -- so the
+                // program needs them either way.
+                self.uses_list = true;
+                self.uses_set = true;
+                let items = set
+                    .elts
+                    .iter()
+                    .map(|item| self.expr(item))
+                    .collect::<Fallible<Vec<_>>>()?;
+                Ok(Expr::Set { items, span })
+            }
             ast::Expr::Lambda(_) => self.refuse(span, "`lambda` is not supported"),
             ast::Expr::Named(_) => self.refuse(span, "`:=` is not supported yet"),
             ast::Expr::Yield(_) | ast::Expr::YieldFrom(_) => {
@@ -713,6 +732,10 @@ impl<'a> Resolver<'a> {
         }
         if builtin == Builtin::Dict {
             self.uses_dict = true;
+        }
+        if builtin == Builtin::Set {
+            self.uses_set = true;
+            self.uses_list = true;
         }
         Ok(Expr::CallBuiltin {
             builtin,

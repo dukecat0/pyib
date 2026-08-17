@@ -80,6 +80,8 @@ pub struct SourceProgram {
     pub uses_list: bool,
     /// Whether it needs the dict tables.
     pub uses_dict: bool,
+    /// Whether it builds a set.
+    pub uses_set: bool,
 }
 
 /// A loaded program: units for the compile, plus the IR when the source
@@ -162,6 +164,7 @@ fn load_source(script_path: &Path) -> Result<Loaded, Diagnostic> {
             strings: resolved.strings,
             uses_list: resolved.uses_list,
             uses_dict: resolved.uses_dict,
+            uses_set: resolved.uses_set,
         }),
     })
 }

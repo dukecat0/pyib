@@ -99,6 +99,9 @@ static void pyib_release(double id, int32_t kind) {
     case PYIB_TAG_DICT:
         pyib_dict_release(id);
         break;
+    case PYIB_TAG_SET:
+        pyib_set_release(id);
+        break;
     case PYIB_TAG_STRING:
         pyib_str_release(id);
         break;

@@ -711,6 +711,68 @@ It is the harness that would have caught this and did not, because it never set
 `PYIB_FRONTEND` -- which is the more general lesson: a harness that exercises
 one path is evidence about one path.
 
+## Sets
+
+Added because `set` is the container a real program reaches for when it wants
+membership, and pyib had none: 65 set literals in yapf alone, all of them
+lookup tables. The interesting part is not the container, it is the order.
+
+**A set has no order to copy.** Every other container here is
+insertion-ordered because CPython's is -- a list keeps what you appended, a dict
+has kept insertion order since 3.7. A set's order is whatever its hash table
+produces, and `print({8, 1})` showing `{8, 1}` while `print({1, 8})` also shows
+`{8, 1}` is something a differential test sees on the first line.
+
+So `runtime/sets.c` is not a dict without values, which the id tables next door
+would have made cheap. It is CPython's `setobject.c` table: entries live *in*
+the slots, sized from `PySet_MINSIZE` up by powers of two, probed with the same
+linear-then-perturbed sequence (`LINEAR_PROBES` 9, `PERTURB_SHIFT` 5), resized
+on the same load factor. Iteration walks slots. `set_hash` transcribes
+`_Py_HashDouble`, which is exact for every pyib `int` and `bool` -- they are
+doubles under 2^53, where CPython's integer hash is the value itself.
+
+**What that buys, measured.** `a_set_iterates_in_cpythons_order` in
+`src/runtime_api.rs` checks ten layouts against expectations produced by running
+CPython, not derived from the algorithm. `{8, 1}`, `{0, 8, 16}`, `{10, 2, 7}`
+and `{7, 15, 23, 31}` are the ones that fail under any insertion-ordered
+implementation. `tests/sets.py` prints six literals unsorted for the same
+reason.
+
+**Where it stops, also measured.** A set *built at runtime* -- `add`, `set(xs)`,
+a comprehension, a union -- matches CPython exactly, in every construction path
+tested. A set *literal* whose members collide modulo the table size can print in
+a different order: over sixty random integer literals of up to eight members,
+**24 differed, and every one of them had a slot collision**. The reason is that
+CPython does not build a literal the way it builds anything else. It folds
+`{7, 15, 23, 31}` to a *frozenset constant* in `co_consts` and emits
+`BUILD_SET 0; LOAD_CONST; SET_UPDATE`, and `set_merge` copies that constant's
+table into the empty set wholesale rather than reinserting its members. So the
+printed order is the layout of a table built at compile time and marshalled,
+and that layout is not recoverable from the members: inserting them in the
+constant's own iteration order does not reproduce it, which is checkable and
+was checked.
+
+The bridge hands the constant over as its elements in this interpreter's
+iteration order, which is the best information available, and
+`pyib_set_update_from_list` inserts them. Closing the gap would mean either
+reproducing CPython's compile-time construction (not derivable from what `dis`
+exposes) or giving a set an explicit order array beside its table -- which would
+match literals at the cost of the runtime-built sets that match today. The
+trade was not obviously worth taking, so it is recorded rather than made.
+
+**The rest of the container.** Membership is a probe rather than a scan, which
+is the reason to reach for a set at all. `len` is a field. Iteration, `list(s)`,
+`sorted(s)` and printing all go through `pyib_set_to_list`, so codegen learns no
+second iterator protocol and the printer cannot disagree with the loop about
+which members a set has. `|`, `&`, `-` and `^` are `BinOp::BitOr`/`BitAnd`/
+`BitXor`/`Sub` routed on the operand tags -- the bitwise three are modelled
+because they are real Python operators, and refused between anything but two
+sets, since an `int` here is a double and has no bits. Equality is membership
+both ways rather than slot by slot, because two equal sets built in different
+orders have different tables. A discarded slot becomes a dummy so probes that
+ran past it still terminate. The collector marks a set's members by walking its
+slots, and a region releases a set the way it releases a dict.
+
 ## Testing
 
 Keep the differential harness — comparing stdout against CPython is the right

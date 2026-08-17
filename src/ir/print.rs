@@ -82,6 +82,16 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::BuildConstKeyMap { dst, keys, values } => {
             format!("{dst} = map {keys} -> ({})", render_args(values))
         }
+        Inst::BuildSet { dst, items } => {
+            let items = items
+                .iter()
+                .map(|item| item.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{dst} = set{{{items}}}")
+        }
+        Inst::SetAdd { set, value } => format!("setadd {set}, {value}"),
+        Inst::SetUpdate { set, source } => format!("setupdate {set}, {source}"),
         Inst::BuildMap { dst, pairs } => {
             let shown = pairs
                 .iter()

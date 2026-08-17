@@ -1,0 +1,582 @@
+/* runtime/sets.c -- Python `set`, laid out the way CPython lays one out.
+ *
+ * Every other container here is insertion-ordered, because CPython's is: a list
+ * keeps what you appended and a dict has kept insertion order since 3.7. A set
+ * has no such order to copy. What it has instead is an order that *falls out*
+ * of an implementation, and `print({8, 1})` showing `{8, 1}` while
+ * `print({1, 8})` also shows `{8, 1}` is something a differential test against
+ * CPython sees immediately.
+ *
+ * So this is not "a dict without values", which is what the id tables next door
+ * would have made cheap. It is CPython's `setobject.c` table: entries live *in*
+ * the slots rather than in an insertion array beside them, sized from
+ * PySet_MINSIZE up by powers of two, probed with the same linear-then-perturbed
+ * sequence, resized on the same load factor. Iteration walks slots, so the
+ * order is whatever the hashes make it -- and for the values pyib can hash
+ * exactly like CPython, that is byte-for-byte the order CPython prints.
+ *
+ * **Which values those are is the honest limit.** `set_hash` reproduces
+ * `_Py_HashDouble` for every numeric, which covers every pyib `int` and `bool`
+ * (they are doubles under 2^53, where CPython's int hash is the value itself)
+ * and every float besides. Anything else -- a string, a tuple, a Path -- is
+ * hashed with `pyib_hash_value`, and its slot order is pyib's rather than
+ * CPython's. That is not a gap that can be closed: CPython randomises string
+ * hashes per process, so a string set has no stable order to match, in CPython
+ * or anywhere else.
+ */
+
+#include "pyib_rt.h"
+
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+#include "pool.h"
+#include "pyib_id.h"
+
+/* CPython's constants, named as CPython names them so the algorithm below can
+ * be read against `Objects/setobject.c` line by line. */
+#define PYIB_SET_MINSIZE 8
+#define PYIB_SET_LINEAR_PROBES 9
+#define PYIB_SET_PERTURB_SHIFT 5
+
+/* A slot's tag column doubles as its state. A live slot holds the value's real
+ * tag, which is never negative, so the two markers cannot collide with one.
+ *
+ * The dummy is what makes deletion possible without rehashing: a probe that
+ * stopped at a hole would miss every entry inserted past it. */
+#define PYIB_SET_EMPTY (-1)
+#define PYIB_SET_DUMMY (-2)
+
+/* Columns, one row per set id. `keys`, `tags` and `hashes` are each `mask + 1`
+ * long -- the whole table, holes included -- which is what makes slot order
+ * readable by walking them.
+ *
+ * `used` is the number of live entries and is what `len()` reports; `fill` adds
+ * the dummies and is what the resize policy watches, exactly as in CPython. */
+double **pyib_set_keys = NULL;
+int32_t **pyib_set_tags = NULL;
+static int64_t **pyib_set_hashes = NULL;
+int32_t *pyib_set_masks = NULL;
+int32_t *pyib_set_used = NULL;
+static int32_t *pyib_set_fill = NULL;
+uint32_t *pyib_set_gens = NULL;
+
+int32_t pyib_next_set_id = 0;
+int32_t pyib_set_table_capacity = 0;
+static int32_t pyib_set_free_head = -1;
+
+/* ----------------------------------------------------------------- hashing */
+
+#define PYIB_HASH_BITS 61
+#define PYIB_HASH_MODULUS (((uint64_t)1 << PYIB_HASH_BITS) - 1)
+#define PYIB_HASH_INF 314159
+
+/* `_Py_HashDouble`, transcribed.
+ *
+ * Reproduced rather than approximated because the slot a number lands in *is*
+ * its hash modulo the table size, so anything but the same function gives a
+ * different print order. It is exact for integral values -- CPython's `int`
+ * hash is `n mod (2^61 - 1)`, which for anything under 2^53 is `n` -- so pyib's
+ * ints and bools land where CPython's do without a separate integer path. */
+static int64_t hash_double_cpython(double v) {
+    if (!isfinite(v)) {
+        if (isinf(v)) {
+            return v > 0 ? PYIB_HASH_INF : -PYIB_HASH_INF;
+        }
+        /* NaN hashes by object identity in CPython, which pyib has no equivalent
+         * of. Zero is a legal hash for anything; a NaN is never equal to itself
+         * so it can only ever occupy a slot, never be found in one. */
+        return 0;
+    }
+
+    int exponent = 0;
+    double m = frexp(v, &exponent);
+    int sign = 1;
+    if (m < 0) {
+        sign = -1;
+        m = -m;
+    }
+
+    uint64_t x = 0;
+    while (m != 0.0) {
+        x = ((x << 28) & PYIB_HASH_MODULUS) | (x >> (PYIB_HASH_BITS - 28));
+        m *= 268435456.0; /* 2**28 */
+        exponent -= 28;
+        uint64_t y = (uint64_t)m;
+        m -= (double)y;
+        x += y;
+        if (x >= PYIB_HASH_MODULUS) {
+            x -= PYIB_HASH_MODULUS;
+        }
+    }
+
+    int e = exponent >= 0 ? exponent % PYIB_HASH_BITS
+                          : PYIB_HASH_BITS - 1 - ((-1 - exponent) % PYIB_HASH_BITS);
+    x = ((x << e) & PYIB_HASH_MODULUS) | (x >> (PYIB_HASH_BITS - e));
+
+    int64_t hash = (int64_t)x * sign;
+    /* -1 is CPython's error sentinel, so no value is allowed to hash to it. */
+    return hash == -1 ? -2 : hash;
+}
+
+/* A member's hash: CPython's for anything numeric, pyib's for everything else.
+ *
+ * The split is the whole story of this file's fidelity. Numbers are where the
+ * order is reproducible and where programs that print a set literal live;
+ * everything else is hashed consistently but not identically, which is enough
+ * for membership and wrong only for the order it is printed in. */
+static int64_t set_hash(double value, int32_t tag) {
+    if (tag == PYIB_TAG_INT || tag == PYIB_TAG_FLOAT || tag == PYIB_TAG_BOOL) {
+        return hash_double_cpython(value);
+    }
+    return (int64_t)(uint32_t)pyib_hash_value(value, tag);
+}
+
+/* ---------------------------------------------------------------- id table */
+
+__attribute__((noinline)) static int32_t set_fresh_row(void) {
+    int32_t id = pyib_next_set_id;
+    if (id >= pyib_set_table_capacity) {
+        int32_t capacity = pyib_set_table_capacity == 0 ? 8 : pyib_set_table_capacity * 2;
+        pyib_set_keys = realloc(pyib_set_keys, (size_t)capacity * sizeof(double *));
+        pyib_set_tags = realloc(pyib_set_tags, (size_t)capacity * sizeof(int32_t *));
+        pyib_set_hashes = realloc(pyib_set_hashes, (size_t)capacity * sizeof(int64_t *));
+        pyib_set_masks = realloc(pyib_set_masks, (size_t)capacity * sizeof(int32_t));
+        pyib_set_used = realloc(pyib_set_used, (size_t)capacity * sizeof(int32_t));
+        pyib_set_fill = realloc(pyib_set_fill, (size_t)capacity * sizeof(int32_t));
+        pyib_set_gens = realloc(pyib_set_gens, (size_t)capacity * sizeof(uint32_t));
+        pyib_set_table_capacity = capacity;
+    }
+    pyib_set_gens[id] = 0;
+    pyib_next_set_id = id + 1;
+    pyib_gc_allocated++;
+    return id;
+}
+
+/* A recycled row when one is free, a fresh one otherwise -- the arrangement the
+ * list and dict tables already use, with `used` as the free-list link because it
+ * is the field nothing may read while the row is dead. */
+static int32_t set_take_row(void) {
+    int32_t id = pyib_set_free_head;
+    if (id >= 0) {
+        pyib_set_free_head = pyib_set_used[id];
+        return id;
+    }
+    return set_fresh_row();
+}
+
+/* Allocate a slot table of `slots` entries, every one empty. */
+static void set_alloc_table(int32_t id, int32_t slots) {
+    pyib_set_keys[id] = pyib_pool_alloc((size_t)slots * sizeof(double));
+    pyib_set_tags[id] = pyib_pool_alloc((size_t)slots * sizeof(int32_t));
+    pyib_set_hashes[id] = pyib_pool_alloc((size_t)slots * sizeof(int64_t));
+    for (int32_t i = 0; i < slots; i++) {
+        pyib_set_tags[id][i] = PYIB_SET_EMPTY;
+    }
+    pyib_set_masks[id] = slots - 1;
+}
+
+double pyib_set_new(void) {
+    int32_t id = set_take_row();
+    pyib_set_used[id] = 0;
+    pyib_set_fill[id] = 0;
+    set_alloc_table(id, PYIB_SET_MINSIZE);
+    return pyib_id_pack((uint32_t)id, pyib_set_gens[id]);
+}
+
+/* --------------------------------------------------------------- the table */
+
+/* `set_insert_clean`: place an entry in a table known to contain neither a
+ * match nor a dummy, which is what a resize rebuilds into. No comparisons, so
+ * no `pyib_deep_equal` calls while rehashing. */
+static void set_insert_clean(double *keys, int32_t *tags, int64_t *hashes, uint64_t mask,
+                            double key, int32_t tag, int64_t hash) {
+    uint64_t perturb = (uint64_t)hash;
+    uint64_t i = (uint64_t)hash & mask;
+    for (;;) {
+        if (tags[i] == PYIB_SET_EMPTY) {
+            keys[i] = key;
+            tags[i] = tag;
+            hashes[i] = hash;
+            return;
+        }
+        if (i + PYIB_SET_LINEAR_PROBES <= mask) {
+            for (uint64_t j = 1; j <= PYIB_SET_LINEAR_PROBES; j++) {
+                if (tags[i + j] == PYIB_SET_EMPTY) {
+                    keys[i + j] = key;
+                    tags[i + j] = tag;
+                    hashes[i + j] = hash;
+                    return;
+                }
+            }
+        }
+        perturb >>= PYIB_SET_PERTURB_SHIFT;
+        i = (i * 5 + 1 + perturb) & mask;
+    }
+}
+
+/* `set_table_resize`: the smallest power of two strictly greater than `minused`,
+ * never below PySet_MINSIZE, refilled by walking the old slots in order.
+ *
+ * Walking the old table in *slot* order rather than insertion order is not a
+ * detail: it is what makes the resulting order a function of the values alone,
+ * so two programs that build the same set by different routes print it the
+ * same way -- as CPython does. */
+static void set_resize(int32_t id, int32_t minused) {
+    int32_t old_slots = pyib_set_masks[id] + 1;
+    double *old_keys = pyib_set_keys[id];
+    int32_t *old_tags = pyib_set_tags[id];
+    int64_t *old_hashes = pyib_set_hashes[id];
+
+    int32_t slots = PYIB_SET_MINSIZE;
+    while (slots <= minused) {
+        slots <<= 1;
+    }
+
+    set_alloc_table(id, slots);
+    double *keys = pyib_set_keys[id];
+    int32_t *tags = pyib_set_tags[id];
+    int64_t *hashes = pyib_set_hashes[id];
+    uint64_t mask = (uint64_t)slots - 1;
+
+    for (int32_t i = 0; i < old_slots; i++) {
+        if (old_tags[i] == PYIB_SET_EMPTY || old_tags[i] == PYIB_SET_DUMMY) {
+            continue;
+        }
+        set_insert_clean(keys, tags, hashes, mask, old_keys[i], old_tags[i], old_hashes[i]);
+    }
+    /* Dummies do not survive a rebuild, so the fill comes back down to the live
+     * count -- the one place `fill` and `used` are reconciled. */
+    pyib_set_fill[id] = pyib_set_used[id];
+
+    pyib_pool_free(old_keys, (size_t)old_slots * sizeof(double));
+    pyib_pool_free(old_tags, (size_t)old_slots * sizeof(int32_t));
+    pyib_pool_free(old_hashes, (size_t)old_slots * sizeof(int64_t));
+}
+
+/* The slot `key` occupies, or -1. `*out_free` is left at the first dummy seen,
+ * which is where an insertion should go if the search comes up empty. */
+static int64_t set_lookup(int32_t id, double key, int32_t tag, int64_t hash, int64_t *out_free) {
+    const double *keys = pyib_set_keys[id];
+    const int32_t *tags = pyib_set_tags[id];
+    const int64_t *hashes = pyib_set_hashes[id];
+    uint64_t mask = (uint64_t)pyib_set_masks[id];
+    uint64_t perturb = (uint64_t)hash;
+    uint64_t i = (uint64_t)hash & mask;
+    int64_t freeslot = -1;
+
+    for (;;) {
+        uint64_t probes = (i + PYIB_SET_LINEAR_PROBES <= mask) ? PYIB_SET_LINEAR_PROBES : 0;
+        for (uint64_t j = 0; j <= probes; j++) {
+            uint64_t slot = i + j;
+            int32_t slot_tag = tags[slot];
+            if (slot_tag == PYIB_SET_EMPTY) {
+                if (out_free != NULL) {
+                    *out_free = freeslot;
+                }
+                return -(int64_t)slot - 2; /* the empty slot, encoded */
+            }
+            if (slot_tag == PYIB_SET_DUMMY) {
+                if (freeslot < 0) {
+                    freeslot = (int64_t)slot;
+                }
+                continue;
+            }
+            /* The stored hash settles almost every mismatch without touching the
+             * value, the same trade `dict_find_hashed` makes. */
+            if (hashes[slot] == hash && pyib_deep_equal(keys[slot], slot_tag, key, tag)) {
+                if (out_free != NULL) {
+                    *out_free = freeslot;
+                }
+                return (int64_t)slot;
+            }
+        }
+        perturb >>= PYIB_SET_PERTURB_SHIFT;
+        i = (i * 5 + 1 + perturb) & mask;
+    }
+}
+
+/* Whether the lookup landed on an empty slot rather than a match, and which
+ * slot that was. The encoding keeps `set_lookup` to one return value: a match is
+ * its slot, a miss is `-slot - 2`, and -1 is left free to mean "no dummy". */
+static bool set_missed(int64_t result) { return result < -1; }
+static uint64_t set_missed_slot(int64_t result) { return (uint64_t)(-result - 2); }
+
+bool pyib_set_contains(double id_value, double key, int32_t tag) {
+    int32_t id = pyib_set_index(id_value);
+    int64_t hash = set_hash(key, tag);
+    return !set_missed(set_lookup(id, key, tag, hash, NULL));
+}
+
+/* `set_add_entry`. Returns whether the value was new, which is what `.add()`
+ * ignores and the set operators below use to count. */
+bool pyib_set_add(double id_value, double key, int32_t tag) {
+    int32_t id = pyib_set_index(id_value);
+    int64_t hash = set_hash(key, tag);
+    int64_t freeslot = -1;
+    int64_t found = set_lookup(id, key, tag, hash, &freeslot);
+    if (!set_missed(found)) {
+        return false;
+    }
+
+    /* A dummy is reused in place: it is already counted in `fill`, so only the
+     * live count moves and no resize can be due. */
+    if (freeslot >= 0) {
+        pyib_set_keys[id][freeslot] = key;
+        pyib_set_tags[id][freeslot] = tag;
+        pyib_set_hashes[id][freeslot] = hash;
+        pyib_set_used[id]++;
+        return true;
+    }
+
+    uint64_t slot = set_missed_slot(found);
+    pyib_set_keys[id][slot] = key;
+    pyib_set_tags[id][slot] = tag;
+    pyib_set_hashes[id][slot] = hash;
+    pyib_set_used[id]++;
+    pyib_set_fill[id]++;
+
+    /* CPython's load factor exactly: grow once the table is three-fifths full,
+     * to four times the live count (twice, past fifty thousand entries). The
+     * numbers matter because they decide the table size, and the table size
+     * decides the order. */
+    if ((int64_t)pyib_set_fill[id] * 5 >= (int64_t)pyib_set_masks[id] * 3) {
+        int32_t used = pyib_set_used[id];
+        set_resize(id, used > 50000 ? used * 2 : used * 4);
+    }
+    return true;
+}
+
+/* `set_discard_entry`: the slot becomes a dummy so probes that ran past it
+ * still terminate where they should. Returns whether anything was removed. */
+bool pyib_set_discard(double id_value, double key, int32_t tag) {
+    int32_t id = pyib_set_index(id_value);
+    int64_t hash = set_hash(key, tag);
+    int64_t found = set_lookup(id, key, tag, hash, NULL);
+    if (set_missed(found)) {
+        return false;
+    }
+    pyib_set_tags[id][found] = PYIB_SET_DUMMY;
+    pyib_set_used[id]--;
+    return true;
+}
+
+int32_t pyib_set_length(double id_value) { return pyib_set_used[pyib_set_index(id_value)]; }
+
+void pyib_set_clear(double id_value) {
+    int32_t id = pyib_set_index(id_value);
+    int32_t slots = pyib_set_masks[id] + 1;
+    for (int32_t i = 0; i < slots; i++) {
+        pyib_set_tags[id][i] = PYIB_SET_EMPTY;
+    }
+    pyib_set_used[id] = 0;
+    pyib_set_fill[id] = 0;
+}
+
+/* ------------------------------------------------------------- as a sequence */
+
+/* The members in slot order, as a list.
+ *
+ * Iteration, `list(s)`, `sorted(s)` and printing all go through this rather than
+ * through a slot cursor in generated code. One allocation per walk buys a set
+ * that reuses every loop shape the list already has, and the alternative --
+ * teaching codegen a second iterator protocol -- is a great deal of machinery
+ * for a container whose common use is `x in s`. */
+double pyib_set_to_list(double id_value) {
+    int32_t id = pyib_set_index(id_value);
+    int32_t slots = pyib_set_masks[id] + 1;
+    double list = pyib_list_new();
+    const double *keys = pyib_set_keys[id];
+    const int32_t *tags = pyib_set_tags[id];
+    for (int32_t i = 0; i < slots; i++) {
+        if (tags[i] == PYIB_SET_EMPTY || tags[i] == PYIB_SET_DUMMY) {
+            continue;
+        }
+        pyib_list_append(list, keys[i], tags[i]);
+    }
+    return list;
+}
+
+/* ------------------------------------------------------------------ operators */
+
+/* Every value of `other`, added to `dst`. The engine behind `|`, `.update()`
+ * and `set(xs)`. */
+static void set_add_all_from_set(double dst, double src_value) {
+    int32_t src = pyib_set_index(src_value);
+    int32_t slots = pyib_set_masks[src] + 1;
+    for (int32_t i = 0; i < slots; i++) {
+        int32_t tag = pyib_set_tags[src][i];
+        if (tag == PYIB_SET_EMPTY || tag == PYIB_SET_DUMMY) {
+            continue;
+        }
+        pyib_set_add(dst, pyib_set_keys[src][i], tag);
+    }
+}
+
+void pyib_set_update(double dst, double src) { set_add_all_from_set(dst, src); }
+
+/* The same, from a list or tuple.
+ *
+ * This is what a set *literal* reaches: CPython constant-folds `{1, 2, 3}` to a
+ * frozenset it loads and a `SET_UPDATE`, and the bridge hands that constant over
+ * as its elements in CPython's own iteration order -- which is the order they
+ * have to be inserted in for the resulting table to come out the same. */
+void pyib_set_update_from_list(double dst, double list_value) {
+    int32_t list = pyib_list_index(list_value);
+    int32_t length = pyib_list_lengths[list];
+    const double *values = pyib_list_value_ptrs[list];
+    const int32_t *tags = pyib_list_tag_ptrs[list];
+    for (int32_t i = 0; i < length; i++) {
+        pyib_set_add(dst, values[i], tags[i]);
+    }
+}
+
+/* `set(xs)` over a list or tuple: the one conversion, and the reason a set
+ * literal does not need its own builder -- the emitter builds the sequence it
+ * already knows how to build and hands it here. */
+double pyib_set_from_list(double list_value) {
+    int32_t list = pyib_list_index(list_value);
+    int32_t length = pyib_list_lengths[list];
+    double result = pyib_set_new();
+    const double *values = pyib_list_value_ptrs[list];
+    const int32_t *tags = pyib_list_tag_ptrs[list];
+    for (int32_t i = 0; i < length; i++) {
+        pyib_set_add(result, values[i], tags[i]);
+    }
+    return result;
+}
+
+double pyib_set_union(double a, double b) {
+    double result = pyib_set_new();
+    set_add_all_from_set(result, a);
+    set_add_all_from_set(result, b);
+    return result;
+}
+
+/* `&`, `-` and `^` in one walk each, since all three are "the members of one
+ * side that are (or are not) in the other". */
+double pyib_set_intersection(double a_value, double b_value) {
+    int32_t a = pyib_set_index(a_value);
+    int32_t slots = pyib_set_masks[a] + 1;
+    double result = pyib_set_new();
+    for (int32_t i = 0; i < slots; i++) {
+        int32_t tag = pyib_set_tags[a][i];
+        if (tag == PYIB_SET_EMPTY || tag == PYIB_SET_DUMMY) {
+            continue;
+        }
+        if (pyib_set_contains(b_value, pyib_set_keys[a][i], tag)) {
+            pyib_set_add(result, pyib_set_keys[a][i], tag);
+        }
+    }
+    return result;
+}
+
+double pyib_set_difference(double a_value, double b_value) {
+    int32_t a = pyib_set_index(a_value);
+    int32_t slots = pyib_set_masks[a] + 1;
+    double result = pyib_set_new();
+    for (int32_t i = 0; i < slots; i++) {
+        int32_t tag = pyib_set_tags[a][i];
+        if (tag == PYIB_SET_EMPTY || tag == PYIB_SET_DUMMY) {
+            continue;
+        }
+        if (!pyib_set_contains(b_value, pyib_set_keys[a][i], tag)) {
+            pyib_set_add(result, pyib_set_keys[a][i], tag);
+        }
+    }
+    return result;
+}
+
+double pyib_set_symmetric_difference(double a, double b) {
+    double result = pyib_set_difference(a, b);
+    double other = pyib_set_difference(b, a);
+    set_add_all_from_set(result, other);
+    pyib_set_release(other);
+    return result;
+}
+
+/* Whether every member of `a` is in `b`. `<=`, and half of `==`. */
+bool pyib_set_issubset(double a_value, double b_value) {
+    int32_t a = pyib_set_index(a_value);
+    if (pyib_set_used[a] > pyib_set_length(b_value)) {
+        return false;
+    }
+    int32_t slots = pyib_set_masks[a] + 1;
+    for (int32_t i = 0; i < slots; i++) {
+        int32_t tag = pyib_set_tags[a][i];
+        if (tag == PYIB_SET_EMPTY || tag == PYIB_SET_DUMMY) {
+            continue;
+        }
+        if (!pyib_set_contains(b_value, pyib_set_keys[a][i], tag)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Set equality is membership both ways, never slot-by-slot: two equal sets
+ * built in different orders can have different tables, which is exactly the
+ * case a positional comparison would get wrong. */
+bool pyib_set_equal(double a, double b) {
+    if (pyib_set_length(a) != pyib_set_length(b)) {
+        return false;
+    }
+    return pyib_set_issubset(a, b);
+}
+
+/* --------------------------------------------------------------- reclamation */
+
+void pyib_set_release(double packed) {
+    int32_t id = pyib_set_index(packed);
+    if (pyib_set_keys[id] == NULL) {
+        return;
+    }
+    int32_t slots = pyib_set_masks[id] + 1;
+    pyib_pool_free(pyib_set_keys[id], (size_t)slots * sizeof(double));
+    pyib_pool_free(pyib_set_tags[id], (size_t)slots * sizeof(int32_t));
+    pyib_pool_free(pyib_set_hashes[id], (size_t)slots * sizeof(int64_t));
+    pyib_set_keys[id] = NULL;
+    pyib_set_tags[id] = NULL;
+    pyib_set_hashes[id] = NULL;
+    pyib_set_masks[id] = -1;
+    pyib_set_fill[id] = 0;
+    /* Bumped before the index becomes reusable, so an id still holding the old
+     * generation fails its check rather than reading the next occupant. */
+    pyib_set_gens[id] = (pyib_set_gens[id] + 1) & (uint32_t)PYIB_ID_GEN_MASK;
+    pyib_set_used[id] = pyib_set_free_head;
+    pyib_set_free_head = id;
+}
+
+void pyib_set_free_all(void) {
+    for (int32_t id = 0; id < pyib_next_set_id; id++) {
+        if (pyib_set_keys[id] == NULL) {
+            continue;
+        }
+        int32_t slots = pyib_set_masks[id] + 1;
+        pyib_pool_free(pyib_set_keys[id], (size_t)slots * sizeof(double));
+        pyib_pool_free(pyib_set_tags[id], (size_t)slots * sizeof(int32_t));
+        pyib_pool_free(pyib_set_hashes[id], (size_t)slots * sizeof(int64_t));
+        pyib_set_keys[id] = NULL;
+        pyib_set_tags[id] = NULL;
+        pyib_set_hashes[id] = NULL;
+    }
+    free(pyib_set_keys);
+    free(pyib_set_tags);
+    free(pyib_set_hashes);
+    free(pyib_set_masks);
+    free(pyib_set_used);
+    free(pyib_set_fill);
+    free(pyib_set_gens);
+    pyib_set_keys = NULL;
+    pyib_set_tags = NULL;
+    pyib_set_hashes = NULL;
+    pyib_set_masks = NULL;
+    pyib_set_used = NULL;
+    pyib_set_fill = NULL;
+    pyib_set_gens = NULL;
+    pyib_next_set_id = 0;
+    pyib_set_table_capacity = 0;
+    pyib_set_free_head = -1;
+}
