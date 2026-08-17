@@ -672,40 +672,44 @@ answers for those three, and the subset is drawn to stop short of the rest --
 `collect_classes`, the import machinery, `collect_generators`, `analyze_units`.
 Retiring those scans is what the rest of stage 6 is.
 
-One consequence is a correctness gap, and it is worth stating plainly because
-the measurement contradicted the guess that preceded it. The guess was that a
-source unit would be *slower*, since `analyze_units` reads opcodes and hands
-codegen an empty `SpecializationInfo`. It is not slower: `int_specialize` plans
-off the `ir::Program`, so a source-compiled `fib` gets the same
+One consequence was a correctness gap, and it is worth the space because the
+measurement contradicted the guess that preceded it. The guess was that a source
+unit would be *slower*, since `analyze_units` reads opcodes and hands codegen an
+empty `SpecializationInfo`. It is not slower: `int_specialize` plans off the
+`ir::Program`, so a source-compiled `fib` gets the same
 `py_fn___main___fib_recursive_i64` variant and the same time to the millisecond
 on `fib`, `benchmark_float` and `benchmark_knapsack`.
 
-What the empty `SpecializationInfo` actually costs is `integer_ops`, and that
+What the empty `SpecializationInfo` actually cost was `integer_ops`, and that
 gates the **2^53 check** -- the one thing standing between a `double` and a
-quietly wrong integer:
+quietly wrong integer. `v = v * 3` forty times trapped on the bytecode path and
+printed `-6289078614652622848` with exit 0 on the source path, where CPython
+prints `12157665459056928801`. Precisely the failure this project's second
+stated property forbids.
 
-```
-def grow(n):
-    v = 1
-    for _ in range(n):
-        v = v * 3
-    return v
+`Program::integer_ops` is the fix: the same rule -- both operands provably
+`Int`, an operator that can carry two in-range integers out of range -- applied
+to the tag lattice instead of to an abstract interpretation over opcodes. A
+source unit takes its answer from there and traps where the bytecode path traps.
 
-print(grow(40))
-```
+**The bytecode path deliberately keeps its own answer**, and the reason is a
+measurement. Running both paths off the lattice was tried first, and it is not
+a no-op: the lattice is the more precise of the two about *types*, which makes
+it the more conservative about *checks*. It proves `n` is an `Int` in
+`fib_recursive(n-1)` where the bytecode analysis leaves the parameter unknown,
+so it marks the subtraction as well as the addition -- one extra check in the
+hot recursive path, `.text` 5,052 -> 5,108, and **326ms -> 425ms on
+`tests/fib.py`** over 30 runs. A 30% regression on the flagship benchmark buys
+a check that is sound but theoretical: `n - 1` leaves the exact range only with
+`n` near -2^53. This project reverted a NaN box on that kind of evidence, so
+the lattice's answer is scoped to the units that had no answer at all. Whether
+the bytecode path should take it anyway is a separate question, and it now has
+a number attached.
 
-The bytecode path traps: `integer arithmetic exceeded 2**53`. The source path
-prints `-6289078614652622848`, an i64 wraparound, and exits 0. CPython prints
-`12157665459056928801`. That is precisely the failure this project's second
-stated property forbids, so it is the next thing to fix, and the fix belongs on
-the IR: `integer_ops` is a set of offsets recovered by an abstract
-interpretation over bytecode, and the same fact -- both operands provably ints,
-result able to leave the exact range -- is available from the tag lattice. That
-retires a piece of `analysis.rs` on the way, which is stage 2's job anyway.
-
-`tests/fuzz_int_overflow.py` is the harness that would have caught it and did
-not, because it runs pyib without `PYIB_FRONTEND`. Running it under both
-frontends is part of the fix.
+`tests/fuzz_int_overflow.py` runs its sixteen cases through both frontends now.
+It is the harness that would have caught this and did not, because it never set
+`PYIB_FRONTEND` -- which is the more general lesson: a harness that exercises
+one path is evidence about one path.
 
 ## Testing
 

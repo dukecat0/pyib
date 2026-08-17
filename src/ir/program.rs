@@ -37,7 +37,7 @@ use super::names::extract_name;
 use super::origin::{self, Origins};
 use super::symbols::Symbols;
 use super::tags::{self, GlobalElems, GlobalTags, ParamTags, Tag, TagInfo, ReturnTags};
-use super::types::{Func, Inst, Terminator};
+use super::types::{BinOp, Func, Inst, Terminator};
 use super::verify::{verify_func, VerifyError};
 use crate::compiler::CodeUnit;
 
@@ -507,6 +507,45 @@ impl Program {
             Lowered::Ok { func, .. } => Some(func),
             Lowered::Refused { .. } | Lowered::Skipped { .. } => None,
         }
+    }
+
+    /// Where `unit` does integer arithmetic that can leave the exactly
+    /// representable range, by source-or-bytecode offset.
+    ///
+    /// This is the 2^53 check's input, and it lives here because the check has
+    /// to be the same on both frontends. It used to come from
+    /// `specialize::analyze`, an abstract interpretation over opcodes -- so a
+    /// unit lowered from source, which has no opcodes, got an empty set and its
+    /// arithmetic silently wrapped instead of trapping. The same fact is
+    /// already in the tag lattice, which is the whole reason the lattice
+    /// exists.
+    ///
+    /// Deliberately the same rule the bytecode analysis applied, not a better
+    /// one: both operands provably `Int`, and an operator that can carry two
+    /// in-range integers out of range. `//`, `%` and `/` cannot -- the first two
+    /// shrink a magnitude and the third is true division, whose result is a
+    /// float in Python and so exactly what the double already holds. `**` is
+    /// left out because the old rule left it out; adding it would be a new trap
+    /// on the bytecode path and belongs in its own change with its own
+    /// measurement.
+    pub fn integer_ops(&self, unit: &str) -> HashSet<usize> {
+        let (Some(func), Some(tags)) = (self.func(unit), self.tags(unit)) else {
+            return HashSet::new();
+        };
+        func.blocks
+            .iter()
+            .flat_map(|block| block.insts.iter())
+            .filter_map(|inst| match inst {
+                Inst::Bin {
+                    op: BinOp::Add | BinOp::Sub | BinOp::Mul,
+                    lhs,
+                    rhs,
+                    offset,
+                    ..
+                } if tags.tag(*lhs) == Tag::Int && tags.tag(*rhs) == Tag::Int => Some(*offset),
+                _ => None,
+            })
+            .collect()
     }
 
     /// `unit`'s tags, seeded with the whole-program view of its module's globals

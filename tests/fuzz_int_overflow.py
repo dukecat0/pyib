@@ -18,9 +18,27 @@ exit status and stderr against CPython. Run directly.
 from __future__ import annotations
 
 import itertools
+import os
+import re
 import subprocess
 import sys
 from pathlib import Path
+
+# Both frontends, because the check is a property of the compiler and not of
+# one path through it. It was a property of one path: `integer_ops` came from
+# an abstract interpretation over bytecode, so a unit lowered from source got
+# an empty set and its arithmetic wrapped silently instead of trapping. This
+# harness existed and did not catch it, because it never set `PYIB_FRONTEND`.
+FRONTENDS = (
+    ("bytecode", {}),
+    ("source", {"PYIB_FRONTEND": "source-only"}),
+)
+
+# A source-frontend refusal, which is a skip rather than a failure: the subset
+# is small on purpose and a program outside it falls back to bytecode in
+# ordinary use. Asserted to be a *placed* diagnostic so a crash cannot pass as
+# a refusal.
+REFUSAL = re.compile(r"^error: [^\n]+:\d+:\d+: ")
 
 # Programs whose integer arithmetic leaves the exact range. CPython prints an
 # exact answer for each; pyib must refuse rather than print a different one.
@@ -136,66 +154,78 @@ print(a * 2 == 200)
 }
 
 
-def build(pyib: Path, work: Path, name: str, source: str) -> tuple[Path, str]:
+# What `build` returns instead of an error when the source frontend refuses a
+# program: not a failure, and not a case that ran either.
+SKIPPED = "skipped"
+
+
+def build(
+    pyib: Path, work: Path, name: str, source: str, frontend: str, env: dict[str, str]
+) -> tuple[Path, Path, str]:
     slug = "".join(ch if ch.isalnum() else "_" for ch in name)
     script = work / f"int_overflow_{slug}.py"
-    binary = work / f"int_overflow_{slug}"
+    binary = work / f"int_overflow_{slug}_{frontend}"
     script.write_text(source)
     compiled = subprocess.run(
-        [str(pyib), str(script), str(binary)], capture_output=True, text=True
+        [str(pyib), str(script), str(binary)],
+        capture_output=True,
+        text=True,
+        env={**os.environ, **env},
     )
     if compiled.returncode != 0:
-        return script, f"pyib failed to compile it: {compiled.stderr.strip()}"
-    return script, ""
+        stderr = compiled.stderr.strip()
+        if frontend == "source" and REFUSAL.search(stderr):
+            return script, binary, SKIPPED
+        return script, binary, f"pyib failed to compile it: {stderr}"
+    return script, binary, ""
 
 
-def main() -> int:
-    root = Path(__file__).resolve().parent.parent
-    pyib = root / "target" / "release" / "pyib"
-    if not pyib.exists():
-        print(f"compiler not built: {pyib}", file=sys.stderr)
-        return 2
-
-    work = root / "tests" / ".pyib_artifacts"
-    work.mkdir(exist_ok=True)
-
-    failures = []
+def check(pyib: Path, work: Path, frontend: str, env: dict[str, str]) -> tuple[list[str], int]:
+    """Every case through one frontend: the failures, and how many it reached."""
+    failures: list[str] = []
+    reached = 0
 
     for name, source in MUST_TRAP.items():
-        script, error = build(pyib, work, name, source)
-        if error:
-            failures.append(f"  {name}: {error}")
+        label = f"{name} [{frontend}]"
+        script, binary, error = build(pyib, work, name, source, frontend, env)
+        if error == SKIPPED:
             continue
-        binary = script.with_suffix("")
+        if error:
+            failures.append(f"  {label}: {error}")
+            continue
+        reached += 1
         result = subprocess.run([str(binary)], capture_output=True, text=True)
         if result.returncode == 0:
             cpython = subprocess.run(
                 [sys.executable, str(script)], capture_output=True, text=True
             ).stdout.strip()
             failures.append(
-                f"  {name}: ran to completion instead of trapping\n"
+                f"  {label}: ran to completion instead of trapping\n"
                 f"    pyib printed:    {result.stdout.strip()!r}\n"
                 f"    cpython printed: {cpython!r}"
             )
         elif "2**53" not in result.stderr:
             failures.append(
-                f"  {name}: trapped, but not with the range message\n"
+                f"  {label}: trapped, but not with the range message\n"
                 f"    stderr: {result.stderr.strip()!r}"
             )
 
     for name, source in MUST_RUN.items():
-        script, error = build(pyib, work, name, source)
-        if error:
-            failures.append(f"  {name}: {error}")
+        label = f"{name} [{frontend}]"
+        script, binary, error = build(pyib, work, name, source, frontend, env)
+        if error == SKIPPED:
             continue
-        binary = script.with_suffix("")
+        if error:
+            failures.append(f"  {label}: {error}")
+            continue
+        reached += 1
         actual = subprocess.run([str(binary)], capture_output=True, text=True)
         expected = subprocess.run(
             [sys.executable, str(script)], capture_output=True, text=True
         )
         if actual.returncode != 0:
             failures.append(
-                f"  {name}: trapped on arithmetic that was never in danger\n"
+                f"  {label}: trapped on arithmetic that was never in danger\n"
                 f"    stderr: {actual.stderr.strip()!r}"
             )
         elif actual.stdout != expected.stdout:
@@ -215,14 +245,34 @@ def main() -> int:
                 None,
             )
             failures.append(
-                f"  {name}: disagrees with CPython, first at line {first}\n"
+                f"  {label}: disagrees with CPython, first at line {first}\n"
                 f"    cpython: {expected.stdout.strip()!r}\n"
                 f"    pyib:    {actual.stdout.strip()!r}"
             )
 
+    return failures, reached
+
+
+def main() -> int:
+    root = Path(__file__).resolve().parent.parent
+    pyib = root / "target" / "release" / "pyib"
+    if not pyib.exists():
+        print(f"compiler not built: {pyib}", file=sys.stderr)
+        return 2
+
+    work = root / "tests" / ".pyib_artifacts"
+    work.mkdir(exist_ok=True)
+
+    failures: list[str] = []
+    reached: dict[str, int] = {}
+    for frontend, env in FRONTENDS:
+        found, count = check(pyib, work, frontend, env)
+        failures += found
+        reached[frontend] = count
+
     total = len(MUST_TRAP) + len(MUST_RUN)
     if failures:
-        print(f"{len(failures)} of {total} integer-range cases failed:\n")
+        print(f"{len(failures)} integer-range cases failed:\n")
         print("\n".join(failures))
         return 1
 
@@ -230,6 +280,10 @@ def main() -> int:
         f"all {total} integer-range cases behave: "
         f"{len(MUST_TRAP)} trap, {len(MUST_RUN)} match CPython"
     )
+    # Per frontend, because a frontend that refuses every case would otherwise
+    # pass this harness in silence.
+    for frontend, count in reached.items():
+        print(f"  {frontend}: {count}/{total} reached")
     return 0
 
 

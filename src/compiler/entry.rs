@@ -1024,6 +1024,32 @@ fn compile_units_inner(
         }
     }
 
+    // Where the 2^53 check goes, per unit.
+    //
+    // A bytecode unit keeps the set `analyze_units` recovered from its opcodes.
+    // A source unit has no opcodes, so its set comes from the tag lattice --
+    // `Program::integer_ops` applies the same rule to the same question.
+    //
+    // Deliberately *not* the lattice for both, which was tried and measured.
+    // The lattice is the more precise of the two about types, which makes it
+    // the more conservative about checks: it proves `n` is an `Int` in
+    // `fib_recursive(n-1)` where the bytecode analysis leaves the parameter
+    // unknown, so it marks the subtraction as well as the addition. That is one
+    // extra check in the hot recursive path and it costs **30%** on
+    // `tests/fib.py` (326ms -> 425ms, 30 runs). The check it adds is sound but
+    // theoretical -- `n - 1` can only leave the range with `n` near -2^53 --
+    // and this project reverts on a measured regression rather than paying for
+    // one. Whether the bytecode path should take the lattice's answer anyway is
+    // a separate question with its own measurement to make.
+    let source_units = source.map(|source| &source.funcs);
+    let integer_ops = |name: &str| match source_units.is_some_and(|funcs| funcs.contains_key(name)) {
+        true => ir_program.integer_ops(name),
+        false => unit_specializations
+            .get(name)
+            .map(|spec| spec.integer_ops.clone())
+            .unwrap_or_default(),
+    };
+
     // The native-integer variants. Declared before any body is emitted, because
     // a variant calls other variants -- a recursive one calls itself -- and
     // `plan` is a fixpoint for exactly that reason. Emitted immediately after,
@@ -1032,13 +1058,10 @@ fn compile_units_inner(
     state.int_functions =
         int_specialize::declare(state.context, &state.module, &ir_program, &int_units);
     for name in &int_units {
-        let (Some(func), Some(spec)) = (
-            ir_program.func(name),
-            unit_specializations.get(name).cloned().or_else(|| Some(Default::default())),
-        ) else {
+        let Some(func) = ir_program.func(name) else {
             continue;
         };
-        int_specialize::emit(&mut state, name, func, &spec.integer_ops)?;
+        int_specialize::emit(&mut state, name, func, &integer_ops(name))?;
     }
 
     for unit in units {
@@ -1049,10 +1072,11 @@ fn compile_units_inner(
         if state.classes.contains_key(&unit.name) {
             continue;
         }
-        let spec = unit_specializations
+        let mut spec = unit_specializations
             .get(&unit.name)
             .cloned()
             .unwrap_or_default();
+        spec.integer_ops = integer_ops(&unit.name);
 
         // The IR is the only path. A unit that lowered is emitted from it; a
         // unit that refused -- the lowerer does not understand a construct, or
