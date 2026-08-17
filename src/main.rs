@@ -1,4 +1,5 @@
 mod compiler;
+mod frontend;
 mod ir;
 mod python_bridge;
 mod runtime;
@@ -39,15 +40,23 @@ fn run() -> Result<(), Box<dyn Error>> {
         None => default_output_path(&script_path),
     };
 
-    let code_units = python_bridge::extract_code_units(&script_path)?;
-    if code_units.is_empty() || code_units.iter().all(|unit| unit.instructions.is_empty()) {
+    let frontend::Loaded {
+        units: code_units,
+        source,
+    } = frontend::load(&script_path, frontend::Choice::from_env()?)?;
+    // A source unit carries no instructions by design -- its body is the IR the
+    // frontend handed over -- so the emptiness check only means anything for
+    // the bytecode path.
+    if code_units.is_empty()
+        || (source.is_none() && code_units.iter().all(|unit| unit.instructions.is_empty()))
+    {
         return Err(
             io::Error::new(io::ErrorKind::InvalidData, "No bytecode instructions found").into(),
         );
     }
 
     let compiler::Compiled { llvm_ir, ir_report } =
-        compiler::compile_units_to_llvm_ir(&code_units, &script_path).map_err(|msg| {
+        compiler::compile_units_to_llvm_ir(&code_units, &script_path, source.as_ref()).map_err(|msg| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Bytecode to LLVM IR translation failed: {msg}"),

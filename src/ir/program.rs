@@ -257,6 +257,24 @@ impl Program {
     /// `units` must already be pruned -- this is the program as it will be
     /// compiled, not as it was parsed.
     pub fn lower(units: &[CodeUnit], symbols: &Symbols) -> Program {
+        Program::lower_with(units, symbols, None)
+    }
+
+    /// The same, with a frontend's IR supplied for the units it already
+    /// lowered.
+    ///
+    /// This is where the two frontends meet. A unit in `prelowered` skips the
+    /// bytecode lowerer entirely -- there is no bytecode to read, its `Func`
+    /// came from source -- and everything after this point (the tag fixpoint,
+    /// escape, degen, the verifier) runs over it exactly as it runs over a
+    /// lowered-from-bytecode one. The verifier is what makes that safe to say:
+    /// a source `Func` that broke a rule codegen assumes would be refused here
+    /// with `Invalid`, the same as a lowerer bug.
+    pub fn lower_with(
+        units: &[CodeUnit],
+        symbols: &Symbols,
+        prelowered: Option<&HashMap<String, Func>>,
+    ) -> Program {
         // Calls resolve against the bare name the bytecode carries at the call
         // site, which is what these two sets are keyed on -- not the qualified
         // names `Symbols` holds.
@@ -276,6 +294,18 @@ impl Program {
                     lowered: Lowered::Skipped {
                         reason: "a class body, which neither path emits",
                     },
+                });
+                continue;
+            }
+            // A source-lowered unit has no instructions, so the blocker scan
+            // -- which reads opcodes -- has nothing to say about it and would
+            // report an empty set as agreement. Skip it rather than record a
+            // vacuous answer; `scan_drift` is about the bytecode lowerer.
+            if let Some(func) = prelowered.and_then(|funcs| funcs.get(&unit.name)) {
+                entries.push(Entry {
+                    name: unit.name.clone(),
+                    module: unit.module.clone(),
+                    lowered: lower_one(func.clone(), BTreeSet::new()),
                 });
                 continue;
             }

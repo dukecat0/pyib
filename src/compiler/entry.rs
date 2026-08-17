@@ -151,7 +151,13 @@ enum CompileFailure {
     Fatal(String),
 }
 
-pub fn compile_units_to_llvm_ir(units: &[CodeUnit], script_path: &Path) -> Result<Compiled, String> {
+pub fn compile_units_to_llvm_ir(
+    units: &[CodeUnit],
+    script_path: &Path,
+    // What the source frontend derived, when it was the frontend. `None` on the
+    // bytecode path, where every one of these facts is a scan over opcodes.
+    source: Option<&crate::frontend::SourceProgram>,
+) -> Result<Compiled, String> {
     // A module body that will not lower is not necessarily fatal: the module
     // may only be imported from a branch the program never takes.
     // `platformdirs/android.py` is the case in point -- it decorates with
@@ -163,7 +169,7 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], script_path: &Path) -> Resul
     // Each retry removes at least one module, so this terminates.
     let mut failed: HashSet<String> = HashSet::new();
     loop {
-        match compile_once(units, script_path, &failed) {
+        match compile_once(units, script_path, source, &failed) {
             Ok(compiled) => return Ok(compiled),
             Err(CompileFailure::Fatal(message)) => return Err(message),
             Err(CompileFailure::ModuleBody(module, reason)) => {
@@ -177,11 +183,12 @@ pub fn compile_units_to_llvm_ir(units: &[CodeUnit], script_path: &Path) -> Resul
 fn compile_once(
     units: &[CodeUnit],
     _script_path: &Path,
+    source: Option<&crate::frontend::SourceProgram>,
     already_failed: &HashSet<String>,
 ) -> Result<Compiled, CompileFailure> {
     // Reported out of band so the body below can keep using `?` throughout.
     let mut module_failure = None;
-    match compile_units_inner(units, already_failed, &mut module_failure) {
+    match compile_units_inner(units, source, already_failed, &mut module_failure) {
         Ok(compiled) => Ok(compiled),
         Err(message) => Err(match module_failure {
             Some((module, reason)) => CompileFailure::ModuleBody(module, reason),
@@ -192,6 +199,7 @@ fn compile_once(
 
 fn compile_units_inner(
     units: &[CodeUnit],
+    source: Option<&crate::frontend::SourceProgram>,
     already_failed: &HashSet<String>,
     module_failure: &mut Option<(String, String)>,
 ) -> Result<Compiled, String> {
@@ -249,7 +257,11 @@ fn compile_units_inner(
                 && instr.argrepr.rsplit(' ').next().unwrap_or("").trim() == "Path"
         })
     });
-    let (mut uses_list, uses_dict) = scan_list_dict_usage(units);
+    let (mut uses_list, mut uses_dict) = scan_list_dict_usage(units);
+    // A source unit has no opcodes for the scan above to read, so the frontend
+    // answers the same question from the HIR it walked.
+    uses_list |= source.is_some_and(|source| source.uses_list);
+    uses_dict |= source.is_some_and(|source| source.uses_dict);
     // Attribute storage has its own tables, so a class no longer implies a dict.
     // This used to force `uses_dict` on, because an instance kept its attributes
     // in one; a program that defines a class and never writes a dict literal now
@@ -611,6 +623,13 @@ fn compile_units_inner(
     let string_lengths_ptr = extern_global(&module, ptr_type, "pyib_string_lengths");
 
     let (mut string_ids, mut string_values) = collect_string_constants(units);
+    // Same reason as `uses_list` above: `collect_string_constants` reads
+    // `LOAD_CONST`, and a source unit's constants are in its IR instead. They
+    // are interned first so a program compiled either way lays the table out in
+    // source order.
+    for text in source.iter().flat_map(|source| source.strings.iter()) {
+        intern_string(&mut string_ids, &mut string_values, text);
+    }
     // Reserve stable ids for the strings the runtime `str()`/f-string conversions
     // need for booleans and None.
     let true_string_id = intern_string(&mut string_ids, &mut string_values, "True");
@@ -751,6 +770,10 @@ fn compile_units_inner(
     let module_globals: HashMap<String, (PointerValue, PointerValue)> =
         collect_module_globals(units, &function_names, &classes, &imported_names)
             .into_iter()
+            // `collect_module_globals` reads `STORE_NAME` and `STORE_GLOBAL`,
+            // which a source unit does not carry; the frontend collected the
+            // same set of qualified names while resolving scopes.
+            .chain(source.iter().flat_map(|source| source.globals.iter().cloned()))
             .map(|name| {
                 let ident = sanitize_ident(&name);
                 let value = internal_global!(&module, f64_type, &format!("pyib_g_{ident}"));
@@ -983,7 +1006,11 @@ fn compile_units_inner(
     // The whole-program lowering and its two interprocedural fixpoints, in one
     // place -- see `ir::Program`. Built once, from the same units the compile
     // uses, and read by every unit's emission below as well as by the report.
-    let ir_program = crate::ir::Program::lower(&units, &state.symbols);
+    let ir_program = crate::ir::Program::lower_with(
+        &units,
+        &state.symbols,
+        source.map(|source| &source.funcs),
+    );
 
     // `degen` gives a generator locals the bytecode has no name for -- the
     // spills that carry the operand stack across a suspension, and three per

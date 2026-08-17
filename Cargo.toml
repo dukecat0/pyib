@@ -13,6 +13,12 @@ serde = { version = "1.0", features = ["derive"] }
 # See `const_number` in src/compiler/analysis.rs.
 serde_json = { version = "1.0", features = ["arbitrary_precision"] }
 inkwell = { version = "0.9.0", features = ["llvm18-1-prefer-dynamic"] }
+# The source frontend's parser. DESIGN.md's caveat was that ruff's crates are
+# workspace-internal and would mean a git pin; they are published now, and a
+# published version is a pin that does not move under us.
+ruff_python_ast = "0.0.9"
+ruff_python_parser = "0.0.9"
+ruff_text_size = "0.0.9"
 
 [build-dependencies]
 # Compiles runtime/ into libpyib_rt.a. See build.rs.

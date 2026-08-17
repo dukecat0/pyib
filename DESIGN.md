@@ -28,7 +28,7 @@ Two properties follow, and they are the ones to protect:
 | No IR between bytecode and LLVM | whole `compiler/` | ~50 whole-program rescans in `analysis.rs` keyed by `(unit, offset)`, because there is nowhere to hang a fact |
 | God objects | `CompilerState` (~127 fields), `UnitState` | every table pointer and libc decl is a named field; `UnitState` duplicates 18 of them |
 | No module boundaries | `compiler.rs` declares the flat namespace deliberately | 26k lines, `use super::*`, everything `pub(crate)` |
-| Frontend is `dis` over a subprocess | `python_bridge.rs` | pinned to 3.12 bytecode, no source spans, reverse-engineers the CPython compiler's intent |
+| Frontend is `dis` over a subprocess (still the default) | `python_bridge.rs` | pinned to 3.12 bytecode, no source spans, reverse-engineers the CPython compiler's intent |
 | Simulated operand stack | `entry.rs:1210`, guarded in `stack.rs` | sized per unit from `co_stacksize` rather than 1024 now, with a bounds compare per push that mem2reg usually folds away |
 | `{f64, i32}` values | `types.rs` | 16 bytes, no exact integers past 2^53, struct returns |
 | Nothing is ever reclaimed | `free` appears only for table growth and scratch buffers | memory grows with *total* allocations, not live ones |
@@ -595,10 +595,88 @@ embedded script's own comments cite `PUSH_NULL` marking calls, bit 0 of
 Parse in Rust and lower AST → HIR → IR. Real spans mean diagnostics can point at
 source, which is a direct upgrade to the property this project sells.
 
-Caveat worth knowing before committing: ruff's crates are workspace-internal,
-not a stable published crates.io API, so this means a git pin and occasional
-churn on upgrade. RustPython's parser is the alternative — more stable surface,
-less actively tuned. Either is fine; the pin is the cost.
+The caveat this section used to carry -- that ruff's crates are
+workspace-internal and would mean a git pin -- turned out to be stale.
+`ruff_python_parser`, `ruff_python_ast` and `ruff_text_size` are published on
+crates.io at 0.0.9, which is a pin that does not move under us. That is what
+`src/frontend/` is built on.
+
+**What is built.** `src/frontend/` is the second frontend, beside the bytecode
+one rather than instead of it, selected by `PYIB_FRONTEND`:
+
+| value | frontend |
+|---|---|
+| unset, `bytecode` | `dis` over a 3.12 subprocess, as before |
+| `source` | parse in Rust, falling back to bytecode with a note when the subset does not cover the program |
+| `source-only` | parse in Rust and fail rather than fall back |
+
+It is four modules and about 2,100 lines, plus 290 of tests that need no LLVM
+context: `parse` (ruff, plus the line/column mapping a span needs to be
+reportable, 111), `hir` (the tree, names resolved, a span on every node, 253),
+`resolve` (AST to HIR, which is scope analysis and subset enforcement in one
+walk, 817), and `lower` (HIR to `ir::Func`, 725).
+
+**The two paths meet at `ir::Func`.** `Program::lower_with` takes a frontend's
+IR for the units it already lowered; everything after that point -- the tag
+fixpoint, escape, `degen`, the verifier, codegen -- is shared and cannot tell
+the two apart. That is the property that makes this an addition rather than a
+fork.
+
+Three things are worth recording because none of them was obvious going in:
+
+* **Structured control flow makes the lowerer short.** `ir/lower.rs` is 3,079
+  lines and `frontend/lower.rs` is 725, doing the same job. The difference
+  is not cleverness: a `while` is a header block and a back edge because the
+  source said so, where the bytecode lowerer has to discover block boundaries
+  from jump targets and reconstruct what was live on an operand stack at every
+  merge.
+* **Codegen's value map is per block, so a value crossing a block *must* be a
+  block parameter.** Everything that has to survive a branch goes through a
+  local slot instead, which `mem2reg` promotes -- with one exception that has to
+  be a parameter: an iterator carries side state (`IteratorSlots`) that
+  `wire_edge` propagates along parameters and a slot would lose. So every block
+  opened inside a `for` takes the enclosing iterators as leading parameters.
+  Short-circuiting operands are the other half of the same rule: `print(a, b or
+  c)` computes `a`, opens blocks for the `or`, and consumes both in the join, so
+  the operands are spilled to slots whenever a sibling branches.
+* **A qualified callee name silently costs every parameter its tag.**
+  `Inst::CallStatic` accepts `module:f`, and codegen resolves it -- but
+  `infer_param_tags` resolves a callee with `Symbols::resolve`, which qualifies
+  what it is handed, so `__main__:s` became `__main__:__main__:s`, missed, and
+  left every parameter at `Top`. The visible symptom was a range passed to a
+  function iterating from zero with a step of one. Emit the bare name, as the
+  bytecode lowerer does.
+
+**What the subset covers**, as of this writing: module-level `def`s and their
+bodies, ints, floats, strings, booleans and `None`, arithmetic and comparison
+(chains included), `and`/`or`/`not` and the conditional expression,
+`if`/`elif`/`else`, `while`, `for` over anything the IR can iterate,
+`break`/`continue`, `return`, list and tuple literals, indexing, `range` with
+all three bounds, and the builtins `ir::Builtin` names. Annotations are erased
+rather than refused, matching `EraseAnnotations` on the bytecode side.
+
+Everything else is refused *by name and by place* -- `tests/source_frontend.py`
+asserts that every refusal is a `path:line:column: message`, because a frontend
+whose diagnostics do not point at source has given up the one advantage it has
+over `dis`.
+
+**Where it stands.** `tests/source_frontend.py` compiles the whole corpus
+through it and diffs against CPython: **25 of 118 programs**, all matching. The
+refusals are the worklist, and they are concentrated -- method calls (24), dict
+literals (16), `import` (16), `class` (13), `try` (6), f-strings (5).
+
+Three whole-program facts still come from scanning bytecode, and a source unit
+has none: the string-constant pool, the module-globals table, and whether the
+program needs the list tables. `SourceProgram` carries the source-derived
+answers for those three, and the subset is drawn to stop short of the rest --
+`collect_classes`, the import machinery, `collect_generators`, `analyze_units`.
+Retiring those scans is what the rest of stage 6 is.
+
+One consequence worth stating plainly: a source unit gets an empty
+`SpecializationInfo`, because `analyze_units` reads opcodes. So the native-i64
+paths do not fire on this frontend yet, and its output is correct but slower
+than the bytecode path's. That is a measurement waiting to happen, not a
+mystery.
 
 ## Testing
 
@@ -3093,8 +3171,12 @@ where the live set is enumerable by other means, which is a module body's loop
 header — no user frame is on the stack there. That restriction is the whole
 correctness argument and it is checked, not assumed: see `safepoint_blocks`.
 
-**Stage 6 — swap the frontend.** Add the AST lowerer alongside the bytecode one;
-delete the bytecode path when it passes the full suite.
+**Stage 6 — swap the frontend.** *Started.* The AST lowerer is in beside the
+bytecode one (`src/frontend/`, `PYIB_FRONTEND=source`), sharing everything from
+`ir::Func` down; 25 of the 118 test programs compile through it and match
+CPython. The bytecode path goes when it passes the full suite, which means
+growing the subset and replacing the three bytecode scans `SourceProgram` still
+stands in for. See *Frontend: source, not bytecode* above.
 
 ## Projected size
 
