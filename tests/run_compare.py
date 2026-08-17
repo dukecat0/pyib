@@ -114,6 +114,9 @@ def main() -> int:
     # unsupported import.
     harnesses = {
         script_path.name,
+        # Compiles the corpus through the *other* frontend and reports its
+        # coverage, so it is a harness over these tests rather than one of them.
+        "source_frontend.py",
         "bench_summary.py",
         "bench_compare.py",
         "bench_memory.py",
@@ -236,6 +239,9 @@ def main() -> int:
         *sorted(tests_dir.glob("fuzz_*.py")),
         tests_dir / MEMORY_HARNESS,
         tests_dir / "unguarded_errors.py",
+        # DESIGN.md stage 6's measurement: how much of the corpus the source
+        # frontend reaches, and whether what it reaches still matches CPython.
+        tests_dir / "source_frontend.py",
     ]:
         for backend in BACKENDS:
             print(f"\n==> {harness.name} [{backend.name}]")

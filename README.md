@@ -7,7 +7,13 @@ Python script, but in binary
 ## What It Does
 
 - Prompts for a Python script path when no CLI argument is provided.
-- Uses Python's `dis` module to extract bytecode instructions.
+- Uses Python's `dis` module to extract bytecode instructions. There is a
+  second frontend that parses the source in Rust instead, covering a smaller
+  subset and giving diagnostics that point at a line and column: set
+  `PYIB_FRONTEND=source` to use it where it applies and fall back to bytecode
+  where it does not, or `source-only` to fail instead of falling back. Both
+  frontends produce the same IR, and everything downstream is shared. See
+  DESIGN.md, *Frontend: source, not bytecode*.
 - Lowers supported bytecode ops into LLVM IR via the Inkwell API.
 - Automatically falls back to a runtime Python launcher executable when bytecode or lowering is unsupported.
 - Invokes `clang -O2` to emit an executable.
