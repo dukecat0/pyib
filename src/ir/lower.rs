@@ -777,6 +777,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "BUILD_TUPLE"
             | "BUILD_MAP"
             | "BUILD_SET"
+            | "MAP_ADD"
             | "SET_ADD"
             | "SET_UPDATE"
             | "LIST_EXTEND"
@@ -2513,6 +2514,32 @@ fn lower_inst(
                 .insts
                 .push(Inst::BuildSet { dst, items });
             lowering.push(dst);
+        }
+        // `MAP_ADD(n)` is what a dict comprehension writes with, and it is
+        // `d[k] = v` -- so it lowers to the instruction that already means
+        // that. No new instruction and no new codegen: the lattice knows the
+        // container is a dict because `BUILD_MAP` built it, and `SetSubscript`
+        // routes on exactly that.
+        //
+        // The key and the value are popped; the dict stays `n` slots down,
+        // the same convention `LIST_APPEND` and `SET_ADD` use.
+        "MAP_ADD" => {
+            let depth = instruction
+                .arg
+                .and_then(|value| usize::try_from(value).ok())
+                .filter(|value| *value >= 1)
+                .ok_or_else(|| lowering.refuse(Some(instruction), "MAP_ADD has an invalid depth"))?;
+            let value = lowering.pop(instruction)?;
+            let key = lowering.pop(instruction)?;
+            if lowering.stack.len() < depth {
+                return Err(lowering.refuse(Some(instruction), "MAP_ADD reaches below the stack"));
+            }
+            let container = lowering.stack[lowering.stack.len() - depth];
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::SetSubscript { container, index: key, value });
         }
         // `SET_ADD(n)` is `LIST_APPEND(n)` for a set comprehension: the set sits
         // `n` slots down and stays there, and only the element is consumed.
