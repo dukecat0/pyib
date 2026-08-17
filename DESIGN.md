@@ -672,11 +672,40 @@ answers for those three, and the subset is drawn to stop short of the rest --
 `collect_classes`, the import machinery, `collect_generators`, `analyze_units`.
 Retiring those scans is what the rest of stage 6 is.
 
-One consequence worth stating plainly: a source unit gets an empty
-`SpecializationInfo`, because `analyze_units` reads opcodes. So the native-i64
-paths do not fire on this frontend yet, and its output is correct but slower
-than the bytecode path's. That is a measurement waiting to happen, not a
-mystery.
+One consequence is a correctness gap, and it is worth stating plainly because
+the measurement contradicted the guess that preceded it. The guess was that a
+source unit would be *slower*, since `analyze_units` reads opcodes and hands
+codegen an empty `SpecializationInfo`. It is not slower: `int_specialize` plans
+off the `ir::Program`, so a source-compiled `fib` gets the same
+`py_fn___main___fib_recursive_i64` variant and the same time to the millisecond
+on `fib`, `benchmark_float` and `benchmark_knapsack`.
+
+What the empty `SpecializationInfo` actually costs is `integer_ops`, and that
+gates the **2^53 check** -- the one thing standing between a `double` and a
+quietly wrong integer:
+
+```
+def grow(n):
+    v = 1
+    for _ in range(n):
+        v = v * 3
+    return v
+
+print(grow(40))
+```
+
+The bytecode path traps: `integer arithmetic exceeded 2**53`. The source path
+prints `-6289078614652622848`, an i64 wraparound, and exits 0. CPython prints
+`12157665459056928801`. That is precisely the failure this project's second
+stated property forbids, so it is the next thing to fix, and the fix belongs on
+the IR: `integer_ops` is a set of offsets recovered by an abstract
+interpretation over bytecode, and the same fact -- both operands provably ints,
+result able to leave the exact range -- is available from the tag lattice. That
+retires a piece of `analysis.rs` on the way, which is stage 2's job anyway.
+
+`tests/fuzz_int_overflow.py` is the harness that would have caught it and did
+not, because it runs pyib without `PYIB_FRONTEND`. Running it under both
+frontends is part of the fix.
 
 ## Testing
 
