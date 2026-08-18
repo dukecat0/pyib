@@ -773,6 +773,223 @@ orders have different tables. A discarded slot becomes a dummy so probes that
 ran past it still terminate. The collector marks a set's members by walking its
 slots, and a region releases a set the way it releases a dict.
 
+## Arrays
+
+Added because `numpy` is the import that ends a compile, and the two ways of
+honouring it are not equally available. **Linking numpy is not possible here.**
+A C extension is written against CPython's C API -- `PyObject *` with an
+`ob_refcnt`/`ob_type` header, `PyTypeObject` slots, `PyArg_ParseTuple`, a GIL --
+and pyib has none of it: a value is `{double payload, i32 tag}` where the
+payload is an *id into a side table*, and memory is regions plus a mark-sweep
+over those tables. Handing numpy a `PyObject *` means a second object model with
+refcounting underneath it, which is `cpyext`, which is years and still slow.
+
+So the array is *reimplemented*, the way `set` was: a tag, a table, a C file. An
+`ndarray` is a flat descriptor -- `{void *data, dtype, ndim, shape[], strides[],
+offset, base}` -- which is the same shape as every other row in `runtime/`. The
+container is again the easy half.
+
+**What is hard is printing.** numpy's output is not "format each element". It is
+a pass over the whole array that picks *one* notation, *one* precision and *one*
+column width for all of it, and every one of those choices shows up on the first
+line of a differential test. `np.array([1, 2.5])` prints `[1.  2.5]`: the `1.`
+carries a trailing space so the points line up. `np.array([0.1 + 0.2])` prints
+`[0.3]`, not `0.30000000000000004` -- which makes this the one place pyib prints
+a double *differently* from CPython, on purpose, and the one place
+`pyib_format_number`'s shortest-round-trip search is not what is wanted.
+
+The rules were read out of numpy's `_core/arrayprint.py` and then *run*, which
+is what `tests/numpy_support/repr_model.py` is. The finding is that the whole of
+`FloatingFormat`, for a contiguous float64 array, collapses to:
+
+* two `snprintf` conversions, `%.8f` and `%.8e` -- `precision=8` is numpy's
+  default, and a value never needs more decimals than the cap once trimmed, so
+  formatting at the cap and stripping the surplus zeros reaches dragon4's
+  `unique=True` answer without a digit search;
+* a trailing-zero trim that keeps the point (numpy's `trim='.'`), which is why
+  `100000.` and `1.e+20` end where they do;
+* exponential notation when `max >= 1e8`, `min < 1e-4`, or `max/min > 1000`,
+  counting only the non-zero finite elements -- the ratio test is why
+  `[0.001, 2.0]` goes exponential while `[0.0001]` alone does not;
+* one pass for the common column width, and in exponential mode a common
+  mantissa precision and a common exponent width, so `[123.456, 1e8]` is
+  `[1.23456e+02 1.00000e+08]` rather than two independently trimmed numbers;
+* a greedy wrap at 75 columns, reserving the closing bracket's column, with the
+  column padding dropped from a line that ends in it.
+
+That is a page of C, not a port of a Python module, and it is written:
+`runtime/array_format.c`. It takes a buffer of doubles and returns bytes, so it
+needs no tag, no array table and no compiled program to exercise --
+`tests/fuzz_numpy_repr.py` compiles it with a small `main` and diffs
+it against numpy directly, which is why it could land before any of the rest.
+
+**Measured**: 30,028 arrays of one to three hundred elements -- hand-picked
+shapes, magnitude choices, and a third of them random 64-bit patterns -- match
+numpy 2.5.2 exactly, from the C and from the Python model both, and the C is
+clean under `-fsanitize=address,undefined`. The rules above are the ones that
+were wrong before the corpus corrected them: the exponent width, the shared
+mantissa precision, the bracket column, and the non-finite padding were each a
+plausible guess it killed, and so was the assumption that the exponential cells
+could skip the alignment pass the positional ones do.
+
+**Two dtypes, because the dtype is visible.** `np.array([1, 2, 3])` prints
+`[1 2 3]` and `np.zeros(3)` prints `[0. 0. 0.]`, so a float64-only subset would
+be wrong on the most common call there is. int64 and float64 both exist; the
+buffer holds the real thing, so an int64 element is a true 64-bit integer and
+wraps as numpy's does. The limit is at the *boundary*: `a[0]` yields a pyib
+number, which is a double, so an element past 2^53 does not survive extraction.
+That is the same 2^53 edge the tag lattice already enforces, and it is a
+compile-time refusal at the extraction site rather than a quiet rounding.
+
+**A view aliases, and that is a collector change.** `b = a[1:]; b[0] = 9`
+mutates `a`; so does a write through `reshape` or `.T`. A view is therefore a
+row with its own shape, strides and offset plus a `base` id, and three things
+follow. `collect.c` must mark base through view or a live view's buffer is
+swept. `regions.c` must not release a base whose view escaped. `escape.rs` must
+treat a view escaping as its base escaping. This is the first value here whose
+liveness is not a property of the value itself, which is why it was written down
+before it was written.
+
+Two of the three are done. `mark_value` has a `PYIB_TAG_ARRAY` case that walks
+*no elements* -- an array's contents are a dense C buffer, not pyib values --
+and instead marks the `base` link, which is the only thing standing between a
+live view and a freed allocation: `pyib_array_release` frees nothing for a view,
+by design. A view names its owner rather than the view it was taken from, so the
+mark never walks a chain. `regions.c` releases an array like any other row, and
+`array_fresh_row` counts against the collector's threshold, without which a
+program allocating nothing but arrays would never collect at all.
+
+The test is `a_live_view_keeps_its_base_alive` in `src/runtime_api.rs`: the base
+is deliberately not a root, only the view is, and the assertion is that reading
+through the view after a collection still works. Deleting the one line that
+marks the base makes it fail with *the base was swept while a view of it was
+live*, which is the check that the test is testing something.
+`an_unreachable_array_is_swept` is its other half, without which the first would
+pass on a collector that never sweeps arrays at all. Both empty every sweepable
+table before and after they run: a collection is a whole-heap operation and
+cannot be scoped, so rows another test left behind would be swept as
+unreachable, and `container_growth` asserts contiguous rows at generation zero.
+
+`escape.rs` is the piece that is not done, and cannot be yet: it works over IR,
+and an array has no instruction to attach the rule to until the tag lands. The
+rule it will need is stated above -- a view escaping escapes its base -- and
+until it exists, a base whose view outlives it would be released by its region.
+No program can reach that today, because no program can build an array.
+
+**Comparison yields an array, so truthiness has to trap.** `a == b` is an array
+of bools, and `if a == b:` raises `ValueError: The truth value of an array with
+more than one element is ambiguous. Use a.any() or a.all()`. Both the existing
+truthiness path and `pyib_deep_equal` need a `TAG_ARRAY` case that traps rather
+than answering, or a program gets a confidently wrong branch. The other messages
+are transcribed too, trailing space included: `operands could not be broadcast
+together with shapes (2,) (3,) ` and `index 5 is out of bounds for axis 0 with
+size 3`.
+
+**`sum` is pairwise.** `np.array([0.1] * 10).sum()` is exactly `1.0`; a
+left-to-right loop gives `0.9999999999999999`. numpy's `add.reduce` blocks the
+accumulation in eights under 128 elements and recurses above, and reproducing
+the blocking is the difference between matching and being one ulp out on
+ordinary data.
+
+**The runtime half, and what checking it found.** `runtime/arrays.c` is the
+table, the dtypes, the views and the operators; `tests/fuzz_numpy_arrays.py`
+runs programs against it and against numpy and diffs every observation, so a
+disagreement lands on the command that caused it rather than at the end of a
+compiled program. It found three things worth recording, all of them cases where
+the obvious rule is not numpy's:
+
+* **Two bool arrays under an arithmetic operator are four special cases, not
+  promotion.** `+` is logical or and `*` is logical and, both staying bool; `-`
+  raises `TypeError`; `//` and `**` produce **int8**, a dtype this does not
+  have. So that combination is a named refusal. A bool against a number is
+  ordinary promotion and works.
+* **A bool array prints in a column of five whatever it holds** -- `[ True]` for
+  one element, not `[True]`. The width is `len("False")`, not the widest word
+  present.
+* **`reshape` of a non-contiguous view copies rather than failing.**
+  `a[::2].reshape(3, 2)` cannot be described by strides, and numpy gathers it;
+  the result aliases nothing, which is also numpy. Refusing the case would have
+  diverged on ordinary code, so the copy is reproduced -- including which array
+  ends up owning the buffer.
+
+**Measured**: 80,705 observations over 3,006 programs -- the v0 surface by hand,
+then generated programs that pick operators, shapes, slices and reshapes -- all
+matching numpy 2.5.2, and all of it again under
+`-fsanitize=address,undefined`, which is the check that matters for a file
+whose views deliberately share one allocation.
+
+**The compiler half, so far.** `numpy` is a registry module, which is the
+cheapest possible route: `STDLIB.md`'s procedure, a row per member and an
+emitter that is one call into the runtime. What that route does *not* cover is
+the two places an array is not like anything else in the language, and both had
+to be added by hand:
+
+* **An operator between arrays is elementwise.** `a + b` is a loop over two
+  buffers, not an addition of two payloads -- and the payloads are table ids, so
+  the ordinary path would have produced a number from two row indices. One array
+  operand is enough, because the other broadcasts, which is what makes `a * 2`
+  work; a scalar becomes a one-element array so the runtime's broadcasting is
+  the only implementation of it.
+* **A comparison against an array gives an array.** This is the one place in the
+  language where `==` is not a bool, and it is a *different instruction* from
+  the arithmetic -- `Inst::Cmp`, not `Inst::Bin`. Before it was routed,
+  `a == b` compiled, ran, and printed `False`: the scalar path compared two
+  table ids and they differed. The lattice had to learn the same rule, or the
+  result was tagged `Bool` and printed as one.
+
+**The dtype comes from the static tag**, not the value. `np.arange(5)` is int64
+and `np.arange(5.0)` is float64, and nothing at runtime can tell them apart --
+both payloads are the double `5`. So `numpy_builtins.rs` reads the argument's
+lattice tag and passes a dtype down. A tag of merely `Number` gives float64:
+declaring int64 for something that turns out to be a float would print `[0 1 2]`
+where numpy prints `[0. 1. 2.]`, and float64 is what numpy answers for a float
+argument anyway.
+
+Printing goes through `print.c`'s renderer rather than a `print`-only path, so
+the same text reaches `str(a)`, an f-string, and an array nested in a list.
+Finding that seam also found a real bug in the formatter: the sizing pass
+(`cap == 0`) skipped the trailing-pad strip that the filling pass performs, so
+it returned one byte more than it wrote. `strlen` had been hiding it.
+
+`tests/numpy_arrays.py` is the differential test over the compiled path, run by
+`run_compare.py` like any other, and `tests/fuzz_numpy_arrays.py` and
+`tests/fuzz_numpy_repr.py` are the harnesses underneath it -- the first drives
+the array table directly, the second the formatter. **The suite now depends on
+numpy** being importable by its CPython; the two harnesses skip with a note
+rather than failing when it is not, since a missing numpy is a machine that
+cannot run the check rather than a regression in what is being checked.
+
+The test is `numpy_arrays.py` and not `numpy.py` for a reason worth knowing
+before renaming it: a script's own directory is `sys.path[0]`, so a
+`tests/numpy.py` shadows the real numpy for every program run out of that
+directory -- itself included, and both harnesses beside it.
+
+**v0, and what it refuses.** Construction from a list, `zeros`, `ones`,
+`arange`, `linspace`; `shape`, `ndim`, `size`, `dtype`, `len`; `+ - * / // **`
+and unary `-`, elementwise on equal shapes and against a scalar; `sqrt`, `exp`,
+`abs`, `sum`, `mean`, `min`, `max`; integer and slice indexing in 1-D, `reshape`
+and `.T` in 2-D; comparison operators; printing. Everything else -- other
+dtypes, boolean masks, fancy indexing, `linalg`, `random`, `fft`, `where`,
+`concatenate`, N-d broadcasting past two dimensions -- is a named compile error,
+following the registry's rule that an error naming the member beats a plausible
+wrong answer.
+
+**Where it stops, and what is not yet decided.** Above 1000 elements numpy
+summarises with `...` and numpy 2 appends `shape=(1200,)` to the `repr`; the
+model does not cover it and v0 does not implement it, so an array that large
+prints differently. A 0-d array (`np.array(3.0)`) has no place in the tag scheme
+yet. `repr` of an *element* is `np.float64(1.0)` in numpy 2, so a scalar taken
+out of an array and put in a list prints differently from a pyib number, which
+is why `tests/numpy_arrays.py` compares scalars and never prints them. And
+`np.array([1.0]) / 0.0` writes a `RuntimeWarning` to stderr, which a differential
+test compares -- so either the warning machinery is reproduced or division by
+zero stays out of the corpus.
+
+The compiled payoff is worth naming, because it is the argument for doing this
+rather than shelling out to CPython: an AOT compiler sees `a * b + c` whole and
+can fuse it into one loop with no temporaries, where numpy allocates two
+intermediate arrays. The subset can be *faster* than the library it imitates.
+
 ## Testing
 
 Keep the differential harness — comparing stdout against CPython is the right

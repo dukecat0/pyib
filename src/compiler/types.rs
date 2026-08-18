@@ -104,6 +104,12 @@ pub(crate) const TAG_FUNCTION: u64 = 21;
 /// agree with CPython.
 pub(crate) const TAG_SET: u64 = 22;
 
+/// A `numpy` array. The payload is an id into the table in runtime/arrays.c.
+/// Unlike every other container, its elements are not pyib values -- they are a
+/// dense buffer of one C type -- so nothing here walks them; what the collector
+/// walks instead is the view-to-base link. See DESIGN.md, *Arrays*.
+pub(crate) const TAG_ARRAY: u64 = 23;
+
 /// The NaN-box layout (DESIGN.md, *Values*).
 ///
 /// `0xFFF8...` is a quiet NaN with the sign bit set, which no arithmetic pyib
@@ -978,6 +984,7 @@ mod tests {
             ("ARGPARSER", super::TAG_ARGPARSER),
             ("UNSET", super::TAG_UNSET),
             ("SET", super::TAG_SET),
+            ("ARRAY", super::TAG_ARRAY),
         ];
 
         for (name, value) in expected {

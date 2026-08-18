@@ -252,6 +252,7 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         Tag::Tuple => Some(TAG_TUPLE),
         Tag::Dict => Some(TAG_DICT),
         Tag::Set => Some(TAG_SET),
+        Tag::Array => Some(TAG_ARRAY),
         Tag::Object => Some(TAG_OBJECT),
         Tag::Bool => Some(TAG_BOOL),
         Tag::Range => Some(TAG_RANGE),
@@ -2339,6 +2340,26 @@ fn emit_inst<'ctx>(
                     return Ok(());
                 }
             }
+            // Elementwise arithmetic and comparison, taken here for the same
+            // reason: `a + b` between arrays is a loop over two buffers, not an
+            // addition of two payloads, and `a == b` yields an *array* where
+            // every other pair of operands yields a bool. One operand being an
+            // array is enough -- the other is broadcast, which is how `a * 2`
+            // works -- so this is not the symmetric test the set arm uses.
+            if tags.tag(lhs_id) == ir::tags::Tag::Array
+                || tags.tag(rhs_id) == ir::tags::Tag::Array
+            {
+                if let Some(result) = emit_array_binary(
+                    state,
+                    op.symbol(),
+                    (lhs, tags.tag(lhs_id)),
+                    (rhs, tags.tag(rhs_id)),
+                )? {
+                    region.track(state, *dst, result)?;
+                    values.insert(*dst, result);
+                    return Ok(());
+                }
+            }
             // `tagged_by` for the lattice's tag, which is what lets the
             // sequence-repetition guard see a list -- but with the constant
             // string id `push_value` would have derived, which it drops. Both
@@ -2366,6 +2387,37 @@ fn emit_inst<'ctx>(
         ir::Inst::Cmp { dst, op, lhs: lhs_id, rhs: rhs_id } => {
             let lhs = lookup(values, *lhs_id, &func.name)?;
             let rhs = lookup(values, *rhs_id, &func.name)?;
+            // An ordering or equality against an array is elementwise, and its
+            // result is an *array of bools* rather than a bool. Taken before
+            // anything is pushed, like the set arm in `Bin` above: the scalar
+            // path would compare two payloads -- two table ids -- and answer a
+            // single `False`, which is what it did until this existed.
+            //
+            // `is`/`is not` are deliberately not here. They compare identity,
+            // and for an array that is its table id, which is the same answer
+            // every other container gives.
+            if matches!(
+                op,
+                ir::CmpOp::Eq
+                    | ir::CmpOp::Ne
+                    | ir::CmpOp::Lt
+                    | ir::CmpOp::Le
+                    | ir::CmpOp::Gt
+                    | ir::CmpOp::Ge
+            ) && (tags.tag(*lhs_id) == ir::tags::Tag::Array
+                || tags.tag(*rhs_id) == ir::tags::Tag::Array)
+            {
+                if let Some(result) = emit_array_binary(
+                    state,
+                    op.symbol(),
+                    (lhs, tags.tag(*lhs_id)),
+                    (rhs, tags.tag(*rhs_id)),
+                )? {
+                    region.track(state, *dst, result)?;
+                    values.insert(*dst, result);
+                    return Ok(());
+                }
+            }
             // Tagged, not bare. `emit_contains_op` routes `x in c` on the
             // container's tag, and a container that arrived through a global
             // load carries its tag in a register rather than as a constant --

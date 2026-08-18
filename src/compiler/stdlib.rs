@@ -317,6 +317,26 @@ fn build_registry() -> Vec<StdlibModule> {
                     .with_lists(),
             ],
         ),
+        // `numpy`, the v0 subset. The array is pyib's own -- runtime/arrays.c
+        // rebuilds it rather than linking numpy, because a C extension needs
+        // CPython's object model and pyib has none of it. What is here is exact
+        // and what is not is a named error, which is this file's rule; DESIGN.md
+        // *Arrays* has the scope and the argument.
+        module(
+            "numpy",
+            vec![
+                function("array", Arity::Exactly(1), TAG_ARRAY, emit_np_array),
+                function("zeros", Arity::Exactly(1), TAG_ARRAY, emit_np_zeros),
+                function("ones", Arity::Exactly(1), TAG_ARRAY, emit_np_ones),
+                // numpy's own arities: `arange(stop)` up to
+                // `arange(start, stop, step)`.
+                function("arange", Arity::Between(1, 3), TAG_ARRAY, emit_np_arange),
+                function("linspace", Arity::Between(2, 3), TAG_ARRAY, emit_np_linspace),
+                function("sqrt", Arity::Exactly(1), TAG_ARRAY, emit_np_sqrt),
+                function("exp", Arity::Exactly(1), TAG_ARRAY, emit_np_exp),
+                function("abs", Arity::Exactly(1), TAG_ARRAY, emit_np_abs),
+            ],
+        ),
         // Everything here answers what CPython answers, including the *type*:
         // `sqrt` gives a float and `floor` an int. That distinction is why
         // `math` waited for `TAG_INT` -- without it, `math.floor(2.7)` would
@@ -751,6 +771,7 @@ fn lattice_tag(returns: Option<u64>) -> crate::ir::tags::Tag {
         Some(TAG_WFILE) => Tag::WFile,
         Some(TAG_CSVWRITER) => Tag::CsvWriter,
         Some(TAG_ARGPARSER) => Tag::Argparser,
+        Some(TAG_ARRAY) => Tag::Array,
         _ => Tag::Top,
     }
 }

@@ -31,6 +31,11 @@
  * in strings.c and containers.c. */
 #include "pyib_id.h"
 
+/* The array table -- runtime/arrays.c. Its own header because it is checked on
+ * its own against numpy (tests/fuzz_numpy_arrays.py), which a header pulling in
+ * the whole runtime would prevent. */
+#include "arrays.h"
+
 /* ---------------------------------------------------------------- strings */
 
 /* The string table. Every `TAG_STRING` value is an index into these two
@@ -361,6 +366,13 @@ double pyib_str_of(double value, int32_t tag);
  * produce, and reproducing that order is what lets `print({8, 1})` agree with
  * CPython. See the header comment there. */
 #define PYIB_TAG_SET 22
+/* A `numpy` array. The payload is an id into the table in runtime/arrays.c, and
+ * unlike every other container here the *elements* are not pyib values: they
+ * are a dense buffer of one C type, which is what makes an array an array. So
+ * the collector walks no elements when it marks one -- what it must walk
+ * instead is the `base` link, because a view shares its base's buffer and
+ * owns nothing itself. See DESIGN.md, *Arrays*. */
+#define PYIB_TAG_ARRAY 23
 
 /* ----------------------------------------------------------- id tables */
 

@@ -102,6 +102,14 @@ static void pyib_release(double id, int32_t kind) {
     case PYIB_TAG_SET:
         pyib_set_release(id);
         break;
+    /* Releasing a *view* frees no buffer, only its descriptor -- which is why
+     * a region may hold one safely. Releasing a base does free the buffer, so
+     * escape analysis must not track a base that a view of it outlives; that is
+     * `escape.rs`'s side of this, and the reason a view's escape escapes its
+     * base too. */
+    case PYIB_TAG_ARRAY:
+        pyib_array_release(id);
+        break;
     case PYIB_TAG_STRING:
         pyib_str_release(id);
         break;

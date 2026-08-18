@@ -169,6 +169,7 @@ typedef struct {
     uint8_t *lists;
     uint8_t *dicts;
     uint8_t *sets;
+    uint8_t *arrays;
     uint8_t *strings;
     uint8_t *slots;
     uint8_t *objects;
@@ -283,6 +284,27 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         }
         return;
     }
+    /* An array holds no pyib values -- its elements are a dense buffer of one C
+     * type -- so there is nothing here to recurse into. What there is instead
+     * is the `base` link, and it is not optional: a view owns no buffer, so if
+     * the base were swept while a view of it was live, the view would be left
+     * reading freed memory. Marking base-through-view is the whole of what
+     * keeps `b = a[1:]` safe after `a` goes out of scope. */
+    case PYIB_TAG_ARRAY: {
+        if (id < 0 || id >= pyib_next_array_id || mark_bit(marks->arrays, id)) {
+            return;
+        }
+        if (pyib_array_data[id] == NULL) {
+            return;
+        }
+        int32_t base = pyib_array_bases[id];
+        if (base >= 0 && base < pyib_next_array_id) {
+            /* A view names its owner rather than the view it was taken from
+             * (see `array_new_view`), so this never walks a chain. */
+            mark_bit(marks->arrays, base);
+        }
+        return;
+    }
     case PYIB_TAG_STRING:
     case PYIB_TAG_PATH:
     case PYIB_TAG_FILE:
@@ -388,6 +410,16 @@ static int32_t sweep(PyibMarks *marks) {
         }
         pyib_set_release(pyib_id_pack(id, pyib_set_gens[id]));
     }
+    for (int32_t id = 0; id < pyib_next_array_id; id++) {
+        if (pyib_array_data[id] == NULL) {
+            continue;
+        }
+        if (is_marked(marks->arrays, id)) {
+            live++;
+            continue;
+        }
+        pyib_array_release(pyib_array_id_of(id));
+    }
     /* Constants are skipped rather than merely refused: their rows are borrowed
      * from the generated module and are live for the whole program. */
     for (int32_t id = pyib_string_constant_count; id < pyib_next_string_id; id++) {
@@ -439,18 +471,20 @@ static void collect(void) {
     marks.lists = bitmap(pyib_next_list_id);
     marks.dicts = bitmap(pyib_next_dict_id);
     marks.sets = bitmap(pyib_next_set_id);
+    marks.arrays = bitmap(pyib_next_array_id);
     marks.strings = bitmap(pyib_next_string_id);
     marks.slots = bitmap(pyib_next_slots_id);
     marks.objects = bitmap(pyib_next_object_id);
     marks.exceptions = bitmap(pyib_gc_next_exc_id != NULL ? *pyib_gc_next_exc_id : 0);
     if (marks.lists == NULL || marks.dicts == NULL || marks.sets == NULL
-        || marks.strings == NULL || marks.slots == NULL || marks.objects == NULL
-        || marks.exceptions == NULL) {
+        || marks.arrays == NULL || marks.strings == NULL || marks.slots == NULL
+        || marks.objects == NULL || marks.exceptions == NULL) {
         /* No bitmap, no mark, and sweeping without one would free everything.
          * Skipping the collection leaks; that is the safe direction. */
         free(marks.lists);
         free(marks.dicts);
         free(marks.sets);
+        free(marks.arrays);
         free(marks.strings);
         free(marks.slots);
         free(marks.objects);
@@ -464,6 +498,7 @@ static void collect(void) {
     free(marks.lists);
     free(marks.dicts);
     free(marks.sets);
+    free(marks.arrays);
     free(marks.strings);
     free(marks.slots);
     free(marks.objects);

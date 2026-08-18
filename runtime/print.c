@@ -145,6 +145,23 @@ static void print_sequence(pyib_render *r, double id_value, bool as_tuple) {
     render_text(r, as_tuple ? ")" : "]");
 }
 
+/* An array renders itself: the layout is a pass over the whole buffer that
+ * picks one notation, one precision and one column width, which is numpy's rule
+ * and lives in runtime/array_format.c. Sized with one call and filled with a
+ * second, because that text is far larger than anything else here and a fixed
+ * buffer would either waste or truncate. */
+static void print_array(pyib_render *r, double id) {
+    int32_t needed = pyib_array_text(id, NULL, 0);
+    char *text = malloc((size_t)needed + 1);
+    if (text == NULL) {
+        render_text(r, "<array>");
+        return;
+    }
+    pyib_array_text(id, text, needed + 1);
+    r->write(text, needed, r->ctx);
+    free(text);
+}
+
 /* `{1, 2, 3}`, in slot order, and `set()` when there is nothing to brace --
  * CPython has no empty-set literal to print, so it prints the constructor.
  *
@@ -332,6 +349,10 @@ static void render_value(pyib_render *r, double value, int32_t tag, int32_t repr
 
     case PYIB_TAG_SET:
         print_set(r, value);
+        return;
+
+    case PYIB_TAG_ARRAY:
+        print_array(r, value);
         return;
 
     case PYIB_TAG_EXCEPTION:

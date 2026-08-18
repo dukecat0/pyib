@@ -77,6 +77,12 @@ pub enum Tag {
     /// brace it. See runtime/sets.c for why it is not a dict without values.
     Set,
     Range,
+    /// A `numpy` array. Its own tag because nothing downstream can treat it as
+    /// a sequence: its elements are a dense C buffer rather than pyib values,
+    /// an operator between two of them is elementwise rather than a
+    /// concatenation, and `a == b` gives an *array* where every other tag gives
+    /// a bool. See DESIGN.md, *Arrays*.
+    Array,
     None,
     /// An instance of some class. Which class is deliberately not tracked: the
     /// attribute slot table is indexed by class id *at runtime*, so codegen only
@@ -365,6 +371,11 @@ fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
         {
             Tag::Set
         }
+        // Elementwise, and the result is an array whatever the operator --
+        // including a comparison, which is the one place in the language where
+        // `==` does not give a bool. One array operand is enough: the other
+        // broadcasts, which is what makes `a * 2` an array.
+        _ if lhs == Tag::Array || rhs == Tag::Array => Tag::Array,
         _ if lhs == Tag::Int && rhs == Tag::Int => Tag::Int,
         _ if lhs.is_number() && rhs.is_number() => Tag::Number,
         _ => Tag::Top,
@@ -590,7 +601,20 @@ pub fn infer_tags_full(
                             changed |= widen(&mut values, *dst, binary_tag(*op, lhs, rhs));
                         }
                     }
-                    Inst::Cmp { dst, .. } => changed |= widen(&mut values, *dst, Tag::Bool),
+                    // A comparison is a bool everywhere except against an
+                    // array, where it is elementwise and gives an array of
+                    // bools. `is`/`is not` stay bools: identity for an array is
+                    // its table id, the same as for every other container.
+                    Inst::Cmp { dst, op, lhs, rhs } => {
+                        let elementwise = matches!(
+                            op,
+                            super::CmpOp::Eq | super::CmpOp::Ne | super::CmpOp::Lt
+                                | super::CmpOp::Le | super::CmpOp::Gt | super::CmpOp::Ge
+                        ) && (values.get(lhs).copied() == Some(Tag::Array)
+                            || values.get(rhs).copied() == Some(Tag::Array));
+                        let tag = if elementwise { Tag::Array } else { Tag::Bool };
+                        changed |= widen(&mut values, *dst, tag)
+                    }
                     Inst::Un { dst, op, val } => {
                         let tag = match op {
                             UnOp::Not => Tag::Bool,

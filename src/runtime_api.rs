@@ -344,6 +344,43 @@ runtime_api! {
     fn pyib_set_equal(a: F64, b: F64) -> Bool;
     fn pyib_set_release(packed: F64) -> Void;
     fn pyib_set_free_all() -> Void;
+
+    // The array table -- runtime/arrays.c. Every id is a packed row and so is
+    // every count, because that is what a call site has in hand. Unlike every
+    // other container here the *elements* never cross this boundary as pyib
+    // values: they live in a dense C buffer, which is what an array is for, so
+    // there is no `to_list` the way sets have one.
+    fn pyib_array_new(dtype: I32, ndim: I32, rows: F64, columns: F64) -> F64;
+    // In runtime/array_bridge.c rather than arrays.c: it is the one operation
+    // that needs both tables, and keeping it out of arrays.c is what lets that
+    // file be compiled and checked against numpy on its own.
+    fn pyib_array_from_list(list: F64) -> F64;
+    fn pyib_array_zeros(count: F64) -> F64;
+    fn pyib_array_ones(count: F64) -> F64;
+    fn pyib_array_arange(start: F64, stop: F64, step: F64, dtype: I32) -> F64;
+    fn pyib_array_linspace(start: F64, stop: F64, count: F64) -> F64;
+    fn pyib_array_copy(id: F64) -> F64;
+    // Views. Each shares the base's buffer, which is why `collect.c` marks
+    // base-through-view and why `escape.rs` must treat a view's escape as its
+    // base's.
+    fn pyib_array_slice(id: F64, start: F64, stop: F64, step: F64) -> F64;
+    fn pyib_array_row(id: F64, row: F64) -> F64;
+    fn pyib_array_reshape(id: F64, ndim: I32, rows: F64, columns: F64) -> F64;
+    fn pyib_array_transpose(id: F64) -> F64;
+    fn pyib_array_binop(left: F64, right: F64, op: I32) -> F64;
+    fn pyib_array_unary(id: F64, op: I32) -> F64;
+    fn pyib_array_get(id: F64, index: F64) -> F64;
+    fn pyib_array_set(id: F64, index: F64, value: F64) -> Void;
+    fn pyib_array_size(id: F64) -> F64;
+    fn pyib_array_ndim(id: F64) -> I32;
+    fn pyib_array_dtype(id: F64) -> I32;
+    fn pyib_array_shape_at(id: F64, axis: I32) -> F64;
+    fn pyib_array_sum(id: F64) -> F64;
+    fn pyib_array_mean(id: F64) -> F64;
+    fn pyib_array_extreme(id: F64, want_max: Bool) -> F64;
+    fn pyib_array_is_truthy(id: F64) -> Bool;
+    fn pyib_array_text(id: F64, out: Ptr, cap: I32) -> I32;
+    fn pyib_array_release(packed: F64) -> Void;
     fn pyib_dict_update(dst: F64, src: F64) -> Void;
     fn pyib_dict_setdefault(id: F64, key: F64, key_tag: I32, default_value: F64, default_tag: I32, out_tag: Ptr) -> F64;
     fn pyib_dict_remove_at(id: F64, index: I32) -> Void;
@@ -828,6 +865,125 @@ mod tests {
             let items = *pyib_list_value_ptrs.add(index);
             (0..length).map(|i| *items.add(i)).collect()
         }
+    }
+
+    /// `PYIB_TAG_ARRAY`, as the runtime spells it.
+    const TAG_ARRAY_RUNTIME: i32 = 23;
+
+    /// The two array entries `runtime_api!` does not carry.
+    ///
+    /// `pyib_array_id_of` takes a *row index*, which is not a value shape the
+    /// emitter ever has -- the collector sweeps by row and needs an id to
+    /// release with. `pyib_gc_roots_reset` the emitter never calls, since
+    /// `pyib_gc_safepoint` resets on its way out. Everything else an array does
+    /// is in `runtime_api!` above.
+    extern "C" {
+        fn pyib_array_id_of(row: i32) -> f64;
+        /// Not in `runtime_api!` -- the emitter never calls it, since
+        /// `pyib_gc_safepoint` resets on its way out. A test pushing roots does
+        /// need to start from empty.
+        fn pyib_gc_roots_reset();
+        fn pyib_array_free_all();
+        static pyib_array_data: *const *const u8;
+        static mut pyib_gc_allocated: i32;
+    }
+
+    /// Whether the collector still considers this array's row live.
+    ///
+    /// Takes the packed id the ABI hands out and reads the row out of it, the
+    /// same way `pyib_id_index_of` does in C -- the low 32 bits are the index.
+    fn array_is_live(id: f64) -> bool {
+        let row = (id as u64) & 0xFFFF_FFFF;
+        unsafe { !(*pyib_array_data.add(row as usize)).is_null() }
+    }
+
+    /// Force a collection at the next safepoint, whatever has been allocated.
+    fn force_collection() {
+        unsafe { pyib_gc_allocated = i32::MAX / 2 };
+    }
+
+    /// Empty every sweepable table.
+    ///
+    /// A collection is a whole-heap operation -- it cannot be scoped to one
+    /// table -- so a test that runs one has to own the heap. Rows another test
+    /// left behind are unreachable from this test's roots and would be swept,
+    /// which recycles their ids and bumps their generations; `container_growth`
+    /// asserts contiguous rows at generation zero and would fail on the debris.
+    /// So the collector tests reset before *and* after, and are the only tests
+    /// here that touch the tables destructively.
+    fn empty_the_heap() {
+        unsafe {
+            pyib_array_free_all();
+            pyib_list_free_all();
+            pyib_dict_free_all();
+            pyib_set_free_all();
+            pyib_slots_free_all();
+            pyib_objects_free_all();
+            pyib_gc_allocated = 0;
+        }
+    }
+
+    /// The reason `mark_value` has a `PYIB_TAG_ARRAY` case at all.
+    ///
+    /// A view owns no buffer -- `a[1:]` is a descriptor over `a`'s allocation --
+    /// so a collection that marked the view and swept the base would leave the
+    /// view reading freed memory. Nothing in `pyib_array_release` prevents it:
+    /// releasing a view frees nothing by design. The only thing that keeps the
+    /// base alive is the collector following the `base` link, which is what
+    /// this checks: only the *view* is a root, and the base survives anyway.
+    #[test]
+    fn a_live_view_keeps_its_base_alive() {
+        let _guard = tables();
+        empty_the_heap();
+        unsafe {
+            let base = pyib_array_new(0, 1, 4.0, 0.0);
+            for i in 0..4 {
+                pyib_array_set(base, i as f64, (i + 1) as f64);
+            }
+            let view = pyib_array_slice(base, 1.0, 4.0, 1.0);
+
+            pyib_gc_init(std::ptr::null(), std::ptr::null(), 0);
+            pyib_gc_roots_reset();
+            // The base is deliberately *not* a root. Only the view is.
+            pyib_gc_root_push(view, TAG_ARRAY_RUNTIME);
+            force_collection();
+            pyib_gc_safepoint();
+
+            assert!(array_is_live(view), "the view was a root and was swept");
+            assert!(
+                array_is_live(base),
+                "the base was swept while a view of it was live"
+            );
+            // Reading through the view is the property the marking exists for:
+            // it dereferences the base's buffer.
+            assert_eq!(pyib_array_get(view, 0.0), 2.0);
+            assert_eq!(pyib_array_get(view, 2.0), 4.0);
+        }
+        empty_the_heap();
+    }
+
+    /// The other half: an array no root reaches is swept.
+    ///
+    /// Without this the test above would pass on a collector that never sweeps
+    /// arrays at all, which is exactly the mistake a new table invites.
+    #[test]
+    fn an_unreachable_array_is_swept() {
+        let _guard = tables();
+        empty_the_heap();
+        unsafe {
+            let orphan = pyib_array_new(0, 1, 4.0, 0.0);
+            let kept = pyib_array_new(0, 1, 2.0, 0.0);
+
+            pyib_gc_init(std::ptr::null(), std::ptr::null(), 0);
+            pyib_gc_roots_reset();
+            pyib_gc_root_push(kept, TAG_ARRAY_RUNTIME);
+            force_collection();
+            pyib_gc_safepoint();
+
+            assert!(array_is_live(kept), "a rooted array was swept");
+            assert!(!array_is_live(orphan), "an unreachable array survived");
+        }
+        empty_the_heap();
     }
 
     /// The point of runtime/sets.c, checked against real CPython output.

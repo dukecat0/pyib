@@ -1,0 +1,460 @@
+/* Printing a float64 array the way numpy prints one.
+ *
+ * Split out from the array machinery because it is the part that is hard to be
+ * right about and easy to test alone: it takes a buffer of doubles and returns
+ * bytes, so it needs no array table, no tag, and no compiled program to
+ * exercise. `tests/fuzz_numpy_repr.py` drives it against numpy
+ * directly. It joins RUNTIME_SOURCES in build.rs when `arrays.c` does; nothing
+ * calls it yet.
+ *
+ * WHY THIS IS NOT `pyib_format_number`. Everywhere else pyib renders a double
+ * as CPython's `repr` does -- the shortest decimal that reads back as the same
+ * value. numpy does not: it caps at `precision=8` and trims, so
+ * `print(np.array([0.1 + 0.2]))` is `[0.3]` where `print(0.1 + 0.2)` is
+ * `0.30000000000000004`. Both are correct for their own library, and a
+ * differential test sees the difference immediately, so the two formatters stay
+ * separate.
+ *
+ * WHY IT IS A WHOLE-ARRAY PASS. numpy picks one notation, one precision and one
+ * column width for every element, not per element. `[1, 2.5]` prints
+ * `[1.  2.5]` -- the `1.` is padded so the points line up. That is why this
+ * runs in two passes and why every width below is a max over the array.
+ *
+ * The rules are numpy's `_core/arrayprint.py`, transcribed and then checked
+ * against numpy over 30,028 arrays including random bit patterns. DESIGN.md's
+ * *Arrays* section records what the corpus corrected. `tests/numpy_support/
+ * repr_model.py` is the same algorithm in Python and is the readable copy.
+ */
+
+#include <math.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+/* Which buffer `format_shaped` was handed. Deliberately the same numbers as
+ * `PYIB_DTYPE_*` in arrays.h, and spelled separately so this file keeps
+ * compiling and being checked on its own. A `_Static_assert` ties them together
+ * once arrays.h is included by the build. */
+#define PYIB_FMT_F64 0
+#define PYIB_FMT_I64 1
+#define PYIB_FMT_BOOL 2
+
+/* numpy's defaults. */
+#define PYIB_NP_PRECISION 8
+#define PYIB_NP_LINE_WIDTH 75
+
+/* Positional notation is only chosen when every magnitude is under 1e8, so a
+ * cell is at most `-99999999.99999999`; exponential is at most
+ * `-1.23456789e-308`. 32 covers both with room to spare. */
+#define PYIB_CELL_MAX 32
+
+static bool is_finite_double(double v) { return !isnan(v) && !isinf(v); }
+
+/* The exponent `printf` wrote, from the byte after the `e`. Its own parse
+ * rather than `atoi` so the sign handling is visible and no locale is
+ * consulted; `printf` guarantees a sign and at least two digits. */
+static int parse_exponent(const char *text) {
+    bool negative = *text == '-';
+    if (*text == '+' || *text == '-') {
+        text++;
+    }
+    int value = 0;
+    while (*text >= '0' && *text <= '9') {
+        value = value * 10 + (*text - '0');
+        text++;
+    }
+    return negative ? -value : value;
+}
+
+static const char *non_finite_text(double v) {
+    if (isnan(v)) {
+        return "nan";
+    }
+    return v > 0 ? "inf" : "-inf";
+}
+
+/* Drop trailing zeros, keeping the decimal point -- numpy's `trim='.'`. Every
+ * caller formats with an explicit precision first, so a point is always
+ * present and the integer digits cannot be eaten. */
+static size_t trim_zeros(char *text, size_t len) {
+    while (len > 0 && text[len - 1] == '0') {
+        len--;
+    }
+    text[len] = '\0';
+    return len;
+}
+
+/* How many decimals this value keeps after the trim, capped at the precision.
+ *
+ * numpy asks dragon4 for the shortest digit string that reads back as `v` and
+ * then caps it. Formatting at the cap and stripping the zeros the value did not
+ * need reaches the same answer, because a double never needs fewer digits than
+ * its shortest unique form -- which is what makes this two `snprintf` calls
+ * rather than a digit search like `pyib_format_number`'s.
+ */
+static int decimals_needed(double v, bool exponential) {
+    char buffer[PYIB_CELL_MAX * 2];
+    snprintf(buffer, sizeof buffer, exponential ? "%.*e" : "%.*f",
+             PYIB_NP_PRECISION, v);
+
+    char *mantissa_end = strchr(buffer, 'e');
+    size_t len = mantissa_end ? (size_t)(mantissa_end - buffer) : strlen(buffer);
+    buffer[len] = '\0';
+    len = trim_zeros(buffer, len);
+
+    const char *point = strchr(buffer, '.');
+    return point ? (int)(len - (size_t)(point - buffer) - 1) : 0;
+}
+
+/* Exponential notation when the largest magnitude is big, the smallest is
+ * small, or the two are far enough apart that one positional format cannot show
+ * both. Zeros and non-finites do not vote -- which is why `[0.001, 2.0]` goes
+ * exponential on the ratio while `[0.0001]` alone stays positional. */
+static bool use_exponent(const double *values, size_t count) {
+    double largest = 0.0;
+    double smallest = 0.0;
+    bool seen = false;
+    for (size_t i = 0; i < count; i++) {
+        double magnitude = fabs(values[i]);
+        if (!is_finite_double(values[i]) || magnitude == 0.0) {
+            continue;
+        }
+        if (!seen || magnitude > largest) {
+            largest = magnitude;
+        }
+        if (!seen || magnitude < smallest) {
+            smallest = magnitude;
+        }
+        seen = true;
+    }
+    if (!seen) {
+        return false;
+    }
+    return largest >= 1e8 || smallest < 1e-4 || largest / smallest > 1000.0;
+}
+
+/* One output cell per element, all the same width, right-aligned. */
+typedef struct {
+    char text[PYIB_CELL_MAX];
+} Cell;
+
+static void build_exponential(const double *values, size_t count, Cell *cells,
+                              size_t *width_out) {
+    int precision = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!is_finite_double(values[i])) {
+            continue;
+        }
+        int needed = decimals_needed(values[i], true);
+        if (needed > precision) {
+            precision = needed;
+        }
+    }
+
+    /* The exponent column is as wide as the widest exponent present and never
+     * narrower than two digits, so `[1e-5, 1e-200]` prints `1.e-005` beside
+     * `1.e-200`. That needs its own pass, before any cell can be written. */
+    int exponent_width = 2;
+    for (size_t i = 0; i < count; i++) {
+        if (!is_finite_double(values[i])) {
+            continue;
+        }
+        char buffer[PYIB_CELL_MAX * 2];
+        snprintf(buffer, sizeof buffer, "%.*e", precision, values[i]);
+        const char *marker = strchr(buffer, 'e');
+        int exponent = marker ? parse_exponent(marker + 1) : 0;
+        int digits = 1;
+        for (int magnitude = exponent < 0 ? -exponent : exponent; magnitude >= 10;
+             magnitude /= 10) {
+            digits++;
+        }
+        if (digits > exponent_width) {
+            exponent_width = digits;
+        }
+    }
+
+    size_t width = 0;
+    for (size_t i = 0; i < count; i++) {
+        Cell *cell = &cells[i];
+        if (!is_finite_double(values[i])) {
+            snprintf(cell->text, sizeof cell->text, "%s", non_finite_text(values[i]));
+        } else {
+            char buffer[PYIB_CELL_MAX * 2];
+            snprintf(buffer, sizeof buffer, "%.*e", precision, values[i]);
+            char *marker = strchr(buffer, 'e');
+            int exponent = marker ? parse_exponent(marker + 1) : 0;
+            if (marker) {
+                *marker = '\0';
+            }
+            /* trim='.' keeps the point even with nothing behind it: `1.e+20`. */
+            const char *point = strchr(buffer, '.');
+            snprintf(cell->text, sizeof cell->text, "%s%se%c%0*d", buffer,
+                     point ? "" : ".", exponent < 0 ? '-' : '+', exponent_width,
+                     exponent < 0 ? -exponent : exponent);
+        }
+        size_t len = strlen(cell->text);
+        if (len > width) {
+            width = len;
+        }
+    }
+
+    /* Right-align every cell in the shared column. Positional mode pads as it
+     * builds, because its padding splits around the point; here the cell is
+     * atomic, so the alignment is a pass of its own. */
+    for (size_t i = 0; i < count; i++) {
+        char padded[PYIB_CELL_MAX];
+        snprintf(padded, sizeof padded, "%*s", (int)width, cells[i].text);
+        memcpy(cells[i].text, padded, sizeof padded);
+    }
+    *width_out = width;
+}
+
+static void build_positional(const double *values, size_t count, Cell *cells,
+                             size_t *width_out) {
+    /* Split each number at its point so the columns size separately. The head
+     * carries the sign, so one negative anywhere widens every element. */
+    size_t head_width = 0;
+    size_t tail_width = 0;
+    for (size_t i = 0; i < count; i++) {
+        Cell *cell = &cells[i];
+        if (!is_finite_double(values[i])) {
+            cell->text[0] = '\0';
+            continue;
+        }
+        char buffer[PYIB_CELL_MAX * 2];
+        int written = snprintf(buffer, sizeof buffer, "%.*f", PYIB_NP_PRECISION,
+                               values[i]);
+        trim_zeros(buffer, (size_t)written);
+        const char *point = strchr(buffer, '.');
+        size_t head = (size_t)(point - buffer);
+        size_t tail = strlen(point + 1);
+        if (head > head_width) {
+            head_width = head;
+        }
+        if (tail > tail_width) {
+            tail_width = tail;
+        }
+        snprintf(cell->text, sizeof cell->text, "%s", buffer);
+    }
+
+    size_t width = head_width + 1 + tail_width;
+    for (size_t i = 0; i < count; i++) {
+        if (!is_finite_double(values[i])) {
+            size_t len = strlen(non_finite_text(values[i]));
+            if (len > width) {
+                width = len;
+            }
+        }
+    }
+
+    /* Second pass: pad each number to the shared columns, then right-align the
+     * whole cell. A non-finite has no point, so it is only right-aligned. */
+    for (size_t i = 0; i < count; i++) {
+        Cell *cell = &cells[i];
+        char padded[PYIB_CELL_MAX];
+        if (!is_finite_double(values[i])) {
+            snprintf(padded, sizeof padded, "%*s", (int)width,
+                     non_finite_text(values[i]));
+        } else {
+            char *point = strchr(cell->text, '.');
+            *point = '\0';
+            snprintf(padded, sizeof padded, "%*s.%-*s", (int)head_width, cell->text,
+                     (int)tail_width, point + 1);
+        }
+        snprintf(cell->text, sizeof cell->text, "%*s", (int)width, padded);
+    }
+    *width_out = width;
+}
+
+
+/* ------------------------------------------------------- integers and bools */
+
+/* An integer column is the simple case: no notation to choose and no point to
+ * align, so the width is the widest cell and everything is right-justified.
+ * The sign rides in the width, which is why `[-1 22]` needs no space of its
+ * own while `[  1  22 333]` does. */
+static void build_integer(const int64_t *values, size_t count, Cell *cells,
+                          size_t *width_out) {
+    size_t width = 0;
+    for (size_t i = 0; i < count; i++) {
+        snprintf(cells[i].text, sizeof cells[i].text, "%lld", (long long)values[i]);
+        size_t len = strlen(cells[i].text);
+        if (len > width) {
+            width = len;
+        }
+    }
+    for (size_t i = 0; i < count; i++) {
+        char padded[PYIB_CELL_MAX];
+        snprintf(padded, sizeof padded, "%*s", (int)width, cells[i].text);
+        memcpy(cells[i].text, padded, sizeof padded);
+    }
+    *width_out = width;
+}
+
+/* A bool array is a column of five, whatever it holds: `[ True False]`, and
+ * `[ True]` for one element too. The width is `len("False")` rather than the
+ * widest word actually present -- an all-True array still pads -- which is
+ * numpy's `BoolFormat` and is checked against it. */
+static void build_boolean(const uint8_t *values, size_t count, Cell *cells,
+                          size_t *width_out) {
+    const size_t width = 5;
+    for (size_t i = 0; i < count; i++) {
+        snprintf(cells[i].text, sizeof cells[i].text, "%*s", (int)width,
+                 values[i] ? "True" : "False");
+    }
+    *width_out = width;
+}
+
+/* ------------------------------------------------------------- emission */
+
+/* The output cursor. `put` writes a byte if it fits and counts it either way,
+ * so the return is the length the caller would need -- `snprintf`'s contract,
+ * which is what lets a caller size the buffer with a first call. */
+typedef struct {
+    char *out;
+    size_t cap;
+    size_t written;
+    size_t line_len;
+} Emitter;
+
+static void put(Emitter *e, char ch) {
+    if (e->written + 1 < e->cap) {
+        e->out[e->written] = ch;
+    }
+    e->written++;
+    e->line_len++;
+}
+
+static void put_text(Emitter *e, const char *text) {
+    for (const char *p = text; *p; p++) {
+        put(e, *p);
+    }
+}
+
+/* Greedy fill at `PYIB_NP_LINE_WIDTH`, reserving the column the closing bracket
+ * will take, with continuation lines indented to `indent` and the column
+ * padding dropped from a line that ends in it.
+ *
+ * `indent` is 1 for a 1-D array, whose continuations line up under the opening
+ * bracket, and 2 for a row of a 2-D one, which has two brackets above it. */
+static void emit_row(Emitter *e, const Cell *cells, size_t count, size_t indent) {
+    put(e, '[');
+    for (size_t i = 0; i < count; i++) {
+        size_t cell_len = strlen(cells[i].text);
+        size_t piece = i == 0 ? cell_len : cell_len + 1;
+        if (i > 0 && e->line_len + piece > PYIB_NP_LINE_WIDTH - 1) {
+            /* The column padding is dropped from a line that ends in it. Counted
+             * off the *cell* rather than read back out of the buffer, because
+             * this function also runs with `cap == 0` to size the output, and a
+             * strip that inspected written bytes would then not happen -- so the
+             * size pass would return one more than the fill pass writes, which
+             * is a trailing NUL in whatever the caller prints. */
+            size_t trailing = 0;
+            const char *previous = cells[i - 1].text;
+            size_t previous_len = strlen(previous);
+            while (trailing < previous_len && previous[previous_len - 1 - trailing] == ' ') {
+                trailing++;
+            }
+            e->written -= trailing;
+            put(e, '\n');
+            e->line_len = 0;
+            for (size_t j = 0; j < indent; j++) {
+                put(e, ' ');
+            }
+        } else if (i > 0) {
+            put(e, ' ');
+        }
+        put_text(e, cells[i].text);
+    }
+    put(e, ']');
+}
+
+/* `rows` x `columns` of cells, or `columns == 0` for a flat one. A 2-D array is
+ * its rows one per line, each indented under the outer bracket. */
+static size_t emit_cells(const Cell *cells, int64_t rows, int64_t columns, char *out,
+                         size_t cap) {
+    Emitter e = {out, cap, 0, 0};
+    if (columns == 0) {
+        emit_row(&e, cells, (size_t)rows, 1);
+    } else {
+        put(&e, '[');
+        for (int64_t row = 0; row < rows; row++) {
+            if (row > 0) {
+                put(&e, '\n');
+                e.line_len = 0;
+                put(&e, ' ');
+            }
+            emit_row(&e, cells + row * columns, (size_t)columns, 2);
+        }
+        put(&e, ']');
+    }
+    if (cap > 0) {
+        out[e.written < cap ? e.written : cap - 1] = '\0';
+    }
+    return e.written;
+}
+
+/* ---------------------------------------------------------------- entries */
+
+/* Bytes of scratch the formatters need for `count` elements. The caller owns
+ * that buffer, so this file allocates nothing. */
+size_t pyib_array_format_scratch(size_t count) { return count * sizeof(Cell); }
+
+/* Render `count` doubles, laid out `rows` x `columns`, as `str(np.array(...))`
+ * would. `columns == 0` is a flat array. Writes at most `cap` bytes including
+ * the NUL and returns the length the full text needs.
+ *
+ * The cells are built over the *whole* array before any of them is emitted,
+ * which is the point: notation, precision and width are shared, so a 2-D array
+ * aligns down its columns as well as across its rows.
+ */
+static size_t format_shaped(int32_t dtype, const void *values, int64_t rows,
+                            int64_t columns, void *scratch, char *out, size_t cap) {
+    size_t count = (size_t)(columns == 0 ? rows : rows * columns);
+    if (count == 0) {
+        if (cap > 0) {
+            snprintf(out, cap, "[]");
+        }
+        return 2;
+    }
+    Cell *cells = (Cell *)scratch;
+    size_t width = 0;
+    switch (dtype) {
+    case PYIB_FMT_I64:
+        build_integer((const int64_t *)values, count, cells, &width);
+        break;
+    case PYIB_FMT_BOOL:
+        build_boolean((const uint8_t *)values, count, cells, &width);
+        break;
+    default:
+        if (use_exponent((const double *)values, count)) {
+            build_exponential((const double *)values, count, cells, &width);
+        } else {
+            build_positional((const double *)values, count, cells, &width);
+        }
+        break;
+    }
+    return emit_cells(cells, rows, columns, out, cap);
+}
+
+size_t pyib_array_format_shaped(int32_t dtype, const void *values, int64_t rows,
+                                int64_t columns, void *scratch, char *out, size_t cap) {
+    return format_shaped(dtype, values, rows, columns, scratch, out, cap);
+}
+
+size_t pyib_array_format_f64(const double *values, size_t count, void *scratch,
+                             char *out, size_t cap) {
+    return format_shaped(PYIB_FMT_F64, values, (int64_t)count, 0, scratch, out, cap);
+}
+
+size_t pyib_array_format_i64(const int64_t *values, size_t count, void *scratch,
+                             char *out, size_t cap) {
+    return format_shaped(PYIB_FMT_I64, values, (int64_t)count, 0, scratch, out, cap);
+}
+
+size_t pyib_array_format_bool(const uint8_t *values, size_t count, void *scratch,
+                              char *out, size_t cap) {
+    return format_shaped(PYIB_FMT_BOOL, values, (int64_t)count, 0, scratch, out, cap);
+}

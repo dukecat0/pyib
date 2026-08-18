@@ -1,0 +1,177 @@
+/* A tiny interpreter over `runtime/arrays.c`, so a program can be run against
+ * the array runtime and against numpy and the two diffed.
+ *
+ * Test scaffolding, not runtime: it lives here rather than in runtime/ because
+ * nothing compiled by pyib will ever contain it. One command per line on stdin,
+ * one line of output per command that produces any. Every command that builds
+ * an array pushes it, so commands refer to earlier results by index.
+ *
+ * See `check_arrays.py`, which generates the programs and mirrors them in
+ * numpy.
+ */
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "arrays.h"
+
+/* arrays.c bumps the collector's allocation counter. Standalone there is no
+ * collector, so the counter is defined here and read by nothing. */
+int32_t pyib_gc_allocated = 0;
+
+#define MAX_ARRAYS 4096
+
+static double stack[MAX_ARRAYS];
+static int stack_size = 0;
+
+static void push(double id) {
+    if (stack_size >= MAX_ARRAYS) {
+        fprintf(stderr, "driver: too many arrays\n");
+        exit(1);
+    }
+    stack[stack_size++] = id;
+}
+
+static double at(int index) {
+    if (index < 0 || index >= stack_size) {
+        fprintf(stderr, "driver: bad array index %d\n", index);
+        exit(1);
+    }
+    return stack[index];
+}
+
+static void emit(double id) {
+    int32_t needed = pyib_array_text(id, NULL, 0);
+    char *text = malloc((size_t)needed + 1);
+    pyib_array_text(id, text, needed + 1);
+    printf("%s\n", text);
+    free(text);
+}
+
+/* A double printed so the Python side can compare exactly: shortest form that
+ * round-trips, which `%.17g` guarantees. The comparison is on the parsed value,
+ * so the spelling only has to be lossless. */
+static void emit_double(double value) { printf("%.17g\n", value); }
+
+int main(void) {
+    char line[4096];
+    while (fgets(line, sizeof line, stdin)) {
+        char command[32];
+        if (sscanf(line, "%31s", command) != 1) {
+            continue;
+        }
+        const char *rest = line + strlen(command);
+
+        if (strcmp(command, "zeros") == 0) {
+            long long n;
+            sscanf(rest, "%lld", &n);
+            push(pyib_array_zeros((double)n));
+        } else if (strcmp(command, "ones") == 0) {
+            long long n;
+            sscanf(rest, "%lld", &n);
+            push(pyib_array_ones((double)n));
+        } else if (strcmp(command, "arange") == 0) {
+            double start, stop, step;
+            int dtype;
+            sscanf(rest, "%lf %lf %lf %d", &start, &stop, &step, &dtype);
+            push(pyib_array_arange(start, stop, step, dtype));
+        } else if (strcmp(command, "linspace") == 0) {
+            double a, b;
+            long long n;
+            sscanf(rest, "%lf %lf %lld", &a, &b, &n);
+            push(pyib_array_linspace(a, b, (double)n));
+        } else if (strcmp(command, "fromlist") == 0) {
+            int dtype;
+            long long n;
+            int consumed = 0;
+            sscanf(rest, "%d %lld%n", &dtype, &n, &consumed);
+            const char *cursor = rest + consumed;
+            double id = pyib_array_new(dtype, 1, (double)n, 0);
+            for (long long i = 0; i < n; i++) {
+                double value = 0;
+                int step = 0;
+                sscanf(cursor, "%lf%n", &value, &step);
+                cursor += step;
+                pyib_array_set(id, (double)i, value);
+            }
+            push(id);
+        } else if (strcmp(command, "binop") == 0) {
+            int a, b, op;
+            sscanf(rest, "%d %d %d", &a, &b, &op);
+            push(pyib_array_binop(at(a), at(b), op));
+        } else if (strcmp(command, "unary") == 0) {
+            int a, op;
+            sscanf(rest, "%d %d", &a, &op);
+            push(pyib_array_unary(at(a), op));
+        } else if (strcmp(command, "slice") == 0) {
+            int a;
+            long long start, stop, step;
+            sscanf(rest, "%d %lld %lld %lld", &a, &start, &stop, &step);
+            push(pyib_array_slice(at(a), (double)start, (double)stop, (double)step));
+        } else if (strcmp(command, "reshape") == 0) {
+            int a, ndim;
+            long long rows, columns;
+            sscanf(rest, "%d %d %lld %lld", &a, &ndim, &rows, &columns);
+            push(pyib_array_reshape(at(a), ndim, (double)rows, (double)columns));
+        } else if (strcmp(command, "transpose") == 0) {
+            int a;
+            sscanf(rest, "%d", &a);
+            push(pyib_array_transpose(at(a)));
+        } else if (strcmp(command, "row") == 0) {
+            int a;
+            long long index;
+            sscanf(rest, "%d %lld", &a, &index);
+            push(pyib_array_row(at(a), (double)index));
+        } else if (strcmp(command, "copy") == 0) {
+            int a;
+            sscanf(rest, "%d", &a);
+            push(pyib_array_copy(at(a)));
+        } else if (strcmp(command, "setitem") == 0) {
+            int a;
+            long long index;
+            double value;
+            sscanf(rest, "%d %lld %lf", &a, &index, &value);
+            pyib_array_set(at(a), (double)index, value);
+        } else if (strcmp(command, "print") == 0) {
+            int a;
+            sscanf(rest, "%d", &a);
+            emit(at(a));
+        } else if (strcmp(command, "sum") == 0) {
+            int a;
+            sscanf(rest, "%d", &a);
+            emit_double(pyib_array_sum(at(a)));
+        } else if (strcmp(command, "mean") == 0) {
+            int a;
+            sscanf(rest, "%d", &a);
+            emit_double(pyib_array_mean(at(a)));
+        } else if (strcmp(command, "extreme") == 0) {
+            int a, want_max;
+            sscanf(rest, "%d %d", &a, &want_max);
+            emit_double(pyib_array_extreme(at(a), want_max != 0));
+        } else if (strcmp(command, "shape") == 0) {
+            int a;
+            sscanf(rest, "%d", &a);
+            char text[64];
+            pyib_array_shape_text(at(a), text, (int32_t)sizeof text);
+            printf("%s\n", text);
+        } else if (strcmp(command, "dtype") == 0) {
+            int a;
+            sscanf(rest, "%d", &a);
+            int32_t dtype = pyib_array_dtype(at(a));
+            printf("%s\n", dtype == PYIB_DTYPE_F64  ? "float64"
+                           : dtype == PYIB_DTYPE_I64 ? "int64"
+                                                     : "bool");
+        } else if (strcmp(command, "size") == 0) {
+            int a;
+            sscanf(rest, "%d", &a);
+            printf("%lld %d\n", (long long)pyib_array_size(at(a)),
+                   pyib_array_ndim(at(a)));
+        } else {
+            fprintf(stderr, "driver: unknown command '%s'\n", command);
+            return 1;
+        }
+        fflush(stdout);
+    }
+    return 0;
+}

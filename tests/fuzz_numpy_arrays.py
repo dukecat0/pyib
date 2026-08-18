@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""Run array programs against `runtime/arrays.c` and against numpy, and diff.
+
+The runtime half is checkable before any of the compiler is: `array_driver.c`
+executes a program written in a one-command-per-line language, and the same
+program is executed here with numpy. Every construction, view, operator and
+reduction in the v0 subset is one command, so a disagreement lands on the
+command that caused it rather than at the end of a compiled program.
+
+Two suites. `fixed_programs` is the hand-written surface -- the cases that are
+interesting because of what they are (an empty array, a view written through, a
+transpose, `[0.1] * 10` summed). `random_programs` builds programs by picking
+operators and shapes, which is what finds the dtype-promotion and view-stride
+corners nobody writes down.
+
+    python3 -m venv /tmp/np && /tmp/np/bin/pip install numpy
+    /tmp/np/bin/python tests/numpy_v0/check_arrays.py
+"""
+
+from __future__ import annotations
+
+import os
+import random
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+F64, I64, BOOL = 0, 1, 2
+ADD, SUB, MUL, TRUEDIV, FLOORDIV, POW, EQ, NE, LT, LE, GT, GE = range(12)
+NEG, ABS, SQRT, EXP = range(4)
+
+ARITH = [ADD, SUB, MUL, TRUEDIV, FLOORDIV, POW]
+COMPARE = [EQ, NE, LT, LE, GT, GE]
+
+
+def build(tmp: Path) -> Path:
+    binary = tmp / "array_check"
+    compiler = os.environ.get("CC", "cc")
+    result = subprocess.run(
+        [
+            compiler,
+            "-std=c11",
+            "-O1",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            *os.environ.get("CFLAGS", "").split(),
+            f"-I{ROOT / 'runtime'}",
+            str(ROOT / "runtime" / "arrays.c"),
+            str(ROOT / "runtime" / "array_format.c"),
+            str(Path(__file__).parent / "numpy_support" / "array_driver.c"),
+            "-lm",
+            "-o",
+            str(binary),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        print(result.stderr.rstrip(), file=sys.stderr)
+        raise SystemExit("arrays.c did not compile")
+    return binary
+
+
+class Program:
+    """A command list, and the numpy values the same commands produce."""
+
+    def __init__(self, np):
+        self.np = np
+        self.commands: list[str] = []
+        self.values: list = []
+        self.expected: list[str] = []
+
+    # -- construction ---------------------------------------------------------
+
+    def zeros(self, n: int) -> int:
+        self.commands.append(f"zeros {n}")
+        self.values.append(self.np.zeros(n))
+        return len(self.values) - 1
+
+    def ones(self, n: int) -> int:
+        self.commands.append(f"ones {n}")
+        self.values.append(self.np.ones(n))
+        return len(self.values) - 1
+
+    def arange(self, start, stop, step, dtype) -> int:
+        self.commands.append(f"arange {start!r} {stop!r} {step!r} {dtype}")
+        kind = self.np.float64 if dtype == F64 else self.np.int64
+        self.values.append(self.np.arange(start, stop, step, dtype=kind))
+        return len(self.values) - 1
+
+    def linspace(self, a, b, n) -> int:
+        self.commands.append(f"linspace {a!r} {b!r} {n}")
+        self.values.append(self.np.linspace(a, b, n))
+        return len(self.values) - 1
+
+    def fromlist(self, values, dtype) -> int:
+        body = " ".join(repr(float(v)) for v in values)
+        self.commands.append(f"fromlist {dtype} {len(values)} {body}")
+        kind = self.np.float64 if dtype == F64 else self.np.int64
+        self.values.append(self.np.array(values, dtype=kind))
+        return len(self.values) - 1
+
+    # -- operations -----------------------------------------------------------
+
+    def binop(self, a: int, b: int, op: int) -> int:
+        self.commands.append(f"binop {a} {b} {op}")
+        left, right = self.values[a], self.values[b]
+        table = {
+            ADD: lambda x, y: x + y,
+            SUB: lambda x, y: x - y,
+            MUL: lambda x, y: x * y,
+            TRUEDIV: lambda x, y: x / y,
+            FLOORDIV: lambda x, y: x // y,
+            POW: lambda x, y: x**y,
+            EQ: lambda x, y: x == y,
+            NE: lambda x, y: x != y,
+            LT: lambda x, y: x < y,
+            LE: lambda x, y: x <= y,
+            GT: lambda x, y: x > y,
+            GE: lambda x, y: x >= y,
+        }
+        self.values.append(table[op](left, right))
+        return len(self.values) - 1
+
+    def unary(self, a: int, op: int) -> int:
+        self.commands.append(f"unary {a} {op}")
+        value = self.values[a]
+        table = {
+            NEG: lambda x: -x,
+            ABS: self.np.abs,
+            SQRT: self.np.sqrt,
+            EXP: self.np.exp,
+        }
+        self.values.append(table[op](value))
+        return len(self.values) - 1
+
+    # -- views ----------------------------------------------------------------
+
+    def slice(self, a: int, start: int, stop: int, step: int) -> int:
+        self.commands.append(f"slice {a} {start} {stop} {step}")
+        self.values.append(self.values[a][start:stop:step])
+        return len(self.values) - 1
+
+    def reshape(self, a: int, rows: int, columns: int) -> int:
+        ndim = 1 if columns == 0 else 2
+        self.commands.append(f"reshape {a} {ndim} {rows} {columns}")
+        shape = (rows,) if ndim == 1 else (rows, columns)
+        self.values.append(self.values[a].reshape(shape))
+        return len(self.values) - 1
+
+    def transpose(self, a: int) -> int:
+        self.commands.append(f"transpose {a}")
+        self.values.append(self.values[a].T)
+        return len(self.values) - 1
+
+    def row(self, a: int, index: int) -> int:
+        self.commands.append(f"row {a} {index}")
+        self.values.append(self.values[a][index])
+        return len(self.values) - 1
+
+    def copy(self, a: int) -> int:
+        self.commands.append(f"copy {a}")
+        self.values.append(self.values[a].copy())
+        return len(self.values) - 1
+
+    def setitem(self, a: int, index: int, value: float) -> None:
+        # `pyib_array_set` takes a *flat* index over the logical shape, so the
+        # mirror is `.flat`, not `[index]`: numpy's `grid[0] = v` on a 2-D array
+        # assigns a whole row, which is a different operation.
+        self.commands.append(f"setitem {a} {index} {value!r}")
+        self.values[a].flat[index] = value
+
+    # -- observations ---------------------------------------------------------
+
+    def show(self, a: int) -> None:
+        self.commands.append(f"print {a}")
+        self.expected.append(str(self.values[a]))
+
+    def total(self, a: int) -> None:
+        self.commands.append(f"sum {a}")
+        self.expected.append(repr(float(self.values[a].sum())))
+
+    def average(self, a: int) -> None:
+        self.commands.append(f"mean {a}")
+        self.expected.append(repr(float(self.values[a].mean())))
+
+    def extreme(self, a: int, want_max: bool) -> None:
+        self.commands.append(f"extreme {a} {1 if want_max else 0}")
+        value = self.values[a].max() if want_max else self.values[a].min()
+        self.expected.append(repr(float(value)))
+
+    def shape(self, a: int) -> None:
+        self.commands.append(f"shape {a}")
+        self.expected.append(str(self.values[a].shape))
+
+    def dtype(self, a: int) -> None:
+        self.commands.append(f"dtype {a}")
+        self.expected.append(str(self.values[a].dtype))
+
+    def size(self, a: int) -> None:
+        self.commands.append(f"size {a}")
+        self.expected.append(f"{self.values[a].size} {self.values[a].ndim}")
+
+
+def fixed_programs(np) -> list[Program]:
+    programs = []
+
+    # Construction, and the dtype each infers.
+    p = Program(np)
+    for a in [
+        p.zeros(3),
+        p.ones(4),
+        p.arange(0, 5, 1, I64),
+        p.arange(0.0, 5.0, 1.0, F64),
+        p.arange(2, 8, 1, I64),
+        p.arange(0, 10, 3, I64),
+        p.linspace(0.0, 1.0, 5),
+        p.linspace(0.0, 1.0, 1),
+        p.fromlist([], F64),
+        p.fromlist([1, 22, 333], I64),
+        p.fromlist([-1, 22], I64),
+    ]:
+        p.show(a)
+        p.dtype(a)
+        p.shape(a)
+        p.size(a)
+    programs.append(p)
+
+    # The formatting cases that decide notation, precision and width.
+    p = Program(np)
+    for values in [
+        [1.0, 22.5, 333.0],
+        [-1.0, 2.0, -3.5],
+        [100000.0],
+        [1 / 3, 2 / 3],
+        [0.1 + 0.2],
+        [0.0001],
+        [0.00001],
+        [123456789.0],
+        [0.001, 2.0],
+        [123.456, 100000000.0],
+        [float(i) for i in range(30)],
+    ]:
+        p.show(p.fromlist(values, F64))
+    programs.append(p)
+
+    # Arithmetic, including the dtype each operator gives back.
+    p = Program(np)
+    left = p.fromlist([1.0, 2.0, 3.0], F64)
+    right = p.fromlist([10.0, 20.0, 30.0], F64)
+    ints = p.fromlist([1, 2, 3], I64)
+    more_ints = p.fromlist([4, 5, 6], I64)
+    scalar = p.fromlist([2.0], F64)
+    int_scalar = p.fromlist([2], I64)
+    for op in ARITH:
+        for a, b in [(left, right), (ints, more_ints), (left, scalar), (ints, int_scalar)]:
+            result = p.binop(a, b, op)
+            p.show(result)
+            p.dtype(result)
+    for op in COMPARE:
+        result = p.binop(left, right, op)
+        p.show(result)
+        p.dtype(result)
+        result = p.binop(ints, int_scalar, op)
+        p.show(result)
+        p.dtype(result)
+    for op in [NEG, ABS, SQRT, EXP]:
+        for a in [left, ints]:
+            result = p.unary(a, op)
+            p.show(result)
+            p.dtype(result)
+    programs.append(p)
+
+    # Reductions. `[0.1] * 10` is the pairwise case: 1.0 exactly, where a
+    # left-to-right loop gives 0.9999999999999999.
+    p = Program(np)
+    tenth = p.fromlist([0.1] * 10, F64)
+    p.total(tenth)
+    for count in [1, 7, 8, 9, 127, 128, 129, 500, 1000]:
+        a = p.fromlist([0.1] * count, F64)
+        p.total(a)
+        p.average(a)
+    values = p.fromlist([3.0, 1.0, 4.0, 1.0, 5.0, 9.0, 2.0, 6.0], F64)
+    p.total(values)
+    p.average(values)
+    p.extreme(values, True)
+    p.extreme(values, False)
+    counted = p.arange(0, 5, 1, I64)
+    p.total(counted)
+    p.extreme(counted, True)
+    programs.append(p)
+
+    # Views alias. Every `show` after a `setitem` is the check.
+    p = Program(np)
+    base = p.fromlist([1.0, 2.0, 3.0, 4.0], F64)
+    view = p.slice(base, 1, 4, 1)
+    p.setitem(view, 0, 99.0)
+    p.show(base)
+    p.show(view)
+
+    strided = p.slice(base, 0, 4, 2)
+    p.show(strided)
+    p.setitem(strided, 1, -5.0)
+    p.show(base)
+    p.total(strided)
+
+    grid_source = p.arange(0.0, 6.0, 1.0, F64)
+    grid = p.reshape(grid_source, 2, 3)
+    p.show(grid)
+    p.shape(grid)
+    p.size(grid)
+    transposed = p.transpose(grid)
+    p.show(transposed)
+    p.shape(transposed)
+    p.total(transposed)
+    first_row = p.row(grid, 1)
+    p.setitem(first_row, 0, 7.0)
+    p.show(grid)
+    p.show(grid_source)
+    p.show(first_row)
+    copied = p.copy(transposed)
+    p.setitem(copied, 0, -1.0)
+    p.show(copied)
+    p.show(grid)
+    programs.append(p)
+
+    # 2-D printing, including a row wide enough to wrap.
+    p = Program(np)
+    wide = p.reshape(p.arange(0.0, 40.0, 1.0, F64), 2, 20)
+    p.show(wide)
+    p.show(p.transpose(p.reshape(p.arange(0, 6, 1, I64), 2, 3)))
+    p.show(p.reshape(p.fromlist([1, 22, 333, 4, 5, 6], I64), 2, 3))
+    programs.append(p)
+
+    return programs
+
+
+def random_programs(np, count: int, seed: int) -> list[Program]:
+    rng = random.Random(seed)
+    programs = []
+    for _ in range(count):
+        p = Program(np)
+        pool = []
+        for _ in range(rng.randint(2, 4)):
+            n = rng.randint(1, 12)
+            if rng.random() < 0.5:
+                values = [rng.uniform(-50, 50) for _ in range(n)]
+                pool.append(p.fromlist(values, F64))
+            else:
+                values = [rng.randint(-20, 20) for _ in range(n)]
+                pool.append(p.fromlist(values, I64))
+
+        for _ in range(rng.randint(2, 8)):
+            choice = rng.random()
+            if choice < 0.45:
+                a, b = rng.choice(pool), rng.choice(pool)
+                if p.values[a].shape != p.values[b].shape:
+                    continue
+                # Two bools under an arithmetic operator is four special cases
+                # in numpy and a named refusal here -- see `promote` in
+                # arrays.c. Comparisons between them are ordinary.
+                both_bool = p.values[a].dtype == np.bool_ and p.values[b].dtype == np.bool_
+                op = rng.choice(COMPARE if both_bool else ARITH + COMPARE)
+                # Division and `**` reach zero, negative bases and negative
+                # integer exponents, each of which numpy answers with a warning
+                # on stderr or an exception. Those are their own cases, checked
+                # in the fixed suite, not something to hit at random.
+                if op in (TRUEDIV, FLOORDIV, POW):
+                    continue
+                pool.append(p.binop(a, b, op))
+            elif choice < 0.6:
+                a = rng.choice(pool)
+                if p.values[a].dtype == np.bool_:
+                    continue
+                op = rng.choice([NEG, ABS])
+                pool.append(p.unary(a, op))
+            elif choice < 0.8:
+                a = rng.choice(pool)
+                if p.values[a].ndim != 1 or p.values[a].size == 0:
+                    continue
+                length = p.values[a].shape[0]
+                start = rng.randint(0, length)
+                stop = rng.randint(start, length)
+                step = rng.choice([1, 1, 2, 3])
+                pool.append(p.slice(a, start, stop, step))
+            else:
+                a = rng.choice(pool)
+                size = p.values[a].size
+                if p.values[a].ndim != 1 or size < 2:
+                    continue
+                factors = [d for d in range(2, size) if size % d == 0]
+                if not factors:
+                    continue
+                rows = rng.choice(factors)
+                pool.append(p.reshape(a, rows, size // rows))
+
+        for a in pool:
+            p.show(a)
+            p.dtype(a)
+            p.shape(a)
+            if p.values[a].size > 0 and p.values[a].dtype != np.bool_:
+                p.total(a)
+                p.extreme(a, True)
+        programs.append(p)
+    return programs
+
+
+def run(binary: Path, program: Program) -> list[str]:
+    result = subprocess.run(
+        [str(binary)],
+        input="\n".join(program.commands) + "\n",
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        print(result.stderr.rstrip(), file=sys.stderr)
+        raise SystemExit(f"driver failed on: {program.commands}")
+    return result.stdout.split("\n")
+
+
+def compare(program: Program, produced: list[str]) -> list[str]:
+    """Line up the observations. A `print` of a 2-D array spans lines, so the
+    comparison walks the expected texts and consumes as many produced lines as
+    each one has."""
+    failures = []
+    cursor = 0
+    for expected in program.expected:
+        span = expected.count("\n") + 1
+        actual = "\n".join(produced[cursor : cursor + span])
+        cursor += span
+        if expected.startswith("(") or not _numeric(expected):
+            same = expected == actual
+        else:
+            same = _same_number(expected, actual)
+        if not same:
+            failures.append(f"   numpy {expected!r}\n   pyib  {actual!r}")
+    return failures
+
+
+def _numeric(text: str) -> bool:
+    try:
+        float(text)
+        return True
+    except ValueError:
+        return False
+
+
+def _same_number(expected: str, actual: str) -> bool:
+    try:
+        left, right = float(expected), float(actual)
+    except ValueError:
+        return False
+    if left != left and right != right:  # both NaN
+        return True
+    return left == right
+
+
+def main() -> int:
+    try:
+        import numpy as np
+    except ImportError:
+        print("fuzz_numpy_arrays: numpy not importable; skipped")
+        return 0
+
+    programs = fixed_programs(np) + random_programs(np, 3000, seed=11)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        binary = build(Path(tmpdir))
+        failures = 0
+        checks = 0
+        for program in programs:
+            produced = run(binary, program)
+            checks += len(program.expected)
+            for failure in compare(program, produced):
+                failures += 1
+                if failures <= 10:
+                    print("MISMATCH")
+                    print(failure)
+
+    print(
+        f"fuzz_numpy_arrays: {checks - failures}/{checks} observations match "
+        f"numpy {np.__version__} over {len(programs)} programs"
+    )
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

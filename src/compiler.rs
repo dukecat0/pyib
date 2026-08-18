@@ -43,6 +43,10 @@ mod ir_codegen;
 mod iteration;
 mod lists;
 mod generators;
+/// `numpy` codegen. Its own module for the reason `sets.rs` is: the array is
+/// its own table with its own rules, and every emitter here is one call into
+/// runtime/arrays.c rather than a loop the compiler owns.
+mod numpy_builtins;
 mod objects;
 mod ops;
 mod os_builtins;
@@ -86,6 +90,7 @@ use ir_codegen::*;
 use iteration::*;
 use lists::*;
 use generators::*;
+use numpy_builtins::*;
 use objects::*;
 use ops::*;
 use os_builtins::*;

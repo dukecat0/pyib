@@ -1,0 +1,125 @@
+/* runtime/arrays.h -- the array table's interface.
+ *
+ * Its own header rather than lines in `pyib_rt.h` for the reason `pool.h` and
+ * `pyib_id.h` are their own, plus one specific to this table: `arrays.c`
+ * includes nothing but this and `pyib_id.h`, which is what lets
+ * `tests/fuzz_numpy_arrays.py` compile it with a small driver and check it
+ * against numpy with no runtime linked at all. `pyib_rt.h` includes this file,
+ * so every other runtime source still sees the declarations, and
+ * `src/runtime_api.rs` mirrors them -- which is what makes a function declared
+ * there and missing here a link error during `cargo build` rather than a
+ * miscompile found later.
+ *
+ * IDS. An array is named the way every other table names a row: a packed
+ * `{index, generation}` double, so a stale id trips its generation check
+ * instead of reading whatever occupies the row now.
+ */
+
+#ifndef PYIB_ARRAYS_H
+#define PYIB_ARRAYS_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+
+/* v0 is 1-D and 2-D. Growing this means shape and stride stop being inline
+ * pairs, which is the change, not the constant. */
+#define PYIB_ARRAY_MAX_NDIM 2
+
+/* The dtypes, ordered by numpy's promotion: bool loses to int64, int64 loses to
+ * float64. `promote` in arrays.c depends on nothing but that order. */
+#define PYIB_DTYPE_F64 0
+#define PYIB_DTYPE_I64 1
+#define PYIB_DTYPE_BOOL 2
+
+/* Binary operators. The comparisons sit above `PYIB_OP_EQ` so one test tells
+ * the result-dtype rule which group an operator is in. */
+#define PYIB_OP_ADD 0
+#define PYIB_OP_SUB 1
+#define PYIB_OP_MUL 2
+#define PYIB_OP_TRUEDIV 3
+#define PYIB_OP_FLOORDIV 4
+#define PYIB_OP_POW 5
+#define PYIB_OP_EQ 6
+#define PYIB_OP_NE 7
+#define PYIB_OP_LT 8
+#define PYIB_OP_LE 9
+#define PYIB_OP_GT 10
+#define PYIB_OP_GE 11
+
+#define PYIB_UNARY_NEG 0
+#define PYIB_UNARY_ABS 1
+#define PYIB_UNARY_SQRT 2
+#define PYIB_UNARY_EXP 3
+
+/* The columns the collector walks. A NULL `data` is a dead row; `bases[id]` is
+ * the row whose buffer this one borrows, or -1. */
+extern void **pyib_array_data;
+extern int32_t *pyib_array_bases;
+extern uint32_t *pyib_array_gens;
+extern int32_t pyib_next_array_id;
+
+/* THE ABI. Every id below is a packed `{index, generation}` double and so is
+ * every count, because that is what generated code has in hand at a call site --
+ * the convention pyib_rt.h's header comment states. The implementation inside
+ * arrays.c works in row indices and `int64_t` extents; `array_index` is the one
+ * conversion, and where a stale id is caught. */
+
+/* Report an unrecoverable array fault: a line on stderr and exit(1). */
+void pyib_array_trap(const char *message);
+
+double pyib_array_new(int32_t dtype, int32_t ndim, double rows, double columns);
+double pyib_array_zeros(double count);
+double pyib_array_ones(double count);
+double pyib_array_arange(double start, double stop, double step, int32_t dtype);
+double pyib_array_linspace(double start, double stop, double count);
+double pyib_array_copy(double id);
+
+/* Views. Each shares the base's buffer, so a write through one is visible
+ * through the other -- which is why the collector marks base through view. */
+double pyib_array_slice(double id, double start, double stop, double step);
+double pyib_array_row(double id, double row);
+double pyib_array_reshape(double id, int32_t ndim, double rows, double columns);
+double pyib_array_transpose(double id);
+
+double pyib_array_binop(double left, double right, int32_t op);
+double pyib_array_unary(double id, int32_t op);
+double pyib_array_get(double id, double index);
+void pyib_array_set(double id, double index, double value);
+double pyib_array_size(double id);
+int32_t pyib_array_ndim(double id);
+int32_t pyib_array_dtype(double id);
+double pyib_array_shape_at(double id, int32_t axis);
+double pyib_array_sum(double id);
+double pyib_array_mean(double id);
+double pyib_array_extreme(double id, bool want_max);
+bool pyib_array_is_truthy(double id);
+void pyib_array_shape_text(double id, char *out, int32_t cap);
+
+/* Takes a packed id, like every other table's release -- that is what a region
+ * logs and what the collector sweeps with. */
+double pyib_array_id_of(int32_t row);
+void pyib_array_release(double packed);
+void pyib_array_free_all(void);
+
+/* Printing -- runtime/array_format.c builds the cells; `pyib_array_format`
+ * gathers a view's elements (they are not adjacent) and dispatches on dtype.
+ * Both return the length the full text needs, like `snprintf`, and write at
+ * most `cap` bytes including the NUL. */
+size_t pyib_array_format_scratch(size_t count);
+size_t pyib_array_format_f64(const double *values, size_t count, void *scratch,
+                             char *out, size_t cap);
+size_t pyib_array_format_i64(const int64_t *values, size_t count, void *scratch,
+                             char *out, size_t cap);
+size_t pyib_array_format_bool(const uint8_t *values, size_t count, void *scratch,
+                              char *out, size_t cap);
+size_t pyib_array_format_shaped(int32_t dtype, const void *values, int64_t rows,
+                                int64_t columns, void *scratch, char *out, size_t cap);
+/* The array's text, `snprintf`-style: at most `cap` bytes including the NUL,
+ * returning the length the full text needs. `print.c` sizes with one call and
+ * fills with a second, so an array renders the same in `print(a)`, `str(a)`,
+ * an f-string and inside a list. */
+int32_t pyib_array_text(double id, char *out, int32_t cap);
+
+#endif /* PYIB_ARRAYS_H */
