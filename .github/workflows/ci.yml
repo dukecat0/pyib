@@ -44,6 +44,15 @@ jobs:
           # 3.12 for the comparison to be meaningful.
           python-version: '3.12'
 
+      # `numpy_arrays.py` is a differential test: run_compare.py compiles it and
+      # diffs against CPython, whose `import numpy` needs the real package. The
+      # `fuzz_numpy_*` harnesses diff pyib's array output against numpy itself
+      # and skip with a note when it is missing -- installed, they actually check.
+      # setup-python's interpreter is not PEP 668 externally managed, so a plain
+      # pip install works.
+      - name: Install numpy
+        run: python3 -m pip install numpy
+
       - name: Verify toolchain versions
         run: |
           clang --version
@@ -104,6 +113,9 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Install numpy
+        run: python3 -m pip install numpy
 
       - uses: dtolnay/rust-toolchain@stable
 
