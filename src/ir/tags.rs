@@ -150,6 +150,11 @@ pub enum Tag {
     /// so the only meaningful use is calling it -- a `CallValue` whose callee the
     /// lattice settled as `Function` runs whichever function the payload names.
     Function,
+    /// A function value that carries captured cells. Its own tag rather than a
+    /// flavour of `Function` because the payload is a different thing entirely
+    /// -- a list id rather than a function index -- and a `CallValue` has to
+    /// read the index out of it and hand the cells to the callee.
+    Closure,
     Top,
 }
 
@@ -910,6 +915,15 @@ pub fn infer_tags_full(
                     }
                     Inst::MakeFunction { dst, .. } => {
                         changed |= widen(&mut values, *dst, Tag::Function)
+                    }
+                    Inst::MakeClosure { dst, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::Closure)
+                    }
+                    // The closure a call arrived through: a list of cells with
+                    // the function index in front, which is a tuple as far as
+                    // everything downstream of here is concerned.
+                    Inst::BindClosure { dst } => {
+                        changed |= widen(&mut values, *dst, Tag::Tuple)
                     }
                     // Interprocedural, and not modelled: the emitter has
                     // `function_return_tags` for this and the IR has no

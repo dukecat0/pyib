@@ -277,6 +277,7 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         // What a `CallValue`'s runtime dispatch switches on to run a function
         // held as a value, the same shape a class value uses.
         Tag::Function => Some(TAG_FUNCTION),
+        Tag::Closure => Some(TAG_CLOSURE),
         // What `emit_get_iter` reads to drive a generator rather than count.
         Tag::Generator => Some(TAG_GENERATOR),
         // What routes `p.name` to the path emitters rather than to an attribute
@@ -768,6 +769,9 @@ ir::Inst::GetIter { iterable, .. } => {
                         // A function held as a value, dispatched by a switch
                         // over the program's functions.
                         ir::tags::Tag::Function => {}
+                        // A closure: the same switch, with the cells handed
+                        // over beside it.
+                        ir::tags::Tag::Closure => {}
                         // Unsettled: could be either. The runtime switch over
                         // `TAG_CLASS` needs this program to have classes at all.
                         ir::tags::Tag::Top if !state.classes.is_empty() => {}
@@ -2221,6 +2225,47 @@ fn emit_inst<'ctx>(
                 ),
             };
         }
+        // A closure: the same compile-time index a `MakeFunction` produces,
+        // with the captured cells behind it in one list. `[index, cell, ...]`
+        // rather than a table row of its own, because a list is already
+        // collected, already reclaimed and already carries a generation -- see
+        // `TAG_CLOSURE` in types.rs for the whole of the argument.
+        ir::Inst::MakeClosure { dst, func: qualname, cells } => {
+            let Some(index) = state.function_indices.get(qualname).copied() else {
+                return Err(format!("'{qualname}' is a closure with no function index"));
+            };
+            let closure = RuntimeValue::new(
+                allocate_list(state, scratch)?,
+                tag_const(state, TAG_CLOSURE),
+            );
+            let head = RuntimeValue::new(
+                state.f64_type.const_float(index as f64),
+                tag_const(state, TAG_INT),
+            );
+            emit_list_append_value(state, scratch, closure, head)?;
+            let captured = lookup(values, *cells, &func.name)?;
+            emit_list_extend_method(state, scratch, closure, captured)?;
+            // Tracked like any other allocation this frame made: it is a list,
+            // so the region frees it and the collector walks it -- and walking
+            // it is what keeps a captured value alive for exactly as long as
+            // the closure is.
+            region.track(state, *dst, closure)?;
+            values.insert(*dst, closure);
+        }
+        // The closure this unit was called through, read from the global the
+        // call site wrote. First instruction of the body, so nothing can have
+        // overwritten it yet.
+        ir::Inst::BindClosure { dst } => {
+            let closure = state
+                .builder
+                .build_load(state.f64_type, state.current_closure_ptr, "bound_closure")
+                .map_err(builder_error)?
+                .into_float_value();
+            values.insert(
+                *dst,
+                RuntimeValue::new(closure, tag_const(state, TAG_TUPLE)),
+            );
+        }
         ir::Inst::GetAttr { dst, obj, name } => {
             let receiver = lookup(values, *obj, &func.name)?;
             // An exception carries `args` and `__cause__` in the exception
@@ -3061,6 +3106,38 @@ fn emit_inst<'ctx>(
                 ir::tags::Tag::Function => {
                     let result =
                         emit_dynamic_function_call(state, scratch, &instruction, callee_info, &bound)?;
+                    emit_propagation_check(state, scratch, &instruction)?;
+                    values.insert(*dst, result);
+                }
+                // A closure is that same dispatch with two things around it:
+                // the cells go into the global the callee reads, and the index
+                // the switch needs is the closure's first element rather than
+                // its payload. So the payload is replaced by the index and the
+                // *same* emitter runs -- the alternative being a second switch
+                // over the same functions, which is the copy that drifts.
+                ir::tags::Tag::Closure => {
+                    state
+                        .builder
+                        .build_store(state.current_closure_ptr, callee_info.runtime.payload())
+                        .map_err(builder_error)?;
+                    let index = emit_list_load_index(
+                        state,
+                        scratch,
+                        callee_info.runtime,
+                        state.i32_type.const_zero(),
+                    )?;
+                    let as_function = StackValueInfo {
+                        runtime: RuntimeValue::new(index.payload(), tag_const(state, TAG_FUNCTION)),
+                        known_tag: Some(TAG_FUNCTION),
+                        ..callee_info
+                    };
+                    let result = emit_dynamic_function_call(
+                        state,
+                        scratch,
+                        &instruction,
+                        as_function,
+                        &bound,
+                    )?;
                     emit_propagation_check(state, scratch, &instruction)?;
                     values.insert(*dst, result);
                 }

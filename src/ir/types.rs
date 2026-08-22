@@ -242,6 +242,25 @@ pub enum Inst {
         /// codegen can look its compile-time index up directly.
         func: String,
     },
+    /// `MAKE_FUNCTION` with the closure flag: the same function value, plus the
+    /// cells it captured.
+    ///
+    /// `cells` is the tuple the enclosing unit built out of `LOAD_CLOSURE`, in
+    /// the nested unit's `co_freevars` order -- so slot *i* of that tuple is
+    /// what the callee's `LOAD_DEREF` of free variable *i* reads.
+    MakeClosure {
+        dst: ValueId,
+        func: String,
+        cells: ValueId,
+    },
+    /// `COPY_FREE_VARS`: the closure this unit was called through.
+    ///
+    /// A closure body reaches its cells through the value it was called with,
+    /// and this is where that value enters the unit. Emitted as a read of the
+    /// global the call site wrote, which is why it must be the *first* thing a
+    /// closure body does -- CPython puts `COPY_FREE_VARS` at offset 0 for the
+    /// same reason a frame is set up before it runs.
+    BindClosure { dst: ValueId },
     /// A function used as a value rather than called at its load site: what
     /// `f = work`, `return work`, or `build(work, x)` put on the stack.
     ///
@@ -826,6 +845,8 @@ impl Inst {
             | Inst::LoadLocal { dst, .. }
             | Inst::LoadGlobal { dst, .. }
             | Inst::MakeFunction { dst, .. }
+            | Inst::MakeClosure { dst, .. }
+            | Inst::BindClosure { dst }
             | Inst::GetAttr { dst, .. }
             | Inst::GetIter { dst, .. }
             | Inst::MakeRange { dst, .. }
@@ -969,7 +990,8 @@ impl Inst {
                 used
             }
             Inst::BuildString { parts, .. } => parts.iter_mut().collect(),
-            Inst::MakeFunction { .. } => Vec::new(),
+            Inst::MakeFunction { .. } | Inst::BindClosure { .. } => Vec::new(),
+            Inst::MakeClosure { cells, .. } => vec![cells],
             Inst::GetAttr { obj, .. } => vec![obj],
             Inst::CallStar { sequence, .. } => vec![sequence],
             Inst::ContextExit { manager, .. } => vec![manager],

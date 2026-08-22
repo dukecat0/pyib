@@ -350,9 +350,67 @@ struct Lowering<'a> {
     /// that goes anywhere *other* than straight into a subscript is refused
     /// rather than silently read as a number.
     pending_slice: Option<(ValueId, PendingSlice)>,
+    /// Names this unit made a *cell* for, with `MAKE_CELL`.
+    ///
+    /// A cell is a one-element list living in the ordinary local slot of that
+    /// name, so a `LOAD_DEREF` of one of these reads through the local; a
+    /// `LOAD_DEREF` of anything else names a variable of an *enclosing* scope
+    /// and reads through the closure this unit was called with. The two index
+    /// spaces CPython uses for them (`co_cellvars` then `co_freevars`) never
+    /// have to be reconstructed, because the instruction carries the name.
+    cells: HashSet<String>,
 }
 
+/// The local a closure body keeps its cells in. Not a Python identifier, so it
+/// cannot collide with one.
+const CLOSURE_LOCAL: &str = ".closure";
+
 impl<'a> Lowering<'a> {
+    /// The cell a `LOAD_DEREF`/`STORE_DEREF` of `name` reads through.
+    ///
+    /// Two cases and one rule: a name this unit made a cell for lives in its
+    /// own local, and any other name belongs to an enclosing scope and arrives
+    /// in the closure. `co_freevars` gives the slot, and it is the *only* thing
+    /// about a closure that cannot be read off this unit's own bytecode --
+    /// which is why the bridge carries it.
+    ///
+    /// The `+ 1` is the function index the closure list carries in front of its
+    /// cells; see `TAG_CLOSURE`.
+    fn emit_cell_lookup(
+        &mut self,
+        block: BlockId,
+        instruction: &PyInstruction,
+        name: &str,
+    ) -> Result<ValueId, LowerError> {
+        if self.cells.contains(name) {
+            let local = self.func.local(name);
+            let dst = self.func.new_value();
+            self.func.block_mut(block).insts.push(Inst::LoadLocal { dst, local });
+            return Ok(dst);
+        }
+        let Some(slot) = self.unit.freevars.iter().position(|free| free == name) else {
+            return Err(self.refuse(
+                Some(instruction),
+                format!("'{name}' is neither a cell of this function nor one it closes over"),
+            ));
+        };
+        let local = self.func.local(CLOSURE_LOCAL);
+        let closure = self.func.new_value();
+        self.func.block_mut(block).insts.push(Inst::LoadLocal { dst: closure, local });
+        let index = self.func.new_value();
+        self.func.block_mut(block).insts.push(Inst::Const {
+            dst: index,
+            value: Const::Int(slot as i64 + 1),
+        });
+        let cell = self.func.new_value();
+        self.func.block_mut(block).insts.push(Inst::Subscript {
+            dst: cell,
+            container: closure,
+            index,
+        });
+        Ok(cell)
+    }
+
     fn refuse(&self, instruction: Option<&PyInstruction>, message: impl Into<String>) -> LowerError {
         LowerError {
             unit: self.unit.name.clone(),
@@ -794,6 +852,11 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "IMPORT_NAME"
             | "IMPORT_FROM"
             | "BINARY_SLICE"
+            | "MAKE_CELL"
+            | "COPY_FREE_VARS"
+            | "LOAD_DEREF"
+            | "STORE_DEREF"
+            | "LOAD_CLOSURE"
     )
 }
 
@@ -1083,6 +1146,7 @@ pub fn lower_unit(
         entry_callees,
         pending_kwnames: None,
         pending_slice: None,
+        cells: HashSet::new(),
     };
 
     // Reachable blocks in reverse postorder. Anything else is dead code, and
@@ -1984,6 +2048,109 @@ fn lower_inst(
                 .insts
                 .push(Inst::LoadLocal { dst, local });
             lowering.push(dst);
+        }
+        // A cell: a one-element list in the local slot of the name it belongs
+        // to. Everything about a captured variable follows from that -- the
+        // enclosing scope and every closure over it hold the *same* list row,
+        // so a write through any of them is seen by all, which is what makes a
+        // closure a closure rather than a copy.
+        //
+        // A parameter that is captured is made a cell at offset 0, *after* the
+        // argument has arrived, so the cell has to start with the value the
+        // local already holds. Starting it empty is the shape of a bug that
+        // reads `None` where the caller passed 3.
+        "MAKE_CELL" => {
+            let Some(name) = name_of(instruction) else {
+                return Err(lowering.refuse(Some(instruction), "MAKE_CELL without a name"));
+            };
+            let is_parameter = lowering
+                .unit
+                .varnames
+                .iter()
+                .take(lowering.unit.arg_count)
+                .any(|param| *param == name);
+            let local = lowering.func.local(&name);
+            let initial = lowering.func.new_value();
+            if is_parameter {
+                lowering
+                    .func
+                    .block_mut(block)
+                    .insts
+                    .push(Inst::LoadLocal { dst: initial, local });
+            } else {
+                lowering.func.block_mut(block).insts.push(Inst::Const {
+                    dst: initial,
+                    value: Const::None,
+                });
+            }
+            let cell = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::BuildSeq {
+                dst: cell,
+                items: vec![initial],
+                tuple: false,
+            });
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::StoreLocal { local, val: cell });
+            lowering.cells.insert(name);
+        }
+        // The closure this unit was called through, into a local of its own so
+        // that a call the body makes later cannot disturb it -- the global it
+        // is read from belongs to whichever call is being dispatched *now*.
+        "COPY_FREE_VARS" => {
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::BindClosure { dst });
+            let local = lowering.func.local(CLOSURE_LOCAL);
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::StoreLocal { local, val: dst });
+        }
+        // The cell itself, for the `BUILD_TUPLE` that hands it to a nested
+        // `def`. A cell is an ordinary value in an ordinary local, so this is a
+        // load and nothing more.
+        "LOAD_CLOSURE" => {
+            let Some(name) = name_of(instruction) else {
+                return Err(lowering.refuse(Some(instruction), "LOAD_CLOSURE without a name"));
+            };
+            let local = lowering.func.local(&name);
+            let dst = lowering.func.new_value();
+            lowering
+                .func
+                .block_mut(block)
+                .insts
+                .push(Inst::LoadLocal { dst, local });
+            lowering.push(dst);
+        }
+        "LOAD_DEREF" | "STORE_DEREF" => {
+            let Some(name) = name_of(instruction) else {
+                return Err(lowering.refuse(Some(instruction), "a deref without a name"));
+            };
+            let cell = lowering.emit_cell_lookup(block, instruction, &name)?;
+            let zero = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::Const {
+                dst: zero,
+                value: Const::Int(0),
+            });
+            if instruction.opname == "LOAD_DEREF" {
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Subscript {
+                    dst,
+                    container: cell,
+                    index: zero,
+                });
+                lowering.push(dst);
+            } else {
+                let val = lowering.pop(instruction)?;
+                lowering.func.block_mut(block).insts.push(Inst::SetSubscript {
+                    container: cell,
+                    index: zero,
+                    value: val,
+                });
+            }
         }
         "STORE_FAST" | "STORE_NAME" | "STORE_GLOBAL" => {
             let Some(name) = name_of(instruction) else {
@@ -2923,10 +3090,14 @@ fn lower_inst(
                     "keyword-only default arguments are not supported",
                 ));
             }
-            if flags & 0x08 != 0 {
-                return Err(lowering.refuse(Some(instruction), "closures are not supported"));
-            }
             let code = lowering.pop(instruction)?;
+            // The closure tuple sits directly under the code object: CPython
+            // pushes defaults, kwdefaults, annotations, closure, code, in that
+            // order, so this pop has to come before the two below.
+            let cells = match flags & 0x08 != 0 {
+                true => Some(lowering.pop(instruction)?),
+                false => None,
+            };
             // 0x01 defaults, 0x04 annotations. `collect_function_defaults` reads
             // the defaults separately; annotations are erased. Both just need
             // taking off the stack.
@@ -2966,11 +3137,11 @@ fn lower_inst(
             let qualified = nested_unit_name(lowering, &name)
                 .unwrap_or_else(|| lowering.symbols.resolve(&lowering.unit.module, &name));
             let dst = lowering.func.new_value();
-            lowering
-                .func
-                .block_mut(block)
-                .insts
-                .push(Inst::MakeFunction { dst, func: qualified });
+            let inst = match cells {
+                Some(cells) => Inst::MakeClosure { dst, func: qualified, cells },
+                None => Inst::MakeFunction { dst, func: qualified },
+            };
+            lowering.func.block_mut(block).insts.push(inst);
             lowering.push(dst);
         }
         // Names the trailing arguments of the next `CALL`, with no stack

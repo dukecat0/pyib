@@ -61,6 +61,7 @@ pub(crate) fn function(name: &str, instructions: Vec<PyInstruction>) -> CodeUnit
         is_generator: false,
         stack_size: 8,
         varnames: Vec::new(),
+        freevars: Vec::new(),
         instructions,
         exception_table: Vec::new(),
     }

@@ -1,4 +1,4 @@
-# A `def` inside a `def`, where it captures nothing.
+# A `def` inside a `def`, with and without capture.
 #
 # CPython keys a nested unit by its *qualname* -- `outer.<locals>.inner` -- while
 # the code object's repr carries only the bare `inner`. `MAKE_FUNCTION` resolved
@@ -7,10 +7,17 @@
 # case for, and calling a nested function trapped with "value is not a callable
 # function". Every case here is one that trapped.
 #
-# What is *not* here, because it is not supported yet: a nested function that
-# closes over a variable of the enclosing scope, `nonlocal`, and decorators.
-# Those need a cell per captured binding, which is a separate piece of work --
-# they refuse at compile time rather than producing a wrong answer.
+# Capture landed after the rest of this file, and it is a *cell* per captured
+# binding: a one-element list living in the local slot of the name it belongs
+# to. The enclosing scope and every closure over it hold the same list row, so a
+# write through any of them is seen by all -- which is the whole of what makes a
+# closure a closure rather than a copy, and what `nonlocal` writes through.
+#
+# What is still not here: a **decorator**, and a closure held in a *module
+# global*. Both refuse at compile time rather than answering wrongly, and both
+# are the same missing fact rather than missing machinery -- a captured value
+# arrives through a list element, so its *tag* is not known, and calling one
+# needs a tag. See worklist.md.
 
 
 def call_immediately():
@@ -94,3 +101,117 @@ def stored():
 
 
 print(stored())
+
+
+# --- capture ------------------------------------------------------------------
+#
+# The counter, which is the shape the whole mechanism exists for: `n` outlives
+# the call that made it, and the two counters below hold different cells.
+def make_counter():
+    n = 0
+
+    def bump():
+        nonlocal n
+        n = n + 1
+        return n
+
+    return bump
+
+
+def two_counters():
+    first = make_counter()
+    second = make_counter()
+    return first() + first() + first() + second()
+
+
+print(two_counters())
+
+
+# Read-only capture, and a closure called through the value that made it rather
+# than through a name.
+def make_adder(step):
+    def add(x):
+        return x + step
+
+    return add
+
+
+print(make_adder(10)(5))
+
+
+def uses_adders():
+    by_two = make_adder(2)
+    by_three = make_adder(3)
+    return by_two(1) + by_three(1)
+
+
+print(uses_adders())
+
+
+# A *parameter* captured: the cell is made at the top of the body, after the
+# argument has arrived, so it has to start with the value the caller passed.
+# Starting it empty is the shape of a bug that reads `None` where the caller
+# passed 4.
+def keeps_its_argument(value):
+    def get():
+        return value
+
+    return get()
+
+
+print(keeps_its_argument(4))
+
+
+# Two closures over the *same* cell, which is the difference between a cell and
+# a copy: what one writes, the other reads.
+def shared_cell():
+    total = 0
+
+    def add(n):
+        nonlocal total
+        total = total + n
+
+    def read():
+        return total
+
+    add(3)
+    add(4)
+    return read()
+
+
+print(shared_cell())
+
+
+# Capture inside a loop, so the cell is written many times and the closure is
+# built many times. Also the shape a region would reclaim if the closure did not
+# keep its cell alive: each iteration's cell escapes through the closure.
+def in_a_loop():
+    made = []
+    for i in range(3):
+        offset = i * 10
+
+        def shifted():
+            return offset
+
+        made.append(shifted())
+    return made
+
+
+print(in_a_loop())
+
+
+# A closure that outlives every frame that built it, driven across a loop long
+# enough to reach a safepoint under `PYIB_GC_STRESS=1`. The cell is a list row,
+# so a collection that could not see it through the closure would sweep it and
+# the count would come back wrong -- which is the same hazard MEMORY.md records
+# for a generator's frame.
+def survives_a_collection():
+    counter = make_counter()
+    counter()
+    scratch = 0
+    for i in range(200):
+        scratch = scratch + i
+    return counter() + scratch
+
+
+print(survives_a_collection())

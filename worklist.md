@@ -63,42 +63,64 @@ CRLF and WSL's git reports every line of every file as changed.
 
 ## P1 — the capability that unblocks the most
 
-### Task 3: Closures and nested `def` — 🟡 HALF DONE (step 2 landed; steps 3–4 open)
+### Task 3: Closures and nested `def` — 🟡 HALF DONE (capture landed; two shapes still refuse)
 
-> **Landed:** a nested `def` that captures nothing now compiles and runs
-> (`tests/nested_functions.py`). Two fixes in `src/ir/lower.rs`:
+> **Landed: capture, `nonlocal`, and closures that outlive the frame that built
+> them.** A captured variable is a **cell**: a one-element list in the local slot
+> of the name it belongs to. The enclosing scope and every closure over it hold
+> the same list row, so a write through any of them is seen by all — which is
+> the whole of what makes a closure a closure rather than a copy, and what
+> `nonlocal` writes through. A closure value is `[function index, cell, cell,
+> ...]`, one list, under `TAG_CLOSURE`.
 >
-> * `nested_unit_name()` — CPython keys a unit by *qualname*
->   (`outer.<locals>.inner`) while `MAKE_FUNCTION` sees only the bare `inner`.
->   Resolving the bare name against the module named no unit, so the function
->   value carried an index `CallValue`'s switch had no case for. Do **not** fix
->   this in `python_bridge.rs` — `analysis.rs:611 code_object_name` splits the
->   repr on a space and expects a bare name, so qualifying at the bridge breaks
->   `classes.py`, `call_arguments.py` and `string_methods.py`.
-> * A `LOAD_FAST` no longer resolves to a module-level function of the same
->   name. A nested `def helper()` (or a parameter named `helper`) shadows the
->   module's `helper`; resolving against the module called the *outer* one,
->   silently. This was a latent wrong answer, not new.
+> **Lists rather than a table of its own, and that is the design.** A cell is
+> collected, reclaimed by a region and generation-checked because a list is;
+> `mark_value` already walks a list's elements, so a closure marks its cells and
+> a cell marks what it captured with no case added anywhere. The whole feature
+> is two IR instructions (`MakeClosure`, `BindClosure`), five opcodes in the
+> lowerer, one tag, and one global the call site writes and the callee reads at
+> entry. There is no closure table, no new sweep and no new collector root.
 >
-> **Still open:** capture. Steps 3 and 4 below are untouched, and a capturing
-> nested `def`, a decorator, and `nonlocal` all still refuse at compile time —
-> which is the right failure while the cells are missing.
+> **One rule was needed, and MEMORY.md had predicted it:** a closure that
+> escapes takes its cells with it. Without it the region frees the cells when
+> the enclosing frame exits and the returned closure reads a recycled row — a
+> segfault on the first program that returned a closure, which is how it was
+> found. One line in `escaping_values_seeded`.
 >
-> **How much this blocks, measured.** Five ordinary shapes, five refusals, one
-> root cause. Each was compiled against the current build:
+> **What the earlier note predicted, against what happened.** It listed five
+> refusals with "one root cause". Two of the five now work and three do not, and
+> the reason the three do not is a *different* fact than the one that was
+> missing:
 >
-> | program | refusal |
+> | program | now |
 > |---|---|
-> | a closure over a parameter | `calling a value inferred as Top` |
-> | a decorator | `call with no resolved callee (offset 14)` |
-> | `sum(x * x for x in range(5))` | `call with no resolved callee (offset 46)` |
-> | `{k: k * 2 for k in range(3)}` | `'MAP_ADD' is not lowered to IR yet` |
-> | `sorted(xs, key=lambda v: -v)` | `keyword arguments are only supported on user functions, classes and methods` |
+> | a closure over a parameter | **works** |
+> | a counter with `nonlocal` | **works** |
+> | a decorator | still refuses — `calling a value inferred as Bottom` |
+> | a closure in a module *global* | still refuses — `calling a value inferred as Top` |
+> | `sum(x * x for x in range(5))` | still refuses — a genexp is a nested *generator*, not a nested def |
 >
-> The last three are the ones the spec below predicts come free or nearly free:
-> a generator expression and a dict comprehension are nested code objects, and
-> `key=` wants a callable. `MAP_ADD` is P6's own entry and is the one that still
-> needs work of its own after the cells land.
+> **Both remaining refusals are a missing tag, not missing machinery**, and they
+> are worth separating in the next person's head:
+>
+> * **A captured value arrives as a list element, so its tag is unknown.** That
+>   is fine for data — every operation on it dispatches at runtime — and fatal
+>   for a *callable*: `fn(x)` where `fn` was captured has no tag to switch on, so
+>   a decorator refuses. Fixing it means typing a cell's contents through the
+>   closure slot, which is interprocedural: the enclosing unit knows what it put
+>   in slot *i* and the nested unit reads it back.
+> * **A global assigned from a call gets no return tag at all.** `infer_global_tags`
+>   runs *before* the return/parameter fixpoint (`program.rs`), so `c =
+>   make_counter()` leaves `c` at `Top`, and a `Top` callee is only allowed
+>   where the program has classes. This is not about closures — it is why any
+>   function value in a module global is fragile — and it is one ordering change
+>   plus a runtime arm for `TAG_FUNCTION`/`TAG_CLOSURE` in
+>   `emit_instantiate_dynamic`, which today switches over classes alone.
+>
+> A closure held in a *local* has neither problem, which is what
+> `tests/nested_functions.py` drives: two counters with independent cells, a
+> captured parameter, two closures sharing one cell, a closure built in a loop,
+> and one that survives a collection under `PYIB_GC_STRESS=1`.
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/ir/lower.rs`, `src/compiler/ir_codegen.rs`
@@ -115,6 +137,10 @@ CRLF and WSL's git reports every line of every file as changed.
 ```
 
 **2. Implementation Requirements**
+
+*Steps 1–4 have landed; what is left is the two facts the note above names — a
+captured callable's tag, and a global's return tag.*
+
 1. Lower a nested `def` as its own unit, the way a method already is, and give
    the enclosing scope a way to name it.
 2. A nested function with no free variables needs no capture at all and is the

@@ -107,6 +107,10 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         }
         Inst::SetAttr { obj, name, val } => format!("{obj}.{name} = {val}"),
         Inst::MakeFunction { dst, func } => format!("{dst} = makefunction {func}"),
+        Inst::MakeClosure { dst, func, cells } => {
+            format!("{dst} = makeclosure {func} over {cells}")
+        }
+        Inst::BindClosure { dst } => format!("{dst} = bindclosure"),
         Inst::StoreGlobal { name, val } => format!("store global {name} = {val}"),
         Inst::CallMethod { dst, obj, name, args, kwnames, generator } => {
             let built = if *generator { "generator " } else { "" };

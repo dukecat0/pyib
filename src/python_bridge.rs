@@ -43,6 +43,8 @@ struct ExtractedCodeUnit {
     #[serde(default)]
     stack_size: usize,
     varnames: Vec<String>,
+    #[serde(default)]
+    freevars: Vec<String>,
     instructions: Vec<PyInstruction>,
     #[serde(default)]
     exception_table: Vec<ExceptionEntry>,
@@ -152,6 +154,12 @@ def convert_code(code_obj, module, is_package):
             "is_generator": bool(code_obj.co_flags & CO_GENERATOR),
             "stack_size": code_obj.co_stacksize,
             "varnames": list(code_obj.co_varnames),
+            # The names this unit closes *over*, in the order the enclosing
+            # unit pushes their cells before `MAKE_FUNCTION`. A `LOAD_DEREF`
+            # names its variable, and this is what turns that name into the
+            # slot the cell arrived in -- the one fact about a closure that
+            # cannot be recovered from the nested unit's own bytecode.
+            "freevars": list(code_obj.co_freevars),
             "instructions": [convert_instruction(i) for i in dis.get_instructions(code_obj)],
             "exception_table": exception_table(code_obj),
         }
@@ -363,6 +371,7 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
                 is_generator: unit.is_generator,
                 stack_size: unit.stack_size,
                 varnames: unit.varnames,
+                freevars: unit.freevars,
                 instructions: unit.instructions,
                 exception_table: unit.exception_table,
             })

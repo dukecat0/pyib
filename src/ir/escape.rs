@@ -811,6 +811,15 @@ fn escaping_values_seeded(
                 Inst::SetAttr { obj, val, .. } => stored_into.push((*val, *obj)),
                 Inst::SetSubscript { container, value, .. } => stored_into.push((*value, *container)),
                 Inst::ListAppend { list, value } => stored_into.push((*value, *list)),
+                // A closure *holds* its cells, so a closure that escapes takes
+                // them with it -- and each cell holds the captured value, which
+                // the `BuildSeq` arm below already chains. Without this the
+                // region frees the cells when the enclosing frame exits and the
+                // returned closure reads a recycled row: a segfault on the
+                // first program that returned one, which is how it was found.
+                // MEMORY.md warned about exactly this shape for generator
+                // frames; a closure is the same hazard with a different name.
+                Inst::MakeClosure { dst, cells, .. } => stored_into.push((*cells, *dst)),
                 Inst::ListExtend { list, source } => stored_into.push((*source, *list)),
                 Inst::BuildSeq { dst, items, .. } => {
                     stored_into.extend(items.iter().map(|item| (*item, *dst)));

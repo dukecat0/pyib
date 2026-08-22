@@ -374,6 +374,16 @@ fn compile_units_inner(
     // here.
     let gc_allocated_ptr = extern_global(&module, i32_type, "pyib_gc_allocated");
 
+    // The closure a call is being made through, written by the call site and
+    // read by the callee's `COPY_FREE_VARS` before it does anything else.
+    //
+    // A global rather than an extra parameter, and the reason it is safe is the
+    // ordering: the callee copies it into its own frame at entry, so a call it
+    // makes later may overwrite the global without disturbing the cells it is
+    // already holding. Recursion is the same argument -- each activation has
+    // taken its copy before the next writes.
+    let current_closure_ptr = internal_global!(&module, f64_type, "pyib_current_closure");
+
     // Declarations against runtime/containers.c, like the list and dict columns
     // above. These were `internal_global!`s that emitted code minted rows in
     // itself, which is what made the object table the last one whose ids only
@@ -1009,6 +1019,7 @@ fn compile_units_inner(
         gen_done_flags_ptr,
         gen_free_head_ptr,
         gc_allocated_ptr,
+        current_closure_ptr,
         gen_done_ptr,
         generators,
         unavailable_modules,

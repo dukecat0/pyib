@@ -110,6 +110,23 @@ pub(crate) const TAG_SET: u64 = 22;
 /// walks instead is the view-to-base link. See DESIGN.md, *Arrays*.
 pub(crate) const TAG_ARRAY: u64 = 23;
 
+/// A *closure*: a function value that carries the cells it captured.
+///
+/// The payload is a list id, and the list is `[function index, cell, cell,
+/// ...]` -- the same compile-time index `TAG_FUNCTION` carries, with the cells
+/// behind it. A cell is itself a one-element list, which is what makes a
+/// captured variable shared rather than copied: the enclosing scope and the
+/// closure hold the same row, so a write through either is seen by both.
+///
+/// Built out of lists rather than out of a table of its own, and that is the
+/// whole design: lists are already collected (a closure marks its cells, a cell
+/// marks its value), already reclaimed by regions, and already carry a
+/// generation -- so a closure needs no new column, no new sweep, and no new
+/// escape rule. The escape analysis sees `cell[0] = x` as a store into a
+/// container and `[index, cell]` as a container holding it, so a captured value
+/// escaping with its closure falls out of the chain that was already there.
+pub(crate) const TAG_CLOSURE: u64 = 24;
+
 /// The NaN-box layout (DESIGN.md, *Values*).
 ///
 /// `0xFFF8...` is a quiet NaN with the sign bit set, which no arithmetic pyib
@@ -264,6 +281,11 @@ pub struct CodeUnit {
     /// uses it to size its operand stack.
     pub stack_size: usize,
     pub varnames: Vec<String>,
+    /// `co_freevars`: the names this unit closes over, in the order their cells
+    /// are handed to it. A `LOAD_DEREF` carries a *name*, and a unit that did
+    /// not create the cell itself has no other way to know which of the
+    /// enclosing scope's cells it means.
+    pub freevars: Vec<String>,
     pub instructions: Vec<PyInstruction>,
     pub exception_table: Vec<ExceptionEntry>,
 }
@@ -359,6 +381,9 @@ pub(crate) struct CompilerState<'ctx> {
     /// goes through a runtime function that bumps this; a generator frame is
     /// malloc'd by emitted code, so the emitter has to bump it instead.
     pub(crate) gc_allocated_ptr: PointerValue<'ctx>,
+    /// The closure a `CallValue` is dispatching through, read by the callee's
+    /// `BindClosure`. See the comment where it is created.
+    pub(crate) current_closure_ptr: PointerValue<'ctx>,
     /// Set by a generator step before returning: 1 when the generator is
     /// finished, so the value it returned is not an item. A global rather than
     /// a wider return type, matching how exceptions are signalled.

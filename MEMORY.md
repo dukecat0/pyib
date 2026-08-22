@@ -706,6 +706,22 @@ immediately. The suite is the safety net that makes this tractable.
 
 ## Open questions, and one correction to DESIGN.md
 
+- **A closure keeps its cells, and the analysis had to be told.** A captured
+  variable is a *cell*: a one-element list in the local slot of the name it
+  belongs to, held by the enclosing scope and by every closure over it, so a
+  write through any of them is seen by all. Building closures out of lists
+  rather than out of a table of their own is what makes them cost nothing new
+  here — a cell is collected, reclaimed and generation-checked because a list
+  is, and `mark_value` already walks a list's elements, so a closure marks its
+  cells and a cell marks what it captured with no case added anywhere.
+
+  The one rule that *was* needed is the one MEMORY.md predicted for generator
+  frames: **a closure that escapes takes its cells with it.** Without it the
+  region frees the cells when the frame that built them exits, and the closure
+  reads a recycled row — which is not a hypothetical, it is a segfault on the
+  first program that returned a closure, and how the rule was found. It is one
+  line in `escaping_values_seeded`: the cells are *stored into* the closure,
+  which is the chain that was already there for a list stored in a list.
 - **A view escapes its base, and nothing can see it do so yet.** An array slice
   owns no buffer -- `a[1:]` is a descriptor over `a`'s allocation -- so a base
   freed while a view of it is live leaves the view reading freed memory. The
