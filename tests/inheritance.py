@@ -197,3 +197,85 @@ class Maybe:
 print(Maybe(True).value)
 print(Maybe(False).value)
 print(Maybe(False).value is None)
+
+
+# --- super() ------------------------------------------------------------------
+#
+# The zero-argument form, resolved at compile time: the walk starts at the
+# *bases* rather than at the class, which is the whole difference between this
+# and an ordinary method call -- starting at the class would find the very
+# method making the call and recurse until the stack ran out.
+#
+# Two levels deep, because one level cannot tell "the base" from "the root".
+class Shape:
+    def __init__(self, sides):
+        self.sides = sides
+
+    def describe(self):
+        return "shape with " + str(self.sides)
+
+
+class Polygon(Shape):
+    def __init__(self, sides):
+        super().__init__(sides + 1)
+
+    def describe(self):
+        return "polygon: " + super().describe()
+
+
+class Square(Polygon):
+    def __init__(self):
+        super().__init__(3)
+
+    def describe(self):
+        return "square [" + super().describe() + "]"
+
+
+print(Shape(3).describe())
+print(Polygon(3).describe())
+print(Square().describe())
+
+
+# `super()` reaching a method the *middle* class does not override, so the walk
+# has to keep going up rather than stop at the first base.
+class Root:
+    def greet(self):
+        return "root"
+
+
+class Middle(Root):
+    pass
+
+
+class Leaf(Middle):
+    def greet(self):
+        return "leaf over " + super().greet()
+
+
+print(Leaf().greet())
+
+
+# An `__init__` that both calls up and then adds to what the base set, which is
+# the ordinary reason to write one.
+class Counter:
+    def __init__(self):
+        self.count = 0
+
+    def bump(self):
+        self.count = self.count + 1
+        return self.count
+
+
+class Doubling(Counter):
+    def __init__(self):
+        super().__init__()
+        self.step = 2
+
+    def bump(self):
+        super().bump()
+        self.count = self.count + self.step - 1
+        return self.count
+
+
+d = Doubling()
+print(d.bump(), d.bump(), d.count, d.step)

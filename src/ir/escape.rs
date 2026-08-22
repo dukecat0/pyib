@@ -935,6 +935,17 @@ fn escaping_values_seeded(
                     }
                     escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                 }
+                // Everything a `super()` call touches leaves this frame: the
+                // arguments go to the base's implementation, and so does the
+                // receiver -- which is `self`, a parameter, and so already
+                // owned elsewhere.
+                Inst::CallSuper { dst, obj, name, args, .. } => {
+                    for arg in args {
+                        escape(&mut escaping, *arg, Reason::PassedTo(name.clone()));
+                    }
+                    escape(&mut escaping, *obj, Reason::PassedTo(name.clone()));
+                    escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                }
                 Inst::CallMethod { dst, obj, name, args, generator, .. } => {
                     for arg in args {
                         escape(&mut escaping, *arg, Reason::PassedTo(name.clone()));

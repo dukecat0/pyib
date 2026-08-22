@@ -916,6 +916,12 @@ pub fn infer_tags_full(
                     Inst::MakeFunction { dst, .. } => {
                         changed |= widen(&mut values, *dst, Tag::Function)
                     }
+                    // What the base's implementation returns is a question
+                    // about a unit this pass cannot name -- codegen resolves
+                    // the MRO -- so the honest answer is the widest one.
+                    Inst::CallSuper { dst, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::Top)
+                    }
                     Inst::MakeClosure { dst, .. } => {
                         changed |= widen(&mut values, *dst, Tag::Closure)
                     }

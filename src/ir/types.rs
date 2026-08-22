@@ -242,6 +242,26 @@ pub enum Inst {
         /// codegen can look its compile-time index up directly.
         func: String,
     },
+    /// `super().name(...)` -- the *base's* implementation, called with this
+    /// method's own receiver.
+    ///
+    /// Which implementation that is stays for codegen rather than being
+    /// resolved here, because the MRO lives with the class table: the lowerer
+    /// knows the member's name and that the call starts one level up, and
+    /// nothing else about the hierarchy.
+    ///
+    /// The zero-argument form only. `super(C, self)` is refused at lowering --
+    /// it can name any class, including one that is not an ancestor, and
+    /// resolving that statically is a different question from "the next class
+    /// along".
+    CallSuper {
+        dst: ValueId,
+        /// The receiver, which is this method's `self`.
+        obj: ValueId,
+        name: String,
+        args: Vec<ValueId>,
+        kwnames: Vec<String>,
+    },
     /// `MAKE_FUNCTION` with the closure flag: the same function value, plus the
     /// cells it captured.
     ///
@@ -860,6 +880,7 @@ impl Inst {
             | Inst::ClassRef { dst, .. }
             | Inst::FunctionRef { dst, .. }
             | Inst::CallMethod { dst, .. }
+            | Inst::CallSuper { dst, .. }
             | Inst::CallStatic { dst, .. }
             | Inst::CallValue { dst, .. }
             | Inst::MakeGenerator { dst, .. }
@@ -914,6 +935,7 @@ impl Inst {
         match self {
             Inst::CallStatic { .. }
             | Inst::CallMethod { .. }
+            | Inst::CallSuper { .. }
             | Inst::CallValue { .. }
             | Inst::CallBuiltin { .. }
             | Inst::CallStdlib { .. }
@@ -1024,6 +1046,11 @@ impl Inst {
             | Inst::Construct { args, .. } => args.iter_mut().collect(),
             Inst::CallValue { callee, args, .. } => {
                 let mut used = vec![callee];
+                used.extend(args.iter_mut());
+                used
+            }
+            Inst::CallSuper { obj, args, .. } => {
+                let mut used = vec![obj];
                 used.extend(args.iter_mut());
                 used
             }

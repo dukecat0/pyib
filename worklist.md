@@ -285,7 +285,43 @@ CPython. Report the count of benchmarks that *run and match*, which is 1 today.
 
 ---
 
-### Task 7: `super()`, `@staticmethod` and `@classmethod`
+### Task 7: `@staticmethod` and `@classmethod` — 🟡 HALF DONE (`super()` landed)
+
+> **Landed: `super()`, the zero-argument form, resolved at compile time.** The
+> walk starts at the class's *bases* rather than at the class, which is the
+> whole difference between it and an ordinary method call: starting at the class
+> finds the very method making the call and recurses until the stack runs out.
+> `tests/inheritance.py` drives three levels, a base that does not override the
+> member so the walk has to keep going up, and an `__init__` that calls up and
+> then adds to what the base set.
+>
+> It is one IR instruction (`CallSuper`) that carries the *member name* and
+> nothing about the hierarchy, because the MRO lives with the class table and
+> codegen is where that is: `resolve_member` over `info.bases` gives the
+> qualname, and the call is then an ordinary direct call with the same `self`.
+> A class with no base, a base that defines no such member, and the two-argument
+> `super(C, self)` are each a named refusal.
+>
+> **Two things about the bytecode that are worth knowing before touching this.**
+> `super()` compiles to *three* loads and a `LOAD_SUPER_ATTR`: the `super`
+> builtin, a `__class__` free variable, and `self`. Neither of the first two is
+> a value pyib has -- the base is resolved at compile time, so there is no super
+> object to build -- so both lower to a placeholder the `LOAD_SUPER_ATTR` drops.
+> The `__class__` one matters twice over: it is the only cell *no enclosing unit
+> creates* (the class body machinery does), so once closures landed it would
+> otherwise have lowered to a read of a closure that was never built. It is
+> refused anywhere other than a `super()`.
+>
+> **Still open: the two decorators.** `@staticmethod` and `@classmethod` are
+> recognised structurally from the decorator name, the way `@property` already
+> is -- `collect_classes` in `analysis.rs` is the place, and today they land in
+> `unsupported`, so the call refuses with *'twice' is not a method of any class
+> here*. What makes them more than a registry row is the **call**: pyib binds a
+> receiver as the first argument to every method, and a static method takes
+> none while a classmethod takes the class (`TAG_CLASS`) instead of the
+> instance. Both forms of the call have to work -- `C.s()` and `C().s()` -- and
+> those are two different paths through the lowerer, so budget for the call
+> sites rather than for the scan.
 
 **1. Target Module & Interfaces**
 - Target File / Path: `src/compiler/objects.rs`, `src/ir/lower.rs`
@@ -300,10 +336,13 @@ CPython. Report the count of benchmarks that *run and match*, which is 1 today.
 ```
 
 **2. Implementation Requirements**
-1. `super().m(...)` inside a method of a class whose bases are known resolves to
-   the base's implementation at compile time and calls it directly, passing the
-   same `self`. The zero-argument form is the only one to support; refuse
-   `super(C, self)` with a message.
+
+*Step 1 has landed; steps 2 and 3 are what is left.*
+
+1. ~~`super().m(...)` inside a method of a class whose bases are known resolves
+   to the base's implementation at compile time and calls it directly, passing
+   the same `self`. The zero-argument form is the only one to support; refuse
+   `super(C, self)` with a message.~~ **Done** — see the note above.
 2. `@staticmethod` binds a function with no `self`; `@classmethod` binds one
    whose first parameter is the class. Both are recognised structurally from the
    decorator name on the method, which is how `@property` already works — read
@@ -440,8 +479,7 @@ have since landed and their rows are gone.
 | Fix or document the Windows build (`llvm-sys` under MSVC) | `TODO.md:1237` |
 | Differential fuzzing — generate small random programs | `TODO.md:1255` |
 | `**kwargs` on user functions — `'f' has no parameter named 'a'` | probe |
-| `super().__init__()` — `'COPY_FREE_VARS' is not lowered` at runtime, via a stub | probe (and Task 7) |
-| `@staticmethod` — `'f' is not a method of any class here` | probe (and Task 7) |
+| `@staticmethod` / `@classmethod` — `'f' is not a method of any class here` | probe (and Task 7) |
 | `generator.throw()` | `lower.rs` refusal |
 
 What the same probe run found *working*, which is worth recording because none
@@ -472,8 +510,10 @@ Task 13                           (a campaign against an external corpus)
   that announces itself rather than a wrong answer that does not.
 - Task 3 is the largest completeness unlock and the most likely to need
   splitting; the no-capture half already landed on its own.
-- Task 7 is a registry row and an emitter against machinery that already works,
-  and a good first task for someone new to the compiler.
+- Task 7 is down to its two decorators; `super()` has landed. What is left is a
+  registry row against machinery that already works, plus the call sites, which
+  are the part that is not a row: a static method takes no receiver and a
+  classmethod takes the class where pyib binds an instance.
 - Task 8 is down to `frozenset`, and its own note records the advice it gave
   that turned out to be wrong: matching CPython's set order was cheaper than
   avoiding it.

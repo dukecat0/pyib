@@ -196,6 +196,10 @@ fn binds_a_global(unit: &CodeUnit, opname: &str) -> bool {
 enum Callee {
     Unresolved,
     Static(String),
+    /// `super().name(...)`. The receiver stays on the value stack beneath the
+    /// arguments, exactly as `Method` leaves it -- the difference is where the
+    /// member is looked up, which codegen decides.
+    Super(String),
     Builtin(Builtin),
     Class(String),
     /// `LOAD_BUILD_CLASS`. The class was already resolved at compile time, so
@@ -857,6 +861,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "LOAD_DEREF"
             | "STORE_DEREF"
             | "LOAD_CLOSURE"
+            | "LOAD_SUPER_ATTR"
     )
 }
 
@@ -1829,6 +1834,23 @@ fn lower_inst(
             let Some(name) = name_of(instruction) else {
                 return Err(lowering.refuse(Some(instruction), "load without a name"));
             };
+            // `super`, which is a name and not a value here: pyib resolves the
+            // base at compile time, so there is no super *object* to build and
+            // nothing for this load to push but the placeholder
+            // `LOAD_SUPER_ATTR` drops. The trade is that `super` used any other
+            // way -- `s = super()`, `print(super)` -- reads as `None`; the first
+            // is then a call on a `None` value, which refuses, and the second
+            // prints the wrong thing for code nobody writes. Gated on the name
+            // being unbound, so a variable called `super` still shadows it.
+            if name == "super" && !lowering.is_bound_name(&name) {
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Const {
+                    dst,
+                    value: Const::None,
+                });
+                lowering.push(dst);
+                return Ok(());
+            }
             // A name that resolves to something callable becomes a pending
             // callee rather than a value: pyib has no first-class functions in
             // this subset, so it can never be anything else.
@@ -2129,6 +2151,25 @@ fn lower_inst(
             let Some(name) = name_of(instruction) else {
                 return Err(lowering.refuse(Some(instruction), "a deref without a name"));
             };
+            // `__class__` is a cell CPython adds to every method of a class
+            // that mentions `super()` or `__class__`, and it is the *only* cell
+            // no enclosing unit creates -- the class body machinery does. The
+            // one use pyib models is the one `LOAD_SUPER_ATTR` consumes, so it
+            // pushes a placeholder for that instruction to drop, and anything
+            // else that reads it is refused rather than handed a cell that was
+            // never built.
+            if name == "__class__" {
+                if instruction.opname == "STORE_DEREF" {
+                    return Err(lowering.refuse(Some(instruction), "'__class__' cannot be assigned"));
+                }
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::Const {
+                    dst,
+                    value: Const::None,
+                });
+                lowering.push(dst);
+                return Ok(());
+            }
             let cell = lowering.emit_cell_lookup(block, instruction, &name)?;
             let zero = lowering.func.new_value();
             lowering.func.block_mut(block).insts.push(Inst::Const {
@@ -3078,6 +3119,34 @@ fn lower_inst(
                 .insts
                 .push(Inst::SetAttr { obj, name, val });
         }
+        // `super().name(...)`, which arrives as three loads and this.
+        //
+        // The three operands are the `super` builtin, the `__class__` cell and
+        // `self`; the first two are markers here -- pyib resolves the base at
+        // compile time, so there is no super *object* to build -- and the third
+        // is the receiver the call needs. It stays on the value stack under the
+        // arguments, which is where `Callee::Method` leaves one too.
+        "LOAD_SUPER_ATTR" => {
+            let flags = instruction.arg.unwrap_or(0);
+            // Bit 1 says `super(C, self)`, which can name any class -- including
+            // one that is not an ancestor at all -- and so is a different
+            // question from "the next class along". Refused rather than
+            // guessed.
+            if flags & 2 != 0 {
+                return Err(lowering.refuse(
+                    Some(instruction),
+                    "super(C, self) is not supported; use the zero-argument super()",
+                ));
+            }
+            let Some(name) = name_of(instruction) else {
+                return Err(lowering.refuse(Some(instruction), "LOAD_SUPER_ATTR without a name"));
+            };
+            let obj = lowering.pop(instruction)?;
+            let _class_marker = lowering.pop(instruction)?;
+            let _super_marker = lowering.pop(instruction)?;
+            lowering.push(obj);
+            lowering.push_callee(Callee::Super(name));
+        }
         // A `def`. The oparg is a flag set, each bit meaning one more operand
         // was pushed *below* the code object; the two refused here are the two
         // the emitter refuses, so a program that compiles one way compiles the
@@ -3291,6 +3360,10 @@ fn lower_inst(
                         }
                     };
                     Inst::MakeRange { dst, start, end, step }
+                }
+                Callee::Super(name) => {
+                    let obj = lowering.pop(instruction)?;
+                    Inst::CallSuper { dst, obj, name, args, kwnames }
                 }
                 Callee::Method(name) => {
                     let obj = lowering.pop(instruction)?;

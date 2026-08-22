@@ -756,6 +756,27 @@ ir::Inst::GetIter { iterable, .. } => {
                         return Err(format!("'{name}' is not a class this program defines"));
                     }
                 }
+                // The same three questions codegen asks, asked where refusing
+                // is still an option: is this a method of a class, does that
+                // class have a base, and does any base define the member.
+                ir::Inst::CallSuper { name, .. } => {
+                    let Some(class) = func.name.rsplit_once('.').map(|(class, _)| class) else {
+                        return Err(format!("super().{name}() outside a method"));
+                    };
+                    let Some(info) = state.classes.get(class) else {
+                        return Err(format!("super() in '{class}', which is not a class here"));
+                    };
+                    if info.bases.is_empty() {
+                        return Err(format!("super() in '{class}', which has no base class"));
+                    }
+                    if !info
+                        .bases
+                        .iter()
+                        .any(|base| state.resolve_member(base, name, false).is_some())
+                    {
+                        return Err(format!("super().{name}(): no base of '{class}' defines it"));
+                    }
+                }
                 ir::Inst::CallValue { callee, kwnames, .. } => {
                     // A value callee dispatches at runtime the way the emitter's
                     // `emit_value_call` does, but only the two class shapes have
@@ -3056,6 +3077,56 @@ fn emit_inst<'ctx>(
             )?;
             // A callee that raised has to redirect here exactly as it would
             // from the emitter, or an exception would be swallowed.
+            emit_propagation_check(state, scratch, &instruction)?;
+            values.insert(*dst, result);
+        }
+        // `super().name(...)`: the base's implementation, called directly with
+        // this method's own receiver.
+        //
+        // Resolved here rather than at lowering because the MRO lives with the
+        // class table. The walk starts at the *bases* rather than at the class,
+        // which is the whole difference between this and an ordinary method
+        // call -- starting at the class would find this very method and recurse
+        // until the stack ran out.
+        ir::Inst::CallSuper { dst, obj, name, args, kwnames } => {
+            let Some(class) = func.name.rsplit_once('.').map(|(class, _)| class.to_owned()) else {
+                return Err(format!("{}: super() outside a method", func.name));
+            };
+            let Some(info) = state.classes.get(&class) else {
+                return Err(format!("super() in '{class}', which is not a class here"));
+            };
+            if info.bases.is_empty() {
+                return Err(format!("super() in '{class}', which has no base class"));
+            }
+            let Some(qualname) = info
+                .bases
+                .clone()
+                .iter()
+                .find_map(|base| state.resolve_member(base, name, false))
+            else {
+                return Err(format!(
+                    "super().{name}() in '{class}': no base of it defines '{name}'"
+                ));
+            };
+            if !state.functions.contains_key(&qualname) {
+                return Err(format!("super().{name}() resolves to '{qualname}', which is not compiled"));
+            }
+            // The receiver first, exactly as an ordinary method call binds it:
+            // the base's implementation takes the same `self`.
+            let mut bound: Vec<StackValueInfo<'ctx>> =
+                vec![tagged(lookup(values, *obj, &func.name)?)];
+            for arg in args {
+                bound.push(tagged(lookup(values, *arg, &func.name)?));
+            }
+            let instruction = placeholder_instruction("CALL", 0);
+            let result = emit_direct_call(
+                state,
+                scratch,
+                &instruction,
+                &qualname,
+                &bound,
+                keywords(kwnames),
+            )?;
             emit_propagation_check(state, scratch, &instruction)?;
             values.insert(*dst, result);
         }
