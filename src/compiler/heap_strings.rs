@@ -244,6 +244,12 @@ pub(crate) fn emit_gc_init<'ctx>(
                     state.next_gen_id_ptr.into(),
                     counts_global.as_pointer_value().into(),
                     state.i32_type.const_int(count as u64, false).into(),
+                    // The release path, which the sweep shares with the step
+                    // that finishes a generator: the free list is threaded
+                    // through the `state` column, so that is what `links` is.
+                    state.gen_generation_ptr.into(),
+                    state.gen_state_ptr.into(),
+                    state.gen_free_head_ptr.into(),
                 ],
                 "gc_generators",
             )

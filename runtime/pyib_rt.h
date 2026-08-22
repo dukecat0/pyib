@@ -533,10 +533,20 @@ void pyib_gc_register_environ(const int32_t *env_dict_index);
  * generator function a row belongs to, which is what selects its slot count;
  * `done` is 1 for a row whose generator has finished and whose buffers have
  * been freed. `slot_counts` has one entry per generator *kind*, the number of
- * frame slots that hold tagged locals, and `kind_count` is its length. */
+ * frame slots that hold tagged locals, and `kind_count` is its length.
+ *
+ * The last three are what let the sweep release a row: `generations` is the
+ * per-row counter a release bumps, `links` is the `state` column the free list
+ * is threaded through, and `free_head` is its head, biased by one so that zero
+ * means empty. They have to match `emit_release_gen_row` in
+ * src/compiler/generators.rs exactly -- two implementations of one operation,
+ * one in emitted code for the generator that finishes and one here for the one
+ * that is abandoned. */
 void pyib_gc_register_generators(double ***values, int32_t ***tags, int32_t **kinds,
                                  int32_t **done, const int32_t *next_id,
-                                 const int32_t *slot_counts, int32_t kind_count);
+                                 const int32_t *slot_counts, int32_t kind_count,
+                                 int32_t **generations, int32_t **links,
+                                 int32_t *free_head);
 void pyib_gc_root_push(double value, int32_t tag);
 void pyib_gc_roots_reset(void);
 void pyib_gc_safepoint(void);

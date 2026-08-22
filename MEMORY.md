@@ -190,7 +190,7 @@ The root set is therefore:
 | module globals | a table of `(value, tag)` pointers the compiler emits; it already knows every one, `collect_module_globals` builds the list |
 | the safepoint's live values | the loop header's block parameters, pushed one call each by the emitted code. The iterator is one of them, and its payload is the container being walked |
 | region logs | read through `pyib_region_tracked_at`. Empty at a module-body safepoint, and read anyway |
-| generator frames | the frame buffers, the `kind` and `done` columns and the id watermark, all handed over by `pyib_gc_register_generators` because the tables are the generated module's. Every unfinished row's locals are traced, whether or not anything can still reach the generator |
+| generator frames | not a root: reached *through the generator id*, whose case in `mark_value` marks the row and traces its locals. The tables are handed over by `pyib_gc_register_generators` because they are the generated module's, and a row nothing marks is swept |
 | exception state | `pyib_exc_value`, `pyib_exc_current_value`, and the message, args and cause columns, registered from `main` |
 | `os.environ` | the dict's index, registered by pointer (`pyib_gc_register_environ`) and marked `PYIB_TAG_DICT`. A generation-0 id: the dict lives for the whole program |
 | instances | the object table's `attrs` column, read directly — it is `containers.c`'s own table now, so there is nothing to register. Swept like the other four: a row whose class is negative is free and skipped |
@@ -738,27 +738,37 @@ immediately. The suite is the safety net that makes this tractable.
   previous revision that `pyib_gen_sp` "is maintained" was wrong in the other
   direction and is corrected here.
 
-  Two details the walk does need. Frame slots the body has not written yet would
+  One detail the walk needs: frame slots the body has not written yet would
   otherwise be traced as whatever `malloc` left, so construction clears the
-  locals' tags — TAG_FLOAT is 0, and a zeroed slot marks nothing. And the frames
-  are **roots**, not something marking reaches: every unfinished row is traced
-  whether or not anything can still reach the generator. That is why
-  `mark_value` still has no `PYIB_TAG_GENERATOR` case and why no cycle through a
-  generator needs breaking.
+  locals' tags — TAG_FLOAT is 0, and a zeroed slot marks nothing.
 
   What it bought, measured: the same leaking module-level list loop in a program
   that *also* defines a generator now measures 6412K at 200k iterations and
   15452K at 1.6M, against 6420K and 15440K for the identical program without
   one. Before, the first of those collected nothing at all.
 
-  **What is still owed is a generator abandoned part-way.** `for v in g(): break`
-  never reaches the step that would release the frame, and nothing sweeps a
-  generator row, so the frame leaks: 27.7MB at 200k abandoned generators and
-  106.3MB at 800k, against CPython's flat 10.4MB. Closing it means making a
-  generator id a *markable* value — `mark_value` recursing into the frame,
-  frames stopping being unconditional roots, and a sweep over the generator
-  table releasing the rows nothing marked. That is the next piece of work, not
-  a detail of this one.
+  **Frames were roots for one revision and are not any more.** Tracing every
+  unfinished frame is sound and it is what landed first, but it keeps a
+  generator *nobody can reach* alive along with everything in its frame — and
+  the shape that produces those is ordinary: `for v in g(): break` leaves a
+  generator suspended forever, so it never reaches the step that frees its frame
+  and the free list never sees it. That measured 27.7MB at 200k abandoned
+  generators and 106.3MB at 800k. So a generator id is a *markable* value now:
+  `mark_value`'s `PYIB_TAG_GENERATOR` case marks the row and traces its locals,
+  the generator bitmap is what terminates a `yield from` chain, and `sweep`
+  releases every row nothing marked — the same operation `emit_release_gen_row`
+  emits into the finishing step, which makes the two the only writers of one
+  free list. The generation is compared before marking, so a handle to a row's
+  previous occupant does not keep the new one alive. Flat at 2.4MB, and
+  `abandoned_generators` in `tests/memory_growth.py` is the ratchet.
+
+  **The sweep alone changed nothing, and the reason is worth keeping.** A
+  generator frame is `malloc`'d by *emitted code* rather than by a runtime
+  function, and the collector's threshold counts allocations the runtime made —
+  so a program whose only allocation is generators never reached the threshold
+  and never collected, and the shape above measured exactly what it had before.
+  `emit_make_generator` bumps `pyib_gc_allocated` for that reason. Any future
+  allocation the emitter makes for itself has the same obligation.
 
   **And a generator that finishes no longer leaks at all.** The table was the
   last one whose ids only went up: `pyib_next_gen_id` was a bump counter with no

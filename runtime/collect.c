@@ -86,6 +86,11 @@ static int32_t **pyib_gc_gen_done = NULL;
 static const int32_t *pyib_gc_gen_next_id = NULL;
 static const int32_t *pyib_gc_gen_slot_counts = NULL;
 static int32_t pyib_gc_gen_kind_count = 0;
+/* What the sweep needs to hand a row back: the generation to bump, the column
+ * the free list is threaded through, and its head. */
+static int32_t **pyib_gc_gen_generations = NULL;
+static int32_t **pyib_gc_gen_links = NULL;
+static int32_t *pyib_gc_gen_free_head = NULL;
 
 /* Values live in registers at the safepoint, pushed by the emitted code just
  * before it asks whether to collect and dropped immediately after. A stack
@@ -127,7 +132,9 @@ void pyib_gc_register_environ(const int32_t *env_dict_index) {
 
 void pyib_gc_register_generators(double ***values, int32_t ***tags, int32_t **kinds,
                                  int32_t **done, const int32_t *next_id,
-                                 const int32_t *slot_counts, int32_t kind_count) {
+                                 const int32_t *slot_counts, int32_t kind_count,
+                                 int32_t **generations, int32_t **links,
+                                 int32_t *free_head) {
     pyib_gc_gen_values = values;
     pyib_gc_gen_tags = tags;
     pyib_gc_gen_kinds = kinds;
@@ -135,6 +142,9 @@ void pyib_gc_register_generators(double ***values, int32_t ***tags, int32_t **ki
     pyib_gc_gen_next_id = next_id;
     pyib_gc_gen_slot_counts = slot_counts;
     pyib_gc_gen_kind_count = kind_count;
+    pyib_gc_gen_generations = generations;
+    pyib_gc_gen_links = links;
+    pyib_gc_gen_free_head = free_head;
 }
 
 void pyib_gc_root_push(double value, int32_t tag) {
@@ -203,6 +213,10 @@ typedef struct {
      * needs somewhere to record that it has been here. Without it a cause cycle
      * would not terminate. */
     uint8_t *exceptions;
+    /* Generators are swept, and the bitmap is also what terminates the trace:
+     * a `yield from` puts one generator's id in another's frame, and a frame
+     * traces its locals. */
+    uint8_t *generators;
 } PyibMarks;
 
 static int32_t mark_bit(uint8_t *bits, int32_t index) {
@@ -219,6 +233,7 @@ static int32_t is_marked(const uint8_t *bits, int32_t index) {
 }
 
 static void mark_value(PyibMarks *marks, double value, int32_t tag);
+static void mark_generator(PyibMarks *marks, double packed);
 
 static void mark_slots(PyibMarks *marks, double packed) {
     int32_t id = pyib_id_index_of(packed);
@@ -361,56 +376,75 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
     case PYIB_TAG_EXCEPTION:
         mark_exception(marks, id);
         return;
+    case PYIB_TAG_GENERATOR:
+        /* Takes the whole payload rather than the index: the generation above
+         * it is what tells a live generator from a handle to the row's previous
+         * occupant. */
+        mark_generator(marks, value);
+        return;
     default:
-        /* Numbers, bools, None, ranges, slices, class and generator markers:
-         * nothing with a sweepable row behind it. */
+        /* Numbers, bools, None, ranges, slices and class markers: nothing with
+         * a sweepable row behind it. */
         return;
     }
 }
 
-/* Every suspended generator's locals.
+/* A generator's frame: its row, and then its locals.
  *
- * These are roots rather than something reached by marking, and deliberately:
- * *every* live frame is traced, whether or not the generator itself is still
- * reachable. It makes the generator id a value with nothing behind it for
- * `mark_value` -- there is no case to write, no cycle to break -- and it costs
- * only the frames of generators nobody can reach any more, which are the ones
- * abandoned part-way. Those leak their frame until a sweep is written for the
- * generator table; a generator that *finishes* frees its own frame at the step
- * that finished it and is skipped here by its `done` flag.
+ * These used to be roots -- every unfinished frame traced, whether anything
+ * could still reach the generator or not -- which kept a generator abandoned
+ * part-way alive forever, along with everything in its frame. They are reached
+ * through the id now, so an abandoned generator is simply not marked and the
+ * sweep hands its row back.
+ *
+ * The generation is checked rather than assumed. A row is recycled the moment
+ * the generator in it finishes, so a handle to the previous occupant names a
+ * row that has moved on; marking it would keep the *new* generator alive on
+ * behalf of a dead one. That is conservative rather than unsafe, but it is
+ * also avoidable in one compare.
  *
  * What is traced is the locals region and nothing else. The buffers are wider
  * than that -- see `GeneratorInfo` in src/compiler/types.rs -- but the extra is
  * headroom: `degen` spills everything that has to cross a suspension into
  * ordinary locals, so there is no operand stack in the frame to walk and
  * `pyib_gen_sp` stays 0. Slots the body has not written yet read as tag 0,
- * because the generator's construction clears the region.  */
-static void mark_generator_frames(PyibMarks *marks) {
+ * because the generator's construction clears the region. */
+static void mark_generator(PyibMarks *marks, double packed) {
     if (pyib_gc_gen_values == NULL || pyib_gc_gen_next_id == NULL) {
+        return;
+    }
+    int32_t id = pyib_id_index_of(packed);
+    if (id < 0 || id >= *pyib_gc_gen_next_id) {
         return;
     }
     double **values = *pyib_gc_gen_values;
     int32_t **tags = *pyib_gc_gen_tags;
     const int32_t *kinds = *pyib_gc_gen_kinds;
     const int32_t *done = *pyib_gc_gen_done;
-    if (values == NULL || tags == NULL || kinds == NULL || done == NULL) {
-        return; /* the program has a generator in it but has not built one yet */
+    const int32_t *generations = *pyib_gc_gen_generations;
+    if (values == NULL || tags == NULL || kinds == NULL || done == NULL
+        || generations == NULL) {
+        return;
     }
-    for (int32_t id = 0; id < *pyib_gc_gen_next_id; id++) {
-        /* Finished, and its buffers freed with it. The null check is the same
-         * fact read from the other side, and both are kept: the flag is what
-         * the emitter maintains, the null is what release leaves behind. */
-        if (done[id] != 0 || values[id] == NULL || tags[id] == NULL) {
-            continue;
-        }
-        int32_t kind = kinds[id];
-        if (kind < 0 || kind >= pyib_gc_gen_kind_count) {
-            continue;
-        }
-        int32_t slots = pyib_gc_gen_slot_counts[kind];
-        for (int32_t slot = 0; slot < slots; slot++) {
-            mark_value(marks, values[id][slot], tags[id][slot]);
-        }
+    /* Finished, and its buffers freed with it. The null check is the same fact
+     * read from the other side, and both are kept: the flag is what the emitter
+     * maintains, the null is what release leaves behind. */
+    if (done[id] != 0 || values[id] == NULL || tags[id] == NULL) {
+        return;
+    }
+    if (generations[id] != (int32_t)pyib_id_gen_of(packed)) {
+        return; /* a handle to whoever had this row before */
+    }
+    if (mark_bit(marks->generators, id)) {
+        return;
+    }
+    int32_t kind = kinds[id];
+    if (kind < 0 || kind >= pyib_gc_gen_kind_count) {
+        return;
+    }
+    int32_t slots = pyib_gc_gen_slot_counts[kind];
+    for (int32_t slot = 0; slot < slots; slot++) {
+        mark_value(marks, values[id][slot], tags[id][slot]);
     }
 }
 
@@ -432,7 +466,6 @@ static void mark_roots(PyibMarks *marks) {
     if (pyib_gc_env_dict != NULL && *pyib_gc_env_dict >= 0) {
         mark_value(marks, (double)(uint32_t)*pyib_gc_env_dict, PYIB_TAG_DICT);
     }
-    mark_generator_frames(marks);
     /* Every row a region is holding for a frame that has not exited. At a
      * module-body safepoint there is no such frame, so this is empty -- it is
      * marked anyway, because "empty" is a property of where the safepoint is
@@ -447,6 +480,53 @@ static void mark_roots(PyibMarks *marks) {
 }
 
 /* ------------------------------------------------------------------ sweep */
+
+/* Generator rows nothing marked.
+ *
+ * The release has to agree with `emit_release_gen_row` in
+ * src/compiler/generators.rs, which is the same operation emitted into the step
+ * that finishes a generator: free both buffers, null them, set `done`, bump the
+ * generation, and push the row onto the free list whose head is biased by one.
+ * The two are the only writers of that list, and a row released twice would be
+ * on it twice and handed to two generators -- which is what the `done` flag and
+ * the null buffers are checked for here.
+ *
+ * Frames are not swept by rows going *free*: a row on the free list has already
+ * had its buffers freed, and `done` is what says so. */
+static int32_t sweep_generators(PyibMarks *marks) {
+    if (pyib_gc_gen_values == NULL || pyib_gc_gen_next_id == NULL
+        || pyib_gc_gen_free_head == NULL) {
+        return 0;
+    }
+    double **values = *pyib_gc_gen_values;
+    int32_t **tags = *pyib_gc_gen_tags;
+    int32_t *done = *pyib_gc_gen_done;
+    int32_t *generations = *pyib_gc_gen_generations;
+    int32_t *links = *pyib_gc_gen_links;
+    if (values == NULL || tags == NULL || done == NULL || generations == NULL
+        || links == NULL) {
+        return 0;
+    }
+    int32_t live = 0;
+    for (int32_t id = 0; id < *pyib_gc_gen_next_id; id++) {
+        if (done[id] != 0 || values[id] == NULL) {
+            continue; /* already released, by the step that finished it or by us */
+        }
+        if (is_marked(marks->generators, id)) {
+            live++;
+            continue;
+        }
+        free(values[id]);
+        free(tags[id]);
+        values[id] = NULL;
+        tags[id] = NULL;
+        done[id] = 1;
+        generations[id] = (int32_t)((generations[id] + 1) & PYIB_ID_GEN_MASK);
+        links[id] = *pyib_gc_gen_free_head;
+        *pyib_gc_gen_free_head = id + 1;
+    }
+    return live;
+}
 
 /* Rows still live after the mark, so the next threshold can be set against
  * what survived rather than against a constant. */
@@ -527,6 +607,7 @@ static int32_t sweep(PyibMarks *marks) {
         }
         pyib_slots_release(pyib_id_pack(id, pyib_slot_gens[id]));
     }
+    live += sweep_generators(marks);
     return live;
 }
 
@@ -548,9 +629,11 @@ static void collect(void) {
     marks.slots = bitmap(pyib_next_slots_id);
     marks.objects = bitmap(pyib_next_object_id);
     marks.exceptions = bitmap(pyib_gc_next_exc_id != NULL ? *pyib_gc_next_exc_id : 0);
+    marks.generators = bitmap(pyib_gc_gen_next_id != NULL ? *pyib_gc_gen_next_id : 0);
     if (marks.lists == NULL || marks.dicts == NULL || marks.sets == NULL
         || marks.arrays == NULL || marks.strings == NULL || marks.slots == NULL
-        || marks.objects == NULL || marks.exceptions == NULL) {
+        || marks.objects == NULL || marks.exceptions == NULL
+        || marks.generators == NULL) {
         /* No bitmap, no mark, and sweeping without one would free everything.
          * Skipping the collection leaks; that is the safe direction. */
         free(marks.lists);
@@ -561,6 +644,7 @@ static void collect(void) {
         free(marks.slots);
         free(marks.objects);
         free(marks.exceptions);
+        free(marks.generators);
         return;
     }
 
@@ -575,6 +659,7 @@ static void collect(void) {
     free(marks.slots);
     free(marks.objects);
     free(marks.exceptions);
+    free(marks.generators);
 
     /* Collect again once allocation has produced as much as survived, with a
      * floor so a small program does not collect on every handful of rows. */

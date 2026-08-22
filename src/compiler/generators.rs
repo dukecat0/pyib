@@ -341,6 +341,27 @@ pub(crate) fn emit_make_generator<'ctx>(
 
     let (id, generation) = emit_take_gen_row(state)?;
 
+    // A frame is a heap allocation the runtime never sees, so it has to be
+    // counted here: the collector's threshold is measured in allocations, and
+    // every other one pyib makes goes through a runtime function that bumps
+    // this counter. Without it a program whose only allocation is generators
+    // never reaches the threshold and never collects -- which is not a
+    // hypothetical, it is 27.7MB of abandoned frames with a sweep in place and
+    // nothing to trigger it.
+    let allocated = state
+        .builder
+        .build_load(state.i32_type, state.gc_allocated_ptr, "gc_allocated")
+        .map_err(builder_error)?
+        .into_int_value();
+    let bumped = state
+        .builder
+        .build_int_add(allocated, state.i32_type.const_int(1, false), "gc_allocated_next")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(state.gc_allocated_ptr, bumped)
+        .map_err(builder_error)?;
+
     let values = state
         .builder
         .build_call(

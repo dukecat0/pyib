@@ -354,6 +354,11 @@ pub(crate) struct CompilerState<'ctx> {
     /// `index + 1`. The links are threaded through the `gen_state` column,
     /// which a free row has no use for, so the list costs no memory of its own.
     pub(crate) gen_free_head_ptr: PointerValue<'ctx>,
+    /// The collector's allocation counter, `pyib_gc_allocated`, which is what
+    /// its threshold is measured against. Every other allocation pyib makes
+    /// goes through a runtime function that bumps this; a generator frame is
+    /// malloc'd by emitted code, so the emitter has to bump it instead.
+    pub(crate) gc_allocated_ptr: PointerValue<'ctx>,
     /// Set by a generator step before returning: 1 when the generator is
     /// finished, so the value it returned is not an item. A global rather than
     /// a wider return type, matching how exceptions are signalled.

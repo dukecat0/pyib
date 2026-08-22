@@ -182,8 +182,39 @@ GENERATOR_SCOPED = (
     "    k = k + 1\n"
     "print(total)\n"
 )
+# The other generator shape: one abandoned part-way, every iteration.
+#
+# `break` leaves the generator suspended forever, so it never reaches the step
+# that frees its frame and recycles its row -- the free list cannot help here,
+# and this is the shape that measured 27.7MB at 200k and 106.3MB at 800k while
+# the collector could see generator frames but not sweep them. It is the
+# collector's now: a generator is marked through its id, and a row nothing
+# marks is released the same way the finishing step releases one.
+#
+# It is also the one shape here whose *trigger* is the point. A generator frame
+# is malloc'd by emitted code rather than by a runtime function, so nothing was
+# counting it against the collection threshold; with a sweep in place and
+# nothing to fire it, this measured exactly what it did before. `emit_make_
+# generator` bumps `pyib_gc_allocated` for that reason.
+ABANDONED_GENERATOR = (
+    "def counter(n):\n"
+    "    i = 0\n"
+    "    while i < n:\n"
+    "        yield i\n"
+    "        i = i + 1\n"
+    "\n"
+    "total = 0\n"
+    "k = 0\n"
+    "while k < {count}:\n"
+    "    for v in counter(10):\n"
+    "        total = total + v\n"
+    "        break\n"
+    "    k = k + 1\n"
+    "print(total)\n"
+)
 SHAPES_WHOLE_PROGRAM: dict[str, str] = {
     "generator_in_loop": GENERATOR_SCOPED,
+    "abandoned_generators": ABANDONED_GENERATOR,
     "list_in_fn": FUNCTION_SCOPED,
     "list_in_call": CALL_SCOPED,
     "string_in_call": STRING_SCOPED,
@@ -264,6 +295,13 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
     # that stopped releasing an exhausted generator's frame would clear it by
     # more than an order of magnitude.
     "generator_in_loop": 5.0,
+    # 0.0 B/iter (2408K@200k, 2344K@800k), against ~124 B/iter and 27.7MB /
+    # 106.3MB before the collector swept the generator table. Flat, but at a
+    # higher floor than `generator_in_loop`'s and for a real reason: the free
+    # list hands a row back the instant a generator finishes, while this one
+    # waits for a collection, so a bounded amount of garbage is always in
+    # flight -- the same reason the module-level shapes above are not zero.
+    "abandoned_generators": 5.0,
 }
 
 # Below this the slope is noise rather than a leak, and the shape of the line

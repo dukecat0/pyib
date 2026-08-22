@@ -363,6 +363,11 @@ fn compile_units_inner(
         gen_free_head_ptr = dummy;
     }
 
+    // The collector's trigger. Declared unconditionally: it is the runtime's
+    // own counter, and only a program with generators in it ever bumps it from
+    // here.
+    let gc_allocated_ptr = extern_global(&module, i32_type, "pyib_gc_allocated");
+
     // Declarations against runtime/containers.c, like the list and dict columns
     // above. These were `internal_global!`s that emitted code minted rows in
     // itself, which is what made the object table the last one whose ids only
@@ -987,6 +992,7 @@ fn compile_units_inner(
         gen_generation_ptr,
         gen_done_flags_ptr,
         gen_free_head_ptr,
+        gc_allocated_ptr,
         gen_done_ptr,
         generators,
         unavailable_modules,
