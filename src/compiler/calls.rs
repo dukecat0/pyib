@@ -1052,6 +1052,14 @@ pub(crate) fn emit_len_value<'ctx>(
             .build_unsigned_int_to_float(length, state.f64_type, "len_string_f64")
             .map_err(builder_error);
     }
+    // `len(a)` on an array is its *first axis*, not its element count: the two
+    // differ for a 2-D array, where numpy answers 2 for a 2x3 and `a.size`
+    // answers 6. Returned here rather than joining the match below, because an
+    // extent arrives as a double already where every other length is an `i32`
+    // the tail converts.
+    if known_or_const_tag(value, TAG_ARRAY) {
+        return Ok(emit_shape_at(state, value.runtime.payload(), 0)?.payload());
+    }
     let len = match value
         .known_tag
         .or_else(|| value.runtime.tag().get_zero_extended_constant())

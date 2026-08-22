@@ -979,8 +979,17 @@ summarises with `...` and numpy 2 appends `shape=(1200,)` to the `repr`; the
 model does not cover it and v0 does not implement it, so an array that large
 prints differently. A 0-d array (`np.array(3.0)`) has no place in the tag scheme
 yet. `repr` of an *element* is `np.float64(1.0)` in numpy 2, so a scalar taken
-out of an array and put in a list prints differently from a pyib number, which
-is why `tests/numpy_arrays.py` compares scalars and never prints them. And
+out of an array and put in a list prints differently from a pyib number. That
+is a `repr` problem rather than a scalar problem: a reduction printed on its own
+goes through `str`, and `print(a.sum())` matches numpy exactly, because the
+**dtype decides the tag**. numpy answers `6` for an int64 array and `6.0` for a
+float64 one, pyib has one number type, and the whole of the difference is the
+tag -- so the emitter reads `pyib_array_dtype` at the reduction and tags the
+result from it. This is the mirror of the construction rule above: a *static*
+tag chooses an array's dtype going in, and the array's *runtime* dtype chooses
+a scalar's tag coming out. `a.mean()` needs none of it, being float64 in numpy
+whatever the input, and a bool array is where the two reductions part company --
+summing one counts (an int), `min`/`max` answer a bool. And
 `np.array([1.0]) / 0.0` writes a `RuntimeWarning` to stderr, which a differential
 test compares -- so either the warning machinery is reproduced or division by
 zero stays out of the corpus.

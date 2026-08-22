@@ -65,6 +65,12 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
                         // (`.items()` a list of tuples), regardless of whether
                         // the program otherwise ever builds one.
                         "keys" | "values" | "items" => uses_list = true,
+                        // An array's `.shape` is a *tuple*, built on the spot
+                        // out of the same tables. Without this a program whose
+                        // only sequence is a shape gets dummy list tables, and
+                        // `a.shape[0]` refuses with "list subscript on non-list
+                        // value" -- which is what it did.
+                        "shape" => uses_list = true,
                         _ => {}
                     }
                     // `os.environ` and everything reading it need the dict
@@ -682,6 +688,16 @@ fn compile_units_inner(
     let referenced = referenced_names(units);
     for text in builtin_constant_texts(&referenced) {
         intern_string(&mut string_ids, &mut string_values, text);
+    }
+    // `a.dtype` is a string in pyib, and the three it can be are chosen by a
+    // runtime select over interned ids -- so they have to be in the table
+    // before it freezes. Gated on the name being mentioned, for the same reason
+    // the builtin constants above are: a program that never asks for a dtype
+    // should not carry three strings for one.
+    if referenced.contains("dtype") {
+        for text in ["float64", "int64", "bool"] {
+            intern_string(&mut string_ids, &mut string_values, text);
+        }
     }
     // Messages for the exceptions pyib raises itself. Every builtin operation
     // that raises checks `uses_exceptions` first and exits silently without it,

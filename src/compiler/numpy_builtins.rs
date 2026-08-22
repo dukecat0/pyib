@@ -21,6 +21,7 @@ use crate::ir::tags::Tag;
 /// The dtype codes, matching `PYIB_DTYPE_*` in runtime/arrays.h.
 const DTYPE_F64: u64 = 0;
 const DTYPE_I64: u64 = 1;
+const DTYPE_BOOL: u64 = 2;
 
 /// Call a runtime function that hands back an array id.
 fn call_array<'ctx>(
@@ -159,6 +160,338 @@ pub(crate) fn emit_np_array<'ctx>(
         "np_array",
     )?;
     Ok(array_value(state, id))
+}
+
+/// Call a runtime function that hands back a plain number.
+fn call_number<'ctx>(
+    state: &CompilerState<'ctx>,
+    name: &str,
+    args: &[BasicMetadataValueEnum<'ctx>],
+    label: &str,
+) -> Result<FloatValue<'ctx>, String> {
+    call_array(state, name, args, label)
+}
+
+/// `pyib_array_dtype(id)` -- `PYIB_DTYPE_F64`, `_I64` or `_BOOL`.
+fn dtype_of<'ctx>(
+    state: &CompilerState<'ctx>,
+    id: FloatValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    Ok(state
+        .builder
+        .build_call(state.rt.get("pyib_array_dtype"), &[id.into()], "array_dtype")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_array_dtype returned void".to_owned())?
+        .into_int_value())
+}
+
+/// `i1` for the array's dtype being `wanted`.
+fn dtype_is<'ctx>(
+    state: &CompilerState<'ctx>,
+    dtype: IntValue<'ctx>,
+    wanted: u64,
+    label: &str,
+) -> Result<IntValue<'ctx>, String> {
+    state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            dtype,
+            state.i32_type.const_int(wanted, false),
+            label,
+        )
+        .map_err(builder_error)
+}
+
+/// The tag a reduction's result wears, read from the array's dtype at runtime.
+///
+/// numpy's answer follows the dtype -- `np.arange(4).sum()` prints `6` and
+/// `np.arange(4.0).sum()` prints `6.0` -- and pyib has one number type, so the
+/// difference lives entirely in the tag. It cannot be decided here: the dtype
+/// is a property of the array, and an array's dtype is not in the tag lattice.
+/// So it is two `select`s over one load, which is also why the lattice row says
+/// `Number` for these rather than picking a side.
+///
+/// `bool_is_int` is what separates the two reductions that exist: summing a
+/// bool array gives an int in numpy (`np.array([True, True]).sum()` is 2),
+/// while `min`/`max` give a bool back (`np.True_`, which prints `True`).
+fn reduction_tag<'ctx>(
+    state: &CompilerState<'ctx>,
+    id: FloatValue<'ctx>,
+    bool_is_int: bool,
+) -> Result<IntValue<'ctx>, String> {
+    let dtype = dtype_of(state, id)?;
+    let is_float = dtype_is(state, dtype, DTYPE_F64, "array_dtype_is_float")?;
+    let integral = match bool_is_int {
+        true => state.i32_type.const_int(TAG_INT, false),
+        false => {
+            let is_bool = dtype_is(state, dtype, DTYPE_BOOL, "array_dtype_is_bool")?;
+            state
+                .builder
+                .build_select(
+                    is_bool,
+                    state.i32_type.const_int(TAG_BOOL, false),
+                    state.i32_type.const_int(TAG_INT, false),
+                    "array_reduce_integral_tag",
+                )
+                .map_err(builder_error)?
+                .into_int_value()
+        }
+    };
+    Ok(state
+        .builder
+        .build_select(
+            is_float,
+            state.i32_type.const_int(TAG_FLOAT, false),
+            integral,
+            "array_reduce_tag",
+        )
+        .map_err(builder_error)?
+        .into_int_value())
+}
+
+/// `a.sum()`, `a.mean()`, `a.min()`, `a.max()`, `a.copy()`, `a.reshape(...)`.
+///
+/// The receiver comes off the scratch stack and the result goes back onto it,
+/// which is the shape every builtin method emitter has.
+pub(crate) fn emit_array_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    args: Vec<StackValueInfo<'ctx>>,
+) -> Result<(), String> {
+    let receiver = pop_value(state, unit)?;
+    let id = receiver.payload();
+    let arity = |wanted: usize| -> Result<(), String> {
+        match args.len() == wanted {
+            true => Ok(()),
+            false => Err(error_at(
+                instruction,
+                format!("ndarray.{name}() takes {wanted} argument(s), got {}", args.len()),
+            )),
+        }
+    };
+
+    let result = match name {
+        // Reductions. `sum` of an empty array is 0 and `mean` of one is `nan`
+        // with a RuntimeWarning on stderr, which is why the corpus keeps empty
+        // arrays out of `mean` rather than reproducing numpy's warning
+        // machinery -- see tests/numpy_arrays.py.
+        "sum" | "mean" | "min" | "max" => {
+            arity(0)?;
+            let (value, tag) = match name {
+                "sum" => (
+                    call_number(state, "pyib_array_sum", &[id.into()], "array_sum")?,
+                    reduction_tag(state, id, true)?,
+                ),
+                "mean" => (
+                    call_number(state, "pyib_array_mean", &[id.into()], "array_mean")?,
+                    tag_const(state, TAG_FLOAT),
+                ),
+                _ => {
+                    let want_max = state.context.bool_type().const_int((name == "max") as u64, false);
+                    (
+                        call_number(
+                            state,
+                            "pyib_array_extreme",
+                            &[id.into(), want_max.into()],
+                            "array_extreme",
+                        )?,
+                        reduction_tag(state, id, false)?,
+                    )
+                }
+            };
+            RuntimeValue::new(value, tag)
+        }
+        "copy" => {
+            arity(0)?;
+            let copied = call_array(state, "pyib_array_copy", &[id.into()], "array_copy")?;
+            array_value(state, copied)
+        }
+        // `a.reshape(n)` and `a.reshape(rows, columns)`. numpy also takes the
+        // shape as a *tuple* -- `a.reshape((2, 3))` -- which is refused rather
+        // than guessed: a tuple argument arrives as a list id, and reading it
+        // back would mean a runtime unpack for a shape that is a compile-time
+        // constant in every program worth compiling.
+        "reshape" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(error_at(
+                    instruction,
+                    format!("ndarray.reshape() takes 1 or 2 arguments, got {}", args.len()),
+                ));
+            }
+            if args.iter().any(|arg| arg.known_tag == Some(TAG_TUPLE) || arg.known_tag == Some(TAG_LIST))
+            {
+                return Err(error_at(
+                    instruction,
+                    "ndarray.reshape() takes its shape as separate arguments here, \
+                     not as a tuple".to_owned(),
+                ));
+            }
+            let ndim = state.i32_type.const_int(args.len() as u64, false);
+            let columns = match args.len() {
+                2 => args[1].runtime.payload(),
+                _ => state.f64_type.const_float(0.0),
+            };
+            let reshaped = call_array(
+                state,
+                "pyib_array_reshape",
+                &[id.into(), ndim.into(), args[0].runtime.payload().into(), columns.into()],
+                "array_reshape",
+            )?;
+            array_value(state, reshaped)
+        }
+        // Unreachable: `ir::builtins::ARRAY` is what routed the call here, so a
+        // name it does not list never arrives. Kept as an error rather than a
+        // panic for the same reason every other emitter keeps one -- the table
+        // and this match are two lists, and this is where they would disagree.
+        _ => {
+            return Err(error_at(
+                instruction,
+                format!("ndarray has no method '{name}'"),
+            ))
+        }
+    };
+    push_value(state, unit, result)
+}
+
+/// `a.shape`, `a.ndim`, `a.size`, `a.dtype`, `a.T`.
+pub(crate) fn emit_array_attribute<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    name: &str,
+    receiver: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = receiver.payload();
+    match name {
+        // A *tuple*, so it needs the list machinery: `(3,)` for a 1-D array,
+        // trailing comma and all, and `(2, 3)` for a 2-D one. v0 has no arrays
+        // past two dimensions (DESIGN.md, *Arrays*), so the second axis is one
+        // conditional append rather than a loop.
+        "shape" => {
+            let tuple = RuntimeValue::new(allocate_list(state, unit)?, tag_const(state, TAG_TUPLE));
+            let rows = emit_shape_at(state, id, 0)?;
+            emit_list_append_value(state, unit, tuple, rows)?;
+
+            let ndim = emit_ndim(state, id)?;
+            let is_2d = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::SGE,
+                    ndim,
+                    state.i32_type.const_int(2, false),
+                    "array_shape_is_2d",
+                )
+                .map_err(builder_error)?;
+            let function = state
+                .builder
+                .get_insert_block()
+                .and_then(|block| block.get_parent())
+                .ok_or_else(|| "missing function while reading a shape".to_owned())?;
+            let columns_bb = state.context.append_basic_block(function, "array_shape_columns");
+            let after_bb = state.context.append_basic_block(function, "array_shape_done");
+            state
+                .builder
+                .build_conditional_branch(is_2d, columns_bb, after_bb)
+                .map_err(builder_error)?;
+            state.builder.position_at_end(columns_bb);
+            let columns = emit_shape_at(state, id, 1)?;
+            emit_list_append_value(state, unit, tuple, columns)?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+            state.builder.position_at_end(after_bb);
+            Ok(tuple)
+        }
+        "ndim" => {
+            let ndim = emit_ndim(state, id)?;
+            let value = state
+                .builder
+                .build_signed_int_to_float(ndim, state.f64_type, "array_ndim_f64")
+                .map_err(builder_error)?;
+            Ok(RuntimeValue::new(value, tag_const(state, TAG_INT)))
+        }
+        // `size` is the element count and `len` is `shape[0]`; they differ for
+        // a 2-D array, and getting them the wrong way round is invisible until
+        // something prints both.
+        "size" => {
+            let size = call_number(state, "pyib_array_size", &[id.into()], "array_size")?;
+            Ok(RuntimeValue::new(size, tag_const(state, TAG_INT)))
+        }
+        // A *string*, which is what numpy prints (`float64`), and deliberately
+        // not a dtype object: `a.dtype == np.float64` therefore does not
+        // compare equal -- and does not quietly answer `False` either, because
+        // `np.float64` is not a member numpy's registry here has, so naming it
+        // is a compile error.
+        "dtype" => {
+            let dtype = dtype_of(state, id)?;
+            let float64 = runtime_string_value(state, string_id(state, "float64")?)?;
+            let int64 = runtime_string_value(state, string_id(state, "int64")?)?;
+            let boolean = runtime_string_value(state, string_id(state, "bool")?)?;
+            let is_int = dtype_is(state, dtype, DTYPE_I64, "array_dtype_is_int")?;
+            let is_bool = dtype_is(state, dtype, DTYPE_BOOL, "array_dtype_is_bool")?;
+            let non_float = state
+                .builder
+                .build_select(is_int, int64.payload(), boolean.payload(), "array_dtype_integral")
+                .map_err(builder_error)?
+                .into_float_value();
+            let is_integral = state
+                .builder
+                .build_or(is_int, is_bool, "array_dtype_not_float")
+                .map_err(builder_error)?;
+            let text = state
+                .builder
+                .build_select(is_integral, non_float, float64.payload(), "array_dtype_text")
+                .map_err(builder_error)?
+                .into_float_value();
+            Ok(RuntimeValue::new(text, tag_const(state, TAG_STRING)))
+        }
+        // A view, not a copy -- `runtime/arrays.c` returns a transposed
+        // descriptor over the same buffer.
+        "T" => {
+            let transposed =
+                call_array(state, "pyib_array_transpose", &[id.into()], "array_transpose")?;
+            Ok(array_value(state, transposed))
+        }
+        // Same argument as `emit_array_method`'s tail: unreachable through the
+        // table, kept so the two lists disagreeing is an error rather than a
+        // wrong answer.
+        _ => Err(format!("ndarray has no attribute '{name}'")),
+    }
+}
+
+/// `pyib_array_ndim(id)`.
+fn emit_ndim<'ctx>(
+    state: &CompilerState<'ctx>,
+    id: FloatValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    Ok(state
+        .builder
+        .build_call(state.rt.get("pyib_array_ndim"), &[id.into()], "array_ndim")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_array_ndim returned void".to_owned())?
+        .into_int_value())
+}
+
+/// `a.shape[axis]`, as a Python `int`.
+pub(crate) fn emit_shape_at<'ctx>(
+    state: &CompilerState<'ctx>,
+    id: FloatValue<'ctx>,
+    axis: u64,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let extent = call_number(
+        state,
+        "pyib_array_shape_at",
+        &[id.into(), state.i32_type.const_int(axis, false).into()],
+        "array_shape_at",
+    )?;
+    Ok(RuntimeValue::new(extent, tag_const(state, TAG_INT)))
 }
 
 /// The float ufuncs: one runtime op code each, all giving float64.

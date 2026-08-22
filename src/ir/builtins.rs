@@ -261,8 +261,42 @@ static EXCEPTION: BuiltinType = BuiltinType {
     attributes: &[("args", Tag::Tuple), ("__cause__", Tag::Top)],
 };
 
-static TYPES: &[&BuiltinType] =
-    &[&STR, &LIST, &DICT, &SET, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION];
+/// `numpy.ndarray`, the v0 subset. DESIGN.md *Arrays* has the scope.
+///
+/// **The return tags are the whole point of this row, and they are not all
+/// `Array`.** A reduction gives a number, `shape` a tuple, `dtype` a string,
+/// `ndim` and `size` an int -- and claiming `Array` for any of them would be
+/// silent rather than loud, because the value would print through the array
+/// formatter and come out as nonsense instead of failing.
+///
+/// `sum`, `min` and `max` are `Number` rather than `Int` or `Float` because the
+/// answer follows the array's *dtype*, which is a runtime fact: an int64 array
+/// sums to an int and a float64 array to a float. The emitter reads the dtype
+/// and tags the value accordingly, so `print(a.sum())` matches numpy either
+/// way; `Number` is what the lattice can honestly say about both. `mean` is
+/// float64 in numpy whatever the input, so it is `Float`.
+static ARRAY: BuiltinType = BuiltinType {
+    tag: Tag::Array,
+    methods: &[
+        method("sum", Tag::Number),
+        method("mean", Tag::Float),
+        method("min", Tag::Number),
+        method("max", Tag::Number),
+        method("copy", Tag::Array),
+        method("reshape", Tag::Array),
+    ],
+    attributes: &[
+        ("shape", Tag::Tuple),
+        ("ndim", Tag::Int),
+        ("size", Tag::Int),
+        ("dtype", Tag::Str),
+        ("T", Tag::Array),
+    ],
+};
+
+static TYPES: &[&BuiltinType] = &[
+    &STR, &LIST, &DICT, &SET, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION, &ARRAY,
+];
 
 /// The table for a settled receiver tag, if it names a builtin type.
 ///

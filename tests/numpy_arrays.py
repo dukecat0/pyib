@@ -95,3 +95,46 @@ print(np.arange(4) == 2)
 print(np.sqrt(np.array([4.0, 9.0, 16.0])))
 print(np.abs(np.array([-1.0, 2.0, -3.5])))
 print(np.exp(np.array([0.0, 1.0])))
+
+# --- reductions ---------------------------------------------------------------
+#
+# These are *printed* rather than compared, which the task that added them said
+# not to do: pyib has one number type, so a scalar it prints as `6` is one numpy
+# prints as `6.0`, and the advice was to write `print(a.sum() == 6.0)` instead.
+# It turned out to be avoidable. numpy's answer follows the array's *dtype* --
+# an int64 array sums to an int, a float64 array to a float -- and the dtype is
+# readable at runtime, so the emitter tags the result from it. That makes the
+# printed form the stronger test: it checks the tag as well as the arithmetic,
+# and the equality form would pass either way.
+#
+# Kept out on purpose: `mean` and `min`/`max` of an *empty* array. numpy writes
+# a RuntimeWarning to stderr for the first and raises for the second, this suite
+# compares stderr, and reproducing numpy's warning machinery is not v0's job.
+print(a.sum(), a.mean(), a.min(), a.max())
+print(np.arange(4).sum(), np.arange(4).mean())
+print(np.arange(1, 5).min(), np.arange(1, 5).max())
+print(a.sum() == 6.0, np.arange(4).sum() == 6)
+
+# A bool array is what a comparison gives, and its reductions are two different
+# types in numpy: summing counts (an int), min/max answer a bool.
+print((np.arange(4) > 1).sum(), (np.arange(4) > 1).max(), (np.arange(4) > 1).min())
+
+# --- attributes ---------------------------------------------------------------
+#
+# `shape` is a *tuple*, including the trailing comma numpy prints for a 1-D one.
+# `len` is the first axis and `size` is the element count: they agree for a 1-D
+# array and differ for everything else, which is why the 2-D case is here.
+print(a.shape, a.ndim, a.size, len(a))
+print(a.dtype, np.arange(3).dtype, (a > 2.0).dtype)
+
+grid = np.arange(6).reshape(2, 3)
+print(grid)
+print(grid.shape, grid.ndim, grid.size, len(grid))
+print(grid.T)
+print(grid.T.shape)
+print(grid.sum(), grid.min(), grid.max())
+
+# `reshape` back to one dimension, and a copy that is a copy rather than a view.
+print(np.arange(6).reshape(6).shape)
+print(a.copy())
+print(a.copy().sum() == a.sum())

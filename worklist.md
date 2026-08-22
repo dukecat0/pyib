@@ -1,19 +1,20 @@
 # Worklist
 
-Seven open tasks, in dependency order, each standalone: assume the reader has no
+Six open tasks, in dependency order, each standalone: assume the reader has no
 context beyond the repository.
 
-Thirteen tasks have been removed from this list because they landed: the
+Fourteen tasks have been removed from this list because they landed: the
 sequence-repetition guard, `__str__`/`__repr__`/`__eq__`/`__len__` dispatch, the
 missing builtins, string and dict methods, a range bound to a variable, the
 append-built list's element type, f-string format specs, the sanitizers and
 ratchets in CI, both halves of the native-integer work, and both generator
 collection tasks — Task 9, which made frames reachable and recycled the rows of
 generators that finish, and Task 20, which swept the rows of the ones that do
-not. `set` landed too, leaving only `frozenset` behind it (Task 8). Two of the
-remaining seven are marked HALF DONE and say what landed inside them.
+not, and Task 17, which gave the compiler the array members the runtime already
+had. `set` landed too, leaving only `frozenset` behind it (Task 8). Two of the
+remaining six are marked HALF DONE and say what landed inside them.
 
-**Read this first.** What is left is two capabilities, one campaign, and three
+**Read this first.** What is left is two capabilities, one campaign, and two
 tasks finishing `numpy`. **There is no known unbounded leak left**, which is new:
 every table pyib has recycles its rows, and the ratchets in
 `tests/memory_growth.py` hold all ten shapes flat. The shape this list opened
@@ -360,65 +361,37 @@ and `tests/fuzz_numpy_repr.py` against the runtime underneath it. **The runtime
 is ahead of the compiler**: `runtime/arrays.c` already implements reductions,
 attributes, indexing, slicing, views, `reshape` and `.T`, and all of it is
 checked against numpy — 80,705 observations over 3,006 generated programs. What
-these three tasks do is make the compiler *reach* code that already works.
+these tasks do is make the compiler *reach* code that already works, and the
+reductions, attributes and methods have (Task 17, below); indexing, slicing and
+views have not.
 
 Read DESIGN.md, *Arrays*, first. It has the scope, the argument for rebuilding
 numpy rather than linking it, and the list of what v0 deliberately refuses.
 
-### Task 17: Array reductions, attributes and methods
-
-**1. Target Module & Interfaces**
-- Target File / Path: `src/ir/builtins.rs`, `src/compiler/numpy_builtins.rs`,
-  `src/compiler/ir_codegen.rs`
-- Signatures & Types Needed:
-```c
-/* All of these exist and are checked. Nothing in the compiler calls them. */
-double pyib_array_sum(double id);
-double pyib_array_mean(double id);
-double pyib_array_extreme(double id, bool want_max);
-double pyib_array_size(double id);
-int32_t pyib_array_ndim(double id);
-int32_t pyib_array_dtype(double id);
-double pyib_array_shape_at(double id, int32_t axis);
-```
-
-**2. Implementation Requirements**
-1. A `BuiltinType` row for `Tag::Array` in `src/ir/builtins.rs`: the methods
-   `sum`, `mean`, `min`, `max`, `copy`, `reshape`, and the attributes `shape`,
-   `ndim`, `size`, `dtype`, `T`. That table is what three separate consumers
-   read, so a member missing from it is a member the lattice, `can_emit` and the
-   emitter each refuse differently.
-2. Emitters in `numpy_builtins.rs`, one call each, following the pattern the
-   construction functions already use.
-3. `len(a)` is `shape[0]`, not `size` — they differ for a 2-D array, and getting
-   it backwards is invisible until a test prints both.
-4. `.shape` is a *tuple*, so it needs the list machinery: a 1-D array's is
-   `(3,)`, with the trailing comma CPython prints for a one-element tuple.
-
-**3. Constraints & Edge Cases**
-- **The return tags are not all `Array`.** `sum`/`mean`/`min`/`max` give a
-  number, `shape` a tuple, `dtype` a string, `ndim`/`size` an int. Declaring
-  `Array` for any of them is the mistake this task most invites, and it is
-  silent: the value prints through the array formatter and comes out as
-  nonsense rather than failing.
-- `a.dtype` printing as `float64`/`int64`/`bool` is a string, which means
-  `a.dtype == np.float64` will *not* work. Refuse the comparison by name rather
-  than letting it answer `False`.
-- `mean` of an empty array is `nan` in numpy and warns on stderr. The
-  differential suite compares stderr, so either reproduce the warning or keep
-  the case out of the corpus and say which.
-
-**4. Verification**
-```bash
-cargo test -- --test-threads=1
-python3.12 tests/run_compare.py
-```
-Extend `tests/numpy_arrays.py`. Two rules govern what it may print, and the
-second one bites here specifically: pyib has one number type, so a printed
-scalar is `1` where CPython prints `1.0`. **Compare reductions, never print
-them** — `print(a.sum() == 6.0)`.
-
----
+> **Task 17 landed and is gone from this list.** `sum`/`mean`/`min`/`max`,
+> `copy`, `reshape`, and `shape`/`ndim`/`size`/`dtype`/`T` all reach the runtime
+> that already implemented them, through one `BuiltinType` row for `Tag::Array`
+> in `src/ir/builtins.rs` and `emit_array_method`/`emit_array_attribute` in
+> `numpy_builtins.rs`. Three things it turned up that this task did not predict:
+>
+> * **A reduction's tag can be right.** The advice was to compare reductions and
+>   never print them, because pyib has one number type and numpy prints `6` for
+>   an int64 array and `6.0` for a float64 one. The dtype is readable at
+>   runtime, so the emitter tags the result from it and the printed form matches
+>   — which makes printing the *stronger* test, and `tests/numpy_arrays.py`
+>   prints them. A bool array is where `sum` and `min`/`max` part company:
+>   summing counts, the extremes answer a bool.
+> * **`a.shape` needs `uses_list`.** The shape tuple is built out of the list
+>   tables, and a program whose only sequence is a shape got dummy ones — so
+>   `a.shape[0]` refused with *list subscript on non-list value*. The scan in
+>   `scan_list_dict_usage` turns the flag on for `shape` now. `numpy_arrays.py`
+>   could not have caught it: it builds lists on its own line 1.
+> * **`a.dtype == np.float64` refuses for free.** `np.float64` is not a member
+>   the numpy registry has, so naming it is a compile error before the
+>   comparison is ever reached.
+>
+> What it did predict and got right: the return tags are the trap, and they are
+> not all `Array`.
 
 ### Task 18: Indexing, slicing and views — and the escape rule they unblock
 
@@ -563,11 +536,11 @@ each when its blocker lands.
 
 ## Sequencing
 
-Thirteen tasks have landed and are gone from this list. What is left, in order:
+Fourteen tasks have landed and are gone from this list. What is left, in order:
 
 ```
-Task 17 ──> Task 18 ──> Task 19   (numpy v0; 18 is the one with a correctness
-                                   change in it, and 17 is its warm-up)
+Task 18 ──> Task 19               (numpy v0; 18 is the one with a correctness
+                                   change in it)
 
 Task 3 ─┬─> generator expressions (closures unblock callables and comprehensions)
         └─> sorted(key=)
@@ -576,11 +549,9 @@ Task 7, 8                         (breadth; independent of everything above)
 Task 13                           (a campaign against an external corpus)
 ```
 
-- **The numpy three first, in order** — they are the front of the list now that
-  Tasks 9 and 20 have closed the generator leak in both its shapes and there is
-  no known unbounded leak left. Task 17 is a table row and an emitter per
-  member against machinery that works, which makes it the cheapest way to learn
-  the shape. Task 18 is the one that matters: it is the only task in this list
+- **The numpy pair first, in order.** Task 17 has landed — a table row and an
+  emitter per member against machinery that already worked — and Task 18 is the
+  one that matters: it is the only task in this list
   that makes an *existing* correctness gap reachable, because it is what lets a
   program build a view, and `escape.rs` has no rule for one. Doing 18 without
   its escape rule is worse than not doing 18. Task 19 is refusals and printing,

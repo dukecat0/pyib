@@ -157,6 +157,7 @@ fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<BuiltinMethod> 
         Tag::WFile => Some(BuiltinMethod::WFile),
         Tag::CsvWriter => Some(BuiltinMethod::CsvWriter),
         Tag::Argparser => Some(BuiltinMethod::Argparser),
+        Tag::Array => Some(BuiltinMethod::Array),
         _ => None,
     }
 }
@@ -180,6 +181,8 @@ enum BuiltinMethod {
     CsvWriter,
     /// `parser.add_argument`, `parser.parse_args`.
     Argparser,
+    /// `a.sum`, `a.mean`, `a.min`, `a.max`, `a.copy`, `a.reshape`.
+    Array,
     /// `"{}".format(x)`. Not a string method in pyib's sense -- it substitutes
     /// into a template that must be a compile-time constant -- so the emitter
     /// gives it its own call target and so does this.
@@ -2231,6 +2234,16 @@ fn emit_inst<'ctx>(
                 values.insert(*dst, value);
                 return Ok(());
             }
+            // An array's attributes are shape metadata rather than storage:
+            // `a.ndim` is a column of the array table, and `a.shape` is a tuple
+            // built on the spot. Routed off the tag like the exception arm
+            // above, and for the same reason -- the instance path would index
+            // the object tables with an array id.
+            if tags.tag(*obj) == ir::tags::Tag::Array {
+                let value = emit_array_attribute(state, scratch, name, receiver)?;
+                values.insert(*dst, value);
+                return Ok(());
+            }
             // A `@property` is a method body wearing an attribute's clothes, so
             // it is dispatched over the classes implementing it and called.
             // `emit_property_load` pushes, so the result comes back off the
@@ -2787,6 +2800,9 @@ fn emit_inst<'ctx>(
                 }
                 Some(BuiltinMethod::Set) => {
                     emit_set_method(state, scratch, &instruction, name, bound)?
+                }
+                Some(BuiltinMethod::Array) => {
+                    emit_array_method(state, scratch, &instruction, name, bound)?
                 }
                 // The receiver comes off the scratch stack the way every other
                 // builtin method's does, and the helper takes it explicitly.
