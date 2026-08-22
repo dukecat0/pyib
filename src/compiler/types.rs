@@ -217,6 +217,17 @@ pub(crate) const ID_INDEX_MASK: u64 = (1 << 32) - 1;
 /// `id_layout_matches_the_runtime_header` asserts.
 pub(crate) const ID_GEN_MASK: u64 = (1 << 21) - 1;
 
+/// What a method call binds as its first argument.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MemberBinding {
+    /// An ordinary method: the receiver.
+    Instance,
+    /// `@staticmethod`: nothing.
+    Static,
+    /// `@classmethod`: the receiver's class, as a `TAG_CLASS` value.
+    Class,
+}
+
 /// A class found in the bytecode. Classes are resolved entirely at compile time:
 /// `LOAD_BUILD_CLASS` is not executed, its body is scanned instead.
 #[derive(Clone, Debug, Default)]
@@ -229,6 +240,13 @@ pub(crate) struct ClassInfo {
     /// `@property` methods, keyed the same way. Read as attributes rather than
     /// called, so they are tracked separately from `methods`.
     pub(crate) properties: HashMap<String, String>,
+    /// Members declared `@staticmethod` or `@classmethod`, by name. Both are
+    /// also in `methods`, because resolution is the same question for all three
+    /// -- what differs is only what the call *binds*: a static method takes no
+    /// receiver, and a classmethod takes the class where an ordinary method
+    /// takes the instance.
+    pub(crate) statics: HashSet<String>,
+    pub(crate) classmethods: HashSet<String>,
     /// Base class names, in declaration order.
     pub(crate) bases: Vec<String>,
     /// Names the class body binds that are not plain methods: decorated
@@ -651,6 +669,52 @@ impl<'ctx> CompilerState<'ctx> {
         self.classes
             .keys()
             .any(|class_name| self.resolve_member(class_name, member, true).is_some())
+    }
+
+    /// What a call to `member` binds as its first argument.
+    ///
+    /// One answer for the whole program rather than one per class, because a
+    /// method call dispatches on the receiver's class at *runtime* and every
+    /// arm of that dispatch has to be handed the same arguments. Two classes
+    /// that disagree -- one with `run` as a static method and one with `run` as
+    /// an ordinary one -- would need two shapes at one call site, so it is
+    /// refused instead of guessed.
+    pub(crate) fn member_binding(&self, member: &str) -> Result<MemberBinding, String> {
+        let mut seen: Option<MemberBinding> = None;
+        for (class_name, info) in &self.classes {
+            if self.resolve_member(class_name, member, false).is_none() {
+                continue;
+            }
+            // Read off the class that *declares* it, walking the MRO the same
+            // way the resolution above does: a subclass inherits how its base
+            // binds a member as much as the member itself.
+            let binding = self
+                .mro(class_name)
+                .into_iter()
+                .find_map(|name| {
+                    let info = self.classes.get(&name)?;
+                    if info.statics.contains(member) {
+                        return Some(MemberBinding::Static);
+                    }
+                    if info.classmethods.contains(member) {
+                        return Some(MemberBinding::Class);
+                    }
+                    info.methods.contains_key(member).then_some(MemberBinding::Instance)
+                })
+                .unwrap_or(MemberBinding::Instance);
+            let _ = info;
+            match seen {
+                None => seen = Some(binding),
+                Some(existing) if existing == binding => {}
+                Some(existing) => {
+                    return Err(format!(
+                        "'{member}' is a {existing:?} member of one class and a {binding:?} \
+                         member of another; one call site cannot bind both"
+                    ))
+                }
+            }
+        }
+        Ok(seen.unwrap_or(MemberBinding::Instance))
     }
 
     /// Whether any class resolves `member` as a plain method.

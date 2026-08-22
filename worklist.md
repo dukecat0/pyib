@@ -1,9 +1,9 @@
 # Worklist
 
-Four open tasks, in dependency order, each standalone: assume the reader has no
+Three open tasks, in dependency order, each standalone: assume the reader has no
 context beyond the repository.
 
-Eighteen tasks have been removed from this list because they landed: the
+Nineteen tasks have been removed from this list because they landed: the
 sequence-repetition guard, `__str__`/`__repr__`/`__eq__`/`__len__` dispatch, the
 missing builtins, string and dict methods, a range bound to a variable, the
 append-built list's element type, f-string format specs, the sanitizers and
@@ -11,8 +11,9 @@ ratchets in CI, both halves of the native-integer work, and both generator
 collection tasks (Task 9, which made frames reachable and recycled the rows of
 generators that finish, and Task 20, which swept the rows of the ones that do
 not), and Tasks 17, 18 and 19, which finished `numpy` v0. `set` landed too,
-leaving only `frozenset` behind it (Task 8). Two of the remaining four are
-marked HALF DONE and say what landed inside them.
+leaving only `frozenset` behind it (Task 8), and Task 7 closed with `super()`
+and the two method decorators. One of the remaining three is marked HALF DONE
+and says what landed inside it.
 
 **Read this first.** What is left is two capabilities and one campaign. Two
 things are new and worth knowing before picking any of them up: **there is no
@@ -163,8 +164,8 @@ captured callable's tag, and a global's return tag.*
   commit message which of them start working for free.
 - `@property` and `@staticmethod` are *decorator syntax* but are resolved
   structurally rather than by calling anything, which is why `@property` already
-  works and general decorators do not. Do not conflate them; Task 7 covers the
-  method decorators.
+  works and general decorators do not. Do not conflate them; the method
+  decorators landed with Task 7 and are structural for the same reason.
 - A closure that captures a value the region system would reclaim is a live
   reference the escape analysis cannot see. `MEMORY.md` records the same hazard
   for generator frames, whose fix was to treat the frame as an escaping store —
@@ -184,9 +185,8 @@ cells land — a counter closing over a local, and `nonlocal` writing through on
 ## P2 — breadth, cheap per item
 
 These are where a contributor gets fast wins. Each is mostly registry rows and
-emitters against machinery that already exists; none needs a design. Four of the
-six have landed — Task 7 is the one left, and Task 13 is the campaign that keeps
-finding more of them.
+emitters against machinery that already exists; none needs a design. Five of the
+six have landed — Task 13 is the campaign that keeps finding more of them.
 
 
 ---
@@ -285,89 +285,36 @@ CPython. Report the count of benchmarks that *run and match*, which is 1 today.
 
 ---
 
-### Task 7: `@staticmethod` and `@classmethod` — 🟡 HALF DONE (`super()` landed)
-
-> **Landed: `super()`, the zero-argument form, resolved at compile time.** The
-> walk starts at the class's *bases* rather than at the class, which is the
-> whole difference between it and an ordinary method call: starting at the class
-> finds the very method making the call and recurses until the stack runs out.
-> `tests/inheritance.py` drives three levels, a base that does not override the
-> member so the walk has to keep going up, and an `__init__` that calls up and
-> then adds to what the base set.
+> **Task 7 has landed in full and is gone from this list** — `super()`,
+> `@staticmethod` and `@classmethod`. Four things it turned up:
 >
-> It is one IR instruction (`CallSuper`) that carries the *member name* and
-> nothing about the hierarchy, because the MRO lives with the class table and
-> codegen is where that is: `resolve_member` over `info.bases` gives the
-> qualname, and the call is then an ordinary direct call with the same `self`.
-> A class with no base, a base that defines no such member, and the two-argument
-> `super(C, self)` are each a named refusal.
+> * **`super()` starts at the *bases*, not at the class.** Starting at the class
+>   finds the very method making the call. One IR instruction (`CallSuper`)
+>   carrying the member name and nothing about the hierarchy, because the MRO
+>   lives with the class table; a class with no base, a base defining no such
+>   member, and `super(C, self)` are each a named refusal.
+> * **`__class__` is the only cell no enclosing unit creates.** `super()`
+>   compiles to three loads and a `LOAD_SUPER_ATTR`, and two of the three are
+>   markers pyib has no value for. Once closures landed, the `__class__` one
+>   would otherwise have lowered to a read of a closure that was never built --
+>   so it is refused anywhere other than a `super()`.
+> * **The two decorators are a registry row *and* a call.** The scan is
+>   structural, beside `@property`. What is not a row is the binding: an
+>   ordinary method binds the receiver as its first argument, a static method
+>   binds nothing, a classmethod binds the class -- and `C.m()` and `C().m()`
+>   are two different paths that now meet in one place, because the lowerer
+>   turns a class callee into a `ClassRef` *value* where an instance receiver
+>   would be.
+> * **Which class the receiver *is* has to come from the lattice.** A receiver
+>   popped off the operand stack carries a loaded tag rather than a constant
+>   one, so asking the value read a class index as an object id and crashed.
+>   The IR knows; the emitter is handed the answer.
 >
-> **Two things about the bytecode that are worth knowing before touching this.**
-> `super()` compiles to *three* loads and a `LOAD_SUPER_ATTR`: the `super`
-> builtin, a `__class__` free variable, and `self`. Neither of the first two is
-> a value pyib has -- the base is resolved at compile time, so there is no super
-> object to build -- so both lower to a placeholder the `LOAD_SUPER_ATTR` drops.
-> The `__class__` one matters twice over: it is the only cell *no enclosing unit
-> creates* (the class body machinery does), so once closures landed it would
-> otherwise have lowered to a read of a closure that was never built. It is
-> refused anywhere other than a `super()`.
->
-> **Still open: the two decorators.** `@staticmethod` and `@classmethod` are
-> recognised structurally from the decorator name, the way `@property` already
-> is -- `collect_classes` in `analysis.rs` is the place, and today they land in
-> `unsupported`, so the call refuses with *'twice' is not a method of any class
-> here*. What makes them more than a registry row is the **call**: pyib binds a
-> receiver as the first argument to every method, and a static method takes
-> none while a classmethod takes the class (`TAG_CLASS`) instead of the
-> instance. Both forms of the call have to work -- `C.s()` and `C().s()` -- and
-> those are two different paths through the lowerer, so budget for the call
-> sites rather than for the scan.
-
-**1. Target Module & Interfaces**
-- Target File / Path: `src/compiler/objects.rs`, `src/ir/lower.rs`
-- Signatures & Types Needed:
-```rust
-// Both currently fail. `super()` lowers but the unit is refused and becomes a
-// stub that traps at run time; `@staticmethod` fails at compile time with
-// "'s' is not a method of any class here".
-//
-// The MRO is already resolved at compile time -- `resolve_class_bases` and
-// `state.resolve_member(class_name, name, ...)` walk it for `__init__` today.
-```
-
-**2. Implementation Requirements**
-
-*Step 1 has landed; steps 2 and 3 are what is left.*
-
-1. ~~`super().m(...)` inside a method of a class whose bases are known resolves
-   to the base's implementation at compile time and calls it directly, passing
-   the same `self`. The zero-argument form is the only one to support; refuse
-   `super(C, self)` with a message.~~ **Done** — see the note above.
-2. `@staticmethod` binds a function with no `self`; `@classmethod` binds one
-   whose first parameter is the class. Both are recognised structurally from the
-   decorator name on the method, which is how `@property` already works — read
-   that path first, it is the model.
-3. Calling a static method on the *class* (`C.s()`) and on an *instance*
-   (`C().s()`) must both work.
-
-**3. Constraints & Edge Cases**
-- `@property` works today and is resolved structurally rather than by calling
-  anything. These two are the same shape. General decorators are Task 3 and are
-  a different mechanism — do not build one for the other.
-- `classmethod` needs the class as a first argument, which is `TAG_CLASS`, and
-  that already exists as a value.
-- `super()` in a class with no base, or with a base pyib did not compile, must
-  refuse rather than silently calling the class's own method — that would be
-  infinite recursion.
-
-**4. Verification**
-```bash
-cargo build --release && python3.12 tests/run_compare.py
-```
-Extend `tests/inheritance.py` with `super()` at two levels of depth, and add
-static and class methods called both ways.
-
----
+> One pre-existing gap came with it, found because `cls()` made it reachable:
+> `emit_instantiate_dynamic` filtered its switch on "not too many arguments"
+> and never on "enough", so a `cls()` with no arguments built an arm for a class
+> whose `__init__` needs two and failed at *emission* — a compile error about a
+> class the call could never have named. It checks both ends now.
 
 ## P3 — what is left of a landed type
 
@@ -479,7 +426,6 @@ have since landed and their rows are gone.
 | Fix or document the Windows build (`llvm-sys` under MSVC) | `TODO.md:1237` |
 | Differential fuzzing — generate small random programs | `TODO.md:1255` |
 | `**kwargs` on user functions — `'f' has no parameter named 'a'` | probe |
-| `@staticmethod` / `@classmethod` — `'f' is not a method of any class here` | probe (and Task 7) |
 | `generator.throw()` | `lower.rs` refusal |
 
 What the same probe run found *working*, which is worth recording because none
@@ -495,13 +441,13 @@ each when its blocker lands.
 
 ## Sequencing
 
-Eighteen tasks have landed and are gone from this list. What is left, in order:
+Nineteen tasks have landed and are gone from this list. What is left, in order:
 
 ```
 Task 3 ─┬─> generator expressions (closures unblock callables and comprehensions)
         └─> sorted(key=)
 
-Task 7, 8                         (breadth; independent of everything above)
+Task 8                            (breadth; independent of everything above)
 Task 13                           (a campaign against an external corpus)
 ```
 
@@ -510,10 +456,6 @@ Task 13                           (a campaign against an external corpus)
   that announces itself rather than a wrong answer that does not.
 - Task 3 is the largest completeness unlock and the most likely to need
   splitting; the no-capture half already landed on its own.
-- Task 7 is down to its two decorators; `super()` has landed. What is left is a
-  registry row against machinery that already works, plus the call sites, which
-  are the part that is not a row: a static method takes no receiver and a
-  classmethod takes the class where pyib binds an instance.
 - Task 8 is down to `frozenset`, and its own note records the advice it gave
   that turned out to be wrong: matching CPython's set order was cheaper than
   avoiding it.

@@ -402,8 +402,21 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
             let params = state.function_params.get(&qualname).cloned();
             let arity_ok = params.is_some_and(|params| {
                 let keywords = kw_names.map_or(0, <[String]>::len);
-                // `self` is bound by the constructor, hence the +1.
+                // Both ends, not just the top. The upper bound was the only
+                // check here, and `cls()` inside a classmethod is what made the
+                // gap reachable: a switch over every constructible class
+                // included one whose `__init__` needs arguments, and the arm
+                // failed at *emission* with "missing a value for parameter" --
+                // a compile error about a class the call could never have
+                // named. `self` is bound by the constructor, hence the +1.
+                let defaults = state
+                    .function_defaults
+                    .get(&qualname)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                let required = params.len().saturating_sub(defaults);
                 args.len() + 1 - keywords <= params.len()
+                    && args.len() + 1 + keywords >= required
                     && kw_names.is_none_or(|names| {
                         names.iter().all(|name| params.contains(name))
                     })
@@ -1052,9 +1065,25 @@ pub(crate) fn emit_method_call<'ctx>(
     name: &str,
     args: &[StackValueInfo<'ctx>],
     kw_names: Option<&[String]>,
+    // The class the call *named*, for `C.m()`. `None` for an ordinary receiver.
+    receiver_class: Option<&str>,
 ) -> Result<(), String> {
     let receiver = pop_value(state, unit)?;
-    let candidates = state.member_implementations(name, false);
+    // `C.m()` resolves from the class it names rather than dispatching: there
+    // is no instance to read a class column from, and two classes defining `m`
+    // is not an ambiguity here -- the call said which one.
+    let candidates = match receiver_class {
+        Some(class) => match state.resolve_member(class, name, false) {
+            Some(qualname) => vec![(0, qualname)],
+            None => {
+                return Err(error_at(
+                    instruction,
+                    format!("'{class}' has no member named '{name}'"),
+                ))
+            }
+        },
+        None => state.member_implementations(name, false),
+    };
     if candidates.is_empty() {
         return Err(error_at(
             instruction,
@@ -1062,12 +1091,45 @@ pub(crate) fn emit_method_call<'ctx>(
         ));
     }
 
-    let mut call_args = vec![StackValueInfo {
-        runtime: receiver,
-        known_string_id: None,
-        known_tag: Some(TAG_OBJECT),
-        known_argparser_id: None,
-    }];
+    // What the call binds first, which is the whole of what `@staticmethod` and
+    // `@classmethod` change. An ordinary method takes the receiver; a static
+    // method takes nothing; a classmethod takes the receiver's *class*, which
+    // for a class receiver is the value itself and for an instance is a read of
+    // its class column -- the same read the dispatch below makes.
+    let binding = state.member_binding(name).map_err(|msg| error_at(instruction, msg))?;
+    let mut call_args = match binding {
+        MemberBinding::Static => Vec::new(),
+        MemberBinding::Instance => vec![StackValueInfo {
+            runtime: receiver,
+            known_string_id: None,
+            known_tag: Some(TAG_OBJECT),
+            known_argparser_id: None,
+        }],
+        MemberBinding::Class => {
+            // `C.m()` hands the class straight over; `C().m()` has to read the
+            // instance's class column, which is the same read the dispatch
+            // below makes. Which of the two this is comes from the *lattice* --
+            // a receiver popped off the operand stack carries a loaded tag
+            // rather than a constant one, so asking the value read a class
+            // index as an object id and crashed.
+            let class = match receiver_class.is_some() {
+                true => receiver.payload(),
+                false => {
+                    let id = emit_object_class(state, unit, receiver)?;
+                    state
+                        .builder
+                        .build_unsigned_int_to_float(id, state.f64_type, "classmethod_class")
+                        .map_err(builder_error)?
+                }
+            };
+            vec![StackValueInfo {
+                runtime: RuntimeValue::new(class, tag_const(state, TAG_CLASS)),
+                known_string_id: None,
+                known_tag: Some(TAG_CLASS),
+                known_argparser_id: None,
+            }]
+        }
+    };
     call_args.extend_from_slice(args);
 
     // When every implementation is a generator, so is the result -- and saying

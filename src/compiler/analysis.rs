@@ -994,6 +994,8 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                     index: next_index,
                     methods: HashMap::new(),
                     properties: HashMap::new(),
+                    statics: HashSet::new(),
+                    classmethods: HashSet::new(),
                     bases,
                     unsupported: HashSet::new(),
                     // Filled by `assign_attribute_slots`, once bases are
@@ -1055,6 +1057,18 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                 // as an attribute instead of called.
                 Some(["property"]) if has_unit => {
                     info.properties.insert(member, qualname);
+                }
+                // Structural, exactly as `@property` above is: the decorator's
+                // *name* is the whole of what pyib reads, and the function
+                // underneath is an ordinary unit. What the two change is the
+                // call, not the definition -- see `MemberBinding`.
+                Some(["staticmethod"]) if has_unit => {
+                    info.statics.insert(member.clone());
+                    info.methods.insert(member, qualname);
+                }
+                Some(["classmethod"]) if has_unit => {
+                    info.classmethods.insert(member.clone());
+                    info.methods.insert(member, qualname);
                 }
                 Some([]) if has_unit => {
                     info.methods.insert(member, qualname);

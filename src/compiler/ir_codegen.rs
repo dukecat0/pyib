@@ -240,6 +240,22 @@ fn method_kind(
     })
 }
 
+/// The class a value names, where it is a `ClassRef` this function built.
+///
+/// `C.m()` lowers the class to a value so both call forms meet in one place;
+/// this reads the name back out, which is what lets the member be resolved from
+/// the class the call named rather than dispatched over every class defining
+/// it.
+fn class_ref_name(func: &ir::Func, value: ir::ValueId) -> Option<String> {
+    func.blocks
+        .iter()
+        .flat_map(|block| block.insts.iter())
+        .find_map(|inst| match inst {
+            ir::Inst::ClassRef { dst, name } if *dst == value => Some(name.clone()),
+            _ => None,
+        })
+}
+
 /// The emitter's compile-time tag for a lattice tag, where there is one.
 ///
 /// This is the bridge that lets an emitter helper take the *same* decision it
@@ -703,7 +719,17 @@ ir::Inst::GetIter { iterable, .. } => {
                             "'{name}' is both a class method and a builtin list/str method"
                         ));
                     }
-                    if !tags.tag(*obj).could_be_object() {
+                    // A *class* is a legitimate receiver for the two members
+                    // that do not take an instance: `C.s()` on a static method
+                    // and `C.m()` on a classmethod are the ordinary spellings.
+                    // Everything else on a class receiver is an unbound method
+                    // call, which pyib does not model.
+                    let binding = state
+                        .member_binding(name)
+                        .map_err(|msg| format!("{msg}"))?;
+                    let class_receiver = tags.tag(*obj) == ir::tags::Tag::Class
+                        && matches!(binding, MemberBinding::Static | MemberBinding::Class);
+                    if !class_receiver && !tags.tag(*obj).could_be_object() {
                         return Err(format!(
                             "'{name}' on a receiver inferred as {:?}",
                             tags.tag(*obj)
@@ -2969,14 +2995,24 @@ fn emit_inst<'ctx>(
                     )?;
                     push_value(state, scratch, value)?
                 }
-                None => emit_method_call(
-                    state,
-                    scratch,
-                    &instruction,
-                    name,
-                    &bound,
-                    keywords(kwnames),
-                )?,
+                None => {
+                    // `C.m()`: the receiver is a class the call named, and the
+                    // name is right here in the IR -- the lowerer turned the
+                    // class callee into a `ClassRef` value for exactly this.
+                    let named_class = (tags.tag(*obj) == ir::tags::Tag::Class)
+                        .then(|| class_ref_name(func, *obj))
+                        .flatten()
+                        .map(|name| resolve_ir_name(state, &scratch.module, &name));
+                    emit_method_call(
+                        state,
+                        scratch,
+                        &instruction,
+                        name,
+                        &bound,
+                        keywords(kwnames),
+                        named_class.as_deref(),
+                    )?
+                }
             }
             let result = pop_value(state, scratch)?;
             emit_propagation_check(state, scratch, &instruction)?;

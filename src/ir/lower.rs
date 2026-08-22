@@ -3086,6 +3086,27 @@ fn lower_inst(
             // `sep.join(parts)` or a method on a global -- and without it those
             // reached `CALL` with the marker still pending and the unit was
             // refused for an indirect call it does not have.
+            // `C.member(...)`: the load that named the class left a *callee*
+            // rather than a value, and a member reached through the class is
+            // still a method call -- what changes is only what it binds, which
+            // codegen decides from the declaration. So the class becomes an
+            // ordinary class value under the arguments, exactly where an
+            // instance receiver would be, and the two call forms `C.s()` and
+            // `C().s()` meet in one place instead of two.
+            if is_method {
+                if let Some(Callee::Class(qualname)) = lowering.last_callee().cloned() {
+                    lowering.callees.pop();
+                    let dst = lowering.func.new_value();
+                    lowering
+                        .func
+                        .block_mut(block)
+                        .insts
+                        .push(Inst::ClassRef { dst, name: qualname });
+                    lowering.push(dst);
+                    lowering.push_callee(Callee::Method(name));
+                    return Ok(());
+                }
+            }
             let heads_a_call = lowering.last_callee() == Some(&Callee::Unresolved);
             if is_method || heads_a_call {
                 // The receiver goes back on the stack under the arguments the

@@ -279,3 +279,51 @@ class Doubling(Counter):
 
 d = Doubling()
 print(d.bump(), d.bump(), d.count, d.step)
+
+
+# --- @staticmethod and @classmethod -------------------------------------------
+#
+# Both are recognised from the decorator's *name*, the way `@property` is, and
+# what they change is the call rather than the definition: an ordinary method
+# binds the receiver as its first argument, a static method binds nothing, and a
+# classmethod binds the class. Each is called both ways -- on the class and on
+# an instance -- because those are two different paths to the same emitter.
+class Ticket:
+    def __init__(self, kind):
+        self.kind = kind
+
+    @staticmethod
+    def price():
+        return 10
+
+    @classmethod
+    def build(cls):
+        return cls("plain")
+
+    def describe(self):
+        return self.kind + " at " + str(Ticket.price())
+
+
+class Season(Ticket):
+    def __init__(self, kind):
+        self.kind = "season " + kind
+
+    @staticmethod
+    def price():
+        return 99
+
+
+print(Ticket.price(), Season.price())
+print(Ticket("one").price(), Season("two").price())
+print(Ticket("one").describe())
+
+# `cls()` builds whatever class the call named, which is the reason a
+# classmethod is not just a static one: `Season.build()` has to make a Season.
+print(Ticket.build().describe())
+print(Season.build().describe())
+print(Ticket("held").build().describe())
+
+# A classmethod the subclass inherits rather than overrides, reached through the
+# subclass -- so the `cls` it binds is the subclass, not the class that defined
+# the method.
+print(Season.build().kind)

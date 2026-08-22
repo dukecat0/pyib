@@ -331,7 +331,9 @@ pub(crate) fn emit_dunder_len<'ctx>(
     receiver: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     push_value(state, unit, receiver)?;
-    emit_method_call(state, unit, instruction, "__len__", &[], None)?;
+    // The receiver is an instance by construction here: `len(x)` reaches this
+    // only where the lattice settled `x` as one.
+    emit_method_call(state, unit, instruction, "__len__", &[], None, None)?;
     let result = pop_value(state, unit)?;
     // CPython requires `__len__` to return an int and raises otherwise; pyib has
     // no exception to raise, so the payload is taken as the length and retagged.
