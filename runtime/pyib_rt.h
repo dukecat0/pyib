@@ -373,6 +373,14 @@ double pyib_str_of(double value, int32_t tag);
  * instead is the `base` link, because a view shares its base's buffer and
  * owns nothing itself. See DESIGN.md, *Arrays*. */
 #define PYIB_TAG_ARRAY 23
+/* A *closure*: a function value carrying the cells it captured. The payload is
+ * a list id, and the list is `[function index, cell, cell, ...]` -- so as far
+ * as the runtime is concerned this is a list, and every place that walks one
+ * has to walk this too. The collector is where that matters: a closure held in
+ * a module global is a root like any other, and marking it as nothing left its
+ * row to be swept while it was still callable. See DESIGN.md, *Calling a value
+ * the lattice could not settle*, and TAG_CLOSURE in src/compiler/types.rs. */
+#define PYIB_TAG_CLOSURE 24
 
 /* ----------------------------------------------------------- id tables */
 

@@ -15,6 +15,7 @@ use crate::python_bridge::{ExceptionEntry, PyInstruction};
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+use super::names::extract_name;
 use super::symbols::{MemberShape, Symbols};
 use super::types::{
     BinOp, BlockId, Builtin, CmpOp, Const, Func, Handler, Inst, StarCallee, Terminator, UnOp,
@@ -363,6 +364,13 @@ struct Lowering<'a> {
     /// spaces CPython uses for them (`co_cellvars` then `co_freevars`) never
     /// have to be reconstructed, because the instruction carries the name.
     cells: HashSet<String>,
+    /// Values that stand in for a class `LOAD_BUILD_CLASS` built.
+    ///
+    /// A class is compile-time here, so the `CALL` that would build one at
+    /// runtime pushes a constant nobody reads. Nobody reads it -- except a
+    /// decorator applied to the class, which is handed exactly this value, and
+    /// which has to be refused rather than allowed to decorate a zero.
+    class_placeholders: HashSet<ValueId>,
 }
 
 /// The local a closure body keeps its cells in. Not a Python identifier, so it
@@ -940,6 +948,55 @@ pub fn blockers(
     found
 }
 
+/// Unit names of the functions whose *name* is assigned something other than
+/// the `def` itself -- `@decorator` above all, and a plain `helper = other`.
+///
+/// CPython compiles `def f` to `MAKE_FUNCTION` followed by the store, and a
+/// decorated `def f` to `MAKE_FUNCTION`, the decorator's `CALL`, and then the
+/// store. So the instruction before the store is what tells them apart, and a
+/// store that is not a `def`'s own means the name is an ordinary variable
+/// holding a function value from there on: it gets module-global storage
+/// (`collect_module_globals` reads this), and every load of it reads that
+/// storage rather than resolving to the unit (`function_names` reads it too).
+///
+/// The unit is still compiled and still has an index -- `MAKE_FUNCTION` needs
+/// one to build the value the decorator is handed. What changes is only how the
+/// *name* resolves.
+pub fn rebound_functions(units: &[CodeUnit]) -> HashSet<String> {
+    let defined: HashSet<String> = units
+        .iter()
+        .filter(|unit| !is_class_body(unit))
+        .map(qualified_unit_name)
+        .collect();
+    let mut rebound = HashSet::new();
+    for unit in units {
+        for (position, instruction) in unit.instructions.iter().enumerate() {
+            let binds = match instruction.opname.as_str() {
+                "STORE_NAME" => unit.is_module_body,
+                "STORE_GLOBAL" => true,
+                _ => false,
+            };
+            if !binds {
+                continue;
+            }
+            let Some(name) = extract_name(instruction) else {
+                continue;
+            };
+            let qualified = format!("{}:{}", unit.module, name);
+            if !defined.contains(&qualified) {
+                continue;
+            }
+            let defines_it = position
+                .checked_sub(1)
+                .is_some_and(|previous| unit.instructions[previous].opname == "MAKE_FUNCTION");
+            if !defines_it {
+                rebound.insert(qualified);
+            }
+        }
+    }
+    rebound
+}
+
 /// Bare names of the *functions* among `units`.
 ///
 /// Class bodies are excluded, and that exclusion is load-bearing: a class body
@@ -947,9 +1004,16 @@ pub fn blockers(
 /// function set and made `Point(1, 2)` lower as a call to a unit that is never
 /// emitted rather than as a construction.
 pub fn function_names(units: &[CodeUnit]) -> HashSet<String> {
+    let rebound = rebound_functions(units);
     units
         .iter()
         .filter(|unit| !is_class_body(unit))
+        // A `def` whose name is assigned again -- which is what `@decorator`
+        // does -- is not reachable by that name any more: the name holds
+        // whatever the decorator returned. Leaving it here would resolve
+        // `triple(4)` to the undecorated unit, which is the one wrong answer
+        // this feature can produce, and it produces it silently.
+        .filter(|unit| !rebound.contains(&qualified_unit_name(unit)))
         // A *method* is not reachable by bare name: it is only ever called
         // through a receiver, and that lowers from `LOAD_ATTR` rather than from
         // a name load. Including one meant any module-level variable sharing a
@@ -965,6 +1029,16 @@ pub fn function_names(units: &[CodeUnit]) -> HashSet<String> {
         .filter(|unit| !is_nested(unit))
         .filter_map(bare_name)
         .collect()
+}
+
+/// A unit's name with its module in front, which is the key a global is stored
+/// under. Unit names already carry it in the compile; the analysis-pass tests
+/// build bare ones, and both have to answer the same question.
+fn qualified_unit_name(unit: &CodeUnit) -> String {
+    match unit.name.contains(':') {
+        true => unit.name.clone(),
+        false => format!("{}:{}", unit.module, unit.name),
+    }
 }
 
 /// Whether a unit is defined inside something else -- a method, or a nested
@@ -1152,6 +1226,7 @@ pub fn lower_unit(
         pending_kwnames: None,
         pending_slice: None,
         cells: HashSet::new(),
+        class_placeholders: HashSet::new(),
     };
 
     // Reachable blocks in reverse postorder. Anything else is dead code, and
@@ -3260,10 +3335,61 @@ fn lower_inst(
             if lowering.stack.len() < argc {
                 return Err(lowering.refuse(Some(instruction), "call has too few arguments"));
             }
-            let args = lowering.stack.split_off(lowering.stack.len() - argc);
+            let mut args = lowering.stack.split_off(lowering.stack.len() - argc);
             let kwnames = lowering.pending_kwnames.take().unwrap_or_default();
             if kwnames.len() > args.len() {
                 return Err(lowering.refuse(Some(instruction), "more keyword names than arguments"));
+            }
+            // A `CALL` with nothing pending is CPython's other calling
+            // convention, and `@decorator` is what emits it: the callable is
+            // pushed with *no* `PUSH_NULL`, so the slot that would hold the
+            // NULL holds the decorated function instead, and `CALL 0` means
+            // "call the thing two below with the thing one below as its only
+            // argument". Every shape that pushes a NULL leaves a pending callee
+            // here, so an empty callee stack is exactly this convention and not
+            // a stack the lowerer lost track of -- and the refusal is kept for
+            // when the two values it needs are not there, which is what losing
+            // track would actually look like.
+            //
+            // Restricted to an *empty* callee stack rather than to "nothing
+            // that fits this call": a pending callee belonging to an enclosing
+            // call sits at an offset each shape measures differently -- a
+            // method leaves its receiver on the value stack, an exception class
+            // leaves the class -- and reading through one to find this call's
+            // callable would be guessing at that offset. A decorator applied
+            // inside another call's arguments keeps refusing.
+            if lowering.callees.is_empty() {
+                if lowering.stack.len() < 2 {
+                    return Err(lowering.refuse(Some(instruction), "call with no resolved callee"));
+                }
+                if !kwnames.is_empty() {
+                    return Err(lowering.refuse(
+                        Some(instruction),
+                        "keyword arguments on a call with no NULL marker",
+                    ));
+                }
+                let first = lowering.pop(instruction)?;
+                // A class is resolved at compile time and has no value to hand
+                // a decorator: what sits here is the stand-in `LOAD_BUILD_CLASS`
+                // left behind, and decorating it would return whatever the
+                // decorator makes of a zero while every use of the name went on
+                // resolving to the undecorated class.
+                if lowering.class_placeholders.contains(&first) {
+                    return Err(lowering.refuse(
+                        Some(instruction),
+                        "a decorator on a class is not supported",
+                    ));
+                }
+                let callee = lowering.pop(instruction)?;
+                args.insert(0, first);
+                let dst = lowering.func.new_value();
+                lowering
+                    .func
+                    .block_mut(block)
+                    .insts
+                    .push(Inst::CallValue { dst, callee, args, kwnames });
+                lowering.push(dst);
+                return Ok(());
             }
             let Some(callee) = lowering.pop_callee() else {
                 return Err(lowering.refuse(Some(instruction), "call with no resolved callee"));
@@ -3346,10 +3472,14 @@ fn lower_inst(
                 Callee::Class(class) => Inst::Construct { dst, class, args, kwnames },
                 // Nothing runs: the class exists already. The placeholder is
                 // the number the emitter pushes, and nothing ever reads it.
-                Callee::BuildClass => Inst::Const {
-                    dst,
-                    value: Const::Int(0),
-                },
+                Callee::BuildClass => {
+                    // Remembered so that a `@decorator` on the class -- whose
+                    // `CALL` would otherwise be handed this stand-in as the
+                    // thing to decorate -- can be refused rather than silently
+                    // decorating a zero.
+                    lowering.class_placeholders.insert(dst);
+                    Inst::Const { dst, value: Const::Int(0) }
+                }
                 // `range(stop)`, `range(start, stop)`, `range(start, stop, step)`
                 // -- normalised here so the defaults are ordinary IR values and
                 // nothing downstream has to know they were implicit.

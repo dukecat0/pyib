@@ -85,11 +85,19 @@ it compares tag and payload, which for a container is its table id, so identity
 stays identity.
 
 Classes (`src/compiler/objects.rs`): `__init__`, instance attributes, methods
-with `self`, single and multiple inheritance, `@property`, and runtime dispatch
-on the receiver's class. Instances are `TAG_OBJECT` and store their attributes
-in a dict. `super()`, `@staticmethod`/`@classmethod`, parameterised decorators,
-class-level variables, property setters, and classes as first-class values are
-rejected with a named error.
+with `self`, single and multiple inheritance, `@property`, `super()`,
+`@staticmethod`/`@classmethod`, and runtime dispatch on the receiver's class.
+Instances are `TAG_OBJECT` and store their attributes in a dict. Class-level
+variables, property setters, and decorators applied to a class or to a method
+are rejected with a named error.
+
+Functions are values: a nested `def`, a closure over a local (a *cell*, which
+`nonlocal` writes through), a function passed as an argument or stored in a list
+or a global, and decorators — `@` included, parameterised or not. A call through
+a value dispatches on the tag it carries, so the callee may be a class, a plain
+function or a closure and need not be known until it runs. Generator expressions
+are the shape this does not reach yet, and a wrapper taking `*args` is another;
+both refuse by name.
 
 Imports of modules that sit next to the compiled script work: the whole import
 graph is compiled into one binary, each module body running as an initialiser in

@@ -352,7 +352,11 @@ impl Program {
         // argument is often a global load and the reverse -- a global assigned
         // from a parameter -- is rare enough to leave conservative.
         let lowered = program.lowered_pairs();
-        let (globals, global_elems) = tags::infer_global_tags(&lowered);
+        // A first answer with no returns known, to seed the fixpoint below: the
+        // parameter pass reads globals, so it needs *some* answer before the
+        // first round, and a global assigned a constant -- which is most of
+        // them -- is already settled by this one.
+        let (globals, global_elems) = tags::infer_global_tags(&lowered, &ReturnTags::new());
         program.globals = globals;
         program.global_elems = global_elems;
         let hidden = program.hidden_callees(units, symbols);
@@ -386,11 +390,26 @@ impl Program {
                 &hidden,
                 symbols,
             );
-            if returns == program.returns && params == program.params {
+            // Globals are in the fixpoint for the same reason returns and
+            // parameters are, and it took a closure in a module global to show
+            // it: `c = make_counter()` is a store whose value is a *call*, so
+            // the seeding round above -- which knows no return tags -- can only
+            // join `Top` into `c`, and a `Top` callee is a call the emitter has
+            // to dispatch at runtime rather than one it can prove is a closure.
+            // Rebuilt from scratch each round, never joined, so the seeded
+            // `Top` is discarded rather than frozen.
+            let (globals, global_elems) = tags::infer_global_tags(&lowered, &returns);
+            if returns == program.returns
+                && params == program.params
+                && globals == program.globals
+                && global_elems == program.global_elems
+            {
                 break;
             }
             program.returns = returns;
             program.params = params;
+            program.globals = globals;
+            program.global_elems = global_elems;
         }
 
         // The per-unit pass again, this time kept. The parameter fixpoint ran it

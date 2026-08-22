@@ -346,6 +346,65 @@ pub(crate) fn emit_instantiate<'ctx>(
     )
 }
 
+/// Which classes could be constructed with `args`, in id order, paired with the
+/// reason each rejected one was rejected.
+///
+/// Asked before any block is emitted, because both callers need the answer
+/// before they know whether to emit a class arm at all: a dynamic instantiation
+/// fails the compile when nothing can be constructed, and a call through a
+/// value of unknown tag simply leaves the class arm out.
+fn constructible_classes(
+    state: &CompilerState<'_>,
+    args: &[StackValueInfo<'_>],
+    kw_names: Option<&[String]>,
+) -> (Vec<(u64, String)>, Vec<String>) {
+    // Classes in id order, so the switch cases are stable.
+    let mut candidates: Vec<(u64, String)> = state
+        .classes
+        .iter()
+        .map(|(name, info)| (info.index, name.clone()))
+        .collect();
+    candidates.sort_by_key(|(index, _)| *index);
+
+    let mut constructible = Vec::new();
+    let mut errors = Vec::new();
+    for (index, class_name) in candidates {
+        // Ask first whether this class could take the call, so a class that
+        // cannot does not abort the whole compile.
+        if let Some(qualname) = state.resolve_member(&class_name, "__init__", false) {
+            let params = state.function_params.get(&qualname).cloned();
+            let arity_ok = params.is_some_and(|params| {
+                let keywords = kw_names.map_or(0, <[String]>::len);
+                // Both ends, not just the top. The upper bound was the only
+                // check here, and `cls()` inside a classmethod is what made the
+                // gap reachable: a switch over every constructible class
+                // included one whose `__init__` needs arguments, and the arm
+                // failed at *emission* with "missing a value for parameter" --
+                // a compile error about a class the call could never have
+                // named. `self` is bound by the constructor, hence the +1.
+                let defaults = state
+                    .function_defaults
+                    .get(&qualname)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                let required = params.len().saturating_sub(defaults);
+                args.len() + 1 - keywords <= params.len()
+                    && args.len() + 1 + keywords >= required
+                    && kw_names.is_none_or(|names| names.iter().all(|name| params.contains(name)))
+            });
+            if !arity_ok {
+                errors.push(format!("{class_name} cannot take these arguments"));
+                continue;
+            }
+        } else if !args.is_empty() {
+            errors.push(format!("{class_name} defines no __init__"));
+            continue;
+        }
+        constructible.push((index, class_name));
+    }
+    (constructible, errors)
+}
+
 /// `cls(args...)` where `cls` is a class *value* rather than a name.
 ///
 /// The class is only known at runtime -- `PlatformDirs = _set_platform_dir_class()`
@@ -374,13 +433,16 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
         .get_parent()
         .ok_or_else(|| error_at(instruction, "missing function for class call"))?;
 
-    // Classes in id order, so the switch cases are stable.
-    let mut candidates: Vec<(u64, String)> = state
-        .classes
-        .iter()
-        .map(|(name, info)| (info.index, name.clone()))
-        .collect();
-    candidates.sort_by_key(|(index, _)| *index);
+    let (constructible, errors) = constructible_classes(state, args, kw_names);
+    if constructible.is_empty() {
+        return Err(error_at(
+            instruction,
+            format!(
+                "no class in this program can be constructed with these arguments ({})",
+                errors.join("; ")
+            ),
+        ));
+    }
 
     let after_bb = state.context.append_basic_block(function, "class_call_after");
     let result_ptr = state
@@ -393,57 +455,15 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
         .context
         .append_basic_block(function, "class_call_not_callable");
 
-    let mut cases = Vec::new();
-    let mut errors = Vec::new();
-    for (index, class_name) in &candidates {
-        // Ask first whether this class could take the call, so a class that
-        // cannot does not abort the whole compile.
-        if let Some(qualname) = state.resolve_member(class_name, "__init__", false) {
-            let params = state.function_params.get(&qualname).cloned();
-            let arity_ok = params.is_some_and(|params| {
-                let keywords = kw_names.map_or(0, <[String]>::len);
-                // Both ends, not just the top. The upper bound was the only
-                // check here, and `cls()` inside a classmethod is what made the
-                // gap reachable: a switch over every constructible class
-                // included one whose `__init__` needs arguments, and the arm
-                // failed at *emission* with "missing a value for parameter" --
-                // a compile error about a class the call could never have
-                // named. `self` is bound by the constructor, hence the +1.
-                let defaults = state
-                    .function_defaults
-                    .get(&qualname)
-                    .map(Vec::len)
-                    .unwrap_or(0);
-                let required = params.len().saturating_sub(defaults);
-                args.len() + 1 - keywords <= params.len()
-                    && args.len() + 1 + keywords >= required
-                    && kw_names.is_none_or(|names| {
-                        names.iter().all(|name| params.contains(name))
-                    })
-            });
-            if !arity_ok {
-                errors.push(format!("{class_name} cannot take these arguments"));
-                continue;
-            }
-        } else if !args.is_empty() {
-            errors.push(format!("{class_name} defines no __init__"));
-            continue;
-        }
-        let case_bb = state
-            .context
-            .append_basic_block(function, "class_call_case");
-        cases.push((*index, class_name.clone(), case_bb));
-    }
-
-    if cases.is_empty() {
-        return Err(error_at(
-            instruction,
-            format!(
-                "no class in this program can be constructed with these arguments ({})",
-                errors.join("; ")
-            ),
-        ));
-    }
+    let cases: Vec<(u64, String, inkwell::basic_block::BasicBlock<'ctx>)> = constructible
+        .into_iter()
+        .map(|(index, class_name)| {
+            let case_bb = state
+                .context
+                .append_basic_block(function, "class_call_case");
+            (index, class_name, case_bb)
+        })
+        .collect();
 
     let class_id = float_to_i32(state, callee.runtime.payload(), "class_call_id")?;
     // A non-class value shares the switch's default arm: its payload is not a
@@ -646,6 +666,188 @@ pub(crate) fn emit_dynamic_function_call<'ctx>(
             .map_err(builder_error)?
             .into_int_value(),
     ))
+}
+
+/// Call a value whose tag the lattice could not settle: dispatch on the tag it
+/// turns out to be carrying, then hand off to whichever of the three callable
+/// shapes it names.
+///
+/// The shape that made this necessary is a *decorator*. A captured value
+/// arrives as an element of a cell, and an element load has no tag -- which is
+/// harmless for data, since every operation on a value dispatches at runtime
+/// anyway, and fatal for a callable, because the call was the one thing that
+/// still demanded a tag it could switch on at compile time. `Top` had the same
+/// problem from the other end: it was routed straight to the class arm, so a
+/// program whose unknown callee turned out to be a function had no arm to reach.
+///
+/// So the compile-time question "which of the three is it?" becomes a runtime
+/// one, asked once, over the tag the value is already carrying. Each arm is the
+/// emitter that arm's tag already had; nothing here duplicates a dispatch,
+/// because the class switch, the function switch and the closure's rebinding
+/// are all reused as they stand.
+///
+/// A class arm is emitted only when some class could take these arguments --
+/// unlike `emit_instantiate_dynamic`, where none being constructible is an
+/// error, here it just means the value cannot have been a class, and the
+/// function and closure arms remain.
+pub(crate) fn emit_call_unknown<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    callee: StackValueInfo<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "missing function for a call through a value"))?;
+
+    let (constructible, class_errors) = constructible_classes(state, args, kw_names);
+    // Keywords reach a class through `__init__`'s parameter names; a function
+    // held as a value is called positionally, exactly as `Tag::Function` is.
+    // So a keyword call can only be a construction, and if no class can take it
+    // there is nothing left to dispatch to.
+    let callable_functions = !state.function_indices.is_empty() && kw_names.is_none();
+    if constructible.is_empty() && !callable_functions {
+        return Err(error_at(
+            instruction,
+            match kw_names.is_some() {
+                true => format!(
+                    "a call with keyword arguments through a value of unknown type, and no class \
+                     in this program can take them ({})",
+                    class_errors.join("; ")
+                ),
+                false => format!(
+                    "a call through a value of unknown type, and this program has nothing it \
+                     could be calling ({})",
+                    class_errors.join("; ")
+                ),
+            },
+        ));
+    }
+
+    let value_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "value_call_value")
+        .map_err(builder_error)?;
+    let tag_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "value_call_tag")
+        .map_err(builder_error)?;
+    let after_bb = state.context.append_basic_block(function, "value_call_after");
+    let trap_bb = state
+        .context
+        .append_basic_block(function, "value_call_not_callable");
+
+    let mut cases: Vec<(inkwell::values::IntValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> =
+        Vec::new();
+    let class_bb = (!constructible.is_empty()).then(|| {
+        let block = state.context.append_basic_block(function, "value_call_class");
+        cases.push((tag_const(state, TAG_CLASS), block));
+        block
+    });
+    let function_bb = callable_functions.then(|| {
+        let block = state
+            .context
+            .append_basic_block(function, "value_call_function");
+        cases.push((tag_const(state, TAG_FUNCTION), block));
+        block
+    });
+    let closure_bb = callable_functions.then(|| {
+        let block = state
+            .context
+            .append_basic_block(function, "value_call_closure");
+        cases.push((tag_const(state, TAG_CLOSURE), block));
+        block
+    });
+
+    state
+        .builder
+        .build_switch(callee.runtime.tag(), trap_bb, &cases)
+        .map_err(builder_error)?;
+
+    if let Some(class_bb) = class_bb {
+        state.builder.position_at_end(class_bb);
+        emit_instantiate_dynamic(state, unit, instruction, callee, args, kw_names)?;
+        let object = pop_value(state, unit)?;
+        store_call_result(state, value_ptr, tag_ptr, object)?;
+        if !block_has_terminator(state) {
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+        }
+    }
+
+    if let Some(function_bb) = function_bb {
+        state.builder.position_at_end(function_bb);
+        let result = emit_dynamic_function_call(state, unit, instruction, callee, args)?;
+        store_call_result(state, value_ptr, tag_ptr, result)?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+    }
+
+    if let Some(closure_bb) = closure_bb {
+        state.builder.position_at_end(closure_bb);
+        // The same two steps the `Tag::Closure` arm takes: the cells go into
+        // the global the callee reads at entry, and the index the function
+        // switch needs is the closure's first element rather than its payload.
+        state
+            .builder
+            .build_store(state.current_closure_ptr, callee.runtime.payload())
+            .map_err(builder_error)?;
+        let index = emit_list_load_index(state, unit, callee.runtime, state.i32_type.const_zero())?;
+        let as_function = StackValueInfo {
+            runtime: RuntimeValue::new(index.payload(), tag_const(state, TAG_FUNCTION)),
+            known_tag: Some(TAG_FUNCTION),
+            ..callee
+        };
+        let result = emit_dynamic_function_call(state, unit, instruction, as_function, args)?;
+        store_call_result(state, value_ptr, tag_ptr, result)?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(trap_bb);
+    emit_trap(state, "pyib: value is not callable")?;
+
+    state.builder.position_at_end(after_bb);
+    Ok(RuntimeValue::new(
+        state
+            .builder
+            .build_load(state.f64_type, value_ptr, "value_call_result")
+            .map_err(builder_error)?
+            .into_float_value(),
+        state
+            .builder
+            .build_load(state.i32_type, tag_ptr, "value_call_result_tag")
+            .map_err(builder_error)?
+            .into_int_value(),
+    ))
+}
+
+/// Spill one arm's result into the pair the join below the switch reads back.
+fn store_call_result<'ctx>(
+    state: &CompilerState<'ctx>,
+    value_ptr: PointerValue<'ctx>,
+    tag_ptr: PointerValue<'ctx>,
+    result: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    state
+        .builder
+        .build_store(value_ptr, result.payload())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(tag_ptr, result.tag())
+        .map_err(builder_error)?;
+    Ok(())
 }
 
 /// Call a known function unit by qualname, binding arguments the same way a

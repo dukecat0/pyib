@@ -1119,6 +1119,7 @@ mod tests {
             ("UNSET", super::TAG_UNSET),
             ("SET", super::TAG_SET),
             ("ARRAY", super::TAG_ARRAY),
+            ("CLOSURE", super::TAG_CLOSURE),
         ];
 
         for (name, value) in expected {

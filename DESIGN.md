@@ -2895,6 +2895,68 @@ at 5 units. It is gone: a function held as a value is `TAG_FUNCTION`, and a
 the same phrase for a **builtin** or **`range`** used as a value, and a generator
 function used as one — those are separate features and keep their own message.*
 
+**Calling a value the lattice could not settle.** The switch above needs to know
+*which* switch to emit, and the tag is what says so — a class is constructed, a
+function is dispatched by index, a closure is dispatched by its first element
+with its cells handed over beside it. So a callee with no tag had no arm, and
+that is the shape of every **decorator**: the wrapper reads the function it
+decorates out of a cell, a cell is a one-element list, and an element load
+carries no tag. `Top` failed from the other end — it was routed to the class arm
+alone, so a program whose unknown callee turned out to be a function reached a
+switch that could not name it.
+
+The answer is to ask at runtime what could not be settled at compile time: one
+switch over the tag the value is already carrying, with an arm per callable
+shape and a trap on everything else. Each arm is the emitter that shape already
+had, so nothing is duplicated, and the class arm is emitted only when some class
+could take these arguments — where a *proved* class callee that nothing can
+construct is a compile error, an unknown one simply cannot have been a class.
+
+Two facts had to come with it, and neither is about closures:
+
+* **A global assigned from a call had no tag at all**, because `infer_global_tags`
+  ran *before* the return fixpoint rather than inside it. `c = make_counter()`
+  could only join `Top`, so a closure in a module global refused where the same
+  closure in a local compiled. The global pass is a round of that fixpoint now,
+  rebuilt from scratch each round like the other two — joining onto the seeded
+  answer would freeze the `Top` the seeding round produced, which is the same
+  trap the returns and parameters already avoid this way.
+* **A `def` whose name a decorator rebinds stops naming its unit.** `@logged def
+  triple` is a `CALL` and then a store of `triple`, so the name holds what the
+  decorator returned; resolving it to the unit called the *undecorated* function
+  and printed a plausible wrong number with no refusal anywhere. CPython's
+  bytecode distinguishes the two stores by what precedes them — a plain `def`
+  ends in `MAKE_FUNCTION`, a decorated one in the decorator's `CALL` — so the
+  rebound names are collected once (`rebound_functions`) and read by both the
+  set of names that resolve to a unit and the set that gets global storage.
+
+The `CALL` itself needed one more thing. A decorator is pushed with **no
+`PUSH_NULL`**, so CPython's callable and its NULL slot are not where every other
+call puts them: the decorated function rides in the slot the NULL would occupy,
+and `CALL 0` means "the value two below, applied to the one below". The lowerer
+keeps pending callees on a stack of their own, so this arrives as a `CALL` with
+*nothing pending* — which is exactly the condition, since every shape that
+pushes a NULL leaves a pending callee. A class decorator is refused there rather
+than lowered: a class is compile-time, so what a decorator would be handed is
+the stand-in `LOAD_BUILD_CLASS` left behind, and decorating a zero is a wrong
+answer where a named refusal is available.
+
+One thing the closure design had claimed cost nothing turned out to cost one
+line: a closure is a list, but it carries `TAG_CLOSURE`, and `mark_value`
+switches on the tag — so a closure held in a module global was a root that
+marked nothing, and its row was swept at the first safepoint. Nothing had found
+it because a safepoint only exists where no function frame is live, so a closure
+in a *local* is never at one; a closure in a global is, and could not be held
+there until the tag work above landed. The arm is the list arm, and
+`tests/nested_functions.py` keeps a closure across a module-level loop so that
+the next omission of that kind fails under `PYIB_GC_STRESS=1` rather than in
+someone's program.
+
+What this does *not* reach: a decorated **method** (the class table is built
+structurally, so `scale` is no longer a method of any class), a wrapper taking
+`*args` (a star call through a value), and generator expressions, which are a
+nested *generator* rather than a nested `def`. All three refuse by name.
+
 The last two are shaped like lowerer bugs rather than missing features, and are
 the ones to look at first.
 

@@ -713,7 +713,19 @@ immediately. The suite is the safety net that makes this tractable.
   rather than out of a table of their own is what makes them cost nothing new
   here — a cell is collected, reclaimed and generation-checked because a list
   is, and `mark_value` already walks a list's elements, so a closure marks its
-  cells and a cell marks what it captured with no case added anywhere.
+  cells and a cell marks what it captured with no *walk* added anywhere.
+
+  **"No case added anywhere" is what this said, and it was one case short.** A
+  closure carries `TAG_CLOSURE`, not `TAG_LIST`, and `mark_value` switches on
+  the tag — so a closure was a root that marked nothing, its row was swept at
+  the first safepoint, and the next call through it read a recycled list. It
+  needed no new *code*, which is what the argument above got right: the closure
+  tag joins the list arm, and everything downstream of that was already
+  written. What it needed was to be *named* to the runtime, and nothing named
+  it until a closure could be held in a module global — a local one is never
+  live at a safepoint, because a safepoint only exists where no function frame
+  is. `tests/nested_functions.py` keeps one across a module-level loop, which
+  segfaults under `PYIB_GC_STRESS=1` without the arm.
 
   The one rule that *was* needed is the one MEMORY.md predicted for generator
   frames: **a closure that escapes takes its cells with it.** Without it the

@@ -274,7 +274,13 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
     int32_t id = pyib_id_index_of(value);
     switch (tag) {
     case PYIB_TAG_LIST:
-    case PYIB_TAG_TUPLE: {
+    case PYIB_TAG_TUPLE:
+    /* A closure's payload is a list id -- `[function index, cell, ...]` -- so
+     * marking it is marking that list, and marking the list is what keeps its
+     * cells alive. Without this case a closure in a module global was a root
+     * that marked nothing: the row was swept at the first safepoint and the
+     * next call through it read a recycled list. */
+    case PYIB_TAG_CLOSURE: {
         if (id < 0 || id >= pyib_next_list_id || mark_bit(marks->lists, id)) {
             return;
         }

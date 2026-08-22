@@ -1282,10 +1282,13 @@ fn a_global_settles_to_what_the_program_stores_to_it() {
     // _anything` -- but the whole-program pass joins the store into it.
     let writer = stores_global("m", "greeting", Const::Str("hi".to_owned()));
     let (reader, loaded) = loads_global("f", "greeting");
-    let (globals, _) = infer_global_tags(&[
-        ("__main__".to_owned(), writer),
-        ("__main__".to_owned(), reader.clone()),
-    ]);
+    let (globals, _) = infer_global_tags(
+        &[
+            ("__main__".to_owned(), writer),
+            ("__main__".to_owned(), reader.clone()),
+        ],
+        &ReturnTags::new(),
+    );
     assert_eq!(globals.get(&("__main__".to_owned(), "greeting".to_owned())), Some(&Tag::Str));
 
     let tags = infer_tags_with_globals(&reader, "__main__", &globals, &Default::default());
@@ -1300,10 +1303,13 @@ fn a_global_written_two_types_widens_to_top() {
     let as_str = stores_global("m", "x", Const::Str("s".to_owned()));
     let as_int = stores_global("g", "x", Const::Int(1));
     let (reader, loaded) = loads_global("f", "x");
-    let (globals, _) = infer_global_tags(&[
-        ("__main__".to_owned(), as_str),
-        ("__main__".to_owned(), as_int),
-    ]);
+    let (globals, _) = infer_global_tags(
+        &[
+            ("__main__".to_owned(), as_str),
+            ("__main__".to_owned(), as_int),
+        ],
+        &ReturnTags::new(),
+    );
     assert_eq!(globals.get(&("__main__".to_owned(), "x".to_owned())), Some(&Tag::Top));
 
     let tags = infer_tags_with_globals(&reader, "__main__", &globals, &Default::default());
@@ -1316,10 +1322,10 @@ fn a_globals_type_does_not_leak_across_modules() {
     // nothing about `x` in another -- reading the second still yields `Top`.
     let writer = stores_global("a", "x", Const::Str("s".to_owned()));
     let (reader, loaded) = loads_global("b", "x");
-    let (globals, _) = infer_global_tags(&[
-        ("mod_a".to_owned(), writer),
-        ("mod_b".to_owned(), reader.clone()),
-    ]);
+    let (globals, _) = infer_global_tags(
+        &[("mod_a".to_owned(), writer), ("mod_b".to_owned(), reader.clone())],
+        &ReturnTags::new(),
+    );
     assert_eq!(globals.get(&("mod_a".to_owned(), "x".to_owned())), Some(&Tag::Str));
     assert_eq!(globals.get(&("mod_b".to_owned(), "x".to_owned())), None);
 
@@ -2589,7 +2595,8 @@ fn a_global_fixpoint_does_not_poison_a_name_that_depends_on_another() {
     .as_module_body();
 
     let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
-    let (globals, _) = infer_global_tags(&[("__main__".to_owned(), func)]);
+    let (globals, _) =
+        infer_global_tags(&[("__main__".to_owned(), func)], &ReturnTags::new());
     assert_eq!(globals[&("__main__".to_owned(), "a".to_owned())], Tag::List);
     assert_eq!(
         globals[&("__main__".to_owned(), "b".to_owned())],
@@ -3174,6 +3181,91 @@ fn a_value_a_later_iteration_reads_does_not_die_with_its_iteration() {
         sites[0].escapes_loop,
         Some(super::escape::Reason::UsedAfterTheLoop),
         "the local is live at the header, so the previous value can still be read"
+    );
+}
+
+#[test]
+fn a_decorated_def_stops_naming_its_unit() {
+    // `@logged def triple` compiles to the decorator's `CALL` and then a store
+    // of `triple`, so the name holds what the decorator returned rather than
+    // the unit. Leaving it in `function_names` resolved `triple(4)` to the
+    // undecorated unit -- the whole feature, silently undone, with no refusal
+    // to point at.
+    //
+    // A plain `def` ends in `MAKE_FUNCTION` before its store, which is the one
+    // thing that tells the two apart in the bytecode.
+    let module = function(
+        "__main__",
+        vec![
+            instruction("MAKE_FUNCTION"),
+            instruction("STORE_NAME").val(json!("logged")),
+            instruction("LOAD_NAME").val(json!("logged")),
+            instruction("MAKE_FUNCTION"),
+            instruction("CALL").count(0),
+            instruction("STORE_NAME").val(json!("triple")),
+        ],
+    )
+    .as_module_body();
+    let logged = function("logged", vec![instruction("RETURN_CONST").val(json!(1))]);
+    let triple = function("triple", vec![instruction("RETURN_CONST").val(json!(1))]);
+    let units = [module, logged, triple];
+
+    let rebound = super::lower::rebound_functions(&units);
+    assert!(
+        rebound.contains("__main__:triple"),
+        "a decorated def's name holds the decorator's result"
+    );
+    assert!(
+        !rebound.contains("__main__:logged"),
+        "a plain def's own store is not a rebinding"
+    );
+
+    let names = super::lower::function_names(&units);
+    assert!(names.contains("logged"), "the decorator is still callable by name");
+    assert!(
+        !names.contains("triple"),
+        "the decorated name resolves to the global the store bound, not the unit"
+    );
+}
+
+#[test]
+fn a_global_assigned_from_a_call_takes_the_callees_return_tag() {
+    // `c = make_counter()` says nothing about `c` until the return fixpoint has
+    // run, so the global pass has to be *inside* it. Run before it, as it was,
+    // every such global settled at `Top` -- and a `Top` callee could only be
+    // dispatched as a class, so a closure in a module global refused to
+    // compile. Passing the return tags in is what makes the store claim
+    // something.
+    let mut module = Func::new("__main__");
+    let entry = module.new_block(0);
+    let called = module.new_value();
+    module.block_mut(entry).insts.push(Inst::CallStatic {
+        dst: called,
+        func: "make_counter".to_owned(),
+        args: Vec::new(),
+        kwnames: Vec::new(),
+    });
+    module.block_mut(entry).insts.push(Inst::StoreGlobal {
+        name: "counter".to_owned(),
+        val: called,
+    });
+    module.block_mut(entry).term = Terminator::Return(called);
+    let units = [("__main__".to_owned(), module)];
+
+    let (unknown, _) = infer_global_tags(&units, &ReturnTags::new());
+    assert_eq!(
+        unknown.get(&("__main__".to_owned(), "counter".to_owned())),
+        Some(&Tag::Top),
+        "with no return tags the store can only claim the widest answer"
+    );
+
+    let mut returns = ReturnTags::new();
+    returns.insert("__main__:make_counter".to_owned(), Tag::Closure);
+    let (known, _) = infer_global_tags(&units, &returns);
+    assert_eq!(
+        known.get(&("__main__".to_owned(), "counter".to_owned())),
+        Some(&Tag::Closure),
+        "the callee's proved return tag is what the global holds"
     );
 }
 

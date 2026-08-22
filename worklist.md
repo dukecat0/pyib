@@ -3,7 +3,7 @@
 Three open tasks, in dependency order, each standalone: assume the reader has no
 context beyond the repository.
 
-Nineteen tasks have been removed from this list because they landed: the
+Twenty tasks have been removed from this list because they landed: the
 sequence-repetition guard, `__str__`/`__repr__`/`__eq__`/`__len__` dispatch, the
 missing builtins, string and dict methods, a range bound to a variable, the
 append-built list's element type, f-string format specs, the sanitizers and
@@ -12,8 +12,9 @@ collection tasks (Task 9, which made frames reachable and recycled the rows of
 generators that finish, and Task 20, which swept the rows of the ones that do
 not), and Tasks 17, 18 and 19, which finished `numpy` v0. `set` landed too,
 leaving only `frozenset` behind it (Task 8), and Task 7 closed with `super()`
-and the two method decorators. One of the remaining three is marked HALF DONE
-and says what landed inside it.
+and the two method decorators. Task 3 closed with decorators, and the note that
+replaced it opens P1; one of the three still open is marked HALF DONE and says
+what landed inside it.
 
 **Read this first.** What is left is two capabilities and one campaign. Two
 things are new and worth knowing before picking any of them up: **there is no
@@ -64,121 +65,93 @@ CRLF and WSL's git reports every line of every file as changed.
 
 ## P1 — the capability that unblocks the most
 
-### Task 3: Closures and nested `def` — 🟡 HALF DONE (capture landed; two shapes still refuse)
+> **Task 3 has landed in full and is gone from this list** — nested `def`s,
+> capture, `nonlocal`, closures that outlive the frame that built them, and
+> decorators. The design is in DESIGN.md (*Calling a value the lattice could not
+> settle*) and MEMORY.md (*a closure keeps its cells*); `tests/nested_functions.py`
+> drives all of it. Four things the last half turned up:
+>
+> * **The two remaining refusals were one runtime question, not two compile-time
+>   answers.** A captured callable has no tag, because a cell is a list and an
+>   element load carries none; a `Top` callee had a tag and no arm, because it
+>   was routed to the class switch alone. Both are now one switch over the tag
+>   the value is *carrying*, with an arm per callable shape — class, function,
+>   closure — and a trap on the rest. Each arm is the emitter that shape already
+>   had, so the dispatch that was going to be duplicated was not.
+> * **A global assigned from a call had no tag at all**, and that is not about
+>   closures: `infer_global_tags` ran *before* the return fixpoint, so
+>   `c = make_counter()` could only join `Top`. It is a round of that fixpoint
+>   now, rebuilt from scratch each round like returns and parameters — joining
+>   onto the seeded answer would freeze the seeding round's `Top`.
+> * **A decorated `def` stops naming its unit, and getting that wrong is silent.**
+>   `@logged def triple` stores `triple`, so the name holds the decorator's
+>   result; resolving it to the unit called the *undecorated* function and
+>   printed a plausible wrong number. CPython separates the two stores by what
+>   precedes them — `MAKE_FUNCTION` for a plain `def`, the decorator's `CALL` for
+>   a decorated one — and `rebound_functions` is read by both the set of names
+>   that resolve to a unit and the set that gets global storage, so the two
+>   cannot drift.
+> * **A decorator is pushed with no `PUSH_NULL`**, so the decorated function
+>   rides in the slot the NULL would occupy and `CALL 0` means "the value two
+>   below, applied to the one below". Every shape that pushes a NULL leaves a
+>   pending callee, so a `CALL` with *nothing* pending is exactly this
+>   convention — and a class decorator is refused there rather than lowered,
+>   because what it would be handed is the stand-in `LOAD_BUILD_CLASS` left
+>   behind.
+>
+> Still refused, each by name: a decorated **method** (the class table is built
+> structurally, so the wrapper is no longer a method of any class), a wrapper
+> taking `*args`, and generator expressions — which is the task below.
 
-> **Landed: capture, `nonlocal`, and closures that outlive the frame that built
-> them.** A captured variable is a **cell**: a one-element list in the local slot
-> of the name it belongs to. The enclosing scope and every closure over it hold
-> the same list row, so a write through any of them is seen by all — which is
-> the whole of what makes a closure a closure rather than a copy, and what
-> `nonlocal` writes through. A closure value is `[function index, cell, cell,
-> ...]`, one list, under `TAG_CLOSURE`.
->
-> **Lists rather than a table of its own, and that is the design.** A cell is
-> collected, reclaimed by a region and generation-checked because a list is;
-> `mark_value` already walks a list's elements, so a closure marks its cells and
-> a cell marks what it captured with no case added anywhere. The whole feature
-> is two IR instructions (`MakeClosure`, `BindClosure`), five opcodes in the
-> lowerer, one tag, and one global the call site writes and the callee reads at
-> entry. There is no closure table, no new sweep and no new collector root.
->
-> **One rule was needed, and MEMORY.md had predicted it:** a closure that
-> escapes takes its cells with it. Without it the region frees the cells when
-> the enclosing frame exits and the returned closure reads a recycled row — a
-> segfault on the first program that returned a closure, which is how it was
-> found. One line in `escaping_values_seeded`.
->
-> **What the earlier note predicted, against what happened.** It listed five
-> refusals with "one root cause". Two of the five now work and three do not, and
-> the reason the three do not is a *different* fact than the one that was
-> missing:
->
-> | program | now |
-> |---|---|
-> | a closure over a parameter | **works** |
-> | a counter with `nonlocal` | **works** |
-> | a decorator | still refuses — `calling a value inferred as Bottom` |
-> | a closure in a module *global* | still refuses — `calling a value inferred as Top` |
-> | `sum(x * x for x in range(5))` | still refuses — a genexp is a nested *generator*, not a nested def |
->
-> **Both remaining refusals are a missing tag, not missing machinery**, and they
-> are worth separating in the next person's head:
->
-> * **A captured value arrives as a list element, so its tag is unknown.** That
->   is fine for data — every operation on it dispatches at runtime — and fatal
->   for a *callable*: `fn(x)` where `fn` was captured has no tag to switch on, so
->   a decorator refuses. Fixing it means typing a cell's contents through the
->   closure slot, which is interprocedural: the enclosing unit knows what it put
->   in slot *i* and the nested unit reads it back.
-> * **A global assigned from a call gets no return tag at all.** `infer_global_tags`
->   runs *before* the return/parameter fixpoint (`program.rs`), so `c =
->   make_counter()` leaves `c` at `Top`, and a `Top` callee is only allowed
->   where the program has classes. This is not about closures — it is why any
->   function value in a module global is fragile — and it is one ordering change
->   plus a runtime arm for `TAG_FUNCTION`/`TAG_CLOSURE` in
->   `emit_instantiate_dynamic`, which today switches over classes alone.
->
-> A closure held in a *local* has neither problem, which is what
-> `tests/nested_functions.py` drives: two counters with independent cells, a
-> captured parameter, two closures sharing one cell, a closure built in a loop,
-> and one that survives a collection under `PYIB_GC_STRESS=1`.
+### Task 21: Generator expressions
 
 **1. Target Module & Interfaces**
-- Target File / Path: `src/ir/lower.rs`, `src/compiler/ir_codegen.rs`
-- Signatures & Types Needed:
-```rust
-// Two refusals, both in lower.rs, and between them they block a large slice of
-// ordinary Python:
-//   lower.rs:1677  "a code object constant (a nested def) is not lowered to IR yet"
-//                  "closures are not supported"
-//
-// Task 9 of the previous worklist gave a function a value representation
-// (`TAG_FUNCTION`, payload = a compile-time function index) and made `CallValue`
-// dispatch it through a switch. What is missing is making one that *captures*.
-```
+- Target File / Path: `src/ir/lower.rs`, `src/ir/degen.rs`
+- Signatures & Types Needed: none new. A genexp is a nested unit that
+  `RETURN_GENERATOR`s, so both halves — the nested-unit machinery and the
+  generator rewrite — already exist; what is missing is the shape that joins
+  them.
 
 **2. Implementation Requirements**
 
-*Steps 1–4 have landed; what is left is the two facts the note above names — a
-captured callable's tag, and a global's return tag.*
+`sum(x * x for x in range(5))` compiles to `MAKE_FUNCTION` of the genexp's code,
+`GET_ITER` on the outermost iterable, and `CALL 0` — the same no-`PUSH_NULL`
+convention a decorator uses, with the iterator riding in the NULL's slot. Two
+things refuse today, and they are the two ends of the same feature:
 
-1. Lower a nested `def` as its own unit, the way a method already is, and give
-   the enclosing scope a way to name it.
-2. A nested function with no free variables needs no capture at all and is the
-   case to land first — it is `TAG_FUNCTION` and the existing switch, and it
-   already covers `def outer(): def inner(): ...; return inner`.
-3. Free variables (`MAKE_CELL`, `LOAD_DEREF`, `STORE_DEREF`, `COPY_FREE_VARS`)
-   need a cell per captured binding and a payload that carries both the function
-   index and its cells — which is a second payload, so it needs a table row the
-   way `csv`'s writer does. Treat it as a second commit, gated on the first.
-4. `nonlocal` is the same mechanism seen from the write side and should land
-   with the cells, not before.
+1. **The call.** The pending callee of the *enclosing* call (`sum`) is still on
+   the callee stack when the genexp's `CALL 0` arrives, so it is popped by the
+   wrong call and the refusal names the wrong function: `sum takes one argument,
+   got 0`. The decorator path handles this convention only when nothing is
+   pending, deliberately — a pending callee sits at an offset each shape
+   measures differently. This one needs the genexp recognised at its
+   `MAKE_FUNCTION`, not at the `CALL`.
+2. **The body.** `g = (x * x for x in range(4))` gets past the call and refuses
+   in `degen` with `%1 has no iterator state`: the unit's iterable arrives as an
+   *argument* (CPython passes `.0`), where every generator `degen` rewrites owns
+   the loop it drives.
+
+Landing either alone is worth nothing — the call with no body refuses later, the
+body with no call is unreachable — so treat them as one change.
 
 **3. Constraints & Edge Cases**
-- This is the largest task here and the one most likely to want splitting. The
-  no-capture case is genuinely useful on its own — decorators that return the
-  function unchanged, and `outer()()` — so land it and stop if the cell work
-  grows.
-- Generator expressions and dict/set comprehensions compile to a nested code
-  object, so they are downstream of this. Do not attempt them here; note in the
-  commit message which of them start working for free.
-- `@property` and `@staticmethod` are *decorator syntax* but are resolved
-  structurally rather than by calling anything, which is why `@property` already
-  works and general decorators do not. Do not conflate them; the method
-  decorators landed with Task 7 and are structural for the same reason.
-- A closure that captures a value the region system would reclaim is a live
-  reference the escape analysis cannot see. `MEMORY.md` records the same hazard
-  for generator frames, whose fix was to treat the frame as an escaping store —
-  do the same for cells, and say so in `MEMORY.md`.
+- A generator function used as a value is a standing refusal, and a genexp is
+  one: calling it builds a frame rather than running a body. Whatever resolves
+  the call has to build the generator, not dispatch it through the function
+  switch.
+- `sum(...)`, `list(...)`, `max(...)` over a genexp are the shapes that make
+  this worth having; a genexp bound to a name and iterated is the same feature
+  with the consumer written out.
+- Dict and set comprehensions already landed and are *inlined* rather than
+  nested, so they are not downstream of this.
 
 **4. Verification**
 ```bash
-cargo build --release && cargo test --release && python3.12 tests/run_compare.py
-python3.12 tests/memory_growth.py
+cargo build --release && cargo test --release -- --test-threads=1
+python3.12 tests/run_compare.py
 ```
-Add `tests/nested_functions.py`: a nested def returned and called; one passed to
-another function; a decorator that returns its argument unchanged; and — once
-cells land — a counter closing over a local, and `nonlocal` writing through one.
+Add `tests/generator_expressions.py`: a genexp consumed by `sum`, one bound to a
+name and iterated, one with a condition, and one nested inside a function.
 
 ---
 
@@ -444,18 +417,18 @@ each when its blocker lands.
 Nineteen tasks have landed and are gone from this list. What is left, in order:
 
 ```
-Task 3 ─┬─> generator expressions (closures unblock callables and comprehensions)
-        └─> sorted(key=)
+Task 21  generator expressions   (what Task 3 left; the last nested-unit shape)
+         sorted(key=)            (a callable argument, which Task 3 unblocked)
 
 Task 8                            (breadth; independent of everything above)
 Task 13                           (a campaign against an external corpus)
 ```
 
-- **Task 3 first**, now that numpy v0 is finished: it is the largest
-  completeness unlock left, and everything remaining is a missing capability
-  that announces itself rather than a wrong answer that does not.
-- Task 3 is the largest completeness unlock and the most likely to need
-  splitting; the no-capture half already landed on its own.
+- **Task 21 first.** It is what Task 3 left behind, and it is the shape a
+  comprehension's readers reach for: `sum(x * x for x in xs)` is the idiom, and
+  it refuses today naming the wrong function.
+- `sorted(key=)` is now a small item rather than a blocked one — a callable
+  passed as an argument and called is exactly what the value dispatch does.
 - Task 8 is down to `frozenset`, and its own note records the advice it gave
   that turned out to be wrong: matching CPython's set order was cheaper than
   avoiding it.

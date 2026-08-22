@@ -1264,7 +1264,17 @@ pub fn infer_tags_full(
 /// Only ever widens, so it terminates for the same reason the inner pass does:
 /// the lattice has finite height. `units` pairs each function with its module,
 /// because a global's key is `(module, name)`.
-pub fn infer_global_tags(units: &[(String, Func)]) -> (GlobalTags, GlobalElems) {
+///
+/// `returns` is what a store *from a call* reads: `c = make_counter()` says
+/// nothing about `c` until the return fixpoint has run, and without it every
+/// such global settles at `Top` -- which is why `Program::build` calls this
+/// once to seed and then again inside that fixpoint, recomputing from scratch
+/// rather than joining onto the seeded answer. Joining would freeze the `Top`
+/// the first round produced, for the same reason the round itself is rebuilt.
+pub fn infer_global_tags(
+    units: &[(String, Func)],
+    returns: &ReturnTags,
+) -> (GlobalTags, GlobalElems) {
     let mut globals = GlobalTags::new();
     let mut elems = GlobalElems::new();
     // Seed every name any unit stores with `Bottom`, for the reason
@@ -1286,7 +1296,7 @@ pub fn infer_global_tags(units: &[(String, Func)]) -> (GlobalTags, GlobalElems) 
     for _ in 0..MAX_PASSES {
         let mut changed = false;
         for (module, func) in units {
-            let tags = infer_tags_with_globals(func, module, &globals, &elems);
+            let tags = infer_tags_full(func, module, &globals, &elems, &ParamTags::new(), returns);
             for block in &func.blocks {
                 for inst in &block.insts {
                     if let Inst::StoreGlobal { name, val } = inst {

@@ -804,12 +804,13 @@ ir::Inst::GetIter { iterable, .. } => {
                     }
                 }
                 ir::Inst::CallValue { callee, kwnames, .. } => {
-                    // A value callee dispatches at runtime the way the emitter's
-                    // `emit_value_call` does, but only the two class shapes have
-                    // an arm there. A callee the lattice *settled* as something
-                    // else is a trap in the emitter -- in a module body a compile
-                    // error -- so refusing here sends the unit back to that exact
-                    // behaviour rather than inventing a third.
+                    // A value callee dispatches at runtime, and every shape
+                    // that dispatch has an arm for is allowed through here. A
+                    // callee the lattice *settled* as something that is not
+                    // callable at all -- a string, a list -- is a trap in the
+                    // emitter, in a module body a compile error, so refusing
+                    // here sends the unit back to that exact behaviour rather
+                    // than inventing a third.
                     match tags.tag(*callee) {
                         ir::tags::Tag::Class => {}
                         ir::tags::Tag::ExcClass => {}
@@ -819,9 +820,16 @@ ir::Inst::GetIter { iterable, .. } => {
                         // A closure: the same switch, with the cells handed
                         // over beside it.
                         ir::tags::Tag::Closure => {}
-                        // Unsettled: could be either. The runtime switch over
-                        // `TAG_CLASS` needs this program to have classes at all.
-                        ir::tags::Tag::Top if !state.classes.is_empty() => {}
+                        // Unsettled, from either end of the lattice: `Top`
+                        // because two paths disagreed about it, `Bottom`
+                        // because nothing ever widened it -- which is what a
+                        // value read out of a cell looks like, and so what
+                        // every decorator looks like. Emission dispatches on
+                        // the tag the value carries, so what this needs is that
+                        // the program has something such a tag could name.
+                        ir::tags::Tag::Top | ir::tags::Tag::Bottom
+                            if !state.classes.is_empty()
+                                || !state.function_indices.is_empty() => {}
                         other => {
                             return Err(format!("calling a value inferred as {other:?}"));
                         }
@@ -3189,7 +3197,7 @@ fn emit_inst<'ctx>(
                     let instance = emit_construct_exception(state, scratch, code, &bound)?;
                     values.insert(*dst, instance);
                 }
-                ir::tags::Tag::Class | ir::tags::Tag::Top => {
+                ir::tags::Tag::Class => {
                     emit_instantiate_dynamic(
                         state,
                         scratch,
@@ -3244,6 +3252,29 @@ fn emit_inst<'ctx>(
                         &instruction,
                         as_function,
                         &bound,
+                    )?;
+                    emit_propagation_check(state, scratch, &instruction)?;
+                    values.insert(*dst, result);
+                }
+                // No tag at all, from either end of the lattice: `Top`
+                // because two paths disagreed, `Bottom` because nothing ever
+                // widened it -- which is what a value read out of a cell looks
+                // like, and so what every decorator looks like. Both dispatch
+                // on the tag the value carries at runtime.
+                //
+                // Deliberately not tracked as a region temporary the way the
+                // `Class` arm's instance is: `allocates` in the escape analysis
+                // answers `None` for a call through an unknown callee, so this
+                // `dst` is never among the temporaries, and claiming otherwise
+                // would hand a region a value some other frame owns.
+                ir::tags::Tag::Top | ir::tags::Tag::Bottom => {
+                    let result = emit_call_unknown(
+                        state,
+                        scratch,
+                        &instruction,
+                        callee_info,
+                        &bound,
+                        keywords(kwnames),
                     )?;
                     emit_propagation_check(state, scratch, &instruction)?;
                     values.insert(*dst, result);

@@ -13,11 +13,15 @@
 # write through any of them is seen by all -- which is the whole of what makes a
 # closure a closure rather than a copy, and what `nonlocal` writes through.
 #
-# What is still not here: a **decorator**, and a closure held in a *module
-# global*. Both refuse at compile time rather than answering wrongly, and both
-# are the same missing fact rather than missing machinery -- a captured value
-# arrives through a list element, so its *tag* is not known, and calling one
-# needs a tag. See worklist.md.
+# Decorators and a closure held in a module global landed after that, and they
+# were three separate facts rather than the one this comment used to predict:
+# a callee whose tag the lattice never settled now dispatches on the tag the
+# value is carrying at runtime; a global assigned from a call gets the callee's
+# return tag, because the global pass runs inside the return fixpoint rather
+# than before it; and a `def` whose name a decorator reassigns stops resolving
+# to its unit and becomes an ordinary global. The last one is why `triple` below
+# prints the decorated answer: without it the name still reached the
+# undecorated unit, silently.
 
 
 def call_immediately():
@@ -215,3 +219,131 @@ def survives_a_collection():
 
 
 print(survives_a_collection())
+
+
+# --- decorators ---------------------------------------------------------------
+#
+# A decorator is a closure whose *captured value is itself callable*, which is
+# the shape that needed the runtime dispatch: `fn` arrives as an element of a
+# cell, and an element load carries no tag, so `fn(x)` had nothing to switch on
+# at compile time. It switches on the tag the value turns out to have instead.
+def logged(fn):
+    def wrapper(x):
+        return fn(x) * 10
+
+    return wrapper
+
+
+def unchanged(fn):
+    # The identity decorator, which needs no closure at all: the value handed in
+    # comes straight back out, so the name it lands on holds a plain function.
+    return fn
+
+
+def double(x):
+    return x * 2
+
+
+# Applied by hand, which is the same call `@` makes with none of the rebinding.
+by_hand = logged(double)
+print(by_hand(3))
+
+
+# `@` at module level, which is two facts at once: CPython pushes the decorator
+# with no NULL marker -- so the decorated function rides in the slot the NULL
+# would occupy and the call is "the value two below, applied to the one below"
+# -- and the store that follows rebinds the `def`'s own name.
+@logged
+def triple(x):
+    return x * 3
+
+
+print(triple(3))
+
+
+@unchanged
+def plain(x):
+    return x + 1
+
+
+print(plain(1))
+
+
+# Stacked, so the second `@`'s call takes the first one's result as its callee
+# rather than a name.
+@logged
+@unchanged
+def stacked(x):
+    return x + 4
+
+
+print(stacked(1))
+
+
+# The same syntax inside a function, where the name is a local slot rather than
+# a global and so was never resolved to the unit in the first place.
+def decorated_inside():
+    @logged
+    def quadruple(x):
+        return x * 4
+
+    return quadruple(2)
+
+
+print(decorated_inside())
+
+
+# --- callables in module globals ----------------------------------------------
+#
+# A global assigned from a *call* had no tag before the global pass could read
+# return tags: it settled at `Top`, and a `Top` callee was routed to the class
+# arm alone, so this refused with "calling a value inferred as Top".
+counter_in_a_global = make_counter()
+print(counter_in_a_global(), counter_in_a_global(), counter_in_a_global())
+
+
+def pick():
+    return double
+
+
+chosen = pick()
+print(chosen(6))
+
+
+class Box:
+    def __init__(self, value):
+        self.value = value
+
+
+def pick_class():
+    # The shape that already worked, kept because the runtime dispatch now has
+    # to keep it working: a class arrives at the same `CallValue` a function
+    # does, and the tag it carries is what tells the two apart.
+    return Box
+
+
+held = pick_class()
+print(held(9).value)
+
+
+def inc(x):
+    return x + 1
+
+
+# Read back out of a list, so the callee is an element load -- no tag, and the
+# third entry is a name a decorator rebound.
+table = [inc, double, triple]
+print(table[0](5), table[1](5), table[2](5))
+
+
+# A closure and a decorated function held in globals, alive across a *module
+# level* loop -- which is the only place a collection happens, and so the only
+# place either has to be a root the collector can actually follow. A closure
+# marks as the list it is; marking it as nothing swept the row at the first
+# safepoint and the next call through it read a recycled list, which is a
+# segfault under `PYIB_GC_STRESS=1` and nothing at all without it.
+kept = 0
+for i in range(50):
+    kept = kept + triple(i % 3)
+
+print(counter_in_a_global(), kept)

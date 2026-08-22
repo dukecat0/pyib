@@ -552,6 +552,12 @@ pub(crate) fn collect_module_globals(
     classes: &HashMap<String, ClassInfo>,
     imported: &HashSet<String>,
 ) -> BTreeSet<String> {
+    // A `def` whose name is assigned again -- `@decorator` -- binds an
+    // ordinary variable rather than naming the unit, so it needs storage like
+    // any other global. Shared with `function_names`, which drops the same
+    // units from the set of names that resolve to a unit: one helper, so the
+    // two cannot disagree about which names are still `def`s.
+    let rebound = crate::ir::lower::rebound_functions(units);
     let mut names = BTreeSet::new();
     for unit in units {
         for instruction in &unit.instructions {
@@ -573,7 +579,9 @@ pub(crate) fn collect_module_globals(
             // An import binds with STORE_NAME too, but the name lives in the
             // exporting module; giving the importer its own global would shadow
             // the real one with an uninitialised copy.
-            if function_names.contains(&key) || classes.contains_key(&key) || imported.contains(&key)
+            if (function_names.contains(&key) && !rebound.contains(&key))
+                || classes.contains_key(&key)
+                || imported.contains(&key)
             {
                 continue;
             }
