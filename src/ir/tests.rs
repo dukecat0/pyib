@@ -2813,11 +2813,83 @@ fn sites(func: &Func) -> Vec<super::escape::Site> {
     // `Unknown` rather than a summarised set: these funcs are hand-built and
     // have no program around them, so the conservative answer about a method's
     // receiver is the only honest one to hand in. None of them calls a method.
-    super::escape::analyse(
-        func,
-        &super::tags::TagInfo::default(),
-        &super::escape::Receivers::Unknown,
-    )
+    sites_tagged(func, &super::tags::TagInfo::default())
+}
+
+fn sites_tagged(func: &Func, tags: &super::tags::TagInfo) -> Vec<super::escape::Site> {
+    super::escape::analyse(func, tags, &super::escape::Receivers::Unknown)
+}
+
+/// `container[:]` returned, with the container's tag seeded.
+///
+/// The base is a `BuildSeq` because it has to be an *allocation site* for the
+/// analysis to report it at all; what makes it an array is the seeded tag,
+/// which is the only input the view rule reads. There is no way to build a real
+/// array here -- they come from the numpy registry, which lives in the compiler
+/// rather than in the IR.
+fn returns_a_slice_of(tag: super::tags::Tag) -> (Func, super::tags::TagInfo, ValueId, ValueId) {
+    let mut func = Func::new("f");
+    let entry = func.new_block(0);
+    let base = func.new_value();
+    let bound = func.new_value();
+    let view = func.new_value();
+    func.block_mut(entry).insts.push(Inst::BuildSeq {
+        dst: base,
+        items: Vec::new(),
+        tuple: false,
+    });
+    func.block_mut(entry).insts.push(Inst::Const {
+        dst: bound,
+        value: Const::Int(0),
+    });
+    func.block_mut(entry).insts.push(Inst::Slice {
+        dst: view,
+        container: base,
+        start: bound,
+        end: bound,
+        step: bound,
+        start_none: true,
+        end_none: true,
+        step_none: true,
+    });
+    func.block_mut(entry).term = Terminator::Return(view);
+
+    let mut tags = super::tags::TagInfo::default();
+    tags.seed(base, tag);
+    (func, tags, base, view)
+}
+
+/// A view keeps its base alive, and only an *array's* does.
+///
+/// An array slice owns no buffer -- it is a descriptor over the base's -- so a
+/// base freed while a view of it is live leaves the view reading freed memory.
+/// The collector has known this since arrays landed (`mark_value` marks
+/// base-through-view); the escape analysis could not have, because until
+/// indexing landed no Python syntax built a view at all.
+#[test]
+fn an_array_escapes_when_a_view_of_it_escapes() {
+    let (func, tags, base, view) = returns_a_slice_of(super::tags::Tag::Array);
+    let sites = sites_tagged(&func, &tags);
+    let base_site = sites.iter().find(|site| site.value == base).expect("the base is a site");
+    let view_site = sites.iter().find(|site| site.value == view).expect("the view is a site");
+    assert_eq!(view_site.escapes_frame, Some(super::escape::Reason::Returned));
+    assert_eq!(
+        base_site.escapes_frame,
+        Some(super::escape::Reason::AliasedByView(view)),
+        "the base has to outlive a view of it that escapes"
+    );
+}
+
+/// The half that keeps the rule honest: a *list* slice is a copy, so the same
+/// shape must leave the base free to die with the frame. Without this the rule
+/// could be written for every container and would quietly stop lists being
+/// reclaimed.
+#[test]
+fn a_list_does_not_escape_when_a_slice_of_it_escapes() {
+    let (func, tags, base, _) = returns_a_slice_of(super::tags::Tag::List);
+    let sites = sites_tagged(&func, &tags);
+    let base_site = sites.iter().find(|site| site.value == base).expect("the base is a site");
+    assert_eq!(base_site.escapes_frame, None, "a list slice copies; the list stays behind");
 }
 
 #[test]

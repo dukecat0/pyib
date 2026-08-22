@@ -706,6 +706,26 @@ immediately. The suite is the safety net that makes this tractable.
 
 ## Open questions, and one correction to DESIGN.md
 
+- **A view escapes its base, and nothing can see it do so yet.** An array slice
+  owns no buffer -- `a[1:]` is a descriptor over `a`'s allocation -- so a base
+  freed while a view of it is live leaves the view reading freed memory. The
+  collector has handled that since arrays landed: `mark_value`'s
+  `PYIB_TAG_ARRAY` case marks base-through-view, and
+  `a_live_view_keeps_its_base_alive` fails without it. The *escape analysis*
+  could not have handled it, because until indexing landed no Python syntax
+  built a view at all; it does now (`Reason::AliasedByView`).
+
+  **It changes nothing observable today, and the reason is worth writing down.**
+  A region only frees what it *owns*, and no array a region owns is ever a
+  view's base: every array constructor is a `CallStdlib`, which the analysis
+  seeds as `OwnedElsewhere` before any rule runs. So the bases are already
+  escaping and the new rule never fires on a real program -- checked by
+  disabling it and re-running, which changed no report. What it guards is the
+  step after this one: the moment `np.zeros(...)` becomes an allocation the
+  frame owns, a view of it becomes a dangling read, and the rule is what stops
+  it. It is pinned by two unit tests rather than by the corpus, one of which is
+  the negative: a *list* slice is a copy, so the same shape must leave the list
+  free to die with its frame.
 - **`retains` does not exist yet**, and stage 2 established it is not needed
   yet either — see there. When the analysis reaches the runtime's own
   structures it wants a fourth column on `Sig`, which is the right place for

@@ -138,3 +138,72 @@ print(grid.sum(), grid.min(), grid.max())
 print(np.arange(6).reshape(6).shape)
 print(a.copy())
 print(a.copy().sum() == a.sum())
+
+# --- indexing -----------------------------------------------------------------
+#
+# An element, and a negative index counting from the end. The element's type
+# follows the dtype the same way a reduction's does, so an int64 array indexes
+# to an int and a float64 one to a float.
+counted = np.arange(5)
+print(a[0], a[2], a[-1])
+print(counted[0], counted[4], counted[-1], counted[-5])
+print((counted > 2)[3], (counted > 2)[0])
+
+# `grid[1]` is the same syntax and *not* the same type: on a 2-D array it is a
+# row, which is a 1-D array. Nothing in the lattice can tell the two apart --
+# `ndim` is a runtime fact -- so `grid[1][2]` reaches the emitter with a
+# receiver whose type is only known at runtime, which is its own code path.
+print(grid[0], grid[1])
+print(grid[1][2], grid[-1][0])
+
+# What a row does *not* do: reach a member. `grid[0].sum()` is a call on a
+# receiver whose type only the runtime knows, and the lattice cannot settle it
+# for the reason above, so it is a named refusal rather than a wrong answer.
+# Bind it first and the same is true -- the local inherits the subscript's
+# unsettled tag. A *slice* has none of this problem: `a[1:3]` is an array by
+# construction, whatever the base's shape.
+print(a[1:3].sum(), a[1:3].size, a[1:3].shape)
+
+# --- slices are views ---------------------------------------------------------
+#
+# This is the property the escape rule exists for: a slice owns no buffer, it is
+# a descriptor over the base's. Writing through it writes into the base, and the
+# base outliving it is not optional.
+window = a[1:3]
+print(window)
+window[0] = 99.0
+print(a)
+print(a[1] == window[0])
+
+# The base modified through the *base* is visible through the view, which is the
+# same aliasing seen from the other end.
+a[2] = -5.0
+print(window)
+
+# A row of a 2-D array is a view too, so a write through it lands in the grid.
+first = grid[0]
+first[1] = 50
+print(grid)
+
+print(a[:2], a[2:], a[:], a[1:3])
+print(counted[::2], counted[1:4:2], counted[-3:])
+print(len(a[1:3]), a[1:3].size, a[1:3].sum())
+
+# A view of a view names the *owner* rather than the intermediate, which is
+# `array_new_view`'s rule -- so this is two descriptors over one buffer, not a
+# chain, and writing through the inner one still reaches the original.
+inner = counted[1:4][1:]
+print(inner)
+inner[0] = 42
+print(counted)
+
+# The shape the escape rule is really about: the base's binding is dropped and
+# the view outlives it, across a loop long enough to reach a safepoint. Under
+# `PYIB_GC_STRESS=1` -- which `run_compare.py` runs -- a base freed here would
+# leave the view reading freed memory, and the collector marking
+# base-through-view is what stops it.
+kept = np.arange(6)[2:5]
+scratch = 0
+for i in range(200):
+    scratch = scratch + i
+print(kept, kept.sum(), scratch)

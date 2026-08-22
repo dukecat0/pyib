@@ -999,8 +999,27 @@ double pyib_array_unary(double id, int32_t op) {
     return array_value(array_unary_at(array_index(id), op));
 }
 
+/* The one place an element leaves the array and becomes a pyib value, which is
+ * also where pyib's number stops being able to hold it: a pyib number is a
+ * double, exact only to 2^53, and an int64 array can hold more than that. numpy
+ * hands back an `np.int64` and keeps every bit; extracting one here would round
+ * it silently, so it is refused instead. Only the int64 dtype can be affected --
+ * a float64 element *is* a double, and a bool is 0 or 1.
+ *
+ * Deliberately not in `array_get_at`: the reductions walk elements through that
+ * one and their arithmetic is the caller's problem, the same way `sum()` over a
+ * list is. This is the boundary, and the boundary is where the check belongs. */
 double pyib_array_get(double id, double index) {
-    return array_get_at(array_index(id), (int64_t)index);
+    int32_t at = array_index(id);
+    int64_t offset = (int64_t)index;
+    if (array_dtypes[at] == PYIB_DTYPE_I64) {
+        int64_t exact = array_get_i64_at(at, offset);
+        if (exact > 9007199254740992LL || exact < -9007199254740992LL) {
+            array_fail("array: int64 element is too large for a pyib number (above 2^53)");
+        }
+        return (double)exact;
+    }
+    return array_get_at(at, offset);
 }
 
 void pyib_array_set(double id, double index, double value) {

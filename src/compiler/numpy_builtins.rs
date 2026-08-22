@@ -23,6 +23,14 @@ const DTYPE_F64: u64 = 0;
 const DTYPE_I64: u64 = 1;
 const DTYPE_BOOL: u64 = 2;
 
+/// What an out-of-range array index raises.
+///
+/// numpy's own message names the index and the axis size -- *index 5 is out of
+/// bounds for axis 0 with size 3* -- and every message pyib raises is an
+/// interned constant, so the numbers cannot be in it. Interned by
+/// `exception_message_texts`.
+pub(crate) const ARRAY_INDEX_MESSAGE: &str = "index is out of bounds for axis 0";
+
 /// Call a runtime function that hands back an array id.
 fn call_array<'ctx>(
     state: &CompilerState<'ctx>,
@@ -492,6 +500,353 @@ pub(crate) fn emit_shape_at<'ctx>(
         "array_shape_at",
     )?;
     Ok(RuntimeValue::new(extent, tag_const(state, TAG_INT)))
+}
+
+/// The array's first axis, as an `i32` -- what an index is checked against and
+/// what `len(a)` answers.
+fn emit_axis_length<'ctx>(
+    state: &CompilerState<'ctx>,
+    id: FloatValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let extent = call_number(
+        state,
+        "pyib_array_shape_at",
+        &[id.into(), state.i32_type.const_zero().into()],
+        "array_axis_length",
+    )?;
+    state
+        .builder
+        .build_float_to_signed_int(extent, state.i32_type, "array_axis_length_i32")
+        .map_err(builder_error)
+}
+
+/// An index normalised against the first axis and checked against it.
+///
+/// numpy's rules, which are Python's: a negative index counts from the end, and
+/// anything outside the axis is an `IndexError`. The runtime does neither --
+/// `array_get_at` computes an offset and reads it -- so the check has to be
+/// here, and it is emitted whether or not the program models exceptions:
+/// without one `emit_index_bounds_check` traps instead of raising, and a read
+/// past the end is not an option either way.
+///
+/// The message is a constant, which is why it is not numpy's exact wording.
+/// numpy says *index 5 is out of bounds for axis 0 with size 3*; every message
+/// pyib raises is an interned constant, so the two numbers cannot be in it
+/// without runtime string formatting that no other error in the compiler does.
+fn emit_array_index<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    id: FloatValue<'ctx>,
+    index: FloatValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let raw = state
+        .builder
+        .build_float_to_signed_int(index, state.i32_type, "array_index_raw")
+        .map_err(builder_error)?;
+    let length = emit_axis_length(state, id)?;
+    let is_negative = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SLT,
+            raw,
+            state.i32_type.const_zero(),
+            "array_index_is_negative",
+        )
+        .map_err(builder_error)?;
+    let from_end = state
+        .builder
+        .build_int_add(raw, length, "array_index_from_end")
+        .map_err(builder_error)?;
+    let index = state
+        .builder
+        .build_select(is_negative, from_end, raw, "array_index")
+        .map_err(builder_error)?
+        .into_int_value();
+    emit_index_bounds_check(
+        state,
+        unit,
+        instruction,
+        index,
+        length,
+        ARRAY_INDEX_MESSAGE,
+    )?;
+    Ok(index)
+}
+
+/// `a[i]` -- an *element* of a 1-D array, a *row* of a 2-D one.
+///
+/// One syntax, two result types, and which one it is depends on the array's
+/// `ndim`, which is a runtime fact: nothing in the tag lattice distinguishes a
+/// 1-D array from a 2-D one. So the branch is emitted rather than decided, and
+/// the value's tag comes off a phi -- `TAG_ARRAY` on the row edge, and on the
+/// element edge whatever the dtype says, the same rule the reductions use.
+pub(crate) fn emit_array_subscript<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    array: RuntimeValue<'ctx>,
+    index: FloatValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = array.payload();
+    let position = emit_array_index(state, unit, instruction, id, index)?;
+    let position_f64 = state
+        .builder
+        .build_signed_int_to_float(position, state.f64_type, "array_index_f64")
+        .map_err(builder_error)?;
+
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "no current function for an array subscript"))?;
+    let row_bb = state.context.append_basic_block(function, "array_index_row");
+    let element_bb = state.context.append_basic_block(function, "array_index_element");
+    let join_bb = state.context.append_basic_block(function, "array_index_done");
+
+    let ndim = emit_ndim(state, id)?;
+    let is_2d = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SGE,
+            ndim,
+            state.i32_type.const_int(2, false),
+            "array_index_is_2d",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_2d, row_bb, element_bb)
+        .map_err(builder_error)?;
+
+    // `grid[1]` is a *view* of the row, so writing through it writes into the
+    // base -- which is the escape rule's problem, not this one's.
+    state.builder.position_at_end(row_bb);
+    let row = call_array(
+        state,
+        "pyib_array_row",
+        &[id.into(), position_f64.into()],
+        "array_row",
+    )?;
+    let row_tag = tag_const(state, TAG_ARRAY);
+    state
+        .builder
+        .build_unconditional_branch(join_bb)
+        .map_err(builder_error)?;
+    let row_end = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| error_at(instruction, "no block after an array row"))?;
+
+    state.builder.position_at_end(element_bb);
+    let element = call_number(
+        state,
+        "pyib_array_get",
+        &[id.into(), position_f64.into()],
+        "array_get",
+    )?;
+    let element_tag = reduction_tag(state, id, false)?;
+    state
+        .builder
+        .build_unconditional_branch(join_bb)
+        .map_err(builder_error)?;
+    let element_end = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| error_at(instruction, "no block after an array element"))?;
+
+    state.builder.position_at_end(join_bb);
+    let payload = state
+        .builder
+        .build_phi(state.f64_type, "array_index_value")
+        .map_err(builder_error)?;
+    payload.add_incoming(&[(&row, row_end), (&element, element_end)]);
+    let tag = state
+        .builder
+        .build_phi(state.i32_type, "array_index_tag")
+        .map_err(builder_error)?;
+    tag.add_incoming(&[(&row_tag, row_end), (&element_tag, element_end)]);
+    Ok(RuntimeValue::new(
+        payload.as_basic_value().into_float_value(),
+        tag.as_basic_value().into_int_value(),
+    ))
+}
+
+/// `a[i] = x`, on a 1-D array.
+///
+/// numpy's `grid[1] = x` assigns a whole *row*, which is a broadcast rather
+/// than an element store, so it is refused -- at runtime, because `ndim` is
+/// only known there, and with the message `runtime/arrays.c` would give.
+pub(crate) fn emit_array_store<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    array: RuntimeValue<'ctx>,
+    index: FloatValue<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let id = array.payload();
+    emit_array_dimension_guard(
+        state,
+        instruction,
+        id,
+        "pyib: array: assigning to a row of a 2-D array is not supported",
+    )?;
+    let position = emit_array_index(state, unit, instruction, id, index)?;
+    let position_f64 = state
+        .builder
+        .build_signed_int_to_float(position, state.f64_type, "array_store_index_f64")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_array_set"),
+            &[id.into(), position_f64.into(), value.payload().into()],
+            "",
+        )
+        .map_err(builder_error)?;
+    Ok(())
+}
+
+/// Trap unless the array is 1-D.
+fn emit_array_dimension_guard<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    id: FloatValue<'ctx>,
+    message: &str,
+) -> Result<(), String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "no current function for an array guard"))?;
+    let ndim = emit_ndim(state, id)?;
+    let is_1d = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            ndim,
+            state.i32_type.const_int(1, false),
+            "array_is_1d",
+        )
+        .map_err(builder_error)?;
+    let bad_bb = state.context.append_basic_block(function, "array_dim_bad");
+    let ok_bb = state.context.append_basic_block(function, "array_dim_ok");
+    state
+        .builder
+        .build_conditional_branch(is_1d, ok_bb, bad_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(bad_bb);
+    emit_trap(state, message)?;
+    state.builder.position_at_end(ok_bb);
+    Ok(())
+}
+
+/// `a[i:j]` and `a[i:j:k]` -- a *view*, sharing the base's buffer.
+///
+/// The bounds are numpy's, which are Python's, and `array_slice_at` already
+/// clamps them; what this adds is the defaults an omitted bound stands for and
+/// the refusal below.
+///
+/// **A negative step is refused.** `a[::-1]` is ordinary numpy and it is not
+/// here, because the runtime's clamping is only right for a forward step -- it
+/// pins a negative `stop` at 0, which drops the last element of a reversed
+/// slice -- and nothing has checked a reversed slice against numpy:
+/// `tests/fuzz_numpy_arrays.py` generates steps of 1, 2 and 3. Refusing beats
+/// an off-by-one nobody would see, and the fuzzer is where the fix starts.
+pub(crate) fn emit_array_slice<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    array: RuntimeValue<'ctx>,
+    operands: SliceOperands<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = array.payload();
+    let length = call_number(
+        state,
+        "pyib_array_shape_at",
+        &[id.into(), state.i32_type.const_zero().into()],
+        "array_slice_length",
+    )?;
+    // Both helpers take `state` rather than capturing it: the trap below needs
+    // it mutably, and a closure holding it immutably would outlive that.
+    let omitted = |state: &CompilerState<'ctx>,
+                   flag: IntValue<'ctx>,
+                   label: &str|
+     -> Result<IntValue<'ctx>, String> {
+        state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::NE,
+                flag,
+                state.i32_type.const_zero(),
+                label,
+            )
+            .map_err(builder_error)
+    };
+    let pick = |state: &CompilerState<'ctx>,
+                condition: IntValue<'ctx>,
+                when_omitted: FloatValue<'ctx>,
+                given: FloatValue<'ctx>,
+                label: &str|
+     -> Result<FloatValue<'ctx>, String> {
+        Ok(state
+            .builder
+            .build_select(condition, when_omitted, given, label)
+            .map_err(builder_error)?
+            .into_float_value())
+    };
+
+    let step_omitted = omitted(state, operands.step_none, "array_slice_step_omitted")?;
+    let step = pick(
+        state,
+        step_omitted,
+        state.f64_type.const_float(1.0),
+        operands.step_val,
+        "array_slice_step",
+    )?;
+    let negative_step = state
+        .builder
+        .build_float_compare(
+            inkwell::FloatPredicate::OLT,
+            step,
+            state.f64_type.const_float(0.0),
+            "array_slice_step_negative",
+        )
+        .map_err(builder_error)?;
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "no current function for an array slice"))?;
+    let bad_bb = state.context.append_basic_block(function, "array_slice_bad_step");
+    let ok_bb = state.context.append_basic_block(function, "array_slice_ok");
+    state
+        .builder
+        .build_conditional_branch(negative_step, bad_bb, ok_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(bad_bb);
+    emit_trap(state, "pyib: array: a negative slice step is not supported")?;
+    state.builder.position_at_end(ok_bb);
+
+    let start_omitted = omitted(state, operands.start_none, "array_slice_start_omitted")?;
+    let start = pick(
+        state,
+        start_omitted,
+        state.f64_type.const_float(0.0),
+        operands.start_val,
+        "array_slice_start",
+    )?;
+    let end_omitted = omitted(state, operands.end_none, "array_slice_end_omitted")?;
+    let stop = pick(state, end_omitted, length, operands.end_val, "array_slice_stop")?;
+
+    let view = call_array(
+        state,
+        "pyib_array_slice",
+        &[id.into(), start.into(), stop.into(), step.into()],
+        "array_slice",
+    )?;
+    Ok(array_value(state, view))
 }
 
 /// The float ufuncs: one runtime op code each, all giving float64.

@@ -86,6 +86,7 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "set.remove(x): x not in set",
         "substring not found",
         "string index out of range",
+        crate::compiler::numpy_builtins::ARRAY_INDEX_MESSAGE,
         // `int(s)`/`float(s)` name the offending text, so these are the prefix
         // of a message finished at runtime rather than the whole of one.
         "invalid literal for int() with base 10: ",

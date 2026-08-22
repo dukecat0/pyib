@@ -1085,6 +1085,13 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
     list: RuntimeValue<'ctx>,
     operands: SliceOperands<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    // A slice of an array is a *view* rather than a copy, and it comes out of
+    // the array table -- so it leaves here before any of the list machinery
+    // below. Routed off the runtime tag, which is a constant wherever the
+    // lattice settled the receiver.
+    if list.tag().get_zero_extended_constant() == Some(TAG_ARRAY) {
+        return emit_array_slice(state, unit, instruction, list, operands);
+    }
     let SliceOperands {
         start_val,
         start_none,

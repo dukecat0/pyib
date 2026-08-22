@@ -205,6 +205,17 @@ impl TagInfo {
         self.values.get(&value).copied().unwrap_or(Tag::Bottom)
     }
 
+    /// Seed a tag directly, for a test with no program around it.
+    ///
+    /// The passes derive every tag from the unit they run on, and a hand-built
+    /// `Func` has no imports and no registry -- so there is no way to make one
+    /// of its values an *array* except to say so. Test-only for exactly that
+    /// reason: nothing in the compiler may set a tag it did not infer.
+    #[cfg(test)]
+    pub fn seed(&mut self, value: ValueId, tag: Tag) {
+        self.values.insert(value, tag);
+    }
+
     /// The element type of `value` when the pass proved it is a sequence whose
     /// elements all agree. `None` otherwise.
     pub fn element_of(&self, value: ValueId) -> Option<Tag> {
@@ -816,6 +827,15 @@ pub fn infer_tags_full(
                         let tag = match values.get(container).copied().unwrap_or(Tag::Bottom) {
                             Tag::List => Tag::List,
                             Tag::Tuple => Tag::Tuple,
+                            // A slice of an array is an array -- a *view* of
+                            // one, which is the same type. Settling it is what
+                            // lets `a[1:3].sum()` reach the array emitter
+                            // rather than refusing on an unsettled receiver.
+                            // The `Subscript` arm above deliberately settles
+                            // nothing for an array: `a[i]` is an element on a
+                            // 1-D array and a row on a 2-D one, and which it is
+                            // depends on `ndim`, which is a runtime fact.
+                            Tag::Array => Tag::Array,
                             // Not yet known rather than unknowable.
                             Tag::Bottom => Tag::Bottom,
                             _ => Tag::Top,

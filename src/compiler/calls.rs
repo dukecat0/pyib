@@ -312,6 +312,19 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                 emit_string_subscript(state, unit, instruction, container.runtime, index.payload())?;
             push_value(state, unit, value)
         }
+        // An array indexes its own table and its result is two different types
+        // -- an element or a row -- so it cannot share the list path even in
+        // the shape of the call.
+        Some(TAG_ARRAY) => {
+            let value = emit_array_subscript(
+                state,
+                unit,
+                instruction,
+                container.runtime,
+                index.payload(),
+            )?;
+            push_value(state, unit, value)
+        }
         Some(_) => {
             if !state.uses_list {
                 return Err(error_at(instruction, "list subscript on non-list value"));
@@ -399,6 +412,51 @@ pub(crate) fn emit_binary_subscr<'ctx>(
             }
 
             state.builder.position_at_end(index_bb);
+
+            // An array, whose tag is only known at runtime. This is not a
+            // corner: `grid[1]` hands back a *row* whose type nothing in the
+            // lattice can name -- an element and a row are the same syntax --
+            // so ordinary 2-D indexing, `grid[1][2]`, arrives here with an
+            // unsettled receiver and would otherwise index the list tables with
+            // an array id.
+            let array_bb = state.context.append_basic_block(function, "subscr_array");
+            let not_array_bb = state.context.append_basic_block(function, "subscr_not_array");
+            let is_array = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    container.runtime.tag(),
+                    tag_const(state, TAG_ARRAY),
+                    "subscr_is_array",
+                )
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_conditional_branch(is_array, array_bb, not_array_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(array_bb);
+            let array_value = emit_array_subscript(
+                state,
+                unit,
+                instruction,
+                container.runtime,
+                index.payload(),
+            )?;
+            state
+                .builder
+                .build_store(value_ptr, array_value.payload())
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(tag_ptr, array_value.tag())
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(not_array_bb);
 
             // A string is a container too, and here its tag is only known at
             // runtime -- a parameter, or something read out of another
@@ -596,6 +654,16 @@ pub(crate) fn emit_store_subscr<'ctx>(
             emit_dict_store_key(state, unit, container.runtime, index, value)
                 .map_err(|msg| error_at(instruction, msg))
         }
+        // Writes into the array's own buffer -- and through a view, into its
+        // base's, which is the whole reason a view is worth having.
+        Some(TAG_ARRAY) => emit_array_store(
+            state,
+            unit,
+            instruction,
+            container.runtime,
+            index.payload(),
+            value,
+        ),
         Some(_) => {
             if !state.uses_list {
                 return Err(error_at(instruction, "list store on non-list value"));
@@ -655,6 +723,43 @@ pub(crate) fn emit_store_subscr<'ctx>(
             state.builder.build_unreachable().map_err(builder_error)?;
 
             state.builder.position_at_end(index_bb);
+
+            // `grid[1][0] = x` -- a store into a row, which is the read arm's
+            // case seen from the other side. Without it the store lands in the
+            // list tables under an array id.
+            let store_array_bb = state
+                .context
+                .append_basic_block(function, "store_subscr_array");
+            let store_not_array_bb = state
+                .context
+                .append_basic_block(function, "store_subscr_not_array");
+            let is_array = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    container.runtime.tag(),
+                    tag_const(state, TAG_ARRAY),
+                    "store_subscr_is_array",
+                )
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_conditional_branch(is_array, store_array_bb, store_not_array_bb)
+                .map_err(builder_error)?;
+            state.builder.position_at_end(store_array_bb);
+            emit_array_store(
+                state,
+                unit,
+                instruction,
+                container.runtime,
+                index.payload(),
+                value,
+            )?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+            state.builder.position_at_end(store_not_array_bb);
 
             if state.uses_dict && state.uses_list {
                 let dict_bb = state

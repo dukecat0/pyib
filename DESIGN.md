@@ -974,6 +974,32 @@ dtypes, boolean masks, fancy indexing, `linalg`, `random`, `fft`, `where`,
 following the registry's rule that an error naming the member beats a plausible
 wrong answer.
 
+**What indexing costs, and the four edges it has.** `a[i]` is one syntax with
+two result types: an *element* of a 1-D array, a *row* of a 2-D one, and which
+it is depends on `ndim`, which is a runtime fact. So the emitter branches and
+the value's tag comes off a phi, and the lattice settles nothing for it -- which
+is visible in one place, a member call on a row (`grid[0].sum()`), refused
+because its receiver's type is not known until it runs. A *slice* has none of
+that: `a[1:3]` is an array by construction, the lattice says so, and every
+member reaches it. The other three edges:
+
+* **A negative step is refused.** `a[::-1]` is ordinary numpy and it traps here.
+  `array_slice_at`'s clamping is only right for a forward step -- it pins a
+  negative `stop` at 0, dropping the last element -- and nothing has checked a
+  reversed slice against numpy, because `tests/fuzz_numpy_arrays.py` generates
+  steps of 1, 2 and 3. The fix starts in the fuzzer.
+* **An out-of-range index raises**, with a message that is *not* numpy's.
+  numpy says *index 5 is out of bounds for axis 0 with size 3*; every message
+  pyib raises is an interned constant, so the two numbers cannot be in one
+  without runtime formatting no other error here does. It says *index is out of
+  bounds for axis 0*. Negative indices count from the end, as Python's do.
+* **Extraction is where 2^53 bites.** An int64 element above 2^53 has no exact
+  double, so `pyib_array_get` refuses rather than rounding. numpy hands back an
+  `np.int64` and keeps every bit; pyib's number cannot, and a silently rounded
+  element is the wrong answer this compiler exists to avoid. The check is at the
+  boundary only -- the reductions walk elements internally and their arithmetic
+  is the caller's problem, exactly as `sum()` over a list is.
+
 **Where it stops, and what is not yet decided.** Above 1000 elements numpy
 summarises with `...` and numpy 2 appends `shape=(1200,)` to the `repr`; the
 model does not cover it and v0 does not implement it, so an array that large

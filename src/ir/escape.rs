@@ -55,6 +55,11 @@ pub enum Reason {
     /// belong to something that outlives the call, so anything stored into one
     /// outlives it too.
     OwnedElsewhere,
+    /// An array a *view* of which escapes. A view owns no buffer -- `a[1:]` is a
+    /// descriptor over `a`'s allocation -- so the base has to outlive every view
+    /// of it, and the value named is the view, because the view is what the
+    /// author would have to stop handing out.
+    AliasedByView(ValueId),
 }
 
 impl std::fmt::Display for Reason {
@@ -64,6 +69,9 @@ impl std::fmt::Display for Reason {
             Reason::Yielded => write!(f, "yielded"),
             Reason::StoredInAGlobal(name) => write!(f, "stored in global '{name}'"),
             Reason::StoredInto(value) => write!(f, "stored into {value}, which escapes"),
+            Reason::AliasedByView(value) => {
+                write!(f, "shared with {value}, a view of it that escapes")
+            }
             Reason::Raised => write!(f, "raised"),
             Reason::PassedTo(name) => write!(f, "passed to {name}()"),
             Reason::CapturedByGenerator(name) => write!(f, "captured by generator {name}()"),
@@ -730,6 +738,14 @@ fn escaping_values_seeded(
     let mut escaping: BTreeMap<ValueId, Reason> = BTreeMap::new();
     // (stored value, the thing it was stored into)
     let mut stored_into: Vec<(ValueId, ValueId)> = Vec::new();
+    // (base array, a view of it). The propagation below runs this the *other*
+    // way round from `stored_into`: a view escaping is what makes its base
+    // escape, because the view is a descriptor over the base's buffer and
+    // freeing the base would leave it reading freed memory. The collector
+    // already knows this -- `mark_value`'s `PYIB_TAG_ARRAY` case marks
+    // base-through-view -- and until arrays could be *indexed* no Python syntax
+    // built a view, so there was nothing here to say it to.
+    let mut views: Vec<(ValueId, ValueId)> = Vec::new();
     // Values a local slot has held, and values read back out of it. A store and
     // a load are separate SSA values, so without joining them `xs = [1, 2]`
     // followed by `return xs` looks like an allocation nothing reads.
@@ -991,6 +1007,42 @@ fn escaping_values_seeded(
         }
     }
 
+    // Every syntax that builds a view over an array, in one place.
+    //
+    // The direction to err in is *claiming* an alias, not missing one: a claim
+    // that is not true keeps a base alive a little longer, and a miss frees a
+    // buffer something is still reading. So `reshape` is in here even though
+    // numpy only sometimes returns a view -- it copies when the source is not
+    // contiguous, because `a[::2].reshape(3, 2)` cannot be described by strides
+    // -- and contiguity is not a fact this analysis has. `copy` is the one that
+    // stays out, because it never aliases: it allocates.
+    for block in &func.blocks {
+        for inst in &block.insts {
+            match inst {
+                Inst::Slice { dst, container, .. } if tags.tag(*container) == Tag::Array => {
+                    views.push((*container, *dst));
+                }
+                // `grid[1]` is a row *view* of a 2-D array. On a 1-D array the
+                // same syntax reads an element, which aliases nothing -- the
+                // pair is recorded either way, because which one it is depends
+                // on `ndim` and nothing here knows it. Claiming an alias that
+                // does not exist costs a report, not a wrong answer.
+                Inst::Subscript { dst, container, .. } if tags.tag(*container) == Tag::Array => {
+                    views.push((*container, *dst));
+                }
+                Inst::GetAttr { dst, obj, name } if name == "T" && tags.tag(*obj) == Tag::Array => {
+                    views.push((*obj, *dst));
+                }
+                Inst::CallMethod { dst, obj, name, .. }
+                    if name == "reshape" && tags.tag(*obj) == Tag::Array =>
+                {
+                    views.push((*obj, *dst));
+                }
+                _ => {}
+            }
+        }
+    }
+
     // A local is a container too: what a store puts in, a load takes out, and
     // the two are different SSA values. Joining them is what makes `xs = [1, 2]`
     // followed by `return xs` an escape rather than an allocation nothing reads
@@ -1019,6 +1071,17 @@ fn escaping_values_seeded(
                 continue;
             }
             escaping.insert(*value, Reason::StoredInto(*container));
+            changed = true;
+        }
+        // A view escaping takes its base with it. Read in the opposite
+        // direction from `stored_into` above: there the container escaping
+        // condemns what is in it, here the *contents* escaping condemn what
+        // they are a window onto.
+        for (base, view) in &views {
+            if escaping.contains_key(base) || !escaping.contains_key(view) {
+                continue;
+            }
+            escaping.insert(*base, Reason::AliasedByView(*view));
             changed = true;
         }
         for (value, load, local) in &through_locals {

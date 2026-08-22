@@ -1,21 +1,22 @@
 # Worklist
 
-Six open tasks, in dependency order, each standalone: assume the reader has no
+Five open tasks, in dependency order, each standalone: assume the reader has no
 context beyond the repository.
 
-Fourteen tasks have been removed from this list because they landed: the
+Fifteen tasks have been removed from this list because they landed: the
 sequence-repetition guard, `__str__`/`__repr__`/`__eq__`/`__len__` dispatch, the
 missing builtins, string and dict methods, a range bound to a variable, the
 append-built list's element type, f-string format specs, the sanitizers and
 ratchets in CI, both halves of the native-integer work, and both generator
 collection tasks — Task 9, which made frames reachable and recycled the rows of
 generators that finish, and Task 20, which swept the rows of the ones that do
-not, and Task 17, which gave the compiler the array members the runtime already
-had. `set` landed too, leaving only `frozenset` behind it (Task 8). Two of the
-remaining six are marked HALF DONE and say what landed inside them.
+not, and Tasks 17 and 18, which gave the compiler the array members and the
+indexing the runtime already had. `set` landed too, leaving only `frozenset`
+behind it (Task 8). Two of the remaining five are marked HALF DONE and say what
+landed inside them.
 
-**Read this first.** What is left is two capabilities, one campaign, and two
-tasks finishing `numpy`. **There is no known unbounded leak left**, which is new:
+**Read this first.** What is left is two capabilities, one campaign, and one
+task finishing `numpy`. **There is no known unbounded leak left**, which is new:
 every table pyib has recycles its rows, and the ratchets in
 `tests/memory_growth.py` hold all ten shapes flat. The shape this list opened
 with, *the compiler is correct about what it can see and nothing made it look*,
@@ -362,8 +363,8 @@ is ahead of the compiler**: `runtime/arrays.c` already implements reductions,
 attributes, indexing, slicing, views, `reshape` and `.T`, and all of it is
 checked against numpy — 80,705 observations over 3,006 generated programs. What
 these tasks do is make the compiler *reach* code that already works, and the
-reductions, attributes and methods have (Task 17, below); indexing, slicing and
-views have not.
+reductions, attributes, methods, indexing and slicing all have; what is left is
+the refusals v0 owes and the printing it does not cover.
 
 Read DESIGN.md, *Arrays*, first. It has the scope, the argument for rebuilding
 numpy rather than linking it, and the list of what v0 deliberately refuses.
@@ -393,71 +394,41 @@ numpy rather than linking it, and the list of what v0 deliberately refuses.
 > What it did predict and got right: the return tags are the trap, and they are
 > not all `Array`.
 
-### Task 18: Indexing, slicing and views — and the escape rule they unblock
-
-> **This is the one that changes existing correctness rather than adding to it.**
-> A view shares its base's buffer, so a base freed while a view of it is live
-> leaves the view reading freed memory. The collector already handles that:
-> `mark_value`'s `PYIB_TAG_ARRAY` case marks base-through-view, and
-> `a_live_view_keeps_its_base_alive` in `src/runtime_api.rs` fails with *the base
-> was swept while a view of it was live* if that line is deleted. **Regions do
-> not.** `escape.rs` has no rule saying a view escaping escapes its base, and it
-> could not have one, because until this task lands no Python syntax builds a
-> view. Landing indexing without the escape rule is what makes the gap reachable.
-
-**1. Target Module & Interfaces**
-- Target File / Path: `src/ir/escape.rs`, `src/compiler/ir_codegen.rs`,
-  `src/compiler/numpy_builtins.rs`
-- Signatures & Types Needed:
-```c
-double pyib_array_slice(double id, double start, double stop, double step);
-double pyib_array_row(double id, double row);      /* grid[1] on a 2-D array */
-double pyib_array_get(double id, double index);    /* a[0] -> a number */
-void   pyib_array_set(double id, double index, double value);
-double pyib_array_reshape(double id, int32_t ndim, double rows, double columns);
-double pyib_array_transpose(double id);
-```
-
-**2. Implementation Requirements**
-1. Route `BINARY_SUBSCR` on `Tag::Array` in `ir_codegen.rs`: an integer index
-   gives a *number*, a slice gives an *array*. Two different result tags off one
-   syntax, decided by the subscript's own tag.
-2. Route `STORE_SUBSCR` the same way, to `pyib_array_set`.
-3. The escape rule in `escape.rs`: a value that is a view escapes its base. The
-   existing `Reason::StoredInto` chain is the shape to follow — the report has
-   to name the base, because the base is the thing the author would have to stop
-   holding.
-4. Negative indices, and `IndexError: index 5 is out of bounds for axis 0 with
-   size 3` — numpy's exact wording, which `runtime/arrays.c` does not yet raise
-   because it has no exception machinery wired in.
-
-**3. Constraints & Edge Cases**
-- **`a[0]` crosses the boundary where pyib loses precision.** An int64 element
-  above 2^53 does not survive extraction into a pyib number. That is the same
-  2^53 edge the tag lattice already enforces; make it a refusal at the extraction
-  site, not a silent rounding.
-- A view of a view names the *owner*, not the intermediate — `array_new_view` in
-  `runtime/arrays.c` already does this, and the escape rule must not assume a
-  chain to walk.
-- `reshape` of a non-contiguous view *copies* and the result aliases nothing.
-  That is numpy's rule, already implemented; the escape analysis must not assume
-  every `reshape` result is a view.
-
-**4. Verification**
-```bash
-cargo test -- --test-threads=1
-python3.12 tests/run_compare.py
-python3.12 tests/memory_growth.py
-CFLAGS="-fsanitize=address,undefined" python3.12 tests/fuzz_numpy_arrays.py
-```
-The sanitized run is not optional here. A base freed under a live view is
-exactly the bug ASan reports and a green differential suite does not: the read
-returns whatever the allocator left behind, which is usually still the right
-number. Add a `tests/numpy_arrays.py` case that writes through a view and prints
-the base, and one that drops the base's binding and reads the view after a loop
-long enough to reach a safepoint.
-
----
+> **Task 18 landed and is gone from this list.** `a[i]`, `a[i:j:k]`,
+> `a[i] = x` and `grid[i]` all reach the runtime, and a slice is a **view** --
+> writing through one writes into its base, which `tests/numpy_arrays.py` now
+> asserts in both directions, including a view that outlives the base's binding
+> across a loop long enough to reach a safepoint under `PYIB_GC_STRESS=1`.
+> The escape rule landed with it (`Reason::AliasedByView`), and the honest note
+> about it is in MEMORY.md: it fires on nothing today, because every array
+> constructor is a `CallStdlib` the analysis already seeds as `OwnedElsewhere`,
+> so no array a region owns is ever a view's base. Disabling the rule changes no
+> report. It is pinned by two unit tests instead, one of them the negative --
+> a *list* slice is a copy, and the same shape must leave the list reclaimable.
+>
+> Four things came out of it that the task did not have:
+>
+> * **`a[i]` is two types off one syntax** and the lattice settles neither: an
+>   element on a 1-D array, a row on a 2-D one, decided by `ndim` at runtime. So
+>   `grid[1][2]` arrives at the emitter with an unsettled receiver -- which is
+>   why both the dynamic subscript arm *and* the dynamic store arm needed an
+>   array test, or a row would have indexed the list tables with an array id.
+>   The visible cost is that a member call on a row (`grid[0].sum()`) refuses.
+>   A slice does not have the problem: `Slice` on an array settles to `Array`.
+> * **A negative step is refused**, and `tests/fuzz_numpy_arrays.py` is why:
+>   it generates steps of 1, 2 and 3, so `array_slice_at`'s clamping has never
+>   been checked against numpy for a reversed slice -- and reading it, it is
+>   wrong, pinning a negative `stop` at 0 and dropping the last element. That
+>   is a fuzzer change first and a compiler change second.
+> * **The IndexError message is not numpy's.** numpy names the index and the
+>   axis size; every message pyib raises is an interned constant. It says
+>   *index is out of bounds for axis 0*.
+> * **The sanitized fuzz command in this task does not work as written.**
+>   `CFLAGS="-fsanitize=address,undefined"` alone fails the build, because the
+>   harness compiles with `-Werror` and `array_format.c` has a live
+>   `-Wformat-truncation` warning. Add `-Wno-format-truncation` -- or fix the
+>   warning, which is Task 19's neighbourhood. With it: 80,705/80,705
+>   observations match numpy 2.5.2 over 3,006 programs, clean under ASan+UBSan.
 
 ### Task 19: The refusals v0 owes, and the printing it does not cover
 
@@ -536,11 +507,11 @@ each when its blocker lands.
 
 ## Sequencing
 
-Fourteen tasks have landed and are gone from this list. What is left, in order:
+Fifteen tasks have landed and are gone from this list. What is left, in order:
 
 ```
-Task 18 ──> Task 19               (numpy v0; 18 is the one with a correctness
-                                   change in it)
+Task 19                           (numpy v0: the refusals it owes, and the one
+                                   silent wrong answer left)
 
 Task 3 ─┬─> generator expressions (closures unblock callables and comprehensions)
         └─> sorted(key=)
@@ -549,14 +520,11 @@ Task 7, 8                         (breadth; independent of everything above)
 Task 13                           (a campaign against an external corpus)
 ```
 
-- **The numpy pair first, in order.** Task 17 has landed — a table row and an
-  emitter per member against machinery that already worked — and Task 18 is the
-  one that matters: it is the only task in this list
-  that makes an *existing* correctness gap reachable, because it is what lets a
-  program build a view, and `escape.rs` has no rule for one. Doing 18 without
-  its escape rule is worse than not doing 18. Task 19 is refusals and printing,
-  and its first item — `if a == b:` taking a plausible wrong branch — is the
-  only silent wrong answer left anywhere in this list.
+- **Task 19 first.** Tasks 17 and 18 have landed, and 19 is what closes numpy
+  v0: refusals and printing, and its first item — `if a == b:` taking a
+  plausible wrong branch — is the only silent wrong answer left anywhere in
+  this list. Everything else here is a missing capability, which announces
+  itself.
 - Task 3 is the largest completeness unlock and the most likely to need
   splitting; the no-capture half already landed on its own.
 - Task 7 is a registry row and an emitter against machinery that already works,

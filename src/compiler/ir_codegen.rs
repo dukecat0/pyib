@@ -3578,7 +3578,16 @@ fn emit_inst<'ctx>(
                 step_none: flag(step_none),
             };
             let instruction = placeholder_instruction("BINARY_SLICE", 0);
-            let result = emit_list_slice_operands(state, scratch, &instruction, source, operands)?;
+            // Off the *lattice* tag rather than the runtime one: a value loaded
+            // out of a local carries a tag the emitter only reads at runtime, so
+            // the constant-tag check inside `emit_list_slice_operands` sees
+            // nothing and the slice comes back a list. Which it did.
+            let result = match tags.tag(*container) {
+                ir::tags::Tag::Array => {
+                    emit_array_slice(state, scratch, &instruction, source, operands)?
+                }
+                _ => emit_list_slice_operands(state, scratch, &instruction, source, operands)?,
+            };
             values.insert(*dst, result);
         }
         // `os.sep`, `string.digits`, `os.environ`. Through the registry's own
