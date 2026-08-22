@@ -173,13 +173,31 @@ def wrap(cells: list[str]) -> str:
     return "\n".join(lines)
 
 
+# How many elements from each end a summary keeps.
+EDGE_ITEMS = 3
+
+
 def format_array(values: list[float]) -> str:
     """`str(np.array(values, dtype=np.float64))` for a 1-D array."""
     if not values:
         return "[]"
+    # Above the threshold numpy prints the corners and an ellipsis -- and picks
+    # its notation, precision and width from *those* elements rather than from
+    # the whole array. So the summary is taken first and everything downstream
+    # sees only what will be printed: `np.arange(1200)` is four columns wide
+    # because 1199 is, not six because some hidden element might have been.
+    #
+    # The ellipsis is a cell like any other for the wrap, and unlike any other
+    # in that it is not padded to the common width.
+    ellipsis_at = None
+    if len(values) > SUMMARY_THRESHOLD:
+        ellipsis_at = EDGE_ITEMS
+        values = values[:EDGE_ITEMS] + values[-EDGE_ITEMS:]
     cells = (
         format_exponential(values) if use_exponent(values) else format_positional(values)
     )
+    if ellipsis_at is not None:
+        cells = cells[:ellipsis_at] + ["..."] + cells[ellipsis_at:]
     return wrap(cells)
 
 
@@ -220,13 +238,29 @@ def corpus(count: int, seed: int) -> list[list[float]]:
         [0.5, 0.25, 0.125],
         list(range(30)),                  # wraps
         [float(i) for i in range(200)],   # wraps a lot
+        # The summary threshold, from both sides. 1000 prints whole; 1001 is the
+        # first that does not, and the width comes from the elements that
+        # survive rather than from the array.
+        [float(i) for i in range(1000)],
+        [float(i) for i in range(1001)],
+        [float(i) for i in range(1200)],
+        [i / 1199 for i in range(1200)],  # summarised *and* exponential
+        [1e300] + [float(i) for i in range(1200)],  # the hidden giant is not measured
     ]
     rng = random.Random(seed)
     choices = [0.0, 1.0, -1.0, 0.5, 1e-4, 1e-5, 1e8, 1e-8, 123.456, -0.0, NAN, INF, -INF]
     for _ in range(count):
         # Long arrays are where the wrap is exercised; short ones are where the
         # column widths are. Weighted so both happen often.
-        n = rng.randint(1, 24) if rng.random() < 0.75 else rng.randint(25, 300)
+        # Long arrays are where the wrap is exercised, and past 1000 is where
+        # the *summary* is -- which changes which elements are measured, so it
+        # gets its own slice of the corpus rather than being left to chance.
+        if rng.random() < 0.05:
+            n = rng.randint(SUMMARY_THRESHOLD + 1, SUMMARY_THRESHOLD + 400)
+        elif rng.random() < 0.75:
+            n = rng.randint(1, 24)
+        else:
+            n = rng.randint(25, 300)
         kind = rng.random()
         if kind < 0.35:
             cases.append([rng.uniform(-1000, 1000) for _ in range(n)])

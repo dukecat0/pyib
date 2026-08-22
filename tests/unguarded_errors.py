@@ -48,6 +48,19 @@ SHAPES = [
         "print(1 // 0)\n",
         "pyib: integer division or modulo by zero",
     ),
+    # An array of more than one element has no truth value. In a program that
+    # models exceptions this raises `ValueError` with numpy's words; here there
+    # is no `try` anywhere, so it traps with the same words -- which is the half
+    # `tests/numpy_arrays.py` cannot check, since a program that can catch it is
+    # a program that never traps.
+    (
+        "array_truth_value",
+        "import numpy as np\n"
+        "a = np.array([1.0, 2.0])\n"
+        "if a == a:\n"
+        "    print(\"unreachable\")\n",
+        "pyib: The truth value of an array with more than one element is ambiguous.",
+    ),
 ]
 
 

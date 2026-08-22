@@ -316,13 +316,8 @@ pub(crate) fn emit_binary_subscr<'ctx>(
         // -- an element or a row -- so it cannot share the list path even in
         // the shape of the call.
         Some(TAG_ARRAY) => {
-            let value = emit_array_subscript(
-                state,
-                unit,
-                instruction,
-                container.runtime,
-                index.payload(),
-            )?;
+            let value =
+                emit_array_subscript(state, unit, instruction, container.runtime, index_info)?;
             push_value(state, unit, value)
         }
         Some(_) => {
@@ -436,13 +431,8 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                 .map_err(builder_error)?;
 
             state.builder.position_at_end(array_bb);
-            let array_value = emit_array_subscript(
-                state,
-                unit,
-                instruction,
-                container.runtime,
-                index.payload(),
-            )?;
+            let array_value =
+                emit_array_subscript(state, unit, instruction, container.runtime, index_info)?;
             state
                 .builder
                 .build_store(value_ptr, array_value.payload())
@@ -656,14 +646,9 @@ pub(crate) fn emit_store_subscr<'ctx>(
         }
         // Writes into the array's own buffer -- and through a view, into its
         // base's, which is the whole reason a view is worth having.
-        Some(TAG_ARRAY) => emit_array_store(
-            state,
-            unit,
-            instruction,
-            container.runtime,
-            index.payload(),
-            value,
-        ),
+        Some(TAG_ARRAY) => {
+            emit_array_store(state, unit, instruction, container.runtime, index_info, value)
+        }
         Some(_) => {
             if !state.uses_list {
                 return Err(error_at(instruction, "list store on non-list value"));
@@ -747,14 +732,7 @@ pub(crate) fn emit_store_subscr<'ctx>(
                 .build_conditional_branch(is_array, store_array_bb, store_not_array_bb)
                 .map_err(builder_error)?;
             state.builder.position_at_end(store_array_bb);
-            emit_array_store(
-                state,
-                unit,
-                instruction,
-                container.runtime,
-                index.payload(),
-                value,
-            )?;
+            emit_array_store(state, unit, instruction, container.runtime, index_info, value)?;
             state
                 .builder
                 .build_unconditional_branch(after_bb)

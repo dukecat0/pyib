@@ -1489,6 +1489,10 @@ pub(crate) fn emit_truthy<'ctx>(
                     )
                     .map_err(builder_error)
             }
+            // An array has no truth value unless it holds exactly one element,
+            // which is a runtime fact -- so this is the one arm that can *fail*
+            // rather than answer.
+            TAG_ARRAY => emit_array_truthy(state, unit, value.runtime),
             TAG_DICT if state.uses_dict => {
                 let len = emit_dict_length(state, unit, value.runtime)?;
                 state
@@ -1613,6 +1617,21 @@ pub(crate) fn emit_truthy<'ctx>(
             )
             .map_err(builder_error)?;
         store_and_join!(state, non_empty);
+        rest_bb = miss_bb;
+    }
+
+    // An array, whose tag is only known at runtime -- which is the ordinary
+    // case for one, because a module-level `a = np.array(...)` is a *global*
+    // and a global's tag is not settled. The known-tag arm above covers a fresh
+    // comparison result and nothing else, so without this `if a:` on a named
+    // array fell through to the tail below and answered `true`, which is the
+    // wrong answer numpy raises over.
+    if state.uses_arrays() {
+        state.builder.position_at_end(rest_bb);
+        let (array_bb, miss_bb) = next_check(state, &[TAG_ARRAY], "array")?;
+        state.builder.position_at_end(array_bb);
+        let truthy = emit_array_truthy(state, unit, value.runtime)?;
+        store_and_join!(state, truthy);
         rest_bb = miss_bb;
     }
 

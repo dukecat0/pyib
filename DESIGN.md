@@ -967,12 +967,33 @@ directory -- itself included, and both harnesses beside it.
 **v0, and what it refuses.** Construction from a list, `zeros`, `ones`,
 `arange`, `linspace`; `shape`, `ndim`, `size`, `dtype`, `len`; `+ - * / // **`
 and unary `-`, elementwise on equal shapes and against a scalar; `sqrt`, `exp`,
-`abs`, `sum`, `mean`, `min`, `max`; integer and slice indexing in 1-D, `reshape`
-and `.T` in 2-D; comparison operators; printing. Everything else -- other
-dtypes, boolean masks, fancy indexing, `linalg`, `random`, `fft`, `where`,
-`concatenate`, N-d broadcasting past two dimensions -- is a named compile error,
-following the registry's rule that an error naming the member beats a plausible
-wrong answer.
+`abs`, `sum`, `mean`, `min`, `max`, `any`, `all`; integer and slice indexing in
+1-D, `reshape` and `.T` in 2-D; comparison operators; printing, summarised above
+1,000 elements as numpy summarises it. Everything else -- other dtypes, boolean
+masks, fancy indexing, `linalg`, `random`, `fft`, `where`, `concatenate`, N-d
+broadcasting past two dimensions -- is a named compile error, following the
+registry's rule that an error naming the member beats a plausible wrong answer.
+
+**A refused feature has to be *checked*, not assumed absent.** Two of the list
+above compiled quietly the moment indexing landed, because neither is a missing
+*member* -- they are the supported syntax with an unsupported operand type, so
+nothing in the registry had an opinion. `np.arange(4)[np.arange(4) > 1]`
+printed `3` where numpy prints `[2 3]`, and `np.arange(4)[[0, 2]]` printed `0`.
+`np.zeros((2, 3))` was the same shape from the other direction: an arity match
+with a tuple where a length belonged, and it printed `[]`. All three name
+themselves now. The general rule this leaves: when a task adds syntax, the
+refusals that syntax makes reachable are part of the task, and the way to find
+them is to compile the list rather than to reason about it.
+
+**`if a:` is an error, not an answer.** An array of more than one element has no
+truth value -- `if a == b:` asks for one, because a comparison gives an array --
+and numpy raises `ValueError` with a fixed message. So does pyib, word for word,
+because the message carries no numbers: it is `The truth value of an array with
+more than one element is ambiguous. Use a.any() or a.all()`, with the empty
+array's own wording beside it. Exactly one element is the case numpy answers,
+and it answers with the element's truthiness. `any` and `all` exist for the
+reason the message names them: an error recommending a method the compiler
+refuses would be worse than the answer it replaced.
 
 **What indexing costs, and the four edges it has.** `a[i]` is one syntax with
 two result types: an *element* of a 1-D array, a *row* of a 2-D one, and which
@@ -1000,10 +1021,13 @@ member reaches it. The other three edges:
   boundary only -- the reductions walk elements internally and their arithmetic
   is the caller's problem, exactly as `sum()` over a list is.
 
-**Where it stops, and what is not yet decided.** Above 1000 elements numpy
-summarises with `...` and numpy 2 appends `shape=(1200,)` to the `repr`; the
-model does not cover it and v0 does not implement it, so an array that large
-prints differently. A 0-d array (`np.array(3.0)`) has no place in the tag scheme
+**Where it stops, and what is not yet decided.** Summarisation above 1,000
+elements is implemented and checked: the corners of every axis long enough to
+need it, `...` for the rest, and -- the part that would be wrong if it were
+skipped -- the notation, precision and width taken from the elements that
+*survive*, so `np.arange(1200)` is four columns wide because 1199 is. numpy 2
+also appends `shape=(1200,)` to the **`repr`** of a summarised array, which pyib
+does not have a `repr` for: printing goes through `str`. A 0-d array (`np.array(3.0)`) has no place in the tag scheme
 yet. `repr` of an *element* is `np.float64(1.0)` in numpy 2, so a scalar taken
 out of an array and put in a list prints differently from a pyib number. That
 is a `repr` problem rather than a scalar problem: a reduction printed on its own

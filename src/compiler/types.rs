@@ -559,6 +559,16 @@ impl<'ctx> CompilerState<'ctx> {
         !self.classes.is_empty()
     }
 
+    /// Whether this program imports `numpy`, and so could hold an array at all.
+    ///
+    /// Read where a *runtime* tag test would otherwise be emitted for arrays --
+    /// the dynamic truthiness chain. A tag that cannot occur needs no arm, and
+    /// the arm is not free: it is a compare and a call on the path every
+    /// unsettled `if` takes.
+    pub(crate) fn uses_arrays(&self) -> bool {
+        self.known_modules.contains("numpy")
+    }
+
     /// Class names from `class` up through its bases, depth-first and
     /// left-to-right -- the order Python resolves attributes in for the simple
     /// hierarchies pyib supports. Cycles and repeats are skipped, so a diamond

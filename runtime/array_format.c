@@ -44,6 +44,16 @@
 /* numpy's defaults. */
 #define PYIB_NP_PRECISION 8
 #define PYIB_NP_LINE_WIDTH 75
+/* Above this many elements numpy stops printing the array and prints a summary
+ * of it instead: the first three and the last three of every axis long enough
+ * to need it, with `...` standing for the rest. The threshold is on the *total*
+ * size, and the edge count is per axis -- so a 2x1000 summarises its columns
+ * and keeps both rows, and a 1000x3 summarises its rows and keeps all three
+ * columns. */
+#define PYIB_NP_SUMMARY_THRESHOLD 1000
+#define PYIB_NP_EDGE_ITEMS 3
+/* The most elements a summary can show: both axes summarised, six each. */
+#define PYIB_NP_MAX_SHOWN (2 * PYIB_NP_EDGE_ITEMS * 2 * PYIB_NP_EDGE_ITEMS)
 
 /* Positional notation is only chosen when every magnitude is under 1e8, so a
  * cell is at most `-99999999.99999999`; exponential is at most
@@ -174,6 +184,13 @@ static void build_exponential(const double *values, size_t count, Cell *cells,
             exponent_width = digits;
         }
     }
+    /* A double's exponent never passes three digits, and the clamp says so to
+     * the *compiler* as well as to the reader: without it the `%0*d` below has
+     * a width `gcc` must assume could be `INT_MAX`, and it warns that the cell
+     * may be truncated. The check is free and the bound is real. */
+    if (exponent_width > 3) {
+        exponent_width = 3;
+    }
 
     size_t width = 0;
     for (size_t i = 0; i < count; i++) {
@@ -181,7 +198,13 @@ static void build_exponential(const double *values, size_t count, Cell *cells,
         if (!is_finite_double(values[i])) {
             snprintf(cell->text, sizeof cell->text, "%s", non_finite_text(values[i]));
         } else {
-            char buffer[PYIB_CELL_MAX * 2];
+            /* Narrower than the cell, deliberately: the mantissa goes into one
+             * *with* an exponent behind it, and a source that could fill the
+             * cell on its own is a truncation the compiler is right to warn
+             * about. It cannot overflow -- `%.*e` at precision 8 is at most
+             * `-1.23456789e-308`, sixteen bytes -- and the mantissa left after
+             * the split at `e` is shorter still. */
+            char buffer[PYIB_CELL_MAX - 8];
             snprintf(buffer, sizeof buffer, "%.*e", precision, values[i]);
             char *marker = strchr(buffer, 'e');
             int exponent = marker ? parse_exponent(marker + 1) : 0;
@@ -190,9 +213,16 @@ static void build_exponential(const double *values, size_t count, Cell *cells,
             }
             /* trim='.' keeps the point even with nothing behind it: `1.e+20`. */
             const char *point = strchr(buffer, '.');
+            /* Clamped for the same reason `exponent_width` is: a double's
+             * exponent stops at 308, and saying so bounds what the compiler
+             * has to assume this can write. */
+            int magnitude = exponent < 0 ? -exponent : exponent;
+            if (magnitude > 999) {
+                magnitude = 999;
+            }
             snprintf(cell->text, sizeof cell->text, "%s%se%c%0*d", buffer,
                      point ? "" : ".", exponent < 0 ? '-' : '+', exponent_width,
-                     exponent < 0 ? -exponent : exponent);
+                     magnitude);
         }
         size_t len = strlen(cell->text);
         if (len > width) {
@@ -223,7 +253,11 @@ static void build_positional(const double *values, size_t count, Cell *cells,
             cell->text[0] = '\0';
             continue;
         }
-        char buffer[PYIB_CELL_MAX * 2];
+        /* Cell-width for the reason the exponential path gives: this ends up
+         * copied into a `Cell`, and positional notation is only chosen when
+         * every magnitude is under 1e8, so `%.8f` is at most
+         * `-99999999.99999999` -- eighteen bytes. */
+        char buffer[PYIB_CELL_MAX];
         int written = snprintf(buffer, sizeof buffer, "%.*f", PYIB_NP_PRECISION,
                                values[i]);
         trim_zeros(buffer, (size_t)written);
@@ -372,9 +406,14 @@ static void emit_row(Emitter *e, const Cell *cells, size_t count, size_t indent)
 }
 
 /* `rows` x `columns` of cells, or `columns == 0` for a flat one. A 2-D array is
- * its rows one per line, each indented under the outer bracket. */
+ * its rows one per line, each indented under the outer bracket.
+ *
+ * `row_gap_after` is where a summarised 2-D array's `...` line goes -- after
+ * that many rows -- or negative when every row is shown. A summarised *column*
+ * needs nothing here: its `...` is a cell like any other, so the greedy wrap
+ * treats it as one element, which is what numpy does. */
 static size_t emit_cells(const Cell *cells, int64_t rows, int64_t columns, char *out,
-                         size_t cap) {
+                         size_t cap, int64_t row_gap_after) {
     Emitter e = {out, cap, 0, 0};
     if (columns == 0) {
         emit_row(&e, cells, (size_t)rows, 1);
@@ -385,6 +424,10 @@ static size_t emit_cells(const Cell *cells, int64_t rows, int64_t columns, char 
                 put(&e, '\n');
                 e.line_len = 0;
                 put(&e, ' ');
+            }
+            if (row == row_gap_after) {
+                put_text(&e, "...\n ");
+                e.line_len = 1;
             }
             emit_row(&e, cells + row * columns, (size_t)columns, 2);
         }
@@ -400,7 +443,22 @@ static size_t emit_cells(const Cell *cells, int64_t rows, int64_t columns, char 
 
 /* Bytes of scratch the formatters need for `count` elements. The caller owns
  * that buffer, so this file allocates nothing. */
-size_t pyib_array_format_scratch(size_t count) { return count * sizeof(Cell); }
+size_t pyib_array_format_scratch(size_t count) {
+    /* One more than the elements, for the `...` a summary inserts. */
+    return (count + 1) * sizeof(Cell);
+}
+
+/* The real index of the `shown`-th position along an axis of `length`.
+ *
+ * Identity unless the axis is summarised, and then the first three positions
+ * are the first three indices and the last three are the last three. */
+static int64_t axis_index(int64_t shown, int64_t length, bool summarised) {
+    if (!summarised) {
+        return shown;
+    }
+    return shown < PYIB_NP_EDGE_ITEMS ? shown
+                                      : length - (2 * PYIB_NP_EDGE_ITEMS - shown);
+}
 
 /* Render `count` doubles, laid out `rows` x `columns`, as `str(np.array(...))`
  * would. `columns == 0` is a flat array. Writes at most `cap` bytes including
@@ -419,6 +477,43 @@ static size_t format_shaped(int32_t dtype, const void *values, int64_t rows,
         }
         return 2;
     }
+
+    /* Above the threshold, only the corners are printed -- and only the corners
+     * are *measured*, which is the part that would be wrong if the gather were
+     * skipped: the shared notation, precision and width come from the elements
+     * that appear, so `np.arange(1200)` is four columns wide because 1199 is,
+     * not six because 999999 might have been. numpy decides it the same way,
+     * from the summarised data. */
+    int64_t row_len = columns == 0 ? (int64_t)count : rows;
+    bool summarise = count > PYIB_NP_SUMMARY_THRESHOLD;
+    bool summarise_rows = summarise && row_len > 2 * PYIB_NP_EDGE_ITEMS;
+    bool summarise_columns = summarise && columns > 2 * PYIB_NP_EDGE_ITEMS;
+    int64_t shown_rows = summarise_rows ? 2 * PYIB_NP_EDGE_ITEMS : row_len;
+    int64_t shown_columns = summarise_columns ? 2 * PYIB_NP_EDGE_ITEMS : columns;
+
+    /* Bounded by construction: an axis is either summarised to six or short
+     * enough not to need it, so the most this holds is six by six. */
+    unsigned char picked[PYIB_NP_MAX_SHOWN * sizeof(double)];
+    size_t item = dtype == PYIB_FMT_BOOL ? 1 : sizeof(double);
+    if (summarise_rows || summarise_columns) {
+        size_t taken = 0;
+        for (int64_t row = 0; row < shown_rows; row++) {
+            int64_t source_row = axis_index(row, row_len, summarise_rows);
+            int64_t wide = columns == 0 ? 1 : shown_columns;
+            for (int64_t column = 0; column < wide; column++) {
+                int64_t source = columns == 0
+                                     ? source_row
+                                     : source_row * columns
+                                           + axis_index(column, columns, summarise_columns);
+                memcpy(picked + taken * item, (const unsigned char *)values + (size_t)source * item,
+                       item);
+                taken++;
+            }
+        }
+        values = picked;
+        count = taken;
+    }
+
     Cell *cells = (Cell *)scratch;
     size_t width = 0;
     switch (dtype) {
@@ -436,7 +531,33 @@ static size_t format_shaped(int32_t dtype, const void *values, int64_t rows,
         }
         break;
     }
-    return emit_cells(cells, rows, columns, out, cap);
+
+    /* The gap along a row is an ordinary cell holding `...`, unpadded: numpy
+     * does not widen it to the column width, and the wrap counts it as one
+     * element. Inserted after the cells are built, so it takes no part in the
+     * width. Walked backwards because the rows shift right as it goes. */
+    int64_t emitted_columns = columns == 0 ? 0 : shown_columns;
+    if (summarise_columns) {
+        for (int64_t row = shown_rows - 1; row >= 0; row--) {
+            const Cell *from = cells + row * shown_columns;
+            Cell *to = cells + row * (shown_columns + 1);
+            memmove(to, from, (size_t)shown_columns * sizeof(Cell));
+            memmove(to + PYIB_NP_EDGE_ITEMS + 1, to + PYIB_NP_EDGE_ITEMS,
+                    (size_t)(shown_columns - PYIB_NP_EDGE_ITEMS) * sizeof(Cell));
+            snprintf(to[PYIB_NP_EDGE_ITEMS].text, sizeof to[PYIB_NP_EDGE_ITEMS].text, "...");
+        }
+        emitted_columns = shown_columns + 1;
+    } else if (columns == 0 && summarise_rows) {
+        memmove(cells + PYIB_NP_EDGE_ITEMS + 1, cells + PYIB_NP_EDGE_ITEMS,
+                (size_t)PYIB_NP_EDGE_ITEMS * sizeof(Cell));
+        snprintf(cells[PYIB_NP_EDGE_ITEMS].text, sizeof cells[PYIB_NP_EDGE_ITEMS].text, "...");
+        shown_rows = 2 * PYIB_NP_EDGE_ITEMS + 1;
+    }
+
+    /* A 2-D array's row gap is a line of its own; a flat one has no rows to
+     * separate, and its gap is already a cell. */
+    int64_t row_gap = (columns != 0 && summarise_rows) ? PYIB_NP_EDGE_ITEMS : -1;
+    return emit_cells(cells, shown_rows, emitted_columns, out, cap, row_gap);
 }
 
 size_t pyib_array_format_shaped(int32_t dtype, const void *values, int64_t rows,

@@ -398,6 +398,8 @@ runtime_api! {
     fn pyib_array_mean(id: F64) -> F64;
     fn pyib_array_extreme(id: F64, want_max: Bool) -> F64;
     fn pyib_array_is_truthy(id: F64) -> Bool;
+    fn pyib_array_any(id: F64) -> Bool;
+    fn pyib_array_all(id: F64) -> Bool;
     fn pyib_array_text(id: F64, out: Ptr, cap: I32) -> I32;
     fn pyib_array_release(packed: F64) -> Void;
     fn pyib_dict_update(dst: F64, src: F64) -> Void;

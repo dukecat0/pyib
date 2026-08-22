@@ -1,24 +1,25 @@
 # Worklist
 
-Five open tasks, in dependency order, each standalone: assume the reader has no
+Four open tasks, in dependency order, each standalone: assume the reader has no
 context beyond the repository.
 
-Fifteen tasks have been removed from this list because they landed: the
+Eighteen tasks have been removed from this list because they landed: the
 sequence-repetition guard, `__str__`/`__repr__`/`__eq__`/`__len__` dispatch, the
 missing builtins, string and dict methods, a range bound to a variable, the
 append-built list's element type, f-string format specs, the sanitizers and
 ratchets in CI, both halves of the native-integer work, and both generator
-collection tasks — Task 9, which made frames reachable and recycled the rows of
+collection tasks (Task 9, which made frames reachable and recycled the rows of
 generators that finish, and Task 20, which swept the rows of the ones that do
-not, and Tasks 17 and 18, which gave the compiler the array members and the
-indexing the runtime already had. `set` landed too, leaving only `frozenset`
-behind it (Task 8). Two of the remaining five are marked HALF DONE and say what
-landed inside them.
+not), and Tasks 17, 18 and 19, which finished `numpy` v0. `set` landed too,
+leaving only `frozenset` behind it (Task 8). Two of the remaining four are
+marked HALF DONE and say what landed inside them.
 
-**Read this first.** What is left is two capabilities, one campaign, and one
-task finishing `numpy`. **There is no known unbounded leak left**, which is new:
-every table pyib has recycles its rows, and the ratchets in
-`tests/memory_growth.py` hold all ten shapes flat. The shape this list opened
+**Read this first.** What is left is two capabilities and one campaign. Two
+things are new and worth knowing before picking any of them up: **there is no
+known unbounded leak left** — every table pyib has recycles its rows, and the
+ratchets in `tests/memory_growth.py` hold all ten shapes flat — and **there is
+no known silent wrong answer left**, the last one having been `if a == b:` on
+two arrays, which answered `true` for all of them. The shape this list opened
 with, *the compiler is correct about what it can see and nothing made it look*,
 is the shape to keep probing for: every P0 item was found
 that way rather than by a failing test, because a test that would have failed
@@ -353,128 +354,51 @@ and the interesting assertions are the ones that tell them apart.
 
 ---
 
-## P5 — numpy: finishing v0
+## P5 — numpy: v0 is finished
 
-`numpy` compiles to native code now: construction, printing, elementwise
-arithmetic and comparison all match numpy 2.5.2 byte for byte, checked by
-`tests/numpy_arrays.py` through the compiler and by `tests/fuzz_numpy_arrays.py`
-and `tests/fuzz_numpy_repr.py` against the runtime underneath it. **The runtime
-is ahead of the compiler**: `runtime/arrays.c` already implements reductions,
-attributes, indexing, slicing, views, `reshape` and `.T`, and all of it is
-checked against numpy — 80,705 observations over 3,006 generated programs. What
-these tasks do is make the compiler *reach* code that already works, and the
-reductions, attributes, methods, indexing and slicing all have; what is left is
-the refusals v0 owes and the printing it does not cover.
+`numpy` compiles to native code: construction, printing, elementwise arithmetic
+and comparison, the reductions and attributes, indexing, slicing and views, all
+matching numpy 2.5.2 byte for byte — checked by `tests/numpy_arrays.py` through
+the compiler, and by `tests/fuzz_numpy_arrays.py` (80,705 observations over
+3,006 programs) and `tests/fuzz_numpy_repr.py` (30,033 arrays) against numpy
+itself. DESIGN.md, *Arrays*, has the scope and what it refuses.
 
-Read DESIGN.md, *Arrays*, first. It has the scope, the argument for rebuilding
-numpy rather than linking it, and the list of what v0 deliberately refuses.
-
-> **Task 17 landed and is gone from this list.** `sum`/`mean`/`min`/`max`,
-> `copy`, `reshape`, and `shape`/`ndim`/`size`/`dtype`/`T` all reach the runtime
-> that already implemented them, through one `BuiltinType` row for `Tag::Array`
-> in `src/ir/builtins.rs` and `emit_array_method`/`emit_array_attribute` in
-> `numpy_builtins.rs`. Three things it turned up that this task did not predict:
+> **Tasks 17, 18 and 19 have all landed and are gone from this list.** What 19
+> found, beyond the four items it listed:
 >
-> * **A reduction's tag can be right.** The advice was to compare reductions and
->   never print them, because pyib has one number type and numpy prints `6` for
->   an int64 array and `6.0` for a float64 one. The dtype is readable at
->   runtime, so the emitter tags the result from it and the printed form matches
->   — which makes printing the *stronger* test, and `tests/numpy_arrays.py`
->   prints them. A bool array is where `sum` and `min`/`max` part company:
->   summing counts, the extremes answer a bool.
-> * **`a.shape` needs `uses_list`.** The shape tuple is built out of the list
->   tables, and a program whose only sequence is a shape got dummy ones — so
->   `a.shape[0]` refused with *list subscript on non-list value*. The scan in
->   `scan_list_dict_usage` turns the flag on for `shape` now. `numpy_arrays.py`
->   could not have caught it: it builds lists on its own line 1.
-> * **`a.dtype == np.float64` refuses for free.** `np.float64` is not a member
->   the numpy registry has, so naming it is a compile error before the
->   comparison is ever reached.
+> * **`if a == b:` was answering `true` for every array**, which was the last
+>   silent wrong answer in the compiler. It raises numpy's `ValueError` now,
+>   word for word — the message carries no numbers, so it can be numpy's exactly
+>   where the `IndexError` one could not — and `any`/`all` were implemented with
+>   it, because an error recommending a method the compiler refuses is a worse
+>   answer than the one it replaced.
+> * **Two refusals were not refusing.** A boolean mask (`a[mask]`) and fancy
+>   indexing (`a[[0, 2]]`) both *compiled* the moment Task 18 landed, printing
+>   `3` and `0` where numpy prints `[2 3]` and `[0 2]`. Neither is a missing
+>   member, so the registry had no opinion: they are supported syntax with an
+>   unsupported operand type. `np.zeros((2, 3))` was the same shape and printed
+>   `[]`. **The general lesson is in DESIGN.md**: when a task adds syntax, the
+>   refusals that syntax makes reachable are part of the task, and the way to
+>   find them is to compile the list rather than reason about it.
+> * **Summarisation was one rule with a trap in it.** Above 1,000 elements numpy
+>   prints the corners — and measures only the corners, so the shared notation,
+>   precision and width come from what survives. Implementing it any other way
+>   gives an array that is the right shape and the wrong width. Both the C and
+>   `repr_model.py` have it, and the corpus now crosses the threshold.
+> * **The `-Wformat-truncation` warning is gone**, which the previous entry here
+>   noted as a wart: the sanitized fuzz command in Task 18's notes needed
+>   `-Wno-format-truncation` to build. It does not any more — the buffers say
+>   their real bounds and the exponent width is clamped where a double's already
+>   stops.
 >
-> What it did predict and got right: the return tags are the trap, and they are
-> not all `Array`.
-
-> **Task 18 landed and is gone from this list.** `a[i]`, `a[i:j:k]`,
-> `a[i] = x` and `grid[i]` all reach the runtime, and a slice is a **view** --
-> writing through one writes into its base, which `tests/numpy_arrays.py` now
-> asserts in both directions, including a view that outlives the base's binding
-> across a loop long enough to reach a safepoint under `PYIB_GC_STRESS=1`.
-> The escape rule landed with it (`Reason::AliasedByView`), and the honest note
-> about it is in MEMORY.md: it fires on nothing today, because every array
-> constructor is a `CallStdlib` the analysis already seeds as `OwnedElsewhere`,
-> so no array a region owns is ever a view's base. Disabling the rule changes no
-> report. It is pinned by two unit tests instead, one of them the negative --
-> a *list* slice is a copy, and the same shape must leave the list reclaimable.
+> The two items left undone, both deliberate and both written down in DESIGN.md:
+> a **0-d array** (`np.array(3.0)`) is a named refusal rather than a shape, and
+> numpy 2's `shape=(1200,)` suffix belongs to `repr`, which pyib does not have —
+> printing goes through `str`.
 >
-> Four things came out of it that the task did not have:
->
-> * **`a[i]` is two types off one syntax** and the lattice settles neither: an
->   element on a 1-D array, a row on a 2-D one, decided by `ndim` at runtime. So
->   `grid[1][2]` arrives at the emitter with an unsettled receiver -- which is
->   why both the dynamic subscript arm *and* the dynamic store arm needed an
->   array test, or a row would have indexed the list tables with an array id.
->   The visible cost is that a member call on a row (`grid[0].sum()`) refuses.
->   A slice does not have the problem: `Slice` on an array settles to `Array`.
-> * **A negative step is refused**, and `tests/fuzz_numpy_arrays.py` is why:
->   it generates steps of 1, 2 and 3, so `array_slice_at`'s clamping has never
->   been checked against numpy for a reversed slice -- and reading it, it is
->   wrong, pinning a negative `stop` at 0 and dropping the last element. That
->   is a fuzzer change first and a compiler change second.
-> * **The IndexError message is not numpy's.** numpy names the index and the
->   axis size; every message pyib raises is an interned constant. It says
->   *index is out of bounds for axis 0*.
-> * **The sanitized fuzz command in this task does not work as written.**
->   `CFLAGS="-fsanitize=address,undefined"` alone fails the build, because the
->   harness compiles with `-Werror` and `array_format.c` has a live
->   `-Wformat-truncation` warning. Add `-Wno-format-truncation` -- or fix the
->   warning, which is Task 19's neighbourhood. With it: 80,705/80,705
->   observations match numpy 2.5.2 over 3,006 programs, clean under ASan+UBSan.
-
-### Task 19: The refusals v0 owes, and the printing it does not cover
-
-**1. Target Module & Interfaces**
-- Target File / Path: `src/compiler/numpy_builtins.rs`, `runtime/arrays.c`,
-  `runtime/array_format.c`
-
-**2. Implementation Requirements**
-1. **`if a == b:` must raise.** A comparison gives an array, and an array with
-   more than one element has no truth value: numpy raises `ValueError: The truth
-   value of an array with more than one element is ambiguous. Use a.any() or
-   a.all()`. `pyib_array_is_truthy` handles the size-1 case; the trap for
-   everything else is not wired, so today the branch takes a plausible wrong
-   direction. This is the highest-value item in this task by some distance.
-2. **Summarisation above 1,000 elements.** numpy prints `[   0    1    2 ...
-   998  999 1000]` and numpy 2 appends `shape=(1200,)` to the `repr`. Neither
-   the model in `tests/numpy_support/repr_model.py` nor `array_format.c` covers
-   it, so an array that large prints differently — silently.
-3. **0-d arrays.** `np.array(3.0)` has no place in the shape scheme yet.
-4. Everything DESIGN.md lists as refused — other dtypes, boolean masks, fancy
-   indexing, `linalg`, `random`, `where`, `concatenate`, N-d past two — should
-   name itself. Check each actually does; a registry module answers "no such
-   member" for free, but `np.zeros((2, 3))` passing a *tuple* is an arity match
-   with a wrong argument type, which is the shape that gets through.
-
-**3. Constraints & Edge Cases**
-- Item 1 needs an exception, and `runtime/arrays.c` deliberately includes
-  nothing from `pyib_rt.h` so it stays checkable against numpy on its own. The
-  raise belongs on the compiler side, or in `array_bridge.c`, which already
-  exists for exactly this reason.
-- `np.array([1.0]) / 0.0` writes a `RuntimeWarning` to stderr and the suite
-  compares stderr. Decide between reproducing the warning machinery and keeping
-  division by zero out of the corpus, and write the decision down.
-
-**4. Verification**
-```bash
-python3.12 tests/run_compare.py
-python3.12 tests/fuzz_numpy_repr.py
-```
-For item 1, the test is that the program *fails* with numpy's message and exit
-code — `tests/unguarded_errors.py` is the harness for a program that asserts on
-stderr rather than stdout, since the differential suite cannot express it.
-For item 2, extend `corpus` in `repr_model.py` past the threshold; it already
-generates arrays up to 300 elements and the change is the bound.
-
----
+> `np.array([1.0]) / 0.0`: division by zero stays out of the corpus rather than
+> reproducing numpy's `RuntimeWarning` machinery, since the differential suite
+> compares stderr and a warning is not what v0 is for.
 
 ## P6 — smaller items
 
@@ -507,12 +431,9 @@ each when its blocker lands.
 
 ## Sequencing
 
-Fifteen tasks have landed and are gone from this list. What is left, in order:
+Eighteen tasks have landed and are gone from this list. What is left, in order:
 
 ```
-Task 19                           (numpy v0: the refusals it owes, and the one
-                                   silent wrong answer left)
-
 Task 3 ─┬─> generator expressions (closures unblock callables and comprehensions)
         └─> sorted(key=)
 
@@ -520,11 +441,9 @@ Task 7, 8                         (breadth; independent of everything above)
 Task 13                           (a campaign against an external corpus)
 ```
 
-- **Task 19 first.** Tasks 17 and 18 have landed, and 19 is what closes numpy
-  v0: refusals and printing, and its first item — `if a == b:` taking a
-  plausible wrong branch — is the only silent wrong answer left anywhere in
-  this list. Everything else here is a missing capability, which announces
-  itself.
+- **Task 3 first**, now that numpy v0 is finished: it is the largest
+  completeness unlock left, and everything remaining is a missing capability
+  that announces itself rather than a wrong answer that does not.
 - Task 3 is the largest completeness unlock and the most likely to need
   splitting; the no-capture half already landed on its own.
 - Task 7 is a registry row and an emitter against machinery that already works,

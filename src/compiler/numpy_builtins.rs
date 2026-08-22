@@ -31,6 +31,16 @@ const DTYPE_BOOL: u64 = 2;
 /// `exception_message_texts`.
 pub(crate) const ARRAY_INDEX_MESSAGE: &str = "index is out of bounds for axis 0";
 
+/// What `if a:` raises on an array that is not one element, word for word as
+/// numpy raises it. Both are constants -- no index, no size -- which is why
+/// these two *can* be numpy's exact text where the index message cannot.
+pub(crate) const ARRAY_AMBIGUOUS_MESSAGE: &str =
+    "The truth value of an array with more than one element is ambiguous. \
+Use a.any() or a.all()";
+pub(crate) const ARRAY_EMPTY_TRUTH_MESSAGE: &str =
+    "The truth value of an empty array is ambiguous. \
+Use `array.size > 0` to check that an array is not empty.";
+
 /// Call a runtime function that hands back an array id.
 fn call_array<'ctx>(
     state: &CompilerState<'ctx>,
@@ -69,14 +79,62 @@ fn dtype_const<'ctx>(state: &CompilerState<'ctx>, dtype: u64) -> BasicMetadataVa
     state.i32_type.const_int(dtype, false).into()
 }
 
+/// Refuse a sequence where a *count* belongs.
+///
+/// `np.zeros((2, 3))` is the shape this exists for, and it is the one the
+/// registry cannot catch by itself: the arity matches, so nothing objects, and
+/// the tuple's id arrives where a length was expected. It printed `[]` -- a
+/// plausible answer to a question nobody asked. v0's constructors build 1-D
+/// arrays and `reshape` does the rest, so a shape tuple is a refusal rather
+/// than something to implement here.
+fn refuse_sequence_argument(
+    instruction: &PyInstruction,
+    arg: &StackValueInfo<'_>,
+    who: &str,
+) -> Result<(), String> {
+    match arg.known_tag {
+        Some(TAG_TUPLE) | Some(TAG_LIST) => Err(error_at(
+            instruction,
+            format!(
+                "{who}() takes a length here, not a shape: v0 builds 1-D arrays, \
+                 so use {who}(n).reshape(rows, columns)"
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Refuse a bare number where a sequence belongs.
+///
+/// `np.array(3.0)` is a **0-d array** in numpy -- a scalar with a shape of `()`
+/// -- and pyib's shape scheme has no place for one: every array here is 1-D or
+/// 2-D, `len` reads axis 0, and the formatter prints brackets. Left alone it
+/// read the float's bits as a list id and died inside the list runtime with
+/// *internal error: list id 3 is out of range*, which is a bug report for the
+/// compiler rather than a message about the program.
+fn refuse_scalar_argument(
+    instruction: &PyInstruction,
+    arg: &StackValueInfo<'_>,
+    who: &str,
+) -> Result<(), String> {
+    match arg.known_tag {
+        Some(TAG_FLOAT) | Some(TAG_INT) | Some(TAG_BOOL) => Err(error_at(
+            instruction,
+            format!("{who}() takes a list here: a 0-d array is not supported"),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// `np.zeros(n)`.
 pub(crate) fn emit_np_zeros<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
-    _instruction: &PyInstruction,
+    instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
+    refuse_sequence_argument(instruction, &args[0], "np.zeros")?;
     let id = call_array(state, "pyib_array_zeros", &[args[0].runtime.payload().into()], "np_zeros")?;
     Ok(array_value(state, id))
 }
@@ -85,10 +143,11 @@ pub(crate) fn emit_np_zeros<'ctx>(
 pub(crate) fn emit_np_ones<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
-    _instruction: &PyInstruction,
+    instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
+    refuse_sequence_argument(instruction, &args[0], "np.ones")?;
     let id = call_array(state, "pyib_array_ones", &[args[0].runtime.payload().into()], "np_ones")?;
     Ok(array_value(state, id))
 }
@@ -157,10 +216,11 @@ pub(crate) fn emit_np_linspace<'ctx>(
 pub(crate) fn emit_np_array<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
-    _instruction: &PyInstruction,
+    instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
+    refuse_scalar_argument(instruction, &args[0], "np.array")?;
     let id = call_array(
         state,
         "pyib_array_from_list",
@@ -313,6 +373,30 @@ pub(crate) fn emit_array_method<'ctx>(
                 }
             };
             RuntimeValue::new(value, tag)
+        }
+        // Whole-array predicates rather than reductions: the answer is a bool
+        // for every dtype, so there is no dtype to read.
+        "any" | "all" => {
+            arity(0)?;
+            let answer = state
+                .builder
+                .build_call(
+                    state
+                        .rt
+                        .get(if name == "any" { "pyib_array_any" } else { "pyib_array_all" }),
+                    &[id.into()],
+                    "array_predicate",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| format!("pyib_array_{name} returned void"))?
+                .into_int_value();
+            let payload = state
+                .builder
+                .build_unsigned_int_to_float(answer, state.f64_type, "array_predicate_f64")
+                .map_err(builder_error)?;
+            RuntimeValue::new(payload, tag_const(state, TAG_BOOL))
         }
         "copy" => {
             arity(0)?;
@@ -574,6 +658,77 @@ fn emit_array_index<'ctx>(
     Ok(index)
 }
 
+/// Refuse a subscript that is not a single number.
+///
+/// `a[mask]` and `a[[0, 2]]` -- a boolean mask and fancy indexing -- are both
+/// ordinary numpy and neither is in v0. Both *compiled* when indexing first
+/// landed, because the emitter took whatever the index's payload held and used
+/// it as a position: `np.arange(4)[np.arange(4) > 1]` printed `3` where numpy
+/// prints `[2 3]`. That is the exact shape DESIGN.md's rule exists to prevent,
+/// and the reason a refused feature has to be checked for rather than assumed
+/// absent -- nothing refuses a syntax that is a *type* error.
+///
+/// The compile-time half catches a settled index; the runtime half catches the
+/// rest, and folds away wherever the tag is a constant, which for a number it
+/// is.
+fn refuse_non_scalar_index<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    index: &StackValueInfo<'ctx>,
+) -> Result<(), String> {
+    match index.known_tag {
+        Some(TAG_ARRAY) => {
+            return Err(error_at(
+                instruction,
+                "a boolean mask or an array index is not supported: v0 indexes \
+                 an array with a number or a slice".to_owned(),
+            ))
+        }
+        Some(TAG_LIST) | Some(TAG_TUPLE) => {
+            return Err(error_at(
+                instruction,
+                "fancy indexing is not supported: v0 indexes an array with a \
+                 number or a slice".to_owned(),
+            ))
+        }
+        _ => {}
+    }
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "no current function for an array index"))?;
+    let mut bad = state.context.bool_type().const_zero();
+    for tag in [TAG_ARRAY, TAG_LIST, TAG_TUPLE] {
+        let is = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                index.runtime.tag(),
+                tag_const(state, tag),
+                "array_index_is_sequence",
+            )
+            .map_err(builder_error)?;
+        bad = state
+            .builder
+            .build_or(bad, is, "array_index_not_scalar")
+            .map_err(builder_error)?;
+    }
+    let bad_bb = state.context.append_basic_block(function, "array_index_bad_kind");
+    let ok_bb = state.context.append_basic_block(function, "array_index_kind_ok");
+    state
+        .builder
+        .build_conditional_branch(bad, bad_bb, ok_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(bad_bb);
+    emit_trap(
+        state,
+        "pyib: array: a mask or a sequence index is not supported; use a number or a slice",
+    )?;
+    state.builder.position_at_end(ok_bb);
+    Ok(())
+}
+
 /// `a[i]` -- an *element* of a 1-D array, a *row* of a 2-D one.
 ///
 /// One syntax, two result types, and which one it is depends on the array's
@@ -586,10 +741,11 @@ pub(crate) fn emit_array_subscript<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     array: RuntimeValue<'ctx>,
-    index: FloatValue<'ctx>,
+    index: StackValueInfo<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    refuse_non_scalar_index(state, instruction, &index)?;
     let id = array.payload();
-    let position = emit_array_index(state, unit, instruction, id, index)?;
+    let position = emit_array_index(state, unit, instruction, id, index.runtime.payload())?;
     let position_f64 = state
         .builder
         .build_signed_int_to_float(position, state.f64_type, "array_index_f64")
@@ -682,9 +838,10 @@ pub(crate) fn emit_array_store<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     array: RuntimeValue<'ctx>,
-    index: FloatValue<'ctx>,
+    index: StackValueInfo<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
+    refuse_non_scalar_index(state, instruction, &index)?;
     let id = array.payload();
     emit_array_dimension_guard(
         state,
@@ -692,7 +849,7 @@ pub(crate) fn emit_array_store<'ctx>(
         id,
         "pyib: array: assigning to a row of a 2-D array is not supported",
     )?;
-    let position = emit_array_index(state, unit, instruction, id, index)?;
+    let position = emit_array_index(state, unit, instruction, id, index.runtime.payload())?;
     let position_f64 = state
         .builder
         .build_signed_int_to_float(position, state.f64_type, "array_store_index_f64")
@@ -847,6 +1004,87 @@ pub(crate) fn emit_array_slice<'ctx>(
         "array_slice",
     )?;
     Ok(array_value(state, view))
+}
+
+/// `if a:` on an array -- which for anything but exactly one element is an
+/// error, not an answer.
+///
+/// **This was the last silent wrong answer in the compiler.** A comparison
+/// between arrays gives an *array*, so `if a == b:` asks an array for its truth
+/// value; nothing routed it, so it fell through `emit_truthy`'s tail, which
+/// answers `true` for a tag it has no rule for. Every such branch took the true
+/// arm whatever the arrays held. numpy raises instead, and so does this: with
+/// `ValueError` where the program models exceptions, and with a trap carrying
+/// the same words where it does not -- the shape `emit_index_bounds_check`
+/// established.
+///
+/// The size is read at runtime because it has to be: nothing in the tag lattice
+/// knows how many elements an array has.
+pub(crate) fn emit_array_truthy<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    array: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let instruction = placeholder_instruction("POP_JUMP_IF_TRUE", 0);
+    let id = array.payload();
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "no current function for an array truth value".to_owned())?;
+    let size = call_number(state, "pyib_array_size", &[id.into()], "array_truth_size")?;
+
+    // Two messages rather than one, because numpy has two: an empty array is
+    // its own wording and points at `size > 0` instead of `any`/`all`.
+    for (predicate, bound, message, label) in [
+        (
+            inkwell::FloatPredicate::OEQ,
+            0.0,
+            ARRAY_EMPTY_TRUTH_MESSAGE,
+            "array_truth_empty",
+        ),
+        (
+            inkwell::FloatPredicate::OGT,
+            1.0,
+            ARRAY_AMBIGUOUS_MESSAGE,
+            "array_truth_many",
+        ),
+    ] {
+        let bad = state
+            .builder
+            .build_float_compare(predicate, size, state.f64_type.const_float(bound), label)
+            .map_err(builder_error)?;
+        let bad_bb = state.context.append_basic_block(function, label);
+        let ok_bb = state
+            .context
+            .append_basic_block(function, &format!("{label}_ok"));
+        state
+            .builder
+            .build_conditional_branch(bad, bad_bb, ok_bb)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(bad_bb);
+        if state.uses_exceptions {
+            emit_raise_builtin(state, unit, &instruction, EXC_CODE_VALUE, message)?;
+        } else {
+            emit_trap(state, &format!("pyib: {message}"))?;
+        }
+        state.builder.position_at_end(ok_bb);
+    }
+
+    // Exactly one element, which is the only case numpy answers: its
+    // truthiness is the element's.
+    Ok(state
+        .builder
+        .build_call(
+            state.rt.get("pyib_array_is_truthy"),
+            &[id.into()],
+            "array_truthy",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_array_is_truthy returned void".to_owned())?
+        .into_int_value())
 }
 
 /// The float ufuncs: one runtime op code each, all giving float64.

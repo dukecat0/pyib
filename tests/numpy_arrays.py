@@ -207,3 +207,59 @@ scratch = 0
 for i in range(200):
     scratch = scratch + i
 print(kept, kept.sum(), scratch)
+
+# --- the truth value of an array ----------------------------------------------
+#
+# `if a == b:` is the shape this is about, and it was the last silent wrong
+# answer in the compiler: a comparison gives an *array*, an array of more than
+# one element has no truth value, and pyib answered `true` for every one of them
+# because nothing routed the tag. numpy raises, and the message is a constant --
+# no index, no size -- so pyib raises the same words.
+try:
+    if a == a:
+        print("unreachable")
+except ValueError as e:
+    print(str(e))
+
+try:
+    if grid:
+        print("unreachable")
+except ValueError as e:
+    print(str(e))
+
+try:
+    if np.zeros(3)[1:1]:
+        print("unreachable")
+except ValueError as e:
+    print(str(e))
+
+# `any` and `all` are the two the error recommends, so they exist: a message
+# that names a method the compiler refuses would be a worse answer than the one
+# it replaced. Their disagreement on an *empty* array is numpy's rule and not a
+# quirk -- `any` is a disjunction and `all` a conjunction.
+print((a == a).all(), (a == a).any())
+print((a > 1.5).all(), (a > 1.5).any())
+print(np.zeros(3).any(), np.zeros(3).all())
+print(np.zeros(0).any(), np.zeros(0).all())
+
+# Exactly one element is the case numpy *does* answer, and it answers with the
+# element's own truthiness.
+if np.array([3.0]):
+    print("one element, non-zero: true")
+if np.array([0.0]):
+    print("unreachable")
+else:
+    print("one element, zero: false")
+
+# --- summarisation ------------------------------------------------------------
+#
+# Above 1,000 elements numpy stops printing the array and prints its corners,
+# and it picks the notation, precision and width from the elements that survive
+# rather than from the whole array -- so the giant hiding in the middle of the
+# last case here changes nothing about the columns.
+print(np.arange(1000).size, np.arange(1001).size)
+print(np.arange(1001))
+print(np.arange(1200))
+print(np.linspace(0.0, 1.0, 1200))
+print(np.arange(2000).reshape(2, 1000))
+print(np.arange(3000).reshape(1000, 3))

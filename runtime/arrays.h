@@ -95,6 +95,10 @@ double pyib_array_sum(double id);
 double pyib_array_mean(double id);
 double pyib_array_extreme(double id, bool want_max);
 bool pyib_array_is_truthy(double id);
+/* `a.any()` / `a.all()`. Empty is False for `any` and True for `all`, which is
+ * numpy's rule and the one a disjunction and a conjunction each give. */
+bool pyib_array_any(double id);
+bool pyib_array_all(double id);
 void pyib_array_shape_text(double id, char *out, int32_t cap);
 
 /* Takes a packed id, like every other table's release -- that is what a region

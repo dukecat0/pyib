@@ -80,6 +80,8 @@ static double array_sum_at(int32_t id);
 static double array_mean_at(int32_t id);
 static double array_extreme_at(int32_t id, bool want_max);
 static bool array_is_truthy_at(int32_t id);
+static bool array_any_at(int32_t id);
+static bool array_all_at(int32_t id);
 static void array_shape_text_at(int32_t id, char *out, size_t cap);
 static size_t array_format_at(int32_t id, char *out, size_t cap);
 static size_t array_item_size(int32_t dtype);
@@ -889,6 +891,34 @@ static bool array_is_truthy_at(int32_t id) {
     return array_get_at(id, 0) != 0.0;
 }
 
+/* `a.any()` and `a.all()` -- the two numpy's own truth-value error tells the
+ * author to reach for, which is why they are here rather than left for a later
+ * task: an error that recommends a method the compiler refuses is a worse
+ * answer than the one it replaced.
+ *
+ * numpy's rules for the empty array are not symmetric, and they are not
+ * arbitrary: `any` is a disjunction, so an empty one is False, and `all` is a
+ * conjunction, so an empty one is True. */
+static bool array_any_at(int32_t id) {
+    int64_t size = array_size_at(id);
+    for (int64_t i = 0; i < size; i++) {
+        if (array_get_at(id, i) != 0.0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool array_all_at(int32_t id) {
+    int64_t size = array_size_at(id);
+    for (int64_t i = 0; i < size; i++) {
+        if (array_get_at(id, i) == 0.0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* `(3,)` / `(2, 3)`, for the broadcast message and for `.shape`. */
 static void array_shape_text_at(int32_t id, char *out, size_t cap) {
     if (array_ndims[id] == 1) {
@@ -1042,6 +1072,8 @@ double pyib_array_extreme(double id, bool want_max) {
 }
 
 bool pyib_array_is_truthy(double id) { return array_is_truthy_at(array_index(id)); }
+bool pyib_array_any(double id) { return array_any_at(array_index(id)); }
+bool pyib_array_all(double id) { return array_all_at(array_index(id)); }
 
 /* `.shape` as a string, for the broadcast message and for printing a tuple pyib
  * does not otherwise build. */
