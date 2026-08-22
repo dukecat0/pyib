@@ -279,6 +279,19 @@ runtime_api! {
         current: Ptr,
     ) -> Void;
     fn pyib_gc_register_environ(env_dict_index: Ptr) -> Void;
+    // A suspended generator's locals. Six pointers because the tables belong to
+    // the generated module and move as they grow, so what is handed over is the
+    // address of each global rather than the table itself; `slot_counts` is one
+    // entry per generator kind and `kind_count` its length.
+    fn pyib_gc_register_generators(
+        values: Ptr,
+        tags: Ptr,
+        kinds: Ptr,
+        done: Ptr,
+        next_id: Ptr,
+        slot_counts: Ptr,
+        kind_count: I32,
+    ) -> Void;
     fn pyib_gc_root_push(value: F64, tag: I32) -> Void;
     fn pyib_gc_safepoint() -> Void;
 
@@ -886,6 +899,9 @@ mod tests {
         fn pyib_array_free_all();
         static pyib_array_data: *const *const u8;
         static mut pyib_gc_allocated: i32;
+        /// A list's row is free when its capacity is zero -- what `sweep` reads
+        /// to decide it has already been released.
+        static pyib_list_capacities: *const i32;
     }
 
     /// Whether the collector still considers this array's row live.
@@ -895,6 +911,12 @@ mod tests {
     fn array_is_live(id: f64) -> bool {
         let row = (id as u64) & 0xFFFF_FFFF;
         unsafe { !(*pyib_array_data.add(row as usize)).is_null() }
+    }
+
+    /// Whether the collector still considers this list's row live.
+    fn list_is_live(id: f64) -> bool {
+        let row = (id as u64) & 0xFFFF_FFFF;
+        unsafe { *pyib_list_capacities.add(row as usize) != 0 }
     }
 
     /// Force a collection at the next safepoint, whatever has been allocated.
@@ -958,6 +980,89 @@ mod tests {
             // it dereferences the base's buffer.
             assert_eq!(pyib_array_get(view, 0.0), 2.0);
             assert_eq!(pyib_array_get(view, 2.0), 4.0);
+        }
+        empty_the_heap();
+    }
+
+    /// A suspended generator's locals are roots, and a finished generator's are
+    /// not.
+    ///
+    /// The frame is two heap buffers the *generated module* owns, so the
+    /// collector cannot find one for itself -- the tables are handed over by
+    /// `pyib_gc_register_generators`, and until they were, a program containing
+    /// a generator got no safepoint at all rather than a wrong answer. This
+    /// assembles the shape the emitter builds -- one generator kind of two
+    /// slots, one live row and one finished one -- and pushes *no* ordinary
+    /// roots, so the only thing that can keep `held` alive is the frame walk.
+    ///
+    /// The second assertion is what stops the first from passing on a collector
+    /// that simply traces every row: a row whose generator has finished has had
+    /// its buffers freed, and reading one would be a use-after-free rather than
+    /// a conservative extra mark.
+    #[test]
+    fn a_suspended_generator_frame_keeps_its_locals_alive() {
+        let _guard = tables();
+        empty_the_heap();
+        unsafe {
+            let held = pyib_list_new();
+            pyib_list_append(held, 7.0, TAG_INT);
+            let dropped = pyib_list_new();
+            pyib_list_append(dropped, 8.0, TAG_INT);
+
+            let mut live_values = [held, 0.0];
+            let mut live_tags = [TAG_LIST, TAG_FLOAT];
+            let mut done_values = [dropped, 0.0];
+            let mut done_tags = [TAG_LIST, TAG_FLOAT];
+            let mut value_rows = [live_values.as_mut_ptr(), done_values.as_mut_ptr()];
+            let mut tag_rows = [live_tags.as_mut_ptr(), done_tags.as_mut_ptr()];
+            let mut kinds = [0i32, 0i32];
+            let mut finished = [0i32, 1i32];
+            let next_id = 2i32;
+            let slot_counts = [2i32];
+
+            // One more level of indirection than looks necessary, and it is not
+            // an accident: the tables grow, so what the collector holds is the
+            // address of each table *global* rather than the table.
+            let mut values_table = value_rows.as_mut_ptr();
+            let mut tags_table = tag_rows.as_mut_ptr();
+            let mut kinds_table = kinds.as_mut_ptr();
+            let mut finished_table = finished.as_mut_ptr();
+
+            pyib_gc_init(std::ptr::null(), std::ptr::null(), 0);
+            pyib_gc_register_generators(
+                &mut values_table as *mut _ as *const u8,
+                &mut tags_table as *mut _ as *const u8,
+                &mut kinds_table as *mut _ as *const u8,
+                &mut finished_table as *mut _ as *const u8,
+                &next_id as *const i32 as *const u8,
+                slot_counts.as_ptr() as *const u8,
+                1,
+            );
+            pyib_gc_roots_reset();
+            force_collection();
+            pyib_gc_safepoint();
+
+            assert!(
+                list_is_live(held),
+                "a list held only by a suspended generator's frame was swept"
+            );
+            assert!(
+                !list_is_live(dropped),
+                "a finished generator's frame was traced, and its buffers are freed"
+            );
+
+            // Everything above is this test's stack, so leave nothing
+            // registered: the next collection would read it after the frame is
+            // gone.
+            pyib_gc_register_generators(
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+            );
         }
         empty_the_heap();
     }

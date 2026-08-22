@@ -211,6 +211,45 @@ pub(crate) fn emit_gc_init<'ctx>(
             .map_err(builder_error)?;
     }
 
+    // A suspended generator's locals live in the frame buffers, which are the
+    // generated module's own tables -- so the collector is handed the addresses
+    // of those globals, plus one slot count per generator *kind*, which is what
+    // says how much of a frame holds tagged values. `local_count` is that
+    // number: it was grown to the lowered function's local count before any
+    // unit compiled, so it covers `degen`'s spills as well as the named locals.
+    if !state.generators.is_empty() {
+        let mut counts: Vec<IntValue<'ctx>> =
+            vec![state.i32_type.const_zero(); state.generators.len()];
+        for info in state.generators.values() {
+            counts[info.index as usize] = state.i32_type.const_int(info.local_count as u64, false);
+        }
+        let counts_global = state.module.add_global(
+            state.i32_type.array_type(counts.len() as u32),
+            None,
+            "pyib_gc_gen_slot_counts",
+        );
+        counts_global.set_initializer(&state.i32_type.const_array(&counts));
+        counts_global.set_constant(true);
+        counts_global.set_linkage(Linkage::Internal);
+        let count = counts.len();
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_gc_register_generators"),
+                &[
+                    state.gen_values_ptr.into(),
+                    state.gen_tags_ptr.into(),
+                    state.gen_kind_ptr.into(),
+                    state.gen_done_flags_ptr.into(),
+                    state.next_gen_id_ptr.into(),
+                    counts_global.as_pointer_value().into(),
+                    state.i32_type.const_int(count as u64, false).into(),
+                ],
+                "gc_generators",
+            )
+            .map_err(builder_error)?;
+    }
+
     // `os.environ` lives in an internal global rather than a named one, so it
     // is not in the module-globals table above. Registered by pointer to its
     // index -- only when the program uses it, since otherwise the global holds

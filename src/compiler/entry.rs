@@ -329,8 +329,11 @@ fn compile_units_inner(
         gen_sp_ptr,
         gen_values_ptr,
         gen_tags_ptr,
+        gen_generation_ptr,
+        gen_done_flags_ptr,
         next_gen_id_ptr,
         gen_table_capacity_ptr,
+        gen_free_head_ptr,
     );
     if uses_generators {
         gen_kind_ptr = internal_global!(&module, ptr_type, "pyib_gen_kind");
@@ -338,8 +341,14 @@ fn compile_units_inner(
         gen_sp_ptr = internal_global!(&module, ptr_type, "pyib_gen_sp");
         gen_values_ptr = internal_global!(&module, ptr_type, "pyib_gen_values");
         gen_tags_ptr = internal_global!(&module, ptr_type, "pyib_gen_tags");
+        // The two columns that make a row reusable: what generation it is on,
+        // and whether it currently holds a frame at all.
+        gen_generation_ptr = internal_global!(&module, ptr_type, "pyib_gen_generation");
+        gen_done_flags_ptr = internal_global!(&module, ptr_type, "pyib_gen_done_flags");
         next_gen_id_ptr = internal_global!(&module, i32_type, "pyib_next_gen_id");
         gen_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_gen_table_capacity");
+        // Zero means the list is empty, so the head is stored biased by one.
+        gen_free_head_ptr = internal_global!(&module, i32_type, "pyib_gen_free_head");
     } else {
         let dummy = internal_global!(&module, ptr_type, "_");
         gen_kind_ptr = dummy;
@@ -347,8 +356,11 @@ fn compile_units_inner(
         gen_sp_ptr = dummy;
         gen_values_ptr = dummy;
         gen_tags_ptr = dummy;
+        gen_generation_ptr = dummy;
+        gen_done_flags_ptr = dummy;
         next_gen_id_ptr = dummy;
         gen_table_capacity_ptr = dummy;
+        gen_free_head_ptr = dummy;
     }
 
     // Declarations against runtime/containers.c, like the list and dict columns
@@ -972,6 +984,9 @@ fn compile_units_inner(
         gen_tags_ptr,
         next_gen_id_ptr,
         gen_table_capacity_ptr,
+        gen_generation_ptr,
+        gen_done_flags_ptr,
+        gen_free_head_ptr,
         gen_done_ptr,
         generators,
         unavailable_modules,
@@ -995,12 +1010,6 @@ fn compile_units_inner(
         exc_parents_ptr,
         exc_classes,
         uses_argparse: false,
-        // A generator's frame is two buffers this module owns, and the collector
-        // cannot reach them, so no safepoint is placed in a program that defines
-        // a generator -- see `safepoint_blocks`. (`os.environ` and argparse were
-        // here too; the env dict is now registered as a root and an argparser's
-        // strings are interned constants, so both are collected.)
-        collector_safe: !uses_generators,
         argparse_defs: Vec::new(),
         next_argparse_id: 0,
         symbols,

@@ -74,6 +74,19 @@ static const int32_t *pyib_gc_exc_current_value = NULL;
  * its own root, by pointer to the index the generated module stores it under. */
 static const int32_t *pyib_gc_env_dict = NULL;
 
+/* Generator frames. Every one of these is the address of an internal global in
+ * the generated module rather than a table this file can name, and it has to be
+ * the address of the *global* because the tables move: they are realloc'd as
+ * the generator table grows. Hence the extra level of indirection on the four
+ * that are tables -- `*pyib_gc_gen_values` is the current values table. */
+static double ***pyib_gc_gen_values = NULL;
+static int32_t ***pyib_gc_gen_tags = NULL;
+static int32_t **pyib_gc_gen_kinds = NULL;
+static int32_t **pyib_gc_gen_done = NULL;
+static const int32_t *pyib_gc_gen_next_id = NULL;
+static const int32_t *pyib_gc_gen_slot_counts = NULL;
+static int32_t pyib_gc_gen_kind_count = 0;
+
 /* Values live in registers at the safepoint, pushed by the emitted code just
  * before it asks whether to collect and dropped immediately after. A stack
  * rather than a fixed slot because a loop header can carry several parameters.
@@ -110,6 +123,18 @@ void pyib_gc_register_exceptions(double *const *messages, double *const *args,
 
 void pyib_gc_register_environ(const int32_t *env_dict_index) {
     pyib_gc_env_dict = env_dict_index;
+}
+
+void pyib_gc_register_generators(double ***values, int32_t ***tags, int32_t **kinds,
+                                 int32_t **done, const int32_t *next_id,
+                                 const int32_t *slot_counts, int32_t kind_count) {
+    pyib_gc_gen_values = values;
+    pyib_gc_gen_tags = tags;
+    pyib_gc_gen_kinds = kinds;
+    pyib_gc_gen_done = done;
+    pyib_gc_gen_next_id = next_id;
+    pyib_gc_gen_slot_counts = slot_counts;
+    pyib_gc_gen_kind_count = kind_count;
 }
 
 void pyib_gc_root_push(double value, int32_t tag) {
@@ -343,6 +368,52 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
     }
 }
 
+/* Every suspended generator's locals.
+ *
+ * These are roots rather than something reached by marking, and deliberately:
+ * *every* live frame is traced, whether or not the generator itself is still
+ * reachable. It makes the generator id a value with nothing behind it for
+ * `mark_value` -- there is no case to write, no cycle to break -- and it costs
+ * only the frames of generators nobody can reach any more, which are the ones
+ * abandoned part-way. Those leak their frame until a sweep is written for the
+ * generator table; a generator that *finishes* frees its own frame at the step
+ * that finished it and is skipped here by its `done` flag.
+ *
+ * What is traced is the locals region and nothing else. The buffers are wider
+ * than that -- see `GeneratorInfo` in src/compiler/types.rs -- but the extra is
+ * headroom: `degen` spills everything that has to cross a suspension into
+ * ordinary locals, so there is no operand stack in the frame to walk and
+ * `pyib_gen_sp` stays 0. Slots the body has not written yet read as tag 0,
+ * because the generator's construction clears the region.  */
+static void mark_generator_frames(PyibMarks *marks) {
+    if (pyib_gc_gen_values == NULL || pyib_gc_gen_next_id == NULL) {
+        return;
+    }
+    double **values = *pyib_gc_gen_values;
+    int32_t **tags = *pyib_gc_gen_tags;
+    const int32_t *kinds = *pyib_gc_gen_kinds;
+    const int32_t *done = *pyib_gc_gen_done;
+    if (values == NULL || tags == NULL || kinds == NULL || done == NULL) {
+        return; /* the program has a generator in it but has not built one yet */
+    }
+    for (int32_t id = 0; id < *pyib_gc_gen_next_id; id++) {
+        /* Finished, and its buffers freed with it. The null check is the same
+         * fact read from the other side, and both are kept: the flag is what
+         * the emitter maintains, the null is what release leaves behind. */
+        if (done[id] != 0 || values[id] == NULL || tags[id] == NULL) {
+            continue;
+        }
+        int32_t kind = kinds[id];
+        if (kind < 0 || kind >= pyib_gc_gen_kind_count) {
+            continue;
+        }
+        int32_t slots = pyib_gc_gen_slot_counts[kind];
+        for (int32_t slot = 0; slot < slots; slot++) {
+            mark_value(marks, values[id][slot], tags[id][slot]);
+        }
+    }
+}
+
 static void mark_roots(PyibMarks *marks) {
     for (int32_t i = 0; i < pyib_gc_global_count; i++) {
         mark_value(marks, *pyib_gc_global_values[i], *pyib_gc_global_tags[i]);
@@ -361,6 +432,7 @@ static void mark_roots(PyibMarks *marks) {
     if (pyib_gc_env_dict != NULL && *pyib_gc_env_dict >= 0) {
         mark_value(marks, (double)(uint32_t)*pyib_gc_env_dict, PYIB_TAG_DICT);
     }
+    mark_generator_frames(marks);
     /* Every row a region is holding for a frame that has not exited. At a
      * module-body safepoint there is no such frame, so this is empty -- it is
      * marked anyway, because "empty" is a property of where the safepoint is

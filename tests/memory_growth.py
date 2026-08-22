@@ -150,7 +150,40 @@ OBJECT_SCOPED = (
     "    total = total + make(i)\n"
     "print(total)\n"
 )
+# A generator built, driven to exhaustion and dropped, once per iteration.
+#
+# The shape that made Task 9 measurable: a generator's frame is two heap buffers
+# the *generated module* owns, so no region and no runtime free list ever saw
+# one, and ids came from a counter that only went up. That is a leak no other
+# shape here can find -- every one of them allocates through the runtime -- and
+# it ran at ~124 B/iter, 26.0MB at 200k generators against CPython's flat 10.3MB
+# and 99.6MB at 800k.
+#
+# What flattens it is the generator table's own free list: a generator that runs
+# off the end has its frame freed and its row recycled at the step that finished
+# it. So this measures reclamation on exhaustion specifically, and a generator
+# abandoned mid-iteration -- `break` out of the loop driving it -- is still the
+# collector's to reclaim and is deliberately not this shape.
+#
+# `while` rather than `for i in range(...)`: the outer loop has to be the plain
+# one so the only iterator in the program is the generator being measured.
+GENERATOR_SCOPED = (
+    "def counter(n):\n"
+    "    i = 0\n"
+    "    while i < n:\n"
+    "        yield i\n"
+    "        i = i + 1\n"
+    "\n"
+    "total = 0\n"
+    "k = 0\n"
+    "while k < {count}:\n"
+    "    for v in counter(3):\n"
+    "        total = total + v\n"
+    "    k = k + 1\n"
+    "print(total)\n"
+)
 SHAPES_WHOLE_PROGRAM: dict[str, str] = {
+    "generator_in_loop": GENERATOR_SCOPED,
     "list_in_fn": FUNCTION_SCOPED,
     "list_in_call": CALL_SCOPED,
     "string_in_call": STRING_SCOPED,
@@ -225,6 +258,12 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
     # this table, and a ceiling left at 30 would not notice the free list
     # breaking. What is left is the same residue the other four carry.
     "object_in_call": 5.0,
+    # 0.0 B/iter (1784K@200k, 1888K@800k), against ~124 B/iter and 26.0MB /
+    # 99.6MB at those two counts before the generator table had a free list.
+    # The same 5.0 regression threshold as the other reclaimed shapes: a change
+    # that stopped releasing an exhausted generator's frame would clear it by
+    # more than an order of magnitude.
+    "generator_in_loop": 5.0,
 }
 
 # Below this the slope is noise rather than a leak, and the shape of the line

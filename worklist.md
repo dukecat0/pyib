@@ -3,26 +3,31 @@
 Seven open tasks, in dependency order, each standalone: assume the reader has no
 context beyond the repository.
 
-Eleven tasks have been removed from this list because they landed: the
+Twelve tasks have been removed from this list because they landed: the
 sequence-repetition guard, `__str__`/`__repr__`/`__eq__`/`__len__` dispatch, the
 missing builtins, string and dict methods, a range bound to a variable, the
 append-built list's element type, f-string format specs, the sanitizers and
-ratchets in CI, and both halves of the native-integer work. `set` landed too,
-leaving only `frozenset` behind it (Task 8). Two of the remaining seven are
-marked HALF DONE and say what landed inside them.
+ratchets in CI, both halves of the native-integer work, and Task 9 — generator
+frames as collector roots, which left the residue that is now Task 20. `set`
+landed too, leaving only `frozenset` behind it (Task 8). One of the remaining
+seven is marked HALF DONE and says what landed inside it.
 
 **Read this first.** What is left is one leak, two capabilities, one campaign,
-and three tasks finishing `numpy` — and only the numpy ones are new. The shape
+and three tasks finishing `numpy` — and only the numpy one and Task 20 are new. The shape
 this list opened with, *the compiler is correct about what it can see and
 nothing made it look*, is the shape to keep probing for: every P0 item was found
 that way rather than by a failing test, because a test that would have failed
 was a test nobody had written.
 
-**And read this second.** A program that builds generators in a loop grows
-without bound — 200,000 of them cost 26 MB and 800,000 cost 99.6 MB against
-CPython's flat 10.3 MB — and, separately, emits *no safepoints at all*, so
-nothing else in it is collected either. That is **Task 9**, open since two
-worklists ago, and the measurement is the argument for closing it now.
+**And read this second.** **Task 9 is closed.** A program that builds generators
+in a loop used to grow without bound — 26 MB at 200,000 and 99.6 MB at 800,000
+against CPython's flat 10.3 MB — and, separately, emitted *no safepoints at all*,
+so nothing else in it was collected either. The generator table has a free list
+now and that program is flat at 1.8 MB; frames are registered roots, so
+`collector_safe` is gone and a program with a generator in it collects like any
+other. What survives is one shape: a generator **abandoned** part-way is never
+released and nothing sweeps its row, which is **Task 20** and is the only
+unbounded leak left.
 
 How to run things:
 
@@ -338,92 +343,88 @@ and the interesting assertions are the ones that tell them apart.
 
 ## P4 — finishing started work
 
-One collector item left. The other — the sanitizers and the ratchets that watch
-for exactly this — landed and is gone from this list, and Task 9 is the leak it
-would have caught had a ratchet shape existed for a generator. Building one is
-now part of Task 9's own verification.
+One collector item left, and it is the residue of the one that just closed. The
+other two — Task 9, and the sanitizers and ratchets that watch for exactly this
+— have landed and are gone from this list. The ratchet shape Task 9 was missing
+exists now (`generator_in_loop`), and Task 20 below names the one it does not
+cover.
 
-### Task 9: Generator frames as collector roots
+### Task 20: Sweep the generator table
 
-> **Measured, and it is worse than "not collected".** A generator's frame is
-> never *freed* either, because ids come from a monotonic counter with no free
-> list (`generators.rs:109`, `pyib_next_gen_id`), so a program that makes
-> generators in a loop grows without bound:
+> **Task 9 landed and this is what it left.** Generator frames are collector
+> roots now (`pyib_gc_register_generators`), `collector_safe` is gone, and a
+> program containing a generator collects exactly as well as one without: the
+> same leaking module-level list loop measures 6412K at 200k iterations and
+> 15452K at 1.6M with a generator in the program, 6420K and 15440K without one.
+> A generator that *finishes* frees its own frame and recycles its row at the
+> step that finished it, and `generator_in_loop` in `tests/memory_growth.py`
+> holds that to 0.1 B/iter.
 >
-> | generators created | pyib peak RSS | CPython |
+> **What is left is the generator nobody finishes.** `for v in g(): break` never
+> reaches the step that would release the frame, and nothing sweeps a generator
+> row, so the frame is leaked outright:
+>
+> | generators abandoned | pyib peak RSS | CPython |
 > |---|---|---|
-> | 200,000 | 26.0 MB | 10.3 MB |
-> | 800,000 | 99.6 MB | 10.3 MB |
+> | 200,000 | 27.7 MB | 10.4 MB |
+> | 800,000 | 106.3 MB | 10.4 MB |
 >
-> Linear, at roughly 124 bytes each, on a program whose live set is one
-> generator at a time. `grep -c pyib_gc_safepoint` on its IR is `0`, so the
-> collector could not reclaim them even if it could read them. **This task is
-> therefore two things**: register and trace the frames (below), *and* give the
-> generator table a free list, the way every other table in the compiler now
-> has one — `pyib_object_new`/`pyib_object_release` in `runtime/containers.c` is
-> the pattern, and MEMORY.md's object-table bullet is the account of doing it.
->
-> **One correction to MEMORY.md**, which calls tracing "a real design problem"
-> because the frames have "no maintained stack pointer and no per-generator
-> finished flag". Half of that is now stale: `pyib_gen_sp` is a per-id table
-> (`entry.rs:303`) and is maintained. What is genuinely missing is the finished
-> flag — `pyib_gen_done` is a *single* i32 global (`entry.rs:290`), the result of
-> the last step rather than a per-generator state — so the "a finished generator
-> must not be traced" constraint below needs a per-id flag minted first. Budget
-> for that, not for the whole design.
+> Linear, at the same ~124 bytes a frame the free list took off the exhausted
+> case. It is the last unbounded generator leak and the only one left in the
+> list.
 
 **1. Target Module & Interfaces**
-- Target File / Path: `src/compiler/entry.rs`, `src/compiler/generators.rs`,
-  `runtime/collect.c`, `runtime/containers.c`
+- Target File / Path: `runtime/collect.c`, `src/compiler/heap_strings.rs`,
+  `src/compiler/generators.rs`
 - Signatures & Types Needed:
-```rust
-// entry.rs:956 -- what is left of the previous worklist's Task 4. `os.environ`
-// and argparse were registered; generators were not, so a program containing
-// one is never collected at all:
-collector_safe: !uses_generators,
+```c
+/* What exists: every unfinished row's locals are traced unconditionally. */
+static void mark_generator_frames(PyibMarks *marks);
+/* What this task needs instead: a generator id that marks, and a sweep that
+ * releases the rows nothing marked. The release itself already exists in the
+ * emitter -- `emit_release_gen_row` in generators.rs -- and would have to be
+ * reachable from C, which is the shape of the work. */
 ```
 
 **2. Implementation Requirements**
-1. A generator's frame is two heap buffers the generated module owns
-   (`pyib_gen_values`, `pyib_gen_tags`) with a per-generator stack pointer.
-   Register them and trace the live frames' `(value, tag)` pairs, the way
-   `mark_roots` already walks the module globals.
-2. Remove the last term from `collector_safe`, then delete the field and the
-   scan that computes it.
-3. Give the generator table a free list and a per-id `done` flag, so a frame a
-   finished generator left behind is released and its row reused. Splitting this
-   from the tracing is fine and probably right — the free list alone flattens
-   the growth measured above, and it is the half that does not need the
-   collector at all.
-4. Update the *Three features are not collected* bullet in `MEMORY.md`, which by
-   then names only this one, and correct its "no maintained stack pointer"
-   claim while there.
+1. Give `mark_value` a `PYIB_TAG_GENERATOR` case: mark the row, then trace its
+   locals, so a generator reachable from a global or a container keeps its frame
+   and everything in it. A mark bitmap for the generator table comes with it,
+   and it is what makes the recursion terminate on a `yield from` chain.
+2. Stop tracing every frame as a root. That is the change of kind: frames become
+   *reachable* rather than *rooted*, and a program's live generators are then
+   exactly the marked ones.
+3. Sweep the generator table: a row that is not marked, not already free and not
+   finished has its two buffers freed and its row put on the free list, with the
+   generation bumped — the same thing `emit_release_gen_row` does, so the two
+   must not disagree about what releasing a row means.
 
 **3. Constraints & Edge Cases**
-- Trace up to `pyib_gen_sp[id]`, not to the end of the buffer. Above the stack
-  pointer are values that are dead but not cleared; marking them is safe but
-  leaks, and defeats the point. Say in a comment that the tail is deliberately
-  not traced.
-- A generator that has finished (`pyib_gen_done`) must not be traced at all.
-- The frame's *locals* are below the operand stack in the same buffer and are
-  live for as long as the generator is; the layout is in `GeneratorInfo`
-  (`src/compiler/types.rs`). Trace both regions, not just the stack.
-- This is the task the previous worklist said to stop at if it grew. It did.
-  Budget accordingly, and split the registration from the tracing if that helps.
+- **The safepoint restriction is the correctness argument here, again.** A
+  collection runs only at a module-body loop header, and a generator being
+  driven there is the header's own block parameter, which the emitted code
+  pushes as a root — so the generator a loop is in the middle of is marked. A
+  generator held only in a *function* local is not, and does not need to be: no
+  function frame is on the stack when a collection runs.
+- A generator inside another generator's frame (`yield from`) is reachable only
+  through the outer frame's locals, which is exactly what step 1's recursion is
+  for. Get it wrong and the inner frame is swept under a suspended outer one.
+- The free list and the sweep both hand rows back. Releasing a row twice would
+  put it on the list twice and hand the same row to two generators; the `done`
+  flag and the null buffers are what make that detectable, and the sweep must
+  check both.
+- Frame slots the body has not written are cleared at construction (TAG_FLOAT is
+  0), so the trace does not read garbage. Keep that: it is what makes tracing a
+  frame exact rather than conservative.
 
 **4. Verification**
 ```bash
-cargo build --release && python3.12 tests/run_compare.py
+cargo test -- --test-threads=1 && python3.12 tests/run_compare.py
 PYIB_GC_STRESS=1 python3.12 tests/run_compare.py
+PYIB_SANITIZE=1 ASAN_OPTIONS=detect_leaks=0 python3.12 tests/run_compare.py
 ```
-```bash
-./target/release/pyib tests/generators.py /tmp/g >/dev/null 2>&1
-grep -c '@pyib_gc_safepoint' /tmp/g.ll        # must be > 0, is 0 today
-```
-Add a generator to `tests/collector_roots.py` holding a value alive across a
-module-level loop, and a generator-in-a-loop ratchet to
-`tests/memory_growth.py` — the shape measured above, whose ceiling is the
-number this task is for:
+Add an `abandoned_generators` shape to `tests/memory_growth.py` — the table
+above is its baseline, and flat is the bar:
 
 ```python
 def counter(n):
@@ -435,14 +436,15 @@ def counter(n):
 total = 0
 k = 0
 while k < 200000:
-    for v in counter(3):
+    for v in counter(10):
         total = total + v
+        break
     k = k + 1
 print(total)
 ```
-`/usr/bin/time -v` on it reports 26.0 MB today against CPython's 10.3, and the
-same program at 800,000 reports 99.6 MB against the same 10.3. Flat is the bar;
-report the number either way.
+The sanitized run is not optional: sweeping a row whose generator is still
+suspended is a use-after-free the differential suite would not notice, because
+the freed buffer usually still holds the right number.
 
 ---
 
@@ -661,10 +663,10 @@ each when its blocker lands.
 
 ## Sequencing
 
-Eleven tasks have landed and are gone from this list. What is left, in order:
+Twelve tasks have landed and are gone from this list. What is left, in order:
 
 ```
-Task 9                            (the one unbounded leak; two halves, split them)
+Task 20                           (the last unbounded leak: abandoned generators)
 
 Task 17 ──> Task 18 ──> Task 19   (numpy v0; 18 is the one with a correctness
                                    change in it, and 17 is its warm-up)
@@ -676,11 +678,12 @@ Task 7, 8                         (breadth; independent of everything above)
 Task 13                           (a campaign against an external corpus)
 ```
 
-- **Task 9 first.** It is the only measured unbounded leak — 99.6 MB where
-  CPython holds 10.3 — and it also switches the collector off for the whole
-  program, so every other memory number from a program with a generator in it is
-  uninterpretable until it lands. Its free-list half is separable and flattens
-  the growth on its own.
+- **Task 9 has landed in full** and is gone from this list: the free list took
+  the exhausted case from 99.6 MB to 1.9 MB at 800k generators, and frames are
+  collector roots now, so `collector_safe` is gone and a program with a
+  generator collects like any other. **Task 20 is what it left** — the generator
+  nobody finishes, 106.3 MB at 800k abandoned ones — and it is first for the
+  same reason Task 9 was: it is the only unbounded leak left.
 - **Then the numpy three, in order.** Task 17 is a table row and an emitter per
   member against machinery that works, which makes it the cheapest way to learn
   the shape. Task 18 is the one that matters: it is the only task in this list

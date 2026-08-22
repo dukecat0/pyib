@@ -149,6 +149,16 @@ pub(crate) const INITIAL_GEN_TABLE_CAPACITY: u64 = 64;
 /// values (f64):  [locals][iterator current/end/step, 3 per FOR_ITER][operand stack]
 /// tags   (i32):  [locals]                                           [operand stack]
 /// ```
+///
+/// Only the `[locals]` region carries tagged values, and it is the whole of
+/// what a suspended generator keeps: `degen` spills everything that has to
+/// survive a suspension into ordinary locals, and the IR backend's own operand
+/// stack is a pair of allocas in the step function rather than part of the
+/// frame. So the two regions to the right of it are headroom -- `local_count`
+/// is grown to the lowered function's local count, which is what the frame is
+/// really sized by -- and `pyib_gen_sp` stays 0 for the life of every
+/// generator. The collector reads `local_count` and nothing else; see
+/// `mark_roots` in runtime/collect.c.
 #[derive(Clone, Debug)]
 pub(crate) struct GeneratorInfo {
     /// Dense index used as the runtime `kind`, so a step call can dispatch to
@@ -184,6 +194,11 @@ pub(crate) const MAIN_MODULE_BODY: &str = "__main__:<module>";
 /// it, so a widened index on either side fails `cargo test` rather than
 /// silently indexing a table by half an id.
 pub(crate) const ID_INDEX_MASK: u64 = (1 << 32) - 1;
+
+/// The generation bits of an id, once the index below them has been shifted
+/// off. Must agree with `PYIB_ID_GEN_MASK` in `runtime/pyib_id.h`, which
+/// `id_layout_matches_the_runtime_header` asserts.
+pub(crate) const ID_GEN_MASK: u64 = (1 << 21) - 1;
 
 /// A class found in the bytecode. Classes are resolved entirely at compile time:
 /// `LOAD_BUILD_CLASS` is not executed, its body is scanned instead.
@@ -323,6 +338,22 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) gen_tags_ptr: PointerValue<'ctx>,
     pub(crate) next_gen_id_ptr: PointerValue<'ctx>,
     pub(crate) gen_table_capacity_ptr: PointerValue<'ctx>,
+    /// Per-row generation, bumped every time a row is released. This is what
+    /// makes reuse sound: a generator handle carries the generation its row had
+    /// when it was made, so a handle to a *finished* generator no longer matches
+    /// the row and cannot drive whatever now occupies it. A fresh row starts at
+    /// 1, never 0, for the reason `MEMORY.md` gives under *Generations*.
+    pub(crate) gen_generation_ptr: PointerValue<'ctx>,
+    /// Per-row finished flag: 1 once the generator ran off the end and its frame
+    /// was released, 0 while it is live. Distinct from `gen_done_ptr` below,
+    /// which is the result of the *last step* rather than the state of one
+    /// generator -- this is the column that says which rows hold a frame.
+    pub(crate) gen_done_flags_ptr: PointerValue<'ctx>,
+    /// Head of the free list of released rows, biased by one so the
+    /// zero-initialised global reads as "empty": the stored value is
+    /// `index + 1`. The links are threaded through the `gen_state` column,
+    /// which a free row has no use for, so the list costs no memory of its own.
+    pub(crate) gen_free_head_ptr: PointerValue<'ctx>,
     /// Set by a generator step before returning: 1 when the generator is
     /// finished, so the value it returned is not an item. A global rather than
     /// a wider return type, matching how exceptions are signalled.
@@ -456,7 +487,6 @@ pub(crate) struct CompilerState<'ctx> {
     /// a safepoint is placed before most of the program has been emitted, so a
     /// flag that only becomes true later would be read as false and the
     /// decision would depend on emission order. See `safepoint_blocks`.
-    pub(crate) collector_safe: bool,
     /// Compile-time argument definitions per parser id, accumulated by
     /// `add_argument` calls and consumed by `parse_args`.
     pub(crate) argparse_defs: Vec<Vec<ArgparserDef>>,
@@ -1027,6 +1057,11 @@ mod tests {
             .find_map(|line| line.strip_prefix("#define PYIB_ID_GEN_BITS "))
             .and_then(|value| value.trim().parse().ok())
             .expect("runtime/pyib_id.h defines PYIB_ID_GEN_BITS");
+        assert_eq!(
+            super::ID_GEN_MASK,
+            (1u64 << generation_bits) - 1,
+            "ID_GEN_MASK disagrees with PYIB_ID_GEN_BITS in runtime/pyib_id.h"
+        );
         assert!(
             bits + generation_bits <= 53,
             "an id needs {bits} index bits and {generation_bits} generation bits, \

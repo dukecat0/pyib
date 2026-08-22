@@ -1419,7 +1419,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // Where the collector may run in this unit. Empty for everything but a
     // module body, and empty there too unless the program's roots are all
     // reachable -- `safepoint_blocks` decides both.
-    let safepoints = safepoint_blocks(state, func);
+    let safepoints = safepoint_blocks(func);
 
     // Before the branch below, not after: `helper_unit_state` builds its
     // allocas at the builder's current position, and appending them once the
@@ -1738,14 +1738,15 @@ fn lookup<'ctx>(
 /// gets no safepoint and never collects; that is the shape regions already
 /// reclaim, and 85% of what a real corpus allocates is module-level anyway.
 ///
-/// Three features take the whole program out, because each keeps ids somewhere
-/// the collector cannot read: a **generator**'s frame is a pair of buffers the
-/// generated module owns, an **environ** dict lives in a module-internal global
-/// rather than a named one, and an **argparser** holds its strings in a
-/// compile-time registry. Each is a root the runtime would have to be handed,
-/// and until it is, the honest answer is not to collect.
-fn safepoint_blocks(state: &CompilerState<'_>, func: &ir::Func) -> BTreeSet<ir::BlockId> {
-    if !func.is_module_body || !state.collector_safe {
+/// Three features used to take the whole program out, because each kept ids
+/// somewhere the collector could not read, and `collector_safe` was the flag
+/// that said so. All three are registered roots now: an **environ** dict by
+/// pointer to the internal global holding its index, an **argparser**'s strings
+/// as interned constants that live below the sweep's watermark, and a
+/// **generator**'s frame through `pyib_gc_register_generators`. So the flag is
+/// gone and this is back to the one structural condition -- a module body.
+fn safepoint_blocks(func: &ir::Func) -> BTreeSet<ir::BlockId> {
+    if !func.is_module_body {
         return BTreeSet::new();
     }
     ir::escape::loop_headers(func)

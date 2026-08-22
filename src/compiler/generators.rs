@@ -87,6 +87,241 @@ fn gen_buffer<'ctx>(
         .into_pointer_value())
 }
 
+/// Take a row for a new generator: `(id, generation)`.
+///
+/// Released rows come back through a free list before the watermark moves, so a
+/// program that makes generators in a loop stays flat rather than growing a row
+/// -- and a frame -- per generator it ever built. The generation is what keeps
+/// that sound: a handle to the row's previous occupant carries the generation it
+/// had then, and `emit_generator_step` reads the mismatch as "that generator is
+/// finished" rather than driving whatever now lives in the row.
+fn emit_take_gen_row<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<(IntValue<'ctx>, IntValue<'ctx>), String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while taking a generator row".to_owned())?;
+    let reuse_bb = state.context.append_basic_block(function, "gen_row_reuse");
+    let fresh_bb = state.context.append_basic_block(function, "gen_row_fresh");
+    let taken_bb = state.context.append_basic_block(function, "gen_row_taken");
+
+    // The head is biased by one so that zero -- what the global starts at --
+    // means the list is empty.
+    let head = state
+        .builder
+        .build_load(state.i32_type, state.gen_free_head_ptr, "gen_free_head")
+        .map_err(builder_error)?
+        .into_int_value();
+    let has_free = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            head,
+            state.i32_type.const_zero(),
+            "gen_row_has_free",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(has_free, reuse_bb, fresh_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(reuse_bb);
+    let reused_id = state
+        .builder
+        .build_int_sub(head, state.i32_type.const_int(1, false), "gen_row_reused")
+        .map_err(builder_error)?;
+    // The link to the next free row lives in the `state` column, which a row
+    // holding no frame has no other use for.
+    let link_slot = gen_i32_slot(state, state.gen_state_ptr, reused_id, "gen_row_link_slot")?;
+    let link = state
+        .builder
+        .build_load(state.i32_type, link_slot, "gen_row_link")
+        .map_err(builder_error)?
+        .into_int_value();
+    state
+        .builder
+        .build_store(state.gen_free_head_ptr, link)
+        .map_err(builder_error)?;
+    // Already bumped, by the release that put this row on the list.
+    let reused_gen_slot =
+        gen_i32_slot(state, state.gen_generation_ptr, reused_id, "gen_row_gen_slot")?;
+    let reused_gen = state
+        .builder
+        .build_load(state.i32_type, reused_gen_slot, "gen_row_gen")
+        .map_err(builder_error)?
+        .into_int_value();
+    state
+        .builder
+        .build_unconditional_branch(taken_bb)
+        .map_err(builder_error)?;
+    let reuse_end = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| "missing block after reusing a generator row".to_owned())?;
+
+    state.builder.position_at_end(fresh_bb);
+    let fresh_id = state
+        .builder
+        .build_load(state.i32_type, state.next_gen_id_ptr, "gen_id")
+        .map_err(builder_error)?
+        .into_int_value();
+    let next = state
+        .builder
+        .build_int_add(fresh_id, state.i32_type.const_int(1, false), "next_gen_id")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(state.next_gen_id_ptr, next)
+        .map_err(builder_error)?;
+    emit_grow_id_table(
+        state,
+        fresh_id,
+        state.gen_table_capacity_ptr,
+        &[state.gen_values_ptr, state.gen_tags_ptr],
+        &[
+            state.gen_kind_ptr,
+            state.gen_state_ptr,
+            state.gen_sp_ptr,
+            state.gen_generation_ptr,
+            state.gen_done_flags_ptr,
+        ],
+        INITIAL_GEN_TABLE_CAPACITY,
+        "gen",
+    )?;
+    // A fresh row starts at generation 1, never 0: every generator id therefore
+    // has a bit set above its index, so an accessor that forgot to unpack one
+    // indexes far off the end on the very first generator rather than on some
+    // later reuse of a particular row. `MEMORY.md`, *Generations*, records the
+    // same device for the tables the runtime owns.
+    let fresh_gen = state.i32_type.const_int(1, false);
+    let fresh_gen_slot =
+        gen_i32_slot(state, state.gen_generation_ptr, fresh_id, "gen_row_fresh_gen_slot")?;
+    state
+        .builder
+        .build_store(fresh_gen_slot, fresh_gen)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(taken_bb)
+        .map_err(builder_error)?;
+    // `emit_grow_id_table` splits the block, so the edge into `taken_bb` leaves
+    // from wherever the builder ended up rather than from `fresh_bb`.
+    let fresh_end = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| "missing block after growing the generator table".to_owned())?;
+
+    state.builder.position_at_end(taken_bb);
+    let id_phi = state
+        .builder
+        .build_phi(state.i32_type, "gen_row_id")
+        .map_err(builder_error)?;
+    id_phi.add_incoming(&[(&reused_id, reuse_end), (&fresh_id, fresh_end)]);
+    let gen_phi = state
+        .builder
+        .build_phi(state.i32_type, "gen_row_generation")
+        .map_err(builder_error)?;
+    gen_phi.add_incoming(&[(&reused_gen, reuse_end), (&fresh_gen, fresh_end)]);
+    Ok((
+        id_phi.as_basic_value().into_int_value(),
+        gen_phi.as_basic_value().into_int_value(),
+    ))
+}
+
+/// Release a finished generator's row: free the frame, retire the id, and put
+/// the row on the free list.
+///
+/// Only ever reached from `emit_generator_step`, and only for a generator that
+/// just reported done. A *suspended* generator's frame is exactly what has to
+/// survive, and one abandoned mid-iteration is the collector's problem rather
+/// than this one.
+fn emit_release_gen_row<'ctx>(
+    state: &CompilerState<'ctx>,
+    id: IntValue<'ctx>,
+) -> Result<(), String> {
+    for (table, label) in [
+        (state.gen_values_ptr, "gen_free_values"),
+        (state.gen_tags_ptr, "gen_free_tags"),
+    ] {
+        let slot = emit_id_table_slot(state, table, state.ptr_type.into(), id, label)?;
+        let buffer = state
+            .builder
+            .build_load(state.ptr_type, slot, label)
+            .map_err(builder_error)?
+            .into_pointer_value();
+        state
+            .builder
+            .build_call(state.free_fn, &[buffer.into()], "")
+            .map_err(builder_error)?;
+        // Nulled rather than left dangling: the row stays addressable while it
+        // sits on the free list, and a null buffer is the readable state for
+        // anything that later walks the table looking for frames to trace.
+        state
+            .builder
+            .build_store(slot, state.ptr_type.const_null())
+            .map_err(builder_error)?;
+    }
+
+    let done_slot = gen_i32_slot(state, state.gen_done_flags_ptr, id, "gen_done_flag_slot")?;
+    state
+        .builder
+        .build_store(done_slot, state.i32_type.const_int(1, false))
+        .map_err(builder_error)?;
+
+    // Masked to the id's generation bits, the way the runtime's tables bump
+    // theirs: the counter wraps after 2^21 reuses of one row, which is the
+    // trade `runtime/pyib_id.h` describes.
+    let gen_slot = gen_i32_slot(state, state.gen_generation_ptr, id, "gen_generation_slot")?;
+    let generation = state
+        .builder
+        .build_load(state.i32_type, gen_slot, "gen_generation")
+        .map_err(builder_error)?
+        .into_int_value();
+    let bumped = state
+        .builder
+        .build_int_add(
+            generation,
+            state.i32_type.const_int(1, false),
+            "gen_generation_next",
+        )
+        .map_err(builder_error)?;
+    let wrapped = state
+        .builder
+        .build_and(
+            bumped,
+            state.i32_type.const_int(ID_GEN_MASK, false),
+            "gen_generation_wrapped",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(gen_slot, wrapped)
+        .map_err(builder_error)?;
+
+    let head = state
+        .builder
+        .build_load(state.i32_type, state.gen_free_head_ptr, "gen_free_head")
+        .map_err(builder_error)?
+        .into_int_value();
+    let link_slot = gen_i32_slot(state, state.gen_state_ptr, id, "gen_free_link_slot")?;
+    state
+        .builder
+        .build_store(link_slot, head)
+        .map_err(builder_error)?;
+    let biased = state
+        .builder
+        .build_int_add(id, state.i32_type.const_int(1, false), "gen_free_head_next")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(state.gen_free_head_ptr, biased)
+        .map_err(builder_error)?;
+    Ok(())
+}
+
 /// Build a generator: reserve an id, allocate its frame, store the arguments
 /// into the parameter slots, and leave it at resume point 0.
 ///
@@ -104,28 +339,7 @@ pub(crate) fn emit_make_generator<'ctx>(
         .cloned()
         .ok_or_else(|| format!("'{qualname}' is not a generator"))?;
 
-    let id = state
-        .builder
-        .build_load(state.i32_type, state.next_gen_id_ptr, "gen_id")
-        .map_err(builder_error)?
-        .into_int_value();
-    let next = state
-        .builder
-        .build_int_add(id, state.i32_type.const_int(1, false), "next_gen_id")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(state.next_gen_id_ptr, next)
-        .map_err(builder_error)?;
-    emit_grow_id_table(
-        state,
-        id,
-        state.gen_table_capacity_ptr,
-        &[state.gen_values_ptr, state.gen_tags_ptr],
-        &[state.gen_kind_ptr, state.gen_state_ptr, state.gen_sp_ptr],
-        INITIAL_GEN_TABLE_CAPACITY,
-        "gen",
-    )?;
+    let (id, generation) = emit_take_gen_row(state)?;
 
     let values = state
         .builder
@@ -188,6 +402,34 @@ pub(crate) fn emit_make_generator<'ctx>(
         .builder
         .build_store(sp_slot, state.i32_type.const_zero())
         .map_err(builder_error)?;
+    // Live from here until it runs off the end. A reused row arrives with this
+    // set from its previous occupant, and a fresh one arrives holding whatever
+    // `realloc` left, so it is written either way rather than assumed.
+    let done_slot = gen_i32_slot(state, state.gen_done_flags_ptr, id, "gen_done_flag_slot")?;
+    state
+        .builder
+        .build_store(done_slot, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+
+    // Every local's tag is cleared before the arguments go in, and the reason is
+    // the collector rather than the body: `mark_roots` traces this region on a
+    // suspended generator, and a slot the body has not written yet would
+    // otherwise be read as whatever `malloc` left. TAG_FLOAT is 0, so a zeroed
+    // slot traces as a number and marks nothing. Only the locals are cleared --
+    // the buffers' remaining slots are headroom that nothing traces.
+    for index in 0..info.local_count {
+        let tag_slot = emit_frame_slot(
+            state,
+            tags,
+            state.i32_type.into(),
+            index,
+            "gen_local_tag_init",
+        )?;
+        state
+            .builder
+            .build_store(tag_slot, state.i32_type.const_zero())
+            .map_err(builder_error)?;
+    }
 
     // The arguments become the first locals, which is where `LOAD_FAST` will
     // look for them once the body starts.
@@ -226,8 +468,9 @@ pub(crate) fn emit_make_generator<'ctx>(
     let _ = unit;
 
     Ok(RuntimeValue::new(
-        // generator table id, generation 0 (the generator table never recycles)
-        emit_pack_id(state, id, state.i32_type.const_zero(), "gen_id_f64")?,
+        // The row's generation travels in the handle: this is the one table the
+        // emitter recycles, so an id has to name an occupant rather than a row.
+        emit_pack_id(state, id, generation, "gen_id_f64")?,
         tag_const(state, TAG_GENERATOR),
     ))
 }
@@ -298,25 +541,123 @@ pub(crate) fn emit_generator_step<'ctx>(
         return Err("no generators in this program".to_owned());
     }
 
-    // generator table id
+    // generator table id, and the generation the handle was issued against
     let id = emit_id_index(state, generator.payload(), "gen_step_id")?;
+    let generation = emit_id_generation(state, generator.payload(), "gen_step_generation")?;
+
+    // In the *entry* block, not here, and that is not a style point. A step is
+    // emitted inside the loop that drives the generator, and an alloca is only
+    // released when its function returns -- so an alloca left here grows the
+    // driving frame by a slot per step. A module body that builds generators in
+    // a loop overflowed its stack on that alone, at 200,000 iterations, in the
+    // one configuration where these survive: `PYIB_SANITIZE=1` builds without
+    // linking the runtime's bitcode, and without it the optimiser does not
+    // promote them away. In the entry block they are promotable everywhere and
+    // the frame is one slot whatever the loop count.
+    let (value_ptr, tag_ptr) = {
+        let resume = state
+            .builder
+            .get_insert_block()
+            .ok_or_else(|| "missing block while stepping a generator".to_owned())?;
+        let entry = function
+            .get_first_basic_block()
+            .ok_or_else(|| "a generator step in a function with no entry block".to_owned())?;
+        match entry.get_first_instruction() {
+            Some(first) => state.builder.position_before(&first),
+            None => state.builder.position_at_end(entry),
+        }
+        let value_ptr = state
+            .builder
+            .build_alloca(state.f64_type, "gen_step_value")
+            .map_err(builder_error)?;
+        let tag_ptr = state
+            .builder
+            .build_alloca(state.i32_type, "gen_step_tag")
+            .map_err(builder_error)?;
+        state.builder.position_at_end(resume);
+        (value_ptr, tag_ptr)
+    };
+    let live_bb = state.context.append_basic_block(function, "gen_step_live");
+    let finished_bb = state.context.append_basic_block(function, "gen_step_finished");
+    let after_bb = state.context.append_basic_block(function, "gen_step_after");
+    let join_bb = state.context.append_basic_block(function, "gen_step_join");
+    let trap_bb = state.context.append_basic_block(function, "gen_step_unknown");
+
+    // Stepping a generator that already finished is legal Python -- `next()` on
+    // an exhausted one raises `StopIteration` again -- and here it is also the
+    // shape a *stale* handle takes, because a finished generator's row has been
+    // released and may already hold someone else's frame. Both are the same
+    // question: does this handle still name a live occupant of the row? A
+    // generation mismatch says the row moved on; the flag covers the window
+    // before it is reused. Either way the answer is done, with no call made.
+    let row_generation_slot =
+        gen_i32_slot(state, state.gen_generation_ptr, id, "gen_step_generation_slot")?;
+    let row_generation = state
+        .builder
+        .build_load(state.i32_type, row_generation_slot, "gen_step_row_generation")
+        .map_err(builder_error)?
+        .into_int_value();
+    let same_occupant = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            generation,
+            row_generation,
+            "gen_step_same_occupant",
+        )
+        .map_err(builder_error)?;
+    let done_flag_slot = gen_i32_slot(state, state.gen_done_flags_ptr, id, "gen_step_done_slot")?;
+    let done_flag = state
+        .builder
+        .build_load(state.i32_type, done_flag_slot, "gen_step_done_flag")
+        .map_err(builder_error)?
+        .into_int_value();
+    let still_running = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            done_flag,
+            state.i32_type.const_zero(),
+            "gen_step_still_running",
+        )
+        .map_err(builder_error)?;
+    let alive = state
+        .builder
+        .build_and(same_occupant, still_running, "gen_step_alive")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(alive, live_bb, finished_bb)
+        .map_err(builder_error)?;
+
+    // An exhausted generator yields nothing, which is `None` -- what CPython's
+    // `StopIteration` carries when a generator has already returned.
+    state.builder.position_at_end(finished_bb);
+    let exhausted = none_value(state);
+    state
+        .builder
+        .build_store(value_ptr, exhausted.payload())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(tag_ptr, exhausted.tag())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(state.gen_done_ptr, state.i32_type.const_int(1, false))
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(join_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(live_bb);
     let kind_slot = gen_i32_slot(state, state.gen_kind_ptr, id, "gen_step_kind_slot")?;
     let kind = state
         .builder
         .build_load(state.i32_type, kind_slot, "gen_step_kind")
         .map_err(builder_error)?
         .into_int_value();
-
-    let after_bb = state.context.append_basic_block(function, "gen_step_after");
-    let value_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "gen_step_value")
-        .map_err(builder_error)?;
-    let tag_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "gen_step_tag")
-        .map_err(builder_error)?;
-    let trap_bb = state.context.append_basic_block(function, "gen_step_unknown");
 
     let mut cases = Vec::new();
     for (index, name) in &candidates {
@@ -376,7 +717,40 @@ pub(crate) fn emit_generator_step<'ctx>(
     state.builder.position_at_end(trap_bb);
     emit_trap(state, "pyib: value is not a generator")?;
 
+    // The step ran. If it reported done the frame is finished with, so the two
+    // buffers are freed and the row goes back on the free list here -- at the
+    // one place that knows both the id and the outcome. Everything the value
+    // being returned needs is already in the allocas, so nothing survives the
+    // free. A generator abandoned *before* it finishes never reaches this and
+    // is what the collector is still owed.
     state.builder.position_at_end(after_bb);
+    let done = state
+        .builder
+        .build_load(state.i32_type, state.gen_done_ptr, "gen_step_done")
+        .map_err(builder_error)?
+        .into_int_value();
+    let finished = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            done,
+            state.i32_type.const_zero(),
+            "gen_step_finished",
+        )
+        .map_err(builder_error)?;
+    let release_bb = state.context.append_basic_block(function, "gen_step_release");
+    state
+        .builder
+        .build_conditional_branch(finished, release_bb, join_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(release_bb);
+    emit_release_gen_row(state, id)?;
+    state
+        .builder
+        .build_unconditional_branch(join_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(join_bb);
     Ok(RuntimeValue::new(
         state
         .builder

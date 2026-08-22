@@ -190,7 +190,7 @@ The root set is therefore:
 | module globals | a table of `(value, tag)` pointers the compiler emits; it already knows every one, `collect_module_globals` builds the list |
 | the safepoint's live values | the loop header's block parameters, pushed one call each by the emitted code. The iterator is one of them, and its payload is the container being walked |
 | region logs | read through `pyib_region_tracked_at`. Empty at a module-body safepoint, and read anyway |
-| generator frames | *not reachable.* The tables are the generated module's, so a program with a generator in it is not collected at all |
+| generator frames | the frame buffers, the `kind` and `done` columns and the id watermark, all handed over by `pyib_gc_register_generators` because the tables are the generated module's. Every unfinished row's locals are traced, whether or not anything can still reach the generator |
 | exception state | `pyib_exc_value`, `pyib_exc_current_value`, and the message, args and cause columns, registered from `main` |
 | `os.environ` | the dict's index, registered by pointer (`pyib_gc_register_environ`) and marked `PYIB_TAG_DICT`. A generation-0 id: the dict lives for the whole program |
 | instances | the object table's `attrs` column, read directly — it is `containers.c`'s own table now, so there is nothing to register. Swept like the other four: a row whose class is negative is free and skipped |
@@ -673,13 +673,15 @@ immediately. The suite is the safety net that makes this tractable.
    per loop and *drops the safepoint* if it ever fails, so the argument going
    stale costs reclamation rather than correctness.
 
-   Three features take a whole program out of collection, each because it keeps
-   ids somewhere the runtime cannot read: a **generator**'s frame is two buffers
-   the generated module owns, **`os.environ`** is a dict in a module-internal
-   global rather than a named one, and an **argparser** holds its strings in a
-   compile-time registry. Each is a root that could be registered the way the
-   object and exception tables are; until one is, not collecting is the honest
-   answer.
+   Three features used to take a whole program out of collection, each because
+   it kept ids somewhere the runtime could not read: a **generator**'s frame is
+   two buffers the generated module owns, **`os.environ`** is a dict in a
+   module-internal global rather than a named one, and an **argparser** holds
+   its strings in a compile-time registry. All three are registered roots now
+   and `collector_safe` is gone with them, so a program containing a generator
+   collects exactly as well as one without: the same leaking module-level list
+   loop measures 6412K at 200k and 15452K at 1.6M with a generator in the
+   program, against 6420K and 15440K without one.
 
    **What the restriction costs, plainly:** a loop inside a function never
    collects. That is the shape regions already reclaim, and the case this
@@ -709,19 +711,74 @@ immediately. The suite is the safety net that makes this tractable.
   structures it wants a fourth column on `Sig`, which is the right place for
   it: one row per runtime function is already the single source of truth the
   emitter and the C agree through.
-- ~~**Three features are not collected.**~~ **Two of three are.** `os.environ` is a
-  dict in a module-internal global, and an argparser keeps its argument names in
-  a compile-time registry, so neither was a root the collector could read and a
-  program using either got no safepoint at all. The env dict is now registered
-  by pointer to its index (a generation-0 id, since the dict lives forever) and
+- ~~**Three features are not collected.**~~ **All three are, and
+  `collector_safe` is gone.** `os.environ` is a dict in a module-internal
+  global, an argparser keeps its argument names in a compile-time registry, and
+  a **generator**'s frame is two heap buffers the generated module owns — none
+  of them a root the collector could read, and a program using any of them got
+  no safepoint at all rather than a wrong answer. The env dict is registered by
+  pointer to its index (a generation-0 id, since the dict lives forever) and
   marked as `PYIB_TAG_DICT`; an argparser's names were already interned string
   constants, permanently live below the sweep's watermark, so nothing more was
-  needed than dropping the term. A **generator's** frame is still not collected:
-  it is two heap buffers the generated module owns, sized per generator kind and
-  holding a mix of tagged values and raw iterator state, with no maintained
-  stack pointer and no per-generator "finished" flag — tracing it is a real
-  design problem, not a registration call, and it remains its own worklist
-  entry.
+  needed than dropping the term; and the generator tables are handed over by
+  `pyib_gc_register_generators`, which takes the *address* of each table global
+  rather than the table, because they are realloc'd as they grow.
+
+  **The design problem this was held back for was mostly an artefact of the old
+  emitter.** The account here said a frame "holds a mix of tagged values and raw
+  iterator state" with "no maintained stack pointer", so a tracer would have to
+  walk two regions and stop at `pyib_gen_sp[id]`. In the IR backend none of that
+  is true: `degen` spills everything that has to cross a suspension into
+  ordinary *locals*, the step function keeps its own operand stack in allocas,
+  and `pyib_gen_sp` is written once at construction and never again — it is 0
+  for the life of every generator. So a frame's tagged region is exactly its
+  locals, `local_count` of them, and that number is grown to the lowered
+  function's local count before any unit compiles, which is what the emitter
+  hands the collector: one slot count per generator kind. The claim in the
+  previous revision that `pyib_gen_sp` "is maintained" was wrong in the other
+  direction and is corrected here.
+
+  Two details the walk does need. Frame slots the body has not written yet would
+  otherwise be traced as whatever `malloc` left, so construction clears the
+  locals' tags — TAG_FLOAT is 0, and a zeroed slot marks nothing. And the frames
+  are **roots**, not something marking reaches: every unfinished row is traced
+  whether or not anything can still reach the generator. That is why
+  `mark_value` still has no `PYIB_TAG_GENERATOR` case and why no cycle through a
+  generator needs breaking.
+
+  What it bought, measured: the same leaking module-level list loop in a program
+  that *also* defines a generator now measures 6412K at 200k iterations and
+  15452K at 1.6M, against 6420K and 15440K for the identical program without
+  one. Before, the first of those collected nothing at all.
+
+  **What is still owed is a generator abandoned part-way.** `for v in g(): break`
+  never reaches the step that would release the frame, and nothing sweeps a
+  generator row, so the frame leaks: 27.7MB at 200k abandoned generators and
+  106.3MB at 800k, against CPython's flat 10.4MB. Closing it means making a
+  generator id a *markable* value — `mark_value` recursing into the frame,
+  frames stopping being unconditional roots, and a sweep over the generator
+  table releasing the rows nothing marked. That is the next piece of work, not
+  a detail of this one.
+
+  **And a generator that finishes no longer leaks at all.** The table was the
+  last one whose ids only went up: `pyib_next_gen_id` was a bump counter with no
+  free list, so a program building generators in a loop grew a row *and* a frame
+  per generator ever made — 26.0MB at 200k and 99.6MB at 800k, against CPython's
+  flat 10.3MB, on a program whose live set is one generator at a time. It has a
+  free list now, threaded through the `state` column (a free row has no resume
+  point) with the head biased by one so the zero-initialised global reads as
+  empty, and `emit_generator_step` frees the two buffers and recycles the row at
+  the step that reports done. `generator_in_loop` in `tests/memory_growth.py`
+  measures 0.1 B/iter and is flat from 50k to 1.6M.
+
+  Reuse needs the row to be distinguishable from its previous occupant, so the
+  generator table mints a **generation** — the one emitted table that does, the
+  rest of the emitter's ids being generation 0. A handle to a finished generator
+  therefore names a row that has moved on, and `emit_generator_step` reads the
+  mismatch as *done* rather than trapping: `next()` on an exhausted generator is
+  `StopIteration` in CPython, which is exactly the same answer. That is what
+  makes the reuse invisible rather than merely fast, and `tests/generators.py`
+  drives an exhausted handle after later generators have taken its row.
 - ~~**The object table is the last one that only grows.**~~ **Done.** It was an
   `i32` class column and a `double` attrs column the generated module owned,
   minted inline by emitted code rather than by a runtime function, so there was

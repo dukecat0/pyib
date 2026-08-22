@@ -95,6 +95,37 @@ for i in range(6):
         held = e
 print(str(held))
 
+# A suspended generator's frame. The list `walk` is iterating is named by
+# nothing else: it was built at the call and lives in the generator's frame,
+# which is two heap buffers the generated module owns rather than anything the
+# runtime allocated. The safepoint at the top of the driving loop runs while the
+# generator is suspended, so a frame that is not a root means this list is swept
+# between two of its own elements.
+def walk(xs, label):
+    total = 0
+    for x in xs:
+        total = total + x
+        yield label + str(total)
+
+
+for text in walk([1, 2, 3, 4, 5, 6], "step "):
+    seen = text
+print(seen)
+
+
+# The same list, but held by a generator that has not been started yet and does
+# not run until six safepoints later. Calling a generator function allocates the
+# frame and stores the arguments into it without running a line of the body, so
+# between here and the loop below this list exists only as a slot in that frame
+# -- traced at every safepoint in between, or swept at the first.
+held_gen = walk([7, 8, 9], "held ")
+for i in range(6):
+    scratch = [i, i + 1]
+for text in held_gen:
+    seen = text
+print(seen)
+
+
 # A value that outlives the loop through a local of a *function* -- the case a
 # module-level safepoint is deliberately not asked about, since no function
 # frame is on the stack when it runs. It is here so that the restriction is

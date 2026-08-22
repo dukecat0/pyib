@@ -185,3 +185,34 @@ for k in keys_of({"x": 1, "y": 2}):
     print(k)
 for v in each((7, 8)):
     print(v)
+
+
+# An exhausted generator, driven again after later generators have been built.
+#
+# This is the one case the generator table's free list can get wrong. A
+# generator that runs off the end has its frame freed and its row recycled, so
+# `spent` below names a row that `reused` is now living in -- and a handle that
+# only carried a row index would drive *that* generator instead of reporting
+# done. What stops it is the generation the handle carries beside the index: it
+# is bumped when the row is released, so a handle to the previous occupant no
+# longer matches, and the mismatch reads as "finished", which is what an
+# exhausted generator is. CPython raises StopIteration here and prints nothing.
+spent = pair()
+for v in spent:
+    print(v)
+
+reused = with_args(5)
+for v in reused:
+    print(v)
+for v in spent:
+    print("a spent generator yielded", v)
+
+# And one abandoned part-way, whose row is *not* released -- the collector's to
+# reclaim, not the free list's. What matters here is that the generators built
+# after it are unaffected.
+abandoned = pair()
+for v in abandoned:
+    print(v)
+    break
+for v in pair():
+    print(v)

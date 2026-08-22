@@ -1333,12 +1333,43 @@ pub(crate) fn emit_id_index<'ctx>(
         .map_err(builder_error)
 }
 
+/// The generation an id was issued against -- the bits above the index, which
+/// `emit_id_index` masks off. The other half of `emit_pack_id`.
+///
+/// A table that reuses rows compares this against the row's own generation: a
+/// stale id keeps its index but not its generation, so the mismatch is what
+/// tells a reused row from the one the id was made for.
+pub(crate) fn emit_id_generation<'ctx>(
+    state: &CompilerState<'ctx>,
+    id: FloatValue<'ctx>,
+    name: &str,
+) -> Result<IntValue<'ctx>, String> {
+    let i64_type = state.context.i64_type();
+    let wide = state
+        .builder
+        .build_float_to_unsigned_int(id, i64_type, &format!("{name}_i64"))
+        .map_err(builder_error)?;
+    let shifted = state
+        .builder
+        .build_right_shift(wide, i64_type.const_int(32, false), false, &format!("{name}_shifted"))
+        .map_err(builder_error)?;
+    let masked = state
+        .builder
+        .build_and(shifted, i64_type.const_int(ID_GEN_MASK, false), &format!("{name}_masked"))
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_int_truncate(masked, state.i32_type, name)
+        .map_err(builder_error)
+}
+
 /// An id payload built from an index and a generation: the generation above bit
 /// 32, the index below it, as one exact double. The mirror of `emit_id_index`.
 ///
 /// The generation arrives already within `PYIB_ID_GEN_BITS`; the runtime's
-/// `pyib_id_pack` masks it again, and the emitter never mints a nonzero one --
-/// that is Task 3.
+/// `pyib_id_pack` masks it again. The generator table is the one emitted table
+/// that mints a nonzero generation, because it is the one the emitter reuses
+/// rows in; everything else the emitter hands out is generation 0.
 pub(crate) fn emit_pack_id<'ctx>(
     state: &CompilerState<'ctx>,
     index: IntValue<'ctx>,

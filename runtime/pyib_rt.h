@@ -523,6 +523,20 @@ void pyib_gc_register_exceptions(double *const *messages, double *const *args,
  * so it is registered by pointer to that index rather than through the module
  * globals table. */
 void pyib_gc_register_environ(const int32_t *env_dict_index);
+/* Generator frames. A suspended generator's locals are a pair of heap buffers
+ * the *generated module* owns, in tables it also owns, so every one of these is
+ * an address of one of its internal globals rather than a table this file can
+ * name -- and it is the address of the global, not the table, because the
+ * tables are realloc'd as they grow.
+ *
+ * `values` and `tags` are the per-row frame buffers; `kinds` says which
+ * generator function a row belongs to, which is what selects its slot count;
+ * `done` is 1 for a row whose generator has finished and whose buffers have
+ * been freed. `slot_counts` has one entry per generator *kind*, the number of
+ * frame slots that hold tagged locals, and `kind_count` is its length. */
+void pyib_gc_register_generators(double ***values, int32_t ***tags, int32_t **kinds,
+                                 int32_t **done, const int32_t *next_id,
+                                 const int32_t *slot_counts, int32_t kind_count);
 void pyib_gc_root_push(double value, int32_t tag);
 void pyib_gc_roots_reset(void);
 void pyib_gc_safepoint(void);
