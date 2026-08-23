@@ -26,7 +26,18 @@ is the shape to keep probing for: every P0 item was found
 that way rather than by a failing test, because a test that would have failed
 was a test nobody had written.
 
-**And read this third: the known crash from the last measurement is fixed.** An
+**And read this third.** **One known silent wrong answer is back**, found by
+probing `set_partition` after generator kwargs landed: a *recursive generator*
+taking keyword arguments yields partitions with corrupted contents — elements
+reversed, sublists reordered, a partition CPython never produces. Counts of
+partitions are right; the members are not. The kwargs binding itself is
+suspect (the recursion passes `forgive=forgive+1` positionally-and-by-name up
+the chain), but nothing has been pinned. Repro: the `pf(collection,
+minsize=1, forgive=0)` shape from Codon's `set_partition` — order and members
+diverge from CPython at three elements. This is P0: fix before trusting any
+generator that recurses.
+
+**And read this fourth: one known crash is fixed.** An
 instance stored into a local list, escaping through a returned element, then
 attribute-read, segfaulted on a clean tree — `float` in Codon's suite is that
 shape. The hole was directional: a read out of a container was marked owned

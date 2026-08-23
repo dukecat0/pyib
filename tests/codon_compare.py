@@ -79,11 +79,10 @@ DROP_SUBSTRINGS = (
     "t0 = time",
     "t1 = time",
     "t2 = time",
+    "t = time",
     "print(t1 - t0)",
     "print(time.time() - t0)",
-    # sum.py computes its elapsed time into a third variable, then prints it.
-    "= t2 -",
-    "print(t)",
+    "print(time.time() - t)",
 )
 
 TIMING_LINE = re.compile(r"^t\d+ *= *time")

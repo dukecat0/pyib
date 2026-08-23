@@ -5,8 +5,9 @@ pub(crate) fn known_tag_of(info: StackValueInfo<'_>) -> Option<u64> {
         .or_else(|| info.runtime.tag().get_zero_extended_constant())
 }
 
-/// `+` when neither operand's tag is known until runtime: concatenate if either
-/// side is a string, otherwise add. Mirrors the compile-time split above.
+/// `+` when neither operand's tag is known until runtime: concatenate if
+/// either side is a string, concatenate lists if either side is a list,
+/// otherwise add. Mirrors the compile-time split above.
 pub(crate) fn emit_dynamic_add<'ctx>(
     state: &mut CompilerState<'ctx>,
     lhs: RuntimeValue<'ctx>,
@@ -26,86 +27,121 @@ pub(crate) fn emit_dynamic_add<'ctx>(
         .build_alloca(state.i32_type, "add_result_tag")
         .map_err(builder_error)?;
     let concat_bb = state.context.append_basic_block(function, "add_concat");
+    let seq_concat_bb = state.context.append_basic_block(function, "add_seq_concat");
+    let seq_mixed_bb = state.context.append_basic_block(function, "add_seq_mixed");
     let numeric_bb = state.context.append_basic_block(function, "add_numeric");
     let after_bb = state.context.append_basic_block(function, "add_after");
 
-    let string_tag = tag_const(state, TAG_STRING);
-    let lhs_is_string = state
-        .builder
-        .build_int_compare(
+    // Which side is a sequence -- list or tuple payload, decided at run time.
+    let is_seq = |kind: &str, value: RuntimeValue<'ctx>| -> Result<IntValue<'ctx>, String> {
+        let as_list = state.builder.build_int_compare(
             inkwell::IntPredicate::EQ,
-            lhs.tag(),
-            string_tag,
-            "add_lhs_is_string",
-        )
-        .map_err(builder_error)?;
-    let rhs_is_string = state
-        .builder
-        .build_int_compare(
+            value.tag(),
+            tag_const(state, TAG_LIST),
+            &format!("add_{kind}_is_list"),
+        ).map_err(builder_error)?;
+        let as_tuple = state.builder.build_int_compare(
             inkwell::IntPredicate::EQ,
-            rhs.tag(),
-            string_tag,
-            "add_rhs_is_string",
-        )
-        .map_err(builder_error)?;
-    let either = state
-        .builder
+            value.tag(),
+            tag_const(state, TAG_TUPLE),
+            &format!("add_{kind}_is_tuple"),
+        ).map_err(builder_error)?;
+        state.builder.build_or(as_list, as_tuple, &format!("add_{kind}_is_seq"))
+            .map_err(builder_error)
+    };
+    let lhs_is_seq = is_seq("lhs", lhs)?;
+    let rhs_is_seq = is_seq("rhs", rhs)?;
+    let lhs_is_string = state.builder.build_int_compare(
+        inkwell::IntPredicate::EQ,
+        lhs.tag(),
+        tag_const(state, TAG_STRING),
+        "add_lhs_is_string",
+    ).map_err(builder_error)?;
+    let rhs_is_string = state.builder.build_int_compare(
+        inkwell::IntPredicate::EQ,
+        rhs.tag(),
+        tag_const(state, TAG_STRING),
+        "add_rhs_is_string",
+    ).map_err(builder_error)?;
+    let either_string = state.builder
         .build_or(lhs_is_string, rhs_is_string, "add_either_string")
         .map_err(builder_error)?;
-    state
-        .builder
-        .build_conditional_branch(either, concat_bb, numeric_bb)
+    let both_seq = state.builder
+        .build_and(lhs_is_seq, rhs_is_seq, "add_both_seq")
+        .map_err(builder_error)?;
+    let one_seq = state.builder
+        .build_xor(lhs_is_seq, rhs_is_seq, "add_one_seq")
+        .map_err(builder_error)?;
+
+    // Strings first; then, among non-strings: both sequences concatenate, a
+    // sequence mixed with a scalar traps (the numeric path would `fadd` an
+    // id), and plain numbers add.
+    let seq_check_bb = state.context.append_basic_block(function, "add_seq_check");
+    state.builder
+        .build_conditional_branch(either_string, concat_bb, seq_check_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(seq_check_bb);
+    state.builder
+        .build_conditional_branch(both_seq, seq_concat_bb, numeric_bb)
         .map_err(builder_error)?;
 
     state.builder.position_at_end(concat_bb);
     let concatenated = emit_runtime_concat(state, lhs, rhs)?;
-    state
-        .builder
-        .build_store(result_ptr, concatenated.payload())
+    state.builder.build_store(result_ptr, concatenated.payload()).map_err(builder_error)?;
+    state.builder.build_store(result_tag_ptr, concatenated.tag()).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+
+    state.builder.position_at_end(seq_concat_bb);
+    let joined = state.builder
+        .build_call(
+            state.rt.get("pyib_list_concat"),
+            &[lhs.payload().into(), rhs.payload().into()],
+            "add_seq_concat_call",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_list_concat returned void".to_owned())?
+        .into_float_value();
+    // The result follows the left operand's kind: tuple + tuple is a tuple.
+    let lhs_is_tuple = state.builder.build_int_compare(
+        inkwell::IntPredicate::EQ,
+        lhs.tag(),
+        tag_const(state, TAG_TUPLE),
+        "add_lhs_tag_select",
+    ).map_err(builder_error)?;
+    let seq_result_tag = state.builder
+        .build_select(lhs_is_tuple, tag_const(state, TAG_TUPLE), tag_const(state, TAG_LIST), "add_seq_result_tag")
         .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(result_tag_ptr, concatenated.tag())
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_unconditional_branch(after_bb)
-        .map_err(builder_error)?;
+    state.builder.build_store(result_ptr, joined).map_err(builder_error)?;
+    state.builder.build_store(result_tag_ptr, seq_result_tag).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
 
     state.builder.position_at_end(numeric_bb);
-    let sum = state
-        .builder
+    let sum = state.builder
         .build_float_add(lhs.payload(), rhs.payload(), "add_numeric_sum")
         .map_err(builder_error)?;
     // Two ints add to an int. `fib`'s `f(n-1) + f(n-2)` reaches exactly here --
     // both operands are call results, so neither tag is known while emitting --
     // and answering TAG_FLOAT made it print `55.0`.
     let sum_tag = emit_numeric_result_tag(state, "+", lhs, rhs)?;
-    state
-        .builder
-        .build_store(result_ptr, sum)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(result_tag_ptr, sum_tag)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_unconditional_branch(after_bb)
-        .map_err(builder_error)?;
+    state.builder.build_store(result_ptr, sum).map_err(builder_error)?;
+    state.builder.build_store(result_tag_ptr, sum_tag).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+
+    state.builder.position_at_end(seq_mixed_bb);
+    emit_trap(state, "pyib: cannot add a sequence and a non-sequence")?;
 
     state.builder.position_at_end(after_bb);
     Ok(RuntimeValue::new(
-        state
-        .builder
-        .build_load(state.f64_type, result_ptr, "add_result_load")
-        .map_err(builder_error)?
-        .into_float_value(),
-        state
-        .builder
-        .build_load(state.i32_type, result_tag_ptr, "add_result_tag_load")
-        .map_err(builder_error)?
-        .into_int_value(),
+        state.builder
+            .build_load(state.f64_type, result_ptr, "add_result_load")
+            .map_err(builder_error)?
+            .into_float_value(),
+        state.builder
+            .build_load(state.i32_type, result_tag_ptr, "add_result_tag_load")
+            .map_err(builder_error)?
+            .into_int_value(),
     ))
 }
 
@@ -396,16 +432,49 @@ pub(crate) fn emit_binary_op<'ctx>(
         return push_value(state, unit, value);
     }
 
-    // Neither tag is known at compile time, so `+` could be either numeric
-    // addition or concatenation -- decide at runtime. Without this, `a + b` on
-    // two function parameters always took the numeric path and silently added
-    // string *ids* together.
+    // Either tag unknown at compile time, so `+` could be numeric addition,
+    // string concatenation or sequence concatenation -- decide at runtime.
+    // Without this, `a + b` on two function parameters always took the numeric
+    // path and silently added string *ids* together; with only the rhs
+    // unknown, `smaller + [n]` over a generator's yielded lists `fadd`ed the
+    // list ids just as silently.
     if matches!(symbol, "+" | "+=")
-        && known_tag_of(lhs).is_none()
-        && known_tag_of(rhs).is_none()
+        && (known_tag_of(lhs).is_none() || known_tag_of(rhs).is_none())
     {
         let value = emit_dynamic_add(state, lhs.runtime, rhs.runtime)?;
         return push_value(state, unit, value);
+    }
+
+    // Sequence concatenation: `xs + ys` on two settled lists (or two settled
+    // tuples) is a fresh sequence with both runs of members -- which used to
+    // fall through to the numeric path below and silently `fadd` the two ids,
+    // a wrong answer no test caught because nothing concatenated lists.
+    // Mixed list-with-tuple is CPython's `TypeError`, refused here rather
+    // than guessed at.
+    if matches!(symbol, "+" | "+=")
+        && matches!(
+            (known_tag_of(lhs), known_tag_of(rhs)),
+            (Some(TAG_LIST), Some(TAG_LIST))
+                | (Some(TAG_TUPLE), Some(TAG_TUPLE))
+        )
+    {
+        let result_tag = match known_tag_of(lhs) {
+            Some(TAG_TUPLE) => tag_const(state, TAG_TUPLE),
+            _ => tag_const(state, TAG_LIST),
+        };
+        let out = state
+            .builder
+            .build_call(
+                state.rt.get("pyib_list_concat"),
+                &[lhs.runtime.payload().into(), rhs.runtime.payload().into()],
+                "seq_concat",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_list_concat returned void".to_owned())?
+            .into_float_value();
+        return push_value(state, unit, RuntimeValue::new(out, result_tag));
     }
     if matches!(symbol, "%" | "%=")
         && (lhs.known_string_id.is_some() || is_const_string_tag(state, lhs.runtime.tag()))

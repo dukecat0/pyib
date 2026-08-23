@@ -393,11 +393,20 @@ fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
         // list is on -- `[x] * 3` and `3 * [x]` are both lists of three. A
         // tuple count or a tuple result is not modelled; that falls to `Top`
         // below, where the emitter's own refusal catches it.
+        // `list * n` is repetition, and the result is a list whichever side the
+        // list is on -- `[x] * 3` and `3 * [x]` are both lists of three. A
+        // tuple count or a tuple result is not modelled; that falls to `Top`
+        // below, where the emitter's own refusal catches it.
         BinOp::Mul if (lhs == Tag::List && rhs.is_number())
             || (lhs.is_number() && rhs == Tag::List) =>
         {
             Tag::List
         }
+        // `xs + ys` on two sequences concatenates, and the result follows the
+        // left operand's kind -- a list plus a list is a list. Mixed with a
+        // tuple, `Top`: the emitter refuses rather than guesses.
+        BinOp::Add if lhs == Tag::List && rhs == Tag::List => Tag::List,
+        BinOp::Add if lhs == Tag::Tuple && rhs == Tag::Tuple => Tag::Tuple,
         // Elementwise, and the result is an array whatever the operator --
         // including a comparison, which is the one place in the language where
         // `==` does not give a bool. One array operand is enough: the other

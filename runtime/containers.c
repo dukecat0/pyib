@@ -603,6 +603,17 @@ void pyib_list_extend(double list, double source) {
     }
 }
 
+/* `xs + ys`: a fresh list with `xs`' members then `ys`' members. The caller
+ * tags the result -- list or tuple follows the left operand, which is what
+ * makes `[1] + (2,)`-shaped mistakes the emitter's business rather than ours.
+ * Extending onto a fresh row means neither input's buffer is touched. */
+double pyib_list_concat(double a, double b) {
+    double out = pyib_list_new();
+    pyib_list_extend(out, a);
+    pyib_list_extend(out, b);
+    return out;
+}
+
 /* Release one list's buffers, leaving an empty row behind.
  *
  * Here rather than in `regions.c` because the columns are this file's business:

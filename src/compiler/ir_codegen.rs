@@ -3329,9 +3329,6 @@ fn emit_inst<'ctx>(
         // after it: nothing can have raised yet.
         ir::Inst::MakeGenerator { dst, func: callee, args, kwnames } => {
             let qualname = resolve_ir_name(state, &scratch.module, callee);
-            if !kwnames.is_empty() {
-                return Err(format!("'{callee}' is a generator taking keyword arguments"));
-            }
             let supplied: Vec<StackValueInfo<'ctx>> = args
                 .iter()
                 .map(|arg| lookup(values, *arg, &func.name).map(|v| tagged_by(v, tags, *arg)))
