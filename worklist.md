@@ -175,18 +175,17 @@ six have landed — Task 13 is the campaign that keeps finding more of them.
 Codon ships thirteen benchmarks at `bench/codon/` in its repository. **Measured
 now by `tests/codon_compare.py` — the harness this task asked for, which
 fetches, adapts (timing and argv), compiles, runs beside CPython and reports —
-three run and match: `primes`, `fannkuch`, `binary_trees`.** The count is the
-deliverable; run the harness for the current number and per-benchmark reasons.
+five run and match: `primes`, `fannkuch`, `binary_trees`, `float`, `sum`.**
+The count is the deliverable; run the harness for the current number and
+per-benchmark reasons.
 
 The blockers, each verified by compiling the benchmark:
 
 | benchmark | now |
 |---|---|
-| `primes`, `fannkuch`, `binary_trees` | — run, match CPython |
-| `sum` | refuses: `print(t)` after timing-strip leaves an unbound global — an adaptation gap, not a compiler one |
-| `float` | `list * int` landed; now hits the known crash above (instance in a local list, returned) |
-| `word_count` | whitespace `str.split()` landed; iterating an open file (`for line in f:`) compiles and traps |
-| `spectral_norm` | `zip(u, v)` where the lattice joins the loop-carried `v` to `Top`; the counted-loop guard refuses |
+| `primes`, `fannkuch`, `binary_trees`, `float`, `sum` | — run, match CPython |
+| `word_count` | iterating an open file (`for line in f:`) compiles, then traps — see P6 |
+| `spectral_norm` | `enumerate()` over a value unpacked from a tuple parameter arrives `Bottom`; the counted-loop guard refuses unsettled iterables |
 | `mandelbrot` | complex numbers (`complex()`, `0j`, `abs(z))` |
 | `chaos`, `go` | the `random` module |
 | `taq` | the `statistics` module, and file iteration as `word_count` |
