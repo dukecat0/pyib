@@ -263,6 +263,17 @@ static uint32_t hash_at(double value, int32_t tag, int32_t depth) {
     case PYIB_TAG_DICT:
         return mix32((uint64_t)(uint32_t)tag);
 
+    /* A *frozen* set is hashable -- that is most of its reason to exist, since
+     * it can then be a dict key or a member of another set. Content, not the
+     * id: two equal frozensets built in different orders have different tables
+     * and must hash alike. A mutable set keeps the degenerate answer the other
+     * unhashable shapes use. */
+    case PYIB_TAG_SET:
+        if (pyib_set_is_frozen(value)) {
+            return pyib_frozenset_hash(value);
+        }
+        return hash_double(value) ^ mix32((uint64_t)(uint32_t)tag);
+
     /* Everything else -- objects, generators, ranges, files, None, classes --
      * compares by tag and payload, so that is what it hashes. */
     default:

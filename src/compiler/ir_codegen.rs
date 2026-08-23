@@ -366,6 +366,7 @@ fn walks_a_sequence(builtin: &ir::Builtin) -> bool {
             | ir::Builtin::Reversed
             | ir::Builtin::Map
             | ir::Builtin::Set
+            | ir::Builtin::Frozenset
     )
 }
 
@@ -1042,8 +1043,10 @@ ir::Inst::GetIter { iterable, .. } => {
                             | ir::Builtin::Exit
                             | ir::Builtin::Open
                             | ir::Builtin::Dict
-                            // `set()` is empty, `set(xs)` is from a sequence.
+                            // `set()` is empty, `set(xs)` is from a sequence;
+                            // frozenset has both forms too.
                             | ir::Builtin::Set
+                            | ir::Builtin::Frozenset
                             | ir::Builtin::Round
                             | ir::Builtin::Pow
                             | ir::Builtin::DivMod
@@ -1060,8 +1063,16 @@ ir::Inst::GetIter { iterable, .. } => {
                             args.len()
                         ));
                     }
-                    if matches!(builtin, ir::Builtin::Set) && args.len() > 1 {
-                        return Err(format!("set takes at most one argument, got {}", args.len()));
+                    if matches!(
+                        builtin,
+                        ir::Builtin::Set | ir::Builtin::Frozenset
+                    ) && args.len() > 1
+                    {
+                        return Err(format!(
+                            "{} takes at most one argument, got {}",
+                            builtin.name(),
+                            args.len()
+                        ));
                     }
                     // `open` takes a path and an optional literal mode.
                     if matches!(builtin, ir::Builtin::Open) && !(1..=2).contains(&args.len()) {
@@ -3686,6 +3697,13 @@ fn emit_inst<'ctx>(
                 ir::Builtin::Set => match bound.first() {
                     None => emit_set_new(state)?,
                     Some(sequence) => emit_set_from_list(state, sequence.runtime)?,
+                },
+                // The same table, built frozen. Anything iterable arrives as a
+                // list already, via `walks_a_sequence` -- including another
+                // set or a genexp.
+                ir::Builtin::Frozenset => match bound.first() {
+                    None => emit_frozenset_new(state)?,
+                    Some(sequence) => emit_frozenset_from_list(state, sequence.runtime)?,
                 },
                 ir::Builtin::Dict => {
                     let out = state

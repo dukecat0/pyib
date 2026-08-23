@@ -1,20 +1,19 @@
 # Worklist
 
-Two open tasks, each standalone: assume the reader has no context beyond the
-repository.
+One open campaign and one small item, each standalone: assume the reader has no
+context beyond the repository.
 
-Twenty-one tasks have been removed from this list because they landed: the
+Twenty-two tasks have been removed from this list because they landed: the
 sequence-repetition guard, `__str__`/`__repr__`/`__eq__`/`__len__` dispatch, the
 missing builtins, string and dict methods, a range bound to a variable, the
 append-built list's element type, f-string format specs, the sanitizers and
 ratchets in CI, both halves of the native-integer work, and both generator
 collection tasks (Task 9, which made frames reachable and recycled the rows of
 generators that finish, and Task 20, which swept the rows of the ones that do
-not), and Tasks 17, 18 and 19, which finished `numpy` v0. `set` landed too,
-leaving only `frozenset` behind it (Task 8), and Task 7 closed with `super()`
-and the two method decorators. Task 3 closed with decorators, Task 21 with
-generator expressions, and the notes that replaced them open this list; one of
-the two still open is marked HALF DONE and says what landed inside it.
+not), Tasks 17, 18 and 19, which finished `numpy` v0, and Task 8, which closed
+with `frozenset` beside `set`. Task 7 closed with `super()` and the two method
+decorators, Task 3 with decorators, Task 21 with generator expressions; the
+notes that replaced them open this list.
 
 **Read this first.** What is left is two capabilities and one campaign. Two
 things are new and worth knowing before picking any of them up: **there is no
@@ -277,51 +276,16 @@ CPython. Report the count of benchmarks that *run and match*, which is 1 today.
 
 ## P3 — what is left of a landed type
 
-### Task 8: `frozenset` — 🟡 HALF DONE (`set` landed; `frozenset` open)
-
-> **Landed:** `set` is a table of its own in `runtime/sets.c`, laid out like
-> CPython's `setobject.c`, so it iterates and prints in CPython's order rather
-> than in insertion order. Literals, comprehensions, `in`, `len`, iteration,
-> `add`/`discard`/`remove`/`clear`/`update`/`copy`, the four algebra methods and
-> their `|`/`&`/`-`/`^` spellings, `issubset`/`issuperset` and equality all
-> work. See DESIGN.md, *Sets*.
->
-> This task's own advice was **wrong and worth recording as wrong**: it said not
-> to try to match CPython's set order and to print `sorted(s)` instead. Matching
-> it turned out to be the cheaper option — the order falls out of transcribing
-> the table — and it is what `tests/sets.py` asserts. The one case that still
-> differs is a set *literal* whose members collide, because CPython folds it to a
-> marshalled frozenset constant whose layout is not recoverable from the members.
-
-**1. Target Module & Interfaces**
-- Target File / Path: `runtime/sets.c`, `src/ir/tags.rs`, `src/compiler/sets.rs`
-- What is missing: `frozenset` has no tag and no constructor. `frozenset(xs)` is
-  refused as an unknown builtin.
-
-**2. Implementation Requirements**
-1. Decide the representation *before* writing anything: a second tag, or a flag
-   on the existing set row. A flag is smaller and makes every set operation work
-   unchanged; a tag is what makes `type(x)` and printing (`frozenset({1, 2})`
-   rather than `{1, 2}`) distinguishable without reading the row.
-2. `frozenset()`, `frozenset(xs)`, and the mutation methods refusing on one.
-3. Printing: CPython renders an empty one as `frozenset()` and a populated one
-   as `frozenset({1, 2})` — the braces are inside the call.
-
-**3. Constraints & Edge Cases**
-- A frozenset is hashable, which a set is not, so it can be a dict key or a
-  member of another set. That is the reason to have one at all, and it means
-  `pyib_hash_value` needs a case — a *content* hash, since two equal frozensets
-  built in different orders have different tables. Deciding not to support that
-  is legitimate, but say so, because "a frozenset that cannot be a key" is most
-  of the point gone.
-- The literal-order gap above applies unchanged.
-
-**4. Verification**
-```bash
-cargo test -- --test-threads=1 && python3.12 tests/run_compare.py
-```
-Extend `tests/sets.py` rather than adding a file: the two types share a table
-and the interesting assertions are the ones that tell them apart.
+> **Task 8 has landed in full and is gone from this list** — `set`, and now
+> `frozenset` beside it. The set half reproduced CPython's table so the two
+> print alike; the frozenset half is a **flag on the row rather than a second
+> tag**, because every set operation then works unchanged and the questions
+> only the type answers are runtime reads anyway: printing, and hashability,
+> which is most of its reason to exist. Algebra takes the result's type from
+> the left operand; mutating methods raise `AttributeError` naming the method;
+> the content hash makes an equal pair one dict key however it was built. See
+> DESIGN.md, *frozenset*. `tests/sets.py` drives both types in one file, which
+> is where the interesting assertions live -- the ones that tell them apart.
 
 ---
 
@@ -387,6 +351,7 @@ have since landed and their rows are gone.
 | `**kwargs` on user functions — `'f' has no parameter named 'a'` | probe |
 | `generator.throw()` | `lower.rs` refusal |
 | A parameter-bounded `range` inside a generator — `def g(n): for i in range(n)` refuses with "a range whose bounds were built elsewhere" | found while landing Task 21 |
+| A string as the iterable of `list()`/`set()`/`tuple()`/`sorted()` — `set("abc")` dies with "internal error: list id 0 is out of range"; the conversion emitters read every payload as a list id | found while landing Task 8 |
 
 What the same probe run found *working*, which is worth recording because none
 of it is obvious from the refusals above: `xs[1:]`, `"ab" * 3`, `for k, v in
@@ -404,16 +369,12 @@ each when its blocker lands.
 Twenty tasks have landed and are gone from this list. What is left, in order:
 
 ```
-Task 8                            (breadth; independent of everything above)
 Task 13                           (a campaign against an external corpus)
 sorted(key=)                      (a callable argument, which Task 3 unblocked)
 ```
 
 - `sorted(key=)` is now a small item rather than a blocked one — a callable
   passed as an argument and called is exactly what the value dispatch does.
-- Task 8 is down to `frozenset`, and its own note records the advice it gave
-  that turned out to be wrong: matching CPython's set order was cheaper than
-  avoiding it.
 - **Task 13 is a campaign, not a change.** Its worth is the countable target.
   Treat the count as the deliverable and the individual features as the means.
 - **Nothing here is a performance task.** Task 16's leftovers — the six

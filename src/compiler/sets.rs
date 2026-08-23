@@ -87,6 +87,25 @@ pub(crate) fn emit_set_from_list<'ctx>(
     Ok(set_value(state, id))
 }
 
+/// `frozenset()` / `frozenset(xs)` -- the same table, built frozen.
+pub(crate) fn emit_frozenset_new<'ctx>(state: &CompilerState<'ctx>) -> Result<RuntimeValue<'ctx>, String> {
+    let id = call_f64(state, "pyib_frozenset_new", &[], "frozenset_new")?;
+    Ok(set_value(state, id))
+}
+
+pub(crate) fn emit_frozenset_from_list<'ctx>(
+    state: &CompilerState<'ctx>,
+    list: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = call_f64(
+        state,
+        "pyib_frozenset_from_list",
+        &[list.payload()],
+        "frozenset_from_list",
+    )?;
+    Ok(set_value(state, id))
+}
+
 /// `x in s`. Returns the `i1` the comparison emitters expect, so it drops into
 /// `emit_contains_op` beside the list and dict cases.
 pub(crate) fn emit_set_contains<'ctx>(
@@ -191,6 +210,7 @@ pub(crate) fn emit_set_method<'ctx>(
     let result = match name {
         "add" => {
             arity(1)?;
+            emit_frozen_mutation_check(state, unit, instruction, &receiver, name)?;
             call_bool(
                 state,
                 "pyib_set_add",
@@ -209,6 +229,7 @@ pub(crate) fn emit_set_method<'ctx>(
         // emitter raises.
         "discard" => {
             arity(1)?;
+            emit_frozen_mutation_check(state, unit, instruction, &receiver, name)?;
             call_bool(
                 state,
                 "pyib_set_discard",
@@ -223,6 +244,7 @@ pub(crate) fn emit_set_method<'ctx>(
         }
         "remove" => {
             arity(1)?;
+            emit_frozen_mutation_check(state, unit, instruction, &receiver, name)?;
             let removed = call_bool(
                 state,
                 "pyib_set_discard",
@@ -238,6 +260,7 @@ pub(crate) fn emit_set_method<'ctx>(
         }
         "clear" => {
             arity(0)?;
+            emit_frozen_mutation_check(state, unit, instruction, &receiver, name)?;
             state
                 .builder
                 .build_call(
@@ -250,6 +273,7 @@ pub(crate) fn emit_set_method<'ctx>(
         }
         "update" => {
             arity(1)?;
+            emit_frozen_mutation_check(state, unit, instruction, &receiver, name)?;
             state
                 .builder
                 .build_call(
@@ -340,5 +364,51 @@ fn emit_missing_set_member_check<'ctx>(
         "set.remove(x): x not in set",
     )?;
     state.builder.position_at_end(ok);
+    Ok(())
+}
+
+/// A mutating method on a frozenset: `AttributeError`, naming the method the
+/// way CPython's does. Emitted before the mutation rather than inside it --
+/// the runtime functions stay honest about sets and know nothing of
+/// frozenness -- and where a program has no exception machinery at all, a trap:
+/// silently skipping the mutation would be a wrong answer, which is one trade
+/// further than the missing-key silence on `remove` goes.
+fn emit_frozen_mutation_check<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    receiver: &RuntimeValue<'ctx>,
+    method: &str,
+) -> Result<(), String> {
+    let frozen = call_bool(
+        state,
+        "pyib_set_is_frozen",
+        &[receiver.payload().into()],
+        "set_is_frozen",
+    )?;
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "missing function for a set mutation"))?;
+    let frozen_bb = state.context.append_basic_block(function, "set_mutation_frozen");
+    let ok_bb = state.context.append_basic_block(function, "set_mutation_ok");
+    state
+        .builder
+        .build_conditional_branch(frozen, frozen_bb, ok_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(frozen_bb);
+    match state.uses_exceptions {
+        true => emit_raise_builtin(
+            state,
+            unit,
+            instruction,
+            EXC_CODE_ATTRIBUTE,
+            &format!("'frozenset' object has no attribute '{method}'"),
+        )?,
+        false => emit_trap(state, "pyib: cannot mutate a frozenset")?,
+    }
+    state.builder.position_at_end(ok_bb);
     Ok(())
 }

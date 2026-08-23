@@ -750,6 +750,12 @@ pub enum Builtin {
     Dict,
     /// `set()` and `set(xs)`: a fresh set, empty or filled from a sequence.
     Set,
+    /// `frozenset()` / `frozenset(xs)`: the same set table under the same
+    /// tag, with a row flag saying its members may not change. One tag rather
+    /// than two, because every set operation then works on both unchanged,
+    /// and the questions only the type answers -- printing, hashability --
+    /// are runtime reads anyway.
+    Frozenset,
     /// `repr(x)`: the same rendering the printer gives a container element,
     /// as a string value instead of a trip to stdout.
     Repr,
@@ -797,6 +803,7 @@ impl Builtin {
             Builtin::Zip => "zip",
             Builtin::Dict => "dict",
             Builtin::Set => "set",
+            Builtin::Frozenset => "frozenset",
             Builtin::Repr => "repr",
             Builtin::IsInstance => "isinstance",
             Builtin::Ord => "ord",
@@ -843,6 +850,7 @@ impl Builtin {
             "zip" => Some(Builtin::Zip),
             "dict" => Some(Builtin::Dict),
             "set" => Some(Builtin::Set),
+            "frozenset" => Some(Builtin::Frozenset),
             "repr" => Some(Builtin::Repr),
             "isinstance" => Some(Builtin::IsInstance),
             "ord" => Some(Builtin::Ord),

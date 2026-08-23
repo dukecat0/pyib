@@ -31,6 +31,7 @@ pub(crate) const EXC_CODE_INDEX: u64 = 5;
 pub(crate) const EXC_CODE_KEY: u64 = 6;
 pub(crate) const EXC_CODE_ARITHMETIC: u64 = 12;
 pub(crate) const EXC_CODE_LOOKUP: u64 = 13;
+pub(crate) const EXC_CODE_ATTRIBUTE: u64 = 14;
 /// `__cause__` of an exception raised without `from`.
 pub(crate) const EXC_NO_CAUSE: u64 = u32::MAX as u64;
 pub(crate) const INITIAL_EXC_TABLE_CAPACITY: u64 = 64;
@@ -53,6 +54,7 @@ static BUILTIN_EXCEPTIONS: &[(&str, u64)] = &[
     ("AssertionError", EXC_CODE_EXCEPTION),
     ("ArithmeticError", EXC_CODE_EXCEPTION),
     ("LookupError", EXC_CODE_EXCEPTION),
+    ("AttributeError", EXC_CODE_EXCEPTION),
 ];
 
 /// The names a program can write for a builtin exception class, `BaseException`
@@ -84,6 +86,14 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "pop from empty list",
         "list.remove(x): x not in list",
         "set.remove(x): x not in set",
+        // A mutation on a frozenset names the method, CPython's wording; one
+        // message per mutating method, since the table freezes before any
+        // unit compiles and these cannot be built on the fly.
+        "'frozenset' object has no attribute 'add'",
+        "'frozenset' object has no attribute 'discard'",
+        "'frozenset' object has no attribute 'remove'",
+        "'frozenset' object has no attribute 'clear'",
+        "'frozenset' object has no attribute 'update'",
         "substring not found",
         "string index out of range",
         crate::compiler::numpy_builtins::ARRAY_INDEX_MESSAGE,

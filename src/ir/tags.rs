@@ -275,7 +275,9 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         Builtin::Pow => Tag::Number,
         Builtin::DivMod => Tag::Tuple,
         Builtin::Dict => Tag::Dict,
-        Builtin::Set => Tag::Set,
+        // The same set table; frozenness is a row flag the runtime reads, so
+        // the lattice has one set shape, not two.
+        Builtin::Set | Builtin::Frozenset => Tag::Set,
         Builtin::Repr => Tag::Str,
         Builtin::IsInstance => Tag::Bool,
         Builtin::Ord => Tag::Int,

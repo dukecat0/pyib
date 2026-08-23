@@ -62,6 +62,11 @@ int32_t *pyib_set_masks = NULL;
 int32_t *pyib_set_used = NULL;
 static int32_t *pyib_set_fill = NULL;
 uint32_t *pyib_set_gens = NULL;
+/* Whether the row is a frozenset. A flag rather than a second tag, because
+ * every set operation then works unchanged and the two questions only the type
+ * answers -- printing, and hashability -- are runtime reads anyway. See
+ * DESIGN.md, *frozenset*. */
+static int8_t *pyib_set_frozen = NULL;
 
 int32_t pyib_next_set_id = 0;
 int32_t pyib_set_table_capacity = 0;
@@ -147,6 +152,7 @@ __attribute__((noinline)) static int32_t set_fresh_row(void) {
         pyib_set_used = realloc(pyib_set_used, (size_t)capacity * sizeof(int32_t));
         pyib_set_fill = realloc(pyib_set_fill, (size_t)capacity * sizeof(int32_t));
         pyib_set_gens = realloc(pyib_set_gens, (size_t)capacity * sizeof(uint32_t));
+        pyib_set_frozen = realloc(pyib_set_frozen, (size_t)capacity * sizeof(int8_t));
         pyib_set_table_capacity = capacity;
     }
     pyib_set_gens[id] = 0;
@@ -182,8 +188,26 @@ double pyib_set_new(void) {
     int32_t id = set_take_row();
     pyib_set_used[id] = 0;
     pyib_set_fill[id] = 0;
+    /* A recycled row arrives with whatever its previous occupant was. */
+    pyib_set_frozen[id] = 0;
     set_alloc_table(id, PYIB_SET_MINSIZE);
     return pyib_id_pack((uint32_t)id, pyib_set_gens[id]);
+}
+
+double pyib_frozenset_new(void) {
+    double id = pyib_set_new();
+    pyib_set_frozen[pyib_set_index(id)] = 1;
+    return id;
+}
+
+bool pyib_set_is_frozen(double id_value) {
+    return pyib_set_frozen[pyib_set_index(id_value)] != 0;
+}
+
+double pyib_frozenset_from_list(double list_value) {
+    double result = pyib_set_from_list(list_value);
+    pyib_set_frozen[pyib_set_index(result)] = 1;
+    return result;
 }
 
 /* --------------------------------------------------------------- the table */
@@ -450,6 +474,11 @@ double pyib_set_from_list(double list_value) {
 
 double pyib_set_union(double a, double b) {
     double result = pyib_set_new();
+    /* The result takes the *left* operand's type, as CPython's operators and
+     * methods both do -- `frozenset | set` is a frozenset, `set | frozenset` a
+     * set. `.copy()` is a union with an empty set, so it inherits the same
+     * way. */
+    pyib_set_frozen[pyib_set_index(result)] = pyib_set_is_frozen(a);
     set_add_all_from_set(result, a);
     set_add_all_from_set(result, b);
     return result;
@@ -461,6 +490,7 @@ double pyib_set_intersection(double a_value, double b_value) {
     int32_t a = pyib_set_index(a_value);
     int32_t slots = pyib_set_masks[a] + 1;
     double result = pyib_set_new();
+    pyib_set_frozen[pyib_set_index(result)] = pyib_set_is_frozen(a_value);
     for (int32_t i = 0; i < slots; i++) {
         int32_t tag = pyib_set_tags[a][i];
         if (tag == PYIB_SET_EMPTY || tag == PYIB_SET_DUMMY) {
@@ -477,6 +507,7 @@ double pyib_set_difference(double a_value, double b_value) {
     int32_t a = pyib_set_index(a_value);
     int32_t slots = pyib_set_masks[a] + 1;
     double result = pyib_set_new();
+    pyib_set_frozen[pyib_set_index(result)] = pyib_set_is_frozen(a_value);
     for (int32_t i = 0; i < slots; i++) {
         int32_t tag = pyib_set_tags[a][i];
         if (tag == PYIB_SET_EMPTY || tag == PYIB_SET_DUMMY) {
@@ -524,6 +555,33 @@ bool pyib_set_equal(double a, double b) {
         return false;
     }
     return pyib_set_issubset(a, b);
+}
+
+/* A frozenset's content hash, which is what makes it usable as a dict key or a
+ * member of another set -- the reason the type exists. CPython's algorithm,
+ * transcribed: an order-independent combination of the members' hashes, so two
+ * equal frozensets built in different orders hash alike even though their
+ * tables differ. The members' hashes are already stored in the table, so this
+ * is one pass over them and no re-hashing -- and no recursion either, since a
+ * member that is itself a frozenset was content-hashed on insertion. */
+uint32_t pyib_frozenset_hash(double id_value) {
+    int32_t id = pyib_set_index(id_value);
+    int32_t slots = pyib_set_masks[id] + 1;
+    uint64_t hash = 0;
+    for (int32_t i = 0; i < slots; i++) {
+        int32_t tag = pyib_set_tags[id][i];
+        if (tag == PYIB_SET_EMPTY || tag == PYIB_SET_DUMMY) {
+            continue;
+        }
+        uint64_t member = (uint64_t)pyib_set_hashes[id][i];
+        hash ^= (member ^ 5983829485769677ULL) * 3343181985761437ULL;
+    }
+    /* -1 is CPython's error sentinel; the constant is what its own hash falls
+     * back to in that case. */
+    if (hash == (uint64_t)-1) {
+        hash = 5983829485769677ULL;
+    }
+    return (uint32_t)(hash ^ (hash >> 32));
 }
 
 /* --------------------------------------------------------------- reclamation */

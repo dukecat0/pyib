@@ -95,3 +95,80 @@ print(sorted(numbers), sum(numbers), min(numbers), max(numbers), len(numbers))
 print(sorted(list(numbers)), any({0, 1}), all({0, 1}))
 
 print(dedupe([1, 2, 1, 3, 2]))
+
+
+# --- frozenset ----------------------------------------------------------------
+#
+# The same set table under the same tag, with a row flag saying its members may
+# not change. One flag rather than a second tag is why every line above works on
+# both unchanged: algebra takes the *left* operand's type at runtime, printing
+# and hashability read the flag where they run.
+
+frozen = frozenset([3, 1, 2])
+print(frozen)
+# An empty one renders as the bare constructor, braces inside the call for a
+# populated one -- both exactly as CPython prints them.
+print(frozenset())
+print(len(frozen), 2 in frozen, 9 in frozen)
+
+# Construction from anything iterable: a list, another set, or a genexp (which
+# arrives as a list already).
+print(sorted(frozenset([4, 4, 1])))
+print(sorted(frozenset({6, 5})))
+print(frozenset(x * x for x in range(4)))
+
+# Algebra with a set on either side: the result follows the LEFT operand.
+mutable = {2, 3}
+print(frozen | mutable, mutable | frozen)
+print(frozenset() | mutable, mutable & frozenset())
+print(sorted(frozen - mutable), sorted(mutable - frozen), sorted(frozen ^ mutable))
+print(frozen.union(mutable), sorted(mutable.union(frozen)))
+# A copy keeps the type it was copied from.
+print(frozen.copy())
+
+# Equality ignores frozenness entirely, as in CPython.
+print(frozen == {3, 1, 2}, frozen == frozenset([1]), {1, 2} == frozenset([1, 2]))
+
+# Hashable, which is most of its reason to exist: a dict key and a member of
+# another set. The hash is over the *members*, so equal sets built in different
+# orders find the same entry.
+keyed = {}
+keyed[frozenset([7, 8])] = "seventy-eight"
+keyed[frozenset([8, 7])] = "rebuilt"
+print(keyed[frozenset([7, 8])], keyed[frozenset([8, 7])])
+box = set()
+box.add(frozenset([1, 2]))
+print(frozenset([2, 1]) in box, frozenset([1]) in box)
+
+# `|=` rebinds rather than mutates, so it is legal on a frozenset and the
+# result follows the left side.
+rebound = frozenset([1])
+rebound |= {2}
+print(rebound)
+still_mutable = {1}
+still_mutable |= frozenset([2])
+print(sorted(still_mutable))
+
+# Mutating methods refuse, naming the method the way CPython's AttributeError
+# does -- and refuse before anything moves.
+try:
+    frozen.add(9)
+except AttributeError as error:
+    print("add:", error)
+try:
+    frozen.discard(1)
+except AttributeError as error:
+    print("discard:", error)
+try:
+    frozen.remove(1)
+except AttributeError as error:
+    print("remove:", error)
+try:
+    frozen.update([4])
+except AttributeError as error:
+    print("update:", error)
+try:
+    frozen.clear()
+except AttributeError as error:
+    print("clear:", error)
+print(frozen)

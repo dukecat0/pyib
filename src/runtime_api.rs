@@ -346,6 +346,13 @@ runtime_api! {
     // CPython prints. `to_list` is how every walk reaches it, which is what
     // keeps a second iterator protocol out of codegen.
     fn pyib_set_new() -> F64;
+    // A frozenset is the same set table with a row flag set; one tag, so every
+    // set operation works unchanged. `frozenset_hash` is the content hash that
+    // makes it usable as a dict key or a member of another set.
+    fn pyib_frozenset_new() -> F64;
+    fn pyib_frozenset_from_list(list: F64) -> F64;
+    fn pyib_set_is_frozen(id: F64) -> Bool;
+    fn pyib_frozenset_hash(id: F64) -> I32;
     fn pyib_set_add(id: F64, key: F64, tag: I32) -> Bool;
     fn pyib_set_contains(id: F64, key: F64, tag: I32) -> Bool;
     fn pyib_set_discard(id: F64, key: F64, tag: I32) -> Bool;

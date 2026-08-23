@@ -476,6 +476,10 @@ extern int32_t pyib_next_set_id;
 extern int32_t pyib_set_table_capacity;
 
 double pyib_set_new(void);
+double pyib_frozenset_new(void);
+double pyib_frozenset_from_list(double list);
+bool pyib_set_is_frozen(double id);
+uint32_t pyib_frozenset_hash(double id);
 bool pyib_set_add(double id, double key, int32_t tag);
 bool pyib_set_contains(double id, double key, int32_t tag);
 bool pyib_set_discard(double id, double key, int32_t tag);

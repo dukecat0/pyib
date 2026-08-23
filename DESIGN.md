@@ -773,6 +773,25 @@ orders have different tables. A discarded slot becomes a dummy so probes that
 ran past it still terminate. The collector marks a set's members by walking its
 slots, and a region releases a set the way it releases a dict.
 
+**frozenset is a flag, not a type.** One row column (`pyib_set_frozen`) rather
+than a second tag, because every set operation then works on both unchanged --
+and the questions only the *type* answers are runtime reads anyway: printing
+(`frozenset({1, 2})`, braces inside the call) checks the flag in the printer,
+and hashability checks it in `pyib_hash_value`. The algebra operators take the
+result's frozenness from the **left** operand, which is CPython's rule for both
+the operators and the methods (`frozenset | set` stays a frozenset), and
+`.copy()` inherits through being a union with an empty set. Mutating methods
+raise `AttributeError` naming the method, checked *before* the mutation -- the
+runtime functions stay honest about sets and know nothing of frozenness.
+Hashability is most of the point: a frozenset's content hash combines its
+members' *stored* hashes order-independently (CPython's algorithm), so equal
+frozensets built in different orders are one dict key and one member of another
+set, with no re-hashing and no recursion -- a member that is itself a frozenset
+was content-hashed when it was inserted. A mutable set keeps the degenerate
+id-shaped hash every other unhashable shape uses; pyib does not police
+hashability of dict keys, and a program that keys on a mutable set is one
+CPython rejects anyway.
+
 ## Arrays
 
 Added because `numpy` is the import that ends a compile, and the two ways of

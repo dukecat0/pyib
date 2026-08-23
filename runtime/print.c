@@ -170,8 +170,11 @@ static void print_array(pyib_render *r, double id) {
  * the slots here, so the printer and the interpreter loop cannot disagree about
  * which members a set has. */
 static void print_set(pyib_render *r, double id_value) {
+    /* `frozenset` renders with the braces inside the call, and an empty one as
+     * the bare constructor -- both exactly as CPython prints them. */
+    int32_t frozen = pyib_set_is_frozen(id_value);
     if (pyib_set_length(id_value) == 0) {
-        render_text(r, "set()");
+        render_text(r, frozen ? "frozenset()" : "set()");
         return;
     }
     double members = pyib_set_to_list(id_value);
@@ -180,6 +183,9 @@ static void print_set(pyib_render *r, double id_value) {
     const double *values = pyib_list_value_ptrs[id];
     const int32_t *tags = pyib_list_tag_ptrs[id];
 
+    if (frozen) {
+        render_text(r, "frozenset(");
+    }
     render_text(r, "{");
     for (int32_t i = 0; i < length; i++) {
         if (i > 0) {
@@ -188,6 +194,9 @@ static void print_set(pyib_render *r, double id_value) {
         print_element(r, values[i], tags[i]);
     }
     render_text(r, "}");
+    if (frozen) {
+        render_text(r, ")");
+    }
     pyib_list_release(members);
 }
 
