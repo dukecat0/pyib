@@ -183,8 +183,7 @@ The blockers, each verified by compiling the benchmark:
 
 | benchmark | now |
 |---|---|
-| `primes`, `fannkuch`, `binary_trees`, `float`, `sum` | — run, match CPython |
-| `word_count` | iterating an open file (`for line in f:`) compiles, then traps — see P6 |
+| `primes`, `fannkuch`, `binary_trees`, `float`, `sum`, `word_count` | — run, match CPython |
 | `spectral_norm` | `enumerate()` over a value unpacked from a tuple parameter arrives `Bottom`; the counted-loop guard refuses unsettled iterables |
 | `mandelbrot` | complex numbers (`complex()`, `0j`, `abs(z))` |
 | `chaos`, `go` | the `random` module |
@@ -351,7 +350,7 @@ have since landed and their rows are gone.
 | `**kwargs` on user functions — `'f' has no parameter named 'a'` | probe |
 | `generator.throw()` | `lower.rs` refusal |
 | A parameter-bounded `range` inside a generator — `def g(n): for i in range(n)` refuses with "a range whose bounds were built elsewhere" | found while landing Task 21 |
-| Iterating an open file with `.split()` inside the loop — `for line in f:` compiles, then traps; no classes involved, pre-existing | found while fixing the escape crash |
+| ~~Iterating an open file with `.split()` inside the loop~~ — **landed**: a read-open file converts to its lines at `GET_ITER`; see DESIGN.md-adjacent note in `runtime/strings.c` and `tests/file_reading.py` | found while fixing the escape crash |
 | A string as the iterable of `list()`/`set()`/`tuple()`/`sorted()` — `set("abc")` dies with "internal error: list id 0 is out of range"; the conversion emitters read every payload as a list id | found while landing Task 8 |
 
 What the same probe run found *working*, which is worth recording because none
