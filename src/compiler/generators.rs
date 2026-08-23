@@ -18,8 +18,10 @@
 //! `yield from` is `SEND` plus `END_SEND` (see `emit_send`), which drives a
 //! sub-iterator through the same two entry points a `for` loop uses.
 //!
-//! Not modelled: `send()` with a value of its own, `throw()`, `close()`, and
-//! generator expressions.
+//! Not modelled: `send()` with a value of its own, and `throw()`. A generator
+//! expression is a generator unit like any other; what builds it lives in the
+//! lowerer's `MAKE_FUNCTION`/`CALL` handling, and what drains one into a list
+//! for the sequence builtins is `emit_drain_generator` below.
 
 use super::*;
 
@@ -811,6 +813,63 @@ pub(crate) fn emit_tagged_return<'ctx>(
         .build_return(Some(&packed))
         .map_err(builder_error)?;
     Ok(())
+}
+
+/// Drain a generator into a fresh list, stepping it until it reports done.
+///
+/// This is what puts a generator within reach of `sum`, `list`, `sorted`,
+/// `any` and their peers: each of those reads list tables directly, and a
+/// generator id read as a list id was exactly the crash that proved the gap --
+/// reachable before any genexp existed, since `list(g())` compiles to the same
+/// shape. Eager rather than lazy, which is the same trade `map` already makes.
+pub(crate) fn emit_drain_generator<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    generator: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while draining a generator".to_owned())?;
+
+    let payload = allocate_list(state, unit)?;
+
+    let loop_bb = state.context.append_basic_block(function, "drain_loop");
+    let item_bb = state.context.append_basic_block(function, "drain_item");
+    let after_bb = state.context.append_basic_block(function, "drain_done");
+    state
+        .builder
+        .build_unconditional_branch(loop_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(loop_bb);
+    let item = emit_generator_step(state, generator)?;
+    let done = emit_generator_done(state)?;
+    let finished = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            done,
+            state.context.bool_type().const_int(0, false),
+            "drain_finished",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(finished, after_bb, item_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(item_bb);
+    let list = RuntimeValue::new(payload, tag_const(state, TAG_LIST));
+    emit_list_append_value(state, unit, list, item)?;
+    state
+        .builder
+        .build_unconditional_branch(loop_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(after_bb);
+    Ok(RuntimeValue::new(payload, tag_const(state, TAG_LIST)))
 }
 
 /// Whether the last `emit_generator_step` finished the generator.

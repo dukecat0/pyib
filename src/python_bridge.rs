@@ -133,8 +133,31 @@ def vararg_name(code_obj):
     return code_obj.co_varnames[index]
 
 
-def convert_code(code_obj, module, is_package):
-    qualname = getattr(code_obj, "co_qualname", code_obj.co_name)
+def convert_code(code_obj, module, is_package, seen, rename_from="", rename_to=""):
+    original = getattr(code_obj, "co_qualname", code_obj.co_name)
+    # Sibling units of one scope can share a qualname -- two genexps in the
+    # same expression are both `<genexpr>` -- and pyib keys every table by
+    # this name, where a collision would make the second construction build
+    # the first one's body. Compiler-generated names (whose *simple* name is
+    # one of the `<...>` spellings no program can reference) get a numeric
+    # suffix in code-object order, which is the order their MAKE_FUNCTIONs
+    # run. A repeated *written* name keeps its spelling: two defs of one name
+    # are Python's shadowing, and keeping the last of them is deliberate --
+    # see tests/redefinition.py.
+    #
+    # A rename has to reach a renamed unit's *children*: CPython derives a
+    # nested unit's qualname from the parent's original path (`<genexpr>.8`'s
+    # child is `<genexpr>.<genexpr>`, whatever the parent was renamed to), so
+    # the prefix is rewritten on the way down -- which is also what keeps the
+    # lowerer's scope-based resolution able to find the child at all.
+    display = original
+    if rename_from and original.startswith(rename_from):
+        display = rename_to + original[len(rename_from):]
+    count = seen.get(original, 0)
+    qualname = display
+    if count and code_obj.co_name.startswith("<"):
+        qualname = display + "." + str(count)
+    seen[original] = count + 1
     units = [
         {
             # Qualified by module *and* by enclosing scope, so neither two
@@ -142,7 +165,7 @@ def convert_code(code_obj, module, is_package):
             "name": module + ":" + qualname,
             "module": module,
             "simple_name": code_obj.co_name,
-            "is_module_body": qualname == "<module>",
+            "is_module_body": original == "<module>",
             # Relative imports resolve against the importing module's package,
             # which is the module itself for a package's __init__ and its
             # parent otherwise -- so the compiler needs to know which this is.
@@ -165,9 +188,13 @@ def convert_code(code_obj, module, is_package):
         }
     ]
 
+    # Each scope counts its own repeats, so a child's siblings cannot shift
+    # another scope's numbering.
+    children = {}
     for const in code_obj.co_consts:
         if hasattr(const, "co_code"):
-            units.extend(convert_code(const, module, is_package))
+            units.extend(convert_code(const, module, is_package, children,
+                                      original + ".", qualname + "."))
 
     return units
 
@@ -305,7 +332,7 @@ def load(module, file_path, is_package):
 
     tree = EraseAnnotations().visit(tree)
     ast.fix_missing_locations(tree)
-    units.extend(convert_code(compile(tree, str(file_path), "exec"), module, is_package))
+    units.extend(convert_code(compile(tree, str(file_path), "exec"), module, is_package, {}))
 
 
 load(main_module, path, False)

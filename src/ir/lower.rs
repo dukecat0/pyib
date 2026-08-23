@@ -308,6 +308,16 @@ fn ir_index_for_depth(
     })
 }
 
+/// A genexp a `MAKE_FUNCTION` built, waiting for the `CALL 0` that builds its
+/// generator.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct PendingGenexp {
+    /// The value the `MakeFunction` pushed.
+    value: ValueId,
+    /// The unit the generator's body lives in.
+    func: String,
+}
+
 /// `xs[a:b:c]`'s three operands, as values rather than as a slice object.
 #[derive(Clone, Copy)]
 struct PendingSlice {
@@ -371,6 +381,28 @@ struct Lowering<'a> {
     /// decorator applied to the class, which is handed exactly this value, and
     /// which has to be refused rather than allowed to decorate a zero.
     class_placeholders: HashSet<ValueId>,
+    /// The genexps this unit has `MAKE_FUNCTION`d and not yet called.
+    ///
+    /// CPython builds a generator expression as a nested unit and calls it
+    /// immediately: `MAKE_FUNCTION`, the outermost iterable, `GET_ITER`,
+    /// `CALL 0`. That call belongs to the genexp rather than to whatever callee
+    /// is pending -- which is the *enclosing* consumer's (`sum`), or the NULL
+    /// marker a module-level genexp pushes -- so the construction is recorded
+    /// here and closed at its call. A stack, because one genexp's iterable can
+    /// be another genexp, whose construction nests inside this one's.
+    pending_genexp: Vec<PendingGenexp>,
+    /// The iterators a `GET_ITER` produced in this unit.
+    ///
+    /// Every `FOR_ITER` follows a `GET_ITER` except the one inside a genexp
+    /// body, which drives the `.0` parameter the caller iterated already. This
+    /// set tells the two apart.
+    iter_values: BTreeSet<ValueId>,
+    /// How many `MAKE_FUNCTION`s each resolved unit name has seen.
+    ///
+    /// Sibling genexps share one qualname and the bridge suffixes the repeats;
+    /// this is how a `MAKE_FUNCTION` asks for its own instance. See
+    /// `resolve_unit_instance`.
+    unit_instances: HashMap<String, usize>,
 }
 
 /// The local a closure body keeps its cells in. Not a Python identifier, so it
@@ -1227,6 +1259,9 @@ pub fn lower_unit(
         pending_slice: None,
         cells: HashSet::new(),
         class_placeholders: HashSet::new(),
+        pending_genexp: Vec::new(),
+        iter_values: BTreeSet::new(),
+        unit_instances: HashMap::new(),
     };
 
     // Reachable blocks in reverse postorder. Anything else is dead code, and
@@ -1700,6 +1735,84 @@ fn lower_terminator(
     Ok(())
 }
 
+/// Whether the block before `header` ends by handing it a fresh iterator.
+///
+/// The ordinary loop shape: the run before the header ends with a `GET_ITER`
+/// whose result is exactly what its jump carries in. When that is what the
+/// header is reading -- under whatever parameter name the edge minted -- the
+/// `FOR_ITER` needs nothing synthesized.
+fn predecessor_ends_with_get_iter(lowering: &Lowering<'_>, header: BlockId) -> bool {
+    let index = header.0 as usize;
+    if index == 0 {
+        return false;
+    }
+    let pred = lowering.func.block(BlockId(index as u32 - 1));
+    let Terminator::Jump { target, args } = &pred.term else {
+        return false;
+    };
+    *target == header
+        && matches!(
+            (&pred.insts.last(), args.last()),
+            (Some(Inst::GetIter { dst, .. }), Some(arg)) if dst == arg
+        )
+}
+
+/// A `GetIter` for a loop whose iterable arrived ready-iterated, placed where a
+/// `GET_ITER` would have been: in the block *before* the loop header.
+///
+/// The genexp shape is fixed bytecode -- `.0` loaded, then `FOR_ITER` -- so the
+/// predecessor is the run immediately before this one, ending in an
+/// unconditional jump here. The stand-in goes at that block's end, and the
+/// edge into the header computes its result instead of passing the raw
+/// parameter through; the header reads it under the parameter name it always
+/// had. Anything else -- a conditional edge in, several forward edges -- is
+/// refused rather than approximated, because each of them would need real edge
+/// threading to keep the setup off the back edges.
+fn synthesize_loop_iterator(
+    lowering: &mut Lowering<'_>,
+    header: BlockId,
+    instruction: &PyInstruction,
+) -> Result<(), LowerError> {
+    let index = header.0 as usize;
+    if index == 0 {
+        return Err(lowering.refuse(
+            Some(instruction),
+            "FOR_ITER with no GET_ITER has no block before it",
+        ));
+    }
+    let pred = BlockId(index as u32 - 1);
+    let (target, args) = match &lowering.func.block(pred).term {
+        Terminator::Jump { target, args } => (*target, Some(args.clone())),
+        _ => (pred, None),
+    };
+    if target != header || args.is_none() {
+        return Err(lowering.refuse(
+            Some(instruction),
+            "FOR_ITER with no GET_ITER does not follow an unconditional jump to it",
+        ));
+    }
+    let args = args.expect("matched Jump above");
+    if args.is_empty() {
+        return Err(lowering.refuse(
+            Some(instruction),
+            "the jump into FOR_ITER carries nothing to iterate",
+        ));
+    }
+
+    let dst = lowering.func.new_value();
+    let iterable = *args.last().expect("checked non-empty above");
+    let pred_block = lowering.func.block_mut(pred);
+    pred_block.insts.push(Inst::GetIter { dst, iterable });
+    match &mut pred_block.term {
+        Terminator::Jump { args, .. } => {
+            let top = args.last_mut().expect("checked non-empty above");
+            *top = dst;
+        }
+        _ => unreachable!("matched Jump above"),
+    }
+    Ok(())
+}
+
 /// `FOR_ITER`: step the iterator, and pick between the body and the exit.
 ///
 /// The iterator stays on the stack on *both* edges -- CPython leaves it there
@@ -1735,9 +1848,44 @@ fn lower_for_iter(
         lowering.pop(instruction)?;
     }
 
-    // The iterator is on top; it stays there on both paths.
-    let Some(&iter) = lowering.stack.last() else {
-        return Err(lowering.refuse(Some(instruction), "FOR_ITER with no iterator"));
+    // The iterator is on top; it stays there on both paths. Every `FOR_ITER`
+    // follows a `GET_ITER` except the one inside a genexp body: CPython hands
+    // the nested unit its outermost iterable *already iterated*, as the `.0`
+    // parameter, so there is no `GET_ITER` to have run.
+    //
+    // Telling the two apart: a `GET_ITER` immediately before a `FOR_ITER`
+    // leaves its result either on this very stack (`iter_values`) or riding
+    // the edge from the block before, where it is the last instruction that
+    // block lowered. A `.0` parameter has neither -- and it is the one shape
+    // that needs the stand-in.
+    //
+    // The stand-in cannot go into *this* block. A generator's loop header is
+    // re-entered across every suspension -- the resume block jumps back to the
+    // `FOR_ITER` -- so an instruction here runs once per step, and a counted
+    // loop's setup among them resets the position to zero each time: the
+    // generator yielded its first element forever. Every working generator has
+    // its `GET_ITER` in the block *before* the header for exactly this reason,
+    // so the synthesized one goes there too, replacing the value on the edge
+    // into the header. The back edges stay legal without any threading: they
+    // carry their own copy of the stack, and by then the iterator rides block
+    // parameters rather than anyone's definition.
+    let iter = match lowering.stack.last() {
+        Some(&found)
+            if lowering.iter_values.contains(&found)
+                || predecessor_ends_with_get_iter(lowering, block) =>
+        {
+            found
+        }
+        Some(_) => {
+            // `found` is the header's parameter for the iterator; rewriting the
+            // predecessor's edge to produce a fresh `GetIter` result re-points
+            // that parameter at real loop state without touching anything
+            // here. The terminator keeps reading the parameter -- a value
+            // defined in another block would be the verifier's first refusal.
+            synthesize_loop_iterator(lowering, block, instruction)?;
+            *lowering.stack.last().expect("checked above")
+        }
+        None => return Err(lowering.refuse(Some(instruction), "FOR_ITER with no iterator")),
     };
     let carried = lowering.stack.clone();
 
@@ -1806,7 +1954,47 @@ fn nested_unit_name(lowering: &Lowering<'_>, simple: &str) -> Option<String> {
         format!("{module}:{scope}.{simple}"),
     ]
     .into_iter()
-    .find(|candidate| lowering.symbols.is_static_callee(candidate))
+    // A generator is not a *static* callee -- it is built rather than called,
+    // which is why `is_static_callee` excludes it -- but its unit exists all
+    // the same, and resolution here wants any unit the compile emits.
+    .find(|candidate| lowering.symbols.names_unit(candidate))
+}
+
+/// The instance of `base` this `MAKE_FUNCTION` builds, when siblings share the
+/// name.
+///
+/// Two genexps in one scope are both `<genexpr>` in CPython's bytecode; the
+/// bridge suffixes those repeats (`<genexpr>.1`, ...) in code-object order,
+/// which is the order their `MAKE_FUNCTION`s run. This counts occurrences per
+/// base and asks for the same suffix -- for the same names only, decided by
+/// the last segment being one of the `<...>` spellings no program can write.
+/// A written name repeated is Python's shadowing, not a collision, and keeps
+/// every instance naming the same unit (`tests/redefinition.py`). A count with
+/// no suffixed unit behind it means the two sides disagree about how many
+/// there are, so the plain name is kept rather than guessed around.
+fn resolve_unit_instance(lowering: &mut Lowering<'_>, base: &str) -> String {
+    let count = lowering.unit_instances.entry(base.to_owned()).or_insert(0);
+    let nth = *count;
+    *count += 1;
+    // The unit's own name is what follows the last `:` (module separator) or
+    // `.` (scope separator) -- whichever comes last. `<genexpr>` has no dot in
+    // its qualified form at all, so the colon must count.
+    let anonymous = base
+        .rsplit(|c| c == '.' || c == ':')
+        .next()
+        .is_some_and(|simple| simple.starts_with('<'));
+    let result = match (nth, anonymous) {
+        (0, _) | (_, false) => base.to_owned(),
+        (nth, true) => {
+            let candidate = format!("{base}.{nth}");
+            if lowering.symbols.names_unit(&candidate) {
+                candidate
+            } else {
+                base.to_owned()
+            }
+        }
+    };
+    result
 }
 
 fn const_from(instruction: &PyInstruction) -> Option<Const> {
@@ -3115,6 +3303,7 @@ fn lower_inst(
                 .block_mut(block)
                 .insts
                 .push(Inst::GetIter { dst, iterable });
+            lowering.iter_values.insert(dst);
             lowering.push(dst);
         }
         // Pops the iterator the exhausted edge carried through. Purely a stack
@@ -3301,13 +3490,27 @@ fn lower_inst(
             // off a `MAKE_FUNCTION`, and for the same reason.
             let qualified = nested_unit_name(lowering, &name)
                 .unwrap_or_else(|| lowering.symbols.resolve(&lowering.unit.module, &name));
+            let qualified = resolve_unit_instance(lowering, &qualified);
             let dst = lowering.func.new_value();
             let inst = match cells {
-                Some(cells) => Inst::MakeClosure { dst, func: qualified, cells },
-                None => Inst::MakeFunction { dst, func: qualified },
+                Some(cells) => Inst::MakeClosure { dst, func: qualified.clone(), cells },
+                None => Inst::MakeFunction { dst, func: qualified.clone() },
             };
             lowering.func.block_mut(block).insts.push(inst);
             lowering.push(dst);
+            // A generator function's value is *built*, never run -- and a genexp
+            // is exactly that shape, called immediately by the convention the
+            // `CALL` arm below closes. Recording it here rather than reading the
+            // shape at the `CALL` is what keeps a pending callee of an
+            // *enclosing* call (`sum` in `sum(x * x for x in xs)`) out of the
+            // way: by the time that call arrives there is no guessing about
+            // which callee stack slot it belongs to.
+            if lowering.symbols.is_generator(&qualified) {
+                lowering.pending_genexp.push(PendingGenexp {
+                    value: dst,
+                    func: qualified,
+                });
+            }
         }
         // Names the trailing arguments of the next `CALL`, with no stack
         // effect of its own.
@@ -3339,6 +3542,47 @@ fn lower_inst(
             let kwnames = lowering.pending_kwnames.take().unwrap_or_default();
             if kwnames.len() > args.len() {
                 return Err(lowering.refuse(Some(instruction), "more keyword names than arguments"));
+            }
+            // A genexp's `CALL 0`, closing the construction its
+            // `MAKE_FUNCTION` opened. The callable is the thing two below and
+            // the iterator is the thing one below -- the same no-NULL
+            // convention a decorator uses -- but what makes the shape safe to
+            // read here is the *record*, not the convention: the value two
+            // below has to be exactly the one the `MAKE_FUNCTION` pushed,
+            // which cannot be true of any other call. Nothing else may be
+            // consumed: the callee still pending belongs to an enclosing call
+            // (`sum` in `sum(x * x for x in xs)`) or to the NULL marker a
+            // module-level genexp pushes, and both stay put.
+            //
+            // A zero-argument call whose shape does not match leaves the
+            // record alone rather than clearing it: the iterable's own
+            // computation can hold a zero-argument call (`tick()`), and the
+            // record's value id cannot match anything but its own genexp.
+            let closes_genexp = argc == 0
+                && kwnames.is_empty()
+                && lowering.stack.len() >= 2
+                && lowering
+                    .pending_genexp
+                    .last()
+                    .is_some_and(|pending| {
+                        pending.value == lowering.stack[lowering.stack.len() - 2]
+                    });
+            if closes_genexp {
+                let pending =
+                    lowering.pending_genexp.pop().expect("matched the top record above");
+                let iterable = lowering.pop(instruction)?;
+                // The function value itself: consumed by the call, as CPython's
+                // stack effect says, and never read again.
+                lowering.pop(instruction)?;
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::MakeGenerator {
+                    dst,
+                    func: pending.func,
+                    args: vec![iterable],
+                    kwnames,
+                });
+                lowering.push(dst);
+                return Ok(());
             }
             // A `CALL` with nothing pending is CPython's other calling
             // convention, and `@decorator` is what emits it: the callable is

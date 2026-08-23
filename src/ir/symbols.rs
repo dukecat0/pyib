@@ -210,6 +210,15 @@ impl Symbols {
         key
     }
 
+    /// Whether `qualname` names a unit this compile emits at all -- a plain
+    /// function, a class's method, or a generator. `is_static_callee` answers
+    /// the narrower call-graph question and deliberately excludes generators;
+    /// name *resolution* wants both, because a genexp inside a genexp has to
+    /// find the inner unit by its qualname.
+    pub fn names_unit(&self, qualname: &str) -> bool {
+        self.emitted_units.contains(qualname)
+    }
+
     /// Whether `qualname` is a function a static call can seed parameters for.
     ///
     /// A generator is excluded deliberately: it is built with a different shape

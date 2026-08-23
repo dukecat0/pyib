@@ -1,9 +1,9 @@
 # Worklist
 
-Three open tasks, in dependency order, each standalone: assume the reader has no
-context beyond the repository.
+Two open tasks, each standalone: assume the reader has no context beyond the
+repository.
 
-Twenty tasks have been removed from this list because they landed: the
+Twenty-one tasks have been removed from this list because they landed: the
 sequence-repetition guard, `__str__`/`__repr__`/`__eq__`/`__len__` dispatch, the
 missing builtins, string and dict methods, a range bound to a variable, the
 append-built list's element type, f-string format specs, the sanitizers and
@@ -12,9 +12,9 @@ collection tasks (Task 9, which made frames reachable and recycled the rows of
 generators that finish, and Task 20, which swept the rows of the ones that do
 not), and Tasks 17, 18 and 19, which finished `numpy` v0. `set` landed too,
 leaving only `frozenset` behind it (Task 8), and Task 7 closed with `super()`
-and the two method decorators. Task 3 closed with decorators, and the note that
-replaced it opens P1; one of the three still open is marked HALF DONE and says
-what landed inside it.
+and the two method decorators. Task 3 closed with decorators, Task 21 with
+generator expressions, and the notes that replaced them open this list; one of
+the two still open is marked HALF DONE and says what landed inside it.
 
 **Read this first.** What is left is two capabilities and one campaign. Two
 things are new and worth knowing before picking any of them up: **there is no
@@ -100,58 +100,44 @@ CRLF and WSL's git reports every line of every file as changed.
 >   behind.
 >
 > Still refused, each by name: a decorated **method** (the class table is built
-> structurally, so the wrapper is no longer a method of any class), a wrapper
-> taking `*args`, and generator expressions — which is the task below.
+> structurally, so the wrapper is no longer a method of any class) and a wrapper
+> taking `*args`. Generator expressions were the third and have since landed —
+> see below.
 
-### Task 21: Generator expressions
-
-**1. Target Module & Interfaces**
-- Target File / Path: `src/ir/lower.rs`, `src/ir/degen.rs`
-- Signatures & Types Needed: none new. A genexp is a nested unit that
-  `RETURN_GENERATOR`s, so both halves — the nested-unit machinery and the
-  generator rewrite — already exist; what is missing is the shape that joins
-  them.
-
-**2. Implementation Requirements**
-
-`sum(x * x for x in range(5))` compiles to `MAKE_FUNCTION` of the genexp's code,
-`GET_ITER` on the outermost iterable, and `CALL 0` — the same no-`PUSH_NULL`
-convention a decorator uses, with the iterator riding in the NULL's slot. Two
-things refuse today, and they are the two ends of the same feature:
-
-1. **The call.** The pending callee of the *enclosing* call (`sum`) is still on
-   the callee stack when the genexp's `CALL 0` arrives, so it is popped by the
-   wrong call and the refusal names the wrong function: `sum takes one argument,
-   got 0`. The decorator path handles this convention only when nothing is
-   pending, deliberately — a pending callee sits at an offset each shape
-   measures differently. This one needs the genexp recognised at its
-   `MAKE_FUNCTION`, not at the `CALL`.
-2. **The body.** `g = (x * x for x in range(4))` gets past the call and refuses
-   in `degen` with `%1 has no iterator state`: the unit's iterable arrives as an
-   *argument* (CPython passes `.0`), where every generator `degen` rewrites owns
-   the loop it drives.
-
-Landing either alone is worth nothing — the call with no body refuses later, the
-body with no call is unreachable — so treat them as one change.
-
-**3. Constraints & Edge Cases**
-- A generator function used as a value is a standing refusal, and a genexp is
-  one: calling it builds a frame rather than running a body. Whatever resolves
-  the call has to build the generator, not dispatch it through the function
-  switch.
-- `sum(...)`, `list(...)`, `max(...)` over a genexp are the shapes that make
-  this worth having; a genexp bound to a name and iterated is the same feature
-  with the consumer written out.
-- Dict and set comprehensions already landed and are *inlined* rather than
-  nested, so they are not downstream of this.
-
-**4. Verification**
-```bash
-cargo build --release && cargo test --release -- --test-threads=1
-python3.12 tests/run_compare.py
-```
-Add `tests/generator_expressions.py`: a genexp consumed by `sum`, one bound to a
-name and iterated, one with a condition, and one nested inside a function.
+> **Task 21 has landed and is gone from this list** — generator expressions.
+> The task's two ends were exactly the right diagnosis, and each took one
+> mechanism:
+>
+> * **The call is recognised at its `MAKE_FUNCTION`.** A unit the symbols name
+>   a generator opens a recorded construction; the next zero-argument call
+>   whose value-two-below is exactly that record's function closes it into a
+>   `MakeGenerator` with the iterator as `.0` — and nothing else is touched,
+>   which is what keeps the enclosing consumer's pending callee (`sum`) put. A
+>   stack of records, because one genexp's iterable can be another genexp.
+>   Siblings share CPython's `<genexpr>` qualname, so the bridge suffixes
+>   repeats (`<genexpr>.1`, ...) in code-object order and a per-unit occurrence
+>   counter at `MAKE_FUNCTION` asks for its own — compiler-generated names
+>   only, because a repeated *written* name is Python's shadowing
+>   (`tests/redefinition.py`), and a renamed parent carries its children's
+>   qualnames with it.
+> * **The body gets a synthesized `GetIter`, in the block before the loop
+>   header.** CPython hands the unit its outermost iterable already iterated,
+>   so there is no `GET_ITER` — and putting the stand-in in the header itself
+>   re-ran the counted-loop setup on every resume, which yielded the first
+>   element forever. Every working generator already keeps that instruction in
+>   a pre-header; the synthesized one goes where `GET_ITER` would have been,
+>   and the header reads it under the parameter name it always had.
+>
+> One pre-existing crash came with the territory: `sum`, `list`, `sorted`,
+> `any` and their peers read list tables directly, so any generator argument —
+> `list(g())` included, no genexp required — read its id as a list id and died
+> with an internal error. Those builtins now drain a generator argument into a
+> fresh list first (eager, like `map` already was). `tests/generator_expressions.py`
+> drives all of it, under `PYIB_GC_STRESS=1` too.
+>
+> Still refused, each by name: a decorated method, a `*args` wrapper, and —
+> found on the way, older than this task — `range(n)` inside a generator when
+> `n` is a parameter ("a range whose bounds were built elsewhere").
 
 ---
 
@@ -400,6 +386,7 @@ have since landed and their rows are gone.
 | Differential fuzzing — generate small random programs | `TODO.md:1255` |
 | `**kwargs` on user functions — `'f' has no parameter named 'a'` | probe |
 | `generator.throw()` | `lower.rs` refusal |
+| A parameter-bounded `range` inside a generator — `def g(n): for i in range(n)` refuses with "a range whose bounds were built elsewhere" | found while landing Task 21 |
 
 What the same probe run found *working*, which is worth recording because none
 of it is obvious from the refusals above: `xs[1:]`, `"ab" * 3`, `for k, v in
@@ -414,19 +401,14 @@ each when its blocker lands.
 
 ## Sequencing
 
-Nineteen tasks have landed and are gone from this list. What is left, in order:
+Twenty tasks have landed and are gone from this list. What is left, in order:
 
 ```
-Task 21  generator expressions   (what Task 3 left; the last nested-unit shape)
-         sorted(key=)            (a callable argument, which Task 3 unblocked)
-
 Task 8                            (breadth; independent of everything above)
 Task 13                           (a campaign against an external corpus)
+sorted(key=)                      (a callable argument, which Task 3 unblocked)
 ```
 
-- **Task 21 first.** It is what Task 3 left behind, and it is the shape a
-  comprehension's readers reach for: `sum(x * x for x in xs)` is the idiom, and
-  it refuses today naming the wrong function.
 - `sorted(key=)` is now a small item rather than a blocked one — a callable
   passed as an argument and called is exactly what the value dispatch does.
 - Task 8 is down to `frozenset`, and its own note records the advice it gave

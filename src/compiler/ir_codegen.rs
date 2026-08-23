@@ -1083,11 +1083,16 @@ ir::Inst::GetIter { iterable, .. } => {
                     // A set is accepted wherever a sequence is, and reaches
                     // the same emitters: `walks_a_sequence` below materialises
                     // its members into a list first, so nothing downstream has
-                    // to know a set can arrive.
+                    // to know a set can arrive. A generator is drained the
+                    // same way -- `any(x > 3 for x in xs)` is one of the
+                    // shapes genexps exist for.
                     let sequence = |tag: ir::tags::Tag| {
                         matches!(
                             tag,
-                            ir::tags::Tag::List | ir::tags::Tag::Tuple | ir::tags::Tag::Set
+                            ir::tags::Tag::List
+                                | ir::tags::Tag::Tuple
+                                | ir::tags::Tag::Set
+                                | ir::tags::Tag::Generator
                         )
                     };
                     if matches!(
@@ -3323,17 +3328,30 @@ fn emit_inst<'ctx>(
             // reading the list tables it already reads. The alternative is a
             // set arm in each of `sorted`, `any`, `all`, `sum`, `min`, `max`,
             // `enumerate`, `zip`, `map`, `list`, `tuple` and `reversed`.
+            //
+            // A generator argument is drained the same way, for the same
+            // reason: its id read as a list id was the crash, and draining is
+            // what `sum(x * x for x in xs)` -- the shape genexps exist for --
+            // always needed.
             let bound = match walks_a_sequence(builtin) {
                 false => bound,
                 true => bound
                     .into_iter()
-                    .map(|arg| match arg.known_tag == Some(TAG_SET) {
-                        false => Ok(arg),
-                        true => emit_set_to_list(state, arg.runtime).map(|list| StackValueInfo {
-                            runtime: list,
-                            known_tag: Some(TAG_LIST),
-                            ..arg
-                        }),
+                    .map(|arg| match arg.known_tag {
+                        Some(TAG_SET) => {
+                            emit_set_to_list(state, arg.runtime).map(|list| StackValueInfo {
+                                runtime: list,
+                                known_tag: Some(TAG_LIST),
+                                ..arg
+                            })
+                        }
+                        Some(TAG_GENERATOR) => emit_drain_generator(state, scratch, arg.runtime)
+                            .map(|list| StackValueInfo {
+                                runtime: list,
+                                known_tag: Some(TAG_LIST),
+                                ..arg
+                            }),
+                        _ => Ok(arg),
                     })
                     .collect::<Result<Vec<_>, String>>()?,
             };

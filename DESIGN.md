@@ -2953,12 +2953,42 @@ the next omission of that kind fails under `PYIB_GC_STRESS=1` rather than in
 someone's program.
 
 What this does *not* reach: a decorated **method** (the class table is built
-structurally, so `scale` is no longer a method of any class), a wrapper taking
-`*args` (a star call through a value), and generator expressions, which are a
-nested *generator* rather than a nested `def`. All three refuse by name.
+structurally, so `scale` is no longer a method of any class) and a wrapper
+taking `*args` (a star call through a value). Both refuse by name.
 
-The last two are shaped like lowerer bugs rather than missing features, and are
-the ones to look at first.
+**Generator expressions.** A genexp is a nested *generator* unit — both halves
+already existed, and what was missing was the shape joining them. CPython builds
+one as `MAKE_FUNCTION`, the outermost iterable, `GET_ITER`, `CALL 0`: the same
+no-`PUSH_NULL` convention a decorator uses, with the iterator riding where the
+NULL would be. Recognising that shape *at the `CALL`* is guessing — the callee
+still pending belongs to the enclosing consumer (`sum`), or to the NULL marker a
+module-level genexp pushes, and each shape hides it at a different offset. So
+the construction is recorded at its `MAKE_FUNCTION` instead, and the zero-argument
+call whose value-two-below is exactly that record closes it into a `MakeGenerator`
+with the iterator as `.0`. Nothing else is consumed, which is the whole point; a
+stack of records, because one genexp's iterable can be another genexp. Siblings
+share CPython's `<genexpr>` qualname, so the bridge suffixes repeats
+(`<genexpr>.1`, ...) in code-object order and an occurrence counter at
+`MAKE_FUNCTION` asks for its own — compiler-generated names only, since a
+repeated *written* name is Python's shadowing (`tests/redefinition.py`), and a
+renamed parent carries its children's qualnames with it, because CPython derives
+those from the parent's original path.
+
+The body needed one instruction that is not there. CPython hands the unit its
+outermost iterable *already iterated* — the `.0` parameter — so the body's
+`FOR_ITER` has no `GET_ITER` before it, and codegen had no iterator state to
+drive. Synthesizing one is not enough: it must go in the block *before* the loop
+header, because a generator's header re-runs across every suspension and setup
+among it resets the position to zero — the generator yielded its first element
+forever. Every working generator keeps its `GET_ITER` in a pre-header for
+exactly that reason; the synthesized one goes where `GET_ITER` would have been,
+and the header reads it under the parameter name it always had.
+
+One pre-existing crash came with the territory: `sum`, `list`, `sorted`, `any`
+and their peers read list tables directly, so a generator argument — `list(g())`
+included, no genexp required — read its id as a list id and died as an internal
+error. Those builtins now drain a generator argument into a fresh list first,
+eager like `map` already was.
 
 **Attribute reads on an unsettled receiver** came off that list the way the
 other refusals have: by calling what the emitter calls. The lattice's
