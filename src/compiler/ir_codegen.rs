@@ -1097,6 +1097,13 @@ ir::Inst::GetIter { iterable, .. } => {
                     // to know a set can arrive. A generator is drained the
                     // same way -- `any(x > 3 for x in xs)` is one of the
                     // shapes genexps exist for.
+                    //
+                    // An *unsettled* tag -- `xs` arrived through a parameter
+                    // or an unpacking, so the lattice has no answer -- is
+                    // accepted too: `walks_a_sequence` dispatches on the
+                    // value's runtime tag and materialises whatever it turns
+                    // out to be. The trap for a genuinely non-iterable moves
+                    // to run time with the dispatch.
                     let sequence = |tag: ir::tags::Tag| {
                         matches!(
                             tag,
@@ -1104,7 +1111,7 @@ ir::Inst::GetIter { iterable, .. } => {
                                 | ir::tags::Tag::Tuple
                                 | ir::tags::Tag::Set
                                 | ir::tags::Tag::Generator
-                        )
+                        ) || known_tag_of(tag).is_none()
                     };
                     if matches!(
                         builtin,
@@ -3364,25 +3371,79 @@ fn emit_inst<'ctx>(
             // reason: its id read as a list id was the crash, and draining is
             // what `sum(x * x for x in xs)` -- the shape genexps exist for --
             // always needed.
-            let bound = match walks_a_sequence(builtin) {
+            //
+            // An argument whose tag never settled is dispatched at runtime:
+            // `pyib_iterable_to_list` materialises whatever the value turns
+            // out to be -- a list passed through a parameter, most often --
+            // into the fresh list these emitters read. A generator reaching it
+            // traps: draining one needs emitted code.
+            // A two-argument `max(a, b)` compares scalars; it walks nothing,
+            // so its arguments are exempt from every conversion below --
+            // dispatching them to the materialiser trapped on plain ints.
+            let walks = walks_a_sequence(builtin)
+                && !(matches!(builtin, ir::Builtin::Min | ir::Builtin::Max)
+                    && bound.len() == 2);
+            let bound = match walks {
                 false => bound,
-                true => bound
-                    .into_iter()
-                    .map(|arg| match arg.known_tag {
-                        Some(TAG_SET) => {
-                            emit_set_to_list(state, arg.runtime).map(|list| StackValueInfo {
-                                runtime: list,
-                                known_tag: Some(TAG_LIST),
-                                ..arg
-                            })
+                true => args
+                    .iter()
+                    .zip(bound.into_iter())
+                    .map(|(arg_id, arg)| {
+                        // Only *unsettled* converts: `Top`/`Bottom` mean the
+                        // lattice has no answer, and the value could be any
+                        // iterable. An abstract `Number` also has no known
+                        // tag, but a number is provably not a sequence -- the
+                        // two-argument `max(a, b)` taught that the hard way.
+                        let unsettled = matches!(
+                            tags.tag(*arg_id),
+                            ir::tags::Tag::Top | ir::tags::Tag::Bottom
+                        );
+                        match (arg.known_tag, unsettled) {
+                            (Some(TAG_SET), _) => {
+                                emit_set_to_list(state, arg.runtime).map(|list| StackValueInfo {
+                                    runtime: list,
+                                    known_tag: Some(TAG_LIST),
+                                    ..arg
+                                })
+                            }
+                            (Some(TAG_GENERATOR), _) => {
+                                emit_drain_generator(state, scratch, arg.runtime).map(|list| {
+                                    StackValueInfo {
+                                        runtime: list,
+                                        known_tag: Some(TAG_LIST),
+                                        ..arg
+                                    }
+                                })
+                            }
+                            (_, true) => {
+                                let list = state
+                                    .builder
+                                    .build_call(
+                                        state.rt.get("pyib_iterable_to_list"),
+                                        &[
+                                            arg.runtime.payload().into(),
+                                            arg.runtime.tag().into(),
+                                        ],
+                                        "iterable_to_list",
+                                    )
+                                    .map_err(builder_error)?
+                                    .try_as_basic_value()
+                                    .basic()
+                                    .ok_or_else(|| {
+                                        "pyib_iterable_to_list returned void".to_owned()
+                                    })?
+                                    .into_float_value();
+                                Ok(StackValueInfo {
+                                    runtime: RuntimeValue::new(
+                                        list,
+                                        tag_const(state, TAG_LIST),
+                                    ),
+                                    known_tag: Some(TAG_LIST),
+                                    ..arg
+                                })
+                            }
+                            (_, false) => Ok(arg),
                         }
-                        Some(TAG_GENERATOR) => emit_drain_generator(state, scratch, arg.runtime)
-                            .map(|list| StackValueInfo {
-                                runtime: list,
-                                known_tag: Some(TAG_LIST),
-                                ..arg
-                            }),
-                        _ => Ok(arg),
                     })
                     .collect::<Result<Vec<_>, String>>()?,
             };

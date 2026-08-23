@@ -709,6 +709,9 @@ double pyib_divmod_value(double a, int32_t a_tag, double b, int32_t b_tag);
 
 /* `enumerate(xs)`: a fresh list of `(index, element)` tuples, index ints. */
 double pyib_enumerate(double id);
+/* An unsettled iterable materialised into a fresh list, by the tag the value
+ * carries: sequences copy, dicts give keys, sets members, strings chars. */
+double pyib_iterable_to_list(double value, int32_t tag);
 
 /* `zip(xs, ys)`: a fresh list of `(x, y)` tuples, truncated to the shorter. */
 double pyib_zip2(double lhs, double rhs);

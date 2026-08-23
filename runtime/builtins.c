@@ -267,6 +267,45 @@ double pyib_divmod_value(double a, int32_t a_tag, double b, int32_t b_tag) {
 
 /* ------------------------------------------------------- enumerate and zip */
 
+/* Materialise an iterable whose tag the compiler could not settle into a fresh
+ * list, so `enumerate(xs)` and friends can walk it with the list tables they
+ * already read. Dispatches on the tag the value carries: sequences copy,
+ * dicts give their keys, sets their members, strings their characters. A
+ * generator cannot be drained here -- stepping one is emitted code, not C --
+ * and anything else was never iterable, which is a trap rather than a silent
+ * empty list. */
+double pyib_iterable_to_list(double value, int32_t tag) {
+    switch (tag) {
+    case PYIB_TAG_LIST:
+    case PYIB_TAG_TUPLE:
+        return pyib_list_copy(value, false);
+    case PYIB_TAG_SET:
+        return pyib_set_to_list(value);
+    case PYIB_TAG_DICT: {
+        int32_t dict = pyib_dict_index(value);
+        int32_t length = pyib_dict_lengths[dict];
+        const double *keys = pyib_dict_key_values[dict];
+        const int32_t *key_tags = pyib_dict_key_tags[dict];
+        double out = pyib_list_new();
+        for (int32_t i = 0; i < length; i++) {
+            pyib_list_append(out, keys[i], key_tags[i]);
+        }
+        return out;
+    }
+    case PYIB_TAG_STRING: {
+        int32_t length = pyib_str_char_count(value);
+        double out = pyib_list_new();
+        for (int32_t i = 0; i < length; i++) {
+            pyib_list_append(out, pyib_str_char_at(value, i), PYIB_TAG_STRING);
+        }
+        return out;
+    }
+    default:
+        pyib_trap_math("cannot iterate a value of this type");
+        return pyib_list_new();
+    }
+}
+
 /* `enumerate(xs)`: a fresh list of `(index, element)` tuples, indices as
  * ints. The same shape `pyib_dict_items` builds for `.items()`: a fresh pair
  * list per element, appended under the tuple tag. */

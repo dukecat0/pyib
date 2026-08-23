@@ -448,6 +448,8 @@ runtime_api! {
     fn pyib_pow_value(a: F64, a_tag: I32, b: F64, b_tag: I32, out_tag: Ptr) -> F64;
     fn pyib_divmod_value(a: F64, a_tag: I32, b: F64, b_tag: I32) -> F64;
     fn pyib_enumerate(id: F64) -> F64;
+    // An unsettled iterable materialised into a fresh list, by runtime tag.
+    fn pyib_iterable_to_list(value: F64, tag: I32) -> F64;
     fn pyib_zip2(lhs: F64, rhs: F64) -> F64;
     fn pyib_repr_of(value: F64, tag: I32) -> F64;
     fn pyib_class_is(value: F64, tag: I32, class_payload: F64) -> F64;

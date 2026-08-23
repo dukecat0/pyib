@@ -203,3 +203,19 @@ print(isinstance(5, A))
 print(isinstance("s", A))
 print(isinstance([1], A))
 print(isinstance(None, A))
+
+
+# An iterable whose tag the lattice could not settle -- a list that arrived
+# through a parameter of an unknown type -- reaches the sequence builtins via
+# a runtime dispatch on the value's tag: whatever it turns out to be is
+# materialised into a fresh list first.
+def walk_untyped(xs):
+    return sorted(xs), len(list(xs)), enumerate(xs) is not None
+
+
+def total_any_all(xs):
+    return any(xs), all(xs)
+
+
+print(walk_untyped([3, 1, 2]))
+print(total_any_all([0, 1]))
