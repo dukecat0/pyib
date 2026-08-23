@@ -618,9 +618,15 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         }
         Inst::MakeGenerator { .. } => Some("generator"),
         Inst::Slice { .. } => Some("slice"),
-        // Tag-dependent: an allocation only when the result lives on the heap,
-        // which for `+` means string concatenation rather than arithmetic.
-        Inst::Bin { dst, .. } => heap(*dst).then_some("string"),
+        // Tag-dependent: an allocation only when the result lives on the heap.
+        // For `+` that means string concatenation rather than arithmetic; for
+        // `*` it can now mean **list repetition** -- `[None] * n` builds a
+        // fresh list this frame owns, and classifying it as a string would
+        // free the list's buffers with the string releaser.
+        Inst::Bin { dst, .. } => match tags.tag(*dst) {
+            Tag::List => Some("list"),
+            _ => heap(*dst).then_some("string"),
+        },
         // A builtin's result is an allocation only when it provably builds a
         // fresh one. `str(n)` of a number always renders a fresh string; of a
         // string it is the value itself, and of an unknown tag it might be

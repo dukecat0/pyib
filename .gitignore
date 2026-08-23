@@ -4,3 +4,4 @@ tests/.bench
 tests/.bench_compare
 tests/.bench_artifacts
 __pycache__/
+tests/.codon

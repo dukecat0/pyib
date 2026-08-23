@@ -209,6 +209,7 @@ runtime_api! {
     ) -> F64;
     // The two that cross into the list tables.
     fn pyib_str_split(subject: F64, separator: F64) -> F64;
+    fn pyib_str_split_whitespace(subject: F64) -> F64;
     fn pyib_str_join(separator: F64, items: F64) -> F64;
     fn pyib_str_parse_number(subject: F64, want_int: Bool, out: Ptr) -> Bool;
     fn pyib_str_wellknown_init(none_id: I32, true_id: I32, false_id: I32) -> Void;
@@ -420,6 +421,8 @@ runtime_api! {
     fn pyib_list_min_max(id: F64, want_max: Bool, out_tag: Ptr) -> F64;
     fn pyib_pair_min_max(a: F64, a_tag: I32, b: F64, b_tag: I32, want_max: Bool, out_tag: Ptr) -> F64;
     fn pyib_list_copy(id: F64, reverse: Bool) -> F64;
+    // `xs * n`: a fresh list, the members repeated in order; negative n is empty.
+    fn pyib_list_repeat(id: F64, count: I32) -> F64;
     fn pyib_list_extend(list: F64, source: F64) -> Void;
     fn pyib_dict_keys_or_values(id: F64, want_keys: Bool) -> F64;
     fn pyib_dict_items(id: F64) -> F64;

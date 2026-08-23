@@ -210,22 +210,50 @@ pub(crate) fn emit_binary_op<'ctx>(
         }
     }
 
-    // A sequence on either side of `*` is repetition, which pyib does not
-    // build -- and which the numeric path below would otherwise apply to the
-    // *id*, so `[None] * 5` came back a one-element list and the `xs[i] = ...`
-    // after it wrote past the end. A silent wrong answer followed by a segfault
-    // is the one outcome this compiler refuses to have, so it is refused here.
-    // `float` in Codon's benchmark suite is the program that showed it.
+    // `list * n` is repetition, and it is built: a fresh list, the members
+    // repeated in order -- which is what `[None] * n` and Codon's `float`
+    // benchmark need. The count may sit on either side. A *tuple* on either
+    // side is still refused: tuple repetition is not modelled, and the numeric
+    // path below would otherwise apply `fmul` to the id.
     if matches!(symbol, "*" | "*=") {
+        let mut tuple_refusal: Option<&'static str> = None;
         for side in [lhs, rhs] {
-            let kind = match known_tag_of(side) {
-                Some(TAG_LIST) => "list",
-                Some(TAG_TUPLE) => "tuple",
-                _ => continue,
-            };
+            match known_tag_of(side) {
+                Some(TAG_LIST) => {}
+                Some(TAG_TUPLE) => tuple_refusal = Some("tuple"),
+                _ => {}
+            }
+        }
+        if let Some(kind) = tuple_refusal {
             return Err(format!(
-                "'{kind} * int' repeats a sequence, which pyib does not support; build                  the sequence with a loop or a comprehension instead"
+                "'{kind} * int' repeats a sequence, and tuple repetition is not supported; \
+                 build the sequence with a loop or a comprehension instead"
             ));
+        }
+        if known_tag_of(lhs) == Some(TAG_LIST) || known_tag_of(rhs) == Some(TAG_LIST) {
+            let (list, count) = match known_tag_of(lhs) == Some(TAG_LIST) {
+                true => (lhs.runtime, rhs.runtime),
+                false => (rhs.runtime, lhs.runtime),
+            };
+            // Signed on purpose: a negative count is an empty list in Python,
+            // and this one helper's unsigned form would make the value poison.
+            let count_i32 = state
+                .builder
+                .build_float_to_signed_int(count.payload(), state.i32_type, "seq_repeat_count")
+                .map_err(builder_error)?;
+            let out = state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_list_repeat"),
+                    &[list.payload().into(), count_i32.into()],
+                    "list_repeat",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_list_repeat returned void".to_owned())?
+                .into_float_value();
+            return push_value(state, unit, RuntimeValue::new(out, tag_const(state, TAG_LIST)));
         }
     }
 
@@ -400,10 +428,12 @@ pub(crate) fn emit_binary_op<'ctx>(
     }
 
     // When `*` reaches here, neither operand's tag was known at compile time.
-    // A list or tuple on either side would be repetition, which pyib does not
-    // build -- and the numeric path below would apply `fmul` to the id. Trap
-    // at runtime rather than silently producing a wrong answer. A string on
-    // either side is string repetition, which is supported.
+    // A *list* on either side is repetition, decided at runtime: whichever
+    // side carries `TAG_LIST` is the sequence and the other is the count. A
+    // *tuple* on either side is still unsupported -- the numeric path below
+    // would apply `fmul` to the id -- so that is a runtime trap rather than a
+    // silently wrong answer. A string on either side is string repetition,
+    // which is supported.
     if matches!(symbol, "*" | "*=") && known_tag_of(lhs).is_none() && known_tag_of(rhs).is_none()
     {
         let list_tag = tag_const(state, TAG_LIST);
@@ -415,9 +445,10 @@ pub(crate) fn emit_binary_op<'ctx>(
             .and_then(|block| block.get_parent())
             .ok_or_else(|| "missing function in mul guard".to_owned())?;
         let str_bb = state.context.append_basic_block(function, "mul_str");
-        let trap_bb = state.context.append_basic_block(function, "mul_trap");
         let numeric_bb = state.context.append_basic_block(function, "mul_numeric");
         let after_bb = state.context.append_basic_block(function, "mul_after");
+        let tuple_trap_bb = state.context.append_basic_block(function, "mul_tuple_trap");
+        let repeat_bb = state.context.append_basic_block(function, "mul_list_repeat");
         let result_ptr = state
             .builder
             .build_alloca(state.f64_type, "mul_result")
@@ -427,7 +458,8 @@ pub(crate) fn emit_binary_op<'ctx>(
             .build_alloca(state.i32_type, "mul_result_tag")
             .map_err(builder_error)?;
 
-        // Check if either operand is a list or tuple (refuse) or a string (repeat).
+        // Check if either operand is a list (repeat), a tuple (trap), or a
+        // string (repeat); otherwise it is the numeric path.
         let lhs_is_list = state
             .builder
             .build_int_compare(
@@ -435,6 +467,15 @@ pub(crate) fn emit_binary_op<'ctx>(
                 lhs.runtime.tag(),
                 list_tag,
                 "mul_lhs_list",
+            )
+            .map_err(builder_error)?;
+        let rhs_is_list = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                rhs.runtime.tag(),
+                list_tag,
+                "mul_rhs_list",
             )
             .map_err(builder_error)?;
         let lhs_is_tuple = state
@@ -446,19 +487,6 @@ pub(crate) fn emit_binary_op<'ctx>(
                 "mul_lhs_tuple",
             )
             .map_err(builder_error)?;
-        let lhs_is_seq = state
-            .builder
-            .build_or(lhs_is_list, lhs_is_tuple, "mul_lhs_seq")
-            .map_err(builder_error)?;
-        let rhs_is_list = state
-            .builder
-            .build_int_compare(
-                inkwell::IntPredicate::EQ,
-                rhs.runtime.tag(),
-                list_tag,
-                "mul_rhs_list",
-            )
-            .map_err(builder_error)?;
         let rhs_is_tuple = state
             .builder
             .build_int_compare(
@@ -468,13 +496,13 @@ pub(crate) fn emit_binary_op<'ctx>(
                 "mul_rhs_tuple",
             )
             .map_err(builder_error)?;
-        let rhs_is_seq = state
+        let either_tuple = state
             .builder
-            .build_or(rhs_is_list, rhs_is_tuple, "mul_rhs_seq")
+            .build_or(lhs_is_tuple, rhs_is_tuple, "mul_either_tuple")
             .map_err(builder_error)?;
-        let either_seq = state
+        let either_list = state
             .builder
-            .build_or(lhs_is_seq, rhs_is_seq, "mul_either_seq")
+            .build_or(lhs_is_list, rhs_is_list, "mul_either_list")
             .map_err(builder_error)?;
 
         // Check if either operand is a string.
@@ -501,17 +529,70 @@ pub(crate) fn emit_binary_op<'ctx>(
             .build_or(lhs_is_str, rhs_is_str, "mul_either_str")
             .map_err(builder_error)?;
 
-        // First check for sequence (trap), then string (repeat), then numeric.
+        // First tuple (trap), then list (repeat), then string, then numeric.
         state
             .builder
-            .build_conditional_branch(either_seq, trap_bb, numeric_bb)
+            .build_conditional_branch(either_tuple, tuple_trap_bb, numeric_bb)
             .map_err(builder_error)?;
 
-        state.builder.position_at_end(trap_bb);
+        state.builder.position_at_end(tuple_trap_bb);
         emit_trap(
             state,
-            "pyib: sequence repetition is not supported; build the sequence with a loop or a comprehension instead",
+            "pyib: tuple repetition is not supported; build the sequence with a loop or a comprehension instead",
         )?;
+
+        state.builder.position_at_end(repeat_bb);
+        // Whichever side carries TAG_LIST is the sequence; the other is the
+        // count.
+        let repeated_list_payload = state
+            .builder
+            .build_select(
+                lhs_is_list,
+                lhs.runtime.payload(),
+                rhs.runtime.payload(),
+                "mul_repeat_subject",
+            )
+            .map_err(builder_error)?
+            .into_float_value();
+        let repeat_count = state
+            .builder
+            .build_select(
+                lhs_is_list,
+                rhs.runtime.payload(),
+                lhs.runtime.payload(),
+                "mul_repeat_count",
+            )
+            .map_err(builder_error)?
+            .into_float_value();
+        // Signed: the count may be negative at runtime, which means empty.
+        let count_i32 = state
+            .builder
+            .build_float_to_signed_int(repeat_count, state.i32_type, "mul_repeat_count_i32")
+            .map_err(builder_error)?;
+        let repeated_list = state
+            .builder
+            .build_call(
+                state.rt.get("pyib_list_repeat"),
+                &[repeated_list_payload.into(), count_i32.into()],
+                "mul_list_repeat_call",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_list_repeat returned void".to_owned())?
+            .into_float_value();
+        state
+            .builder
+            .build_store(result_ptr, repeated_list)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(result_tag_ptr, list_tag)
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
 
         let numeric_calc_bb = state.context.append_basic_block(function, "mul_numeric_calc");
         state.builder.position_at_end(numeric_bb);

@@ -303,6 +303,8 @@ double pyib_str_format(const char *prefix, int32_t prefix_len, double arg, const
  * pieces, `join` consumes one. Declared after the id tables below in spirit --
  * they are here because they are string methods. */
 double pyib_str_split(double subject, double separator);
+/* `s.split()` with no separator: runs of whitespace, empty pieces dropped. */
+double pyib_str_split_whitespace(double subject);
 double pyib_str_join(double separator, double items);
 
 /* `int(s)` / `float(s)`. Writes the value through `out` and returns whether the
@@ -744,6 +746,8 @@ double pyib_pair_min_max(double a, int32_t a_tag, double b, int32_t b_tag,
  * item column. The caller tags the result, which is what lets one copy serve
  * both `list(xs)` and `tuple(xs)`. */
 double pyib_list_copy(double id, bool reverse);
+/* `xs * n`: a fresh list, the members repeated in order; negative n is empty. */
+double pyib_list_repeat(double id, int32_t count);
 void pyib_list_extend(double list, double source);
 double pyib_dict_keys_or_values(double id, bool want_keys);
 double pyib_dict_items(double id);

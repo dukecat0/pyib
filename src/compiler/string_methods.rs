@@ -435,6 +435,29 @@ pub(crate) fn emit_string_split<'ctx>(
     Ok(RuntimeValue::new(value, tag_const(state, TAG_LIST)))
 }
 
+/// `s.split()` -- no separator, so runs of whitespace break the string and the
+/// empty pieces are dropped, exactly as CPython has it. The one form
+/// `word_count` in Codon's benchmark suite needs.
+pub(crate) fn emit_string_split_whitespace<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &UnitState<'ctx>,
+    subject: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let value = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_str_split_whitespace"),
+            &[subject.payload().into()],
+            "str_split_ws",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_str_split_whitespace returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(value, tag_const(state, TAG_LIST)))
+}
+
 /// `sep.join(items)`. `pyib_str_join` in runtime/strings.c.
 ///
 /// Elements are read as string ids without a tag check, which is what the
@@ -703,10 +726,10 @@ pub(crate) fn emit_string_method<'ctx>(
             emit_string_strip(state, receiver, name != "rstrip", name != "lstrip", chars)?
         }
         "split" => {
-            if args.len() != 1 {
+            if args.len() > 1 {
                 return Err(error_at(
                     instruction,
-                    "str.split() requires an explicit separator".to_owned(),
+                    "str.split() takes at most one argument".to_owned(),
                 ));
             }
             if !state.uses_list {
@@ -715,7 +738,13 @@ pub(crate) fn emit_string_method<'ctx>(
                     "str.split() needs list support, which this program does not enable",
                 ));
             }
-            emit_string_split(state, unit, receiver, args[0].runtime)?
+            match args.first() {
+                // The whitespace form: runs of any whitespace, empty pieces
+                // dropped -- `" a b ".split()` is `["a", "b"]` where
+                // `split(" ")` keeps the empties.
+                None => emit_string_split_whitespace(state, unit, receiver)?,
+                Some(arg) => emit_string_split(state, unit, receiver, arg.runtime)?,
+            }
         }
         "join" => {
             expect(1)?;

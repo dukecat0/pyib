@@ -19,6 +19,23 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* The bytes `str.split()` with no separator breaks on: space, tab, newline,
+ * carriage return, form feed, vertical tab. ASCII only, like every other
+ * character-level decision here. */
+static bool is_space_byte(char byte) {
+    switch (byte) {
+    case ' ':
+    case '\t':
+    case '\n':
+    case '\r':
+    case '\f':
+    case '\v':
+        return true;
+    default:
+        return false;
+    }
+}
+
 /* ------------------------------------------------------- buffer allocation */
 
 /* String buffers come from pool.c, with their size carried in four bytes ahead
@@ -1435,6 +1452,36 @@ double pyib_str_split(double subject, double separator) {
     /* Whatever follows the last separator is always a piece, including "" when
      * the string ends with the separator. */
     pyib_list_append(list, pyib_str_new(source + start, length - start), PYIB_TAG_STRING);
+    return list;
+}
+
+/* `s.split()` with no separator: split on runs of whitespace, dropping the
+ * empty pieces -- which is the whole difference from the explicit-separator
+ * form, and why CPython's `" a b ".split()` is `["a", "b"]` where
+ * `"a b".split(" ")` is `["a", "", "b"]`. Leading and trailing whitespace
+ * produce no pieces at all. */
+double pyib_str_split_whitespace(double subject) {
+    const char *source = str_ptr(subject);
+    int32_t length = str_len(subject);
+
+    double list = pyib_list_new();
+
+    int32_t index = 0;
+    while (index < length) {
+        /* Skip any run of whitespace, then take the piece that follows. */
+        while (index < length && is_space_byte(source[index])) {
+            index++;
+        }
+        if (index >= length) {
+            break;
+        }
+        int32_t start = index;
+        while (index < length && !is_space_byte(source[index])) {
+            index++;
+        }
+        pyib_list_append(list, pyib_str_new(source + start, index - start),
+                         PYIB_TAG_STRING);
+    }
     return list;
 }
 

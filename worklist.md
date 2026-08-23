@@ -26,6 +26,23 @@ is the shape to keep probing for: every P0 item was found
 that way rather than by a failing test, because a test that would have failed
 was a test nobody had written.
 
+**And read this third: one known crash is back.** An **instance stored into a
+local list, escaping through a returned element, then attribute-read**,
+segfaults:
+
+```python
+def build(n):
+    points = [Point(i) for i in range(n)]
+    return points[0]
+print(build(50).x)          # segfault, on current main, no feature gates
+```
+
+The region reclaims what the frame owned while something still references the
+returned element — an escape the analysis does not seed. Found while measuring
+Codon's `float` benchmark, whose shape this is exactly; confirmed present on a
+clean tree. It is a use-after-free, which makes it the first thing to fix, ahead
+of every task below.
+
 **And read this second.** **The generator leak is closed, both halves of it.** A
 program that builds generators in a loop used to grow without bound — 26 MB at
 200,000 and 99.6 MB at 800,000 against CPython's flat 10.3 MB — and, separately,
@@ -159,48 +176,40 @@ six have landed — Task 13 is the campaign that keeps finding more of them.
 
 **2. Implementation Requirements**
 
-Codon ships thirteen benchmarks at `bench/codon/` in its repository. Measured
-against the current compiler, **one of them runs**: `primes`. Unmodified,
-*none* of them compiles — every one dies on its first line, `import time` (11 of
-13) or `import random` (2 of 13), because they self-time.
+Codon ships thirteen benchmarks at `bench/codon/` in its repository. **Measured
+now by `tests/codon_compare.py` — the harness this task asked for, which
+fetches, adapts (timing and argv), compiles, runs beside CPython and reports —
+three run and match: `primes`, `fannkuch`, `binary_trees`.** The count is the
+deliverable; run the harness for the current number and per-benchmark reasons.
 
 The blockers, each verified by compiling the benchmark:
 
-| benchmark | blocker |
+| benchmark | now |
 |---|---|
-| `primes` | — runs, matches CPython |
-| `binary_trees` | `**`, `map(fn, xs)`, two-argument `max` — **all done**; runs |
-| `mandelbrot` | complex numbers (`complex()`, `0j`, `abs(z)`) — not building |
-| `sum`, `spectral_norm` | a range bound to a variable — **done**; re-measure |
-| `fannkuch` | two-argument `max(a, b)` — **done** |
-| `word_count` | `str.split()` with no separator (split on whitespace) |
-| `float` | `list * int` |
-| `chaos`, `go` | `random` |
-| `taq` | `statistics` |
-| `nbody` | a default argument whose value is a module global |
-| `set_partition` | a generator taking keyword arguments |
+| `primes`, `fannkuch`, `binary_trees` | — run, match CPython |
+| `sum` | refuses: `print(t)` after timing-strip leaves an unbound global — an adaptation gap, not a compiler one |
+| `float` | `list * int` landed; now hits the known crash above (instance in a local list, returned) |
+| `word_count` | whitespace `str.split()` landed; iterating an open file (`for line in f:`) compiles and traps |
+| `spectral_norm` | `zip(u, v)` where the lattice joins the loop-carried `v` to `Top`; the counted-loop guard refuses |
+| `mandelbrot` | complex numbers (`complex()`, `0j`, `abs(z))` |
+| `chaos`, `go` | the `random` module |
+| `taq` | the `statistics` module, and file iteration as `word_count` |
+| `nbody` | defaults evaluated from globals, nested tuple unpacking in a `for` target |
+| `set_partition` | generators taking keyword arguments |
 
-plus `time.time()` for 11 of them and `sys.argv` for 5 — **both done**.
+plus `time.time()` for 11 of them and `sys.argv` for 5 — **both adapted away by
+the harness**.
 
-1. Do the shallow ones, in this order: `time.time()` and `sys.argv` (registry
-   rows, and they unblock every benchmark's harness), then `**`, two-argument
-   `max`, whitespace `str.split()`, and list repetition.
-2. `map(fn, xs)` arrived while running `binary_trees`: it emits a loop that
-   dispatches each element through the `CallValue` function switch, collecting
-   into a fresh list (not lazy like CPython's, but a list is the shape
-   `sum`/`for` consume). `binary_trees` also needed a small adaptation:
-   `make_check`'s defaults are *functions* (`make=make_tree, check=check_tree`)
-   and pyib records only constant defaults, so they were inlined into the body.
-2. `list * int` is a deliberate *refusal*, and the guard that makes it one now
-   fires correctly — that was its own task and it landed. Implementing
-   repetition replaces the refusal; the guard's message tells the user to build
-   the sequence with a loop, which is the thing to stop saying. Do not remove
-   the guard for tuples in the same change unless tuple repetition is
-   implemented too.
-3. Keep the adapted benchmarks out of `tests/`. They are a coverage probe, not a
-   differential corpus: several are slow, and their outputs are floats whose
-   digits pyib and CPython need not agree on. A script under `tests/` that
-   fetches, adapts and reports is the right shape if this is to be repeatable.
+1. The shallow ones have landed: `**`, two-argument `max`, whitespace
+   `str.split()`, list repetition (tuples still refuse), `map(fn, xs)`.
+2. `list * int` was a deliberate refusal and is now implemented — fresh list,
+   members repeated in order, negative counts empty; tuples still refuse.
+3. Keep the adapted benchmarks out of `tests/`: the harness caches them under
+   `tests/.codon/` (not checked in), adapts each one with a per-benchmark
+   substitution table, and prints the table above. Two adaptations are
+   structural and recorded there: `binary_trees`' function-valued defaults
+   inlined, and `spectral_norm`'s `v = None` seeded to a list so the join does
+   not go `Top`.
 
 **3. Constraints & Edge Cases**
 - **The target is 8 of 13**, not 13. The remaining five need real work: `random`
@@ -223,14 +232,10 @@ plus `time.time()` for 11 of them and `sys.argv` for 5 — **both done**.
 
 **4. Verification**
 ```bash
-mkdir -p /tmp/cb && cd /tmp/cb
-for f in binary_trees chaos fannkuch float go mandelbrot nbody primes \
-         set_partition spectral_norm sum taq word_count; do
-  curl -sS -o $f.py https://raw.githubusercontent.com/exaloop/codon/develop/bench/codon/$f.py
-done
+python3.12 tests/codon_compare.py
 ```
-Adapt away `time` and `sys.argv`, then for each: compile, run, and diff against
-CPython. Report the count of benchmarks that *run and match*, which is 1 today.
+The harness fetches (or reuses `tests/.codon/`), adapts, compiles, runs and
+diffs each benchmark, then prints the table and the count.
 
 ---
 

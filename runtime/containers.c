@@ -464,6 +464,27 @@ double pyib_sorted_by(double items_id, double keys_id, int32_t reverse) {
     return out;
 }
 
+/* `xs * n`: a fresh list with the members repeated `n` times, in order.
+ * A negative count is an empty list, as CPython has it. The append goes
+ * through the ordinary growth path, so the result's capacity policy matches
+ * every other list. */
+double pyib_list_repeat(double id_value, int32_t count) {
+    int32_t source = pyib_list_index(id_value);
+    int32_t length = pyib_list_lengths[source];
+    double out = pyib_list_new();
+    if (count <= 0 || length == 0) {
+        return out;
+    }
+    const double *values = pyib_list_value_ptrs[source];
+    const int32_t *tags = pyib_list_tag_ptrs[source];
+    for (int32_t round = 0; round < count; round++) {
+        for (int32_t i = 0; i < length; i++) {
+            pyib_list_append(out, values[i], tags[i]);
+        }
+    }
+    return out;
+}
+
 /* `xs.reverse()`, in place. */
 void pyib_list_reverse(double id_value) {
     int32_t id = pyib_list_index(id_value);

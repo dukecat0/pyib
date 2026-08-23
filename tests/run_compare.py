@@ -124,6 +124,10 @@ def main() -> int:
         # Asserts exit codes and stderr rather than stdout, so it cannot be a
         # differential test -- see the file's header.
         "unguarded_errors.py",
+        # A coverage probe against Codon's benchmark corpus, not a fixed-output
+        # test: it fetches, adapts and compiles its own programs and reports
+        # the count that run. See the file's header.
+        "codon_compare.py",
     }
     tests = sorted(
         p
@@ -239,6 +243,9 @@ def main() -> int:
         *sorted(tests_dir.glob("fuzz_*.py")),
         tests_dir / MEMORY_HARNESS,
         tests_dir / "unguarded_errors.py",
+        # The external-corpus coverage probe: reports the count of Codon's
+        # benchmarks that compile, run and match CPython. See its header.
+        tests_dir / "codon_compare.py",
         # DESIGN.md stage 6's measurement: how much of the corpus the source
         # frontend reaches, and whether what it reaches still matches CPython.
         tests_dir / "source_frontend.py",
