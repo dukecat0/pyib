@@ -26,22 +26,18 @@ is the shape to keep probing for: every P0 item was found
 that way rather than by a failing test, because a test that would have failed
 was a test nobody had written.
 
-**And read this third: one known crash is back.** An **instance stored into a
-local list, escaping through a returned element, then attribute-read**,
-segfaults:
-
-```python
-def build(n):
-    points = [Point(i) for i in range(n)]
-    return points[0]
-print(build(50).x)          # segfault, on current main, no feature gates
-```
-
-The region reclaims what the frame owned while something still references the
-returned element — an escape the analysis does not seed. Found while measuring
-Codon's `float` benchmark, whose shape this is exactly; confirmed present on a
-clean tree. It is a use-after-free, which makes it the first thing to fix, ahead
-of every task below.
+**And read this third: the known crash from the last measurement is fixed.** An
+instance stored into a local list, escaping through a returned element, then
+attribute-read, segfaulted on a clean tree — `float` in Codon's suite is that
+shape. The hole was directional: a read out of a container was marked owned
+elsewhere without walking back to what had been *stored* into it, so the
+stored instances stayed region temporaries and died with the frame. The escape
+analysis now propagates container reads backwards (through block parameters
+and local slots, which is where a list's identity travels), and
+`tests/escaping_containers.py` drives comprehension-built, append-built and
+repetition-built lists across a collection under `PYIB_GC_STRESS=1`. Still
+open, smaller and recorded in P6: iterating an open **file** with `.split()`
+inside the loop traps — no classes involved, pre-existing.
 
 **And read this second.** **The generator leak is closed, both halves of it.** A
 program that builds generators in a loop used to grow without bound — 26 MB at
@@ -356,6 +352,7 @@ have since landed and their rows are gone.
 | `**kwargs` on user functions — `'f' has no parameter named 'a'` | probe |
 | `generator.throw()` | `lower.rs` refusal |
 | A parameter-bounded `range` inside a generator — `def g(n): for i in range(n)` refuses with "a range whose bounds were built elsewhere" | found while landing Task 21 |
+| Iterating an open file with `.split()` inside the loop — `for line in f:` compiles, then traps; no classes involved, pre-existing | found while fixing the escape crash |
 | A string as the iterable of `list()`/`set()`/`tuple()`/`sorted()` — `set("abc")` dies with "internal error: list id 0 is out of range"; the conversion emitters read every payload as a list id | found while landing Task 8 |
 
 What the same probe run found *working*, which is worth recording because none

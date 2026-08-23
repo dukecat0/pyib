@@ -485,7 +485,13 @@ The design is instead **regions, and no per-store cost**:
   it is returned, stored into something that escapes, captured by a generator,
   or passed to a call. It also asks one whole-program question — whether a
   method keeps the receiver it was called on — because without that every
-  instance escapes the moment anything is called on it.
+  instance escapes the moment anything is called on it. The container rules run
+  in both directions: what is stored into an escaping container escapes with
+  it, **and** a read back out of a container condemns everything stored into it
+  — through block parameters and local slots, which is where a list's identity
+  travels, since every hop mints a fresh SSA id. The second direction is what
+  `return ps[0]` needs: the read leaves, so the instances that went in cannot
+  die with the frame.
 - At the exit, allocations the analysis proved frame-local are released:
   buffers freed, row handed back to its table's free list. There is no bump
   pointer and no promotion. What escapes is simply *not tracked*, which is the

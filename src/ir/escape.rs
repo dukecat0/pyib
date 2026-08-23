@@ -18,7 +18,7 @@
 //! neither. See DESIGN.md, *Trapping a stack overflow*, for the last time that
 //! was learned the expensive way.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::symbols::Symbols;
 use super::tags::{Tag, TagInfo};
@@ -574,6 +574,15 @@ pub fn analyse(func: &Func, tags: &TagInfo, receivers: &Receivers) -> Vec<Site> 
             });
         }
     }
+    if std::env::var_os("PYIB_DEBUG_ESCAPE").is_some() {
+        eprintln!(
+            "SITES[{}]: {:?}",
+            func.name,
+            sites.iter()
+                .map(|s| (s.value, s.what, s.escapes_frame.as_ref().map(|r| r.to_string())))
+                .collect::<Vec<_>>()
+        );
+    }
     sites
 }
 
@@ -757,6 +766,11 @@ fn escaping_values_seeded(
     // followed by `return xs` looks like an allocation nothing reads.
     let mut stored_to_local: BTreeMap<LocalId, Vec<ValueId>> = BTreeMap::new();
     let mut loaded_from_local: BTreeMap<LocalId, Vec<ValueId>> = BTreeMap::new();
+    // A read back out of a container, and the container: `(the value the read
+    // produced, what it was read from)`. The mirror of `stored_into` below --
+    // see the propagation, where missing this direction freed instances the
+    // caller was still holding.
+    let mut reads_from: Vec<(ValueId, ValueId)> = Vec::new();
 
     let mut escape = |escaping: &mut BTreeMap<ValueId, Reason>, value: ValueId, reason: Reason| {
         escaping.entry(value).or_insert(reason);
@@ -799,17 +813,32 @@ fn escaping_values_seeded(
                     }
                 }
                 // Everything read out of something older than this frame is
-                // itself older than this frame: a global, an attribute, an
-                // element, the exception in flight. Storing into one of these
-                // has to count as escaping, and the cheapest sound way to say
-                // so is to treat the read value as escaping outright.
+                // itself older than this frame: a global, the exception in
+                // flight. Storing into one of these has to count as escaping,
+                // and the cheapest sound way to say so is to treat the read
+                // value as escaping outright.
+                //
+                // An element or attribute read is *also* a read -- but not of
+                // something older than this frame: what comes out of a local
+                // list was built in it. The read still escapes (it is leaving,
+                // most often), and the propagation below walks that backwards:
+                // if what came out escapes, everything that went in does too.
                 Inst::LoadGlobal { dst, .. }
-                | Inst::GetAttr { dst, .. }
-                | Inst::Subscript { dst, .. }
                 | Inst::Catch { dst }
                 | Inst::ImportFrom { dst, .. }
                 | Inst::ModuleMember { dst, .. } => {
                     escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                }
+                Inst::GetAttr { dst, obj, .. } => {
+                    escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                    reads_from.push((*dst, *obj));
+                }
+                Inst::Subscript { dst, container, .. } => {
+                    escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                    // An array subscript is recorded as a view below as well;
+                    // both edges are true, and claiming one that does not
+                    // exist costs a report rather than a wrong answer.
+                    reads_from.push((*dst, *container));
                 }
                 Inst::StoreGlobal { name, val } => {
                     escape(&mut escaping, *val, Reason::StoredInAGlobal(name.clone()));
@@ -1069,6 +1098,90 @@ fn escaping_values_seeded(
         }
     }
 
+    // Which container ids name *the same* container. A list travels: across an
+    // edge as the argument to the next block's parameter, and through a local
+    // slot on a store and the load after it -- and every hop mints a fresh SSA
+    // id, so `append x to %19` and `read %27 from ps` name one list through
+    // five different ids. Unioned here are exactly those two flows, which is
+    // what the read-back rule below walks; nothing else is claimed to alias.
+    //
+    // A local that held two different lists in its life unions them too --
+    // conservative in the direction of keeping allocations alive, which is the
+    // direction a miss-free escape analysis errs in.
+    let mut alias_parent: HashMap<ValueId, ValueId> = HashMap::new();
+    fn alias_find(parent: &mut HashMap<ValueId, ValueId>, value: ValueId) -> ValueId {
+        let mut root = value;
+        while let Some(next) = parent.get(&root).copied() {
+            if next == root {
+                break;
+            }
+            root = next;
+        }
+        let mut cursor = value;
+        while let Some(next) = parent.get(&cursor).copied() {
+            if next == root {
+                break;
+            }
+            parent.insert(cursor, root);
+            cursor = next;
+        }
+        root
+    }
+    fn alias_union(parent: &mut HashMap<ValueId, ValueId>, a: ValueId, b: ValueId) {
+        let ra = alias_find(parent, a);
+        let rb = alias_find(parent, b);
+        if ra != rb {
+            parent.insert(ra, rb);
+        }
+    }
+    for block in &func.blocks {
+        for (target, args) in block.term.edges() {
+            let params = &func.blocks[target.0 as usize].params;
+            for (arg, param) in args.iter().zip(params) {
+                alias_union(&mut alias_parent, *arg, *param);
+            }
+        }
+    }
+    for (local, stored) in &stored_to_local {
+        let loads = loaded_from_local.get(local).cloned().unwrap_or_default();
+        for value in stored {
+            for load in &loads {
+                alias_union(&mut alias_parent, *value, *load);
+            }
+        }
+    }
+
+    // Collapse the union-find to one root per class, and remember every
+    // member: "does this container count as escaped?" has to ask the *whole*
+    // class, because which member the propagation happens to mark first is an
+    // accident of union order.
+    let mut container_roots: HashMap<ValueId, ValueId> = HashMap::new();
+    for id in alias_parent.keys().copied().collect::<Vec<_>>() {
+        let root = alias_find(&mut alias_parent, id);
+        container_roots.insert(id, root);
+    }
+    let mut class_members: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+    for (id, root) in &container_roots {
+        class_members.entry(*root).or_default().push(*id);
+    }
+    // A root can be the escaped one while never appearing as a non-root key,
+    // so every class counts its own root among its members.
+    for root in container_roots.values().copied().collect::<BTreeSet<_>>() {
+        class_members.entry(root).or_default().push(root);
+    }
+    // An id can be a class's root without being a *key* here -- `find` returns
+    // it untouched -- so both sides resolve with the same fallback.
+    let root_of = |value: ValueId| -> ValueId { *container_roots.get(&value).unwrap_or(&value) };
+    let same_container = |a: ValueId, b: ValueId| -> bool { root_of(a) == root_of(b) };
+    // A container counts as escaped when it or any id aliased to it does.
+    let container_escaped =
+        |escaping: &BTreeMap<ValueId, Reason>, container: ValueId| -> bool {
+            class_members
+                .get(&root_of(container))
+                .map(|members| members.iter().any(|member| escaping.contains_key(member)))
+                .unwrap_or_else(|| escaping.contains_key(&container))
+        };
+
     // A local is a container too: what a store puts in, a load takes out, and
     // the two are different SSA values. Joining them is what makes `xs = [1, 2]`
     // followed by `return xs` an escape rather than an allocation nothing reads
@@ -1087,13 +1200,18 @@ fn escaping_values_seeded(
         .collect();
 
     // Propagate: anything stored into an escaping container escapes with it,
-    // and anything a local held escapes if what comes back out of it does.
-    // Bounded by the number of edges, since each pass either adds a value to
-    // the set or stops.
+    // anything a local held escapes if what comes back out of it does, and
+    // -- the mirror of the first rule -- a read out of a container that
+    // escapes takes everything stored into that container with it. That last
+    // direction is why `return ps[0]` used to segfault: the read was marked
+    // owned elsewhere, the instances stored into the list were not marked at
+    // all, and the region freed them at frame exit while the caller still
+    // held one. Bounded by the number of edges, since each pass either adds a
+    // value to the set or stops.
     loop {
         let mut changed = false;
         for (value, container) in &stored_into {
-            if escaping.contains_key(value) || !escaping.contains_key(container) {
+            if escaping.contains_key(value) || !container_escaped(&escaping, *container) {
                 continue;
             }
             escaping.insert(*value, Reason::StoredInto(*container));
@@ -1110,6 +1228,26 @@ fn escaping_values_seeded(
             escaping.insert(*base, Reason::AliasedByView(*view));
             changed = true;
         }
+        // A read out of a container that escapes takes everything stored into
+        // that container with it -- the mirror of the `stored_into` rule, and
+        // the one direction this analysis was missing: an instance kept in a
+        // local list, one element returned, and the region freed every
+        // instance in the list at frame exit while the caller still held the
+        // element. A segfault on `return ps[0]`, which is how it was found.
+        for (read, source) in &reads_from {
+            if !escaping.contains_key(read) {
+                continue;
+            }
+            for (value, container) in &stored_into {
+                if escaping.contains_key(value) {
+                    continue;
+                }
+                if same_container(*container, *source) {
+                    escaping.insert(*value, Reason::StoredInto(*container));
+                    changed = true;
+                }
+            }
+        }
         for (value, load, local) in &through_locals {
             if escaping.contains_key(value) || !escaping.contains_key(load) {
                 continue;
@@ -1123,6 +1261,16 @@ fn escaping_values_seeded(
         if !changed {
             break;
         }
+    }
+    if std::env::var_os("PYIB_DEBUG_ESCAPE").is_some() {
+        eprintln!(
+            "SEED[{}] stored={:?} reads={:?} roots={:?} esc={:?}",
+            func.name,
+            stored_into,
+            reads_from,
+            container_roots,
+            escaping.iter().map(|(v, r)| (v.0, r.to_string())).collect::<Vec<_>>()
+        );
     }
     escaping
 }
