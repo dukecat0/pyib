@@ -18,6 +18,40 @@ print(sorted(["banana", "apple", "cherry", "date"]))
 print(sorted([]))
 print(sorted((4, 2, 3)))
 
+
+def by_length(text):
+    return len(text)
+
+
+def second(pair):
+    return pair[1]
+
+
+# `key=` calls a program function per element -- an emitted loop dispatching
+# through the value-call switch -- and the runtime then orders by comparing
+# those keys.
+print(sorted(["pear", "fig", "apple"], key=by_length))
+print(sorted([(1, "b"), (2, "a"), (3, "a")], key=second))
+# `reverse=True` is a reversal *after* the stable ascending sort, so equal keys
+# keep their original order either way.
+print(sorted([(1, "b"), (2, "a"), (3, "a")], key=second, reverse=True))
+nums = [5, 2, 8, 2]
+print(sorted(nums), sorted(nums, reverse=True))
+print(sorted(nums, reverse=False))
+# A closure as the key: the loop hands its cells over exactly as a call does.
+def make_key(offset):
+    def keyed(value):
+        return value + offset
+
+    return keyed
+
+
+print(sorted([4, 1, 3], key=make_key(10)))
+# Stability with equal keys: same-length words stay in input order both ways.
+words = ["bb", "aa", "cc", "dd"]
+print(sorted(words, key=by_length))
+print(sorted(words, key=by_length, reverse=True))
+
 # ----------------------------------------------------------------- any/all
 print(any([0, 1, 2]))
 print(any([0, 0.0, ""]))

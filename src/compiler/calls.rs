@@ -1414,6 +1414,38 @@ pub(crate) fn emit_pair_min_max<'ctx>(
 /// raises, the propagation check sends it onward exactly as a direct call
 /// would. The result is a list even when `xs` is a tuple, so `sum(map(...))`
 /// composes unchanged.
+/// Call a callable held as a value, whichever shape it is: a plain function
+/// through the ordinary switch, a closure with its cells handed to
+/// `pyib_current_closure` and the switch reading its first element -- the same
+/// two steps every closure call site takes. The loops that call a program
+/// function per element (`map(fn, xs)`, and `sorted(xs, key=f)`'s keys) share
+/// this, because a closure is exactly as reachable in one as in the other.
+pub(crate) fn emit_value_call_dispatch<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    callee: StackValueInfo<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    match callee.known_tag {
+        Some(TAG_CLOSURE) => {
+            state
+                .builder
+                .build_store(state.current_closure_ptr, callee.runtime.payload())
+                .map_err(builder_error)?;
+            let index =
+                emit_list_load_index(state, unit, callee.runtime, state.i32_type.const_zero())?;
+            let as_function = StackValueInfo {
+                runtime: RuntimeValue::new(index.payload(), tag_const(state, TAG_FUNCTION)),
+                known_tag: Some(TAG_FUNCTION),
+                ..callee
+            };
+            emit_dynamic_function_call(state, unit, instruction, as_function, args)
+        }
+        _ => emit_dynamic_function_call(state, unit, instruction, callee, args),
+    }
+}
+
 pub(crate) fn emit_map_call<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -1470,7 +1502,7 @@ pub(crate) fn emit_map_call<'ctx>(
         known_tag: None,
         known_argparser_id: None,
     };
-    let result = emit_dynamic_function_call(state, unit, instruction, callee, &[arg])?;
+    let result = emit_value_call_dispatch(state, unit, instruction, callee, &[arg])?;
     emit_propagation_check(state, unit, instruction)?;
     emit_list_append_value(state, unit, out_rv, result)?;
     let next = state

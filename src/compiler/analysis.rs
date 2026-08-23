@@ -1435,13 +1435,12 @@ pub(crate) fn collect_unit_string_constants(
                     // Constant-folded tuple/list literals carry their elements
                     // inline, so any string element needs interning too --
                     // otherwise `["a", 1]` (folded to a const tuple plus
-                    // LIST_EXTEND) fails to resolve its string ids.
+                    // LIST_EXTEND) fails to resolve its string ids. The
+                    // elements can be folded tuples *themselves* -- a list of
+                    // pairs folds to one constant of nested arrays once there
+                    // are enough of them -- so this walks rather than scans.
                     JsonValue::Array(elements) => {
-                        for element in elements {
-                            if let JsonValue::String(value) = element {
-                                intern_string(ids, values, value);
-                            }
-                        }
+                        intern_nested_strings(elements, ids, values);
                         stack.push(None);
                     }
                     _ => stack.push(None),
@@ -1623,6 +1622,23 @@ pub(crate) fn intern_string(ids: &mut HashMap<String, usize>, values: &mut Vec<S
     ids.insert(value.to_owned(), id);
     values.push(value.to_owned());
     id
+}
+
+/// Every string in a folded constant, however deeply the constants nest.
+fn intern_nested_strings(
+    elements: &[JsonValue],
+    ids: &mut HashMap<String, usize>,
+    values: &mut Vec<String>,
+) {
+    for element in elements {
+        match element {
+            JsonValue::String(value) => {
+                intern_string(ids, values, value);
+            }
+            JsonValue::Array(nested) => intern_nested_strings(nested, ids, values),
+            _ => {}
+        }
+    }
 }
 
 pub(crate) fn build_cfg_leaders(

@@ -366,6 +366,104 @@ void pyib_list_sort(double id_value) {
     free(scratch);
 }
 
+/* `sorted(xs, key=f, reverse=r)`: a fresh list ordered by comparing each
+ * element's *key*, the decorate-sort-undecorate shape CPython uses too. The
+ * keys were computed by emitted code (the callable is a program function), so
+ * this sees two parallel lists and one flag.
+ *
+ * Same stable bottom-up merge as `pyib_list_sort`, comparing keys -- stability
+ * matters for exactly the same reason, and CPython's `reverse=True` is a
+ * reversal *after* the stable ascending sort, so equal elements keep their
+ * original order either way. */
+typedef struct {
+    double value;
+    int32_t tag;
+    double key_value;
+    int32_t key_tag;
+} pyib_keyed_element;
+
+static void keyed_merge_sort(pyib_keyed_element *items, pyib_keyed_element *scratch,
+                             int32_t length, int32_t reverse) {
+    for (int32_t width = 1; width < length; width *= 2) {
+        for (int32_t start = 0; start < length; start += width * 2) {
+            int32_t middle = start + width;
+            int32_t end = start + width * 2;
+            if (middle > length) {
+                middle = length;
+            }
+            if (end > length) {
+                end = length;
+            }
+            int32_t left = start;
+            int32_t right = middle;
+            int32_t out = start;
+            while (left < middle && right < end) {
+                /* Reversing flips every comparison, not the list -- so equal
+                 * keys still take the *left* run, and ties keep their original
+                 * order exactly as CPython's documented stability under
+                 * `reverse=True` requires. */
+                int32_t order =
+                    pyib_value_cmp(items[left].key_value, items[left].key_tag,
+                                   items[right].key_value, items[right].key_tag);
+                if (reverse) {
+                    order = -order;
+                }
+                if (order <= 0) {
+                    scratch[out++] = items[left++];
+                } else {
+                    scratch[out++] = items[right++];
+                }
+            }
+            while (left < middle) {
+                scratch[out++] = items[left++];
+            }
+            while (right < end) {
+                scratch[out++] = items[right++];
+            }
+        }
+        for (int32_t i = 0; i < length; i++) {
+            items[i] = scratch[i];
+        }
+    }
+}
+
+double pyib_sorted_by(double items_id, double keys_id, int32_t reverse) {
+    int32_t source = pyib_list_index(items_id);
+    int32_t keys = pyib_list_index(keys_id);
+    int32_t length = pyib_list_lengths[source];
+    if (pyib_list_lengths[keys] != length) {
+        pyib_trap_math("sorted(): key count does not match element count");
+    }
+    double out = pyib_list_copy(items_id, false);
+    if (length < 2) {
+        return out;
+    }
+
+    const double *key_values = pyib_list_value_ptrs[keys];
+    const int32_t *key_tags = pyib_list_tag_ptrs[keys];
+    pyib_keyed_element *items = malloc((size_t)length * sizeof *items);
+    pyib_keyed_element *scratch = malloc((size_t)length * sizeof *scratch);
+    for (int32_t i = 0; i < length; i++) {
+        items[i].value = pyib_list_value_ptrs[source][i];
+        items[i].tag = pyib_list_tag_ptrs[source][i];
+        items[i].key_value = key_values[i];
+        items[i].key_tag = key_tags[i];
+    }
+    keyed_merge_sort(items, scratch, length, reverse);
+
+    /* Written back through the copy's pointers, which `pyib_list_copy` may
+     * have made fresh -- the source's are read above and no longer needed. */
+    double *values = pyib_list_value_ptrs[pyib_list_index(out)];
+    int32_t *tags = pyib_list_tag_ptrs[pyib_list_index(out)];
+    for (int32_t i = 0; i < length; i++) {
+        values[i] = items[i].value;
+        tags[i] = items[i].tag;
+    }
+    free(items);
+    free(scratch);
+    return out;
+}
+
 /* `xs.reverse()`, in place. */
 void pyib_list_reverse(double id_value) {
     int32_t id = pyib_list_index(id_value);

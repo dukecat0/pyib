@@ -434,6 +434,9 @@ runtime_api! {
     // else uses. The tag rides along where the answer depends on it, and `pow`
     // reports its result tag through an out-parameter like `pyib_list_sum`.
     fn pyib_sorted(id: F64) -> F64;
+    // `sorted(xs, key=f, reverse=r)`: the keys arrive as a parallel list the
+    // emitted loop built; the comparison is over keys, stable, reversed after.
+    fn pyib_sorted_by(items: F64, keys: F64, reverse: I32) -> F64;
     fn pyib_any_all(id: F64, want_all: Bool) -> F64;
     fn pyib_round_value(value: F64, ndigits: F64, ndigits_some: I32) -> F64;
     fn pyib_pow_value(a: F64, a_tag: I32, b: F64, b_tag: I32, out_tag: Ptr) -> F64;

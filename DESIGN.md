@@ -3009,6 +3009,17 @@ included, no genexp required — read its id as a list id and died as an interna
 error. Those builtins now drain a generator argument into a fresh list first,
 eager like `map` already was.
 
+**`sorted(xs, key=f)`** is the one builtin call that takes keywords, and it
+works the way a keyed sort has to work in an AOT compiler: the callable is a
+*program function*, so the keys cannot be computed inside a C runtime function.
+They are computed by emitted code instead -- one loop, each element dispatched
+through the value-call switch, which is `map`'s shape and shares its helper --
+and the runtime then sees two parallel lists. `pyib_sorted_by` is the same
+stable bottom-up merge as `pyib_list_sort`, comparing keys; `reverse=True`
+flips every comparison rather than reversing the result, because CPython's
+documented stability under `reverse` keeps equal keys in their original order,
+and a post-sort reversal would not.
+
 **Attribute reads on an unsettled receiver** came off that list the way the
 other refusals have: by calling what the emitter calls. The lattice's
 whole-program join is weaker than the emitter's flow-sensitive tag — at module

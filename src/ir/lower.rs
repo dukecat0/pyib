@@ -2787,6 +2787,8 @@ fn lower_inst(
                     dst: length,
                     builtin: Builtin::Len,
                     args: vec![sequence],
+                    key: None,
+                    reverse: None,
                 });
                 let count = constant(lowering, after as i64);
                 let dst = lowering.func.new_value();
@@ -2857,6 +2859,8 @@ fn lower_inst(
                 dst: star,
                 builtin: Builtin::List,
                 args: vec![sliced],
+                key: None,
+                reverse: None,
             });
             lowering.push(star);
 
@@ -3146,6 +3150,8 @@ fn lower_inst(
                 dst,
                 builtin: Builtin::Tuple,
                 args: vec![list],
+                key: None,
+                reverse: None,
             });
             lowering.push(dst);
         }
@@ -3584,6 +3590,60 @@ fn lower_inst(
                 lowering.push(dst);
                 return Ok(());
             }
+            // `sorted(xs, key=f, reverse=flag)` is the one builtin call that
+            // takes keywords, so its named arguments are read off here rather
+            // than refused with every other builtin's. The keyword *values*
+            // ride the tail of the ordinary argument list, named by
+            // `KW_NAMES`; both are kept as values -- the callable because that
+            // is what a function argument is, the flag because truthiness is
+            // decided at runtime like any `if`.
+            if matches!(
+                lowering.callees.last().map(|pending| &pending.callee),
+                Some(Callee::Builtin(Builtin::Sorted))
+            ) {
+                let _sorted = lowering.pop_callee();
+                let named: Vec<ValueId> = args.split_off(args.len() - kwnames.len());
+                let mut key: Option<ValueId> = None;
+                let mut reverse: Option<ValueId> = None;
+                for (name, value) in kwnames.iter().zip(named.iter()) {
+                    match name.as_str() {
+                        "key" if key.is_none() => key = Some(*value),
+                        "reverse" if reverse.is_none() => reverse = Some(*value),
+                        "key" | "reverse" => {
+                            return Err(lowering.refuse(
+                                Some(instruction),
+                                format!("sorted() got multiple values for '{name}'"),
+                            ));
+                        }
+                        other => {
+                            return Err(lowering.refuse(
+                                Some(instruction),
+                                format!("'sorted' has no keyword argument '{other}'"),
+                            ));
+                        }
+                    }
+                }
+                if args.len() != 1 {
+                    return Err(lowering.refuse(
+                        Some(instruction),
+                        format!(
+                            "sorted() takes exactly one positional argument, got {}",
+                            args.len()
+                        ),
+                    ));
+                }
+                let sequence = args[0];
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::CallBuiltin {
+                    dst,
+                    builtin: Builtin::Sorted,
+                    args: vec![sequence],
+                    key,
+                    reverse,
+                });
+                lowering.push(dst);
+                return Ok(());
+            }
             // A `CALL` with nothing pending is CPython's other calling
             // convention, and `@decorator` is what emits it: the callable is
             // pushed with *no* `PUSH_NULL`, so the slot that would hold the
@@ -3769,7 +3829,13 @@ fn lower_inst(
                     let generator = lowering.symbols.is_generator_method(&name);
                     Inst::CallMethod { dst, obj, name, args, kwnames, generator }
                 }
-                Callee::Builtin(builtin) => Inst::CallBuiltin { dst, builtin, args },
+                Callee::Builtin(builtin) => Inst::CallBuiltin {
+                    dst,
+                    builtin,
+                    args,
+                    key: None,
+                    reverse: None,
+                },
                 Callee::Stdlib(member) => {
                     // The registry declared the tag; arity, keywords and
                     // availability are checked by codegen, which owns the registry.

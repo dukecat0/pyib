@@ -370,11 +370,15 @@ Twenty tasks have landed and are gone from this list. What is left, in order:
 
 ```
 Task 13                           (a campaign against an external corpus)
-sorted(key=)                      (a callable argument, which Task 3 unblocked)
 ```
 
+- `sorted(key=)` has landed since this list was written -- a callable argument
+  and called, which is exactly what the value dispatch does; see DESIGN.md,
+  *`sorted(xs, key=f)`*.
+
 - `sorted(key=)` is now a small item rather than a blocked one — a callable
-  passed as an argument and called is exactly what the value dispatch does.
+  passed as an argument and called is exactly what the value dispatch does --
+  which is how `sorted(key=)` landed.
 - **Task 13 is a campaign, not a change.** Its worth is the countable target.
   Treat the count as the deliverable and the individual features as the means.
 - **Nothing here is a performance task.** Task 16's leftovers — the six

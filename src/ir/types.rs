@@ -543,10 +543,17 @@ pub enum Inst {
         kwnames: Vec<String>,
     },
     /// `print(...)` and friends: a builtin the codegen knows how to emit.
+    ///
+    /// `key` and `reverse` belong to `sorted`, the one builtin taking keywords.
+    /// Both arrive as values -- the callable itself, and whatever expression the
+    /// program wrote for `reverse`, whose truthiness is decided at runtime --
+    /// because a keyword is not restricted to constants anywhere else either.
     CallBuiltin {
         dst: ValueId,
         builtin: Builtin,
         args: Vec<ValueId>,
+        key: Option<ValueId>,
+        reverse: Option<ValueId>,
     },
     /// One `{...}` substitution of an f-string.
     ///

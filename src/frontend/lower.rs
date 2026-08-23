@@ -492,6 +492,8 @@ impl Lowerer {
                     dst,
                     builtin: *builtin,
                     args,
+                    key: None,
+                    reverse: None,
                 });
                 dst
             }

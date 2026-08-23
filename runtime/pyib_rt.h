@@ -679,6 +679,10 @@ void pyib_list_reverse(double id);
 /* `sorted(xs)`: a fresh sorted copy, the argument untouched. A copy plus
  * `pyib_list_sort` -- the sort is stable, so sorted is too. */
 double pyib_sorted(double id);
+/* `sorted(xs, key=f, reverse=r)`: the keys are computed by emitted code and
+ * arrive as a parallel list; the comparison is over keys, stable, reversed
+ * after when asked. */
+double pyib_sorted_by(double items, double keys, int32_t reverse);
 
 /* `any(xs)` / `all(xs)`, as a bool payload (0.0 or 1.0). Truthiness is
  * decided here rather than in the emitter because each element's tag is a

@@ -3325,7 +3325,7 @@ fn emit_inst<'ctx>(
             let generator = emit_make_generator(state, scratch, &qualname, &bound)?;
             values.insert(*dst, generator);
         }
-        ir::Inst::CallBuiltin { dst, builtin, args } => {
+        ir::Inst::CallBuiltin { dst, builtin, args, key: sorted_key, reverse: sorted_reverse } => {
             // Tagged, like the method and stdlib arms: `len(x)` has to tell an
             // instance from a sequence, because an instance means `__len__`.
             let bound: Vec<StackValueInfo<'ctx>> = args
@@ -3530,16 +3530,74 @@ fn emit_inst<'ctx>(
                 // `sorted(xs)`: a fresh sorted copy. `pyib_sorted` in
                 // runtime/builtins.c is a copy plus the same in-place stable
                 // sort `xs.sort()` reaches, so the two cannot disagree.
+                //
+                // With `key=`, the keys are built first -- one emitted loop,
+                // each element dispatched through the value-call switch, which
+                // is exactly `map`'s shape and shares its helper. With
+                // `reverse=`, truthiness is decided at runtime like any `if`.
+                // Either way the runtime sorts by comparing the *keys*, then
+                // reverses the whole result, which is CPython's own order:
+                // stable ascending, reversed after.
                 ir::Builtin::Sorted => {
-                    let out = state
-                        .builder
-                        .build_call(state.rt.get("pyib_sorted"), &[bound[0].runtime.payload().into()], "sorted")
-                        .map_err(builder_error)?
-                        .try_as_basic_value()
-                        .basic()
-                        .ok_or_else(|| "pyib_sorted returned void".to_owned())?
-                        .into_float_value();
-                    RuntimeValue::new(out, tag_const(state, TAG_LIST))
+                    let instruction = placeholder_instruction("CALL", 0);
+                    match (sorted_key, sorted_reverse) {
+                        (None, None) => {
+                            let out = state
+                                .builder
+                                .build_call(
+                                    state.rt.get("pyib_sorted"),
+                                    &[bound[0].runtime.payload().into()],
+                                    "sorted",
+                                )
+                                .map_err(builder_error)?
+                                .try_as_basic_value()
+                                .basic()
+                                .ok_or_else(|| "pyib_sorted returned void".to_owned())?
+                                .into_float_value();
+                            RuntimeValue::new(out, tag_const(state, TAG_LIST))
+                        }
+                        (key, reverse) => {
+                            let items = bound[0].runtime;
+                            let keys = match key {
+                                Some(k) => {
+                                    let callee =
+                                        tagged_by(lookup(values, *k, &func.name)?, tags, *k);
+                                    emit_map_call(state, scratch, &instruction, callee, items)?
+                                }
+                                None => items,
+                            };
+                            let reversed = match reverse {
+                                Some(v) => {
+                                    let runtime = lookup(values, *v, &func.name)?;
+                                    push_value(state, scratch, runtime)?;
+                                    let info = pop_value_info(state, scratch)?;
+                                    let bit = emit_truthy(state, scratch, info)?;
+                                    state
+                                        .builder
+                                        .build_int_z_extend(bit, state.i32_type, "sorted_reverse")
+                                        .map_err(builder_error)?
+                                }
+                                None => state.i32_type.const_zero(),
+                            };
+                            let out = state
+                                .builder
+                                .build_call(
+                                    state.rt.get("pyib_sorted_by"),
+                                    &[
+                                        items.payload().into(),
+                                        keys.payload().into(),
+                                        reversed.into(),
+                                    ],
+                                    "sorted_by",
+                                )
+                                .map_err(builder_error)?
+                                .try_as_basic_value()
+                                .basic()
+                                .ok_or_else(|| "pyib_sorted_by returned void".to_owned())?
+                                .into_float_value();
+                            RuntimeValue::new(out, tag_const(state, TAG_LIST))
+                        }
+                    }
                 }
                 // `any(xs)` / `all(xs)`: one runtime walk with a truthiness
                 // test per element, whose tags are runtime loads.

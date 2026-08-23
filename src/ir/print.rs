@@ -137,9 +137,18 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::MakeGenerator { dst, func: callee, args, kwnames } => {
             format!("{dst} = generator {callee}({})", render_call_args(args, kwnames))
         }
-        Inst::CallBuiltin { dst, builtin, args } => {
-            format!("{dst} = builtin {}({})", builtin.name(), render_args(args))
-        }
+        Inst::CallBuiltin { dst, builtin, args, key, reverse } => match (key, reverse) {
+            (None, None) => format!("{dst} = builtin {}({})", builtin.name(), render_args(args)),
+            // The printed form is what a golden-file test diffs, so the two
+            // keyword shapes read the way the source wrote them.
+            _ => format!(
+                "{dst} = builtin {}({}key={} reverse={})",
+                builtin.name(),
+                render_args(args),
+                key.map(|value| format!("%{value}")).unwrap_or_else(|| "None".to_owned()),
+                reverse.map(|value| format!("%{value}")).unwrap_or_else(|| "False".to_owned()),
+            ),
+        },
         Inst::ModuleMember { dst, qualified, .. } => format!("{dst} = member {qualified}"),
         Inst::CallStdlib { dst, member, args, .. } => {
             format!("{dst} = stdlib {member}({})", render_args(args))
