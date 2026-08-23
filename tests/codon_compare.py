@@ -16,13 +16,23 @@ copies are used, and a benchmark with no cached copy is reported as SKIPPED.
 
 Runs as a self-reporting harness beside the fuzzers -- exit code is always 0;
 the count is the deliverable.
+
+Benchmarks run in parallel: one thread each drives CPython, the pyib compile
+and the compiled binary for its benchmark, so a slow compile no longer sits in
+front of every other measurement. Threads only *drive* subprocesses -- the GIL
+is never the bottleneck -- and every benchmark writes to its own cache paths,
+so nothing is shared. The table prints after all threads join, in name order,
+which keeps the report identical run to run. `PYIB_BENCH_JOBS` caps the width
+(default: one worker per CPU, 8 at most).
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 BASE_URL = "https://raw.githubusercontent.com/exaloop/codon/develop/bench/codon"
@@ -83,6 +93,9 @@ DROP_SUBSTRINGS = (
     "print(t1 - t0)",
     "print(time.time() - t0)",
     "print(time.time() - t)",
+    # sum.py computes its elapsed time into a third variable, then prints it.
+    "= t2 -",
+    "print(t)",
 )
 
 TIMING_LINE = re.compile(r"^t\d+ *= *time")
@@ -143,63 +156,78 @@ def adapt(name: str, text: str, cache: Path) -> str:
     return out
 
 
+def run_benchmark(name: str, pyib_bin: Path, python_exe: str) -> tuple[str, str]:
+    """Fetch, adapt, compile, run and compare one benchmark.
+
+    Self-contained on purpose: every path it touches is namespaced by the
+    benchmark name inside `CACHE`, so parallel workers cannot collide.
+    """
+    source = fetch(name)
+    if source is None:
+        return name, "SKIPPED (offline and not cached)"
+
+    adapted = adapt(name, source, CACHE)
+    adapted_path = CACHE / f"{name}_adapted.py"
+    adapted_path.write_text(adapted, encoding="utf-8")
+
+    expected = subprocess.run(
+        [python_exe, str(adapted_path)],
+        capture_output=True, text=True, timeout=120,
+    )
+    compiled = subprocess.run(
+        [str(pyib_bin), str(adapted_path), str(CACHE / name)],
+        capture_output=True, text=True, timeout=300,
+    )
+    if compiled.returncode != 0:
+        first = (compiled.stderr.strip() or compiled.stdout.strip()).splitlines()
+        reason = first[-1] if first else "compiler failed"
+        return name, f"REFUSED: {reason[:110]}"
+
+    actual = subprocess.run(
+        [str(CACHE / name)], capture_output=True, text=True, timeout=300,
+    )
+    if actual.returncode != 0:
+        first = actual.stderr.strip().splitlines()
+        reason = first[-1] if first else f"exit {actual.returncode}"
+        return name, f"TRAPPED: {reason[:110]}"
+    if actual.stdout != expected.stdout:
+        expected_lines = expected.stdout.splitlines()
+        actual_lines = actual.stdout.splitlines()
+        detail = next(
+            (f"line {i + 1}: cpython {e!r} vs pyib {a!r}"
+             for i, (e, a) in enumerate(zip(expected_lines, actual_lines)) if e != a),
+            "length differs",
+        )
+        return name, f"MISMATCH ({detail[:90]})"
+    return name, "MATCH"
+
+
 def main() -> int:
     project_root = Path(__file__).resolve().parent.parent
     pyib_bin = project_root / "target" / "release" / "pyib"
     python_exe = sys.executable or "python3.12"
 
-    matched = 0
-    attempted = 0
-    results: list[tuple[str, str]] = []
+    jobs = min(int(os.environ.get("PYIB_BENCH_JOBS", "0") or 0)
+               or (os.cpu_count() or 4), 8)
 
-    for name in sorted(BENCHMARKS):
-        source = fetch(name)
-        if source is None:
-            results.append((name, "SKIPPED (offline and not cached)"))
-            continue
-        attempted += 1
-        adapted = adapt(name, source, CACHE)
-        adapted_path = CACHE / f"{name}_adapted.py"
-        adapted_path.write_text(adapted, encoding="utf-8")
+    results: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = {
+            pool.submit(run_benchmark, name, pyib_bin, python_exe): name
+            for name in BENCHMARKS
+        }
+        for future in as_completed(futures):
+            name, status = future.result()
+            results[name] = status
 
-        expected = subprocess.run(
-            [python_exe, str(adapted_path)],
-            capture_output=True, text=True, timeout=120,
-        )
-        compiled = subprocess.run(
-            [str(pyib_bin), str(adapted_path), str(CACHE / name)],
-            capture_output=True, text=True, timeout=300,
-        )
-        if compiled.returncode != 0:
-            first = (compiled.stderr.strip() or compiled.stdout.strip()).splitlines()
-            reason = first[-1] if first else "compiler failed"
-            results.append((name, f"REFUSED: {reason[:110]}"))
-            continue
-
-        actual = subprocess.run(
-            [str(CACHE / name)], capture_output=True, text=True, timeout=300,
-        )
-        if actual.returncode != 0:
-            first = actual.stderr.strip().splitlines()
-            reason = first[-1] if first else f"exit {actual.returncode}"
-            results.append((name, f"TRAPPED: {reason[:110]}"))
-        elif actual.stdout == expected.stdout:
-            matched += 1
-            results.append((name, "MATCH"))
-        else:
-            expected_lines = expected.stdout.splitlines()
-            actual_lines = actual.stdout.splitlines()
-            detail = next(
-                (f"line {i + 1}: cpython {e!r} vs pyib {a!r}"
-                 for i, (e, a) in enumerate(zip(expected_lines, actual_lines)) if e != a),
-                "length differs",
-            )
-            results.append((name, f"MISMATCH ({detail[:90]})"))
+    matched = sum(1 for status in results.values() if status == "MATCH")
+    attempted = sum(1 for status in results.values() if not status.startswith("SKIPPED"))
 
     print("\nCodon benchmark suite:")
-    for name, status in results:
-        print(f"  {name:<15} {status}")
-    print(f"\n{matched} of {attempted} fetched benchmarks run and match CPython")
+    for name in sorted(BENCHMARKS):
+        print(f"  {name:<15} {results[name]}")
+    print(f"\n{matched} of {attempted} fetched benchmarks run and match CPython"
+          f"  ({jobs} workers)")
     if attempted < len(BENCHMARKS):
         skipped = len(BENCHMARKS) - attempted
         print(f"({skipped} skipped: offline and not cached)")
