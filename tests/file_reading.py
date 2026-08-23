@@ -57,3 +57,33 @@ print('"$HOME/Desktop"'.strip('"'))
 # The shape `platformdirs` uses to unquote a user-dirs.dirs value.
 raw = '"$HOME/Documents"'
 print(raw.strip('"').replace("$HOME", "/home/user"))
+
+# Iterating a read-open file yields its lines, each keeping its trailing
+# newline -- `for line in f:` is the shape every config and word-count program
+# lives on. The snapshot `open()` slurped is split on newlines; a final line
+# without its newline is still a line, and nothing follows a final one.
+iter_root = Path("/tmp/pyib_read_test")
+iter_root.mkdir(parents=True, exist_ok=True)
+lines_file = iter_root / "lines.txt"
+with lines_file.open("w") as stream:
+    stream.write("alpha\nbeta\ngamma")
+
+count = 0
+last = ""
+for line in lines_file.open():
+    count += 1
+    last = line
+
+print(count)
+print(repr(last))
+
+# `.split()` inside the loop -- the word-count shape, and the one that caught
+# the region freeing each line before the loop body read it.
+total = 0
+for line in lines_file.open():
+    total += len(line.split())
+print(total)
+
+# A second pass over the same value: iterating again starts from the top.
+again = [line.strip() for line in lines_file.open()]
+print(again)

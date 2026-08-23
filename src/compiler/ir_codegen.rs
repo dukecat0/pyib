@@ -2765,6 +2765,26 @@ fn emit_inst<'ctx>(
             if tags.tag(*iterable) == ir::tags::Tag::Set {
                 value = emit_set_to_list(state, value)?;
             }
+            // A read-open file iterates its LINES: the snapshot `open()` slurped
+            // is a string id, and this materialises it into a fresh list of
+            // line strings, newline kept on the line it ends. The counted loop
+            // below then works on it unchanged. Built once per `GET_ITER`,
+            // which is once per loop the way bytecode is shaped.
+            if tags.tag(*iterable) == ir::tags::Tag::File {
+                let lines = state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_str_file_lines"),
+                        &[value.payload().into()],
+                        "file_lines",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "pyib_str_file_lines returned void".to_owned())?
+                    .into_float_value();
+                value = RuntimeValue::new(lines, tag_const(state, TAG_LIST));
+            }
             // A generator is already its own iterator: there is no length to
             // count to and no position to keep, only "step it again", which is
             // what `StepGen` does with the value this passes through. The

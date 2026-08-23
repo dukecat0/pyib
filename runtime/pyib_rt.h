@@ -245,6 +245,8 @@ double pyib_str_replace(double subject, double from, double to);
 double pyib_str_partition(double subject, double sep);
 double pyib_str_rpartition(double subject, double sep);
 double pyib_str_splitlines(double subject, bool keepends);
+/* Iterating a read-open file: the snapshot split on newlines, ends kept. */
+double pyib_str_file_lines(double subject);
 double pyib_str_rsplit(double subject, double separator);
 /* Padding family. `width` is a *character* count, so non-ASCII pads by more
  * than its byte length would suggest; the optional `pad` is a string id the

@@ -189,6 +189,9 @@ runtime_api! {
     fn pyib_str_partition(subject: F64, sep: F64) -> F64;
     fn pyib_str_rpartition(subject: F64, sep: F64) -> F64;
     fn pyib_str_splitlines(subject: F64, keepends: Bool) -> F64;
+    // `for line in f:` over a read-open file -- the snapshot split on
+    // newlines, each newline kept on the line it ends.
+    fn pyib_str_file_lines(subject: F64) -> F64;
     fn pyib_str_rsplit(subject: F64, separator: F64) -> F64;
     fn pyib_str_center(subject: F64, width: I32, has_pad: Bool, pad: F64) -> F64;
     fn pyib_str_ljust(subject: F64, width: I32, has_pad: Bool, pad: F64) -> F64;

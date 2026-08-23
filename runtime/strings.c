@@ -1585,6 +1585,30 @@ double pyib_str_rpartition(double subject, double sep) {
     return list;
 }
 
+/* Iterating a read-open file yields its lines. The snapshot `open()` slurped
+ * is a string id under TAG_FILE, so this is that string split on newlines with
+ * each newline kept on the line it ends -- CPython's file iterator over an
+ * already-read text file. A final line without its newline is still a line;
+ * nothing follows a final newline. */
+double pyib_str_file_lines(double subject) {
+    const char *source = str_ptr(subject);
+    int32_t length = str_len(subject);
+    double list = pyib_list_new();
+    int32_t start = 0;
+    for (int32_t i = 0; i < length; i++) {
+        if (source[i] == '\n') {
+            pyib_list_append(list, pyib_str_new(source + start, i - start + 1),
+                             PYIB_TAG_STRING);
+            start = i + 1;
+        }
+    }
+    if (start < length) {
+        pyib_list_append(list, pyib_str_new(source + start, length - start),
+                         PYIB_TAG_STRING);
+    }
+    return list;
+}
+
 /* `s.splitlines([keepends])`. CPython's `stringlib_splitlines`: a newline ends
  * the line it follows, so a trailing one contributes no empty final piece, and
  * `"\n".splitlines()` is `[""]` (the empty line before the terminator), while
