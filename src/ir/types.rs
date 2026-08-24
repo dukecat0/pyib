@@ -116,6 +116,10 @@ impl BinOp {
 pub enum UnOp {
     Neg,
     Not,
+    /// `~x`: integer inversion (`~5 == -6`), and the bit-inversion of a
+    /// `Flag` member within its class's claimed bits (ENUM.md Stage 4).
+    /// Codegen answers both; the lattice only claims Int for the numeric one.
+    Invert,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

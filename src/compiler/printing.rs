@@ -60,12 +60,49 @@ pub(crate) fn folded_enum_text(
     let (payload, _) = value.payload().get_constant()?;
     let packed = payload as u64;
     let class_idx = packed >> 16;
-    let member_idx = (packed & 0xFFFF) as usize;
+    let low = packed & 0xFFFF;
     let (_, info) = state
         .classes
         .iter()
         .find(|(_, info)| info.index == class_idx)?;
-    let member = info.enum_members.get(member_idx)?;
+    let class_simple = info_index_class_name(state, class_idx);
+    // A folded combination (`P.R | P.W`): the low half is the *mask*, marked
+    // by bit 15 (the same packing the runtime printer reads). Measured
+    // against CPython 3.12: str is `P.R|W` -- or the bare number for IntFlag,
+    // or the constructor call for the empty combination -- and repr is
+    // `<P.R|W: 3>` / `<P: 0>`.
+    if low & 0x8000 != 0 {
+        let mask = low & 0x7FFF;
+        let is_intflag =
+            matches!(info.enum_kind, Some(crate::compiler::EnumKind::IntFlag));
+        let names: Vec<String> = info
+            .enum_members
+            .iter()
+            .filter_map(|m| match &m.value {
+                serde_json::Value::Number(n) => {
+                    let v = n.as_u64()?;
+                    ((mask & v) == v && v != 0 && v.is_power_of_two())
+                        .then(|| m.name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        let any = !names.is_empty();
+        if !repr {
+            if is_intflag {
+                return Some(mask.to_string());
+            }
+            if !any {
+                return Some(format!("{class_simple}(0)"));
+            }
+            return Some(format!("{class_simple}.{}", names.join("|")));
+        }
+        if any {
+            return Some(format!("<{}.{}: {}>", class_simple, names.join("|"), mask));
+        }
+        return Some(format!("<{}: {}>", class_simple, mask));
+    }
+    let member = info.enum_members.get(low as usize)?;
     let class_simple = info_index_class_name(state, class_idx);
     // ENUM.md Stage 3: `str()` differs by base class. An `IntEnum`/`StrEnum`
     // member renders as its *value* (`1`, `a`) because `ReprEnum` inherits the

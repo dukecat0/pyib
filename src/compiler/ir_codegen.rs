@@ -365,6 +365,113 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
 /// unit reading it. Without the split, `resolve_symbol` would qualify an
 /// already-qualified name and produce `__main__:shapes.base:Rect`, which matches
 /// nothing and would fall back for every cross-module reference.
+/// The composite marker bit in a Flag member's low half (ENUM.md Stage 4).
+///
+/// A declared member's index sits below it; a folded combination (`P.R |
+/// `P.W`) carries the *value bitmask* of its set members above it. That keeps
+/// `is` a bare payload compare -- two identical combinations pack identically
+/// -- without allocating rows for combinations the source never named. Fifteen
+/// bits cap a class at fifteen flags worth of foldable combinations; beyond
+/// that the bitwise arms decline and the generic path answers.
+const ENUM_FLAG_COMPOSITE: u64 = 0x8000;
+
+/// The value bits of a compile-time `Flag`/`IntFlag` constant, with its class.
+///
+/// A declared member contributes its own value (validated as a power of two
+/// that fits the mask); a composite carries its mask directly. `None` for
+/// every non-flag shape, which is what lets each caller fall through.
+fn enum_flag_const(
+    state: &CompilerState<'_>,
+    value: RuntimeValue<'_>,
+) -> Option<(String, u64)> {
+    if value.tag().get_zero_extended_constant() != Some(TAG_ENUM) {
+        return None;
+    }
+    let (payload, _) = value.payload().get_constant()?;
+    let packed = payload as u64;
+    let class_index = packed >> 16;
+    let low = packed & 0xFFFF;
+    let (qual, info) = state
+        .classes
+        .iter()
+        .find(|(_, info)| info.index == class_index)?;
+    match info.enum_kind.as_ref()? {
+        crate::compiler::EnumKind::Flag | crate::compiler::EnumKind::IntFlag => {}
+        _ => return None,
+    }
+    if low & ENUM_FLAG_COMPOSITE != 0 {
+        return Some((qual.clone(), low & (ENUM_FLAG_COMPOSITE - 1)));
+    }
+    let member = info.enum_members.get(low as usize)?;
+    let member_value = match &member.value {
+        JsonValue::Number(number) => number.as_u64()?,
+        _ => return None,
+    };
+    if member_value == 0 || member_value >= ENUM_FLAG_COMPOSITE || !member_value.is_power_of_two()
+    {
+        return None;
+    }
+    Some((qual.clone(), member_value))
+}
+
+/// The full claimed bitset of a flag class: the union of every canonical
+/// member's value. This is what `~` inverts within -- CPython masks the
+/// complement to the bits the class claims, so `~P.R` names the *other*
+/// members rather than an infinite field of ones.
+fn enum_flag_claimed_bits(state: &CompilerState<'_>, qual: &str) -> u64 {
+    state
+        .classes
+        .get(qual)
+        .map(|info| {
+            info.enum_members
+                .iter()
+                .filter_map(|m| match &m.value {
+                    JsonValue::Number(n) => n.as_u64(),
+                    _ => None,
+                })
+                .fold(0u64, |acc, v| acc | v)
+        })
+        .unwrap_or(0)
+}
+
+/// Fold `lhs op rhs` between two compile-time flag constants of one class.
+///
+/// The result is a composite pseudo-member: `(class << 16) | COMPOSITE |
+/// mask`, whose value *is* the mask. `None` when either side is not a flag
+/// constant or the classes differ -- the generic paths answer those.
+fn emit_enum_flag_bitop<'ctx>(
+    state: &CompilerState<'ctx>,
+    op: ir::types::BinOp,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    let (Some((lq, lbits)), Some((rq, rbits))) = (
+        enum_flag_const(state, lhs),
+        enum_flag_const(state, rhs),
+    ) else {
+        return Ok(None);
+    };
+    if lq != rq {
+        return Ok(None);
+    }
+    let mask = match op {
+        ir::types::BinOp::BitOr => lbits | rbits,
+        ir::types::BinOp::BitAnd => lbits & rbits,
+        ir::types::BinOp::BitXor => lbits ^ rbits,
+        _ => return Ok(None),
+    };
+    let class_index = state
+        .classes
+        .get(&lq)
+        .ok_or_else(|| format!("enum class '{lq}' vanished"))?
+        .index;
+    let packed = (class_index << 16) | ENUM_FLAG_COMPOSITE | mask;
+    Ok(Some(RuntimeValue::new(
+        state.f64_type.const_float(packed as f64),
+        tag_const(state, TAG_ENUM),
+    )))
+}
+
 fn resolve_ir_name(state: &CompilerState<'_>, module: &str, name: &str) -> String {
     match name.contains(':') {
         true => state.resolve_symbol_key(name),
@@ -400,9 +507,13 @@ fn enum_const_member<'ctx>(
         .iter()
         .find(|(_, info)| info.index == class_index)?;
     let kind = info.enum_kind.as_ref()?.clone();
-    // A plain `Enum` member never unwraps: its whole semantics is that it
-    // equals nothing but itself.
-    if matches!(kind, crate::compiler::EnumKind::Plain) {
+    // Only the value-carrying kinds unwrap: a plain `Enum` member equals
+    // nothing but itself, and a `Flag` member answers bitwise operators
+    // rather than arithmetic (`enum_flag_const` handles those).
+    if !matches!(
+        kind,
+        crate::compiler::EnumKind::Int | crate::compiler::EnumKind::Str
+    ) {
         return None;
     }
     let member = info.enum_members.get(member_index)?;
@@ -2788,6 +2899,20 @@ fn emit_inst<'ctx>(
                     return Ok(());
                 }
             }
+            // Flag algebra, before the value-unwrap below would flatten both
+            // sides to plain ints and lose the tag (ENUM.md Stage 4): `P.R |
+            // P.W` folds to a composite pseudo-member whose payload carries
+            // the mask, so `is` stays one compare and repr still knows the
+            // bits to name.
+            if matches!(
+                op,
+                ir::types::BinOp::BitOr | ir::types::BinOp::BitAnd | ir::types::BinOp::BitXor
+            ) {
+                if let Some(result) = emit_enum_flag_bitop(state, *op, lhs, rhs)? {
+                    values.insert(*dst, result);
+                    return Ok(());
+                }
+            }
             // `tagged_by` for the lattice's tag, which is what lets the
             // sequence-repetition guard see a list -- but with the constant
             // string id `push_value` would have derived, which it drops. Both
@@ -2866,6 +2991,90 @@ fn emit_inst<'ctx>(
                     return Ok(());
                 }
             }
+            // Flag equality against a bare number (ENUM.md Stage 4):
+            // an IntFlag member *is* an int, so `Q.A == 1` and `qab == 3`
+            // compare the bits numerically -- but a plain `Flag` member
+            // equals nothing but itself, so only IntFlag folds here.
+            if matches!(op, ir::CmpOp::Eq | ir::CmpOp::Ne) {
+                let lf = enum_flag_const(state, lhs);
+                let rf = enum_flag_const(state, rhs);
+                let is_intflag = |qual: &String| {
+                    state
+                        .classes
+                        .get(qual)
+                        .and_then(|info| info.enum_kind.as_ref())
+                        .is_some_and(|kind| {
+                            matches!(kind, crate::compiler::EnumKind::IntFlag)
+                        })
+                };
+                let other_is_number = |v: RuntimeValue<'_>, id: ir::ValueId| {
+                    matches!(
+                        v.tag().get_zero_extended_constant(),
+                        Some(TAG_INT) | Some(TAG_FLOAT) | Some(TAG_BOOL)
+                    ) || tags.tag(id) == ir::tags::Tag::Number
+                };
+                let folded: Option<bool> = match (&lf, &rf) {
+                    (Some((lq, lbits)), None)
+                        if is_intflag(lq) && other_is_number(rhs, *rhs_id) =>
+                    {
+                        Some(
+                            *lbits as f64
+                                == rhs
+                                    .payload()
+                                    .get_constant()
+                                    .map_or(f64::NAN, |(p, _)| p),
+                        )
+                    }
+                    (None, Some((rq, rbits)))
+                        if is_intflag(rq) && other_is_number(lhs, *lhs_id) =>
+                    {
+                        Some(
+                            lhs.payload()
+                                .get_constant()
+                                .map_or(f64::NAN, |(p, _)| p)
+                                == *rbits as f64,
+                        )
+                    }
+                    _ => None,
+                };
+                if let Some(equal) = folded {
+                    let bit = match op {
+                        ir::CmpOp::Ne => !equal,
+                        _ => equal,
+                    };
+                    values.insert(
+                        *dst,
+                        RuntimeValue::new(
+                            state.f64_type.const_float(i64::from(bit) as f64),
+                            tag_const(state, TAG_BOOL),
+                        ),
+                    );
+                    return Ok(());
+                }
+            }
+            // `m in flags` between two flag constants is a bit test
+            // (`P.R in P.R|W`), not identity or value equality.
+            if matches!(op, ir::CmpOp::In | ir::CmpOp::NotIn) {
+                if let (Some((lq, lbits)), Some((rq, rbits))) =
+                    (enum_flag_const(state, lhs), enum_flag_const(state, rhs))
+                {
+                    if lq == rq {
+                        let contained = (lbits & rbits) == lbits;
+                        let bit = match op {
+                            ir::CmpOp::NotIn => !contained,
+                            _ => contained,
+                        };
+                        values.insert(
+                            *dst,
+                            RuntimeValue::new(
+                                state.f64_type.const_float(i64::from(bit) as f64),
+                                tag_const(state, TAG_BOOL),
+                            ),
+                        );
+                        return Ok(());
+                    }
+                }
+            }
             // Tagged, not bare. `emit_contains_op` routes `x in c` on the
             // container's tag, and a container that arrived through a global
             // load carries its tag in a register rather than as a constant --
@@ -2873,12 +3082,12 @@ fn emit_inst<'ctx>(
             // on a set fell through to the runtime dispatch, which knows
             // sequences and dicts and answered `False`.
             //
-            // `x in Color` is containment among an enum's members (ENUM.md
-            // Stage 2). Python 3.12 answers it two ways: a member of the class
-            // (identity, so an equal-valued member of *another* enum is out),
-            // or a value equal to some canonical member's value — which is why
-            // `1 in Color` is True. The first is "tag is ENUM and the class
-            // bits match"; the second, one compare per member.
+            // `x in Color` for a non-flag enum (ENUM.md Stage 2): Python 3.12
+            // answers it two ways -- identity, so an equal-valued member of
+            // *another* enum is out, or a value equal to some canonical
+            // member's value, which is why `1 in Color` is True. The first is
+            // "tag is ENUM and the class bits match"; the second, one compare
+            // per member.
             if matches!(op, ir::CmpOp::In | ir::CmpOp::NotIn) {
                 if let Some(enum_cls) =
                     enum_receiver_class(state, func, *rhs_id)
@@ -2975,6 +3184,196 @@ fn emit_inst<'ctx>(
                     return Ok(());
                 }
             }
+            // Runtime member values: a payload that reached a global or a list
+            // has no compile-time constant to fold (`m in rw`, `rw == 3`), so
+            // the registered tables answer instead (ENUM.md Stage 4).
+            //
+            // Containment is a bit test between two masks; a non-member lhs
+            // reads -1 and stays out. Equality against a bare number folds
+            // only for the numeric kinds (IntEnum, IntFlag) -- a plain member
+            // equals nothing but itself.
+            if matches!(op, ir::CmpOp::In | ir::CmpOp::NotIn)
+                && tags.tag(*rhs_id) == ir::tags::Tag::Enum
+            {
+                let lhs_mask = state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_enum_mask_of"),
+                        &[lhs.payload().into()],
+                        "enum_in_lhs_mask",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "pyib_enum_mask_of returned void".to_owned())?
+                    .into_float_value();
+                let rhs_mask = state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_enum_mask_of"),
+                        &[rhs.payload().into()],
+                        "enum_in_rhs_mask",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "pyib_enum_mask_of returned void".to_owned())?
+                    .into_float_value();
+                let zero = state.f64_type.const_float(0.0);
+                let lhs_ok = state
+                    .builder
+                    .build_float_compare(
+                        inkwell::FloatPredicate::OGE,
+                        lhs_mask,
+                        zero,
+                        "enum_in_lhs_ok",
+                    )
+                    .map_err(builder_error)?;
+                let rhs_ok = state
+                    .builder
+                    .build_float_compare(
+                        inkwell::FloatPredicate::OGE,
+                        rhs_mask,
+                        zero,
+                        "enum_in_rhs_ok",
+                    )
+                    .map_err(builder_error)?;
+                let lm = float_to_i32(state, lhs_mask, "enum_in_lm")?;
+                let rm = float_to_i32(state, rhs_mask, "enum_in_rm")?;
+                let masked = state
+                    .builder
+                    .build_and(lm, rm, "enum_in_and")
+                    .map_err(builder_error)?;
+                let subset = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        masked,
+                        lm,
+                        "enum_in_subset",
+                    )
+                    .map_err(builder_error)?;
+                let mut contained = state
+                    .builder
+                    .build_and(lhs_ok, subset, "enum_in_contained_rt")
+                    .map_err(builder_error)?;
+                let bit = match op {
+                    ir::CmpOp::NotIn => {
+                        let negated =
+                            state.builder.build_not(contained, "enum_notin_rt");
+                        negated.map_err(builder_error)?
+                    }
+                    _ => contained,
+                };
+                values.insert(
+                    *dst,
+                    RuntimeValue::new(
+                        state
+                            .builder
+                            .build_unsigned_int_to_float(bit, state.f64_type, "enum_in_f64rt")
+                            .map_err(builder_error)?,
+                        tag_const(state, TAG_BOOL),
+                    ),
+                );
+                return Ok(());
+            }
+            if matches!(op, ir::CmpOp::Eq | ir::CmpOp::Ne) {
+                let triple = if tags.tag(*lhs_id) == ir::tags::Tag::Enum {
+                    Some((lhs, rhs, *rhs_id))
+                } else if tags.tag(*rhs_id) == ir::tags::Tag::Enum {
+                    Some((rhs, lhs, *lhs_id))
+                } else {
+                    None
+                };
+                let other_is_number_known = |v: RuntimeValue<'_>, id: ir::ValueId| {
+                    matches!(
+                        v.tag().get_zero_extended_constant(),
+                        Some(TAG_INT) | Some(TAG_FLOAT) | Some(TAG_BOOL)
+                    ) || tags.tag(id) == ir::tags::Tag::Number
+                };
+                if let Some((member, other, other_id)) = triple {
+                    if other_is_number_known(other, other_id) {
+                        let kind = state
+                            .builder
+                            .build_call(
+                                state.rt.get("pyib_enum_kind_of"),
+                                &[member.payload().into()],
+                                "enum_eq_kind",
+                            )
+                            .map_err(builder_error)?
+                            .try_as_basic_value()
+                            .basic()
+                            .ok_or_else(|| "pyib_enum_kind_of returned void".to_owned())?
+                            .into_int_value();
+                        let mask = state
+                            .builder
+                            .build_call(
+                                state.rt.get("pyib_enum_mask_of"),
+                                &[member.payload().into()],
+                                "enum_eq_mask",
+                            )
+                            .map_err(builder_error)?
+                            .try_as_basic_value()
+                            .basic()
+                            .ok_or_else(|| "pyib_enum_mask_of returned void".to_owned())?
+                            .into_float_value();
+                        // Numeric kinds only: 1=IntEnum, 4=IntFlag.
+                        let int_kind = state
+                            .builder
+                            .build_int_compare(
+                                inkwell::IntPredicate::EQ,
+                                kind,
+                                state.i32_type.const_int(1, false),
+                                "enum_eq_kind_int",
+                            )
+                            .map_err(builder_error)?;
+                        let intflag_kind = state
+                            .builder
+                            .build_int_compare(
+                                inkwell::IntPredicate::EQ,
+                                kind,
+                                state.i32_type.const_int(4, false),
+                                "enum_eq_kind_intflag",
+                            )
+                            .map_err(builder_error)?;
+                        let numeric = state
+                            .builder
+                            .build_or(int_kind, intflag_kind, "enum_eq_numeric")
+                            .map_err(builder_error)?;
+                        let value_eq = state
+                            .builder
+                            .build_float_compare(
+                                inkwell::FloatPredicate::OEQ,
+                                mask,
+                                other.payload(),
+                                "enum_eq_value",
+                            )
+                            .map_err(builder_error)?;
+                        let mut equal = state
+                            .builder
+                            .build_and(numeric, value_eq, "enum_eq_both")
+                            .map_err(builder_error)?;
+                        if *op == ir::CmpOp::Ne {
+                            equal = state.builder.build_not(equal, "enum_eq_ne").map_err(builder_error)?;
+                        }
+                        values.insert(
+                            *dst,
+                            RuntimeValue::new(
+                                state
+                                    .builder
+                                    .build_unsigned_int_to_float(
+                                        equal,
+                                        state.f64_type,
+                                        "enum_eq_f64",
+                                    )
+                                    .map_err(builder_error)?,
+                                tag_const(state, TAG_BOOL),
+                            ),
+                        );
+                        return Ok(());
+                    }
+                }
+            }
             // ENUM.md Stage 3, equality and ordering: an `IntEnum`/`StrEnum`
             // member compares by its *value* against a non-member (`P.LOW ==
             // 1`, `S.A == "a"`, `P.LOW < P.HIGH`). Unwrap only when the other
@@ -3028,7 +3427,51 @@ fn emit_inst<'ctx>(
         }
         ir::Inst::Un { dst, op, val } => {
             let operand = lookup(values, *val, &func.name)?;
+            // `~flag` inverts within the bits the class claims, folding to a
+            // composite (ENUM.md Stage 4): `~P.R` is `<P.W|X: 6>`.
+            if *op == ir::UnOp::Invert {
+                if let Some((qual, bits)) = enum_flag_const(state, operand) {
+                    let claimed = enum_flag_claimed_bits(state, &qual);
+                    let mask = claimed & !bits;
+                    let class_index = state
+                        .classes
+                        .get(&qual)
+                        .ok_or_else(|| format!("enum class '{qual}' vanished"))?
+                        .index;
+                    let packed = (class_index << 16) | ENUM_FLAG_COMPOSITE | mask;
+                    values.insert(
+                        *dst,
+                        RuntimeValue::new(
+                            state.f64_type.const_float(packed as f64),
+                            tag_const(state, TAG_ENUM),
+                        ),
+                    );
+                    return Ok(());
+                }
+                // `~n` on a number is `-n - 1`, exactly representable in the
+                // same double.
+                let negated = state
+                    .builder
+                    .build_float_neg(operand.payload(), "ir_invert_neg")
+                    .map_err(builder_error)?;
+                let result = state
+                    .builder
+                    .build_float_sub(
+                        negated,
+                        state.f64_type.const_float(1.0),
+                        "ir_invert",
+                    )
+                    .map_err(builder_error)?;
+                values.insert(
+                    *dst,
+                    RuntimeValue::new(result, tag_const(state, TAG_INT)),
+                );
+                return Ok(());
+            }
             let result = match op {
+                // Invert never reaches here: the arm above returns for every
+                // operand shape it can see.
+                ir::UnOp::Invert => unreachable!("invert handled above"),
                 // `-x` keeps its operand's type, so `-1` stays an int.
                 ir::UnOp::Neg => RuntimeValue::new(
                     state
@@ -3298,6 +3741,24 @@ fn emit_inst<'ctx>(
             // which is the same answer `len(Color)` gives.
             if let Some(enum_cls) = enum_receiver_class(state, func, *iterable) {
                 value = emit_enum_members_list(state, &enum_cls)?;
+            }
+            // An enum *value* — a composite like `P.R | P.W` most often —
+            // iterates one single per set bit (ENUM.md Stage 4). The class is
+            // only known at runtime, so the registry answers.
+            if tags.tag(*iterable) == ir::tags::Tag::Enum {
+                let list = state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_enum_members_of"),
+                        &[value.payload().into()],
+                        "enum_members_of",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "pyib_enum_members_of returned void".to_owned())?
+                    .into_float_value();
+                value = RuntimeValue::new(list, tag_const(state, TAG_LIST));
             }
             // An iterable the lattice could not settle, in a program where a
             // generator could arrive: the counted loop would read the generator
@@ -3989,6 +4450,32 @@ fn emit_inst<'ctx>(
                                     ..arg
                                 })
                             }
+                            // An enum *value* — a composite, usually — walks
+                            // as its set-bit singles (ENUM.md Stage 4).
+                            (Some(TAG_ENUM), _) => {
+                                let list = state
+                                    .builder
+                                    .build_call(
+                                        state.rt.get("pyib_enum_members_of"),
+                                        &[arg.runtime.payload().into()],
+                                        "enum_members_of_walk",
+                                    )
+                                    .map_err(builder_error)?
+                                    .try_as_basic_value()
+                                    .basic()
+                                    .ok_or_else(|| {
+                                        "pyib_enum_members_of returned void".to_owned()
+                                    })?
+                                    .into_float_value();
+                                Ok(StackValueInfo {
+                                    runtime: RuntimeValue::new(
+                                        list,
+                                        tag_const(state, TAG_LIST),
+                                    ),
+                                    known_tag: Some(TAG_LIST),
+                                    ..arg
+                                })
+                            }
                             (_, false) => Ok(arg),
                         }
                     })
@@ -4025,6 +4512,29 @@ fn emit_inst<'ctx>(
                         tag_const(state, TAG_INT),
                     )
                 }
+                // `len(rw)` on a member or composite: one per set bit. The
+                // runtime expands it to a list of singles first.
+                ir::Builtin::Len if bound[0].known_tag == Some(TAG_ENUM) => {
+                    let list = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_enum_members_of"),
+                            &[bound[0].runtime.payload().into()],
+                            "enum_members_of_len",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_enum_members_of returned void".to_owned())?
+                        .into_float_value();
+                    let as_list = StackValueInfo {
+                        runtime: RuntimeValue::new(list, tag_const(state, TAG_LIST)),
+                        known_tag: Some(TAG_LIST),
+                        ..bound[0].clone()
+                    };
+                    let len = emit_len_value(state, scratch, as_list)?;
+                    RuntimeValue::new(len, tag_const(state, TAG_INT))
+                }
                 // `len(x)` on an instance is `x.__len__()`. Decided here rather
                 // than through a registered callback the way `__str__` and
                 // `__eq__` are, because nothing recurses into it: the runtime
@@ -4039,6 +4549,27 @@ fn emit_inst<'ctx>(
                 ir::Builtin::Len => {
                     let len = emit_len_value(state, scratch, bound[0])?;
                     RuntimeValue::new(len, tag_const(state, TAG_INT))
+                }
+                // `str(member)` where the member's payload reached runtime
+                // (`str(rw)` on a composite held in a global): the registered
+                // tables answer, kind-aware (ENUM.md Stages 3-4).
+                ir::Builtin::Str if bound[0].known_tag == Some(TAG_ENUM) => {
+                    let id = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_str_of"),
+                            &[
+                                bound[0].runtime.payload().into(),
+                                bound[0].runtime.tag().into(),
+                            ],
+                            "enum_str_rt",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_str_of returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(id, tag_const(state, TAG_STRING))
                 }
                 // `str(Color.RED)` is `Color.RED` (ENUM.md Stage 1): fold the
                 // packed id to its text, the same way `print` does.

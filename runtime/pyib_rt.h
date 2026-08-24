@@ -619,6 +619,16 @@ void pyib_register_enum(int32_t class_index, const char *class_text,
 /* `str(member)` / f"{member}" for a member whose payload reached runtime,
  * as a fresh string id. `repr` selects the `<Color.RED: 1>` form. */
 double pyib_enum_text_of(double value, int32_t repr);
+/* A member value iterated / listed: itself for a declared member, one single
+ * per set bit for a composite (`P.R | P.W`). Fresh list id, `ENUM.md` 4. */
+double pyib_enum_members_of(double value);
+/* The value bits of a member or composite, or -1 for a non-member: what
+ * `m in rw` and member-vs-number equality answer through when the payloads
+ * reached runtime. See print.c. */
+double pyib_enum_mask_of(double value);
+/* The registered kind behind a member payload (0=Enum, 1=IntEnum, 2=StrEnum,
+ * 3=Flag, 4=IntFlag), or -1. */
+int32_t pyib_enum_kind_of(double value);
 
 int32_t pyib_region_tracked_count(void);
 void pyib_region_tracked_at(int32_t index, double *out_id, int32_t *out_kind);

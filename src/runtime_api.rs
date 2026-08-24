@@ -289,6 +289,15 @@ runtime_api! {
         tags: Ptr,
         kind: I32,
     ) -> Void;
+    // A member *value* iterated or listed: itself for a declared member, one
+    // single per set bit for a composite. Fresh list of packed `TAG_ENUM`
+    // payloads; `ENUM.md` Stage 4.
+    fn pyib_enum_members_of(value: F64) -> F64;
+    // The value bits behind a member payload, or -1 for a non-member; and the
+    // registered kind of its class. What runtime containment (`m in rw`) and
+    // member-vs-number equality answer through when no constant exists.
+    fn pyib_enum_mask_of(value: F64) -> F64;
+    fn pyib_enum_kind_of(value: F64) -> I32;
 
     fn pyib_gc_init(global_values: Ptr, global_tags: Ptr, count: I32) -> Void;
     fn pyib_gc_register_exceptions(

@@ -342,10 +342,77 @@ static const pyib_enum_entry *enum_entry_of(double value) {
     return NULL;
 }
 
+/* Iterating / listing an enum *value* rather than its class: a declared
+ * member yields itself; a composite (`P.R | P.W`) yields one single per set
+ * bit, in definition order -- CPython's answer exactly. Returns a fresh list
+ * of packed `TAG_ENUM` payloads. */
+double pyib_enum_members_of(double value) {
+    double list = pyib_list_new();
+    const pyib_enum_entry *entry = enum_entry_of(value);
+    if (entry == NULL) {
+        return list;
+    }
+    uint32_t packed = (uint32_t)(int64_t)value;
+    int32_t low = (int32_t)(packed & 0xFFFF);
+    if (!(low & 0x8000)) {
+        /* A declared member iterates as itself. */
+        if (low < entry->count) {
+            pyib_list_append(list, value, PYIB_TAG_ENUM);
+        }
+        return list;
+    }
+    int32_t mask = low & 0x7FFF;
+    for (int32_t i = 0; i < entry->count; i++) {
+        uint32_t v = (uint32_t)entry->values[i];
+        if ((mask & v) == v && v != 0 && (v & (v - 1)) == 0) {
+            double member = (double)(((uint32_t)entry->class_index << 16) | (uint32_t)i);
+            pyib_list_append(list, member, PYIB_TAG_ENUM);
+        }
+    }
+    return list;
+}
+
+/* The value bits of an enum member or composite, or -1 when the payload is
+ * not a member of a class this program registered. This is what containment
+ * and equality against a *runtime* member answer through -- `m in rw`, where
+ * rw's payload reached runtime and no compile-time constant exists to fold.
+ * A non-member lhs (a bare int, a string) gets -1 and reads as "not in". */
+double pyib_enum_mask_of(double value) {
+    const pyib_enum_entry *entry = enum_entry_of(value);
+    if (entry == NULL) {
+        return -1.0;
+    }
+    uint32_t packed = (uint32_t)(int64_t)value;
+    int32_t low = (int32_t)(packed & 0xFFFF);
+    if (low & 0x8000) {
+        return (double)(low & 0x7FFF);
+    }
+    if (low >= entry->count) {
+        return -1.0;
+    }
+    return entry->values[low];
+}
+
+/* The registered kind of the class behind a member payload, or -1. Same
+ * mapping `pyib_register_enum` was given: 0=Enum, 1=IntEnum, 2=StrEnum,
+ * 3=Flag, 4=IntFlag. Equality against a bare number folds only for the kinds
+ * whose members *are* numbers (1 and 4); plain members equal nothing but
+ * themselves. */
+int32_t pyib_enum_kind_of(double value) {
+    const pyib_enum_entry *entry = enum_entry_of(value);
+    if (entry == NULL) {
+        return -1;
+    }
+    return entry->kind;
+}
+
 /* str() and repr() of a member read out of a list, where the payload is no
- * longer a compile-time constant the emitter could have folded. str gives
- * `Color.RED`; repr gives `<Color.RED: 1>`, with the value rendered by the
- * same machinery repr() uses so string values come out quoted. */
+ * longer a compile-time constant the emitter could have folded.
+ *
+ * Measured against CPython 3.12 (`ENUM.md` Stage 4): a declared member str()s
+ * as its value for IntEnum/StrEnum and as `Color.RED` for plain; a composite
+ * str()s as `P.R|W` -- or the bare number for IntFlag -- repr()s as
+ * `<P.R|W: 3>`, and the empty combination is `<P: 0>` / `P(0)`. */
 void pyib_render_enum(pyib_render *r, double value, int32_t repr) {
     const pyib_enum_entry *entry = enum_entry_of(value);
     if (entry == NULL) {
@@ -353,7 +420,64 @@ void pyib_render_enum(pyib_render *r, double value, int32_t repr) {
         return;
     }
     uint32_t packed = (uint32_t)(int64_t)value;
-    int32_t member_index = (int32_t)(packed & 0xFFFF);
+    int32_t low = (int32_t)(packed & 0xFFFF);
+
+    char number[PYIB_NUMBER_BUFFER];
+    if (low & 0x8000) {
+        int32_t mask = low & 0x7FFF;
+        /* The names of the members claiming bits of the mask. */
+        bool any = false;
+        for (int32_t i = 0; i < entry->count; i++) {
+            uint32_t v = (uint32_t)entry->values[i];
+            if ((mask & v) == v && v != 0 && (v & (v - 1)) == 0) {
+                any = true;
+                break;
+            }
+        }
+        if (!repr && entry->kind == 4) {
+            /* IntFlag: str() is the bare number, whatever the mask. */
+            pyib_format_int(number, (double)mask);
+            render_text(r, number);
+            return;
+        }
+        if (!repr && !any) {
+            /* An empty Flag combination strs as the constructor call. */
+            render_text(r, entry->class_text);
+            render_text(r, "(0)");
+            return;
+        }
+        if (repr) {
+            /* repr: `<P.R|W: 3>`, and the empty combination `<P: 0>`. */
+            render_text(r, "<");
+        }
+        render_text(r, entry->class_text);
+        if (any) {
+            render_text(r, ".");
+            bool first = true;
+            for (int32_t i = 0; i < entry->count; i++) {
+                uint32_t v = (uint32_t)entry->values[i];
+                if ((mask & v) != v || v == 0 || (v & (v - 1)) != 0) {
+                    continue;
+                }
+                if (!first) {
+                    render_text(r, "|");
+                }
+                const char *name = pyib_str_buffer(entry->names[i]);
+                render_bytes(r, name, (int32_t)strlen(name));
+                first = false;
+            }
+        }
+        if (!repr) {
+            return;
+        }
+        render_text(r, ": ");
+        pyib_format_int(number, (double)mask);
+        render_text(r, number);
+        render_text(r, ">");
+        return;
+    }
+
+    int32_t member_index = low;
     if (member_index >= entry->count) {
         render_value(r, value, PYIB_TAG_FLOAT, repr);
         return;
@@ -362,11 +486,7 @@ void pyib_render_enum(pyib_render *r, double value, int32_t repr) {
     const char *name = pyib_str_buffer(name_id);
 
     if (!repr) {
-        /* `str()` differs by base class (ENUM.md Stage 3): an IntEnum or
-         * StrEnum member inherits the ReprEnum mixin's `__str__` and renders
-         * as its *value* -- `1`, `a` -- while a plain member renders as
-         * `Color.RED`. repr keeps the angle form for every kind. */
-        if (entry->kind == 1 || entry->kind == 2) {
+        if (entry->kind == 1 || entry->kind == 2 || entry->kind == 4) {
             double value_id =
                 pyib_str_of(entry->values[member_index], entry->tags[member_index]);
             render_bytes(r, pyib_str_buffer(value_id), pyib_str_length(value_id));
@@ -386,10 +506,6 @@ void pyib_render_enum(pyib_render *r, double value, int32_t repr) {
     render_bytes(r, pyib_str_buffer(value_id), pyib_str_length(value_id));
     render_text(r, ">");
 }
-
-/* `str(member)` / f"{member}" on a member whose payload reached runtime.
- * Defined beside `pyib_repr_of` below, where the buffer sink lives; returns a
- * fresh string id the same way. */
 
 /* The rendered text of an instance, as a string id.
  *

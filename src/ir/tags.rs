@@ -400,6 +400,15 @@ fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
         {
             Tag::Set
         }
+        // Flag algebra (ENUM.md Stage 4): `|`, `&`, `^` between two enum
+        // members fold to a composite, which is still an enum member. This is
+        // what keeps a composite stored in a global tagged through to its
+        // later uses.
+        BinOp::BitOr | BinOp::BitAnd | BinOp::BitXor
+            if lhs == Tag::Enum && rhs == Tag::Enum =>
+        {
+            Tag::Enum
+        }
         // `list * n` is repetition, and the result is a list whichever side the
         // list is on -- `[x] * 3` and `3 * [x]` are both lists of three. A
         // tuple count or a tuple result is not modelled; that falls to `Top`
@@ -688,11 +697,16 @@ pub fn infer_tags_full_with_symbols(
                         let tag = match op {
                             UnOp::Not => Tag::Bool,
                             // Negation cannot leave the class its operand is in.
-                            UnOp::Neg => match values.get(val).copied().unwrap_or(Tag::Bottom) {
-                                other if other.is_number() => other,
-                                Tag::Bottom => Tag::Bottom,
-                                _ => Tag::Top,
-                            },
+                            // Inversion answers an int for a number (`~5 ==
+                            // -6`); a Flag operand keeps its tag at Top, since
+                            // the lattice has no Enum-with-kind to claim.
+                            UnOp::Neg | UnOp::Invert => {
+                                match values.get(val).copied().unwrap_or(Tag::Bottom) {
+                                    other if other.is_number() => other,
+                                    Tag::Bottom => Tag::Bottom,
+                                    _ => Tag::Top,
+                                }
+                            }
                         };
                         if tag != Tag::Bottom {
                             changed |= widen(&mut values, *dst, tag);

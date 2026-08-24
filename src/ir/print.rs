@@ -39,6 +39,7 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
             let name = match op {
                 super::types::UnOp::Neg => "neg",
                 super::types::UnOp::Not => "not",
+                super::types::UnOp::Invert => "invert",
             };
             format!("{dst} = {name} {val}")
         }

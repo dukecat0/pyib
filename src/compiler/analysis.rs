@@ -1080,6 +1080,15 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
             if matches!(member.as_str(), "__module__" | "__qualname__" | "__doc__") {
                 continue;
             }
+            // `boundary=` decides what a Flag does with a bit no member claims
+            // (`ENUM.md` Stage 4): accepting and silently picking one policy
+            // would be a subtly different answer for a program that asked for
+            // another. Refuse the name -- accessing it reports, and the class
+            // itself never carries the keyword.
+            if member == "boundary" && info.enum_kind.is_some() {
+                info.unsupported.insert(member.clone());
+                continue;
+            }
             let defines_function = significant
                 .get(index.wrapping_sub(1))
                 .is_some_and(|previous| previous.opname == "MAKE_FUNCTION");

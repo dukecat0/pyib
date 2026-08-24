@@ -2552,11 +2552,11 @@ fn lower_inst(
                 .push(Inst::Cmp { dst, op, lhs, rhs });
             lowering.push(dst);
         }
-        "UNARY_NEGATIVE" | "UNARY_NOT" => {
-            let op = if instruction.opname == "UNARY_NEGATIVE" {
-                UnOp::Neg
-            } else {
-                UnOp::Not
+        "UNARY_NEGATIVE" | "UNARY_NOT" | "UNARY_INVERT" => {
+            let op = match instruction.opname.as_str() {
+                "UNARY_NEGATIVE" => UnOp::Neg,
+                "UNARY_NOT" => UnOp::Not,
+                _ => UnOp::Invert,
             };
             let val = lowering.pop(instruction)?;
             let dst = lowering.func.new_value();
