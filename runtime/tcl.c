@@ -378,11 +378,13 @@ void pyib_tk_mainloop(double widget) {
         return;
     }
     if (!pyib_tk_ready) {
-        /* Headless: nothing to pump, so return rather than block on a missing
-         * display. A program that reaches this on a machine with a display *does*
-         * have pyib_tk_ready true, so the loop below runs. */
         return;
     }
+    // macOS: command-line Tk starts in background, window in dock. Deiconify
+    // so it shows without clicking the dock icon, and raise/focus so it comes
+    // front. Without this the window appears only after dock click and may
+    // appear hung.
+    Tcl_Eval(pyib_interp, "catch {wm deiconify .; update; raise .; focus -force .}");
     Tk_MainLoop();
 }
 
