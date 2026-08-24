@@ -105,6 +105,7 @@ static void ensure_interp(void) {
     if (pyib_interp != NULL) {
         return;
     }
+    Tcl_FindExecutable(NULL);
     pyib_interp = Tcl_CreateInterp();
     if (pyib_interp == NULL) {
         fprintf(stderr, "pyib: Tcl_CreateInterp failed\n");
