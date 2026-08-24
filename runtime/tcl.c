@@ -119,10 +119,8 @@ static void ensure_interp(void) {
         pyib_tk_init_tried = true;
         if (Tk_Init(pyib_interp) == TCL_OK) {
             pyib_tk_ready = true;
-            // Stage 4: a Tcl program never reaches a module-body safepoint once
-            // Tk_MainLoop is entered, so drive the collector from the event
-            // loop. The root set at idle is the module globals.
-            Tcl_DoWhenIdle(pyib_tcl_idle_gc, NULL);
+            // Stage 4 idle GC disabled for window-show debug — min.c shows without it.
+            // Tcl_DoWhenIdle(pyib_tcl_idle_gc, NULL);
         } else {
             fprintf(stderr, "pyib: Tk_Init: %s\n", Tcl_GetStringResult(pyib_interp));
         }
