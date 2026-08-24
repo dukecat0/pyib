@@ -476,6 +476,7 @@ runtime_api! {
     fn pyib_widget_pack(widget: F64) -> Void;
     fn pyib_widget_grid(widget: F64) -> Void;
     fn pyib_widget_invoke(widget: F64) -> Void;
+    fn pyib_widget_destroy(widget: F64) -> Void;
     fn pyib_register_callback(index: I32, func: Ptr) -> Void;
     fn pyib_tk_mainloop(widget: F64) -> Void;
     fn pyib_widget_path(widget: F64) -> F64;

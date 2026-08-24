@@ -38,8 +38,15 @@ static int *pyib_widget_cbs = NULL;
 static int32_t pyib_widget_count = 0;
 static int32_t pyib_widget_cap = 0;
 static int32_t pyib_widget_seq = 0;
+static int32_t pyib_widget_free_head = -1;
 
 static int32_t widget_grow(void) {
+    if (pyib_widget_free_head != -1) {
+        int32_t id = pyib_widget_free_head;
+        pyib_widget_free_head = pyib_widget_cbs[id];
+        pyib_widget_cbs[id] = -1;
+        return id;
+    }
     if (pyib_widget_count >= pyib_widget_cap) {
         int32_t cap = pyib_widget_cap == 0 ? 16 : pyib_widget_cap * 2;
         char **next_paths = realloc(pyib_widget_paths, (size_t)cap * sizeof(char *));
@@ -82,6 +89,18 @@ static const char *widget_path_of(double widget) {
 /* One interpreter per process, created lazily by the first `Tk()` so a program
  * that imports tkinter but never instantiates a window pays no Tcl cost at all,
  * and trapped only when `Tk_Init` would have needed a display anyway. */
+static void pyib_tcl_idle_gc(ClientData data) {
+    (void)data;
+    // At an event-loop idle there is no user frame on the stack, so the live
+    // set is exactly the module globals that pyib_gc_init registered. This is
+    // the only place a Tk program collects: a module-body loop header never
+    // runs once Tk_MainLoop is entered. TKINTER.md Stage 4.
+    pyib_gc_safepoint();
+    // Reschedule, so a long-lived GUI keeps collecting. The collector's
+    // threshold makes this cheap when nothing was allocated.
+    Tcl_DoWhenIdle(pyib_tcl_idle_gc, NULL);
+}
+
 static void ensure_interp(void) {
     if (pyib_interp != NULL) {
         return;
@@ -95,14 +114,14 @@ static void ensure_interp(void) {
         fprintf(stderr, "pyib: Tcl_Init: %s\n", Tcl_GetStringResult(pyib_interp));
         exit(1);
     }
-    /* Not fatal in a headless shell: `wish` would fail the same way, and the
-     * test harness that diffs the *Tcl command stream* still has a live
-     * interpreter to feed `Tcl_Eval` to -- `label` and `pack` do not require a
-     * mapped window. Record and carry on. */
     if (!pyib_tk_init_tried) {
         pyib_tk_init_tried = true;
         if (Tk_Init(pyib_interp) == TCL_OK) {
             pyib_tk_ready = true;
+            // Stage 4: a Tcl program never reaches a module-body safepoint once
+            // Tk_MainLoop is entered, so drive the collector from the event
+            // loop. The root set at idle is the module globals.
+            Tcl_DoWhenIdle(pyib_tcl_idle_gc, NULL);
         } else {
             fprintf(stderr, "pyib: Tk_Init: %s\n", Tcl_GetStringResult(pyib_interp));
         }
@@ -333,6 +352,25 @@ void pyib_widget_invoke(double widget) {
     pyib_callback_trampoline((ClientData)(intptr_t)idx, pyib_interp, 0, NULL);
 }
 
+void pyib_widget_destroy(double widget) {
+    int id = (int)widget;
+    if (id <= 0 || id >= pyib_widget_count || pyib_widget_paths[id] == NULL) {
+        fprintf(stderr, "pyib: widget id %d is out of range for destroy\n", id);
+        exit(1);
+    }
+    const char *path = pyib_widget_paths[id];
+    char script[128];
+    snprintf(script, sizeof(script), "destroy %s", path);
+    if (Tcl_Eval(pyib_interp, script) != TCL_OK) {
+        fprintf(stderr, "pyib: %s: %s\n", script, Tcl_GetStringResult(pyib_interp));
+        exit(1);
+    }
+    free(pyib_widget_paths[id]);
+    pyib_widget_paths[id] = NULL;
+    pyib_widget_cbs[id] = pyib_widget_free_head;
+    pyib_widget_free_head = id;
+}
+
 void pyib_tk_mainloop(double widget) {
     (void)widget;
     ensure_interp();
@@ -381,6 +419,7 @@ double pyib_frame_new(double parent, double options) { (void)parent; (void)optio
 void pyib_widget_pack(double widget) { (void)widget; pyib_tcl_init(); }
 void pyib_widget_grid(double widget) { (void)widget; pyib_tcl_init(); }
 void pyib_widget_invoke(double widget) { (void)widget; pyib_tcl_init(); }
+void pyib_widget_destroy(double widget) { (void)widget; pyib_tcl_init(); }
 void pyib_tk_mainloop(double widget) { (void)widget; pyib_tcl_init(); }
 double pyib_widget_path(double widget) { (void)widget; pyib_tcl_init(); return 0; }
 void pyib_register_callback(int index, void *fn) { (void)index; (void)fn; pyib_tcl_init(); }

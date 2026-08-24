@@ -243,6 +243,16 @@ pub(crate) fn emit_widget_method<'ctx>(
                 .map_err(builder_error)?;
             Ok(none_value(state))
         }
+        "destroy" => {
+            if !args.is_empty() {
+                return Err(format!("widget.destroy() takes no arguments, got {}", args.len()));
+            }
+            state
+                .builder
+                .build_call(state.rt.get("pyib_widget_destroy"), &[receiver.payload().into()], "widget_destroy")
+                .map_err(builder_error)?;
+            Ok(none_value(state))
+        }
         _ => Err(format!("'Widget.{name}' is not supported")),
     }
 }
