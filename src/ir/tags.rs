@@ -158,6 +158,9 @@ pub enum Tag {
     /// A Tk widget. The payload is an id into the Tcl path-name table in
     /// `runtime/tcl.c` (`.`, `.w0`, ...). `TKINTER.md` Stage 1.
     Widget,
+    /// A Tk variable (`StringVar` etc.). The payload is an id into the Tcl
+    /// variable table. `TKINTER_TODO.md` 5.1.
+    Var,
     Top,
 }
 

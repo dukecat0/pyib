@@ -134,6 +134,11 @@ pub(crate) const TAG_CLOSURE: u64 = 24;
 /// needs to know it is a widget to route `.pack()`/`.mainloop()`.
 pub(crate) const TAG_WIDGET: u64 = 25;
 
+/// A Tk variable (`StringVar`/`IntVar` etc.). The payload is an id into the
+/// Tcl variable table in `runtime/tcl.c` (`pyib_var_0`...), one row per
+/// variable. `TKINTER_TODO.md` Stage 5.1.
+pub(crate) const TAG_VAR: u64 = 26;
+
 /// The NaN-box layout (DESIGN.md, *Values*).
 ///
 /// `0xFFF8...` is a quiet NaN with the sign bit set, which no arithmetic pyib
@@ -1128,6 +1133,7 @@ mod tests {
             ("ARRAY", super::TAG_ARRAY),
             ("CLOSURE", super::TAG_CLOSURE),
             ("WIDGET", super::TAG_WIDGET),
+            ("VAR", super::TAG_VAR),
         ];
 
         for (name, value) in expected {

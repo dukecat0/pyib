@@ -571,6 +571,24 @@ fn build_registry() -> Vec<StdlibModule> {
                         "width", "height", "bg", "background", "relief", "borderwidth", "bd", "padx",
                         "pady",
                     ]),
+                function("Entry", Arity::Between(1, 1), TAG_WIDGET, emit_entry_new)
+                    .with_dicts()
+                    .keywords(&[
+                        "width", "textvariable", "bg", "background", "fg", "foreground", "relief",
+                        "borderwidth", "bd", "font", "show", "state", "justify",
+                    ]),
+                function("StringVar", Arity::Between(0, 0), TAG_VAR, emit_stringvar_new)
+                    .with_dicts()
+                    .keywords(&["value"]),
+                function("IntVar", Arity::Between(0, 0), TAG_VAR, emit_stringvar_new)
+                    .with_dicts()
+                    .keywords(&["value"]),
+                function("DoubleVar", Arity::Between(0, 0), TAG_VAR, emit_stringvar_new)
+                    .with_dicts()
+                    .keywords(&["value"]),
+                function("BooleanVar", Arity::Between(0, 0), TAG_VAR, emit_stringvar_new)
+                    .with_dicts()
+                    .keywords(&["value"]),
             ],
         ),
     ]
@@ -802,6 +820,7 @@ fn lattice_tag(returns: Option<u64>) -> crate::ir::tags::Tag {
         Some(TAG_ARGPARSER) => Tag::Argparser,
         Some(TAG_ARRAY) => Tag::Array,
         Some(TAG_WIDGET) => Tag::Widget,
+        Some(TAG_VAR) => Tag::Var,
         _ => Tag::Top,
     }
 }

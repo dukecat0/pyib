@@ -308,13 +308,25 @@ static WIDGET: BuiltinType = BuiltinType {
         method("mainloop", Tag::None),
         method("invoke", Tag::None),
         method("destroy", Tag::None),
+        method("get", Tag::Str),
+    ],
+    attributes: &[],
+};
+
+/// A Tk variable (`StringVar` etc.). `TKINTER_TODO.md` 5.1.
+static VAR: BuiltinType = BuiltinType {
+    tag: Tag::Var,
+    methods: &[
+        method("get", Tag::Top),
+        method("set", Tag::None),
+        method("trace_add", Tag::None),
     ],
     attributes: &[],
 };
 
 static TYPES: &[&BuiltinType] = &[
     &STR, &LIST, &DICT, &SET, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION, &ARRAY,
-    &WIDGET,
+    &WIDGET, &VAR,
 ];
 
 /// The table for a settled receiver tag, if it names a builtin type.

@@ -478,6 +478,11 @@ runtime_api! {
     fn pyib_widget_invoke(widget: F64) -> Void;
     fn pyib_widget_destroy(widget: F64) -> Void;
     fn pyib_register_callback(index: I32, func: Ptr) -> Void;
+    fn pyib_var_new(value: F64, tag: I32) -> F64;
+    fn pyib_var_get(var: F64) -> F64;
+    fn pyib_var_set(var: F64, value: F64, tag: I32) -> Void;
+    fn pyib_entry_new(parent: F64, options: F64) -> F64;
+    fn pyib_entry_get(entry: F64) -> F64;
     fn pyib_tk_mainloop(widget: F64) -> Void;
     fn pyib_widget_path(widget: F64) -> F64;
 

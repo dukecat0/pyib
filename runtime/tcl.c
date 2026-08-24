@@ -26,6 +26,15 @@
 #include <tcl.h>
 #include <tk.h>
 
+static void ensure_interp(void);
+static const char *widget_path_of(double widget);
+static double widget_new_opts(double parent, const char *class_name, double options);
+static double widget_new_path(const char *path);
+static int32_t widget_grow(void);
+static const char *var_name_of(double var);
+static int32_t var_grow(void);
+static void pyib_tcl_idle_gc(ClientData data);
+
 static Tcl_Interp *pyib_interp = NULL;
 static bool pyib_tk_ready = false;
 static bool pyib_tk_init_tried = false;
@@ -39,6 +48,20 @@ static int32_t pyib_widget_count = 0;
 static int32_t pyib_widget_cap = 0;
 static int32_t pyib_widget_seq = 0;
 static int32_t pyib_widget_free_head = -1;
+
+/* Variable table: Tcl global vars `pyib_var_0` ... */
+static char **pyib_var_names = NULL;
+static int32_t pyib_var_count = 0;
+static int32_t pyib_var_cap = 0;
+
+static const char *var_name_of(double var) {
+    int32_t id = (int32_t)var;
+    if (id < 0 || id >= pyib_var_count || pyib_var_names[id] == NULL) {
+        fprintf(stderr, "pyib: var id %d out of range\n", id);
+        exit(1);
+    }
+    return pyib_var_names[id];
+}
 
 static int32_t widget_grow(void) {
     if (pyib_widget_free_head != -1) {
@@ -75,6 +98,92 @@ static double widget_new_path(const char *path) {
         pyib_widget_seq = 1;
     }
     return (double)id;
+}
+
+static int32_t var_grow(void) {
+    if (pyib_var_count >= pyib_var_cap) {
+        int32_t cap = pyib_var_cap == 0 ? 16 : pyib_var_cap * 2;
+        char **next = realloc(pyib_var_names, (size_t)cap * sizeof(char *));
+        if (next == NULL) { fprintf(stderr, "pyib: out of memory in var table\n"); exit(1); }
+        pyib_var_names = next;
+        pyib_var_cap = cap;
+    }
+    return pyib_var_count++;
+}
+
+double pyib_var_new(double value, int32_t tag) {
+    ensure_interp();
+    int32_t id = var_grow();
+    char name[32];
+    snprintf(name, sizeof(name), "pyib_var_%d", id);
+    pyib_var_names[id] = strdup(name);
+    if (tag == PYIB_TAG_STRING) {
+        const char *s = pyib_str_buffer(value);
+        int32_t len = pyib_str_length(value);
+        char *copy = malloc((size_t)len + 1);
+        memcpy(copy, s, (size_t)len);
+        copy[len] = '\0';
+        Tcl_SetVar(pyib_interp, name, copy, TCL_GLOBAL_ONLY);
+        free(copy);
+    } else if (tag == PYIB_TAG_INT) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%d", (int)value);
+        Tcl_SetVar(pyib_interp, name, buf, TCL_GLOBAL_ONLY);
+    } else if (value != 0.0 || tag != 0) {
+        char buf[32];
+        pyib_format_number(buf, value);
+        Tcl_SetVar(pyib_interp, name, buf, TCL_GLOBAL_ONLY);
+    } else {
+        Tcl_SetVar(pyib_interp, name, "", TCL_GLOBAL_ONLY);
+    }
+    return (double)id;
+}
+
+double pyib_var_get(double var) {
+    const char *name = var_name_of(var);
+    const char *val = Tcl_GetVar(pyib_interp, name, TCL_GLOBAL_ONLY);
+    if (!val) val = "";
+    return pyib_str_new(val, (int32_t)strlen(val));
+}
+
+void pyib_var_set(double var, double value, int32_t tag) {
+    const char *name = var_name_of(var);
+    if (tag == PYIB_TAG_STRING) {
+        const char *s = pyib_str_buffer(value);
+        int32_t len = pyib_str_length(value);
+        char *copy = malloc((size_t)len + 1);
+        memcpy(copy, s, (size_t)len);
+        copy[len] = '\0';
+        Tcl_SetVar(pyib_interp, name, copy, TCL_GLOBAL_ONLY);
+        free(copy);
+    } else if (tag == PYIB_TAG_INT) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%d", (int)value);
+        Tcl_SetVar(pyib_interp, name, buf, TCL_GLOBAL_ONLY);
+    } else {
+        char buf[32];
+        pyib_format_number(buf, value);
+        Tcl_SetVar(pyib_interp, name, buf, TCL_GLOBAL_ONLY);
+    }
+}
+
+double pyib_entry_new(double parent, double options) {
+    return widget_new_opts(parent, "entry", options);
+}
+
+double pyib_entry_get(double entry) {
+    const char *path = widget_path_of(entry);
+    Tcl_Obj *cmd = Tcl_NewListObj(0, NULL);
+    Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(path, -1));
+    Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj("get", -1));
+    int objc; Tcl_Obj **objv;
+    Tcl_ListObjGetElements(pyib_interp, cmd, &objc, &objv);
+    if (Tcl_EvalObjv(pyib_interp, objc, objv, 0) != TCL_OK) {
+        fprintf(stderr, "pyib: %s get: %s\n", path, Tcl_GetStringResult(pyib_interp));
+        exit(1);
+    }
+    const char *res = Tcl_GetStringResult(pyib_interp);
+    return pyib_str_new(res, (int32_t)strlen(res));
 }
 
 static const char *widget_path_of(double widget) {
@@ -261,6 +370,14 @@ static double widget_new_opts(double parent, const char *class_name, double opti
                 widget_command_idx = func_idx;
                 continue;
             }
+            if ((strcmp(mapped, "textvariable") == 0 || strcmp(mapped, "variable") == 0) && vt == PYIB_TAG_VAR) {
+                const char *vname = var_name_of(v);
+                char optname2[72];
+                snprintf(optname2, sizeof(optname2), "-%s", mapped);
+                Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(optname2, -1));
+                Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(vname, -1));
+                continue;
+            }
             char optname[72];
             snprintf(optname, sizeof(optname), "-%s", mapped);
             Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(optname, -1));
@@ -424,5 +541,10 @@ void pyib_widget_destroy(double widget) { (void)widget; pyib_tcl_init(); }
 void pyib_tk_mainloop(double widget) { (void)widget; pyib_tcl_init(); }
 double pyib_widget_path(double widget) { (void)widget; pyib_tcl_init(); return 0; }
 void pyib_register_callback(int index, void *fn) { (void)index; (void)fn; pyib_tcl_init(); }
+double pyib_var_new(double value, int32_t tag) { (void)value; (void)tag; pyib_tcl_init(); return 0; }
+double pyib_var_get(double var) { (void)var; pyib_tcl_init(); return 0; }
+void pyib_var_set(double var, double value, int32_t tag) { (void)var; (void)value; (void)tag; pyib_tcl_init(); }
+double pyib_entry_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_entry_get(double entry) { (void)entry; pyib_tcl_init(); return 0; }
 
 #endif

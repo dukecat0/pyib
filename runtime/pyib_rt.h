@@ -389,6 +389,9 @@ double pyib_str_of(double value, int32_t tag);
  * `runtime/tcl.c` (`.`, `.w0`, ...), like a list row. `TKINTER.md` has the
  * design; Stage 1 needs only `Tk`, `Label`, `pack` and `mainloop`. */
 #define PYIB_TAG_WIDGET 25
+/* A Tk variable (`StringVar` etc.). The payload is an id into the Tcl
+ * variable table in `runtime/tcl.c` (`pyib_var_0`...). `TKINTER_TODO.md` 5.1. */
+#define PYIB_TAG_VAR 26
 
 /* ----------------------------------------------------------- id tables */
 

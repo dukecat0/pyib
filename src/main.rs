@@ -250,7 +250,10 @@ fn ir_needs_tk(ir_path: &Path) -> bool {
         || text.contains("pyib_label_new")
         || text.contains("pyib_button_new")
         || text.contains("pyib_frame_new")
+        || text.contains("pyib_entry_new")
+        || text.contains("pyib_var_new")
         || text.contains("pyib_widget_pack")
+        || text.contains("pyib_widget_destroy")
         || text.contains("pyib_tk_mainloop")
 }
 
