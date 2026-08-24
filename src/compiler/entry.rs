@@ -1283,6 +1283,28 @@ fn compile_units_inner(
     if uses_environ {
         emit_environ_init(&mut state)?;
     }
+    // Stage 3 callbacks: Button(command=func) needs the function's address so a
+    // Tcl button press can call it without going through CallValue's per-site
+    // switch. The table is the same one CallValue would have used, so a plain
+    // function already works; a closure is the list whose first element is the
+    // index and whose cells the callee will read via pyib_current_closure.
+    // TKINTER.md:193.
+    for (qualname, idx) in &state.function_indices {
+        if let Some(func) = state.functions.get(qualname) {
+            let ptr = func.as_global_value().as_pointer_value();
+            state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_register_callback"),
+                    &[
+                        state.i32_type.const_int(*idx, false).into(),
+                        ptr.into(),
+                    ],
+                    "",
+                )
+                .map_err(builder_error)?;
+        }
+    }
     // Run every module body, imports before the module that imports them, so a
     // name is initialised before any importer can read it.
     for body in &module_bodies {

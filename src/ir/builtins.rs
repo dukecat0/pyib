@@ -306,6 +306,7 @@ static WIDGET: BuiltinType = BuiltinType {
         method("pack", Tag::None),
         method("grid", Tag::None),
         method("mainloop", Tag::None),
+        method("invoke", Tag::None),
     ],
     attributes: &[],
 };

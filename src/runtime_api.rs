@@ -462,7 +462,10 @@ runtime_api! {
     fn pyib_str_chr(value: F64) -> F64;
 
     // `tkinter` -- runtime/tcl.c. One Tcl interpreter per process; a widget is
-    // a path name (`.`, `.w0`) held in a Tcl-owned string. `TKINTER.md` Stage 1.
+    // a path name (`.`, `.w0`) held in a Tcl-owned string. `TKINTER.md` Stage 1
+    // `pyib_register_callback` is Stage 3: the generated `main` registers each
+    // plain function's address so a Tcl button press can call it without going
+    // through `CallValue`'s per-site switch. `TKINTER.md:193`.
     fn pyib_tcl_init() -> Void;
     fn pyib_tcl_eval(text: Ptr, length: I32) -> Void;
     fn pyib_tcl_result() -> F64;
@@ -472,6 +475,8 @@ runtime_api! {
     fn pyib_frame_new(parent: F64, options: F64) -> F64;
     fn pyib_widget_pack(widget: F64) -> Void;
     fn pyib_widget_grid(widget: F64) -> Void;
+    fn pyib_widget_invoke(widget: F64) -> Void;
+    fn pyib_register_callback(index: I32, func: Ptr) -> Void;
     fn pyib_tk_mainloop(widget: F64) -> Void;
     fn pyib_widget_path(widget: F64) -> F64;
 

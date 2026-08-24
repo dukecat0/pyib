@@ -233,6 +233,16 @@ pub(crate) fn emit_widget_method<'ctx>(
                 .map_err(builder_error)?;
             Ok(none_value(state))
         }
+        "invoke" => {
+            if !args.is_empty() {
+                return Err(format!("widget.invoke() takes no arguments, got {}", args.len()));
+            }
+            state
+                .builder
+                .build_call(state.rt.get("pyib_widget_invoke"), &[receiver.payload().into()], "widget_invoke")
+                .map_err(builder_error)?;
+            Ok(none_value(state))
+        }
         _ => Err(format!("'Widget.{name}' is not supported")),
     }
 }

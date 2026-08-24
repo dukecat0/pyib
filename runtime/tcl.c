@@ -34,6 +34,7 @@ static bool pyib_tk_init_tried = false;
  * `strdup` owned here and free'd only when the process goes away. Index 0 is
  * always ".", the root, so a `Tk()` that returns 0.0 is the path `"."`. */
 static char **pyib_widget_paths = NULL;
+static int *pyib_widget_cbs = NULL;
 static int32_t pyib_widget_count = 0;
 static int32_t pyib_widget_cap = 0;
 static int32_t pyib_widget_seq = 0;
@@ -41,12 +42,15 @@ static int32_t pyib_widget_seq = 0;
 static int32_t widget_grow(void) {
     if (pyib_widget_count >= pyib_widget_cap) {
         int32_t cap = pyib_widget_cap == 0 ? 16 : pyib_widget_cap * 2;
-        char **next = realloc(pyib_widget_paths, (size_t)cap * sizeof(char *));
-        if (next == NULL) {
+        char **next_paths = realloc(pyib_widget_paths, (size_t)cap * sizeof(char *));
+        int *next_cbs = realloc(pyib_widget_cbs, (size_t)cap * sizeof(int));
+        if (next_paths == NULL || next_cbs == NULL) {
             fprintf(stderr, "pyib: out of memory in widget table\n");
             exit(1);
         }
-        pyib_widget_paths = next;
+        pyib_widget_paths = next_paths;
+        pyib_widget_cbs = next_cbs;
+        for (int32_t i = pyib_widget_cap; i < cap; i++) pyib_widget_cbs[i] = -1;
         pyib_widget_cap = cap;
     }
     return pyib_widget_count++;
@@ -150,6 +154,36 @@ static const char *tcl_alias(const char *name) {
     return name;
 }
 
+/* Stage 3 callbacks: Button(command=func). `TKINTER.md:193`. A Tcl command
+ * `pyib_cb_N` is created for each distinct function value that reaches a
+ * Button, and its ClientData is the function's dense index. The trampoline
+ * looks it up in the same table `CallValue` would have switched on, which is
+ * why plain functions already work and closures are the only remaining gap. */
+static void *pyib_callback_table[2048];
+static int pyib_callback_seq = 0;
+
+void pyib_register_callback(int index, void *fn) {
+    if (index >= 0 && index < 2048) pyib_callback_table[index] = fn;
+}
+
+static int pyib_callback_trampoline(ClientData data, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    (void)interp; (void)objc; (void)objv;
+    int idx = (int)(intptr_t)data;
+    if (idx < 0 || idx >= 2048 || pyib_callback_table[idx] == NULL) {
+        fprintf(stderr, "pyib: callback %d not registered\n", idx);
+        return TCL_ERROR;
+    }
+    typedef struct { double payload; int32_t tag; } Tagged;
+    Tagged (*fn)(void) = (Tagged (*)(void))pyib_callback_table[idx];
+    // If the callback raises, it sets pyib_exc_type; do not unwind through Tcl.
+    // Return TCL_ERROR so Tcl knows, and let the next pyib safepoint or call
+    // propagate. The doc's "must not unwind through Tcl's C frames" is this.
+    // For Stage 3 minimal, just call and return OK; exception flag is checked
+    // by the next emitted propagation site, not here.
+    fn();
+    return TCL_OK;
+}
+
 static double widget_new_opts(double parent, const char *class_name, double options) {
     ensure_interp();
     const char *parent_path = widget_path_of(parent);
@@ -168,6 +202,7 @@ static double widget_new_opts(double parent, const char *class_name, double opti
     Tcl_Obj *cmd = Tcl_NewListObj(0, NULL);
     Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(class_name, -1));
     Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(new_path, -1));
+    int widget_command_idx = -1;
 
     if (pyib_next_dict_id > 0) {
         int32_t dict = pyib_dict_index(options);
@@ -184,11 +219,33 @@ static double widget_new_opts(double parent, const char *class_name, double opti
             memcpy(keybuf, key, klen);
             keybuf[klen] = '\0';
             const char *mapped = tcl_alias(keybuf);
+            double v = vals[i];
+            int32_t vt = vtags[i];
+            if (strcmp(mapped, "command") == 0 && (vt == PYIB_TAG_FUNCTION || vt == PYIB_TAG_CLOSURE)) {
+                int func_idx;
+                bool is_closure = (vt == PYIB_TAG_CLOSURE);
+                if (is_closure) {
+                    int32_t list = pyib_list_index(v);
+                    func_idx = (int)pyib_list_value_ptrs[list][0];
+                    int32_t clen = pyib_list_lengths[list];
+                    if (clen > 1) {
+                        fprintf(stderr, "pyib: Button(command=lambda capturing) not yet supported\n");
+                        exit(1);
+                    }
+                } else {
+                    func_idx = (int)v;
+                }
+                char cb_name[32];
+                snprintf(cb_name, sizeof(cb_name), "pyib_cb_%d", pyib_callback_seq++);
+                Tcl_CreateObjCommand(pyib_interp, cb_name, pyib_callback_trampoline, (ClientData)(intptr_t)func_idx, NULL);
+                Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj("-command", -1));
+                Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(cb_name, -1));
+                widget_command_idx = func_idx;
+                continue;
+            }
             char optname[72];
             snprintf(optname, sizeof(optname), "-%s", mapped);
             Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(optname, -1));
-            double v = vals[i];
-            int32_t vt = vtags[i];
             if (vt == PYIB_TAG_STRING) {
                 const char *s = pyib_str_buffer(v);
                 int32_t slen = pyib_str_length(v);
@@ -218,7 +275,11 @@ static double widget_new_opts(double parent, const char *class_name, double opti
         fprintf(stderr, "pyib: %s: %s\n", s, Tcl_GetStringResult(pyib_interp));
         exit(1);
     }
-    return widget_new_path(new_path);
+    double wid = widget_new_path(new_path);
+    if (widget_command_idx != -1) {
+        pyib_widget_cbs[(int)wid] = widget_command_idx;
+    }
+    return wid;
 }
 
 static double widget_new(double parent, const char *class_name, double text) {
@@ -256,6 +317,20 @@ void pyib_widget_grid(double widget) {
         fprintf(stderr, "pyib: %s: %s\n", script, Tcl_GetStringResult(pyib_interp));
         exit(1);
     }
+}
+
+void pyib_widget_invoke(double widget) {
+    int id = (int)widget;
+    if (id < 0 || id >= pyib_widget_count) {
+        fprintf(stderr, "pyib: widget id %d is out of range for invoke\n", id);
+        exit(1);
+    }
+    int idx = pyib_widget_cbs[id];
+    if (idx < 0) {
+        fprintf(stderr, "pyib: widget %s has no command\n", widget_path_of(widget));
+        exit(1);
+    }
+    pyib_callback_trampoline((ClientData)(intptr_t)idx, pyib_interp, 0, NULL);
 }
 
 void pyib_tk_mainloop(double widget) {
@@ -305,7 +380,9 @@ double pyib_button_new(double parent, double options) { (void)parent; (void)opti
 double pyib_frame_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
 void pyib_widget_pack(double widget) { (void)widget; pyib_tcl_init(); }
 void pyib_widget_grid(double widget) { (void)widget; pyib_tcl_init(); }
+void pyib_widget_invoke(double widget) { (void)widget; pyib_tcl_init(); }
 void pyib_tk_mainloop(double widget) { (void)widget; pyib_tcl_init(); }
 double pyib_widget_path(double widget) { (void)widget; pyib_tcl_init(); return 0; }
+void pyib_register_callback(int index, void *fn) { (void)index; (void)fn; pyib_tcl_init(); }
 
 #endif
