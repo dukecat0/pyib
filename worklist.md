@@ -19,23 +19,47 @@ notes that replaced them open this list.
 things are new and worth knowing before picking any of them up: **there is no
 known unbounded leak left** — every table pyib has recycles its rows, and the
 ratchets in `tests/memory_growth.py` hold all ten shapes flat — and **there is
-no known silent wrong answer left**, the last one having been `if a == b:` on
-two arrays, which answered `true` for all of them. The shape this list opened
+no known silent wrong answer left**, the last two having been a range read as
+a list id by the sequence builtins and containers ordering by table id (both
+below, both found through `set_partition`). The shape this list opened
 with, *the compiler is correct about what it can see and nothing made it look*,
 is the shape to keep probing for: every P0 item was found
 that way rather than by a failing test, because a test that would have failed
 was a test nobody had written.
 
-**And read this third.** **One known silent wrong answer is back**, found by
-probing `set_partition` after generator kwargs landed: a *recursive generator*
-taking keyword arguments yields partitions with corrupted contents — elements
-reversed, sublists reordered, a partition CPython never produces. Counts of
-partitions are right; the members are not. The kwargs binding itself is
-suspect (the recursion passes `forgive=forgive+1` positionally-and-by-name up
-the chain), but nothing has been pinned. Repro: the `pf(collection,
-minsize=1, forgive=0)` shape from Codon's `set_partition` — order and members
-diverge from CPython at three elements. This is P0: fix before trusting any
-generator that recurses.
+**And read this third.** **The recursive-generator-kwargs corruption is fixed,
+and it was never about generators.** Probing `set_partition` after generator
+kwargs landed showed partitions with corrupted contents -- elements reversed,
+sublists reordered, counts sometimes right. Two silent wrong answers were
+stacked on top of each other, neither involving generator machinery:
+
+* **A range consumed by a sequence builtin read its payload as a list id.**
+  A range's payload indexes the *range* table (`MakeRange` mints rows), but
+  `list(r)`, `tuple(r)`, `sum(r)`, `min(r)`, `max(r)`, `reversed(r)` and the
+  unsettled-iterable conversion handed the payload straight to emitters that
+  read the *list* tables. `set_partition` opens with `something =
+  list(range(1, 8))`: in a program where no list existed yet that trapped
+  ("list id 0 is out of range (0 live)"), and once another list had been built
+  first it silently copied *that* list's row -- so every partition was built
+  from wrong numbers. Ranges now convert through `pyib_iterative_to_list`'
+  new `PYIB_TAG_RANGE` arm wherever a sequence builtin walks its argument
+  (`walks_a_sequence`), the same treatment sets and generators already got;
+  `len(r)` reads CPython's length formula off the row via `pyib_range_length`.
+  `sorted`/`enumerate`/`zip`/`any`/`all` accepted ranges too, where they had
+  refused by tag. Covered by `tests/range_sequences.py`.
+* **Ordering compared payloads, so containers ordered by table id.**
+  `pyib_value_cmp` knew strings-by-content and nothing else; two lists ordered
+  by allocation order, `[10]` sorting before `[9]`. The consumer's `p.sort()`
+  then rewrote partitions into shapes CPython never yields. Sequences now
+  order lexicographically element-by-element (recursing through the same
+  function), paths compare by text like strings, and `<`/`<=`/`>`/`>=`
+  route through the one helper too -- so the operator, `.sort()`,
+  `sorted()`, `min()` and `max()` cannot disagree. Two known numeric tags
+  still inline the payload compare, which is what keeps the benchmarks where
+  they were. Same test file pins it.
+
+With both landed, `set_partition` runs and matches CPython byte for byte --
+**8 of 13** Codon benchmarks.
 
 **And read this fourth: one known crash is fixed.** An
 instance stored into a local list, escaping through a returned element, then
@@ -194,13 +218,11 @@ The blockers, each verified by compiling the benchmark:
 
 | benchmark | now |
 |---|---|
-| `primes`, `fannkuch`, `binary_trees`, `float`, `sum`, `word_count` | — run, match CPython |
-| `spectral_norm` | `enumerate()` over a value unpacked from a tuple parameter arrives `Bottom`; the counted-loop guard refuses unsettled iterables |
+| `primes`, `fannkuch`, `binary_trees`, `float`, `sum`, `word_count`, `spectral_norm`, `set_partition` | — run, match CPython |
 | `mandelbrot` | complex numbers (`complex()`, `0j`, `abs(z))` |
 | `chaos`, `go` | the `random` module |
 | `taq` | the `statistics` module, and file iteration as `word_count` |
 | `nbody` | defaults evaluated from globals, nested tuple unpacking in a `for` target |
-| `set_partition` | generators taking keyword arguments |
 
 plus `time.time()` for 11 of them and `sys.argv` for 5 — **both adapted away by
 the harness**.
@@ -217,11 +239,11 @@ the harness**.
    not go `Top`.
 
 **3. Constraints & Edge Cases**
-- **The target is 8 of 13**, not 13. The remaining five need real work: `random`
-  and `statistics` are modules, `nbody` needs defaults evaluated from globals
-  *and* nested tuple unpacking in a `for` target, and `set_partition` needs
-  generators with keyword arguments. Say which of the eight actually landed
-  rather than reporting the campaign as done.
+- **The target is 8 of 13, and 8 is reached.** The remaining five need real
+  work: `random` and `statistics` are modules, and `nbody` needs defaults
+  evaluated from globals *and* nested tuple unpacking in a `for` target.
+  `set_partition` closed with generator kwargs plus the two range/ordering
+  fixes recorded at the top of this list.
 - Compiling is not running. Two of the three that compile today
   (`binary_trees`, `spectral_norm`) stub their hot function and exit(1) when it
   is called — a deferred refusal looks like success until the program runs.

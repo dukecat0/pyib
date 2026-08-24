@@ -148,13 +148,48 @@ bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
 
 /* ------------------------------------------------------------ ordering */
 
+/* Two sequences, lexicographically: the first differing element decides, and a
+ * proper prefix sorts first -- CPython's rule for `[1, 2] < [1, 3]` and for
+ * which element `xs.sort()` puts where. Elements recurse through
+ * `pyib_value_cmp`, so nested containers order by content too.
+ *
+ * The same-row test is the self-reference cut: one row's contents are equal to
+ * themselves without a walk, exactly as in `pyib_deep_equal`. */
+static int32_t sequence_cmp(double lhs_id, double rhs_id) {
+    int32_t lhs = pyib_list_index(lhs_id);
+    int32_t rhs = pyib_list_index(rhs_id);
+    if (lhs == rhs) {
+        return 0;
+    }
+    int32_t lhs_length = pyib_list_lengths[lhs];
+    int32_t rhs_length = pyib_list_lengths[rhs];
+    const double *lhs_values = pyib_list_value_ptrs[lhs];
+    const int32_t *lhs_tags = pyib_list_tag_ptrs[lhs];
+    const double *rhs_values = pyib_list_value_ptrs[rhs];
+    const int32_t *rhs_tags = pyib_list_tag_ptrs[rhs];
+    int32_t shared = lhs_length < rhs_length ? lhs_length : rhs_length;
+    for (int32_t i = 0; i < shared; i++) {
+        int32_t order =
+            pyib_value_cmp(lhs_values[i], lhs_tags[i], rhs_values[i], rhs_tags[i]);
+        if (order != 0) {
+            return order;
+        }
+    }
+    if (lhs_length < rhs_length) {
+        return -1;
+    }
+    return lhs_length > rhs_length ? 1 : 0;
+}
+
 /* Three-way ordering: negative, zero, positive as `lhs` sorts before, with, or
  * after `rhs`.
  *
- * This is `emit_dynamic_ordering`'s rule, and it lives beside `pyib_deep_equal`
- * for the same reason the hash below does -- the two have to agree. Two strings
- * order by content; anything else orders by payload, which is what makes `1`,
- * `True` and `1.0` all compare equal here exactly as they do above.
+ * This is the rule behind every ordering path -- `<`/`<=`/`>`/`>=`, `.sort()`,
+ * `sorted()`, `min()`, `max()` -- so they cannot disagree. Strings and paths
+ * order by content; two lists or tuples order lexicographically, elements by
+ * this same function recursively; anything else orders by payload, which is
+ * what makes `1`, `True` and `1.0` all compare equal here exactly as they do
+ * above.
  *
  * Deliberately not a total order over mixed types: comparing a string with a
  * number orders their payloads, which is meaningless but is what the emitted
@@ -162,6 +197,18 @@ bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
 int32_t pyib_value_cmp(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
     if (lhs_tag == PYIB_TAG_STRING && rhs_tag == PYIB_TAG_STRING) {
         return pyib_string_cmp(lhs, rhs);
+    }
+    /* A Path's payload is a string id, so text is the comparison -- the same
+     * arm its equality takes. */
+    if (lhs_tag == PYIB_TAG_PATH && rhs_tag == PYIB_TAG_PATH) {
+        return pyib_string_cmp(lhs, rhs);
+    }
+    bool lhs_sequence =
+        lhs_tag == PYIB_TAG_LIST || lhs_tag == PYIB_TAG_TUPLE;
+    bool rhs_sequence =
+        rhs_tag == PYIB_TAG_LIST || rhs_tag == PYIB_TAG_TUPLE;
+    if (lhs_sequence && rhs_sequence) {
+        return sequence_cmp(lhs, rhs);
     }
     if (lhs < rhs) {
         return -1;

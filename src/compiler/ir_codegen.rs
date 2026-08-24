@@ -1096,7 +1096,11 @@ ir::Inst::GetIter { iterable, .. } => {
                     // its members into a list first, so nothing downstream has
                     // to know a set can arrive. A generator is drained the
                     // same way -- `any(x > 3 for x in xs)` is one of the
-                    // shapes genexps exist for.
+                    // shapes genexps exist for. A range materialises too: its
+                    // payload indexes the range table, and before it converted
+                    // it went to the list emitters as a row id there --
+                    // trapping when no list existed yet, reading a stranger's
+                    // row once one did.
                     //
                     // An *unsettled* tag -- `xs` arrived through a parameter
                     // or an unpacking, so the lattice has no answer -- is
@@ -1111,6 +1115,7 @@ ir::Inst::GetIter { iterable, .. } => {
                                 | ir::tags::Tag::Tuple
                                 | ir::tags::Tag::Set
                                 | ir::tags::Tag::Generator
+                                | ir::tags::Tag::Range
                         ) || known_tag_of(tag).is_none()
                     };
                     if matches!(
@@ -3391,6 +3396,16 @@ fn emit_inst<'ctx>(
                         // iterable. An abstract `Number` also has no known
                         // tag, but a number is provably not a sequence -- the
                         // two-argument `max(a, b)` taught that the hard way.
+                        //
+                        // A settled `Range` converts too, for the same reason
+                        // a set does: its payload is a row of the *range*
+                        // table, so handing it to an emitter that reads list
+                        // tables read that row id as a list id -- a trap in a
+                        // program with no lists yet (`list(range(1, 6))` was
+                        // "list id 0 is out of range (0 live)") and whatever
+                        // list row 0 held once one existed. `set_partition`
+                        // opened on `list(range(1, 8))`, which is how its
+                        // partitions came out corrupted.
                         let unsettled = matches!(
                             tags.tag(*arg_id),
                             ir::tags::Tag::Top | ir::tags::Tag::Bottom
@@ -3412,7 +3427,7 @@ fn emit_inst<'ctx>(
                                     }
                                 })
                             }
-                            (_, true) => {
+                            (Some(TAG_RANGE), _) | (_, true) => {
                                 let list = state
                                     .builder
                                     .build_call(

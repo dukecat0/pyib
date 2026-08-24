@@ -28,6 +28,7 @@
 
 #include "pool.h"
 
+#include <math.h>
 #include <stdlib.h>
 
 /* Matches INITIAL_LIST_TABLE_CAPACITY and friends in src/compiler/types.rs. */
@@ -1121,6 +1122,22 @@ void pyib_range_free_all(void) {
     pyib_range_steps = NULL;
     pyib_next_range_id = 0;
     pyib_range_table_capacity = 0;
+}
+
+/* `len(r)`, CPython's formula: the count of numbers in [start, end) at
+ * distance `step`, which is zero unless the span points the same way as the
+ * step. Computed here rather than emitted because the three bounds are C
+ * columns and `len` is the only consumer that wants the count without walking.
+ * The floor form is exact in a double for every span under 2^53 -- the same
+ * bound every integer pyib handles already obeys. */
+double pyib_range_length(double id_value) {
+    int32_t id = pyib_range_index(id_value);
+    double span = pyib_range_ends[id] - pyib_range_starts[id];
+    double step = pyib_range_steps[id];
+    if ((step > 0 && span > 0) || (step < 0 && span < 0)) {
+        return floor((span - (step > 0 ? 1.0 : -1.0)) / step) + 1.0;
+    }
+    return 0.0;
 }
 
 /* ---------------------------------------------------- attribute slots */

@@ -270,10 +270,10 @@ double pyib_divmod_value(double a, int32_t a_tag, double b, int32_t b_tag) {
 /* Materialise an iterable whose tag the compiler could not settle into a fresh
  * list, so `enumerate(xs)` and friends can walk it with the list tables they
  * already read. Dispatches on the tag the value carries: sequences copy,
- * dicts give their keys, sets their members, strings their characters. A
- * generator cannot be drained here -- stepping one is emitted code, not C --
- * and anything else was never iterable, which is a trap rather than a silent
- * empty list. */
+ * dicts give their keys, sets their members, strings their characters, ranges
+ * their numbers. A generator cannot be drained here -- stepping one is emitted
+ * code, not C -- and anything else was never iterable, which is a trap rather
+ * than a silent empty list. */
 double pyib_iterable_to_list(double value, int32_t tag) {
     switch (tag) {
     case PYIB_TAG_LIST:
@@ -281,6 +281,27 @@ double pyib_iterable_to_list(double value, int32_t tag) {
         return pyib_list_copy(value, false);
     case PYIB_TAG_SET:
         return pyib_set_to_list(value);
+    case PYIB_TAG_RANGE: {
+        int32_t id = pyib_range_index(value);
+        double start = pyib_range_starts[id];
+        double end = pyib_range_ends[id];
+        double step = pyib_range_steps[id];
+        double out = pyib_list_new();
+        /* The same walk `for k in nums` emits, and the reason the elements are
+         * ints: iteration tags a range's items `TAG_INT` too. A range whose
+         * step is zero cannot exist -- the compiler refuses the construct --
+         * so both loops terminate. */
+        if (step > 0) {
+            for (double v = start; v < end; v += step) {
+                pyib_list_append(out, v, PYIB_TAG_INT);
+            }
+        } else {
+            for (double v = start; v > end; v += step) {
+                pyib_list_append(out, v, PYIB_TAG_INT);
+            }
+        }
+        return out;
+    }
     case PYIB_TAG_DICT: {
         int32_t dict = pyib_dict_index(value);
         int32_t length = pyib_dict_lengths[dict];

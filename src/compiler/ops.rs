@@ -837,25 +837,51 @@ pub(crate) fn emit_compare_op<'ctx>(
         _ => return Err(format!("compare operator '{symbol}' is not supported")),
     };
 
-    // Ordering two strings compares text, not table ids. Ids follow interning
-    // order, which has nothing to do with sort order, so a payload compare
-    // silently produces the wrong answer (`"zebra" < "apple"` would be true
-    // whenever "zebra" happens to be interned first).
+    // Ordering goes through `pyib_value_cmp` unless both tags are known and
+    // numeric: strings order by text (ids follow interning order, which has
+    // nothing to do with sort order), lists and tuples lexicographically
+    // (`[1, 2] < [1, 3]` was a payload compare of table ids before, silently
+    // wrong), and only two numbers can stay inlined -- the payload compare a
+    // hot loop deserves.
     let known = |info: StackValueInfo<'ctx>| {
         info.known_tag
             .or_else(|| info.runtime.tag().get_zero_extended_constant())
     };
+    let numeric =
+        |tag: u64| matches!(tag, TAG_FLOAT | TAG_INT | TAG_BOOL);
     let cmp = match (known(lhs_info), known(rhs_info)) {
-        (Some(TAG_STRING), Some(TAG_STRING)) => {
-            return emit_string_ordering(state, unit, symbol, lhs, rhs);
-        }
-        // Neither side can be a string: the payload compare is exact.
-        (Some(left), Some(right)) if left != TAG_STRING && right != TAG_STRING => state
+        (Some(left), Some(right)) if numeric(left) && numeric(right) => state
             .builder
             .build_float_compare(pred, lhs.payload(), rhs.payload(), "cmp")
             .map_err(builder_error)?,
-        // A tag is only known at runtime, so decide there.
-        _ => emit_dynamic_ordering(state, symbol, pred, lhs, rhs)?,
+        _ => {
+            let order = state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_value_cmp"),
+                    &[
+                        lhs.payload().into(),
+                        lhs.tag().into(),
+                        rhs.payload().into(),
+                        rhs.tag().into(),
+                    ],
+                    "value_cmp",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_value_cmp returned void".to_owned())?
+                .into_int_value();
+            state
+                .builder
+                .build_int_compare(
+                    string_order_predicate(symbol),
+                    order,
+                    state.i32_type.const_zero(),
+                    "order_bit",
+                )
+                .map_err(builder_error)?
+        }
     };
     let out = state
         .builder
@@ -909,6 +935,8 @@ pub(crate) fn emit_is_op<'ctx>(
 }
 
 
+/// The integer predicate a symbol maps to when the comparison is over an
+/// ordering (`pyib_value_cmp`'s result) rather than over payloads directly.
 pub(crate) fn string_order_predicate(symbol: &str) -> inkwell::IntPredicate {
     match symbol {
         "<" => inkwell::IntPredicate::SLT,
@@ -916,134 +944,6 @@ pub(crate) fn string_order_predicate(symbol: &str) -> inkwell::IntPredicate {
         ">" => inkwell::IntPredicate::SGT,
         _ => inkwell::IntPredicate::SGE,
     }
-}
-
-/// `i1` for `lhs <op> rhs` where both are known to be strings.
-pub(crate) fn emit_string_order_bit<'ctx>(
-    state: &CompilerState<'ctx>,
-    symbol: &str,
-    lhs: RuntimeValue<'ctx>,
-    rhs: RuntimeValue<'ctx>,
-) -> Result<IntValue<'ctx>, String> {
-    let ordering = state
-        .builder
-        .build_call(
-            state.string_cmp_fn,
-            &[lhs.payload().into(), rhs.payload().into()],
-            "string_cmp",
-        )
-        .map_err(builder_error)?
-        .try_as_basic_value()
-        .basic()
-        .ok_or_else(|| "pyib_string_cmp returned void".to_owned())?
-        .into_int_value();
-    state
-        .builder
-        .build_int_compare(
-            string_order_predicate(symbol),
-            ordering,
-            state.i32_type.const_zero(),
-            "string_order",
-        )
-        .map_err(builder_error)
-}
-
-pub(crate) fn emit_string_ordering<'ctx>(
-    state: &CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    symbol: &str,
-    lhs: RuntimeValue<'ctx>,
-    rhs: RuntimeValue<'ctx>,
-) -> Result<(), String> {
-    let bit = emit_string_order_bit(state, symbol, lhs, rhs)?;
-    let out = state
-        .builder
-        .build_unsigned_int_to_float(bit, state.f64_type, "string_order_f64")
-        .map_err(builder_error)?;
-    push_bool(state, unit, out)
-}
-
-/// Ordering when at least one tag is only known at runtime: take the string
-/// path when both turn out to be strings, otherwise compare payloads.
-pub(crate) fn emit_dynamic_ordering<'ctx>(
-    state: &CompilerState<'ctx>,
-    symbol: &str,
-    pred: FloatPredicate,
-    lhs: RuntimeValue<'ctx>,
-    rhs: RuntimeValue<'ctx>,
-) -> Result<IntValue<'ctx>, String> {
-    let function = state
-        .builder
-        .get_insert_block()
-        .and_then(|block| block.get_parent())
-        .ok_or_else(|| "missing function while ordering values".to_owned())?;
-    let result_ptr = state
-        .builder
-        .build_alloca(state.context.bool_type(), "order_result")
-        .map_err(builder_error)?;
-    let string_bb = state.context.append_basic_block(function, "order_string");
-    let payload_bb = state.context.append_basic_block(function, "order_payload");
-    let after_bb = state.context.append_basic_block(function, "order_after");
-
-    let string_tag = tag_const(state, TAG_STRING);
-    let lhs_is_string = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            lhs.tag(),
-            string_tag,
-            "order_lhs_is_string",
-        )
-        .map_err(builder_error)?;
-    let rhs_is_string = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            rhs.tag(),
-            string_tag,
-            "order_rhs_is_string",
-        )
-        .map_err(builder_error)?;
-    let both = state
-        .builder
-        .build_and(lhs_is_string, rhs_is_string, "order_both_strings")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_conditional_branch(both, string_bb, payload_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(string_bb);
-    let string_bit = emit_string_order_bit(state, symbol, lhs, rhs)?;
-    state
-        .builder
-        .build_store(result_ptr, string_bit)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_unconditional_branch(after_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(payload_bb);
-    let payload_bit = state
-        .builder
-        .build_float_compare(pred, lhs.payload(), rhs.payload(), "order_payload_cmp")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(result_ptr, payload_bit)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_unconditional_branch(after_bb)
-        .map_err(builder_error)?;
-
-    state.builder.position_at_end(after_bb);
-    Ok(state
-        .builder
-        .build_load(state.context.bool_type(), result_ptr, "order_result_load")
-        .map_err(builder_error)?
-        .into_int_value())
 }
 
 pub(crate) fn emit_contains_op<'ctx>(

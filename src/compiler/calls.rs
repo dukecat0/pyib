@@ -1143,6 +1143,26 @@ pub(crate) fn emit_len_value<'ctx>(
     if known_or_const_tag(value, TAG_ARRAY) {
         return Ok(emit_shape_at(state, value.runtime.payload(), 0)?.payload());
     }
+    // `len(r)` of a range counts the numbers its bounds yield -- CPython's
+    // formula, computed from the row `MakeRange` minted. Before this arm it
+    // fell into the list tail below and read the range's row id out of the
+    // *list* table: a trap in a program with no lists yet, a stranger's length
+    // once one existed.
+    if known_or_const_tag(value, TAG_RANGE) {
+        let len = state
+            .builder
+            .build_call(
+                state.rt.get("pyib_range_length"),
+                &[value.runtime.payload().into()],
+                "range_len",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_range_length returned void".to_owned())?
+            .into_float_value();
+        return Ok(len);
+    }
     let len = match value
         .known_tag
         .or_else(|| value.runtime.tag().get_zero_extended_constant())

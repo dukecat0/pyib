@@ -508,6 +508,9 @@ void pyib_set_release(double packed);
  * comes from. */
 double pyib_range_new(double start, double end, double step);
 
+/* `len(r)`: the count of numbers the range would yield, from its row. */
+double pyib_range_length(double id_value);
+
 /* Make room to write at `index`, growing the element buffers if needed. `id` is
  * the container's payload, so it goes through the checked accessor. */
 void pyib_list_reserve(double id, int32_t index);
@@ -789,6 +792,13 @@ static inline int32_t pyib_set_index(double id) {
 
 static inline int32_t pyib_slots_index(double id) {
     return pyib_id_index_checked(id, "slots", pyib_next_slots_id, pyib_slot_gens);
+}
+
+/* A range's row never recycles and carries generation 0 (see containers.c), so
+ * the watermark is the whole check -- the exception table's shape, not the
+ * list table's. */
+static inline int32_t pyib_range_index(double id) {
+    return pyib_id_index_checked(id, "range", pyib_next_range_id, NULL);
 }
 
 static inline int32_t pyib_exc_index(double id) {
