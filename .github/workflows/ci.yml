@@ -44,6 +44,11 @@ jobs:
           # 3.12 for the comparison to be meaningful.
           python-version: '3.12'
 
+      - name: Install Tcl/Tk dev headers (for tkinter, build.rs HAVE_TCL probe)
+        run: |
+          sudo apt-get install -y tcl-dev tk-dev pkg-config
+          pkg-config --cflags tcl || echo "tcl pkg-config not found, fallback to /usr/include search"
+
       # `numpy_arrays.py` is a differential test: run_compare.py compiles it and
       # diffs against CPython, whose `import numpy` needs the real package. The
       # `fuzz_numpy_*` harnesses diff pyib's array output against numpy itself
@@ -58,6 +63,7 @@ jobs:
           clang --version
           llvm-config --version
           python3 --version
+          echo "tcl headers:"; ls /usr/include/tcl.h /usr/include/tcl8.6/tcl.h 2>&1 | head -n 5; pkg-config --modversion tcl 2>&1 | head -n 5 || true
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -113,6 +119,11 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+
+      - name: Install Tcl/Tk dev headers (for tkinter, build.rs HAVE_TCL probe)
+        run: |
+          sudo apt-get install -y tcl-dev tk-dev pkg-config
+          pkg-config --cflags tcl || echo "tcl pkg-config not found, fallback to /usr/include search"
 
       - name: Install numpy
         run: python3 -m pip install numpy
