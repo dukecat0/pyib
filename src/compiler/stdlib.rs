@@ -544,17 +544,33 @@ fn build_registry() -> Vec<StdlibModule> {
                 call_argparse_argument_parser,
             )],
         ),
-        // `tkinter` -- TKINTER.md Stage 1: Tk, Label, Button, Frame. Widget
-        // methods (pack, grid, mainloop) are on the `WIDGET` tag itself.
+        // `tkinter` -- TKINTER.md Stage 2: options via dict, proper quoting,
+        // aliases bg/fg/bd. Unknown option is a compile error, which is
+        // STDLIB.md's rule.
         module(
             "tkinter",
             vec![
                 function("Tk", Arity::Exactly(0), TAG_WIDGET, emit_tk_new),
                 function("Label", Arity::Between(1, 1), TAG_WIDGET, emit_tk_label)
-                    .keywords(&["text"]),
+                    .with_dicts()
+                    .keywords(&[
+                        "text", "width", "height", "bg", "background", "fg", "foreground", "relief",
+                        "borderwidth", "bd", "anchor", "justify", "font", "padx", "pady", "wraplength",
+                        "command",
+                    ]),
                 function("Button", Arity::Between(1, 1), TAG_WIDGET, emit_tk_button)
-                    .keywords(&["text", "command"]),
-                function("Frame", Arity::Exactly(1), TAG_WIDGET, emit_tk_frame),
+                    .with_dicts()
+                    .keywords(&[
+                        "text", "width", "height", "bg", "background", "fg", "foreground", "relief",
+                        "borderwidth", "bd", "anchor", "justify", "font", "padx", "pady", "wraplength",
+                        "command",
+                    ]),
+                function("Frame", Arity::Between(1, 1), TAG_WIDGET, emit_tk_frame)
+                    .with_dicts()
+                    .keywords(&[
+                        "width", "height", "bg", "background", "relief", "borderwidth", "bd", "padx",
+                        "pady",
+                    ]),
             ],
         ),
     ]

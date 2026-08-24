@@ -467,9 +467,9 @@ runtime_api! {
     fn pyib_tcl_eval(text: Ptr, length: I32) -> Void;
     fn pyib_tcl_result() -> F64;
     fn pyib_tk_new() -> F64;
-    fn pyib_label_new(parent: F64, text: F64) -> F64;
-    fn pyib_button_new(parent: F64, text: F64) -> F64;
-    fn pyib_frame_new(parent: F64) -> F64;
+    fn pyib_label_new(parent: F64, options: F64) -> F64;
+    fn pyib_button_new(parent: F64, options: F64) -> F64;
+    fn pyib_frame_new(parent: F64, options: F64) -> F64;
     fn pyib_widget_pack(widget: F64) -> Void;
     fn pyib_widget_grid(widget: F64) -> Void;
     fn pyib_tk_mainloop(widget: F64) -> Void;

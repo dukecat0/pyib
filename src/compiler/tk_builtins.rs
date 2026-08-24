@@ -33,10 +33,73 @@ pub(crate) fn emit_tk_new<'ctx>(
     Ok(RuntimeValue::new(widget, tag_const(state, TAG_WIDGET)))
 }
 
+fn build_tk_options<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    names: &[String],
+    args: &[StackValueInfo<'ctx>],
+    positional: usize,
+    allowed: &[&str],
+) -> Result<FloatValue<'ctx>, String> {
+    for name in names {
+        if !allowed.contains(&name.as_str()) {
+            return Err(format!("has no '{name}' keyword"));
+        }
+    }
+    let dict = state
+        .builder
+        .build_call(state.rt.get("pyib_dict_new"), &[], "tk_opts")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_dict_new returned void".to_owned())?
+        .into_float_value();
+    for (idx, name) in names.iter().enumerate() {
+        let value = args[positional + idx];
+        let (key_ptr, key_len) = intern_cstr_global(state, name);
+        let key_len_val = state.i32_type.const_int(key_len as u64, false);
+        let key = state
+            .builder
+            .build_call(
+                state.rt.get("pyib_str_new"),
+                &[key_ptr.into(), key_len_val.into()],
+                "tk_key",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_str_new returned void".to_owned())?
+            .into_float_value();
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_dict_store"),
+                &[
+                    dict.into(),
+                    key.into(),
+                    tag_const(state, TAG_STRING).into(),
+                    value.runtime.payload().into(),
+                    value.runtime.tag().into(),
+                ],
+                "tk_opt_store",
+            )
+            .map_err(builder_error)?;
+    }
+    Ok(dict)
+}
+
+const LABEL_OPTS: &[&str] = &[
+    "text", "width", "height", "bg", "background", "fg", "foreground", "relief", "borderwidth", "bd",
+    "anchor", "justify", "font", "padx", "pady", "wraplength",
+];
+const BUTTON_OPTS: &[&str] = &[
+    "text", "width", "height", "bg", "background", "fg", "foreground", "relief", "borderwidth", "bd",
+    "anchor", "justify", "font", "padx", "pady", "wraplength", "command",
+];
+const FRAME_OPTS: &[&str] = &[
+    "width", "height", "bg", "background", "relief", "borderwidth", "bd", "padx", "pady",
+];
+
 /// `tkinter.Label(master, text="")`.
-/// The only option Stage 1 models is `text`; an unknown keyword is refused
-/// rather than dropped, which is `STDLIB.md`'s rule and the difference between
-/// a program that tells you why and one that builds a wrong window.
 pub(crate) fn emit_tk_label<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
@@ -44,8 +107,6 @@ pub(crate) fn emit_tk_label<'ctx>(
     args: &[StackValueInfo<'ctx>],
     names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    // `Label(master, cnf={}, **kw)` in CPython; pyib's registry declares the
-    // one keyword it honours, so the positional count is explicit.
     let positional = args.len() - names.len();
     if positional != 1 {
         return Err(error_at(
@@ -54,23 +115,12 @@ pub(crate) fn emit_tk_label<'ctx>(
         ));
     }
     let parent = args[0].runtime;
-    // `text` is the only keyword honoured at this stage. Missing means `""`.
-    let text = if let Some(pos) = names.iter().position(|n| n == "text") {
-        args[positional + pos].runtime.payload()
-    } else {
-        // Empty string -- interned before any unit compiles, so stable id 0 or
-        // whatever `""` got. Use the well-known empty rather than inventing one.
-        // The runtime's stub treats 0.0 as empty, so a constant here is not
-        // required; a string id for "" would be more exact but the table is
-        // shared with the runtime, and an empty string is always interned as the
-        // first constant after boot. Using that saves a call.
-        state.f64_type.const_float(0.0)
-    };
+    let opts = build_tk_options(state, names, args, positional, LABEL_OPTS).map_err(|e| error_at(instruction, format!("Label() {e}")))?;
     let widget = state
         .builder
         .build_call(
             state.rt.get("pyib_label_new"),
-            &[parent.payload().into(), text.into()],
+            &[parent.payload().into(), opts.into()],
             "label_new",
         )
         .map_err(builder_error)?
@@ -82,8 +132,6 @@ pub(crate) fn emit_tk_label<'ctx>(
 }
 
 /// `tkinter.Button` -- same shape as `Label`, stage 3 needs `command`.
-/// Kept as a separate emitter so the registry can point each widget at its
-/// own Tcl class without a string argument crossing the boundary.
 pub(crate) fn emit_tk_button<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
@@ -99,16 +147,12 @@ pub(crate) fn emit_tk_button<'ctx>(
         ));
     }
     let parent = args[0].runtime;
-    let text = if let Some(pos) = names.iter().position(|n| n == "text") {
-        args[positional + pos].runtime.payload()
-    } else {
-        state.f64_type.const_float(0.0)
-    };
+    let opts = build_tk_options(state, names, args, positional, BUTTON_OPTS).map_err(|e| error_at(instruction, format!("Button() {e}")))?;
     let widget = state
         .builder
         .build_call(
             state.rt.get("pyib_button_new"),
-            &[parent.payload().into(), text.into()],
+            &[parent.payload().into(), opts.into()],
             "button_new",
         )
         .map_err(builder_error)?
@@ -119,7 +163,7 @@ pub(crate) fn emit_tk_button<'ctx>(
     Ok(RuntimeValue::new(widget, tag_const(state, TAG_WIDGET)))
 }
 
-/// `Frame(master)` -- no options at this stage.
+/// `Frame(master, **kw)` -- width/height/bg etc, same alias table.
 pub(crate) fn emit_tk_frame<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
@@ -134,16 +178,15 @@ pub(crate) fn emit_tk_frame<'ctx>(
             format!("Frame() takes exactly one positional argument (master), got {positional}"),
         ));
     }
-    if !names.is_empty() {
-        return Err(error_at(
-            instruction,
-            format!("Frame() has no '{}' keyword", names[0]),
-        ));
-    }
     let parent = args[0].runtime;
+    let opts = build_tk_options(state, names, args, positional, FRAME_OPTS).map_err(|e| error_at(instruction, format!("Frame() {e}")))?;
     let widget = state
         .builder
-        .build_call(state.rt.get("pyib_frame_new"), &[parent.payload().into()], "frame_new")
+        .build_call(
+            state.rt.get("pyib_frame_new"),
+            &[parent.payload().into(), opts.into()],
+            "frame_new",
+        )
         .map_err(builder_error)?
         .try_as_basic_value()
         .basic()

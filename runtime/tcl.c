@@ -143,14 +143,17 @@ double pyib_tcl_result(void) {
     return pyib_str_new(result, len);
 }
 
-static double widget_new(double parent, const char *class_name, double text) {
+static const char *tcl_alias(const char *name) {
+    if (strcmp(name, "bg") == 0) return "background";
+    if (strcmp(name, "fg") == 0) return "foreground";
+    if (strcmp(name, "bd") == 0) return "borderwidth";
+    return name;
+}
+
+static double widget_new_opts(double parent, const char *class_name, double options) {
     ensure_interp();
     const char *parent_path = widget_path_of(parent);
 
-    /* Allocate a fresh path: child of parent. Tk's own naming is ".w0" off
-     * root, ".w0.w1" off a frame; keeping one counter and appending ".wN" is
-     * enough for Stage 1 and matches the Tcl script `label .x -text {hi}` the
-     * probe above emits. */
     char new_path[64];
     if (strcmp(parent_path, ".") == 0) {
         snprintf(new_path, sizeof(new_path), ".w%d", pyib_widget_seq++);
@@ -158,61 +161,73 @@ static double widget_new(double parent, const char *class_name, double text) {
         snprintf(new_path, sizeof(new_path), "%s.w%d", parent_path, pyib_widget_seq++);
     }
 
-    /* Build the Tcl command. Stage 2 replaces this concatenation with the object
-     * API and brace quoting; for Stage 1 `text` is the only user value and it
-     * is rendered with `%.s` inside braces, which is safe for the hello case. */
-    const char *text_bytes = "";
-    int32_t text_len = 0;
-    if (text != 0.0 || 1) {
-        /* `text` arrives as a string id when the call had a `text=` keyword, else
-         * as 0.0 when the caller left it at its default. Treat 0.0 as empty. */
-        if (text != 0.0) {
-            text_bytes = pyib_str_buffer(text);
-            text_len = pyib_str_length(text);
-        }
-    }
-    /* Escape the one byte Stage 1 cannot get away without: '}' closes a brace,
-     * so it is backslashed. A full implementation uses Tcl_NewStringObj. */
-    char *escaped = NULL;
-    int32_t escaped_len = text_len;
-    for (int32_t i = 0; i < text_len; i++) {
-        if (text_bytes[i] == '}') escaped_len++;
-    }
-    escaped = malloc((size_t)escaped_len + 1);
-    if (escaped == NULL) {
-        fprintf(stderr, "pyib: out of memory escaping text\n");
-        exit(1);
-    }
-    int32_t at = 0;
-    for (int32_t i = 0; i < text_len; i++) {
-        if (text_bytes[i] == '}') escaped[at++] = '\\';
-        escaped[at++] = text_bytes[i];
-    }
-    escaped[at] = '\0';
+    /* Build a Tcl list `class new_path -opt val ...` and eval it with the
+     * object API so quoting is Tcl's job, not ours. Stage 1 concatenated
+     * inside braces and only escaped `}`; that is a Tcl injection for any
+     * string containing `{`, `[`, `$` or `\`. */
+    Tcl_Obj *cmd = Tcl_NewListObj(0, NULL);
+    Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(class_name, -1));
+    Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(new_path, -1));
 
-    char script[512];
-    int n;
-    if (text != 0.0) {
-        if (getenv("PYIB_TCL_ECHO") != NULL) {
-            fprintf(stderr, "[tcl] %s %s -text {%s}\n", class_name, new_path, escaped);
+    if (pyib_next_dict_id > 0) {
+        int32_t dict = pyib_dict_index(options);
+        int32_t len = pyib_dict_lengths[dict];
+        const double *kvals = pyib_dict_key_values[dict];
+        const int32_t *ktags = pyib_dict_key_tags[dict];
+        const double *vals = pyib_dict_values[dict];
+        const int32_t *vtags = pyib_dict_value_tags[dict];
+        for (int32_t i = 0; i < len; i++) {
+            const char *key = pyib_str_buffer(kvals[i]);
+            int32_t klen = pyib_str_length(kvals[i]);
+            char keybuf[64];
+            if (klen >= (int32_t)sizeof(keybuf)) continue;
+            memcpy(keybuf, key, klen);
+            keybuf[klen] = '\0';
+            const char *mapped = tcl_alias(keybuf);
+            char optname[72];
+            snprintf(optname, sizeof(optname), "-%s", mapped);
+            Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(optname, -1));
+            double v = vals[i];
+            int32_t vt = vtags[i];
+            if (vt == PYIB_TAG_STRING) {
+                const char *s = pyib_str_buffer(v);
+                int32_t slen = pyib_str_length(v);
+                Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(s, slen));
+            } else if (vt == PYIB_TAG_INT) {
+                char num[32];
+                int n2 = snprintf(num, sizeof(num), "%d", (int)v);
+                Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(num, n2));
+            } else {
+                char num[32];
+                pyib_format_number(num, v);
+                Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(num, (int)strlen(num)));
+            }
         }
-        n = snprintf(script, sizeof(script), "%s %s -text {%s}", class_name, new_path, escaped);
-    } else {
-        if (getenv("PYIB_TCL_ECHO") != NULL) {
-            fprintf(stderr, "[tcl] %s %s\n", class_name, new_path);
-        }
-        n = snprintf(script, sizeof(script), "%s %s", class_name, new_path);
     }
-    free(escaped);
-    if (n < 0 || (size_t)n >= sizeof(script)) {
-        fprintf(stderr, "pyib: widget command too long\n");
-        exit(1);
+
+    if (getenv("PYIB_TCL_ECHO") != NULL) {
+        const char *s = Tcl_GetStringFromObj(cmd, NULL);
+        fprintf(stderr, "[tcl] %s\n", s);
     }
-    if (Tcl_Eval(pyib_interp, script) != TCL_OK) {
-        fprintf(stderr, "pyib: %s: %s\n", script, Tcl_GetStringResult(pyib_interp));
+    int objc;
+    Tcl_Obj **objv;
+    Tcl_ListObjGetElements(pyib_interp, cmd, &objc, &objv);
+    int code = Tcl_EvalObjv(pyib_interp, objc, objv, 0);
+    if (code != TCL_OK) {
+        const char *s = Tcl_GetStringFromObj(cmd, NULL);
+        fprintf(stderr, "pyib: %s: %s\n", s, Tcl_GetStringResult(pyib_interp));
         exit(1);
     }
     return widget_new_path(new_path);
+}
+
+static double widget_new(double parent, const char *class_name, double text) {
+    double dict = pyib_dict_new();
+    if (text != 0.0) {
+        double key = pyib_str_new("text", 4);
+        pyib_dict_store(dict, key, PYIB_TAG_STRING, text, PYIB_TAG_STRING);
+    }
+    return widget_new_opts(parent, class_name, dict);
 }
 
 void pyib_widget_pack(double widget) {
@@ -271,9 +286,9 @@ double pyib_tk_new(void) {
     return (double)0;
 }
 
-double pyib_label_new(double parent, double text) { return widget_new(parent, "label", text); }
-double pyib_button_new(double parent, double text) { return widget_new(parent, "button", text); }
-double pyib_frame_new(double parent) { return widget_new(parent, "frame", 0.0); }
+double pyib_label_new(double parent, double options) { return widget_new_opts(parent, "label", options); }
+double pyib_button_new(double parent, double options) { return widget_new_opts(parent, "button", options); }
+double pyib_frame_new(double parent, double options) { return widget_new_opts(parent, "frame", options); }
 
 #else /* !HAVE_TCL -- stub that names the build reason. */
 
@@ -285,9 +300,9 @@ void pyib_tcl_init(void) {
 void pyib_tcl_eval(const char *text, int32_t length) { (void)text; (void)length; pyib_tcl_init(); }
 double pyib_tcl_result(void) { pyib_tcl_init(); return 0; }
 double pyib_tk_new(void) { pyib_tcl_init(); return 0; }
-double pyib_label_new(double parent, double text) { (void)parent; (void)text; pyib_tcl_init(); return 0; }
-double pyib_button_new(double parent, double text) { (void)parent; (void)text; pyib_tcl_init(); return 0; }
-double pyib_frame_new(double parent) { (void)parent; pyib_tcl_init(); return 0; }
+double pyib_label_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_button_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_frame_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
 void pyib_widget_pack(double widget) { (void)widget; pyib_tcl_init(); }
 void pyib_widget_grid(double widget) { (void)widget; pyib_tcl_init(); }
 void pyib_tk_mainloop(double widget) { (void)widget; pyib_tcl_init(); }
