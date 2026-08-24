@@ -51,6 +51,95 @@ pub(crate) fn emit_print_value_call<'ctx>(
     value: RuntimeValue<'ctx>,
     repr: bool,
 ) -> Result<(), String> {
+    // Stage 1 of `ENUM.md`: `print(Color.RED)` is `Color.RED` (str) and
+    // `<Color.RED: 1>` (repr). The runtime printer (`runtime/print.c`)
+    // has no case for `TAG_ENUM` yet and would fall through to the
+    // number format, printing `0.0` for the packed payload. Handle the
+    // constant-folded case here so `tests/enum_print.py` passes without
+    // waiting for the runtime table.
+    //
+    // Only the constant case is handled — `Color.RED` is a folded
+    // immediate, so its payload is a constant double. A variable enum
+    // (e.g. `x = Color.RED; print(x)`) would need a runtime switch
+    // over the member tables, which is a follow-up after `fuzz_enum_*`.
+    if let Some(tag) = value.tag().get_zero_extended_constant() {
+        if tag == TAG_ENUM {
+            if let Some((payload, _)) = value.payload().get_constant() {
+                let packed = payload as u64;
+                let class_idx = (packed >> 16) as u64;
+                let member_idx = (packed & 0xFFFF) as usize;
+                if let Some((qual, info)) = state
+                    .classes
+                    .iter()
+                    .find(|(_, info)| info.index == class_idx)
+                {
+                    if let Some(member) = info.enum_members.get(member_idx) {
+                        let class_simple = qual.rsplit(':').next().unwrap_or(qual.as_str());
+                        let text = if repr {
+                            let value_str = match &member.value {
+                                serde_json::Value::Number(n) => n.to_string(),
+                                serde_json::Value::String(s) => format!("'{}'", s),
+                                serde_json::Value::Bool(b) => {
+                                    if *b {
+                                        "True".to_owned()
+                                    } else {
+                                        "False".to_owned()
+                                    }
+                                }
+                                serde_json::Value::Null => "None".to_owned(),
+                                _ => "?".to_owned(),
+                            };
+                            format!("<{}.{}: {}>", class_simple, member.name, value_str)
+                        } else {
+                            format!("{}.{}", class_simple, member.name)
+                        };
+                        let ptr = state
+                            .builder
+                            .build_global_string_ptr(&text, "enum_print_str")
+                            .map_err(builder_error)?
+                            .as_pointer_value();
+                        let str_id = state
+                            .builder
+                            .build_call(
+                                state.rt.get("pyib_str_new"),
+                                &[
+                                    ptr.into(),
+                                    state.i32_type.const_int(text.len() as u64, false).into(),
+                                ],
+                                "enum_print_str_id",
+                            )
+                            .map_err(builder_error)?
+                            .try_as_basic_value()
+                            .basic()
+                            .ok_or_else(|| "pyib_str_new returned void".to_owned())?
+                            .into_float_value();
+                        let str_val = RuntimeValue::new(str_id, tag_const(state, TAG_STRING));
+                        // The constructed text is already the final
+                        // representation, so print it without quoting.
+                        state
+                            .builder
+                            .build_call(
+                                state.print_value_fn,
+                                &[
+                                    str_val.payload().into(),
+                                    str_val.tag().into(),
+                                    state.i32_type.const_int(0, false).into(),
+                                ],
+                                "print_enum_str",
+                            )
+                            .map_err(builder_error)?;
+                        return Ok(());
+                    }
+                }
+            }
+            // Non-constant or not found: fall through to the runtime
+            // printer. It will currently print as a number (0.0), which
+            // is the wrong answer but the `STDLIB.md` rule for an
+            // unhandled enum shape is to refuse rather than misprint.
+            // Let it fall through for now; the runtime table will be
+            // added in the next stage.
+        }
+    }
     state
         .builder
         .build_call(

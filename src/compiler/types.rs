@@ -139,6 +139,11 @@ pub(crate) const TAG_WIDGET: u64 = 25;
 /// variable. `TKINTER_TODO.md` Stage 5.1.
 pub(crate) const TAG_VAR: u64 = 26;
 
+/// An `enum` member. The payload is a packed `(class_index << 16) | member_index`
+/// stored as a `double` (exact under 2^53), and the tag distinguishes it from a
+/// plain `TAG_INT` so `Color.RED == 1` is `False` while `IntEnum` overrides.
+pub(crate) const TAG_ENUM: u64 = 27;
+
 /// The NaN-box layout (DESIGN.md, *Values*).
 ///
 /// `0xFFF8...` is a quiet NaN with the sign bit set, which no arithmetic pyib
@@ -240,6 +245,21 @@ pub(crate) enum MemberBinding {
     Class,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EnumKind {
+    Plain,
+    Int,
+    Str,
+    Flag,
+    IntFlag,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct EnumMember {
+    pub name: String,
+    pub value: JsonValue,
+}
+
 /// A class found in the bytecode. Classes are resolved entirely at compile time:
 /// `LOAD_BUILD_CLASS` is not executed, its body is scanned instead.
 #[derive(Clone, Debug, Default)]
@@ -266,6 +286,26 @@ pub(crate) struct ClassInfo {
     /// Accessing one must be a compile error -- treating it as an instance
     /// attribute would miss the slot table and read garbage.
     pub(crate) unsupported: HashSet<String>,
+    /// Compile-time constants bound in the class body (`class C: RED = 1`).
+    /// `STORE_NAME` in the class body with a preceding constant `LOAD_CONST` /
+    /// `LOAD_SMALL_INT` lands here rather than in `unsupported`, so `C.RED`
+    /// and `C().RED` can be folded. The value is the raw `JsonValue` from the
+    /// preceding load, matching what `const_tag` and `const_json_runtime_value`
+    /// already understand.
+    pub(crate) class_consts: std::collections::BTreeMap<String, JsonValue>,
+    /// If this class is an `Enum` (or `IntEnum` etc.), the kind and its
+    /// members. `None` for an ordinary class. `Some` makes the class's
+    /// `STORE_NAME` members be enum members rather than `class_consts`, so
+    /// `Color.RED` is a `TAG_ENUM` value rather than a plain `TAG_INT`.
+    pub(crate) enum_kind: Option<EnumKind>,
+    /// Canonical members in definition order. Aliases are not in this vec —
+    /// they live in `enum_aliases` and share the canonical's index. This is
+    /// what `len(Color)` and `for c in Color` iterate over.
+    pub(crate) enum_members: Vec<EnumMember>,
+    /// Alias name → canonical index. `CRIMSON = 1` where `1` duplicates `RED`'s
+    /// value, or `CRIMSON = RED` where the value is copied, both land here.
+    /// `__members__` includes both canonical and alias names.
+    pub(crate) enum_aliases: std::collections::BTreeMap<String, usize>,
     /// This class's instance attributes, in slot order. Sorted, so the layout is
     /// stable across runs. See `assign_attribute_slots`.
     pub(crate) attr_slots: Vec<String>,
@@ -493,6 +533,17 @@ pub(crate) struct CompilerState<'ctx> {
     /// attribute name, so an access indexes it with the receiver's class id
     /// rather than searching for the name at run time.
     pub(crate) attr_slot_tables: HashMap<String, PointerValue<'ctx>>,
+    /// Class-level constant tables, per member name. Two parallel ` [class count]`
+    /// globals — payloads (`double`) and tags (`i32`) — so `C.RED` and the
+    /// `c.RED` fallback read the same storage. Built on first use by
+    /// `emit_class_const_table` in `objects.rs`.
+    pub(crate) class_const_value_tables: HashMap<String, PointerValue<'ctx>>,
+    pub(crate) class_const_tag_tables: HashMap<String, PointerValue<'ctx>>,
+    /// Per-enum tables for member names/values, built on first use for `Color.RED`
+    /// and `member.name`/`value`. Keyed by enum class qualname.
+    pub(crate) enum_member_name_tables: HashMap<String, PointerValue<'ctx>>,
+    pub(crate) enum_member_value_tables: HashMap<String, PointerValue<'ctx>>,
+    pub(crate) enum_member_tag_tables: HashMap<String, PointerValue<'ctx>>,
     /// Module-level variables, as `(value, tag)` global pointers. Shared by the
     /// module body and every function that reads them.
     pub(crate) module_globals: HashMap<String, (PointerValue<'ctx>, PointerValue<'ctx>)>,
@@ -742,10 +793,108 @@ impl<'ctx> CompilerState<'ctx> {
         if self.is_method_name(member) || self.is_property_name(member) {
             return None;
         }
+        // A class const is modelable, so it is not unsupported even though
+        // `unsupported` would otherwise have claimed it before Stage 0. This
+        // check keeps the two from overlapping when a member is both (which
+        // cannot happen, because `collect_classes` puts a name in only one).
+        if self.has_class_const(member) {
+            return None;
+        }
         self.classes
             .iter()
             .find(|(_, info)| info.unsupported.contains(member))
             .map(|(class_name, _)| class_name.clone())
+    }
+
+    /// The value of `member` as a class-level constant on `class`, walking the
+    /// MRO. `None` when no class in the chain defines it. This is what Stage 0
+    /// of `ENUM.md` describes — a compile-time constant bound to
+    /// `ClassName.member`, visible on the class and, via fallback, on its
+    /// instances.
+    pub(crate) fn class_const(&self, class: &str, member: &str) -> Option<JsonValue> {
+        for name in self.mro(class) {
+            if let Some(info) = self.classes.get(&name) {
+                if let Some(value) = info.class_consts.get(member) {
+                    return Some(value.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether any class in this program, or any of its bases via MRO, defines
+    /// `member` as a class-level constant.
+    pub(crate) fn has_class_const(&self, member: &str) -> bool {
+        self.classes
+            .keys()
+            .any(|class| self.class_const(class, member).is_some())
+    }
+
+    /// The class that directly defines `member` as a constant and is most
+    /// specific for `class` (MRO walk). `None` when `class` has no such member
+    /// in its chain.
+    pub(crate) fn class_const_owner(&self, class: &str, member: &str) -> Option<String> {
+        for name in self.mro(class) {
+            if let Some(info) = self.classes.get(&name) {
+                if info.class_consts.contains_key(member) {
+                    return Some(name);
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether `class` is an `Enum` (plain, Int, Str, Flag, IntFlag).
+    pub(crate) fn is_enum(&self, class: &str) -> bool {
+        self.classes
+            .get(class)
+            .is_some_and(|info| info.enum_kind.is_some())
+    }
+
+    /// Whether any enum class in this program defines `member` as a member or
+    /// alias. Used by `can_emit` to allow `Color.RED` on a `Class` receiver.
+    pub(crate) fn has_enum_member(&self, member: &str) -> bool {
+        self.classes.values().any(|info| {
+            info.enum_kind.is_some()
+                && (info.enum_members.iter().any(|m| m.name == member)
+                    || info.enum_aliases.contains_key(member))
+        })
+    }
+
+    /// The packed payload for `class.member` where `class` is an enum and
+    /// `member` is a member or alias. `None` when the class is not an enum or
+    /// the member does not exist. Packing is `(class_index << 16) | member_index`
+    /// where `member_index` is the canonical index, so aliases share the payload
+    /// of their canonical member and `is` is a bare integer compare.
+    pub(crate) fn enum_member_packed(&self, class: &str, member: &str) -> Option<u64> {
+        let info = self.classes.get(class)?;
+        if info.enum_kind.is_none() {
+            return None;
+        }
+        let member_index = if let Some(idx) = info
+            .enum_members
+            .iter()
+            .position(|m| m.name == member)
+        {
+            idx
+        } else {
+            *info.enum_aliases.get(member)?
+        };
+        Some((info.index << 16) | (member_index as u64))
+    }
+
+    /// The `EnumMember` for `class.member`, following aliases to the canonical
+    /// member. `None` when not an enum or not a member.
+    pub(crate) fn enum_member(&self, class: &str, member: &str) -> Option<EnumMember> {
+        let info = self.classes.get(class)?;
+        if info.enum_kind.is_none() {
+            return None;
+        }
+        if let Some(m) = info.enum_members.iter().find(|m| m.name == member) {
+            return Some(m.clone());
+        }
+        let idx = *info.enum_aliases.get(member)?;
+        info.enum_members.get(idx).cloned()
     }
 }
 
@@ -1134,6 +1283,7 @@ mod tests {
             ("CLOSURE", super::TAG_CLOSURE),
             ("WIDGET", super::TAG_WIDGET),
             ("VAR", super::TAG_VAR),
+            ("ENUM", super::TAG_ENUM),
         ];
 
         for (name, value) in expected {

@@ -315,6 +315,7 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         Tag::Argparser => Some(TAG_ARGPARSER),
         Tag::Widget => Some(TAG_WIDGET),
         Tag::Var => Some(TAG_VAR),
+        Tag::Enum => Some(TAG_ENUM),
         Tag::Top | Tag::Bottom => None,
     }
 }
@@ -387,7 +388,7 @@ fn can_stringify(state: &CompilerState<'_>, tag: ir::tags::Tag) -> bool {
                 || !state.member_implementations("__repr__", false).is_empty()
         }
         Some(TAG_STRING) | Some(TAG_PATH) | Some(TAG_BOOL) | Some(TAG_FLOAT) | Some(TAG_INT)
-        | Some(TAG_NONE) | Some(TAG_EXCEPTION) => true,
+        | Some(TAG_NONE) | Some(TAG_EXCEPTION) | Some(TAG_ENUM) => true,
         Some(_) => false,
         None => true,
     }
@@ -917,6 +918,33 @@ ir::Inst::GetIter { iterable, .. } => {
                         if is_read && !dynamic_attr_covers(claimed) {
                             return Err(format!("'{name}' read on a receiver that may be a {claimed:?}"));
                         }
+                    }
+                    // Stage 0/1 of `ENUM.md` — a class-level constant (`class C: RED = 1`)
+                    // or an enum member (`class Color(Enum): RED = 1`) is reachable
+                    // on a `Class` receiver and, via fallback, on an instance.
+                    // The `Class` tag is not `could_be_object`, so the check below
+                    // would refuse it. Allow it here when the name is known to be
+                    // a class const or an enum member somewhere; codegen will trap
+                    // if the concrete class at runtime has no such member.
+                    if matches!(
+                        receiver,
+                        ir::tags::Tag::Class | ir::tags::Tag::Top | ir::tags::Tag::Bottom
+                    ) && (state.has_class_const(name) || state.has_enum_member(name)) {
+                        // For a write, the emitter still refuses `C.ATTR = value`
+                        // (a `STORE_ATTR` on a `Class`), because a folded constant
+                        // has no storage to mutate. Keep the read path only.
+                        if is_read {
+                            continue;
+                        }
+                    }
+                    if receiver == ir::tags::Tag::Enum {
+                        if matches!(name.as_str(), "name" | "value") {
+                            if is_read {
+                                continue;
+                            }
+                            return Err(format!("'{name}' on a {receiver:?} cannot be assigned"));
+                        }
+                        return Err(format!("'{name}' on a {receiver:?}"));
                     }
                     if !state.uses_objects() {
                         return Err(format!("'{name}' on a program with no classes"));
@@ -2390,6 +2418,117 @@ fn emit_inst<'ctx>(
                 let result = pop_value(state, scratch)?;
                 values.insert(*dst, result);
                 return Ok(());
+            }
+            // Stage 0/1 of `ENUM.md` — `class C: RED = 1` then `C.RED`, or
+            // `class Color(Enum): RED = 1` then `Color.RED`. The receiver is
+            // `Tag::Class` (a `ClassRef` value). For a plain class the member is a
+            // `class_const`; for an `Enum` it is a packed `TAG_ENUM` value.
+            // `Top`/`Bottom` must also be considered — a class loaded from a
+            // module global is `Top` until the global fixpoint settles (ENUM.md
+            // Stage 0 checklist, item 3).
+            if matches!(
+                tags.tag(*obj),
+                ir::tags::Tag::Class | ir::tags::Tag::Top | ir::tags::Tag::Bottom
+            ) {
+                if state.has_enum_member(name) {
+                    // Find the specific enum class for this `ClassRef` ValueId.
+                    let mut packed_opt = None;
+                    for block in &func.blocks {
+                        for inst in &block.insts {
+                            if let ir::Inst::ClassRef { dst, name: cls } = inst {
+                                if *dst == *obj {
+                                    // `ClassRef` carries the bare class name (`Color`),
+                                    // while `state.classes` is keyed by qualified
+                                    // (`__main__:Color`). Resolve via the
+                                    // `Symbols` table so `enum_member_packed` sees
+                                    // the key it expects (`src/compiler/entry.rs`
+                                    // builds `Symbols` from `classes.keys()`).
+                                    let module = func
+                                        .name
+                                        .split_once(':')
+                                        .map(|(m, _)| m)
+                                        .unwrap_or("__main__");
+                                    let qualified = state.symbols.resolve(module, cls);
+                                    // `resolve` returns the original bare name when
+                                    // it cannot resolve (e.g. a class from another
+                                    // module not in `Symbols`); fall back to the
+                                    // module-qualified form, which is what
+                                    // `collect_classes` used (`qualify`).
+                                    let qualified = if state.classes.contains_key(&qualified) {
+                                        qualified
+                                    } else {
+                                        format!("{module}:{cls}")
+                                    };
+                                    if let Some(packed) = state.enum_member_packed(&qualified, name) {
+                                        packed_opt = Some(packed);
+                                        break;
+                                    }
+                                    // Last try: bare name directly (defensive; the
+                                    // map is keyed qualified, but a synthetic enum
+                                    // test could use a bare key).
+                                    if let Some(packed) = state.enum_member_packed(cls, name) {
+                                        packed_opt = Some(packed);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if packed_opt.is_some() {
+                            break;
+                        }
+                    }
+                    // `Top`/`Bottom`: the receiver is not a `ClassRef` but a
+                    // `LoadGlobal` of the class. Fall back to a unique enum
+                    // member, which is what `can_emit` allowed. If the member
+                    // is not unique, we cannot resolve it statically and must
+                    // let the object path trap (it will be refused at runtime
+                    // via the class-const table miss).
+                    if packed_opt.is_none()
+                        && matches!(
+                            tags.tag(*obj),
+                            ir::tags::Tag::Top | ir::tags::Tag::Bottom
+                        )
+                    {
+                        let mut found: Option<String> = None;
+                        let mut count = 0;
+                        for (cls_name, info) in &state.classes {
+                            if info.enum_kind.is_some()
+                                && (info.enum_members.iter().any(|m| m.name.as_str() == name.as_str())
+                                    || info.enum_aliases.contains_key(name))
+                            {
+                                found = Some(cls_name.clone());
+                                count += 1;
+                                if count > 1 {
+                                    break;
+                                }
+                            }
+                        }
+                        if count == 1 {
+                            if let Some(cls) = found {
+                                packed_opt = state.enum_member_packed(&cls, name);
+                            }
+                        }
+                    }
+                    if let Some(packed) = packed_opt {
+                        let payload = state.f64_type.const_float(packed as f64);
+                        let tag = tag_const(state, TAG_ENUM);
+                        let result = RuntimeValue::new(payload, tag);
+                        values.insert(*dst, result);
+                        return Ok(());
+                    }
+                }
+                if state.has_class_const(name) {
+                    let result = emit_class_load_const(state, receiver, name)?;
+                    values.insert(*dst, result);
+                    return Ok(());
+                }
+            }
+            if tags.tag(*obj) == ir::tags::Tag::Enum {
+                if matches!(name.as_str(), "name" | "value") {
+                    let result = emit_enum_attribute(state, receiver, name)?;
+                    values.insert(*dst, result);
+                    return Ok(());
+                }
             }
             // A receiver the lattice could not settle, where some builtin in
             // this program claims the name: `emit_object_load_attr` would

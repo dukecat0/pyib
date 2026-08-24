@@ -356,7 +356,8 @@ impl Program {
         // parameter pass reads globals, so it needs *some* answer before the
         // first round, and a global assigned a constant -- which is most of
         // them -- is already settled by this one.
-        let (globals, global_elems) = tags::infer_global_tags(&lowered, &ReturnTags::new());
+        let (globals, global_elems) =
+            tags::infer_global_tags_with_symbols(&lowered, &ReturnTags::new(), symbols);
         program.globals = globals;
         program.global_elems = global_elems;
         let hidden = program.hidden_callees(units, symbols);
@@ -381,6 +382,7 @@ impl Program {
                 &program.params,
                 &hidden,
                 &ReturnTags::new(),
+                symbols,
             );
             let params = infer_param_tags(
                 &lowered,
@@ -398,7 +400,8 @@ impl Program {
             // to dispatch at runtime rather than one it can prove is a closure.
             // Rebuilt from scratch each round, never joined, so the seeded
             // `Top` is discarded rather than frozen.
-            let (globals, global_elems) = tags::infer_global_tags(&lowered, &returns);
+            let (globals, global_elems) =
+                tags::infer_global_tags_with_symbols(&lowered, &returns, symbols);
             if returns == program.returns
                 && params == program.params
                 && globals == program.globals
@@ -421,13 +424,14 @@ impl Program {
             let Lowered::Ok { func, .. } = &program.entries[position].lowered else {
                 continue;
             };
-            let inferred = tags::infer_tags_full(
+            let inferred = tags::infer_tags_full_with_symbols(
                 func,
                 &module,
                 &program.globals,
                 &program.global_elems,
                 &program.params,
                 &program.returns,
+                symbols,
             );
             if let Lowered::Ok { func, tags, .. } = &mut program.entries[position].lowered {
                 // Which loops drive a generator is a fact about the iterable, so
@@ -744,6 +748,7 @@ fn infer_return_tags(
     params: &ParamTags,
     hidden_callees: &HashSet<String>,
     seed: &ReturnTags,
+    symbols: &Symbols,
 ) -> ReturnTags {
     const MAX_PASSES: usize = 64;
     let mut returns = seed.clone();
@@ -771,7 +776,9 @@ fn infer_return_tags(
             if func.is_generator {
                 continue;
             }
-            let tags = tags::infer_tags_full(func, module, globals, global_elems, params, &returns);
+            let tags = tags::infer_tags_full_with_symbols(
+                func, module, globals, global_elems, params, &returns, symbols,
+            );
             for block in &func.blocks {
                 let Terminator::Return(value) = &block.term else {
                     continue;
@@ -830,7 +837,9 @@ fn infer_param_tags(
     for _ in 0..MAX_PASSES {
         let mut changed = false;
         for (module, func) in lowered {
-            let tags = tags::infer_tags_full(func, module, globals, global_elems, &params, returns);
+            let tags = tags::infer_tags_full_with_symbols(
+                func, module, globals, global_elems, &params, returns, symbols,
+            );
             for block in &func.blocks {
                 for inst in &block.insts {
                     let Inst::CallStatic { func: callee, args, .. } = inst else {

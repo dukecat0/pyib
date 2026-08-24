@@ -68,6 +68,10 @@ pub struct Symbols {
     builtin_exceptions: HashSet<String>,
     /// Qualified names of user-defined exception classes.
     custom_exceptions: HashSet<String>,
+    /// Every enum member name (including aliases) for `Tag::Enum` inference.
+    /// `Color.RED` is `GetAttr` on `Class` with `RED`; without this the lattice
+    /// leaves the result `Top` and `Color.RED.name` sees `Top` rather than `Enum`.
+    enum_members: HashSet<String>,
 }
 
 impl Symbols {
@@ -92,6 +96,7 @@ impl Symbols {
             builtin_members: HashMap::new(),
             builtin_exceptions: HashSet::new(),
             custom_exceptions: HashSet::new(),
+            enum_members: HashSet::new(),
         }
     }
 
@@ -176,6 +181,15 @@ impl Symbols {
     /// tag can stand for.
     pub fn is_generator_method(&self, name: &str) -> bool {
         self.generator_methods.contains(name)
+    }
+
+    pub fn with_enum_members(mut self, members: HashSet<String>) -> Self {
+        self.enum_members = members;
+        self
+    }
+
+    pub fn is_enum_member(&self, name: &str) -> bool {
+        self.enum_members.contains(name)
     }
 
     /// The key a bare name refers to inside `module`.

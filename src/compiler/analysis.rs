@@ -988,13 +988,38 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                 continue;
             }
             // Bases are pushed after the name constant. A base named in another
-            // module is resolved later, once import aliases are known.
-            let bases: Vec<String> = tail
-                .iter()
-                .filter(|later| matches!(later.opname.as_str(), "LOAD_NAME" | "LOAD_GLOBAL"))
-                .filter_map(|later| extract_name(later))
-                .map(|base| qualify(&unit.module, &base))
-                .collect();
+            // module is resolved later, once import aliases are known. Handles
+            // dotted bases like `enum.Enum` which are `LOAD_NAME enum` +
+            // `LOAD_ATTR Enum` in 3.12.
+            let mut bases: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < tail.len() {
+                let instr = tail[i];
+                if matches!(instr.opname.as_str(), "LOAD_NAME" | "LOAD_GLOBAL") {
+                    if let Some(mut base) = extract_name(instr) {
+                        let mut j = i + 1;
+                        while j < tail.len() && tail[j].opname == "LOAD_ATTR" {
+                            if let Some(attr) = extract_name(tail[j]) {
+                                base = format!("{base}.{attr}");
+                                j += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        // Qualify only the first component; dotted rest stays.
+                        if let Some(dot) = base.find('.') {
+                            let (first, rest) = base.split_at(dot);
+                            let qual_first = qualify(&unit.module, first);
+                            bases.push(format!("{qual_first}{rest}"));
+                        } else {
+                            bases.push(qualify(&unit.module, &base));
+                        }
+                        i = j;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
             let next_index = classes.len() as u64;
             classes.insert(
                 name,
@@ -1006,6 +1031,10 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                     classmethods: HashSet::new(),
                     bases,
                     unsupported: HashSet::new(),
+                    class_consts: std::collections::BTreeMap::new(),
+                    enum_kind: None,
+                    enum_members: Vec::new(),
+                    enum_aliases: std::collections::BTreeMap::new(),
                     // Filled by `assign_attribute_slots`, once bases are
                     // resolved and the MRO can be walked.
                     attr_slots: Vec::new(),
@@ -1024,11 +1053,21 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
         let Some(body) = bodies.get(class_name.as_str()) else {
             continue;
         };
+        // Detect `Enum` and friends before walking the body — a member is an
+        // enum member rather than a `class_const` when the class is an enum.
+        if info.enum_kind.is_none() {
+            info.enum_kind = detect_enum_kind(&info.bases);
+        }
         let significant: Vec<&PyInstruction> = body
             .instructions
             .iter()
             .filter(|i| !matches!(i.opname.as_str(), "CACHE" | "NOP" | "EXTENDED_ARG"))
             .collect();
+        // Per-enum state for `auto()` and alias detection, reset per class.
+        let mut next_auto: i64 = 1;
+        let mut next_flag_bit: i64 = 0;
+        let mut value_to_index: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+        let mut name_to_index: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
         for (index, instruction) in significant.iter().enumerate() {
             if instruction.opname != "STORE_NAME" {
                 continue;
@@ -1048,6 +1087,131 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
             if defines_function && has_unit {
                 info.methods.insert(member, qualname);
                 continue;
+            }
+            // Enum members vs class-level constants. An `Enum`'s `STORE_NAME`
+            // is an enum member, not a `class_const`; a plain class's is the
+            // latter. This is Stage 1 of `ENUM.md`.
+            if info.enum_kind.is_some() {
+                let mut member_value: Option<JsonValue> = None;
+                let mut is_alias = false;
+                let mut alias_target: Option<String> = None;
+                if let Some(prev) = significant.get(index.wrapping_sub(1)) {
+                    if prev.opname == "LOAD_CONST" || prev.opname == "LOAD_SMALL_INT" {
+                        let is_eligible = match &prev.argval {
+                            JsonValue::Number(_) => true,
+                            JsonValue::Bool(_) => true,
+                            JsonValue::Null => true,
+                            JsonValue::String(text) => !text.starts_with("<code object "),
+                            _ => false,
+                        };
+                        if is_eligible {
+                            member_value = Some(prev.argval.clone());
+                        }
+                    } else if prev.opname == "CALL" {
+                        let auto_detected = significant
+                            .get(index.wrapping_sub(2))
+                            .is_some_and(|load| {
+                                if let Some(name) = extract_name(load) {
+                                    name == "auto" || name.ends_with(".auto")
+                                } else {
+                                    false
+                                }
+                            });
+                        if auto_detected {
+                            let kind = info.enum_kind.as_ref().unwrap();
+                            let auto_val = match kind {
+                                EnumKind::Flag | EnumKind::IntFlag => {
+                                    let v = 1i64 << next_flag_bit;
+                                    next_flag_bit += 1;
+                                    JsonValue::Number(serde_json::Number::from(v))
+                                }
+                                EnumKind::Str => {
+                                    JsonValue::String(member.to_lowercase())
+                                }
+                                _ => {
+                                    let v = next_auto;
+                                    next_auto += 1;
+                                    JsonValue::Number(serde_json::Number::from(v))
+                                }
+                            };
+                            member_value = Some(auto_val);
+                        }
+                    } else if matches!(prev.opname.as_str(), "LOAD_NAME" | "LOAD_GLOBAL") {
+                        if let Some(alias_name) = extract_name(prev) {
+                            if name_to_index.contains_key(&alias_name) {
+                                is_alias = true;
+                                alias_target = Some(alias_name);
+                            }
+                        }
+                    }
+                }
+                if let Some(val) = member_value.clone() {
+                    let key = serde_json::to_string(&val).unwrap_or_default();
+                    if let Some(&existing_idx) = value_to_index.get(&key) {
+                        info.enum_aliases.insert(member.clone(), existing_idx);
+                        name_to_index.insert(member.clone(), existing_idx);
+                        continue;
+                    }
+                }
+                if is_alias {
+                    if let Some(target) = alias_target {
+                        if let Some(&idx) = name_to_index.get(&target) {
+                            info.enum_aliases.insert(member.clone(), idx);
+                            name_to_index.insert(member.clone(), idx);
+                            continue;
+                        }
+                    }
+                    info.unsupported.insert(member.clone());
+                    continue;
+                }
+                if let Some(val) = member_value {
+                    let idx = info.enum_members.len();
+                    let key = serde_json::to_string(&val).unwrap_or_default();
+                    value_to_index.insert(key, idx);
+                    name_to_index.insert(member.clone(), idx);
+                    info.enum_members.push(EnumMember {
+                        name: member.clone(),
+                        value: val.clone(),
+                    });
+                    if matches!(info.enum_kind, Some(EnumKind::Flag) | Some(EnumKind::IntFlag)) {
+                        next_flag_bit = info.enum_members.len() as i64;
+                    } else if matches!(
+                        info.enum_kind,
+                        Some(EnumKind::Plain) | Some(EnumKind::Int) | Some(EnumKind::Str)
+                    ) {
+                        if let JsonValue::Number(n) = &val {
+                            if let Some(v) = n.as_i64() {
+                                if v >= next_auto {
+                                    next_auto = v + 1;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // Not a recognized enum member shape — fall through to
+                // decorator/unsupported handling so it refuses by name.
+            } else {
+                // A class-level constant: `LOAD_CONST <value>` / `STORE_NAME`.
+                // Only scalar constants that `const_tag` already folds are honest
+                // to treat as immediates — an expression like `RED = 1 + other`
+                // is not a `LOAD_CONST` and stays in `unsupported` with a named
+                // error. This is Stage 0 of `ENUM.md`.
+                if let Some(prev) = significant.get(index.wrapping_sub(1)) {
+                    if prev.opname == "LOAD_CONST" || prev.opname == "LOAD_SMALL_INT" {
+                        let is_eligible = match &prev.argval {
+                            JsonValue::Number(_) => true,
+                            JsonValue::Bool(_) => true,
+                            JsonValue::Null => true,
+                            JsonValue::String(text) => !text.starts_with("<code object "),
+                            _ => false,
+                        };
+                        if is_eligible {
+                            info.class_consts.insert(member.clone(), prev.argval.clone());
+                            continue;
+                        }
+                    }
+                }
             }
             // Decorators that change nothing pyib models drop out, so
             // `@property @abstractmethod` is read as a plain `@property` and a
@@ -1117,10 +1281,21 @@ pub(crate) fn resolve_class_bases(
             if defined.contains(&key) {
                 return key;
             }
-            match aliases.get(&key) {
-                Some(next) => key = next.clone(),
-                None => return key,
+            if let Some(next) = aliases.get(&key) {
+                key = next.clone();
+                continue;
             }
+            // Dotted base like `__main__:enum.Enum` where the prefix
+            // `__main__:enum` is an alias for `enum` (from `import enum`).
+            if let Some(dot) = key.find('.') {
+                let (prefix, suffix) = key.split_at(dot);
+                let prefix = prefix.to_owned();
+                if let Some(next) = aliases.get(&prefix) {
+                    key = format!("{next}{suffix}");
+                    continue;
+                }
+            }
+            return key;
         }
         key
     };
@@ -1236,6 +1411,21 @@ pub(crate) fn assign_attribute_slots(
 /// unimplemented abstract member, and pyib will happily call the stub instead.
 pub(crate) fn is_identity_decorator(name: &str) -> bool {
     name == "abstractmethod"
+}
+
+pub(crate) fn detect_enum_kind(bases: &[String]) -> Option<EnumKind> {
+    for base in bases {
+        let simple = base.rsplit(&[':', '.'][..]).next().unwrap_or(base.as_str());
+        match simple {
+            "Enum" => return Some(EnumKind::Plain),
+            "IntEnum" => return Some(EnumKind::Int),
+            "StrEnum" => return Some(EnumKind::Str),
+            "Flag" => return Some(EnumKind::Flag),
+            "IntFlag" => return Some(EnumKind::IntFlag),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The decorators applied to the definition stored at `store_index`, outermost

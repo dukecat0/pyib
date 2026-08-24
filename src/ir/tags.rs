@@ -13,6 +13,7 @@
 //! reading the receiver's tag; without that fact on an IR value, lowering
 //! `LOAD_ATTR` would route `s.upper()` into instance-attribute lookup.
 
+use super::symbols::Symbols;
 use super::types::{BinOp, Builtin, Const, Func, Inst, LocalId, Terminator, UnOp, ValueId};
 use std::collections::HashMap;
 
@@ -161,6 +162,10 @@ pub enum Tag {
     /// A Tk variable (`StringVar` etc.). The payload is an id into the Tcl
     /// variable table. `TKINTER_TODO.md` 5.1.
     Var,
+    /// An `enum` member. The payload is a packed `(class_index << 16) | member_index`
+    /// as a `double` (exact under 2^53). Distinct from `TAG_INT` so
+    /// `Color.RED == 1` is `False` for a plain `Enum`; `IntEnum` overrides.
+    Enum,
     Top,
 }
 
@@ -491,7 +496,28 @@ pub fn infer_tags_with_globals(
     globals: &GlobalTags,
     global_elems: &GlobalElems,
 ) -> TagInfo {
-    infer_tags_full(func, module, globals, global_elems, &ParamTags::new(), &ReturnTags::new())
+    infer_tags_full_with_symbols(
+        func,
+        module,
+        globals,
+        global_elems,
+        &ParamTags::new(),
+        &ReturnTags::new(),
+        &Symbols::default(),
+    )
+}
+
+pub fn infer_tags_full(
+    func: &Func,
+    module: &str,
+    globals: &GlobalTags,
+    global_elems: &GlobalElems,
+    params: &ParamTags,
+    returns: &ReturnTags,
+) -> TagInfo {
+    infer_tags_full_with_symbols(
+        func, module, globals, global_elems, params, returns, &Symbols::default(),
+    )
 }
 
 /// Infer a tag for every value in `func`, seeding each `LoadGlobal` from
@@ -502,13 +528,14 @@ pub fn infer_tags_with_globals(
 /// parameters take their tag from a back edge whose values are computed later,
 /// and locals are slots rather than SSA, so a `LoadLocal` sees the join of every
 /// store that reaches it.
-pub fn infer_tags_full(
+pub fn infer_tags_full_with_symbols(
     func: &Func,
     module: &str,
     globals: &GlobalTags,
     global_elems: &GlobalElems,
     params: &ParamTags,
     returns: &ReturnTags,
+    symbols: &Symbols,
 ) -> TagInfo {
     let mut values: HashMap<ValueId, Tag> = HashMap::new();
     // A sequence's element type, when every element agrees -- a list built from
@@ -749,6 +776,12 @@ pub fn infer_tags_full(
                         // anywhere, which nothing here can narrow.
                         let tag = match receiver {
                             Tag::Bottom => Tag::Bottom,
+                            Tag::Class if symbols.is_enum_member(name) => Tag::Enum,
+                            Tag::Enum => match name.as_str() {
+                                "name" => Tag::Str,
+                                "value" => Tag::Top,
+                                _ => Tag::Top,
+                            },
                             settled => super::builtins::attribute_of(settled, name)
                                 .unwrap_or(Tag::Top),
                         };
@@ -1297,9 +1330,10 @@ pub fn infer_tags_full(
 /// once to seed and then again inside that fixpoint, recomputing from scratch
 /// rather than joining onto the seeded answer. Joining would freeze the `Top`
 /// the first round produced, for the same reason the round itself is rebuilt.
-pub fn infer_global_tags(
+pub fn infer_global_tags_with_symbols(
     units: &[(String, Func)],
     returns: &ReturnTags,
+    symbols: &Symbols,
 ) -> (GlobalTags, GlobalElems) {
     let mut globals = GlobalTags::new();
     let mut elems = GlobalElems::new();
@@ -1322,7 +1356,9 @@ pub fn infer_global_tags(
     for _ in 0..MAX_PASSES {
         let mut changed = false;
         for (module, func) in units {
-            let tags = infer_tags_full(func, module, &globals, &elems, &ParamTags::new(), returns);
+            let tags = infer_tags_full_with_symbols(
+                func, module, &globals, &elems, &ParamTags::new(), returns, symbols,
+            );
             for block in &func.blocks {
                 for inst in &block.insts {
                     if let Inst::StoreGlobal { name, val } = inst {
@@ -1362,4 +1398,11 @@ pub fn infer_global_tags(
         }
     }
     (globals, elems)
+}
+
+pub fn infer_global_tags(
+    units: &[(String, Func)],
+    returns: &ReturnTags,
+) -> (GlobalTags, GlobalElems) {
+    infer_global_tags_with_symbols(units, returns, &Symbols::default())
 }

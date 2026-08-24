@@ -392,6 +392,9 @@ double pyib_str_of(double value, int32_t tag);
 /* A Tk variable (`StringVar` etc.). The payload is an id into the Tcl
  * variable table in `runtime/tcl.c` (`pyib_var_0`...). `TKINTER_TODO.md` 5.1. */
 #define PYIB_TAG_VAR 26
+/* An `enum` member. The payload is a packed `(class_index << 16) | member_index`
+ * stored as a `double` (exact under 2^53). `ENUM.md` Stage 1. */
+#define PYIB_TAG_ENUM 27
 
 /* ----------------------------------------------------------- id tables */
 

@@ -591,6 +591,7 @@ fn build_registry() -> Vec<StdlibModule> {
                     .keywords(&["value"]),
             ],
         ),
+        module("enum", Vec::new()),
     ]
 }
 

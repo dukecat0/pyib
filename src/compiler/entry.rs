@@ -286,6 +286,18 @@ fn compile_units_inner(
                 && instr.argrepr.rsplit(' ').next().unwrap_or("").trim() == "Path"
         })
     });
+    let uses_tk = units.iter().any(|unit| {
+        unit.instructions.iter().any(|instr| {
+            instr.opname == "IMPORT_NAME" && extract_name(instr).is_some_and(|name| name.contains("tkinter"))
+                || matches!(instr.opname.as_str(), "IMPORT_FROM")
+                    && unit.instructions.iter().any(|other| {
+                        other.opname == "IMPORT_NAME"
+                            && extract_name(other).is_some_and(|n| n.contains("tkinter"))
+                    })
+        })
+    }) || import_names.values().any(|name| name.contains("tkinter"))
+        || module_refs.values().any(|name| name.contains("tkinter"))
+        || aliases.values().any(|name| name.contains("tkinter"));
     let (mut uses_list, mut uses_dict) = scan_list_dict_usage(units);
     // A source unit has no opcodes for the scan above to read, so the frontend
     // answers the same question from the HIR it walked.
@@ -721,6 +733,34 @@ fn compile_units_inner(
     if !classes.is_empty() {
         intern_string(&mut string_ids, &mut string_values, "<object>");
     }
+    // Class-level constants that are strings must be interned before the table
+    // freezes, exactly as module-level string constants are. Without this
+    // `string_id` at `C.NAME`'s load site would fail with "missing from string
+    // table". This is Stage 0 of `ENUM.md`.
+    for info in classes.values() {
+        for value in info.class_consts.values() {
+            if let JsonValue::String(text) = value {
+                if !text.starts_with("<code object ") {
+                    intern_string(&mut string_ids, &mut string_values, text);
+                }
+            }
+        }
+    }
+    // Enum member names and string values (Stage 1) — same reason, and also
+    // so `Color.RED.name` can be loaded as a string id without a second table.
+    for info in classes.values() {
+        if info.enum_kind.is_some() {
+            for m in &info.enum_members {
+                intern_string(&mut string_ids, &mut string_values, &m.name);
+                if let JsonValue::String(text) = &m.value {
+                    intern_string(&mut string_ids, &mut string_values, text);
+                }
+            }
+            for alias in info.enum_aliases.keys() {
+                intern_string(&mut string_ids, &mut string_values, alias);
+            }
+        }
+    }
     if uses_exceptions {
         for text in exception_message_texts() {
             intern_string(&mut string_ids, &mut string_values, text);
@@ -887,6 +927,19 @@ fn compile_units_inner(
     // pipeline below can resolve a callee without an LLVM context. The key sets
     // are what resolution reads; the emitter keeps the tables themselves,
     // because it reads their values.
+    let enum_members: HashSet<String> = classes
+        .values()
+        .filter_map(|info| {
+            info.enum_kind.is_some().then(|| {
+                info.enum_members
+                    .iter()
+                    .map(|m| m.name.clone())
+                    .chain(info.enum_aliases.keys().cloned())
+                    .collect::<Vec<_>>()
+            })
+        })
+        .flatten()
+        .collect();
     let symbols = crate::ir::Symbols::new(
         aliases.clone(),
         function_names.clone(),
@@ -895,6 +948,7 @@ fn compile_units_inner(
         generators.keys().cloned().collect(),
         functions.keys().cloned().collect(),
     )
+    .with_enum_members(enum_members)
     // Which names are modules, and what a builtin module's members are. Kept
     // apart from the resolution tables above because they answer a different
     // question, and because the member shapes are derived from the registry
@@ -1004,6 +1058,11 @@ fn compile_units_inner(
         uses_paths,
         classes,
         attr_slot_tables: HashMap::new(),
+        class_const_value_tables: HashMap::new(),
+        class_const_tag_tables: HashMap::new(),
+        enum_member_name_tables: HashMap::new(),
+        enum_member_value_tables: HashMap::new(),
+        enum_member_tag_tables: HashMap::new(),
         module_globals,
         aliases,
         module_refs,
@@ -1289,7 +1348,11 @@ fn compile_units_inner(
     // function already works; a closure is the list whose first element is the
     // index and whose cells the callee will read via pyib_current_closure.
     // TKINTER.md:193.
-    for (qualname, idx) in &state.function_indices {
+    // Only emit when the program actually uses tkinter; otherwise a build
+    // without Tcl headers would trap every program at startup via the stub
+    // `pyib_register_callback` (see runtime/tcl.c !HAVE_TCL).
+    if uses_tk {
+        for (qualname, idx) in &state.function_indices {
         if let Some(func) = state.functions.get(qualname) {
             let ptr = func.as_global_value().as_pointer_value();
             state
@@ -1303,6 +1366,7 @@ fn compile_units_inner(
                     "",
                 )
                 .map_err(builder_error)?;
+        }
         }
     }
     // Run every module body, imports before the module that imports them, so a
