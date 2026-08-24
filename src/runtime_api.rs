@@ -272,6 +272,20 @@ runtime_api! {
     // `print([a, b])` renders its elements inside the runtime.
     fn pyib_register_object_text(dispatch: Ptr) -> Void;
     fn pyib_register_object_eq(dispatch: Ptr) -> Void;
+    // An enum class's member tables, registered from `main` before any module
+    // body runs. `class_index` is the `ClassInfo.index` an enum member packs in
+    // its payload's high half; `names` are string ids, `values`/`tags` the
+    // member values. `ENUM.md` Stage 2 -- this is what lets the runtime printer
+    // and `str()` render a member read out of a list, where the payload is no
+    // longer a compile-time constant.
+    fn pyib_register_enum(
+        class_index: I32,
+        class_text: Ptr,
+        count: I32,
+        names: Ptr,
+        values: Ptr,
+        tags: Ptr,
+    ) -> Void;
 
     fn pyib_gc_init(global_values: Ptr, global_tags: Ptr, count: I32) -> Void;
     fn pyib_gc_register_exceptions(

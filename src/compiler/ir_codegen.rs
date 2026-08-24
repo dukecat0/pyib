@@ -262,6 +262,44 @@ fn class_ref_name(func: &ir::Func, value: ir::ValueId) -> Option<String> {
         })
 }
 
+/// The qualified enum class a `Class`-tagged value names, where it is one.
+///
+/// A `ClassRef` carries the bare source name (`Color`), so it is resolved
+/// against the defining module exactly as the `Construct` and `ClassRef`
+/// codegen arms do. A class that reached here any other way -- through a
+/// variable holding it -- has no `ClassRef` to read, and no name to resolve,
+/// so this answers `None` rather than guess: a `Top` receiver may equally be
+/// the list `Color.__members__` produced, and treating that as its class would
+/// answer `len()` with the wrong count.
+fn enum_receiver_class(
+    state: &CompilerState<'_>,
+    func: &ir::Func,
+    obj: ir::ValueId,
+) -> Option<String> {
+    if !state.classes.values().any(|info| info.enum_kind.is_some()) {
+        return None;
+    }
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let ir::Inst::ClassRef { dst, name } = inst {
+                if *dst == obj {
+                    let module = func
+                        .name
+                        .split_once(':')
+                        .map(|(m, _)| m)
+                        .unwrap_or("__main__");
+                    let mut qual = resolve_ir_name(state, module, name);
+                    if !state.classes.contains_key(&qual) {
+                        qual = format!("{module}:{name}");
+                    }
+                    return state.is_enum(&qual).then_some(qual);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The emitter's compile-time tag for a lattice tag, where there is one.
 ///
 /// This is the bridge that lets an emitter helper take the *same* decision it
@@ -929,7 +967,13 @@ ir::Inst::GetIter { iterable, .. } => {
                     if matches!(
                         receiver,
                         ir::tags::Tag::Class | ir::tags::Tag::Top | ir::tags::Tag::Bottom
-                    ) && (state.has_class_const(name) || state.has_enum_member(name)) {
+                    ) && (state.has_class_const(name)
+                        || state.has_enum_member(name)
+                        || (name == "__members__"
+                            && state.has_enums())
+                        || (matches!(name.as_str(), "name" | "value")
+                            && state.has_enums()
+                            && state.enum_attr_unambiguous(name))) {
                         // For a write, the emitter still refuses `C.ATTR = value`
                         // (a `STORE_ATTR` on a `Class`), because a folded constant
                         // has no storage to mutate. Keep the read path only.
@@ -1154,6 +1198,11 @@ ir::Inst::GetIter { iterable, .. } => {
                                 | ir::tags::Tag::Range
                         ) || known_tag_of(tag).is_none()
                     };
+                    // An enum class is a sequence for everything that walks it
+                    // (ENUM.md Stage 2): `GetIter` materialises its members.
+                    let is_enum_arg = |arg: ir::ValueId| {
+                        enum_receiver_class(state, func, arg).is_some()
+                    };
                     if matches!(
                         builtin,
                         ir::Builtin::Sorted
@@ -1161,6 +1210,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             | ir::Builtin::All
                             | ir::Builtin::Enumerate
                     ) && !sequence(tags.tag(args[0]))
+                        && !is_enum_arg(args[0])
                     {
                         return Err(format!(
                             "{}() of a {:?}",
@@ -2430,6 +2480,17 @@ fn emit_inst<'ctx>(
                 tags.tag(*obj),
                 ir::tags::Tag::Class | ir::tags::Tag::Top | ir::tags::Tag::Bottom
             ) {
+                // `Color.__members__` (ENUM.md Stage 2): every member and alias
+                // name in class-body order, as a fresh list of strings.
+                if name == "__members__" {
+                    if let Some(enum_cls) =
+                        enum_receiver_class(state, func, *obj)
+                    {
+                        let result = emit_enum_names_list(state, &enum_cls)?;
+                        values.insert(*dst, result);
+                        return Ok(());
+                    }
+                }
                 if state.has_enum_member(name) {
                     // Find the specific enum class for this `ClassRef` ValueId.
                     let mut packed_opt = None;
@@ -2529,6 +2590,22 @@ fn emit_inst<'ctx>(
                     values.insert(*dst, result);
                     return Ok(());
                 }
+            }
+            // `.name` / `.value` on a member whose tag the lattice lost (a loop
+            // variable over `Color`, most often). Only routed here when no
+            // class in the program claims those names for itself -- otherwise
+            // an ordinary instance could reach this site and the enum answer
+            // would be wrong for it.
+            if matches!(
+                tags.tag(*obj),
+                ir::tags::Tag::Top | ir::tags::Tag::Bottom
+            ) && matches!(name.as_str(), "name" | "value")
+                && state.has_enums()
+                && state.enum_attr_unambiguous(name)
+            {
+                let result = emit_enum_attribute(state, receiver, name)?;
+                values.insert(*dst, result);
+                return Ok(());
             }
             // A receiver the lattice could not settle, where some builtin in
             // this program claims the name: `emit_object_load_attr` would
@@ -2713,6 +2790,109 @@ fn emit_inst<'ctx>(
             // so without the lattice's answer travelling with it, every `in`
             // on a set fell through to the runtime dispatch, which knows
             // sequences and dicts and answered `False`.
+            //
+            // `x in Color` is containment among an enum's members (ENUM.md
+            // Stage 2). Python 3.12 answers it two ways: a member of the class
+            // (identity, so an equal-valued member of *another* enum is out),
+            // or a value equal to some canonical member's value — which is why
+            // `1 in Color` is True. The first is "tag is ENUM and the class
+            // bits match"; the second, one compare per member.
+            if matches!(op, ir::CmpOp::In | ir::CmpOp::NotIn) {
+                if let Some(enum_cls) =
+                    enum_receiver_class(state, func, *rhs_id)
+                {
+                    let info = state
+                        .classes
+                        .get(&enum_cls)
+                        .ok_or_else(|| format!("enum class '{enum_cls}' vanished"))?
+                        .clone();
+                    let is_enum = state.builder.build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        lhs.tag(),
+                        tag_const(state, TAG_ENUM),
+                        "enum_in_is_enum",
+                    ).map_err(builder_error)?;
+                    let packed = float_to_i32(state, lhs.payload(), "enum_in_packed")?;
+                    let class_bits = state.builder.build_right_shift(
+                        packed,
+                        state.i32_type.const_int(16, false),
+                        false,
+                        "enum_in_class_bits",
+                    ).map_err(builder_error)?;
+                    let same_class = state.builder.build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        class_bits,
+                        state.i32_type.const_int(info.index, false),
+                        "enum_in_same_class",
+                    ).map_err(builder_error)?;
+                    let mut contained = state.builder.build_and(
+                        is_enum,
+                        same_class,
+                        "enum_in_contained",
+                    ).map_err(builder_error)?;
+                    // Value matches: numeric members compare as floats, string
+                    // members through content equality.
+                    for m in &info.enum_members {
+                        let matches_value = match &m.value {
+                            JsonValue::Number(n) => {
+                                let f = n.as_f64().unwrap_or(0.0);
+                                state.builder.build_float_compare(
+                                    inkwell::FloatPredicate::OEQ,
+                                    lhs.payload(),
+                                    state.f64_type.const_float(f),
+                                    "enum_in_value_num",
+                                ).map_err(builder_error)?
+                            }
+                            JsonValue::String(text) => {
+                                let Some(text_id) = state.string_ids.get(text).copied() else {
+                                    return Err(format!(
+                                        "enum value string '{text}' not interned"
+                                    ));
+                                };
+                                state.builder.build_call(
+                                    state.rt.get("pyib_string_eq"),
+                                    &[
+                                        lhs.payload().into(),
+                                        state.f64_type.const_float(text_id as f64).into(),
+                                    ],
+                                    "enum_in_value_str",
+                                )
+                                .map_err(builder_error)?
+                                .try_as_basic_value()
+                                .basic()
+                                .ok_or_else(|| "pyib_string_eq returned void".to_owned())?
+                                .into_int_value()
+                            }
+                            JsonValue::Bool(b) => state.builder.build_int_compare(
+                                inkwell::IntPredicate::EQ,
+                                float_to_i32(state, lhs.payload(), "enum_in_bool")?,
+                                state.i32_type.const_int(u64::from(*b), false),
+                                "enum_in_value_bool",
+                            ).map_err(builder_error)?,
+                            _ => continue,
+                        };
+                        contained = state.builder.build_or(
+                            contained,
+                            matches_value,
+                            "enum_in_any",
+                        ).map_err(builder_error)?;
+                    }
+                    let bit = match op {
+                        ir::CmpOp::NotIn => state.builder.build_not(contained, "enum_notin")
+                            .map_err(builder_error)?,
+                        _ => contained,
+                    };
+                    let result = RuntimeValue::new(
+                        state
+                            .builder
+                            .build_unsigned_int_to_float(bit, state.f64_type, "enum_in_f64")
+                            .map_err(builder_error)?,
+                        tag_const(state, TAG_BOOL),
+                    );
+                    values.insert(*dst, result);
+                    return Ok(());
+                }
+            }
             push_value_info(state, scratch, tagged_by(lhs, tags, *lhs_id))?;
             push_value_info(state, scratch, tagged_by(rhs, tags, *rhs_id))?;
             // `is` and `in` are not orderings and have their own emitters; the
@@ -2775,6 +2955,54 @@ fn emit_inst<'ctx>(
         ir::Inst::Subscript { dst, container, index } => {
             let container_value = lookup(values, *container, &func.name)?;
             let index_value = lookup(values, *index, &func.name)?;
+            // `Color["RED"]`: lookup by name on an enum class (ENUM.md Stage
+            // 2). A compile-time string constant folds to the packed id; a
+            // runtime string would need a probe chain over every name, which
+            // this refuses by shape rather than emitting.
+            let container_tag = tags.tag(*container);
+            if matches!(
+                container_tag,
+                ir::tags::Tag::Class | ir::tags::Tag::Top | ir::tags::Tag::Bottom
+            ) {
+                if let Some(enum_cls) = enum_receiver_class(state, func, *container) {
+                    let is_const_string = index_value.tag().get_zero_extended_constant()
+                        == Some(TAG_STRING);
+                    let text = is_const_string
+                        .then(|| index_value.payload().get_constant())
+                        .flatten()
+                        .and_then(|(raw, _)| {
+                            let id = raw as usize;
+                            (raw >= 0.0
+                                && raw.fract() == 0.0
+                                && id < state.string_values.len())
+                            .then(|| state.string_values[id].clone())
+                        });
+                    let Some(text) = text else {
+                        return Err(
+                            "enum subscript needs a constant member name".to_owned()
+                        );
+                    };
+                    let info = state
+                        .classes
+                        .get(&enum_cls)
+                        .ok_or_else(|| format!("enum class '{enum_cls}' vanished"))?;
+                    let idx = info
+                        .enum_all_names
+                        .iter()
+                        .find(|(name, _)| *name == text)
+                        .map(|(_, idx)| *idx)
+                        .ok_or_else(|| format!("'{}' has no member '{text}'", enum_cls.rsplit(':').next().unwrap_or(&enum_cls)))?;
+                    let packed = (info.index << 16) | idx as u64;
+                    values.insert(
+                        *dst,
+                        RuntimeValue::new(
+                            state.f64_type.const_float(packed as f64),
+                            tag_const(state, TAG_ENUM),
+                        ),
+                    );
+                    return Ok(());
+                }
+            }
             push_value_info(state, scratch, tagged_by(container_value, tags, *container))?;
             push_value_info(state, scratch, tagged_by(index_value, tags, *index))?;
             emit_binary_subscr(state, scratch, &placeholder_instruction("BINARY_SUBSCR", 0))?;
@@ -2951,6 +3179,13 @@ fn emit_inst<'ctx>(
             if tags.tag(*iterable) == ir::tags::Tag::Generator {
                 values.insert(*dst, value);
                 return Ok(());
+            }
+            // An enum class iterates its canonical members (ENUM.md Stage 2):
+            // materialise them once as a list of packed `TAG_ENUM` values and
+            // the counted loop below runs unchanged. Aliases are not in it,
+            // which is the same answer `len(Color)` gives.
+            if let Some(enum_cls) = enum_receiver_class(state, func, *iterable) {
+                value = emit_enum_members_list(state, &enum_cls)?;
             }
             // An iterable the lattice could not settle, in a program where a
             // generator could arrive: the counted loop would read the generator
@@ -3237,6 +3472,21 @@ fn emit_inst<'ctx>(
         }
         ir::Inst::Construct { dst, class, args, kwnames } => {
             let qualname = resolve_ir_name(state, &scratch.module, class);
+            // `Color(1)` on an enum class is lookup by value, not construction
+            // (ENUM.md Stage 2). One positional argument; anything else is a
+            // refusal naming the shape.
+            if state.is_enum(&qualname) {
+                if !kwnames.is_empty() || args.len() != 1 {
+                    return Err(format!(
+                        "'{}' is an enum: lookup takes exactly one positional value",
+                        class
+                    ));
+                }
+                let arg = lookup(values, args[0], &func.name)?;
+                let result = emit_enum_call_by_value(state, &qualname, arg)?;
+                values.insert(*dst, result);
+                return Ok(());
+            }
             let bound: Vec<StackValueInfo<'ctx>> = args
                 .iter()
                 .map(|arg| lookup(values, *arg, &func.name).map(tagged))
@@ -3611,6 +3861,22 @@ fn emit_inst<'ctx>(
                                     ..arg
                                 })
                             }
+                            // An enum class walked by any of these builtins
+                            // (`list(Color)`, `sorted(Color)`, `sum(...)`)
+                            // materialises its canonical members first -- the
+                            // same list `GetIter` builds (ENUM.md Stage 2).
+                            (Some(TAG_CLASS), _)
+                                if enum_receiver_class(state, func, *arg_id).is_some() =>
+                            {
+                                let cls = enum_receiver_class(state, func, *arg_id)
+                                    .ok_or_else(|| "enum class vanished".to_owned())?;
+                                let list = emit_enum_members_list(state, &cls)?;
+                                Ok(StackValueInfo {
+                                    runtime: list,
+                                    known_tag: Some(TAG_LIST),
+                                    ..arg
+                                })
+                            }
                             (_, false) => Ok(arg),
                         }
                     })
@@ -3624,6 +3890,28 @@ fn emit_inst<'ctx>(
                     emit_print_call(state, &bound)?;
                     // `print` evaluates to None.
                     none_value(state)
+                }
+                // `len(Color)` is the canonical member count (ENUM.md Stage 2):
+                // aliases never count, which is the property that separates
+                // this from one table holding every name.
+                ir::Builtin::Len
+                    if args.first().is_some_and(|arg| {
+                        enum_receiver_class(state, func, *arg).is_some()
+                    }) =>
+                {
+                    let arg = args[0];
+                    let cls = enum_receiver_class(state, func, arg)
+                        .ok_or_else(|| "enum len class vanished".to_owned())?;
+                    let count = state
+                        .classes
+                        .get(&cls)
+                        .ok_or_else(|| format!("enum class '{cls}' vanished"))?
+                        .enum_members
+                        .len();
+                    RuntimeValue::new(
+                        state.f64_type.const_float(count as f64),
+                        tag_const(state, TAG_INT),
+                    )
                 }
                 // `len(x)` on an instance is `x.__len__()`. Decided here rather
                 // than through a registered callback the way `__str__` and
@@ -3639,6 +3927,35 @@ fn emit_inst<'ctx>(
                 ir::Builtin::Len => {
                     let len = emit_len_value(state, scratch, bound[0])?;
                     RuntimeValue::new(len, tag_const(state, TAG_INT))
+                }
+                // `str(Color.RED)` is `Color.RED` (ENUM.md Stage 1): fold the
+                // packed id to its text, the same way `print` does.
+                ir::Builtin::Str
+                    if folded_enum_text(state, bound[0].runtime, false).is_some() =>
+                {
+                    let text = folded_enum_text(state, bound[0].runtime, false)
+                        .ok_or_else(|| "enum str fold vanished".to_owned())?;
+                    let ptr = state
+                        .builder
+                        .build_global_string_ptr(&text, "enum_str")
+                        .map_err(builder_error)?
+                        .as_pointer_value();
+                    let id = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_str_new"),
+                            &[
+                                ptr.into(),
+                                state.i32_type.const_int(text.len() as u64, false).into(),
+                            ],
+                            "enum_str_id",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_str_new returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(id, tag_const(state, TAG_STRING))
                 }
                 // `str(x)` on an instance is `x.__str__()`, through the same
                 // dispatch function the printer holds -- so `str(a)` and

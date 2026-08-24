@@ -1748,6 +1748,10 @@ double pyib_str_of(double value, int32_t tag) {
          * `uint32_t` would drop the generation the string table checks. */
         return pyib_exc_messages[pyib_exc_index(value)];
 
+    /* An enum member: `Color.RED`, through the printer's registry. */
+    case PYIB_TAG_ENUM:
+        return pyib_enum_text_of(value, 0);
+
     /* Numbers, and anything without a rendering of its own. */
     default:
         return pyib_str_from_number(value);

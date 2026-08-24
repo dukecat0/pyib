@@ -290,6 +290,94 @@ void pyib_register_object_text(double (*fn)(double, int32_t)) {
     pyib_object_text = fn;
 }
 
+/* ------------------------------------------------------------ enum classes */
+
+/* One enum class's member tables, registered by the generated module before
+ * any module body runs. A member value carries `(class_index << 16) |
+ * member_index` packed in its payload (`ENUM.md` Stage 1), and this is what
+ * unpacks it: which class it belongs to, and what its name/value are. The
+ * tables themselves are constants in the generated module -- the same ones
+ * `.name`/`.value` read -- so registration only hands over their addresses. */
+typedef struct {
+    int32_t class_index;
+    const char *class_text;
+    int32_t count;
+    const double *names;       /* string ids */
+    const double *values;      /* payloads */
+    const int32_t *tags;
+} pyib_enum_entry;
+
+#define PYIB_ENUM_MAX 64
+static pyib_enum_entry pyib_enums[PYIB_ENUM_MAX];
+static int32_t pyib_enum_count = 0;
+
+void pyib_register_enum(int32_t class_index, const char *class_text,
+                        int32_t count, const double *names,
+                        const double *values, const int32_t *tags) {
+    if (pyib_enum_count >= PYIB_ENUM_MAX || count == 0) {
+        return;
+    }
+    pyib_enum_entry *entry = &pyib_enums[pyib_enum_count++];
+    entry->class_index = class_index;
+    entry->class_text = class_text;
+    entry->count = count;
+    entry->names = names;
+    entry->values = values;
+    entry->tags = tags;
+}
+
+static const pyib_enum_entry *enum_entry_of(double value) {
+    /* The payload is a u32 packed id stored as a double; ids are small enough
+     * that the cast is exact. */
+    uint32_t packed = (uint32_t)(int64_t)value;
+    int32_t class_index = (int32_t)(packed >> 16);
+    for (int32_t i = 0; i < pyib_enum_count; i++) {
+        if (pyib_enums[i].class_index == class_index) {
+            return &pyib_enums[i];
+        }
+    }
+    return NULL;
+}
+
+/* str() and repr() of a member read out of a list, where the payload is no
+ * longer a compile-time constant the emitter could have folded. str gives
+ * `Color.RED`; repr gives `<Color.RED: 1>`, with the value rendered by the
+ * same machinery repr() uses so string values come out quoted. */
+void pyib_render_enum(pyib_render *r, double value, int32_t repr) {
+    const pyib_enum_entry *entry = enum_entry_of(value);
+    if (entry == NULL) {
+        render_value(r, value, PYIB_TAG_FLOAT, repr);
+        return;
+    }
+    uint32_t packed = (uint32_t)(int64_t)value;
+    int32_t member_index = (int32_t)(packed & 0xFFFF);
+    if (member_index >= entry->count) {
+        render_value(r, value, PYIB_TAG_FLOAT, repr);
+        return;
+    }
+    double name_id = entry->names[member_index];
+    const char *name = pyib_str_buffer(name_id);
+
+    if (!repr) {
+        render_text(r, entry->class_text);
+        render_text(r, ".");
+        render_bytes(r, name, (int32_t)strlen(name));
+        return;
+    }
+    double value_id = pyib_repr_of(entry->values[member_index], entry->tags[member_index]);
+    render_text(r, "<");
+    render_text(r, entry->class_text);
+    render_text(r, ".");
+    render_bytes(r, name, (int32_t)strlen(name));
+    render_text(r, ": ");
+    render_bytes(r, pyib_str_buffer(value_id), pyib_str_length(value_id));
+    render_text(r, ">");
+}
+
+/* `str(member)` / f"{member}" on a member whose payload reached runtime.
+ * Defined beside `pyib_repr_of` below, where the buffer sink lives; returns a
+ * fresh string id the same way. */
+
 /* The rendered text of an instance, as a string id.
  *
  * Shared with `pyib_str_of` in strings.c, so `str(x)` and `print(x)` render an
@@ -368,6 +456,11 @@ static void render_value(pyib_render *r, double value, int32_t tag, int32_t repr
         print_exception(r, value, repr);
         return;
 
+    /* An enum member: unpacked through the registered member tables. */
+    case PYIB_TAG_ENUM:
+        pyib_render_enum(r, value, repr);
+        return;
+
     case PYIB_TAG_STRING:
         print_string_id(r, value, repr);
         return;
@@ -426,6 +519,17 @@ double pyib_repr_of(double value, int32_t tag) {
     repr_buffer buffer = {NULL, 0, 0};
     pyib_render render = {repr_write, &buffer};
     render_value(&render, value, tag, 1);
+    static const char empty = '\0';
+    double id = pyib_str_new(buffer.len > 0 ? buffer.data : &empty, buffer.len);
+    free(buffer.data);
+    return id;
+}
+
+/* `str(member)` / f"{member}" on a member whose payload reached runtime. */
+double pyib_enum_text_of(double value, int32_t repr) {
+    repr_buffer buffer = {NULL, 0, 0};
+    pyib_render render = {repr_write, &buffer};
+    pyib_render_enum(&render, value, repr);
     static const char empty = '\0';
     double id = pyib_str_new(buffer.len > 0 ? buffer.data : &empty, buffer.len);
     free(buffer.data);

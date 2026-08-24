@@ -306,6 +306,11 @@ pub(crate) struct ClassInfo {
     /// value, or `CRIMSON = RED` where the value is copied, both land here.
     /// `__members__` includes both canonical and alias names.
     pub(crate) enum_aliases: std::collections::BTreeMap<String, usize>,
+    /// Every member *and* alias name in class-body (`STORE_NAME`) order, paired
+    /// with the canonical index it resolves to. This is what `__members__`
+    /// iterates: CPython's mapping is namespace-ordered, so an alias sits at
+    /// the position its `STORE_NAME` had, not sorted by name.
+    pub(crate) enum_all_names: Vec<(String, usize)>,
     /// This class's instance attributes, in slot order. Sorted, so the layout is
     /// stable across runs. See `assign_attribute_slots`.
     pub(crate) attr_slots: Vec<String>,
@@ -858,6 +863,24 @@ impl<'ctx> CompilerState<'ctx> {
             info.enum_kind.is_some()
                 && (info.enum_members.iter().any(|m| m.name == member)
                     || info.enum_aliases.contains_key(member))
+        })
+    }
+
+    /// Whether this program has enum classes at all.
+    pub(crate) fn has_enums(&self) -> bool {
+        self.classes.values().any(|info| info.enum_kind.is_some())
+    }
+
+    /// Whether `.name` / `.value` on an *unsettled* receiver can only be the
+    /// enum-member attribute (ENUM.md Stage 2). No class in the program may
+    /// claim the name as an attribute slot, method, or property -- otherwise a
+    /// plain instance could reach the same site and the enum answer would be
+    /// wrong for it.
+    pub(crate) fn enum_attr_unambiguous(&self, member: &str) -> bool {
+        self.classes.values().all(|info| {
+            !info.attr_slots.iter().any(|slot| slot == member)
+                && !info.methods.contains_key(member)
+                && !info.properties.contains_key(member)
         })
     }
 

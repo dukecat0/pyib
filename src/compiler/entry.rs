@@ -748,6 +748,7 @@ fn compile_units_inner(
     }
     // Enum member names and string values (Stage 1) — same reason, and also
     // so `Color.RED.name` can be loaded as a string id without a second table.
+    // `enum_all_names` (Stage 2) covers aliases too, in class-body order.
     for info in classes.values() {
         if info.enum_kind.is_some() {
             for m in &info.enum_members {
@@ -756,7 +757,7 @@ fn compile_units_inner(
                     intern_string(&mut string_ids, &mut string_values, text);
                 }
             }
-            for alias in info.enum_aliases.keys() {
+            for (alias, _) in &info.enum_all_names {
                 intern_string(&mut string_ids, &mut string_values, alias);
             }
         }
@@ -934,7 +935,7 @@ fn compile_units_inner(
                 info.enum_members
                     .iter()
                     .map(|m| m.name.clone())
-                    .chain(info.enum_aliases.keys().cloned())
+                    .chain(info.enum_all_names.iter().map(|(name, _)| name.clone()))
                     .collect::<Vec<_>>()
             })
         })
@@ -1341,6 +1342,46 @@ fn compile_units_inner(
     emit_gc_init(&mut state, uses_environ)?;
     if uses_environ {
         emit_environ_init(&mut state)?;
+    }
+    // Enum member tables (ENUM.md Stage 2): handed to the runtime printer so a
+    // member read out of a list — its payload no longer a compile-time
+    // constant — still renders as `Color.RED`. The same constants `.name` and
+    // `.value` read; registration only publishes their addresses. Registered
+    // before any module body runs, like the object-text dispatch above.
+    let mut enum_classes: Vec<String> = state
+        .classes
+        .iter()
+        .filter(|(_, info)| info.enum_kind.is_some() && !info.enum_members.is_empty())
+        .map(|(name, _)| name.clone())
+        .collect();
+    enum_classes.sort();
+    for qual in enum_classes {
+        let (names_ptr, values_ptr, tags_ptr) = emit_enum_member_tables(&mut state, &qual)?;
+        let info = &state.classes[&qual];
+        let simple = qual.rsplit(':').next().unwrap_or(&qual);
+        let text_ptr = state
+            .builder
+            .build_global_string_ptr(simple, "enum_class_text")
+            .map_err(builder_error)?
+            .as_pointer_value();
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_register_enum"),
+                &[
+                    state.i32_type.const_int(info.index, false).into(),
+                    text_ptr.into(),
+                    state
+                        .i32_type
+                        .const_int(info.enum_members.len() as u64, false)
+                        .into(),
+                    names_ptr.into(),
+                    values_ptr.into(),
+                    tags_ptr.into(),
+                ],
+                "register_enum",
+            )
+            .map_err(builder_error)?;
     }
     // Stage 3 callbacks: Button(command=func) needs the function's address so a
     // Tcl button press can call it without going through CallValue's per-site

@@ -606,6 +606,17 @@ void pyib_register_object_text(double (*fn)(double, int32_t));
  * by , so both render an instance the same way. */
 double pyib_object_text_of(double object, int32_t repr);
 
+/* An enum class's member tables, registered before any module body runs.
+ * `class_index` is the `ClassInfo.index` a member packs into its payload's
+ * high half; `names` are string ids and `values`/`tags` the member values.
+ * `ENUM.md` Stage 2. See print.c. */
+void pyib_register_enum(int32_t class_index, const char *class_text,
+                        int32_t count, const double *names,
+                        const double *values, const int32_t *tags);
+/* `str(member)` / f"{member}" for a member whose payload reached runtime,
+ * as a fresh string id. `repr` selects the `<Color.RED: 1>` form. */
+double pyib_enum_text_of(double value, int32_t repr);
+
 int32_t pyib_region_tracked_count(void);
 void pyib_region_tracked_at(int32_t index, double *out_id, int32_t *out_kind);
 

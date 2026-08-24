@@ -1035,6 +1035,7 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                     enum_kind: None,
                     enum_members: Vec::new(),
                     enum_aliases: std::collections::BTreeMap::new(),
+                    enum_all_names: Vec::new(),
                     // Filled by `assign_attribute_slots`, once bases are
                     // resolved and the MRO can be walked.
                     attr_slots: Vec::new(),
@@ -1150,6 +1151,9 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                     if let Some(&existing_idx) = value_to_index.get(&key) {
                         info.enum_aliases.insert(member.clone(), existing_idx);
                         name_to_index.insert(member.clone(), existing_idx);
+                        // Namespace order, not name order: `__members__`
+                        // iterates this (ENUM.md Stage 2).
+                        info.enum_all_names.push((member.clone(), existing_idx));
                         continue;
                     }
                 }
@@ -1158,6 +1162,7 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                         if let Some(&idx) = name_to_index.get(&target) {
                             info.enum_aliases.insert(member.clone(), idx);
                             name_to_index.insert(member.clone(), idx);
+                            info.enum_all_names.push((member.clone(), idx));
                             continue;
                         }
                     }
@@ -1169,6 +1174,7 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                     let key = serde_json::to_string(&val).unwrap_or_default();
                     value_to_index.insert(key, idx);
                     name_to_index.insert(member.clone(), idx);
+                    info.enum_all_names.push((member.clone(), idx));
                     info.enum_members.push(EnumMember {
                         name: member.clone(),
                         value: val.clone(),

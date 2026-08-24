@@ -775,6 +775,302 @@ pub(crate) fn emit_enum_attribute<'ctx>(
     }
 }
 
+/// A fresh list of `class`'s canonical members as packed `TAG_ENUM` values, in
+/// definition order.
+///
+/// This is what iteration over an enum class materialises (`for c in Color`,
+/// `list(Color)`, `sorted(Color)`) — ENUM.md Stage 2's "constant array of
+/// ordinals". Aliases are not in it: `len(Color)` counts canonical members
+/// only. Building a list rather than a bespoke iterator reuses the whole
+/// counted-loop machinery unchanged; the list is built once per `GET_ITER`.
+pub(crate) fn emit_enum_members_list<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    class_name: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let info = state
+        .classes
+        .get(class_name)
+        .ok_or_else(|| format!("enum class '{class_name}' not found"))?;
+    if info.enum_kind.is_none() {
+        return Err(format!("'{class_name}' is not an enum"));
+    }
+    let class_index = info.index;
+    let count = info.enum_members.len();
+    let mut call = state
+        .builder
+        .build_call(state.rt.get("pyib_list_new"), &[], "enum_members_list_new")
+        .map_err(builder_error)?;
+    let list = call
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_list_new returned void".to_owned())?
+        .into_float_value();
+    for idx in 0..count {
+        let packed = (class_index << 16) | idx as u64;
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_list_append"),
+                &[
+                    list.into(),
+                    state.f64_type.const_float(packed as f64).into(),
+                    tag_const(state, TAG_ENUM).into(),
+                ],
+                "enum_members_append",
+            )
+            .map_err(builder_error)?;
+    }
+    Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)))
+}
+
+/// A fresh list of every member *and* alias name of `class`, in class-body
+/// order — the `__members__` view (ENUM.md Stage 2). A plain `TAG_LIST` of
+/// strings rather than a mapping: every use pyib needs (`list(...)`,
+/// iteration, `len`, `in`) reads the same off a list.
+pub(crate) fn emit_enum_names_list<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    class_name: &str,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let info = state
+        .classes
+        .get(class_name)
+        .ok_or_else(|| format!("enum class '{class_name}' not found"))?;
+    let names: Vec<String> = info
+        .enum_all_names
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut call = state
+        .builder
+        .build_call(state.rt.get("pyib_list_new"), &[], "enum_names_list_new")
+        .map_err(builder_error)?;
+    let list = call
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_list_new returned void".to_owned())?
+        .into_float_value();
+    for name in &names {
+        let id = *state
+            .string_ids
+            .get(name)
+            .ok_or_else(|| format!("enum name '{name}' not interned"))?;
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_list_append"),
+                &[
+                    list.into(),
+                    state.f64_type.const_float(id as f64).into(),
+                    tag_const(state, TAG_STRING).into(),
+                ],
+                "enum_names_append",
+            )
+            .map_err(builder_error)?;
+    }
+    Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)))
+}
+
+/// `Color(value)`: lookup by value, as a runtime switch over the canonical
+/// members (ENUM.md Stage 2). Numeric members become switch cases; string
+/// members are sequential compares. The result is the canonical packed id, so
+/// an alias's value finds its canonical member and `is` stays a bare compare.
+///
+/// No match is CPython's `ValueError: <v> is not a valid <Class>` — rendered
+/// into a buffer with the offending value and trapped, since pyib has no
+/// catchable ValueError yet.
+pub(crate) fn emit_enum_call_by_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    class_name: &str,
+    arg: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|b| b.get_parent())
+        .ok_or_else(|| "missing function for enum value lookup".to_owned())?;
+    let info = state
+        .classes
+        .get(class_name)
+        .ok_or_else(|| format!("enum class '{class_name}' not found"))?;
+    let simple = class_name.rsplit(':').next().unwrap_or(class_name);
+    // Numeric members first, as one switch over the argument's payload.
+    let numeric: Vec<(i64, usize)> = info
+        .enum_members
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, m)| {
+            let JsonValue::Number(n) = &m.value else {
+                return None;
+            };
+            n.as_i64().map(|v| (v, idx))
+        })
+        .collect();
+    let string_members: Vec<(usize, String)> = info
+        .enum_members
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, m)| {
+            let JsonValue::String(s) = &m.value else {
+                return None;
+            };
+            Some((idx, s.clone()))
+        })
+        .collect();
+    let after_bb = state.context.append_basic_block(function, "enum_lookup_after");
+    let result_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "enum_lookup_payload")
+        .map_err(builder_error)?;
+    if !numeric.is_empty() {
+        let payload_i32 = float_to_i32(state, arg.payload(), "enum_lookup_arg")?;
+        let cases: Vec<(inkwell::values::IntValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> =
+            numeric
+                .iter()
+                .map(|(value, idx)| {
+                    let bb = state
+                        .context
+                        .append_basic_block(function, "enum_lookup_case");
+                    (state.i32_type.const_int(*value as u64, false), bb)
+                })
+                .collect();
+        let default_bb = state
+            .context
+            .append_basic_block(function, "enum_lookup_not_int");
+        state
+            .builder
+            .build_switch(payload_i32, default_bb, &cases)
+            .map_err(builder_error)?;
+        for ((_, idx), bb) in numeric.iter().zip(&cases) {
+            state.builder.position_at_end(bb.1);
+            let packed = (info.index << 16) | *idx as u64;
+            state
+                .builder
+                .build_store(result_ptr, state.f64_type.const_float(packed as f64))
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+        }
+        state.builder.position_at_end(default_bb);
+    }
+    // String members, when any exist: sequential equality against each
+    // interned value text.
+    if !string_members.is_empty() {
+        for (idx, text) in &string_members {
+            let Some(text_id) = state.string_ids.get(text).copied() else {
+                return Err(format!("enum value string '{text}' not interned"));
+            };
+            let matches = state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_string_eq"),
+                    &[arg.payload().into(), state.f64_type.const_float(text_id as f64).into()],
+                    "enum_lookup_str_eq",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_string_eq returned void".to_owned())?
+                .into_int_value();
+            let hit_bb = state
+                .context
+                .append_basic_block(function, "enum_lookup_str_hit");
+            let next_bb = state
+                .context
+                .append_basic_block(function, "enum_lookup_str_next");
+            state
+                .builder
+                .build_conditional_branch(matches, hit_bb, next_bb)
+                .map_err(builder_error)?;
+            state.builder.position_at_end(hit_bb);
+            let packed = (info.index << 16) | *idx as u64;
+            state
+                .builder
+                .build_store(result_ptr, state.f64_type.const_float(packed as f64))
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+            state.builder.position_at_end(next_bb);
+        }
+    }
+    // Miss: `ValueError: <v> is not a valid <Class>`. snprintf renders the
+    // value (%g covers ints and floats alike); write + exit is the trap shape
+    // every other refusal here takes.
+    let buffer = state
+        .builder
+        .build_array_alloca(state.i32_type, state.i32_type.const_int(96, false), "enum_lookup_msg")
+        .map_err(builder_error)?;
+    let format_ptr = state
+        .builder
+        .build_global_string_ptr("%g is not a valid %s\n", "enum_lookup_fmt")
+        .map_err(builder_error)?
+        .as_pointer_value();
+    let class_ptr = state
+        .builder
+        .build_global_string_ptr(simple, "enum_lookup_cls")
+        .map_err(builder_error)?
+        .as_pointer_value();
+    let buffer_ptr = buffer;
+    let written = state
+        .builder
+        .build_call(
+            state.snprintf_fn,
+            &[
+                buffer_ptr.into(),
+                state.i32_type.const_int(384, false).into(),
+                format_ptr.into(),
+                arg.payload().into(),
+                class_ptr.into(),
+            ],
+            "enum_lookup_msg_fmt",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "snprintf returned void".to_owned())?
+        .into_int_value();
+    let write_fn = state.module.get_function("write").unwrap_or_else(|| {
+        state.module.add_function(
+            "write",
+            state
+                .i32_type
+                .fn_type(&[state.i32_type.into(), state.ptr_type.into(), state.i32_type.into()], false),
+            None,
+        )
+    });
+    state
+        .builder
+        .build_call(
+            write_fn,
+            &[
+                state.i32_type.const_int(2, false).into(),
+                buffer_ptr.into(),
+                written.into(),
+            ],
+            "enum_lookup_write",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_call(
+            state.exit_fn,
+            &[state.i32_type.const_int(1, false).into()],
+            "enum_lookup_exit",
+        )
+        .map_err(builder_error)?;
+    state.builder.build_unreachable().map_err(builder_error)?;
+    state.builder.position_at_end(after_bb);
+    let payload = state
+        .builder
+        .build_load(state.f64_type, result_ptr, "enum_lookup_loaded")
+        .map_err(builder_error)?
+        .into_float_value();
+    Ok(RuntimeValue::new(payload, tag_const(state, TAG_ENUM)))
+}
+
 /// `Cls(args...)`: allocate the instance, then run `__init__` if the class has
 /// one. Python returns the instance, not `__init__`'s value.
 pub(crate) fn emit_instantiate<'ctx>(
