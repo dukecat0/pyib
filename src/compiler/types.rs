@@ -127,6 +127,13 @@ pub(crate) const TAG_ARRAY: u64 = 23;
 /// escaping with its closure falls out of the chain that was already there.
 pub(crate) const TAG_CLOSURE: u64 = 24;
 
+/// A Tk widget. The payload is an id into the Tcl path-name table in
+/// `runtime/tcl.c` (`.`, `.label1`, ...), one row per widget, generationed
+/// and free-listed like the list/dict rows. Not an object: the table is the
+/// runtime's and `pyib_widget_new` is the only writer, so the compiler only
+/// needs to know it is a widget to route `.pack()`/`.mainloop()`.
+pub(crate) const TAG_WIDGET: u64 = 25;
+
 /// The NaN-box layout (DESIGN.md, *Values*).
 ///
 /// `0xFFF8...` is a quiet NaN with the sign bit set, which no arithmetic pyib
@@ -1120,6 +1127,7 @@ mod tests {
             ("SET", super::TAG_SET),
             ("ARRAY", super::TAG_ARRAY),
             ("CLOSURE", super::TAG_CLOSURE),
+            ("WIDGET", super::TAG_WIDGET),
         ];
 
         for (name, value) in expected {

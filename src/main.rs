@@ -188,6 +188,19 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
         // reset or clang tries to parse `!<arch>` as LLVM IR.
         command.arg("-x").arg("none").arg(archive);
     }
+    // Tk: only when the program imported `tkinter`. The import set is known
+    // before clang runs (`pruning.rs` already decided which modules are compiled
+    // in), so the flags are a lookup, not an analysis. A program that never uses
+    // tkinter must not link Tcl -- `TKINTER.md: Paying the cost...` and the
+    // `otool -L` check there. The IR is the cheapest place to look: a tkinter
+    // program calls `pyib_tk_new`/`pyib_label_new` etc.
+    if ir_needs_tk(ir_path) {
+        if let Some(args) = tcl_link_args() {
+            for arg in args {
+                command.arg(arg);
+            }
+        }
+    }
     command.arg("-o").arg(output_path);
     // math intrinsics (e.g. llvm.floor.f64) lower to libm calls; on macOS and
     // Windows these live in the default system libraries, but ELF targets need
@@ -227,4 +240,64 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
     }
 
     Ok(())
+}
+
+fn ir_needs_tk(ir_path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(ir_path) else {
+        return false;
+    };
+    text.contains("pyib_tk_new")
+        || text.contains("pyib_label_new")
+        || text.contains("pyib_button_new")
+        || text.contains("pyib_frame_new")
+        || text.contains("pyib_widget_pack")
+        || text.contains("pyib_tk_mainloop")
+}
+
+fn tcl_link_args() -> Option<Vec<String>> {
+    let mut args = Vec::new();
+    // Prefer pkg-config for the link search path, then brew prefix.
+    if let Ok(out) = Command::new("pkg-config")
+        .args(["--libs-only-L", "tcl", "tk"])
+        .output()
+    {
+        if out.status.success() {
+            for tok in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                if let Some(dir) = tok.strip_prefix("-L") {
+                    args.push("-L".to_owned());
+                    args.push(dir.to_owned());
+                }
+            }
+        }
+    }
+    if let Ok(out) = Command::new("brew").args(["--prefix", "tcl-tk"]).output() {
+        if out.status.success() {
+            let prefix = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            let lib = format!("{prefix}/lib");
+            if Path::new(&lib).exists() && !args.contains(&lib) {
+                args.push("-L".to_owned());
+                args.push(lib);
+            }
+        }
+    }
+    // The libraries themselves, exactly as `tk_bridge_probe.c` links them.
+    // If the headers were not found at pyib build time the runtime is a stub
+    // and the program will trap at `Tk()` with a message naming the build
+    // reason; linking against Tcl then is optional and this still succeeds
+    // because the stub references no Tcl symbols. The `TKINTER.md` fallback.
+    // Probe whether Tcl is available on this machine at all -- without it the
+    // link would fail with "library not found" rather than the nicer build-time
+    // trap. If nothing was found above, do not add the libs.
+    let has_tcl = args.iter().any(|a| a.contains("tcl-tk"))
+        || Command::new("pkg-config")
+            .args(["--exists", "tcl"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+        || Path::new("/opt/homebrew/opt/tcl-tk/lib/libtcl8.6.dylib").exists();
+    if !has_tcl {
+        return None;
+    }
+    args.push("-ltcl8.6".to_owned());
+    args.push("-ltk8.6".to_owned());
+    Some(args)
 }

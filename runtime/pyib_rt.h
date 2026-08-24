@@ -385,6 +385,10 @@ double pyib_str_of(double value, int32_t tag);
  * row to be swept while it was still callable. See DESIGN.md, *Calling a value
  * the lattice could not settle*, and TAG_CLOSURE in src/compiler/types.rs. */
 #define PYIB_TAG_CLOSURE 24
+/* A Tk widget. The payload is an id into the Tcl path-name table in
+ * `runtime/tcl.c` (`.`, `.w0`, ...), like a list row. `TKINTER.md` has the
+ * design; Stage 1 needs only `Tk`, `Label`, `pack` and `mainloop`. */
+#define PYIB_TAG_WIDGET 25
 
 /* ----------------------------------------------------------- id tables */
 

@@ -461,6 +461,20 @@ runtime_api! {
     fn pyib_str_ord(id: F64) -> F64;
     fn pyib_str_chr(value: F64) -> F64;
 
+    // `tkinter` -- runtime/tcl.c. One Tcl interpreter per process; a widget is
+    // a path name (`.`, `.w0`) held in a Tcl-owned string. `TKINTER.md` Stage 1.
+    fn pyib_tcl_init() -> Void;
+    fn pyib_tcl_eval(text: Ptr, length: I32) -> Void;
+    fn pyib_tcl_result() -> F64;
+    fn pyib_tk_new() -> F64;
+    fn pyib_label_new(parent: F64, text: F64) -> F64;
+    fn pyib_button_new(parent: F64, text: F64) -> F64;
+    fn pyib_frame_new(parent: F64) -> F64;
+    fn pyib_widget_pack(widget: F64) -> Void;
+    fn pyib_widget_grid(widget: F64) -> Void;
+    fn pyib_tk_mainloop(widget: F64) -> Void;
+    fn pyib_widget_path(widget: F64) -> F64;
+
     // `os.uname`, `os.times`, `os.getloadavg` -- runtime/os.c. Each fills a C
     // struct (`struct utsname`, `struct tms`) or a bare buffer, builds the
     // result tuple in the list tables, and returns its id; the emitter tags it

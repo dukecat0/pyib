@@ -155,6 +155,9 @@ pub enum Tag {
     /// -- a list id rather than a function index -- and a `CallValue` has to
     /// read the index out of it and hand the cells to the callee.
     Closure,
+    /// A Tk widget. The payload is an id into the Tcl path-name table in
+    /// `runtime/tcl.c` (`.`, `.w0`, ...). `TKINTER.md` Stage 1.
+    Widget,
     Top,
 }
 

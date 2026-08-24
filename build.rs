@@ -66,16 +66,93 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/builtins.c",
     "runtime/os.c",
     "runtime/process.c",
+    "runtime/tcl.c",
 ];
+
+fn tcl_available() -> Option<(String, String)> {
+    // `pkg-config --cflags tcl` gives `-I/.../include/tcl-tk` on this machine;
+    // that is the header path the `cc` build needs. Try brew first so the
+    // include is a concrete directory we can pass to `cc::Build::include`.
+    if let Ok(out) = Command::new("brew").args(["--prefix", "tcl-tk"]).output() {
+        if out.status.success() {
+            let prefix = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            // `tcl.h` lives at `$prefix/include/tcl-tk/tcl.h` on brew.
+            let inc_bare = format!("{prefix}/include");
+            let inc_tk = format!("{inc_bare}/tcl-tk");
+            if Path::new(&format!("{inc_tk}/tcl.h")).exists() {
+                return Some((inc_tk, format!("{prefix}/lib")));
+            }
+            if Path::new(&format!("{inc_bare}/tcl.h")).exists() {
+                return Some((inc_bare, format!("{prefix}/lib")));
+            }
+        }
+    }
+    if let Ok(out) = Command::new("pkg-config").args(["--cflags-only-I", "tcl"]).output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            for tok in s.split_whitespace() {
+                if let Some(dir) = tok.strip_prefix("-I") {
+                    if Path::new(&format!("{dir}/tcl.h")).exists() {
+                        return Some((dir.to_owned(), String::new()));
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: common system paths
+    for inc in [
+        "/opt/homebrew/include/tcl-tk",
+        "/opt/homebrew/include",
+        "/usr/local/include/tcl-tk",
+        "/usr/local/include",
+        "/usr/include/tcl-tk",
+        "/usr/include",
+    ] {
+        if Path::new(&format!("{inc}/tcl.h")).exists() {
+            return Some((inc.to_owned(), String::new()));
+        }
+    }
+    None
+}
 
 fn main() {
     println!("cargo:rerun-if-changed=runtime");
     println!("cargo:rerun-if-env-changed=PYIB_RT_CLANG");
     println!("cargo:rerun-if-env-changed=PYIB_SANITIZE");
     println!("cargo::rustc-check-cfg=cfg(pyib_sanitize)");
+    println!("cargo::rustc-check-cfg=cfg(pyib_tk)");
 
     if sanitizing() {
         println!("cargo:rustc-cfg=pyib_sanitize");
+    }
+    let tcl = tcl_available();
+    if tcl.is_some() {
+        println!("cargo:rustc-cfg=pyib_tk");
+        // Link pyib itself against Tcl/Tk so the `LINK_GUARD` references in
+        // `runtime_api.rs` resolve. This is the one place the *pyib binary*
+        // acquires a Tcl dependency; a program that never imports tkinter still
+        // carries the link, which `TKINTER.md: Paying the cost...` notes is the
+        // trade of keeping `tcl.c` in `RUNTIME_SOURCES`. The alternative
+        // (compiling `tcl.c` only when needed) removes even this, but needs a
+        // second archive. Stage 1 keeps the single archive.
+        if let Some((_, libdir)) = &tcl {
+            if !libdir.is_empty() {
+                println!("cargo:rustc-link-search=native={libdir}");
+            }
+        }
+        if let Ok(libs) = std::process::Command::new("pkg-config")
+            .args(["--libs-only-L", "tcl", "tk"])
+            .output()
+        {
+            let s = String::from_utf8_lossy(&libs.stdout);
+            for tok in s.split_whitespace() {
+                if let Some(dir) = tok.strip_prefix("-L") {
+                    println!("cargo:rustc-link-search=native={dir}");
+                }
+            }
+        }
+        println!("cargo:rustc-link-lib=tcl8.6");
+        println!("cargo:rustc-link-lib=tk8.6");
     }
 
     archive("pyib_rt", false);
@@ -118,6 +195,10 @@ fn archive(name: &str, instrumented: bool) {
         // optimizer, before any of this reaches a linker.
         .flag_if_supported("-ffunction-sections")
         .flag_if_supported("-fdata-sections");
+    if let Some((inc, _)) = tcl_available() {
+        build.include(inc);
+        build.define("HAVE_TCL", Some("1"));
+    }
     if instrumented {
         build.cargo_metadata(false);
         for flag in SANITIZE_FLAGS {
@@ -186,6 +267,7 @@ fn emit_bitcode() {
         return;
     };
 
+    let tcl_inc = tcl_available().map(|(inc, _)| inc);
     let mut entries = Vec::new();
     for source in RUNTIME_SOURCES {
         let stem = Path::new(source)
@@ -194,10 +276,14 @@ fn emit_bitcode() {
             .to_string_lossy()
             .into_owned();
         let output = out_dir.join(&stem).with_extension("bc");
-        let status = Command::new(&clang)
-            .args(["-O2", "-emit-llvm", "-c", "-Iruntime", source, "-o"])
-            .arg(&output)
-            .status();
+        let mut cmd = Command::new(&clang);
+        cmd.args(["-O2", "-emit-llvm", "-c", "-Iruntime", source, "-o"]);
+        cmd.arg(&output);
+        if let Some(ref inc) = tcl_inc {
+            cmd.arg(format!("-I{inc}"));
+            cmd.arg("-DHAVE_TCL=1");
+        }
+        let status = cmd.status();
         match status {
             Ok(status) if status.success() => entries.push(format!(
                 "include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{stem}.bc\"))"

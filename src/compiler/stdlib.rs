@@ -544,6 +544,19 @@ fn build_registry() -> Vec<StdlibModule> {
                 call_argparse_argument_parser,
             )],
         ),
+        // `tkinter` -- TKINTER.md Stage 1: Tk, Label, Button, Frame. Widget
+        // methods (pack, grid, mainloop) are on the `WIDGET` tag itself.
+        module(
+            "tkinter",
+            vec![
+                function("Tk", Arity::Exactly(0), TAG_WIDGET, emit_tk_new),
+                function("Label", Arity::Between(1, 1), TAG_WIDGET, emit_tk_label)
+                    .keywords(&["text"]),
+                function("Button", Arity::Between(1, 1), TAG_WIDGET, emit_tk_button)
+                    .keywords(&["text", "command"]),
+                function("Frame", Arity::Exactly(1), TAG_WIDGET, emit_tk_frame),
+            ],
+        ),
     ]
 }
 
@@ -772,6 +785,7 @@ fn lattice_tag(returns: Option<u64>) -> crate::ir::tags::Tag {
         Some(TAG_CSVWRITER) => Tag::CsvWriter,
         Some(TAG_ARGPARSER) => Tag::Argparser,
         Some(TAG_ARRAY) => Tag::Array,
+        Some(TAG_WIDGET) => Tag::Widget,
         _ => Tag::Top,
     }
 }

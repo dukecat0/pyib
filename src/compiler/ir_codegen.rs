@@ -158,6 +158,7 @@ fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<BuiltinMethod> 
         Tag::CsvWriter => Some(BuiltinMethod::CsvWriter),
         Tag::Argparser => Some(BuiltinMethod::Argparser),
         Tag::Array => Some(BuiltinMethod::Array),
+        Tag::Widget => Some(BuiltinMethod::Widget),
         _ => None,
     }
 }
@@ -183,6 +184,8 @@ enum BuiltinMethod {
     Argparser,
     /// `a.sum`, `a.mean`, `a.min`, `a.max`, `a.copy`, `a.reshape`.
     Array,
+    /// A Tk widget: `w.pack()`, `w.grid()`, `root.mainloop()`. `TKINTER.md`.
+    Widget,
     /// `"{}".format(x)`. Not a string method in pyib's sense -- it substitutes
     /// into a template that must be a compile-time constant -- so the emitter
     /// gives it its own call target and so does this.
@@ -307,6 +310,7 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         // method, the same way the argparser tag routes `add_argument`.
         Tag::CsvWriter => Some(TAG_CSVWRITER),
         Tag::Argparser => Some(TAG_ARGPARSER),
+        Tag::Widget => Some(TAG_WIDGET),
         Tag::Top | Tag::Bottom => None,
     }
 }
@@ -3049,6 +3053,11 @@ fn emit_inst<'ctx>(
                         &bound,
                         keywords(kwnames).unwrap_or(&[]),
                     )?;
+                    push_value(state, scratch, value)?
+                }
+                Some(BuiltinMethod::Widget) => {
+                    let receiver = pop_value(state, scratch)?;
+                    let value = emit_widget_method(state, name, receiver, &bound)?;
                     push_value(state, scratch, value)?
                 }
                 None => {

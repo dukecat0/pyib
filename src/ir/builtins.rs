@@ -299,8 +299,20 @@ static ARRAY: BuiltinType = BuiltinType {
     ],
 };
 
+/// A Tk widget: what `tkinter.Tk()`/`Label`/`Button` return. `TKINTER.md` Stage 1.
+static WIDGET: BuiltinType = BuiltinType {
+    tag: Tag::Widget,
+    methods: &[
+        method("pack", Tag::None),
+        method("grid", Tag::None),
+        method("mainloop", Tag::None),
+    ],
+    attributes: &[],
+};
+
 static TYPES: &[&BuiltinType] = &[
     &STR, &LIST, &DICT, &SET, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION, &ARRAY,
+    &WIDGET,
 ];
 
 /// The table for a settled receiver tag, if it names a builtin type.
