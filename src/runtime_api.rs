@@ -275,8 +275,10 @@ runtime_api! {
     // An enum class's member tables, registered from `main` before any module
     // body runs. `class_index` is the `ClassInfo.index` an enum member packs in
     // its payload's high half; `names` are string ids, `values`/`tags` the
-    // member values. `ENUM.md` Stage 2 -- this is what lets the runtime printer
-    // and `str()` render a member read out of a list, where the payload is no
+    // member values; `kind` is 0=Enum, 1=IntEnum, 2=StrEnum, 3=Flag, 4=IntFlag
+    // and decides whether str() renders `Color.RED` or the bare value.
+    // `ENUM.md` Stages 2-3 -- this is what lets the runtime printer and
+    // `str()` render a member read out of a list, where the payload is no
     // longer a compile-time constant.
     fn pyib_register_enum(
         class_index: I32,
@@ -285,6 +287,7 @@ runtime_api! {
         names: Ptr,
         values: Ptr,
         tags: Ptr,
+        kind: I32,
     ) -> Void;
 
     fn pyib_gc_init(global_values: Ptr, global_tags: Ptr, count: I32) -> Void;

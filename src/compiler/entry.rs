@@ -1359,6 +1359,16 @@ fn compile_units_inner(
         let (names_ptr, values_ptr, tags_ptr) = emit_enum_member_tables(&mut state, &qual)?;
         let info = &state.classes[&qual];
         let simple = qual.rsplit(':').next().unwrap_or(&qual);
+        // 0=Enum, 1=IntEnum, 2=StrEnum, 3=Flag, 4=IntFlag -- the runtime
+        // printer reads it to decide whether str() renders `Color.RED` or the
+        // member's value (ENUM.md Stage 3).
+        let kind_code = match info.enum_kind.as_ref().unwrap() {
+            EnumKind::Plain => 0,
+            EnumKind::Int => 1,
+            EnumKind::Str => 2,
+            EnumKind::Flag => 3,
+            EnumKind::IntFlag => 4,
+        };
         let text_ptr = state
             .builder
             .build_global_string_ptr(simple, "enum_class_text")
@@ -1378,6 +1388,7 @@ fn compile_units_inner(
                     names_ptr.into(),
                     values_ptr.into(),
                     tags_ptr.into(),
+                    state.i32_type.const_int(kind_code, false).into(),
                 ],
                 "register_enum",
             )

@@ -372,6 +372,68 @@ fn resolve_ir_name(state: &CompilerState<'_>, module: &str, name: &str) -> Strin
     }
 }
 
+/// The member value behind a compile-time enum constant of an `IntEnum` /
+/// `StrEnum` (or Flag family), with its kind.
+///
+/// `ENUM.md` Stage 3: an `IntEnum`/`StrEnum` member *is* its value wherever a
+/// value is consumed -- arithmetic, concatenation, comparison against a bare
+/// number or string -- while a plain `Enum` member equals nothing but itself,
+/// so a plain member never unwraps and `Color.RED == 1` stays `False`. This
+/// recovers the value from the folded payload, which is why it only answers
+/// for constants; a member read out of a list has no class to consult here
+/// and stays tagged, which the runtime registry handles.
+///
+/// `None` means "not unwrappable": plain kind, or a non-constant payload.
+fn enum_const_member<'ctx>(
+    state: &CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Option<(crate::compiler::EnumKind, RuntimeValue<'ctx>)> {
+    if value.tag().get_zero_extended_constant() != Some(TAG_ENUM) {
+        return None;
+    }
+    let (payload, _) = value.payload().get_constant()?;
+    let packed = payload as u64;
+    let class_index = packed >> 16;
+    let member_index = (packed & 0xFFFF) as usize;
+    let (_, info) = state
+        .classes
+        .iter()
+        .find(|(_, info)| info.index == class_index)?;
+    let kind = info.enum_kind.as_ref()?.clone();
+    // A plain `Enum` member never unwraps: its whole semantics is that it
+    // equals nothing but itself.
+    if matches!(kind, crate::compiler::EnumKind::Plain) {
+        return None;
+    }
+    let member = info.enum_members.get(member_index)?;
+    let unwrapped = match &member.value {
+        JsonValue::Number(number) => {
+            let tag = if number.is_f64() { TAG_FLOAT } else { TAG_INT };
+            RuntimeValue::new(
+                state.f64_type.const_float(number.as_f64()?),
+                tag_const(state, tag),
+            )
+        }
+        JsonValue::Bool(flag) => RuntimeValue::new(
+            state.f64_type.const_float(i64::from(*flag) as f64),
+            tag_const(state, TAG_BOOL),
+        ),
+        JsonValue::Null => RuntimeValue::new(
+            state.f64_type.const_float(0.0),
+            tag_const(state, TAG_NONE),
+        ),
+        JsonValue::String(text) => {
+            let id = *state.string_ids.get(text)?;
+            RuntimeValue::new(
+                state.f64_type.const_float(id as f64),
+                tag_const(state, TAG_STRING),
+            )
+        }
+        _ => return None,
+    };
+    Some((kind, unwrapped))
+}
+
 /// The absolute module an `IMPORT_NAME` names.
 ///
 /// `collect_import_names` resolved it once, against the importing module, and
@@ -2734,8 +2796,28 @@ fn emit_inst<'ctx>(
             // without the id it stopped being one and fell through to integer
             // modulo. `.format()` was unaffected because its template is the
             // receiver, which is still pushed by `push_value`.
-            push_value_info(state, scratch, with_const_string(state, tagged_by(lhs, tags, lhs_id)))?;
-            push_value_info(state, scratch, with_const_string(state, tagged_by(rhs, tags, rhs_id)))?;
+            //
+            // ENUM.md Stage 3 first: an `IntEnum`/`StrEnum` member unwraps to
+            // its value for arithmetic (`P.LOW + 1`, `P.HIGH - P.LOW`,
+            // `S.A + "!"`). Unwrapping here -- before the push -- means every
+            // existing numeric and string path runs unchanged.
+            let mut lhs_op = with_const_string(state, tagged_by(lhs, tags, lhs_id));
+            let mut rhs_op = with_const_string(state, tagged_by(rhs, tags, rhs_id));
+            // The unwrapped operand must carry its *value* tag, not the
+            // lattice's Enum -- otherwise the numeric path would see an enum
+            // where it needs an int.
+            if let Some((_, unwrapped)) = enum_const_member(state, lhs) {
+                lhs_op.known_tag = unwrapped.tag().get_zero_extended_constant();
+                lhs_op.runtime = unwrapped;
+                lhs_op.known_string_id = None;
+            }
+            if let Some((_, unwrapped)) = enum_const_member(state, rhs) {
+                rhs_op.known_tag = unwrapped.tag().get_zero_extended_constant();
+                rhs_op.runtime = unwrapped;
+                rhs_op.known_string_id = None;
+            }
+            push_value_info(state, scratch, lhs_op)?;
+            push_value_info(state, scratch, rhs_op)?;
             // The *checked* wrapper, not the bare `emit_binary_op`. It adds two
             // things keyed by the offset -- the 2^53 integer-range trap, and a
             // division's propagation check -- and calling the inner one silently
@@ -2893,8 +2975,38 @@ fn emit_inst<'ctx>(
                     return Ok(());
                 }
             }
-            push_value_info(state, scratch, tagged_by(lhs, tags, *lhs_id))?;
-            push_value_info(state, scratch, tagged_by(rhs, tags, *rhs_id))?;
+            // ENUM.md Stage 3, equality and ordering: an `IntEnum`/`StrEnum`
+            // member compares by its *value* against a non-member (`P.LOW ==
+            // 1`, `S.A == "a"`, `P.LOW < P.HIGH`). Unwrap only when the other
+            // side is not itself an enum member -- two members of a plain
+            // `Enum` compare by identity, and unwrapping both would make
+            // equal-valued members of different classes equal.
+            let lhs_is_member = enum_const_member(state, lhs).is_some();
+            let rhs_is_member = enum_const_member(state, rhs).is_some();
+            let unwrap_orderings = matches!(
+                op,
+                ir::CmpOp::Lt | ir::CmpOp::Le | ir::CmpOp::Gt | ir::CmpOp::Ge
+            );
+            let mut lhs_op = tagged_by(lhs, tags, *lhs_id);
+            let mut rhs_op = tagged_by(rhs, tags, *rhs_id);
+            if !(lhs_is_member && rhs_is_member) || unwrap_orderings {
+                if lhs_is_member {
+                    if let Some((_, unwrapped)) = enum_const_member(state, lhs) {
+                        lhs_op.known_tag = unwrapped.tag().get_zero_extended_constant();
+                        lhs_op.runtime = unwrapped;
+                        lhs_op.known_string_id = None;
+                    }
+                }
+                if rhs_is_member {
+                    if let Some((_, unwrapped)) = enum_const_member(state, rhs) {
+                        rhs_op.known_tag = unwrapped.tag().get_zero_extended_constant();
+                        rhs_op.runtime = unwrapped;
+                        rhs_op.known_string_id = None;
+                    }
+                }
+            }
+            push_value_info(state, scratch, lhs_op)?;
+            push_value_info(state, scratch, rhs_op)?;
             // `is` and `in` are not orderings and have their own emitters; the
             // oparg carries the negation, which is how `is not` and `not in`
             // reach the same two.

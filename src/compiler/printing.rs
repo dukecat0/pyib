@@ -67,19 +67,35 @@ pub(crate) fn folded_enum_text(
         .find(|(_, info)| info.index == class_idx)?;
     let member = info.enum_members.get(member_idx)?;
     let class_simple = info_index_class_name(state, class_idx);
-    if repr {
-        let value_str = match &member.value {
-            serde_json::Value::Number(n) => n.to_string(),
-            serde_json::Value::String(s) => format!("'{}'", s),
-            serde_json::Value::Bool(true) => "True".to_owned(),
-            serde_json::Value::Bool(false) => "False".to_owned(),
-            serde_json::Value::Null => "None".to_owned(),
-            _ => "?".to_owned(),
-        };
-        Some(format!("<{}.{}: {}>", class_simple, member.name, value_str))
-    } else {
-        Some(format!("{}.{}", class_simple, member.name))
+    // ENUM.md Stage 3: `str()` differs by base class. An `IntEnum`/`StrEnum`
+    // member renders as its *value* (`1`, `a`) because `ReprEnum` inherits the
+    // mixin's `__str__`; a plain `Enum` member renders as `Color.RED`. repr
+    // keeps the angle-bracket form for every kind.
+    if !repr {
+        if matches!(
+            info.enum_kind,
+            Some(crate::compiler::EnumKind::Int | crate::compiler::EnumKind::Str)
+        ) {
+            return Some(match &member.value {
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Bool(true) => "True".to_owned(),
+                serde_json::Value::Bool(false) => "False".to_owned(),
+                serde_json::Value::Null => "None".to_owned(),
+                _ => "?".to_owned(),
+            });
+        }
+        return Some(format!("{}.{}", class_simple, member.name));
     }
+    let value_str = match &member.value {
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => format!("'{}'", s),
+        serde_json::Value::Bool(true) => "True".to_owned(),
+        serde_json::Value::Bool(false) => "False".to_owned(),
+        serde_json::Value::Null => "None".to_owned(),
+        _ => "?".to_owned(),
+    };
+    Some(format!("<{}.{}: {}>", class_simple, member.name, value_str))
 }
 
 /// The simple name of the class with this runtime id.

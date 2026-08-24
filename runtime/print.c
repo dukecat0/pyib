@@ -302,6 +302,7 @@ typedef struct {
     int32_t class_index;
     const char *class_text;
     int32_t count;
+    int32_t kind;              /* Plain=0, Int=1, Str=2, Flag=3, IntFlag=4 */
     const double *names;       /* string ids */
     const double *values;      /* payloads */
     const int32_t *tags;
@@ -313,7 +314,8 @@ static int32_t pyib_enum_count = 0;
 
 void pyib_register_enum(int32_t class_index, const char *class_text,
                         int32_t count, const double *names,
-                        const double *values, const int32_t *tags) {
+                        const double *values, const int32_t *tags,
+                        int32_t kind) {
     if (pyib_enum_count >= PYIB_ENUM_MAX || count == 0) {
         return;
     }
@@ -321,6 +323,7 @@ void pyib_register_enum(int32_t class_index, const char *class_text,
     entry->class_index = class_index;
     entry->class_text = class_text;
     entry->count = count;
+    entry->kind = kind;
     entry->names = names;
     entry->values = values;
     entry->tags = tags;
@@ -359,6 +362,16 @@ void pyib_render_enum(pyib_render *r, double value, int32_t repr) {
     const char *name = pyib_str_buffer(name_id);
 
     if (!repr) {
+        /* `str()` differs by base class (ENUM.md Stage 3): an IntEnum or
+         * StrEnum member inherits the ReprEnum mixin's `__str__` and renders
+         * as its *value* -- `1`, `a` -- while a plain member renders as
+         * `Color.RED`. repr keeps the angle form for every kind. */
+        if (entry->kind == 1 || entry->kind == 2) {
+            double value_id =
+                pyib_str_of(entry->values[member_index], entry->tags[member_index]);
+            render_bytes(r, pyib_str_buffer(value_id), pyib_str_length(value_id));
+            return;
+        }
         render_text(r, entry->class_text);
         render_text(r, ".");
         render_bytes(r, name, (int32_t)strlen(name));
