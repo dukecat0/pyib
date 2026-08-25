@@ -285,10 +285,15 @@ fn archive(name: &str, instrumented: bool) {
     // readline: the same probe main() ran, so a build without the library
     // compiles `runtime/readline.c` as inert stubs and every `pyib_rl_*`
     // declaration in `runtime_api.rs` still resolves.
+    //
+    // Watching the header keeps a rebuild honest on machines where readline
+    // comes and goes; cargo has no other input that tracks it, which is why CI
+    // bumps its rust-cache key rather than relying on this alone.
     match readline_available() {
         Some(("editline", inc, _)) => {
             if let Some(inc) = inc {
                 build.include(inc);
+                println!("cargo:rerun-if-changed={inc}/editline/readline.h");
             }
             build.define("HAVE_READLINE", Some("1"));
             build.define("HAVE_EDITLINE", Some("1"));
@@ -296,6 +301,7 @@ fn archive(name: &str, instrumented: bool) {
         Some((_, inc, _)) => {
             if let Some(inc) = inc {
                 build.include(inc);
+                println!("cargo:rerun-if-changed={inc}/readline/readline.h");
             }
             build.define("HAVE_READLINE", Some("1"));
         }
