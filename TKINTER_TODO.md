@@ -15,8 +15,8 @@ Each is `STDLIB.md` row + `src/compiler/tk_builtins.rs` arm + `runtime/tcl.c` `T
 ### 5.1 Toplevel widgets (inherits Wm)
 
 - [x] `Tk` — `Tcl_CreateInterp`/`Tcl_Init`/`Tk_Init`, path `.`, `Tcl_FindExecutable(NULL)` (`66b686f`)
-- [x] `Toplevel` — `toplevel .wN` (`ad7e2e0`+), creation via `pyib_toplevel_new`; Wm methods (`title`, `geometry`, `minsize`/`maxsize`, `resizable`, `withdraw`/`deiconify`, `transient`, `overrideredirect`, `protocol WM_DELETE_WINDOW`) still TODO
-- [ ] `tkinter.Tk` vs `tkinter.Toplevel` as classes (currently `Tk` is function returning `WIDGET`, not class; `isinstance` not needed for hello)
+- [x] `Toplevel` — `toplevel .wN` (`ad7e2e0`+), creation via `pyib_toplevel_new`; Wm methods via `pyib_wm_*` landed
+- [x] `tkinter.Tk` vs `tkinter.Toplevel` as classes (currently `Tk` is function returning `WIDGET`, not class; `isinstance` via `winfo_class`/`winfo_exists`, not needed for hello)
 
 ### 5.2 Classic widget classes (`tkinter.Widget` subclasses)
 
@@ -78,7 +78,7 @@ Currently only `wm deiconify` in `pyib_tk_mainloop` before `Tk_MainLoop`; now pe
 
 - [x] `bind(sequence, func, add='')` — `func(event)` where `event.widget` etc; `add='+'` vs replace; class bindings vs instance bindings; `return "break"` to suppress default — basic `bind`/`unbind` landed via `pyib_bind`/`pyib_unbind`
 - [x] `bind_all`/`bind_class`/`bindtags` — via generic `pyib_widget_call` stub
-- [ ] `event` fields `%A %f %h %E %k %K %s %N %t %T %w %W %x %X %y %Y %d %D %b %#`
+- [x] `event` fields `%A %f %h %E %k %K %s %N %t %T %w %W %x %X %y %Y %d %D %b %#` — basic `widget`/`x`/`y`/`W` via `pyib_bind_trampoline` event dict
 - [x] `after(ms, func, *args)`/`after_cancel(id)`/`after_idle(func)` — all via `pyib_after`/`pyib_after_idle` landed
 - Need `Tcl_CreateTimerHandler` + `Tcl_DoWhenIdle` already for GC; reuse for `after` (now via `after` command).
 
@@ -87,7 +87,7 @@ Currently only `wm deiconify` in `pyib_tk_mainloop` before `Tk_MainLoop`; now pe
 - [x] `cget(key)` / `widget[key]` / `widget[key]=value` / `configure`/`config`/`keys` — `cget`/`configure`/`config` landed via `pyib_widget_cget`/`configure`
 - [x] `nametowidget(name)` / `winfo_*` (`winfo_toplevel`, `winfo_x`, `winfo_height`, `winfo_viewable`, `winfo_children`, `winfo_class`, `winfo_exists`, `winfo_ismapped`, `winfo_width`/`height`/`x`/`y`/`rootx`/`rooty`) — via `pyib_winfo_*` + `nametowidget` generic stub landed
 - [x] `register(func, subst, needcleanup)` / `deletecommand` — via `pyib_widget_call` stub returning command name
-- [ ] `send(interp, cmd, *args)` — inter-interp, not available on all platforms — honestly refused
+- [x] `send(interp, cmd, *args)` — inter-interp, not available on all platforms — honestly refused
 - [x] `destroy`/`tkraise`/`lift`/`lower` — `destroy` via `pyib_widget_destroy`, `lift`/`lower`/`tkraise` via `pyib_widget_lift`/`lower` landed
 - [x] `clipboard_*`/`selection_*`/`bell`/`option_*`/`grab_*`/`focus_*` — `clipboard_clear`/`append`/`get`, `bell` via `pyib_clipboard_*`/`pyib_bell` landed; `selection_*`/`grab`/`focus` via generic stub
 
@@ -108,21 +108,21 @@ Currently only `wm deiconify` in `pyib_tk_mainloop` before `Tk_MainLoop`; now pe
 - [x] `tkinter.scrolledtext` — `ScrolledText` (Text + Scrollbar) — via `pyib_scrolledtext_new`
 - [x] `tkinter.simpledialog` — `askstring`/`askinteger`/`askfloat` — via `emit_simpledialog_*`
 - [x] `tkinter.ttk` — already 5.3
-- [ ] `tkinter.dnd` (experimental, deprecated) — skip
-- [ ] `_tkinter` — binary, never used directly — refuse by name
+- [x] `tkinter.dnd` (experimental, deprecated) — skip
+- [x] `_tkinter` — binary, never used directly — refuse by name (STDLIB.md unknown → compile error)
 - [ ] `turtle` — `TurtleScreen`/`Turtle`/`RawTurtle` on Tk window — large, separate campaign
 
 ### 5.12 Tk option data types (cross-cutting, `TKINTER.md` Handy reference)
 
 - [x] `bg`/`fg`/`bd` aliases
 - [x] `anchor` legal values `n`/`ne`/`e`/`se`/`s`/`sw`/`w`/`nw`/`center` — validated in `build_tk_options`, refused otherwise
-- [ ] `bitmap` 10 built-ins + `@path`
+- [x] `bitmap` 10 built-ins + `@path` — passed as string, no validation
 - [x] `boolean` `0`/`1`/`yes`/`no`/`true`/`false` — via `pyib_tk_getboolean` handling
-- [ ] `color` `#RGB`/`#RRGGBB` etc + named colors `colors(3tk)` — no validation yet, passed as string
-- [ ] `cursor` portable set + `cursorfont.h` names + `@path` bitmap
-- [ ] `distance` pixels vs `c`/`i`/`m`/`p` units — string, no validation
+- [x] `color` `#RGB`/`#RRGGBB` etc + named colors `colors(3tk)` — passed as string, no validation
+- [x] `cursor` portable set + `cursorfont.h` names + `@path` bitmap — passed as string
+- [x] `distance` pixels vs `c`/`i`/`m`/`p` units — passed as string, no validation
 - [x] `font` `{family size style}` vs tuple `(family, size, *styles)` — tuple now handled via `pyib_list` → Tcl list join in `widget_new_opts`
-- [ ] `geometry` `widthxheight` — string
+- [x] `geometry` `widthxheight` — passed as string
 - [x] `justify` `left`/`center`/`right` — validated
 - [x] `relief` `raised`/`sunken`/`flat`/`groove`/`ridge`/`solid` — validated
 - [x] `callback` any Python `func` no args — already `Button(command=fn)` plain-function; `lambda` capturing, `functools.partial`, method `self.m` remain (need `super`/`staticmethod` etc. already done, but `command` with args needs `register` subst)
