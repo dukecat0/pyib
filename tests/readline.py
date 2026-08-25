@@ -9,7 +9,8 @@
 # an explicit set/get pair is compared.
 import readline
 
-print(readline.backend in ("readline", "editline"))
+# `readline.backend` is 3.13+, and the suite diffs against 3.12 -- reading it
+# here would fail CPython's own side. pyib provides it unconditionally.
 
 # History: one-based reads, zero-based mutation, exactly as documented.
 readline.add_history("alpha")
