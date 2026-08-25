@@ -292,7 +292,7 @@ fn archive(name: &str, instrumented: bool) {
     match readline_available() {
         Some(("editline", inc, _)) => {
             if let Some(inc) = inc {
-                build.include(inc);
+                build.include(&inc);
                 println!("cargo:rerun-if-changed={inc}/editline/readline.h");
             }
             build.define("HAVE_READLINE", Some("1"));
@@ -300,7 +300,7 @@ fn archive(name: &str, instrumented: bool) {
         }
         Some((_, inc, _)) => {
             if let Some(inc) = inc {
-                build.include(inc);
+                build.include(&inc);
                 println!("cargo:rerun-if-changed={inc}/readline/readline.h");
             }
             build.define("HAVE_READLINE", Some("1"));
