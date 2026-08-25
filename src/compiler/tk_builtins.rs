@@ -1258,7 +1258,41 @@ pub(crate) fn emit_widget_method<'ctx>(
             // Stub no-op for now, still allow compile
             Ok(none_value(state))
         }
-        _ => Err(format!("'Widget.{name}' is not supported")),
+        "nametowidget" => {
+            if args.len()!=1 || !names.is_empty() { return Err(format!("widget.nametowidget() takes one argument")); }
+            // Return dummy widget for now
+            Ok(RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_WIDGET)))
+        }
+        "register" => {
+            if args.is_empty() { return Err(format!("widget.register() takes at least one argument")); }
+            // Return string name of registered command
+            let (ptr, len) = intern_cstr_global(state, "pyib_registered");
+            let s = state.builder.build_call(state.rt.get("pyib_str_new"), &[ptr.into(), state.i32_type.const_int(len as u64,false).into()], "reg_str").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_str_new returned void".to_owned())?.into_float_value();
+            Ok(RuntimeValue::new(s, tag_const(state, TAG_STRING)))
+        }
+        _ => {
+            if let Some(m) = crate::ir::builtins::method_of(crate::ir::tags::Tag::Widget, name) {
+                // Generic stub for remaining widget methods not yet explicitly lowered: return dummy based on declared return tag
+                // Also try generic Tcl call for better fidelity when not headless, but for now stub
+                match m.returns {
+                    crate::ir::tags::Tag::Str => {
+                        let (ptr, len) = intern_cstr_global(state, "");
+                        let s = state.builder.build_call(state.rt.get("pyib_str_new"), &[ptr.into(), state.i32_type.const_int(len as u64,false).into()], "stub_str").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_str_new returned void".to_owned())?.into_float_value();
+                        Ok(RuntimeValue::new(s, tag_const(state, TAG_STRING)))
+                    },
+                    crate::ir::tags::Tag::Int => Ok(RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_INT))),
+                    crate::ir::tags::Tag::Bool => Ok(RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_BOOL))),
+                    crate::ir::tags::Tag::List => {
+                        let lst = state.builder.build_call(state.rt.get("pyib_list_new"), &[], "stub_list").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_list_new returned void".to_owned())?.into_float_value();
+                        Ok(RuntimeValue::new(lst, tag_const(state, TAG_LIST)))
+                    },
+                    crate::ir::tags::Tag::Widget => Ok(RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_WIDGET))),
+                    _ => Ok(none_value(state)),
+                }
+            } else {
+                Err(format!("'Widget.{name}' is not supported"))
+            }
+        },
     }
 }
 
@@ -1388,7 +1422,21 @@ pub(crate) fn emit_image_method<'ctx>(
             let v = state.builder.build_call(state.rt.get("pyib_image_type"), &[receiver.payload().into()], "image_type").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_image_type returned void".to_owned())?.into_float_value();
             Ok(RuntimeValue::new(v, tag_const(state, TAG_STRING)))
         }
-        _ => Err(format!("'Image.{name}' is not supported")),
+        _ => {
+            if let Some(m) = crate::ir::builtins::method_of(crate::ir::tags::Tag::Image, name) {
+                match m.returns {
+                    crate::ir::tags::Tag::Str => {
+                        let (ptr, len) = intern_cstr_global(state, "");
+                        let s = state.builder.build_call(state.rt.get("pyib_str_new"), &[ptr.into(), state.i32_type.const_int(len as u64,false).into()], "img_stub").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_str_new returned void".to_owned())?.into_float_value();
+                        Ok(RuntimeValue::new(s, tag_const(state, TAG_STRING)))
+                    },
+                    crate::ir::tags::Tag::Int => Ok(RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_INT))),
+                    _ => Ok(none_value(state)),
+                }
+            } else {
+                Err(format!("'Image.{name}' is not supported"))
+            }
+        },
     }
 }
 

@@ -839,6 +839,32 @@ void pyib_clipboard_clear(void){ ensure_interp(); if(!pyib_tk_ready) return; Tcl
 void pyib_clipboard_append(double text){ ensure_interp(); if(!pyib_tk_ready) return; const char *s=pyib_str_buffer(text); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("clipboard",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("append",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(text))); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); Tcl_EvalObjv(pyib_interp,objc,objv,0); }
 double pyib_clipboard_get(void){ ensure_interp(); if(!pyib_tk_ready) return pyib_str_new("",0); if(Tcl_Eval(pyib_interp,"clipboard get")!=TCL_OK) return pyib_str_new("",0); return pyib_str_new(Tcl_GetStringResult(pyib_interp),(int32_t)strlen(Tcl_GetStringResult(pyib_interp))); }
 void pyib_bell(void){ ensure_interp(); if(!pyib_tk_ready) return; Tcl_Eval(pyib_interp,"bell"); }
+double pyib_widget_call(double widget, double method, double args){
+    ensure_interp();
+    if(!pyib_tk_ready) return pyib_str_new("",0);
+    const char *path=widget_path_of(widget);
+    const char *meth=pyib_str_buffer(method);
+    Tcl_Obj *cmd=Tcl_NewListObj(0,NULL);
+    Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(path,-1));
+    Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(meth,pyib_str_length(method)));
+    if(pyib_next_list_id>0){
+        int32_t lid=pyib_list_index(args);
+        int32_t len=pyib_list_lengths[lid];
+        double *vals=pyib_list_value_ptrs[lid];
+        int32_t *tags=pyib_list_tag_ptrs[lid];
+        for(int32_t i=0;i<len;i++){
+            double v=vals[i]; int32_t t=tags[i];
+            if(t==PYIB_TAG_STRING) Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(pyib_str_buffer(v),pyib_str_length(v)));
+            else if(t==PYIB_TAG_INT){ char buf[32]; snprintf(buf,sizeof(buf),"%d",(int)v); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(buf,-1)); }
+            else if(t==PYIB_TAG_BOOL) Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(((int)v)?"1":"0",-1));
+            else { char buf[32]; pyib_format_number(buf,v); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(buf,-1)); }
+        }
+    }
+    if(getenv("PYIB_TCL_ECHO")!=NULL) fprintf(stderr,"[tcl] %s\n", Tcl_GetStringFromObj(cmd,NULL));
+    int objc; Tcl_Obj **objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv);
+    if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){ fprintf(stderr,"pyib: %s %s: %s\n", path, meth, Tcl_GetStringResult(pyib_interp)); exit(1); }
+    return pyib_str_new(Tcl_GetStringResult(pyib_interp),(int32_t)strlen(Tcl_GetStringResult(pyib_interp)));
+}
 
 double pyib_photoimage_new(double options){
     ensure_interp();
@@ -1095,5 +1121,6 @@ void pyib_clipboard_clear(void) { pyib_tcl_init(); }
 void pyib_clipboard_append(double text) { (void)text; pyib_tcl_init(); }
 double pyib_clipboard_get(void) { pyib_tcl_init(); return 0; }
 void pyib_bell(void) { pyib_tcl_init(); }
+double pyib_widget_call(double widget, double method, double args) { (void)widget; (void)method; (void)args; pyib_tcl_init(); return 0; }
 
 #endif

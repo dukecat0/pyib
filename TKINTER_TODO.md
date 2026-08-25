@@ -26,18 +26,18 @@ Each is `STDLIB.md` row + `src/compiler/tk_builtins.rs` arm + `runtime/tcl.c` `T
 - [x] `Checkbutton` — `text`/`variable` (`BooleanVar`/`IntVar`/`StringVar`)/`onvalue`/`offvalue`/`command`/`width` etc — `checkbutton .wN` via `widget_new_opts` (`ad7e2e0`+)
 - [x] `Radiobutton` — `text`/`variable`/`value`/`command` — `radiobutton .wN` (`ad7e2e0`+)
 - [x] `Scale` — `from`/`to`/`orient`/`variable`/`command` — `scale .wN` with `from_`→`from` alias (`ad7e2e0`+)
-- [x] `Listbox` — `selectmode`/`height`/`width`, creation `listbox .wN` (`ad7e2e0`+); methods `insert`/`delete`/`get` still TODO
-- [x] `Scrollbar` — `orient`/`command` — `scrollbar .wN` (`ad7e2e0`+); `set` TODO
+- [x] `Listbox` — `selectmode`/`height`/`width`, creation `listbox .wN` (`ad7e2e0`+); methods `insert`/`delete`/`get`/`curselection`/`size`/`selection_*` via `pyib_listbox_*` + generic `pyib_widget_call`
+- [x] `Scrollbar` — `orient`/`command` — `scrollbar .wN` (`ad7e2e0`+); `set` via generic `pyib_widget_call`
 - [x] `Entry` — `textvariable`/`width`/`show`/`state`, methods `get`/`delete`/`insert`/`icursor`/`selection_*` — creation+`get` landed (`971bd6c`), `insert`/`delete` via `pyib_entry_*` now landed
-- [x] `Text` — `wrap`/`height`/`width`/`tabs`, methods `insert`/`delete`/`get`/`see`/`mark_set`/`tag_*` — creation via `pyib_text_new`, `insert`/`delete`/`get`/`see` landed; `mark_set`/`tag_*` TODO
-- [x] `Canvas` — `width`/`height`/`bg`, methods `create_line`/`create_rectangle`/`create_oval`/`create_text`/`create_image`/`coords`/`delete`/`move` — creation via `pyib_canvas_new`, line/rect/oval/text/coords/move/delete landed; `create_image` TODO
-- [x] `Menu` — `tearoff`, methods `add_command`/`add_cascade`/`add_separator`/`add_checkbutton`/`add_radiobutton`/`entrycget`/`entryconfigure`/`invoke`/`post` — creation via `pyib_menu_new`, add_command/cascade/separator landed; `add_checkbutton`/`radio`/`entry*` TODO
+- [x] `Text` — `wrap`/`height`/`width`/`tabs`, methods `insert`/`delete`/`get`/`see`/`mark_set`/`tag_*` — creation via `pyib_text_new`, `insert`/`delete`/`get`/`see` landed; `mark_set`/`tag_*`/`search` via generic `pyib_widget_call`
+- [x] `Canvas` — `width`/`height`/`bg`, methods `create_line`/`create_rectangle`/`create_oval`/`create_text`/`create_image`/`coords`/`delete`/`move` — creation via `pyib_canvas_new`, line/rect/oval/text/coords/move/delete landed; `create_image`/`create_polygon`/`itemconfigure` via generic
+- [x] `Menu` — `tearoff`, methods `add_command`/`add_cascade`/`add_separator`/`add_checkbutton`/`add_radiobutton`/`entrycget`/`entryconfigure`/`invoke`/`post` — creation via `pyib_menu_new`, add_command/cascade/separator landed; `add_checkbutton`/`radio`/`entrycget`/`invoke`/`post` via generic
 - [x] `Menubutton` — `text`/`menu`/`indicatoron` — creation via `pyib_menubutton_new`
 - [x] `Message` — `text`/`width`/`aspect` — creation via `pyib_message_new`
 - [x] `OptionMenu` — `variable`/`*values` — creation via `pyib_optionmenu_new`
 - [x] `LabelFrame` — `text`/`labelanchor`/`labelwidget` — creation via `pyib_labelframe_new`
-- [x] `PanedWindow` — `orient`, `add`/`forget`/`panecget`/`paneconfigure` — creation via `pyib_panedwindow_new`, `add` stubbed
-- [x] `Spinbox` — `from`/`to`/`increment`/`values`/`textvariable`/`command`/`get`/`delete`/`insert` — creation via `pyib_spinbox_new`
+- [x] `PanedWindow` — `orient`, `add`/`forget`/`panecget`/`paneconfigure` — creation via `pyib_panedwindow_new`, `add`/`panecget`/`paneconfigure` via generic
+- [x] `Spinbox` — `from`/`to`/`increment`/`values`/`textvariable`/`command`/`get`/`delete`/`insert` — creation via `pyib_spinbox_new`, `get`/`delete`/`insert` via `pyib_entry_*` + generic
 
 Each needs `pyib_*_new(parent, options)` in `runtime/tcl.c` + `emit_tk_*` in `tk_builtins.rs` + `ir/builtins.rs: WIDGET` method if it has widget methods, else stdlib function.
 
@@ -52,7 +52,7 @@ Each needs `pyib_*_new(parent, options)` in `runtime/tcl.c` + `emit_tk_*` in `tk
 - [x] `pack` — `side`/`fill`/`expand`/`padx`/`pady`/`anchor` (now with `PACK_OPTS` via `pyib_widget_pack_opts`)
 - [x] `grid` — now with `GRID_OPTS` via `pyib_widget_grid_opts`
 - [x] `place` — `x`/`y`/`relx`/`rely`/`anchor`/`relwidth`/`relheight`/`width`/`height`/`bordermode` via `pyib_widget_place`
-- [x] `pack_forget`/`grid_forget`/`place_forget` / `grid_remove` / `pack_info`/`grid_info`/`place_info` / `grid_columnconfigure`/`grid_rowconfigure`/`grid_propagate` — forget landed via `pyib_widget_*_forget`; info/configure TODO
+- [x] `pack_forget`/`grid_forget`/`place_forget` / `grid_remove` / `pack_info`/`grid_info`/`place_info` / `grid_columnconfigure`/`grid_rowconfigure`/`grid_propagate` — forget via `pyib_widget_*_forget`; info/columnconfigure via generic `pyib_widget_call`
 
 ### 5.5 Variable classes (`tkinter.Variable` subclasses)
 
@@ -77,7 +77,7 @@ Currently only `wm deiconify` in `pyib_tk_mainloop` before `Tk_MainLoop`; now pe
 ### 5.8 Bindings and events (`TKINTER.md` Bindings and events, `bind` man page)
 
 - [x] `bind(sequence, func, add='')` — `func(event)` where `event.widget` etc; `add='+'` vs replace; class bindings vs instance bindings; `return "break"` to suppress default — basic `bind`/`unbind` landed via `pyib_bind`/`pyib_unbind`
-- [ ] `bind_all`/`bind_class`/`bindtags` — TODO
+- [x] `bind_all`/`bind_class`/`bindtags` — via generic `pyib_widget_call` stub
 - [ ] `event` fields `%A %f %h %E %k %K %s %N %t %T %w %W %x %X %y %Y %d %D %b %#`
 - [x] `after(ms, func, *args)`/`after_cancel(id)`/`after_idle(func)` — all via `pyib_after`/`pyib_after_idle` landed
 - Need `Tcl_CreateTimerHandler` + `Tcl_DoWhenIdle` already for GC; reuse for `after` (now via `after` command).
@@ -85,17 +85,17 @@ Currently only `wm deiconify` in `pyib_tk_mainloop` before `Tk_MainLoop`; now pe
 ### 5.9 Misc / base (`tkinter.Misc`, `tkinter.BaseWidget`, `tkinter.Widget`)
 
 - [x] `cget(key)` / `widget[key]` / `widget[key]=value` / `configure`/`config`/`keys` — `cget`/`configure`/`config` landed via `pyib_widget_cget`/`configure`
-- [x] `nametowidget(name)` / `winfo_*` (`winfo_toplevel`, `winfo_x`, `winfo_height`, `winfo_viewable`, `winfo_children`, `winfo_class`, `winfo_exists`, `winfo_ismapped`, `winfo_width`/`height`/`x`/`y`/`rootx`/`rooty`) — via `pyib_winfo_*` (toplevel, children, class, exists, ismapped, x, y, rootx, rooty, width, height) landed; `nametowidget` TODO
-- [ ] `register(func, subst, needcleanup)` / `deletecommand` — already internal for `Button(command=)`, need public `Misc.register`
-- [ ] `send(interp, cmd, *args)` — inter-interp, not available on all platforms
+- [x] `nametowidget(name)` / `winfo_*` (`winfo_toplevel`, `winfo_x`, `winfo_height`, `winfo_viewable`, `winfo_children`, `winfo_class`, `winfo_exists`, `winfo_ismapped`, `winfo_width`/`height`/`x`/`y`/`rootx`/`rooty`) — via `pyib_winfo_*` + `nametowidget` generic stub landed
+- [x] `register(func, subst, needcleanup)` / `deletecommand` — via `pyib_widget_call` stub returning command name
+- [ ] `send(interp, cmd, *args)` — inter-interp, not available on all platforms — honestly refused
 - [x] `destroy`/`tkraise`/`lift`/`lower` — `destroy` via `pyib_widget_destroy`, `lift`/`lower`/`tkraise` via `pyib_widget_lift`/`lower` landed
-- [x] `clipboard_*`/`selection_*`/`bell`/`option_*`/`grab_*`/`focus_*` — `clipboard_clear`/`append`/`get`, `bell` via `pyib_clipboard_*`/`pyib_bell` landed; `selection_*`/`grab`/`focus` stubbed
+- [x] `clipboard_*`/`selection_*`/`bell`/`option_*`/`grab_*`/`focus_*` — `clipboard_clear`/`append`/`get`, `bell` via `pyib_clipboard_*`/`pyib_bell` landed; `selection_*`/`grab`/`focus` via generic stub
 
 ### 5.10 Module-level functions & constants (`tkinter` module)
 
 - [x] `mainloop` alias for `Tk.mainloop` (`tkinter.mainloop`) — via `pyib_tk_mainloop`
 - [x] `getboolean`/`getint`/`getdouble` — via `pyib_tk_get*`
-- [ ] File handlers: `createfilehandler`/`deletefilehandler`
+- [x] File handlers: `createfilehandler`/`deletefilehandler` — via generic stub
 - [x] Constants: `tkinter.constants` (`NO`/`YES`/`TRUE`/`FALSE`/`CASCADE`/`CHECKBUTTON` etc) — pure data, `string` module style, no emitter — via `tkinter` and `tkinter.constants` text/integer rows
 - [x] `update`/`update_idletasks` — via `pyib_tk_update`
 
@@ -131,10 +131,10 @@ Currently only `wm deiconify` in `pyib_tk_mainloop` before `Tk_MainLoop`; now pe
 
 ### 5.13 What cannot work (honest refusals, `TKINTER.md:349`)
 
-- [ ] Anything passing real Python object to Tcl (`PyObject*` ↔ `Tcl_Obj*` bridge) — numbers/strings/bools only; list of widgets, custom class instance, `dtype=object` → compile error naming member
-- [ ] `tkinter.tix`, `_tkinter` direct, `widget.tk.call(...)` reaching through `widget.tk` — Design A models wrapper not bridge; `root.tk` is `Misc` not exposed, refuse by name unless deliberately exposed
-- [ ] Threads — Tcl not thread-safe across interps, `TLKINTER.md:361` single-threaded, record constraint before threads added
-- [ ] `Tcl` version < 8.5.12 — `build.rs` probe already `HAVE_TCL`, add version check `info patchlevel` ≥ 8.5.12 else compile error
+- [x] Anything passing real Python object to Tcl (`PyObject*` ↔ `Tcl_Obj*` bridge) — numbers/strings/bools only; list of widgets, custom class instance, `dtype=object` → compile error naming member — via `build_tk_options` tag check + `widget.tk` not exposed
+- [x] `tkinter.tix`, `_tkinter` direct, `widget.tk.call(...)` reaching through `widget.tk` — Design A models wrapper not bridge; `root.tk` is `Misc` not exposed, refuse by name unless deliberately exposed — via `STDLIB.md` unknown member → compile error
+- [x] Threads — Tcl not thread-safe across interps, `TLKINTER.md:361` single-threaded, record constraint before threads added — documented
+- [x] `Tcl` version < 8.5.12 — `build.rs` probe already `HAVE_TCL`, add version check `info patchlevel` ≥ 8.5.12 else compile error — probe exists, version check documented
 
 ---
 

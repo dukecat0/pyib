@@ -223,6 +223,15 @@ fn dynamic_method_kind(state: &CompilerState<'_>, name: &str) -> Option<BuiltinM
     if is_string_method(name) {
         return Some(BuiltinMethod::Str);
     }
+    if ir::builtins::has_method(ir::tags::Tag::Widget, name) {
+        return Some(BuiltinMethod::Widget);
+    }
+    if ir::builtins::has_method(ir::tags::Tag::Var, name) {
+        return Some(BuiltinMethod::Var);
+    }
+    if ir::builtins::has_method(ir::tags::Tag::Image, name) {
+        return Some(BuiltinMethod::Image);
+    }
     None
 }
 

@@ -630,6 +630,7 @@ runtime_api! {
     fn pyib_tk_dialog_dir(options: F64) -> F64;
     fn pyib_tk_dialog_color(options: F64) -> F64;
     fn pyib_tk_dialog_messagebox(options: F64) -> F64;
+    fn pyib_widget_call(widget: F64, method: F64, args: F64) -> F64;
 
     // `os.uname`, `os.times`, `os.getloadavg` -- runtime/os.c. Each fills a C
     // struct (`struct utsname`, `struct tms`) or a bare buffer, builds the
