@@ -4,7 +4,7 @@
 # what CPython escapes -- a backslash, a control character, or the enclosing
 # quote -- or a list of strings prints something that cannot be read back. A
 # bare `print(s)` is str(), not repr(), and always wrote the bytes as they are;
-# this pins only the container path. See worklist.md Task 2.
+# this pins only the container path.
 
 # The five shapes that motivated this: newline, backslash, a single quote (which
 # flips the enclosing quote to double), a double quote (kept), and a tab.

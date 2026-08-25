@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A runtime check that fails must stop the program, not read past the end.
 
-worklist.md Task 1. A program with no `try`/`except` anywhere compiles out the
+A program with no `try`/`except` anywhere compiles out the
 whole exception machinery -- the tables, the landing pads, the class hierarchy
 -- and until that task, it also compiled out the *checks* that would have
 raised. `print(xs.pop())` on an empty list read uninitialised memory and printed

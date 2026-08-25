@@ -907,7 +907,8 @@ pub(crate) fn emit_raise_builtin<'ctx>(
 /// In a program that models exceptions this raises IndexError; in one that does
 /// not, it traps with the same message. The check is emitted either way — a bad
 /// index must never read past the end, and before Task 1 it did, because the
-/// raise path was compiled out and nothing replaced it. See worklist.md Task 1.
+/// raise path was compiled out and nothing replaced it. `tests/unguarded_errors.py`
+/// is what pins it.
 pub(crate) fn emit_index_bounds_check<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
@@ -1182,7 +1183,7 @@ pub(crate) fn emit_zero_division_check<'ctx>(
 /// The mirror of `emit_zero_division_check` for a program whose raise machinery
 /// is compiled out: the divisor is still checked, and a zero one stops the
 /// program with a message instead of computing `inf` -- which is what it did
-/// before Task 1. See worklist.md Task 1.
+/// before the unguarded-check traps landed; `tests/unguarded_errors.py` pins it.
 pub(crate) fn emit_zero_division_trap<'ctx>(
     state: &mut CompilerState<'ctx>,
     divisor: FloatValue<'ctx>,

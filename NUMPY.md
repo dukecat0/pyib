@@ -46,7 +46,7 @@ drives the formatter over a corpus including random bit patterns.
 ## Stage 1 — the two defects
 
 **Do these before anything else.** Both were found by probing, not by a failing
-test, which is the shape every P0 in `worklist.md` has had.
+test, which is the shape every P0 this project has had. See TODO.md.
 
 ### 1a. `for v in a` yields nothing and exits 0
 

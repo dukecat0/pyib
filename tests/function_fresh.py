@@ -6,7 +6,7 @@
 # elsewhere. And `def make(): p = Point(); return p` was not recognised as
 # returning something fresh, because the returned value had to *be* the
 # allocation. Both now qualify, so the two shapes below give their memory back
-# where they once grew by one instance an iteration. See worklist.md Task 5.
+# where they once grew by one instance an iteration.
 
 class Point:
     def __init__(self, x, y):
