@@ -92,6 +92,14 @@ static int32_t rl_completer_tag = PYIB_TAG_NONE;
 static int32_t rl_startup_hook_index = -1;
 static int32_t rl_pre_input_hook_index = -1;
 
+/* The completion word's bounds, as `get_begidx`/`get_endidx` report them.
+ * Recorded where our completer runs rather than read from the library because
+ * GNU readline does not export `rl_begidx`/`rl_endidx` -- that spelling is the
+ * libedit compatibility layer's -- and a symbol only one backend has would
+ * fail the link on the other. Only meaningful mid-completion either way. */
+static int32_t rl_word_begin = 0;
+static int32_t rl_word_end = 0;
+
 #ifdef HAVE_READLINE
 
 /* The completer readline calls: `function(text, state)` per invocation, the
@@ -105,7 +113,12 @@ static char *rl_completion_trampoline(const char *text, int state) {
         return NULL;
     }
     /* `text` points into readline's own line buffer; the callee could insert
-     * into it, so hand over a copy. */
+     * into it, so hand over a copy. The word's bounds come out of the same
+     * pointer arithmetic, for `get_begidx`/`get_endidx`. */
+    if (rl_line_buffer != NULL) {
+        rl_word_begin = (int32_t)(text - rl_line_buffer);
+        rl_word_end = rl_word_begin + (int32_t)strlen(text);
+    }
     double subject = pyib_str_new(text, (int32_t)strlen(text));
     RlTagged (*fn)(double, int32_t, double, int32_t) =
         (RlTagged (*)(double, int32_t, double, int32_t))pyib_rl_callback_table[rl_completer_index];
@@ -431,7 +444,7 @@ void pyib_rl_set_completer_delims(double text) {
 
 double pyib_rl_get_begidx(void) {
 #ifdef HAVE_READLINE
-    return (double)rl_begidx;
+    return (double)rl_word_begin;
 #else
     return 0.0;
 #endif
@@ -439,7 +452,7 @@ double pyib_rl_get_begidx(void) {
 
 double pyib_rl_get_endidx(void) {
 #ifdef HAVE_READLINE
-    return (double)rl_endidx;
+    return (double)rl_word_end;
 #else
     return 0.0;
 #endif
