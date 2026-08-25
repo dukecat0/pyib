@@ -926,7 +926,13 @@ ir::Inst::GetIter { iterable, .. } => {
                         // names itself -- `mkdir(parents=True, exist_ok=True)`
                         // *only* takes them that way.
                         if !kwnames.is_empty()
-                            && !matches!(kind, BuiltinMethod::Path | BuiltinMethod::Argparser)
+                            && !matches!(
+                                kind,
+                                BuiltinMethod::Path
+                                    | BuiltinMethod::Argparser
+                                    | BuiltinMethod::Widget
+                                    | BuiltinMethod::Var
+                            )
                         {
                             return Err(format!("'{name}' is a builtin method with keywords"));
                         }
@@ -4051,12 +4057,12 @@ fn emit_inst<'ctx>(
                 }
                 Some(BuiltinMethod::Widget) => {
                     let receiver = pop_value(state, scratch)?;
-                    let value = emit_widget_method(state, name, receiver, &bound)?;
+                    let value = emit_widget_method(state, name, receiver, &bound, keywords(kwnames).unwrap_or(&[]))?;
                     push_value(state, scratch, value)?
                 }
                 Some(BuiltinMethod::Var) => {
                     let receiver = pop_value(state, scratch)?;
-                    let value = emit_var_method(state, name, receiver, &bound)?;
+                    let value = emit_var_method(state, name, receiver, &bound, keywords(kwnames).unwrap_or(&[]))?;
                     push_value(state, scratch, value)?
                 }
                 None => {

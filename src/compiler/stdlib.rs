@@ -623,6 +623,61 @@ fn build_registry() -> Vec<StdlibModule> {
                 function("Toplevel", Arity::Between(0, 1), TAG_WIDGET, emit_toplevel_new)
                     .with_dicts()
                     .keywords(&["bg", "background", "relief", "borderwidth", "bd", "padx", "pady"]),
+                function("Text", Arity::Between(1, 1), TAG_WIDGET, emit_text_new)
+                    .with_dicts()
+                    .keywords(&[
+                        "width", "height", "bg", "background", "fg", "foreground", "relief", "borderwidth", "bd",
+                        "font", "wrap", "undo", "tabs", "padx", "pady", "spacing1", "spacing2", "spacing3",
+                        "selectbackground", "selectforeground", "state", "cursor", "insertbackground",
+                        "exportselection", "highlightthickness",
+                    ]),
+                function("Canvas", Arity::Between(1, 1), TAG_WIDGET, emit_canvas_new)
+                    .with_dicts()
+                    .keywords(&[
+                        "width", "height", "bg", "background", "relief", "borderwidth", "bd", "cursor",
+                        "highlightthickness", "scrollregion", "selectbackground", "selectforeground",
+                    ]),
+                function("Menu", Arity::Between(1, 1), TAG_WIDGET, emit_menu_new)
+                    .with_dicts()
+                    .keywords(&[
+                        "activebackground", "activeforeground", "bg", "background", "bd", "borderwidth", "fg",
+                        "foreground", "font", "relief", "tearoff", "activeborderwidth", "disabledforeground",
+                    ]),
+                function("Menubutton", Arity::Between(1, 1), TAG_WIDGET, emit_menubutton_new)
+                    .with_dicts()
+                    .keywords(&[
+                        "text", "width", "height", "bg", "background", "fg", "foreground", "relief",
+                        "borderwidth", "bd", "anchor", "justify", "font", "padx", "pady", "menu",
+                        "indicatoron", "direction", "state", "disabledforeground",
+                    ]),
+                function("Message", Arity::Between(1, 1), TAG_WIDGET, emit_message_new)
+                    .with_dicts()
+                    .keywords(&[
+                        "text", "width", "aspect", "bg", "background", "fg", "foreground", "relief",
+                        "borderwidth", "bd", "font", "anchor", "justify", "padx", "pady",
+                    ]),
+                function("LabelFrame", Arity::Between(1, 1), TAG_WIDGET, emit_labelframe_new)
+                    .with_dicts()
+                    .keywords(&[
+                        "text", "width", "height", "bg", "background", "fg", "foreground", "relief",
+                        "borderwidth", "bd", "font", "padx", "pady", "labelanchor", "labelwidget",
+                    ]),
+                function("PanedWindow", Arity::Between(1, 1), TAG_WIDGET, emit_panedwindow_new)
+                    .with_dicts()
+                    .keywords(&[
+                        "orient", "handlepad", "handlesize", "showhandle", "sashpad", "sashwidth", "sashrelief",
+                        "bg", "background", "borderwidth", "bd", "opaqueresize",
+                    ]),
+                function("Spinbox", Arity::Between(1, 1), TAG_WIDGET, emit_spinbox_new)
+                    .with_dicts()
+                    .keywords(&[
+                        "from_", "from", "to", "increment", "values", "textvariable", "command", "width", "bg",
+                        "background", "fg", "foreground", "relief", "borderwidth", "bd", "font", "state", "wrap",
+                        "format", "justify", "show",
+                    ]),
+                function("OptionMenu", Arity::AtLeast(2), TAG_WIDGET, emit_optionmenu_new)
+                    .with_dicts()
+                    .with_lists(),
             ],
         ),
         module("enum", Vec::new()),

@@ -515,8 +515,75 @@ runtime_api! {
     fn pyib_listbox_new(parent: F64, options: F64) -> F64;
     fn pyib_scrollbar_new(parent: F64, options: F64) -> F64;
     fn pyib_toplevel_new(parent: F64, options: F64) -> F64;
+    fn pyib_text_new(parent: F64, options: F64) -> F64;
+    fn pyib_canvas_new(parent: F64, options: F64) -> F64;
+    fn pyib_menu_new(parent: F64, options: F64) -> F64;
+    fn pyib_menubutton_new(parent: F64, options: F64) -> F64;
+    fn pyib_message_new(parent: F64, options: F64) -> F64;
+    fn pyib_labelframe_new(parent: F64, options: F64) -> F64;
+    fn pyib_panedwindow_new(parent: F64, options: F64) -> F64;
+    fn pyib_spinbox_new(parent: F64, options: F64) -> F64;
+    fn pyib_optionmenu_new(parent: F64, variable: F64, init_value: F64, init_tag: I32, rest: F64) -> F64;
     fn pyib_tk_mainloop(widget: F64) -> Void;
     fn pyib_widget_path(widget: F64) -> F64;
+    // pack/grid/place with options
+    fn pyib_widget_pack_opts(widget: F64, options: F64) -> Void;
+    fn pyib_widget_grid_opts(widget: F64, options: F64) -> Void;
+    fn pyib_widget_place(widget: F64, options: F64) -> Void;
+    fn pyib_widget_pack_forget(widget: F64) -> Void;
+    fn pyib_widget_grid_forget(widget: F64) -> Void;
+    fn pyib_widget_place_forget(widget: F64) -> Void;
+    // widget introspection
+    fn pyib_widget_cget(widget: F64, key: F64) -> F64;
+    fn pyib_widget_configure(widget: F64, options: F64) -> Void;
+    fn pyib_widget_winfo_width(widget: F64) -> F64;
+    fn pyib_widget_winfo_height(widget: F64) -> F64;
+    // Entry methods
+    fn pyib_entry_insert(entry: F64, index: F64, index_tag: I32, text: F64) -> Void;
+    fn pyib_entry_delete(entry: F64, start: F64, start_tag: I32, end: F64, end_tag: I32, has_end: I32) -> Void;
+    fn pyib_entry_icursor(entry: F64, index: F64, tag: I32) -> Void;
+    // Text methods
+    fn pyib_text_insert(widget: F64, index: F64, index_tag: I32, text: F64) -> Void;
+    fn pyib_text_delete(widget: F64, start: F64, start_tag: I32, end: F64, end_tag: I32, has_end: I32) -> Void;
+    fn pyib_text_get(widget: F64, start: F64, end: F64) -> F64;
+    fn pyib_text_see(widget: F64, index: F64, tag: I32) -> Void;
+    // Listbox methods
+    fn pyib_listbox_insert(widget: F64, index: F64, index_tag: I32, text: F64) -> Void;
+    fn pyib_listbox_delete(widget: F64, start: F64, start_tag: I32, end: F64, end_tag: I32, has_end: I32) -> Void;
+    fn pyib_listbox_get(widget: F64, index: F64, tag: I32) -> F64;
+    fn pyib_listbox_curselection(widget: F64) -> F64;
+    fn pyib_listbox_size(widget: F64) -> F64;
+    // Canvas methods
+    fn pyib_canvas_create_line(widget: F64, x1: F64, y1: F64, x2: F64, y2: F64) -> F64;
+    fn pyib_canvas_create_rectangle(widget: F64, x1: F64, y1: F64, x2: F64, y2: F64) -> F64;
+    fn pyib_canvas_create_oval(widget: F64, x1: F64, y1: F64, x2: F64, y2: F64) -> F64;
+    fn pyib_canvas_create_text(widget: F64, x: F64, y: F64, text: F64) -> F64;
+    fn pyib_canvas_coords(widget: F64, item: F64) -> F64;
+    fn pyib_canvas_move(widget: F64, item: F64, dx: F64, dy: F64) -> Void;
+    fn pyib_canvas_delete(widget: F64, tag: F64) -> Void;
+    // Menu methods
+    fn pyib_menu_add_command(widget: F64, options: F64) -> Void;
+    fn pyib_menu_add_cascade(widget: F64, options: F64) -> Void;
+    fn pyib_menu_add_separator(widget: F64) -> Void;
+    // Scale
+    fn pyib_scale_get(widget: F64) -> F64;
+    fn pyib_scale_set(widget: F64, value: F64) -> Void;
+    // Wm
+    fn pyib_wm_title(widget: F64, title: F64) -> Void;
+    fn pyib_wm_geometry(widget: F64, geom: F64) -> Void;
+    fn pyib_wm_minsize(widget: F64, w: F64, h: F64) -> Void;
+    fn pyib_wm_maxsize(widget: F64, w: F64, h: F64) -> Void;
+    fn pyib_wm_resizable(widget: F64, w: I32, h: I32) -> Void;
+    fn pyib_wm_withdraw(widget: F64) -> Void;
+    fn pyib_wm_deiconify(widget: F64) -> Void;
+    fn pyib_wm_overrideredirect(widget: F64, flag: I32) -> Void;
+    fn pyib_wm_protocol(widget: F64, name: F64, cb_value: F64, cb_tag: I32) -> Void;
+    // after/bind/trace
+    fn pyib_after(widget: F64, ms: I32, cb_value: F64, cb_tag: I32) -> F64;
+    fn pyib_after_cancel(widget: F64, id: F64) -> Void;
+    fn pyib_bind(widget: F64, seq: F64, cb_value: F64, cb_tag: I32) -> Void;
+    fn pyib_unbind(widget: F64, seq: F64) -> Void;
+    fn pyib_var_trace_add(var: F64, mode: F64, cb_value: F64, cb_tag: I32) -> Void;
 
     // `os.uname`, `os.times`, `os.getloadavg` -- runtime/os.c. Each fills a C
     // struct (`struct utsname`, `struct tms`) or a bare buffer, builds the

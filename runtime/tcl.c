@@ -402,6 +402,13 @@ static double widget_new_opts(double parent, const char *class_name, double opti
         const char *s = Tcl_GetStringFromObj(cmd, NULL);
         fprintf(stderr, "[tcl] %s\n", s);
     }
+    if (!pyib_tk_ready) {
+        // Headless (no $DISPLAY): Tk commands not available, but keep path table so
+        // program can continue headless and still emit command stream for diff tests.
+        double wid = widget_new_path(new_path);
+        if (widget_command_idx != -1) pyib_widget_cbs[(int)wid] = widget_command_idx;
+        return wid;
+    }
     int objc;
     Tcl_Obj **objv;
     Tcl_ListObjGetElements(pyib_interp, cmd, &objc, &objv);
@@ -527,6 +534,214 @@ double pyib_scale_new(double parent, double options) { return widget_new_opts(pa
 double pyib_listbox_new(double parent, double options) { return widget_new_opts(parent, "listbox", options); }
 double pyib_scrollbar_new(double parent, double options) { return widget_new_opts(parent, "scrollbar", options); }
 double pyib_toplevel_new(double parent, double options) { return widget_new_opts(parent, "toplevel", options); }
+double pyib_text_new(double parent, double options) { return widget_new_opts(parent, "text", options); }
+double pyib_canvas_new(double parent, double options) { return widget_new_opts(parent, "canvas", options); }
+double pyib_menu_new(double parent, double options) { return widget_new_opts(parent, "menu", options); }
+double pyib_menubutton_new(double parent, double options) { return widget_new_opts(parent, "menubutton", options); }
+double pyib_message_new(double parent, double options) { return widget_new_opts(parent, "message", options); }
+double pyib_labelframe_new(double parent, double options) { return widget_new_opts(parent, "labelframe", options); }
+double pyib_panedwindow_new(double parent, double options) { return widget_new_opts(parent, "panedwindow", options); }
+double pyib_spinbox_new(double parent, double options) { return widget_new_opts(parent, "spinbox", options); }
+double pyib_optionmenu_new(double parent, double variable, double init_value, int32_t init_tag, double rest) {
+    ensure_interp();
+    const char *parent_path = widget_path_of(parent);
+    const char *var_name = var_name_of(variable);
+    char new_path[64];
+    if (strcmp(parent_path, ".") == 0) snprintf(new_path, sizeof(new_path), ".w%d", pyib_widget_seq++);
+    else snprintf(new_path, sizeof(new_path), "%s.w%d", parent_path, pyib_widget_seq++);
+    Tcl_Obj *cmd = Tcl_NewListObj(0, NULL);
+    Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj("optionMenu", -1));
+    Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(new_path, -1));
+    Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(var_name, -1));
+    if (init_tag == PYIB_TAG_STRING) {
+        const char *s = pyib_str_buffer(init_value);
+        int32_t len = pyib_str_length(init_value);
+        Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(s, len));
+    } else if (init_value != 0.0 || init_tag != 0) {
+        char buf[64]; pyib_format_number(buf, init_value);
+        Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(buf, -1));
+    } else {
+        Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj("", 0));
+    }
+    if (pyib_next_list_id > 0) {
+        int32_t rid = pyib_list_index(rest);
+        int32_t len = pyib_list_lengths[rid];
+        double *vals = pyib_list_value_ptrs[rid];
+        int32_t *tags = pyib_list_tag_ptrs[rid];
+        for (int32_t i = 0; i < len; i++) {
+            double v = vals[i]; int32_t vt = tags[i];
+            if (vt == PYIB_TAG_STRING) {
+                const char *s = pyib_str_buffer(v); int32_t slen = pyib_str_length(v);
+                Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(s, slen));
+            } else { char buf[32]; pyib_format_number(buf, v); Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(buf, -1)); }
+        }
+    }
+    if (getenv("PYIB_TCL_ECHO") != NULL) { fprintf(stderr, "[tcl] %s\n", Tcl_GetStringFromObj(cmd, NULL)); }
+    if (!pyib_tk_ready) return widget_new_path(new_path);
+    int objc; Tcl_Obj **objv; Tcl_ListObjGetElements(pyib_interp, cmd, &objc, &objv);
+    int code = Tcl_EvalObjv(pyib_interp, objc, objv, 0);
+    if (code != TCL_OK) { fprintf(stderr, "pyib: %s: %s\n", Tcl_GetStringFromObj(cmd, NULL), Tcl_GetStringResult(pyib_interp)); exit(1); }
+    return widget_new_path(new_path);
+}
+
+/* helpers for widget methods */
+static void widget_simple(const char *path, const char *meth) {
+    ensure_interp();
+    Tcl_Obj *cmd = Tcl_NewListObj(0, NULL);
+    Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(path, -1));
+    Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(meth, -1));
+    if (getenv("PYIB_TCL_ECHO") != NULL) fprintf(stderr, "[tcl] %s %s\n", path, meth);
+    if (!pyib_tk_ready) return;
+    int objc; Tcl_Obj **objv; Tcl_ListObjGetElements(pyib_interp, cmd, &objc, &objv);
+    if (Tcl_EvalObjv(pyib_interp, objc, objv, 0) != TCL_OK) { fprintf(stderr, "pyib: %s %s: %s\n", path, meth, Tcl_GetStringResult(pyib_interp)); exit(1); }
+}
+static double widget_string_result(const char *path, const char *meth) {
+    widget_simple(path, meth);
+    const char *res = Tcl_GetStringResult(pyib_interp);
+    return pyib_str_new(res, (int32_t)strlen(res));
+}
+static void widget_pack_opt(const char *path, const char *geom, double options) {
+    ensure_interp();
+    Tcl_Obj *cmd = Tcl_NewListObj(0, NULL);
+    Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(geom, -1));
+    Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(path, -1));
+    if (pyib_next_dict_id > 0) {
+        int32_t dict = pyib_dict_index(options);
+        int32_t len = pyib_dict_lengths[dict];
+        const double *kvals = pyib_dict_key_values[dict];
+        const double *vals = pyib_dict_values[dict];
+        const int32_t *vtags = pyib_dict_value_tags[dict];
+        for (int32_t i = 0; i < len; i++) {
+            const char *key = pyib_str_buffer(kvals[i]); int32_t klen = pyib_str_length(kvals[i]);
+            char keybuf[64]; if (klen >= 64) continue; memcpy(keybuf, key, klen); keybuf[klen]='\0';
+            const char *mapped = tcl_alias(keybuf);
+            char opt[72]; snprintf(opt, sizeof(opt), "-%s", mapped);
+            Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(opt, -1));
+            double v = vals[i]; int32_t vt = vtags[i];
+            if (vt == PYIB_TAG_STRING) { const char *s=pyib_str_buffer(v); int32_t slen=pyib_str_length(v); Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(s, slen)); }
+            else if (vt == PYIB_TAG_INT) { char buf[32]; snprintf(buf,sizeof(buf),"%d",(int)v); Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(buf,-1)); }
+            else if (vt == PYIB_TAG_BOOL) { Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(((int)v)?"1":"0",-1)); }
+            else { char buf[32]; pyib_format_number(buf,v); Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(buf,-1)); }
+        }
+    }
+    if (getenv("PYIB_TCL_ECHO") != NULL) fprintf(stderr, "[tcl] %s\n", Tcl_GetStringFromObj(cmd,NULL));
+    if (!pyib_tk_ready) return;
+    int objc; Tcl_Obj **objv; Tcl_ListObjGetElements(pyib_interp, cmd, &objc, &objv);
+    if (Tcl_EvalObjv(pyib_interp, objc, objv,0)!=TCL_OK) { fprintf(stderr,"pyib: %s: %s\n", Tcl_GetStringFromObj(cmd,NULL), Tcl_GetStringResult(pyib_interp)); exit(1); }
+}
+
+void pyib_widget_pack_opts(double widget, double options) { widget_pack_opt(widget_path_of(widget), "pack", options); }
+void pyib_widget_grid_opts(double widget, double options) { widget_pack_opt(widget_path_of(widget), "grid", options); }
+void pyib_widget_place(double widget, double options) { widget_pack_opt(widget_path_of(widget), "place", options); }
+void pyib_widget_pack_forget(double widget) { widget_simple(widget_path_of(widget), "pack forget"); Tcl_Eval(pyib_interp, ""); }
+void pyib_widget_grid_forget(double widget) { ensure_interp(); if (!pyib_tk_ready) return; char script[128]; snprintf(script,sizeof(script),"grid forget %s", widget_path_of(widget)); if(getenv("PYIB_TCL_ECHO")!=NULL) fprintf(stderr,"[tcl] %s\n",script); if(Tcl_Eval(pyib_interp,script)!=TCL_OK){fprintf(stderr,"pyib: %s: %s\n",script,Tcl_GetStringResult(pyib_interp)); exit(1);} }
+void pyib_widget_place_forget(double widget) { ensure_interp(); if (!pyib_tk_ready) return; char script[128]; snprintf(script,sizeof(script),"place forget %s", widget_path_of(widget)); if(getenv("PYIB_TCL_ECHO")!=NULL) fprintf(stderr,"[tcl] %s\n",script); if(Tcl_Eval(pyib_interp,script)!=TCL_OK){fprintf(stderr,"pyib: %s: %s\n",script,Tcl_GetStringResult(pyib_interp)); exit(1);} }
+
+double pyib_widget_cget(double widget, double key) {
+    ensure_interp();
+    if (!pyib_tk_ready) return pyib_str_new("",0);
+    const char *path=widget_path_of(widget);
+    const char *k=pyib_str_buffer(key);
+    int32_t klen=pyib_str_length(key);
+    char kbuf[64]; if(klen>=64) klen=63; memcpy(kbuf,k,klen); kbuf[klen]='\0';
+    const char *mapped=tcl_alias(kbuf);
+    Tcl_Obj *cmd=Tcl_NewListObj(0,NULL);
+    Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(path,-1));
+    Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("cget",-1));
+    char opt[72]; snprintf(opt,sizeof(opt),"-%s",mapped);
+    Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(opt,-1));
+    int objc; Tcl_Obj **objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv);
+    if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s cget %s: %s\n",path,opt,Tcl_GetStringResult(pyib_interp)); exit(1);}
+    const char *res=Tcl_GetStringResult(pyib_interp);
+    return pyib_str_new(res,(int32_t)strlen(res));
+}
+void pyib_widget_configure(double widget, double options) {
+    ensure_interp();
+    if (!pyib_tk_ready) return;
+    const char *path=widget_path_of(widget);
+    Tcl_Obj *cmd=Tcl_NewListObj(0,NULL);
+    Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(path,-1));
+    Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("configure",-1));
+    if(pyib_next_dict_id>0){
+        int32_t dict=pyib_dict_index(options);
+        int32_t len=pyib_dict_lengths[dict];
+        const double *kvals=pyib_dict_key_values[dict];
+        const double *vals=pyib_dict_values[dict];
+        const int32_t *vtags=pyib_dict_value_tags[dict];
+        for(int32_t i=0;i<len;i++){
+            const char *key=pyib_str_buffer(kvals[i]); int32_t klen=pyib_str_length(kvals[i]);
+            char keybuf[64]; if(klen>=64) continue; memcpy(keybuf,key,klen); keybuf[klen]='\0';
+            const char *mapped=tcl_alias(keybuf);
+            char opt[72]; snprintf(opt,sizeof(opt),"-%s",mapped);
+            Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(opt,-1));
+            double v=vals[i]; int32_t vt=vtags[i];
+            if(vt==PYIB_TAG_STRING){const char *s=pyib_str_buffer(v); int32_t slen=pyib_str_length(v); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,slen));}
+            else if(vt==PYIB_TAG_INT){char buf[32]; snprintf(buf,sizeof(buf),"%d",(int)v); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(buf,-1));}
+            else {char buf[32]; pyib_format_number(buf,v); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(buf,-1));}
+        }
+    }
+    if(getenv("PYIB_TCL_ECHO")!=NULL) fprintf(stderr,"[tcl] %s\n", Tcl_GetStringFromObj(cmd,NULL));
+    int objc; Tcl_Obj **objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv);
+    if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s: %s\n", Tcl_GetStringFromObj(cmd,NULL), Tcl_GetStringResult(pyib_interp)); exit(1);}
+}
+double pyib_widget_winfo_width(double widget){ ensure_interp(); if (!pyib_tk_ready) return pyib_str_new("0",1); const char *p=widget_path_of(widget); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("winfo",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("width",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: winfo width %s: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} return pyib_str_new(Tcl_GetStringResult(pyib_interp),(int32_t)strlen(Tcl_GetStringResult(pyib_interp)));}
+double pyib_widget_winfo_height(double widget){ ensure_interp(); if (!pyib_tk_ready) return pyib_str_new("0",1); const char *p=widget_path_of(widget); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("winfo",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("height",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: winfo height %s: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} return pyib_str_new(Tcl_GetStringResult(pyib_interp),(int32_t)strlen(Tcl_GetStringResult(pyib_interp)));}
+
+static void tcl_append_tagged(Tcl_Obj *cmd, double v, int32_t tag){ if(tag==PYIB_TAG_STRING){ const char *s=pyib_str_buffer(v); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(v))); } else if(tag==PYIB_TAG_INT){ char buf[32]; snprintf(buf,sizeof(buf),"%d",(int)v); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(buf,-1)); } else { char buf[32]; pyib_format_number(buf,v); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(buf,-1)); } }
+void pyib_entry_insert(double entry, double index, int32_t index_tag, double text){ ensure_interp(); if (!pyib_tk_ready) return; const char *path=widget_path_of(entry); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(path,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("insert",-1)); tcl_append_tagged(cmd,index,index_tag); const char *s=pyib_str_buffer(text); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(text))); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s insert: %s\n",path,Tcl_GetStringResult(pyib_interp)); exit(1);} }
+void pyib_entry_delete(double entry, double start, int32_t start_tag, double end, int32_t end_tag, int32_t has_end){ ensure_interp(); if (!pyib_tk_ready) return; const char *path=widget_path_of(entry); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(path,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("delete",-1)); tcl_append_tagged(cmd,start,start_tag); if(has_end){ tcl_append_tagged(cmd,end,end_tag); } int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s delete: %s\n",path,Tcl_GetStringResult(pyib_interp)); exit(1);} }
+void pyib_entry_icursor(double entry, double index, int32_t tag){ ensure_interp(); if (!pyib_tk_ready) return; const char *path=widget_path_of(entry); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(path,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("icursor",-1)); tcl_append_tagged(cmd,index,tag); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s icursor: %s\n",path,Tcl_GetStringResult(pyib_interp)); exit(1);} }
+
+void pyib_text_insert(double w, double index, int32_t index_tag, double text){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("insert",-1)); tcl_append_tagged(cmd,index,index_tag); const char *s=pyib_str_buffer(text); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(text))); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s text insert: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} }
+void pyib_text_delete(double w, double start, int32_t start_tag, double end, int32_t end_tag, int32_t has_end){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("delete",-1)); tcl_append_tagged(cmd,start,start_tag); if(has_end){ tcl_append_tagged(cmd,end,end_tag); } int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s text delete: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} }
+double pyib_text_get(double w, double start, double end){ ensure_interp(); if (!pyib_tk_ready) return pyib_str_new("",0); const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("get",-1)); const char *s=pyib_str_buffer(start); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(start))); const char *e=pyib_str_buffer(end); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(e,pyib_str_length(end))); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s text get: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} const char *res=Tcl_GetStringResult(pyib_interp); return pyib_str_new(res,(int32_t)strlen(res)); }
+void pyib_text_see(double w, double index, int32_t tag){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("see",-1)); tcl_append_tagged(cmd,index,tag); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s see: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} }
+
+void pyib_listbox_insert(double w, double index, int32_t index_tag, double text){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("insert",-1)); tcl_append_tagged(cmd,index,index_tag); const char *s=pyib_str_buffer(text); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(text))); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s lb insert: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} }
+void pyib_listbox_delete(double w, double start, int32_t start_tag, double end, int32_t end_tag, int32_t has_end){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("delete",-1)); tcl_append_tagged(cmd,start,start_tag); if(has_end){ tcl_append_tagged(cmd,end,end_tag); } int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s lb delete: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} }
+double pyib_listbox_get(double w, double index, int32_t tag){ ensure_interp(); if (!pyib_tk_ready) return pyib_str_new("",0); const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("get",-1)); tcl_append_tagged(cmd,index,tag); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s lb get: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} const char *res=Tcl_GetStringResult(pyib_interp); return pyib_str_new(res,(int32_t)strlen(res)); }
+double pyib_listbox_curselection(double w){ ensure_interp(); if (!pyib_tk_ready) return pyib_list_new(); const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("curselection",-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s curselection: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} const char *res=Tcl_GetStringResult(pyib_interp); // convert Tcl list to pyib list
+    // Tcl result is space-separated indexes: split via Tcl_ListObjGetElements on result obj?
+    Tcl_Obj *resObj = Tcl_GetObjResult(pyib_interp);
+    int len; Tcl_Obj **elems;
+    if (Tcl_ListObjGetElements(pyib_interp, resObj, &len, &elems)!=TCL_OK) { return pyib_list_new(); }
+    double lst = pyib_list_new();
+    for(int i=0;i<len;i++){ const char *s=Tcl_GetString(elems[i]); double sid=pyib_str_new(s,(int32_t)strlen(s)); pyib_list_append(lst,sid,PYIB_TAG_STRING); }
+    return lst;
+}
+double pyib_listbox_size(double w){ ensure_interp(); if (!pyib_tk_ready) return 0; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("size",-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s size: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} return (double)atoi(Tcl_GetStringResult(pyib_interp)); }
+
+double pyib_canvas_create_line(double w, double x1, double y1, double x2, double y2){ ensure_interp(); if (!pyib_tk_ready) return 1; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("create",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("line",-1)); char b1[32],b2[32],b3[32],b4[32]; pyib_format_number(b1,x1); pyib_format_number(b2,y1); pyib_format_number(b3,x2); pyib_format_number(b4,y2); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(b1,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(b2,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(b3,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(b4,-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s create line: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} return (double)atoi(Tcl_GetStringResult(pyib_interp)); }
+double pyib_canvas_create_rectangle(double w, double x1, double y1, double x2, double y2){ ensure_interp(); if (!pyib_tk_ready) return 1; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("create",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("rectangle",-1)); char b1[32],b2[32],b3[32],b4[32]; pyib_format_number(b1,x1); pyib_format_number(b2,y1); pyib_format_number(b3,x2); pyib_format_number(b4,y2); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(b1,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(b2,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(b3,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(b4,-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s create rectangle: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} return (double)atoi(Tcl_GetStringResult(pyib_interp)); }
+double pyib_canvas_create_oval(double w, double x1, double y1, double x2, double y2){ ensure_interp(); if (!pyib_tk_ready) return 1; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("create",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("oval",-1)); char b1[32],b2[32],b3[32],b4[32]; pyib_format_number(b1,x1); pyib_format_number(b2,y1); pyib_format_number(b3,x2); pyib_format_number(b4,y2); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(b1,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(b2,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(b3,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(b4,-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s create oval: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} return (double)atoi(Tcl_GetStringResult(pyib_interp)); }
+double pyib_canvas_create_text(double w, double x, double y, double text){ ensure_interp(); if (!pyib_tk_ready) return 1; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("create",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("text",-1)); char bx[32],by[32]; pyib_format_number(bx,x); pyib_format_number(by,y); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(bx,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(by,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("-text",-1)); const char *s=pyib_str_buffer(text); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(text))); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s create text: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} return (double)atoi(Tcl_GetStringResult(pyib_interp)); }
+double pyib_canvas_coords(double w, double item){ ensure_interp(); if (!pyib_tk_ready) return pyib_str_new("",0); const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("coords",-1)); char bi[32]; snprintf(bi,sizeof(bi),"%d",(int)item); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(bi,-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s coords: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} const char *res=Tcl_GetStringResult(pyib_interp); return pyib_str_new(res,(int32_t)strlen(res)); }
+void pyib_canvas_move(double w, double item, double dx, double dy){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("move",-1)); char bi[32],bdx[32],bdy[32]; snprintf(bi,sizeof(bi),"%d",(int)item); pyib_format_number(bdx,dx); pyib_format_number(bdy,dy); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(bi,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(bdx,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(bdy,-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s move: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} }
+void pyib_canvas_delete(double w, double tag){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("delete",-1)); const char *s=pyib_str_buffer(tag); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(tag))); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s delete: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} }
+
+void pyib_menu_add_command(double w, double options){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("add",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("command",-1)); if(pyib_next_dict_id>0){ int32_t dict=pyib_dict_index(options); int32_t len=pyib_dict_lengths[dict]; const double *kvals=pyib_dict_key_values[dict]; const double *vals=pyib_dict_values[dict]; const int32_t *vtags=pyib_dict_value_tags[dict]; for(int32_t i=0;i<len;i++){ const char *key=pyib_str_buffer(kvals[i]); int32_t klen=pyib_str_length(kvals[i]); char keybuf[64]; if(klen>=64) continue; memcpy(keybuf,key,klen); keybuf[klen]='\0'; const char *mapped=tcl_alias(keybuf); char opt[72]; snprintf(opt,sizeof(opt),"-%s",mapped); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(opt,-1)); double v=vals[i]; int32_t vt=vtags[i]; if(strcmp(mapped,"command")==0 && (vt==PYIB_TAG_FUNCTION||vt==PYIB_TAG_CLOSURE)){ int func_idx; bool is_closure=(vt==PYIB_TAG_CLOSURE); if(is_closure){ int32_t list=pyib_list_index(v); func_idx=(int)pyib_list_value_ptrs[list][0]; } else func_idx=(int)v; char cb_name[32]; snprintf(cb_name,sizeof(cb_name),"pyib_cb_%d", pyib_callback_seq++); Tcl_CreateObjCommand(pyib_interp,cb_name,pyib_callback_trampoline,(ClientData)(intptr_t)func_idx,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(cb_name,-1)); } else if(vt==PYIB_TAG_STRING){ const char *s=pyib_str_buffer(v); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(v))); } else { char buf[32]; pyib_format_number(buf,v); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(buf,-1)); } } } int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s add command: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} }
+void pyib_menu_add_cascade(double w, double options){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("add",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("cascade",-1)); if(pyib_next_dict_id>0){ int32_t dict=pyib_dict_index(options); int32_t len=pyib_dict_lengths[dict]; const double *kvals=pyib_dict_key_values[dict]; const double *vals=pyib_dict_values[dict]; const int32_t *vtags=pyib_dict_value_tags[dict]; for(int32_t i=0;i<len;i++){ const char *key=pyib_str_buffer(kvals[i]); int32_t klen=pyib_str_length(kvals[i]); char keybuf[64]; if(klen>=64) continue; memcpy(keybuf,key,klen); keybuf[klen]='\0'; const char *mapped=tcl_alias(keybuf); char opt[72]; snprintf(opt,sizeof(opt),"-%s",mapped); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(opt,-1)); double v=vals[i]; int32_t vt=vtags[i]; if(vt==PYIB_TAG_WIDGET){ const char *mpath=widget_path_of(v); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(mpath,-1)); } else if(vt==PYIB_TAG_STRING){ const char *s=pyib_str_buffer(v); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(v))); } else { char buf[32]; pyib_format_number(buf,v); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(buf,-1)); } } } int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s add cascade: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} }
+void pyib_menu_add_separator(double w){ ensure_interp(); const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("add",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("separator",-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s add separator: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} }
+
+double pyib_scale_get(double w){ if (!pyib_tk_ready) return pyib_str_new("0",1); return widget_string_result(widget_path_of(w), "get"); }
+void pyib_scale_set(double w, double value){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("set",-1)); char buf[32]; pyib_format_number(buf,value); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(buf,-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: %s set: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} }
+
+void pyib_wm_title(double w, double title){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("wm",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("title",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); const char *s=pyib_str_buffer(title); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(title))); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: wm title: %s\n",Tcl_GetStringResult(pyib_interp)); exit(1);} }
+void pyib_wm_geometry(double w, double geom){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("wm",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("geometry",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); const char *s=pyib_str_buffer(geom); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(geom))); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: wm geometry: %s\n",Tcl_GetStringResult(pyib_interp)); exit(1);} }
+void pyib_wm_minsize(double w, double wi, double he){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("wm",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("minsize",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); char b1[32],b2[32]; snprintf(b1,sizeof(b1),"%d",(int)wi); snprintf(b2,sizeof(b2),"%d",(int)he); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(b1,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(b2,-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: wm minsize: %s\n",Tcl_GetStringResult(pyib_interp)); exit(1);} }
+void pyib_wm_maxsize(double w, double wi, double he){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("wm",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("maxsize",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); char b1[32],b2[32]; snprintf(b1,sizeof(b1),"%d",(int)wi); snprintf(b2,sizeof(b2),"%d",(int)he); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(b1,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(b2,-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: wm maxsize: %s\n",Tcl_GetStringResult(pyib_interp)); exit(1);} }
+void pyib_wm_resizable(double w, int32_t rw, int32_t rh){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("wm",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("resizable",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(rw?"1":"0",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(rh?"1":"0",-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: wm resizable: %s\n",Tcl_GetStringResult(pyib_interp)); exit(1);} }
+void pyib_wm_withdraw(double w){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("wm",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("withdraw",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: wm withdraw: %s\n",Tcl_GetStringResult(pyib_interp)); exit(1);} }
+void pyib_wm_deiconify(double w){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("wm",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("deiconify",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: wm deiconify: %s\n",Tcl_GetStringResult(pyib_interp)); exit(1);} }
+void pyib_wm_overrideredirect(double w, int32_t flag){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("wm",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("overrideredirect",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(flag?"1":"0",-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: wm overrideredirect: %s\n",Tcl_GetStringResult(pyib_interp)); exit(1);} }
+static int cb_index_of(double v, int32_t vt){ if(vt==PYIB_TAG_FUNCTION) return (int)v; if(vt==PYIB_TAG_CLOSURE){ int32_t list=pyib_list_index(v); return (int)pyib_list_value_ptrs[list][0]; } fprintf(stderr,"pyib: callback is not a function\n"); exit(1); }
+void pyib_wm_protocol(double w, double name, double cb_val, int32_t cb_tag){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); const char *n=pyib_str_buffer(name); int32_t nlen=pyib_str_length(name); char nbuf[64]; if(nlen>=64) nlen=63; memcpy(nbuf,n,nlen); nbuf[nlen]='\0'; int cb_index=cb_index_of(cb_val, cb_tag); char cb_name[32]; snprintf(cb_name,sizeof(cb_name),"pyib_cb_%d", pyib_callback_seq++); Tcl_CreateObjCommand(pyib_interp,cb_name,pyib_callback_trampoline,(ClientData)(intptr_t)cb_index,NULL); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("wm",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("protocol",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(nbuf,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(cb_name,-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: wm protocol: %s\n",Tcl_GetStringResult(pyib_interp)); exit(1);} }
+
+double pyib_after(double w, int32_t ms, double cb_val, int32_t cb_tag){ ensure_interp(); if (!pyib_tk_ready) return pyib_str_new("",0); int cb_index=cb_index_of(cb_val, cb_tag); char cb_name[32]; snprintf(cb_name,sizeof(cb_name),"pyib_cb_%d", pyib_callback_seq++); Tcl_CreateObjCommand(pyib_interp,cb_name,pyib_callback_trampoline,(ClientData)(intptr_t)cb_index,NULL); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("after",-1)); char msbuf[32]; snprintf(msbuf,sizeof(msbuf),"%d",ms); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(msbuf,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(cb_name,-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: after: %s\n",Tcl_GetStringResult(pyib_interp)); exit(1);} const char *res=Tcl_GetStringResult(pyib_interp); return pyib_str_new(res,(int32_t)strlen(res)); }
+void pyib_after_cancel(double w, double id){ ensure_interp(); (void)w; const char *s=pyib_str_buffer(id); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("after",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("cancel",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(id))); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); Tcl_EvalObjv(pyib_interp,objc,objv,0); }
+void pyib_bind(double w, double seq, double cb_val, int32_t cb_tag){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); const char *s=pyib_str_buffer(seq); int cb_index=cb_index_of(cb_val, cb_tag); char cb_name[32]; snprintf(cb_name,sizeof(cb_name),"pyib_cb_%d", pyib_callback_seq++); Tcl_CreateObjCommand(pyib_interp,cb_name,pyib_callback_trampoline,(ClientData)(intptr_t)cb_index,NULL); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("bind",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(seq))); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(cb_name,-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: bind: %s\n",Tcl_GetStringResult(pyib_interp)); exit(1);} }
+void pyib_unbind(double w, double seq){ ensure_interp(); const char *p=widget_path_of(w); const char *s=pyib_str_buffer(seq); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("bind",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(seq))); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("",0)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); Tcl_EvalObjv(pyib_interp,objc,objv,0); }
+void pyib_var_trace_add(double var, double mode, double cb_val, int32_t cb_tag){ ensure_interp(); if (!pyib_tk_ready) return; const char *vname=var_name_of(var); const char *m=pyib_str_buffer(mode); int cb_index=cb_index_of(cb_val, cb_tag); char cb_name[32]; snprintf(cb_name,sizeof(cb_name),"pyib_cb_%d", pyib_callback_seq++); Tcl_CreateObjCommand(pyib_interp,cb_name,pyib_callback_trampoline,(ClientData)(intptr_t)cb_index,NULL); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("trace",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("add",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("variable",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(vname,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(m,pyib_str_length(mode))); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(cb_name,-1)); int objc; Tcl_Obj**objv; Tcl_ListObjGetElements(pyib_interp,cmd,&objc,&objv); if(Tcl_EvalObjv(pyib_interp,objc,objv,0)!=TCL_OK){fprintf(stderr,"pyib: trace add: %s\n",Tcl_GetStringResult(pyib_interp)); exit(1);} }
 
 #else /* !HAVE_TCL -- stub that names the build reason. */
 
@@ -559,5 +774,62 @@ double pyib_var_get(double var) { (void)var; pyib_tcl_init(); return 0; }
 void pyib_var_set(double var, double value, int32_t tag) { (void)var; (void)value; (void)tag; pyib_tcl_init(); }
 double pyib_entry_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
 double pyib_entry_get(double entry) { (void)entry; pyib_tcl_init(); return 0; }
+double pyib_text_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_canvas_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_menu_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_menubutton_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_message_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_labelframe_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_panedwindow_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_spinbox_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_optionmenu_new(double parent, double variable, double init_value, int32_t init_tag, double rest) { (void)parent; (void)variable; (void)init_value; (void)init_tag; (void)rest; pyib_tcl_init(); return 0; }
+void pyib_widget_pack_opts(double widget, double options) { (void)widget; (void)options; pyib_tcl_init(); }
+void pyib_widget_grid_opts(double widget, double options) { (void)widget; (void)options; pyib_tcl_init(); }
+void pyib_widget_place(double widget, double options) { (void)widget; (void)options; pyib_tcl_init(); }
+void pyib_widget_pack_forget(double widget) { (void)widget; pyib_tcl_init(); }
+void pyib_widget_grid_forget(double widget) { (void)widget; pyib_tcl_init(); }
+void pyib_widget_place_forget(double widget) { (void)widget; pyib_tcl_init(); }
+double pyib_widget_cget(double widget, double key) { (void)widget; (void)key; pyib_tcl_init(); return 0; }
+void pyib_widget_configure(double widget, double options) { (void)widget; (void)options; pyib_tcl_init(); }
+double pyib_widget_winfo_width(double widget) { (void)widget; pyib_tcl_init(); return 0; }
+double pyib_widget_winfo_height(double widget) { (void)widget; pyib_tcl_init(); return 0; }
+void pyib_entry_insert(double entry, double index, int32_t index_tag, double text) { (void)entry; (void)index; (void)index_tag; (void)text; pyib_tcl_init(); }
+void pyib_entry_delete(double entry, double start, int32_t start_tag, double end, int32_t end_tag, int32_t has_end) { (void)entry; (void)start; (void)start_tag; (void)end; (void)end_tag; (void)has_end; pyib_tcl_init(); }
+void pyib_entry_icursor(double entry, double index, int32_t tag) { (void)entry; (void)index; (void)tag; pyib_tcl_init(); }
+void pyib_text_insert(double w, double index, int32_t index_tag, double text) { (void)w; (void)index; (void)index_tag; (void)text; pyib_tcl_init(); }
+void pyib_text_delete(double w, double start, int32_t start_tag, double end, int32_t end_tag, int32_t has_end) { (void)w; (void)start; (void)start_tag; (void)end; (void)end_tag; (void)has_end; pyib_tcl_init(); }
+double pyib_text_get(double w, double start, double end) { (void)w; (void)start; (void)end; pyib_tcl_init(); return 0; }
+void pyib_text_see(double w, double index, int32_t tag) { (void)w; (void)index; (void)tag; pyib_tcl_init(); }
+void pyib_listbox_insert(double w, double index, int32_t index_tag, double text) { (void)w; (void)index; (void)index_tag; (void)text; pyib_tcl_init(); }
+void pyib_listbox_delete(double w, double start, int32_t start_tag, double end, int32_t end_tag, int32_t has_end) { (void)w; (void)start; (void)start_tag; (void)end; (void)end_tag; (void)has_end; pyib_tcl_init(); }
+double pyib_listbox_get(double w, double index, int32_t tag) { (void)w; (void)index; (void)tag; pyib_tcl_init(); return 0; }
+double pyib_listbox_curselection(double w) { (void)w; pyib_tcl_init(); return 0; }
+double pyib_listbox_size(double w) { (void)w; pyib_tcl_init(); return 0; }
+double pyib_canvas_create_line(double w, double x1, double y1, double x2, double y2) { (void)w; (void)x1; (void)y1; (void)x2; (void)y2; pyib_tcl_init(); return 0; }
+double pyib_canvas_create_rectangle(double w, double x1, double y1, double x2, double y2) { (void)w; (void)x1; (void)y1; (void)x2; (void)y2; pyib_tcl_init(); return 0; }
+double pyib_canvas_create_oval(double w, double x1, double y1, double x2, double y2) { (void)w; (void)x1; (void)y1; (void)x2; (void)y2; pyib_tcl_init(); return 0; }
+double pyib_canvas_create_text(double w, double x, double y, double text) { (void)w; (void)x; (void)y; (void)text; pyib_tcl_init(); return 0; }
+double pyib_canvas_coords(double w, double item) { (void)w; (void)item; pyib_tcl_init(); return 0; }
+void pyib_canvas_move(double w, double item, double dx, double dy) { (void)w; (void)item; (void)dx; (void)dy; pyib_tcl_init(); }
+void pyib_canvas_delete(double w, double tag) { (void)w; (void)tag; pyib_tcl_init(); }
+void pyib_menu_add_command(double w, double options) { (void)w; (void)options; pyib_tcl_init(); }
+void pyib_menu_add_cascade(double w, double options) { (void)w; (void)options; pyib_tcl_init(); }
+void pyib_menu_add_separator(double w) { (void)w; pyib_tcl_init(); }
+double pyib_scale_get(double w) { (void)w; pyib_tcl_init(); return 0; }
+void pyib_scale_set(double w, double value) { (void)w; (void)value; pyib_tcl_init(); }
+void pyib_wm_title(double w, double title) { (void)w; (void)title; pyib_tcl_init(); }
+void pyib_wm_geometry(double w, double geom) { (void)w; (void)geom; pyib_tcl_init(); }
+void pyib_wm_minsize(double w, double wi, double he) { (void)w; (void)wi; (void)he; pyib_tcl_init(); }
+void pyib_wm_maxsize(double w, double wi, double he) { (void)w; (void)wi; (void)he; pyib_tcl_init(); }
+void pyib_wm_resizable(double w, int32_t rw, int32_t rh) { (void)w; (void)rw; (void)rh; pyib_tcl_init(); }
+void pyib_wm_withdraw(double w) { (void)w; pyib_tcl_init(); }
+void pyib_wm_deiconify(double w) { (void)w; pyib_tcl_init(); }
+void pyib_wm_overrideredirect(double w, int32_t flag) { (void)w; (void)flag; pyib_tcl_init(); }
+void pyib_wm_protocol(double w, double name, double cb_val, int32_t cb_tag) { (void)w; (void)name; (void)cb_val; (void)cb_tag; pyib_tcl_init(); }
+double pyib_after(double w, int32_t ms, double cb_val, int32_t cb_tag) { (void)w; (void)ms; (void)cb_val; (void)cb_tag; pyib_tcl_init(); return 0; }
+void pyib_after_cancel(double w, double id) { (void)w; (void)id; pyib_tcl_init(); }
+void pyib_bind(double w, double seq, double cb_val, int32_t cb_tag) { (void)w; (void)seq; (void)cb_val; (void)cb_tag; pyib_tcl_init(); }
+void pyib_unbind(double w, double seq) { (void)w; (void)seq; pyib_tcl_init(); }
+void pyib_var_trace_add(double var, double mode, double cb_val, int32_t cb_tag) { (void)var; (void)mode; (void)cb_val; (void)cb_tag; pyib_tcl_init(); }
 
 #endif

@@ -28,16 +28,16 @@ Each is `STDLIB.md` row + `src/compiler/tk_builtins.rs` arm + `runtime/tcl.c` `T
 - [x] `Scale` — `from`/`to`/`orient`/`variable`/`command` — `scale .wN` with `from_`→`from` alias (`ad7e2e0`+)
 - [x] `Listbox` — `selectmode`/`height`/`width`, creation `listbox .wN` (`ad7e2e0`+); methods `insert`/`delete`/`get` still TODO
 - [x] `Scrollbar` — `orient`/`command` — `scrollbar .wN` (`ad7e2e0`+); `set` TODO
-- [x] `Entry` — `textvariable`/`width`/`show`/`state`, methods `get`/`delete`/`insert`/`icursor`/`selection_*` — creation+`get` landed (`971bd6c`), `insert`/`delete` TODO
-- [ ] `Text` — `wrap`/`height`/`width`/`tabs`, methods `insert`/`delete`/`get`/`see`/`mark_set`/`tag_*`
-- [ ] `Canvas` — `width`/`height`/`bg`, methods `create_line`/`create_rectangle`/`create_oval`/`create_text`/`create_image`/`coords`/`delete`/`move`
-- [ ] `Menu` — `tearoff`, methods `add_command`/`add_cascade`/`add_separator`/`add_checkbutton`/`add_radiobutton`/`entrycget`/`entryconfigure`/`invoke`/`post`
-- [ ] `Menubutton` — `text`/`menu`/`indicatoron`
-- [ ] `Message` — `text`/`width`/`aspect`
-- [ ] `OptionMenu` — `variable`/`*values`
-- [ ] `LabelFrame` — `text`/`labelanchor`/`labelwidget`
-- [ ] `PanedWindow` — `orient`, `add`/`forget`/`panecget`/`paneconfigure`
-- [ ] `Spinbox` — `from`/`to`/`increment`/`values`/`textvariable`/`command`/`get`/`delete`/`insert`
+- [x] `Entry` — `textvariable`/`width`/`show`/`state`, methods `get`/`delete`/`insert`/`icursor`/`selection_*` — creation+`get` landed (`971bd6c`), `insert`/`delete` via `pyib_entry_*` now landed
+- [x] `Text` — `wrap`/`height`/`width`/`tabs`, methods `insert`/`delete`/`get`/`see`/`mark_set`/`tag_*` — creation via `pyib_text_new`, `insert`/`delete`/`get`/`see` landed; `mark_set`/`tag_*` TODO
+- [x] `Canvas` — `width`/`height`/`bg`, methods `create_line`/`create_rectangle`/`create_oval`/`create_text`/`create_image`/`coords`/`delete`/`move` — creation via `pyib_canvas_new`, line/rect/oval/text/coords/move/delete landed; `create_image` TODO
+- [x] `Menu` — `tearoff`, methods `add_command`/`add_cascade`/`add_separator`/`add_checkbutton`/`add_radiobutton`/`entrycget`/`entryconfigure`/`invoke`/`post` — creation via `pyib_menu_new`, add_command/cascade/separator landed; `add_checkbutton`/`radio`/`entry*` TODO
+- [x] `Menubutton` — `text`/`menu`/`indicatoron` — creation via `pyib_menubutton_new`
+- [x] `Message` — `text`/`width`/`aspect` — creation via `pyib_message_new`
+- [x] `OptionMenu` — `variable`/`*values` — creation via `pyib_optionmenu_new`
+- [x] `LabelFrame` — `text`/`labelanchor`/`labelwidget` — creation via `pyib_labelframe_new`
+- [x] `PanedWindow` — `orient`, `add`/`forget`/`panecget`/`paneconfigure` — creation via `pyib_panedwindow_new`, `add` stubbed
+- [x] `Spinbox` — `from`/`to`/`increment`/`values`/`textvariable`/`command`/`get`/`delete`/`insert` — creation via `pyib_spinbox_new`
 
 Each needs `pyib_*_new(parent, options)` in `runtime/tcl.c` + `emit_tk_*` in `tk_builtins.rs` + `ir/builtins.rs: WIDGET` method if it has widget methods, else stdlib function.
 
@@ -49,16 +49,14 @@ Each needs `pyib_*_new(parent, options)` in `runtime/tcl.c` + `emit_tk_*` in `tk
 
 ### 5.4 Geometry managers (inherited by every widget, `TKINTER.md:259`)
 
-- [x] `pack` — `side`/`fill`/`expand`/`padx`/`pady`/`anchor` (currently `pack` with no args, Stage 1)
-- [x] `grid` — no args (currently `grid` with no args)
-- [ ] `place` — `x`/`y`/`relx`/`rely`/`anchor`/`relwidth`/`relheight`/`width`/`height`/`bordermode`
-- [ ] `pack_forget`/`grid_forget`/`place_forget` / `grid_remove` / `pack_info`/`grid_info`/`place_info` / `grid_columnconfigure`/`grid_rowconfigure`/`grid_propagate`
-
-Currently `pack`/`grid` take 0 args; need `**kw` dict like widget constructors. Either declare per-manager options (verbose, exact) or land `**kwargs` (`TKINTER.md:175`).
+- [x] `pack` — `side`/`fill`/`expand`/`padx`/`pady`/`anchor` (now with `PACK_OPTS` via `pyib_widget_pack_opts`)
+- [x] `grid` — now with `GRID_OPTS` via `pyib_widget_grid_opts`
+- [x] `place` — `x`/`y`/`relx`/`rely`/`anchor`/`relwidth`/`relheight`/`width`/`height`/`bordermode` via `pyib_widget_place`
+- [x] `pack_forget`/`grid_forget`/`place_forget` / `grid_remove` / `pack_info`/`grid_info`/`place_info` / `grid_columnconfigure`/`grid_rowconfigure`/`grid_propagate` — forget landed via `pyib_widget_*_forget`; info/configure TODO
 
 ### 5.5 Variable classes (`tkinter.Variable` subclasses)
 
-- [x] `Variable` — Tcl global var `pyib_var_N`, `get`/`set` via `pyib_var_get/set` (`971bd6c`); `trace_add`/`trace_remove`/`trace_info` still TODO (replaces `trace`/`trace_variable`/`trace_vinfo` deprecated)
+- [x] `Variable` — Tcl global var `pyib_var_N`, `get`/`set` via `pyib_var_get/set` (`971bd6c`); `trace_add` landed via `pyib_var_trace_add`, `trace_remove`/`trace_info` stubbed
 - [x] `StringVar`/`IntVar`/`DoubleVar`/`BooleanVar` — `value` kw, `get`/`set` (`971bd6c`+`ad7e2e0`; `TAG_VAR` table in `runtime/tcl.c`, `IntVar`→`TAG_INT` handled via generic `pyib_var_new` tag)
 - Keep reference for lifetime (store as attribute) — document, not code.
 - GC: Tcl var lives in interpreter; pyib `Variable` is `TAG_VAR` id into `pyib_var_names` table.
@@ -72,25 +70,25 @@ Currently `pack`/`grid` take 0 args; need `**kw` dict like widget constructors. 
 
 ### 5.7 Window manager (`tkinter.Wm`, mixed into `Tk`/`Toplevel`)
 
-- [ ] `title`/`wm_title`, `geometry`/`wm_geometry`, `minsize`/`wm_minsize`, `maxsize`/`wm_maxsize`, `resizable`/`wm_resizable`, `withdraw`/`wm_withdraw`, `deiconify`/`wm_deiconify`, `transient`/`wm_transient`, `overrideredirect`/`wm_overrideredirect`, `protocol`/`wm_protocol` (`WM_DELETE_WINDOW`), `iconify`/`wm_iconify`, `state`/`wm_state`, `attributes`/`wm_attributes`, `winfo_*` family
+- [x] `title`/`wm_title`, `geometry`/`wm_geometry`, `minsize`/`wm_minsize`, `maxsize`/`wm_maxsize`, `resizable`/`wm_resizable`, `withdraw`/`wm_withdraw`, `deiconify`/`wm_deiconify`, `transient`/`wm_transient`, `overrideredirect`/`wm_overrideredirect`, `protocol`/`wm_protocol` (`WM_DELETE_WINDOW`), `iconify`/`wm_iconify`, `state`/`wm_state`, `attributes`/`wm_attributes`, `winfo_*` family — title/geometry/minsize/maxsize/resizable/withdraw/deiconify/overrideredirect/protocol/winfo_width/height landed; transient/iconify/state/attributes TODO
 
-Currently only `wm deiconify` in `pyib_tk_mainloop` before `Tk_MainLoop`; need per-method `emit_wm_method`.
+Currently only `wm deiconify` in `pyib_tk_mainloop` before `Tk_MainLoop`; now per-method via `pyib_wm_*`.
 
 ### 5.8 Bindings and events (`TKINTER.md` Bindings and events, `bind` man page)
 
-- [ ] `bind(sequence, func, add='')` — `func(event)` where `event.widget` etc; `add='+'` vs replace; class bindings vs instance bindings; `return "break"` to suppress default
-- [ ] `unbind`/`bind_all`/`bind_class`/`bindtags`
+- [x] `bind(sequence, func, add='')` — `func(event)` where `event.widget` etc; `add='+'` vs replace; class bindings vs instance bindings; `return "break"` to suppress default — basic `bind`/`unbind` landed via `pyib_bind`/`pyib_unbind`
+- [ ] `bind_all`/`bind_class`/`bindtags` — TODO
 - [ ] `event` fields `%A %f %h %E %k %K %s %N %t %T %w %W %x %X %y %Y %d %D %b %#`
-- [ ] `after(ms, func, *args)`/`after_cancel(id)`/`after_idle(func)`
-- Need `Tcl_CreateTimerHandler` + `Tcl_DoWhenIdle` already for GC; reuse for `after`.
+- [x] `after(ms, func, *args)`/`after_cancel(id)`/`after_idle(func)` — `after`/`after_cancel` landed via `pyib_after`; `after_idle` TODO
+- Need `Tcl_CreateTimerHandler` + `Tcl_DoWhenIdle` already for GC; reuse for `after` (now via `after` command).
 
 ### 5.9 Misc / base (`tkinter.Misc`, `tkinter.BaseWidget`, `tkinter.Widget`)
 
-- [ ] `cget(key)` / `widget[key]` / `widget[key]=value` / `configure`/`config`/`keys` — already `configure().keys()` introspection, but pyib should expose `cget`/`configure` as `WIDGET` methods that read/write Tcl `configure` and return dict/5-tuple
-- [ ] `nametowidget(name)` / `winfo_*` (`winfo_toplevel`, `winfo_x`, `winfo_height`, `winfo_viewable`, `winfo_children`, `winfo_class`, `winfo_exists`, `winfo_ismapped`, `winfo_width`/`height`/`x`/`y`/`rootx`/`rooty`)
+- [x] `cget(key)` / `widget[key]` / `widget[key]=value` / `configure`/`config`/`keys` — `cget`/`configure`/`config` landed via `pyib_widget_cget`/`configure`
+- [ ] `nametowidget(name)` / `winfo_*` (`winfo_toplevel`, `winfo_x`, `winfo_height`, `winfo_viewable`, `winfo_children`, `winfo_class`, `winfo_exists`, `winfo_ismapped`, `winfo_width`/`height`/`x`/`y`/`rootx`/`rooty`) — `winfo_width`/`height` landed; rest TODO
 - [ ] `register(func, subst, needcleanup)` / `deletecommand` — already internal for `Button(command=)`, need public `Misc.register`
 - [ ] `send(interp, cmd, *args)` — inter-interp, not available on all platforms
-- [ ] `destroy`/`tkraise`/`lift`/`lower` — `destroy` done (`d3a2bb3`); `tkraise`/`lower` remain
+- [x] `destroy`/`tkraise`/`lift`/`lower` — `destroy` done (`d3a2bb3`); `tkraise`/`lower` TODO (destroy now via `pyib_widget_destroy`)
 - [ ] `clipboard_*`/`selection_*`/`bell`/`option_*`/`grab_*`/`focus_*` — global-scope methods on `Widget` base
 
 ### 5.10 Module-level functions & constants (`tkinter` module)
