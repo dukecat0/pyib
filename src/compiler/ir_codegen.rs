@@ -950,6 +950,19 @@ ir::Inst::GetIter { iterable, .. } => {
                         .map_err(|msg| format!("{msg}"))?;
                     let class_receiver = tags.tag(*obj) == ir::tags::Tag::Class
                         && matches!(binding, MemberBinding::Static | MemberBinding::Class);
+                    if tags.tag(*obj) == ir::tags::Tag::Enum {
+                        let is_enum_method = state.classes.iter().any(|(cls, info)| {
+                            info.enum_kind.is_some()
+                                && state.resolve_member(cls, name, false).is_some()
+                        });
+                        if is_enum_method {
+                            continue;
+                        }
+                        return Err(format!(
+                            "'{name}' on a receiver inferred as {:?}",
+                            tags.tag(*obj)
+                        ));
+                    }
                     if !class_receiver && !tags.tag(*obj).could_be_object() {
                         return Err(format!(
                             "'{name}' on a receiver inferred as {:?}",
@@ -961,6 +974,16 @@ ir::Inst::GetIter { iterable, .. } => {
                     let qualname = resolve_ir_name(state, module, class);
                     if !state.classes.contains_key(&qualname) {
                         return Err(format!("'{class}' is not a class this program defines"));
+                    }
+                    if let Some(info) = state.classes.get(&qualname) {
+                        if info.enum_kind.is_some()
+                            && (info.methods.contains_key("_missing_")
+                                || info.unsupported.contains("_missing_"))
+                        {
+                            return Err(format!(
+                                "enum '{}' defines '_missing_', which pyib cannot model (lookup would call it)"
+                            , class));
+                        }
                     }
                     // The keywords have to name `__init__`'s parameters, and
                     // `__init__` may be inherited -- so through the MRO, the
@@ -975,6 +998,13 @@ ir::Inst::GetIter { iterable, .. } => {
                 }
                 ir::Inst::CallStatic { func: callee, kwnames, .. } => {
                     let qualname = resolve_ir_name(state, module, callee);
+                    if qualname == "enum:Enum"
+                        || qualname.ends_with(":Enum")
+                        || qualname.ends_with(".Enum")
+                        || callee == "Enum"
+                    {
+                        return Err("functional enum creation is not supported (use class syntax)".to_owned());
+                    }
                     if !state.functions.contains_key(&qualname) {
                         return Err(format!("call target '{callee}' is not a compiled unit"));
                     }
@@ -1070,6 +1100,9 @@ ir::Inst::GetIter { iterable, .. } => {
                 // has no such fallback, so the unit goes back to the emitter.
                 ir::Inst::LoadGlobal { name, .. } => {
                     let key = resolve_ir_name(state, module, name);
+                    if key == "enum:Enum" || key.ends_with(":Enum") || key.ends_with(".Enum") {
+                        return Err("functional enum creation is not supported (use class syntax)".to_owned());
+                    }
                     if !state.module_globals.contains_key(&key) {
                         return Err(format!("'{name}' has no module-global storage"));
                     }
@@ -1160,6 +1193,16 @@ ir::Inst::GetIter { iterable, .. } => {
                                 continue;
                             }
                             return Err(format!("'{name}' on a {receiver:?} cannot be assigned"));
+                        }
+                        let is_enum_property = state.classes.iter().any(|(cls, info)| {
+                            info.enum_kind.is_some()
+                                && state.resolve_member(cls, name, true).is_some()
+                        });
+                        if is_enum_property {
+                            if is_read {
+                                continue;
+                            }
+                            return Err(format!("'{name}' is a @property, which cannot be assigned"));
                         }
                         return Err(format!("'{name}' on a {receiver:?}"));
                     }

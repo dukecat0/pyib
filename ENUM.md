@@ -496,6 +496,22 @@ print(repr(P.R | P.W)) # <P.R|W: 3> — class once
 
 ## Stage 5 — where an enum stops being static
 
+> **Stage 5 landed.** Methods and `@property` on enums compile; the rest is
+> refused by name. `def describe(self)` on a `Color(Enum)` dispatches on the
+> packed `TAG_ENUM` payload the same way instance methods dispatch on
+> `TAG_OBJECT` (`member_implementations` over `ClassInfo.methods` already has
+> the table; only the tag and the class-id extraction are new). `@property`
+> and `enum.property` are the same — `decorators_before` now parses dotted
+> names (`enum.property`) so the synthetic `enum` module's `property` is
+> recognised, and `emit_property_load` / `GetAttr` take the `Enum` tag.
+> `_missing_`, `_generate_next_value_`, `__new__`, functional
+> `Enum("Color","RED GREEN")`, `boundary=`, and subclassing an enum with
+> members are refused by name (`cannot extend`, `functional enum creation`,
+> `defines '_missing_'` etc.). `tests/enum_methods.py` drives the two
+> supported shapes (including the `enum.property` spelling and multi-enum
+> dispatch); refusal shapes are `can_emit` / `check_enum_*` traps exercised
+> via `cargo run`.
+
 Everything above folds to constants. These do not, and each is a separate
 decision about whether to support it or name it:
 

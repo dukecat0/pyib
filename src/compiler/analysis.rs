@@ -891,6 +891,46 @@ pub(crate) fn check_property_setters(units: &[CodeUnit], classes: &HashMap<Strin
     Ok(())
 }
 
+pub(crate) fn check_enum_subclassing(classes: &HashMap<String, ClassInfo>) -> Result<(), String> {
+    for (class_name, info) in classes {
+        for base in &info.bases {
+            if let Some(base_info) = classes.get(base) {
+                if base_info.enum_kind.is_some() {
+                    let sub_simple = class_name.rsplit(':').next().unwrap_or(class_name);
+                    let base_simple = base.rsplit(':').next().unwrap_or(base);
+                    return Err(format!(
+                        "TypeError: <enum '{sub_simple}'> cannot extend <enum '{base_simple}'>"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_enum_dynamic_hooks(classes: &HashMap<String, ClassInfo>) -> Result<(), String> {
+    for (class_name, info) in classes {
+        if info.enum_kind.is_none() {
+            continue;
+        }
+        let simple = class_name.rsplit(':').next().unwrap_or(class_name);
+        if info.methods.contains_key("_generate_next_value_") {
+            return Err(format!(
+                "enum '{simple}' defines '_generate_next_value_', which pyib cannot model (use auto() instead)"
+            ));
+        }
+        if info.methods.contains_key("__new__") {
+            return Err(format!(
+                "enum '{simple}' defines '__new__', which pyib cannot model"
+            ));
+        }
+        // `_missing_` is handled at the lookup site (can_emit for Construct)
+        // so the error names the call rather than the class, matching CPython's
+        // hook semantics. No early error here.
+    }
+    Ok(())
+}
+
 pub(crate) fn check_import_shadowing(
     units: &[CodeUnit],
     aliases: &HashMap<String, String>,
@@ -1242,18 +1282,21 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                 // STORE_NAME follows a CALL rather than a MAKE_FUNCTION. The
                 // underlying function is still a normal unit; it is just read
                 // as an attribute instead of called.
-                Some(["property"]) if has_unit => {
+                // `enum.property` is the same — the synthetic `enum` module's
+                // `property` (ENUM.md Stage 5). A qualified name ending in
+                // `.property` is therefore treated the same as bare `property`.
+                Some([single]) if has_unit && (single == "property" || single.ends_with(".property")) => {
                     info.properties.insert(member, qualname);
                 }
                 // Structural, exactly as `@property` above is: the decorator's
                 // *name* is the whole of what pyib reads, and the function
                 // underneath is an ordinary unit. What the two change is the
                 // call, not the definition -- see `MemberBinding`.
-                Some(["staticmethod"]) if has_unit => {
+                Some([single]) if has_unit && single == "staticmethod" => {
                     info.statics.insert(member.clone());
                     info.methods.insert(member, qualname);
                 }
-                Some(["classmethod"]) if has_unit => {
+                Some([single]) if has_unit && single == "classmethod" => {
                     info.classmethods.insert(member.clone());
                     info.methods.insert(member, qualname);
                 }
@@ -1468,10 +1511,10 @@ pub(crate) fn detect_enum_kind(bases: &[String]) -> Option<EnumKind> {
 /// A parameterised decorator (`@lru_cache(maxsize=1)`) has its own `CALL`
 /// *before* `MAKE_FUNCTION`, so the walk lands on that call rather than on a
 /// name load and reports `None`, which is what leaves it unsupported.
-pub(crate) fn decorators_before<'a>(
-    significant: &[&'a PyInstruction],
+pub(crate) fn decorators_before(
+    significant: &[&PyInstruction],
     store_index: usize,
-) -> Option<Vec<&'a str>> {
+) -> Option<Vec<String>> {
     // One trailing CALL per decorator applied.
     let mut count = 0usize;
     while significant
@@ -1484,27 +1527,63 @@ pub(crate) fn decorators_before<'a>(
         return None;
     }
 
-    let make = significant.get(store_index.wrapping_sub(count + 1))?;
+    let make_idx = store_index.checked_sub(count + 1)?;
+    let make = significant.get(make_idx)?;
     if make.opname != "MAKE_FUNCTION" {
         return None;
     }
-    let code = significant.get(store_index.wrapping_sub(count + 2))?;
+    let annotated = make.arg.is_some_and(|flags| flags & 0x04 != 0);
+    let code_idx = make_idx.checked_sub(1)?;
+    let code = significant.get(code_idx)?;
     if code.opname != "LOAD_CONST" {
         return None;
     }
-    // MAKE_FUNCTION flag 0x04 means an annotations tuple was pushed before the
-    // code object, which shifts everything before it by one.
-    let annotated = make.arg.is_some_and(|flags| flags & 0x04 != 0);
-    let loads_end = store_index - count - 2 - usize::from(annotated);
-    let loads_start = loads_end.checked_sub(count)?;
-
-    let mut names = Vec::with_capacity(count);
-    for slot in loads_start..loads_end {
-        let load = significant.get(slot)?;
-        if !matches!(load.opname.as_str(), "LOAD_NAME" | "LOAD_GLOBAL") {
+    if annotated {
+        let ann = significant.get(code_idx - 1)?;
+        if ann.opname != "LOAD_CONST" {
             return None;
         }
-        names.push(load.argval.as_str()?);
+    }
+    // For annotated, decorators are before the annotations tuple.
+    let loads_end = if annotated {
+        code_idx.checked_sub(1)?
+    } else {
+        code_idx
+    };
+    // Scan backwards for contiguous LOAD_NAME / LOAD_GLOBAL / LOAD_ATTR.
+    let mut loads_start = loads_end;
+    while loads_start > 0 {
+        let op = significant.get(loads_start - 1)?.opname.as_str();
+        if matches!(op, "LOAD_NAME" | "LOAD_GLOBAL" | "LOAD_ATTR") {
+            loads_start -= 1;
+        } else {
+            break;
+        }
+    }
+    if loads_start == loads_end {
+        return None;
+    }
+    // Parse contiguous loads into qualified decorator names.
+    // Each decorator is LOAD_NAME/GLOBAL followed by zero or more LOAD_ATTR.
+    let mut names: Vec<String> = Vec::new();
+    let mut i = loads_start;
+    while i < loads_end {
+        let first = significant.get(i)?;
+        if !matches!(first.opname.as_str(), "LOAD_NAME" | "LOAD_GLOBAL") {
+            return None;
+        }
+        let mut qual = first.argval.as_str()?.to_owned();
+        i += 1;
+        while i < loads_end && significant.get(i)?.opname == "LOAD_ATTR" {
+            let attr = significant.get(i)?.argval.as_str()?;
+            qual.push('.');
+            qual.push_str(attr);
+            i += 1;
+        }
+        names.push(qual);
+    }
+    if names.len() != count {
+        return None;
     }
     Some(names)
 }
@@ -2079,7 +2158,6 @@ mod tests {
         let significant: Vec<&PyInstruction> = unit.instructions.iter().collect();
         let store_index = significant.len() - 1;
         decorators_before(&significant, store_index)
-            .map(|found| found.into_iter().map(str::to_owned).collect())
     }
 
     #[test]

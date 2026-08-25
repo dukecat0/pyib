@@ -1724,10 +1724,26 @@ pub(crate) fn emit_property_load<'ctx>(
     receiver: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
     let candidates = state.member_implementations(name, true);
+    let enum_indices: std::collections::HashSet<u64> = state
+        .classes
+        .values()
+        .filter(|info| info.enum_kind.is_some())
+        .map(|info| info.index)
+        .collect();
+    let all_enum = !candidates.is_empty() && candidates.iter().all(|(idx, _)| enum_indices.contains(idx));
+    let any_enum = candidates.iter().any(|(idx, _)| enum_indices.contains(idx));
+    if any_enum && !all_enum {
+        return Err(error_at(
+            instruction,
+            format!(
+                "'{name}' is a property of both enum and non-enum classes; one site cannot handle both"
+            ),
+        ));
+    }
     let call_args = [StackValueInfo {
         runtime: receiver,
         known_string_id: None,
-        known_tag: Some(TAG_OBJECT),
+        known_tag: Some(if all_enum { TAG_ENUM } else { TAG_OBJECT }),
         known_argparser_id: None,
     }];
 
@@ -1743,7 +1759,20 @@ pub(crate) fn emit_property_load<'ctx>(
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| error_at(instruction, "missing function while reading a property"))?;
-    let class_id = emit_object_class(state, unit, receiver)?;
+    let class_id = if all_enum {
+        let packed = float_to_i32(state, receiver.payload(), "property_enum_packed")?;
+        state
+            .builder
+            .build_right_shift(
+                packed,
+                state.i32_type.const_int(16, false),
+                false,
+                "property_enum_class_id",
+            )
+            .map_err(builder_error)?
+    } else {
+        emit_object_class(state, unit, receiver)?
+    };
     let result_ptr = state
         .builder
         .build_alloca(state.f64_type, "property_value")
@@ -2292,12 +2321,30 @@ pub(crate) fn emit_method_call<'ctx>(
     let binding = state
         .member_binding(name)
         .map_err(|msg| error_at(instruction, msg))?;
+    let enum_indices: std::collections::HashSet<u64> = state
+        .classes
+        .values()
+        .filter(|info| info.enum_kind.is_some())
+        .map(|info| info.index)
+        .collect();
+    let all_enum = receiver_class.is_none()
+        && !candidates.is_empty()
+        && candidates.iter().all(|(idx, _)| enum_indices.contains(idx));
+    let any_enum = candidates.iter().any(|(idx, _)| enum_indices.contains(idx));
+    if any_enum && !all_enum && receiver_class.is_none() {
+        return Err(error_at(
+            instruction,
+            format!(
+                "'{name}' is a method of both enum and non-enum classes; one site cannot handle both"
+            ),
+        ));
+    }
     let mut call_args = match binding {
         MemberBinding::Static => Vec::new(),
         MemberBinding::Instance => vec![StackValueInfo {
             runtime: receiver,
             known_string_id: None,
-            known_tag: Some(TAG_OBJECT),
+            known_tag: Some(if all_enum { TAG_ENUM } else { TAG_OBJECT }),
             known_argparser_id: None,
         }],
         MemberBinding::Class => {
@@ -2310,11 +2357,28 @@ pub(crate) fn emit_method_call<'ctx>(
             let class = match receiver_class.is_some() {
                 true => receiver.payload(),
                 false => {
-                    let id = emit_object_class(state, unit, receiver)?;
-                    state
-                        .builder
-                        .build_unsigned_int_to_float(id, state.f64_type, "classmethod_class")
-                        .map_err(builder_error)?
+                    if all_enum {
+                        let packed = float_to_i32(state, receiver.payload(), "classmethod_enum_packed")?;
+                        let id = state
+                            .builder
+                            .build_right_shift(
+                                packed,
+                                state.i32_type.const_int(16, false),
+                                false,
+                                "classmethod_enum_class",
+                            )
+                            .map_err(builder_error)?;
+                        state
+                            .builder
+                            .build_unsigned_int_to_float(id, state.f64_type, "classmethod_class")
+                            .map_err(builder_error)?
+                    } else {
+                        let id = emit_object_class(state, unit, receiver)?;
+                        state
+                            .builder
+                            .build_unsigned_int_to_float(id, state.f64_type, "classmethod_class")
+                            .map_err(builder_error)?
+                    }
                 }
             };
             vec![StackValueInfo {
@@ -2364,7 +2428,20 @@ pub(crate) fn emit_method_call<'ctx>(
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| error_at(instruction, "missing function while dispatching a method"))?;
-    let class_id = emit_object_class(state, unit, receiver)?;
+    let class_id = if all_enum {
+        let packed = float_to_i32(state, receiver.payload(), "dispatch_enum_packed")?;
+        state
+            .builder
+            .build_right_shift(
+                packed,
+                state.i32_type.const_int(16, false),
+                false,
+                "dispatch_enum_class_id",
+            )
+            .map_err(builder_error)?
+    } else {
+        emit_object_class(state, unit, receiver)?
+    };
     let result_ptr = state
         .builder
         .build_alloca(state.f64_type, "dispatch_value")

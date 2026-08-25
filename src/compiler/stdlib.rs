@@ -1038,6 +1038,9 @@ pub(crate) fn check_member(
     argc: Option<usize>,
     kwnames: &[String],
 ) -> Result<(), String> {
+    if qualified == "enum.Enum" || qualified.ends_with(".Enum") || qualified.ends_with(":Enum") {
+        return Err("functional enum creation is not supported (use class syntax)".to_owned());
+    }
     let (module, name) = split_qualified(qualified);
     let found = lookup_member(module, name)
         .ok_or_else(|| format!("builtin '{qualified}' is not implemented"))?;

@@ -270,6 +270,8 @@ fn compile_units_inner(
     // After the bases resolve, so a subclass's layout can inherit the
     // attributes its base's `__init__` sets.
     assign_attribute_slots(units, &mut classes);
+    check_enum_subclassing(&classes)?;
+    check_enum_dynamic_hooks(&classes)?;
     let uses_environ = units.iter().any(|unit| {
         unit.instructions.iter().any(|instr| {
             matches!(instr.opname.as_str(), "LOAD_ATTR" | "LOAD_METHOD")
