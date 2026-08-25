@@ -436,6 +436,20 @@ fn build_registry() -> Vec<StdlibModule> {
                 .posix()],
         ),
         module(
+            "random",
+            vec![
+                function("seed", Arity::Between(0, 1), TAG_NONE, emit_random_seed),
+                function("random", Arity::Exactly(0), TAG_FLOAT, emit_random_random),
+                function("uniform", Arity::Exactly(2), TAG_FLOAT, emit_random_uniform),
+                function("randint", Arity::Exactly(2), TAG_INT, emit_random_randint),
+                function("randrange", Arity::Between(1, 3), TAG_INT, emit_random_randrange),
+                untagged_function("choice", Arity::Exactly(1), emit_random_choice).with_lists(),
+                function("shuffle", Arity::Exactly(1), TAG_NONE, emit_random_shuffle).with_lists(),
+                function("sample", Arity::Exactly(2), TAG_LIST, emit_random_sample).with_lists(),
+                function("getrandbits", Arity::Exactly(1), TAG_INT, emit_random_getrandbits),
+            ],
+        ),
+        module(
             "pathlib",
             vec![
                 function("Path", Arity::AtLeast(1), TAG_PATH, call_pathlib_path)

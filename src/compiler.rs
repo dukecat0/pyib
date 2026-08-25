@@ -68,6 +68,7 @@ mod stdlib;
 mod string_methods;
 mod strings;
 mod tk_builtins;
+mod random_builtins;
 #[cfg(test)]
 pub(crate) mod testing;
 mod types;
@@ -107,4 +108,5 @@ use stdlib::*;
 use string_methods::*;
 use strings::*;
 use tk_builtins::*;
+use random_builtins::*;
 use types::*;

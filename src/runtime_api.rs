@@ -631,6 +631,16 @@ runtime_api! {
     fn pyib_tk_dialog_color(options: F64) -> F64;
     fn pyib_tk_dialog_messagebox(options: F64) -> F64;
     fn pyib_widget_call(widget: F64, method: F64, args: F64) -> F64;
+    // random -- runtime/random.c
+    fn pyib_random_seed(value: F64, tag: I32, has_value: I32) -> Void;
+    fn pyib_random_random() -> F64;
+    fn pyib_random_uniform(a: F64, b: F64) -> F64;
+    fn pyib_random_randint(a: F64, a_tag: I32, b: F64, b_tag: I32) -> F64;
+    fn pyib_random_randrange(start: F64, stop: F64, step: F64, has_stop: I32, has_step: I32) -> F64;
+    fn pyib_random_choice(seq: F64, out_tag: Ptr) -> F64;
+    fn pyib_random_shuffle(seq: F64) -> Void;
+    fn pyib_random_sample(seq: F64, k: I32) -> F64;
+    fn pyib_random_getrandbits(k: I32) -> F64;
 
     // `os.uname`, `os.times`, `os.getloadavg` -- runtime/os.c. Each fills a C
     // struct (`struct utsname`, `struct tms`) or a bare buffer, builds the

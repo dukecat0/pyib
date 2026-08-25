@@ -67,6 +67,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/os.c",
     "runtime/process.c",
     "runtime/tcl.c",
+    "runtime/random.c",
 ];
 
 fn tcl_available() -> Option<(String, String)> {
