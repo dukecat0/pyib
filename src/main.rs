@@ -285,8 +285,14 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
             profile.display()
         ));
     }
-    let status = command
-        .status()
+    // Captured rather than inherited: the error below is the only thing a
+    // caller sees, and "clang failed" without clang's own diagnosis has cost
+    // an hour of guessing at every link-level surprise -- an unknown -mcpu,
+    // a missing profile runtime, a linker that rejects one of the section
+    // flags. The last lines are what name the cause.
+    let output = command
+        .stderr(Stdio::piped())
+        .output()
         .map_err(|err| {
             if err.kind() == io::ErrorKind::NotFound {
                 io::Error::new(
@@ -298,9 +304,15 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
             }
         })?;
 
-    if !status.success() {
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: Vec<&str> = stderr.lines().rev().take(6).collect();
+        let mut detail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+        if detail.is_empty() {
+            detail = "(clang wrote nothing to stderr)".to_owned();
+        }
         return Err(io::Error::other(format!(
-            "clang failed while producing {}",
+            "clang failed while producing {}:\n{detail}",
             output_path.display()
         ))
         .into());
@@ -337,10 +349,15 @@ fn train_profile(
     let result = (|| {
         // 1. Instrumented link.
         let mut build = clang(&train_binary);
-        build.arg("-fprofile-instr-generate");
-        let status = build.status().map_err(|err| err.to_string())?;
-        if !status.success() {
-            return Err("instrumented link failed".to_owned());
+        build.arg("-fprofile-instr-generate").stderr(Stdio::piped());
+        let built = build.output().map_err(|err| err.to_string())?;
+        if !built.status.success() {
+            let stderr = String::from_utf8_lossy(&built.stderr);
+            let tail: Vec<&str> = stderr.lines().rev().take(4).collect();
+            return Err(format!(
+                "instrumented link failed: {}",
+                tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+            ));
         }
 
         // 2. Run it. No arguments, empty stdin, output discarded: only the

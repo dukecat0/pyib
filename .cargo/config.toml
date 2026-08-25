@@ -8,5 +8,12 @@
 # surfaces as an ICE in `check_mod_deathness` that names no source location, so
 # it costs a bisect to attribute. Any explicit width takes the renderer down a
 # different path and avoids it.
-[build]
-rustflags = ["--diagnostic-width=120"]
+#
+# This lives under [term], NOT [build] rustflags, and the difference bit once:
+# newer cargo forwards `--diagnostic-width <tty-width>` to rustc itself
+# whenever stderr is a terminal, so a copy in rustflags arrived *second* and
+# rustc refused the duplicate option, breaking every interactive build. An
+# explicit [term].width makes cargo emit exactly one flag, at the pinned
+# value, on a terminal or off one.
+[term]
+width = 120
