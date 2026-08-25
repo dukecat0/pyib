@@ -120,6 +120,9 @@ def main() -> int:
         "bench_summary.py",
         "bench_compare.py",
         "bench_memory.py",
+        # Times pyib against its own PYIB_PGO=1 builds; it compiles nothing
+        # worth diffing. See the file's header.
+        "bench_pgo.py",
         MEMORY_HARNESS,
         # Asserts exit codes and stderr rather than stdout, so it cannot be a
         # differential test -- see the file's header.

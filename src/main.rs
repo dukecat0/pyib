@@ -10,7 +10,9 @@ use std::error::Error;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 fn main() {
     if let Err(err) = run() {
@@ -140,103 +142,148 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
         true => None,
         false => Some(runtime::archive_path()?),
     };
-    let mut command = Command::new("clang");
-    // The level clang links at, overridable with `PYIB_CLANG_OPT` so it can be
-    // moved independently of the module pipeline in `optimize_module_for_output`
-    // and the two measured apart. Codon links at `-O3`. Split on whitespace so
-    // an override can carry several flags.
-    let clang_opt =
-        std::env::var("PYIB_CLANG_OPT").unwrap_or_else(|_| "-O2".to_owned());
-    for flag in clang_opt.split_whitespace() {
-        command.arg(flag);
-    }
-    // Codegen for the machine the program will run on, not the baseline ISA --
-    // the same decision `optimize_module_for_output` makes for the module's own
-    // pass pipeline. Auto-vectorization of string scans and container loops is
-    // what this buys; a cross-compile target can override it through
-    // `PYIB_CLANG_OPT="-O2 -mcpu=generic"`.
-    command.arg("-mcpu=native");
-    // A non-Apple clang (Homebrew LLVM) has no default SDK and guesses
-    // CommandLineTools' path, which does not exist on a machine that has full
-    // Xcode instead -- the link then dies with "library 'System' not found".
-    // Pin the sysroot from xcrun so `clang` works whichever toolchain provides
-    // the SDK. An Apple clang already knows its own sysroot and ignores the
-    // explicit one, so this is a no-op there.
-    #[cfg(target_os = "macos")]
-    if let Some(sdk) = macos_sdk_path() {
-        command.arg("-isysroot").arg(sdk);
-    }
-    // A pyib built with `PYIB_SANITIZE=1` carries an instrumented runtime, so
-    // every program it compiles has to link the sanitizer runtime that
-    // instrumentation calls into. Set at build time rather than read from the
-    // environment here: the two have to agree, and the archive was already
-    // decided when pyib was built.
-    #[cfg(pyib_sanitize)]
-    command
-        .arg("-fsanitize=address,undefined")
-        .arg("-fno-omit-frame-pointer")
-        .arg("-fno-sanitize-recover=all");
-    command
-        // Per-function sections on the generated module too, not just on the
-        // runtime archive (see build.rs) -- a unit whose only caller was
-        // constant-folded away is otherwise kept for the same reason.
-        .arg("-ffunction-sections")
-        .arg("-fdata-sections")
-        // With the runtime linked in as bitcode the module carries the triple
-        // the *build-time* clang normalised for this host, and the clang running
-        // now may spell the same host differently -- `x86_64-pc-linux-gnu`
-        // against `x86_64-unknown-linux-gnu` on the machine this was written on.
-        // Clang overrides the module's triple with its own and warns; the
-        // override is what we want, and the warning is on every compile.
-        .arg("-Wno-override-module")
-        .arg("-x")
-        .arg("ir")
-        .arg(ir_path);
-    if let Some(archive) = &runtime_archive {
-        // `-x` sticks to every input after it, so the archive needs the kind
-        // reset or clang tries to parse `!<arch>` as LLVM IR.
-        command.arg("-x").arg("none").arg(archive);
-    }
-    // Tk: only when the program imported `tkinter`. The import set is known
-    // before clang runs (`pruning.rs` already decided which modules are compiled
-    // in), so the flags are a lookup, not an analysis. A program that never uses
-    // tkinter must not link Tcl -- `TKINTER.md: Paying the cost...` and the
-    // `otool -L` check there. The IR is the cheapest place to look: a tkinter
-    // program calls `pyib_tk_new`/`pyib_label_new` etc.
-    if ir_needs_tk(ir_path) {
-        if let Some(args) = tcl_link_args() {
-            for arg in args {
-                command.arg(arg);
+    // One builder for the whole clang invocation, because `PYIB_PGO=1` needs it
+    // twice: once to link the instrumented *training* binary, once for the real
+    // one. Everything here derives from the IR, so both links agree by
+    // construction.
+    let clang = |output: &Path| -> Command {
+        let mut command = Command::new("clang");
+        // The level clang links at, overridable with `PYIB_CLANG_OPT` so it can be
+        // moved independently of the module pipeline in `optimize_module_for_output`
+        // and the two measured apart. Codon links at `-O3`. Split on whitespace so
+        // an override can carry several flags.
+        let clang_opt =
+            std::env::var("PYIB_CLANG_OPT").unwrap_or_else(|_| "-O2".to_owned());
+        for flag in clang_opt.split_whitespace() {
+            command.arg(flag);
+        }
+        // Codegen for the machine the program will run on, not the baseline ISA --
+        // the same decision `optimize_module_for_output` makes for the module's own
+        // pass pipeline. Auto-vectorization of string scans and container loops is
+        // what this buys; a cross-compile target can override it through
+        // `PYIB_CLANG_OPT="-O2 -mcpu=generic"`.
+        command.arg("-mcpu=native");
+        // A non-Apple clang (Homebrew LLVM) has no default SDK and guesses
+        // CommandLineTools' path, which does not exist on a machine that has full
+        // Xcode instead -- the link then dies with "library 'System' not found".
+        // Pin the sysroot from xcrun so `clang` works whichever toolchain provides
+        // the SDK. An Apple clang already knows its own sysroot and ignores the
+        // explicit one, so this is a no-op there.
+        #[cfg(target_os = "macos")]
+        if let Some(sdk) = macos_sdk_path() {
+            command.arg("-isysroot").arg(sdk);
+        }
+        // A pyib built with `PYIB_SANITIZE=1` carries an instrumented runtime, so
+        // every program it compiles has to link the sanitizer runtime that
+        // instrumentation calls into. Set at build time rather than read from the
+        // environment here: the two have to agree, and the archive was already
+        // decided when pyib was built.
+        #[cfg(pyib_sanitize)]
+        command
+            .arg("-fsanitize=address,undefined")
+            .arg("-fno-omit-frame-pointer")
+            .arg("-fno-sanitize-recover=all");
+        command
+            // Per-function sections on the generated module too, not just on the
+            // runtime archive (see build.rs) -- a unit whose only caller was
+            // constant-folded away is otherwise kept for the same reason.
+            .arg("-ffunction-sections")
+            .arg("-fdata-sections")
+            // With the runtime linked in as bitcode the module carries the triple
+            // the *build-time* clang normalised for this host, and the clang running
+            // now may spell the same host differently -- `x86_64-pc-linux-gnu`
+            // against `x86_64-unknown-linux-gnu` on the machine this was written on.
+            // Clang overrides the module's triple with its own and warns; the
+            // override is what we want, and the warning is on every compile.
+            .arg("-Wno-override-module")
+            .arg("-x")
+            .arg("ir")
+            .arg(ir_path);
+        if let Some(archive) = &runtime_archive {
+            // `-x` sticks to every input after it, so the archive needs the kind
+            // reset or clang tries to parse `!<arch>` as LLVM IR.
+            command.arg("-x").arg("none").arg(archive);
+        }
+        // Tk: only when the program imported `tkinter`. The import set is known
+        // before clang runs (`pruning.rs` already decided which modules are compiled
+        // in), so the flags are a lookup, not an analysis. A program that never uses
+        // tkinter must not link Tcl -- `TKINTER.md: Paying the cost...` and the
+        // `otool -L` check there. The IR is the cheapest place to look: a tkinter
+        // program calls `pyib_tk_new`/`pyib_label_new` etc.
+        if ir_needs_tk(ir_path) {
+            if let Some(args) = tcl_link_args() {
+                for arg in args {
+                    command.arg(arg);
+                }
             }
         }
-    }
-    // Readline: same shape as the Tcl block above. `ir_needs_readline` greps
-    // for a symbol only a readline-configuring program calls, so nothing else
-    // pays the link -- and on a machine without the library the stub runtime
-    // references no readline symbols, so every other program still links.
-    if ir_needs_readline(ir_path) {
-        if let Some(args) = readline_link_args() {
-            for arg in args {
-                command.arg(arg);
+        // Readline: same shape as the Tcl block above. `ir_needs_readline` greps
+        // for a symbol only a readline-configuring program calls, so nothing else
+        // pays the link -- and on a machine without the library the stub runtime
+        // references no readline symbols, so every other program still links.
+        if ir_needs_readline(ir_path) {
+            if let Some(args) = readline_link_args() {
+                for arg in args {
+                    command.arg(arg);
+                }
             }
         }
-    }
-    command.arg("-o").arg(output_path);
-    // math intrinsics (e.g. llvm.floor.f64) lower to libm calls; on macOS and
-    // Windows these live in the default system libraries, but ELF targets need
-    // libm linked explicitly.
-    if !cfg!(any(target_os = "macos", target_os = "windows")) {
-        command.arg("-lm");
-    }
+        command.arg("-o").arg(output);
+        // math intrinsics (e.g. llvm.floor.f64) lower to libm calls; on macOS and
+        // Windows these live in the default system libraries, but ELF targets need
+        // libm linked explicitly.
+        if !cfg!(any(target_os = "macos", target_os = "windows")) {
+            command.arg("-lm");
+        }
 
-    // Drop the sections nothing reaches. The spelling is per linker: ld64 calls
-    // it -dead_strip, ELF linkers --gc-sections. Windows is left alone because
-    // the MSVC linker's equivalent (/OPT:REF) is already on for an optimised
-    // link and would reject the GNU spelling.
-    if cfg!(target_os = "macos") {
-        command.arg("-Wl,-dead_strip");
-    } else if !cfg!(target_os = "windows") {
-        command.arg("-Wl,--gc-sections");
+        // Drop the sections nothing reaches. The spelling is per linker: ld64 calls
+        // it -dead_strip, ELF linkers --gc-sections. Windows is left alone because
+        // the MSVC linker's equivalent (/OPT:REF) is already on for an optimised
+        // link and would reject the GNU spelling.
+        if cfg!(target_os = "macos") {
+            command.arg("-Wl,-dead_strip");
+        } else if !cfg!(target_os = "windows") {
+            command.arg("-Wl,--gc-sections");
+        }
+        command
+    };
+
+    // Profile-guided optimization, opt-in with `PYIB_PGO=1`. Clang's IR-level
+    // PGO fits this pipeline exactly: the same `.ll` is linked twice, first
+    // with `-fprofile-instr-generate`, and the training run's profile feeds the
+    // final link through `-fprofile-instr-use`. Branch-layout decisions and
+    // inlining thresholds then come from how the program actually ran rather
+    // than from static heuristics -- which is most of what is left on the table
+    // now that codegen targets the host CPU.
+    //
+    // Training runs the *program itself*, no arguments and empty stdin, so the
+    // profile describes its real hot paths; a workload-shaped run is the
+    // standard way to use PGO and this is that. Two shapes are skipped:
+    // tkinter programs (the training run would open windows and block) and,
+    // implicitly, anything whose behaviour depends on argv. A failure at any
+    // stage degrades to an ordinary build -- usually a missing profile runtime
+    // (`libclang-rt-*-dev`) -- rather than failing the compile.
+    // Filled by the training run when `PYIB_PGO=1`; `Some` adds
+    // `-fprofile-instr-use` to the final link.
+    let mut pgo_profile: Option<PathBuf> = None;
+    if std::env::var("PYIB_PGO").is_ok_and(|value| value == "1") && !ir_needs_tk(ir_path) {
+        match train_profile(&clang, output_path) {
+            Ok(profile) => {
+                // Only the final link reads the profile; the flag is what turns
+                // instrumentation off and interpretation on.
+                pgo_profile = Some(profile);
+            }
+            Err(err) => {
+                eprintln!("pyib: PGO skipped ({err}); linking without a profile");
+            }
+        }
+    }
+    let mut command = clang(output_path);
+    if let Some(profile) = &pgo_profile {
+        command.arg(format!(
+            "-fprofile-instr-use={}",
+            profile.display()
+        ));
     }
     let status = command
         .status()
@@ -259,7 +306,108 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
         .into());
     }
 
+    // The profile served its purpose; the binary is standalone.
+    if let Some(profile) = &pgo_profile {
+        let _ = fs::remove_file(profile);
+    }
+
     Ok(())
+}
+
+/// How long the training run may take before it is killed and PGO abandoned.
+/// The benchmark corpus tops out around twenty seconds under CPython; twice
+/// that is generous, and a hung program must not hang the compile.
+const TRAIN_TIMEOUT: u64 = 120;
+
+/// Link an instrumented copy of the program, run it, merge its profile, and
+/// return the profdata path. Every failure is soft: the caller links without
+/// PGO rather than failing the compile.
+///
+/// The training binary and raw profile are deleted on both paths; the merged
+/// profile is deleted by the caller once the final link is done -- or leaked,
+/// when that link fails, which keeps it available for a manual retry.
+fn train_profile(
+    clang: &dyn Fn(&Path) -> Command,
+    output_path: &Path,
+) -> Result<PathBuf, String> {
+    let train_binary = sibling_path(output_path, "pgo_train");
+    let profraw = sibling_path(output_path, "pgo.profraw");
+    let profdata = sibling_path(output_path, "profdata");
+
+    let result = (|| {
+        // 1. Instrumented link.
+        let mut build = clang(&train_binary);
+        build.arg("-fprofile-instr-generate");
+        let status = build.status().map_err(|err| err.to_string())?;
+        if !status.success() {
+            return Err("instrumented link failed".to_owned());
+        }
+
+        // 2. Run it. No arguments, empty stdin, output discarded: only the
+        // counters matter.
+        let mut run = Command::new(&train_binary);
+        run.env("LLVM_PROFILE_FILE", &profraw)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // The program may read files relative to where it sits, as the test
+            // corpus's own runs do.
+            .current_dir(train_binary.parent().unwrap_or(Path::new(".")));
+        let mut child = run.spawn().map_err(|err| format!("training run: {err}"))?;
+        match wait_up_to(&mut child, TRAIN_TIMEOUT) {
+            Some(status) if status.success() => {}
+            Some(_) => return Err("training run exited non-zero".to_owned()),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "training run exceeded {TRAIN_TIMEOUT}s and was killed"
+                ));
+            }
+        }
+        if !profraw.exists() {
+            return Err("no profile was written".to_owned());
+        }
+
+        // 3. Merge. `llvm-profdata` ships with clang; the CI puts LLVM's bin
+        // directory on PATH for exactly this kind of companion tool.
+        let merge = Command::new("llvm-profdata")
+            .args(["merge", "-o"])
+            .arg(&profdata)
+            .arg(&profraw)
+            .status()
+            .map_err(|_| "llvm-profdata not found in PATH".to_owned())?;
+        if !merge.success() {
+            return Err("llvm-profdata merge failed".to_owned());
+        }
+        Ok(profdata)
+    })();
+
+    let _ = fs::remove_file(&train_binary);
+    let _ = fs::remove_file(&profraw);
+    result
+}
+
+/// `<stem>.<tag>` beside `path`, whatever the platform's extension rules are.
+fn sibling_path(path: &Path, tag: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{tag}"));
+    path.with_file_name(name)
+}
+
+/// `Some(exit)` when the child finished inside the budget, `None` on timeout.
+/// `std` has no wait-with-timeout, so this polls.
+fn wait_up_to(child: &mut Child, seconds: u64) -> Option<ExitStatus> {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
 }
 
 fn ir_needs_tk(ir_path: &Path) -> bool {

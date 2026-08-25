@@ -59,6 +59,8 @@ HARNESSES = {
     "run_compare.py",
     "bench_summary.py",
     "bench_compare.py",
+    "bench_pgo.py",
+    "bench_memory.py",
     "memory_growth.py",
 }
 
