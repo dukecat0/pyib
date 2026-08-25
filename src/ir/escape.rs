@@ -1,6 +1,7 @@
 //! Where an allocation dies.
 //!
-//! MEMORY.md stage 2, and reporting only: nothing here changes what is emitted.
+//! What MEMORY.md's *Layer 0 — regions* calls the tracking gate. Reporting
+//! only: nothing here changes what is emitted.
 //! The question it answers, per allocation, is whether the value can still be
 //! reached after the region that made it ends — because that is exactly the
 //! condition under which rolling the region back would free something live.

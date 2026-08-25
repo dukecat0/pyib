@@ -496,7 +496,7 @@ The design is instead **regions, and no per-store cost**:
   buffers freed, row handed back to its table's free list. There is no bump
   pointer and no promotion. What escapes is simply *not tracked*, which is the
   conservative direction and the reason a collector cannot run just anywhere —
-  see MEMORY.md's stage 5.
+  see MEMORY.md, *Where a safepoint goes*.
 - Where a region cannot reach — a module body, where every binding is a global
   — a mark-sweep runs at the header of each loop, which is the one place no
   user frame is on the stack and the live set is therefore enumerable.

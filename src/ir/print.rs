@@ -335,7 +335,7 @@ pub fn print_func(func: &Func) -> String {
 /// Derived from the `Program` the compile itself used, which is the point -- the
 /// report exists to make the lattice checkable against a real program, and a
 /// report assembled from a second lowering was checking a different program.
-/// What becomes of each allocation, for the report. MEMORY.md stage 2.
+/// What becomes of each allocation, for the report. See MEMORY.md, *Layer 0*.
 ///
 /// Counts first, then a line per allocation that outlives something -- the ones
 /// that die with their region need no explanation and there are many of them.

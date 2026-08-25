@@ -344,10 +344,12 @@ constructor, but on the *enum* tables rather than on `__init__`. The IR for
 the canonical-member array.
 
 `Color(99)` raises `ValueError: 99 is not a valid Color`. Transcribe the
-message; it names the class. The check is `emit_trap` with that string, not an
-exception — pyib has no catchable `ValueError` until `MEMORY.md` Stage 5 —
-so the message must be interned via `intern_string` before the string table
-freezes, exactly as the exception message texts are in `entry.rs:707`.
+message; it names the class. **A catchable `ValueError` works today** —
+`raise ValueError(...)` inside `try`/`except` compiles and catches — so raise
+rather than `emit_trap`, and `Color(99)` stays catchable as CPython's is. The
+message is a constant, so it must be interned via `intern_string` before the
+string table freezes, exactly as the exception message texts are in
+`entry.rs:707`.
 
 `__members__` is a `MappingProxyType` in CPython, but every use pyib needs
 (`list(...)`, iteration, `len`, `in`) is satisfied by a fresh `TAG_DICT` or

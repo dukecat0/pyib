@@ -1313,7 +1313,7 @@ static int32_t pyib_objects_free_head = -1;
 /* Out of line for the reason `slots_fresh_row` is: a free-list path and a
  * growth path together push the caller past the inliner's threshold, and
  * `pyib_object_new` staying inlined into generated code is worth more than the
- * call this costs. See MEMORY.md stage 4, where that trade was learned twice. */
+ * call this costs. See MEMORY.md, *Layer 1 — id reuse*. */
 __attribute__((noinline)) static int32_t object_fresh_row(void) {
     int32_t id = pyib_next_object_id;
     if (id >= pyib_object_table_capacity) {
