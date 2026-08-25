@@ -248,7 +248,7 @@ static void ensure_interp(void) {
             // Stage 4 idle GC disabled for window-show debug — min.c shows without it.
             // Tcl_DoWhenIdle(pyib_tcl_idle_gc, NULL);
         } else {
-            fprintf(stderr, "pyib: Tk_Init: %s\n", Tcl_GetStringResult(pyib_interp));
+            pyib_tk_ready = false;
         }
     }
 }
