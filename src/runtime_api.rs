@@ -509,6 +509,12 @@ runtime_api! {
     fn pyib_var_set(var: F64, value: F64, tag: I32) -> Void;
     fn pyib_entry_new(parent: F64, options: F64) -> F64;
     fn pyib_entry_get(entry: F64) -> F64;
+    fn pyib_checkbutton_new(parent: F64, options: F64) -> F64;
+    fn pyib_radiobutton_new(parent: F64, options: F64) -> F64;
+    fn pyib_scale_new(parent: F64, options: F64) -> F64;
+    fn pyib_listbox_new(parent: F64, options: F64) -> F64;
+    fn pyib_scrollbar_new(parent: F64, options: F64) -> F64;
+    fn pyib_toplevel_new(parent: F64, options: F64) -> F64;
     fn pyib_tk_mainloop(widget: F64) -> Void;
     fn pyib_widget_path(widget: F64) -> F64;
 

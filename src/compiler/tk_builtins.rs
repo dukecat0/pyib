@@ -102,6 +102,31 @@ const ENTRY_OPTS: &[&str] = &[
     "width", "textvariable", "bg", "background", "fg", "foreground", "relief", "borderwidth", "bd",
     "font", "show", "state", "justify",
 ];
+const CHECKBUTTON_OPTS: &[&str] = &[
+    "text", "variable", "onvalue", "offvalue", "command", "width", "height", "bg", "background", "fg",
+    "foreground", "relief", "borderwidth", "bd", "anchor", "justify", "font", "padx", "pady",
+    "wraplength", "state", "indicatoron", "selectcolor",
+];
+const RADIOBUTTON_OPTS: &[&str] = &[
+    "text", "variable", "value", "command", "width", "height", "bg", "background", "fg", "foreground",
+    "relief", "borderwidth", "bd", "anchor", "justify", "font", "padx", "pady", "wraplength", "state",
+    "indicatoron", "selectcolor",
+];
+const SCALE_OPTS: &[&str] = &[
+    "from_", "from", "to", "orient", "variable", "command", "width", "bg", "background", "fg",
+    "foreground", "relief", "borderwidth", "bd", "font", "state", "length", "sliderlength", "showvalue",
+    "resolution", "tickinterval",
+];
+const LISTBOX_OPTS: &[&str] = &[
+    "height", "width", "bg", "background", "fg", "foreground", "relief", "borderwidth", "bd", "font",
+    "selectmode", "state", "activestyle",
+];
+const SCROLLBAR_OPTS: &[&str] = &[
+    "orient", "command", "width", "bg", "background", "relief", "borderwidth", "bd",
+];
+const TOPLEVEL_OPTS: &[&str] = &[
+    "bg", "background", "relief", "borderwidth", "bd", "padx", "pady",
+];
 const VAR_OPTS: &[&str] = &["value"];
 
 /// `tkinter.Label(master, text="")`.
@@ -227,6 +252,206 @@ pub(crate) fn emit_entry_new<'ctx>(
         .try_as_basic_value()
         .basic()
         .ok_or_else(|| "pyib_entry_new returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(widget, tag_const(state, TAG_WIDGET)))
+}
+
+pub(crate) fn emit_checkbutton_new<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let positional = args.len() - names.len();
+    if positional != 1 {
+        return Err(error_at(
+            instruction,
+            format!("Checkbutton() takes exactly one positional argument (master), got {positional}"),
+        ));
+    }
+    let parent = args[0].runtime;
+    let opts = build_tk_options(state, names, args, positional, CHECKBUTTON_OPTS)
+        .map_err(|e| error_at(instruction, format!("Checkbutton() {e}")))?;
+    let widget = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_checkbutton_new"),
+            &[parent.payload().into(), opts.into()],
+            "checkbutton_new",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_checkbutton_new returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(widget, tag_const(state, TAG_WIDGET)))
+}
+
+pub(crate) fn emit_radiobutton_new<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let positional = args.len() - names.len();
+    if positional != 1 {
+        return Err(error_at(
+            instruction,
+            format!("Radiobutton() takes exactly one positional argument (master), got {positional}"),
+        ));
+    }
+    let parent = args[0].runtime;
+    let opts = build_tk_options(state, names, args, positional, RADIOBUTTON_OPTS)
+        .map_err(|e| error_at(instruction, format!("Radiobutton() {e}")))?;
+    let widget = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_radiobutton_new"),
+            &[parent.payload().into(), opts.into()],
+            "radiobutton_new",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_radiobutton_new returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(widget, tag_const(state, TAG_WIDGET)))
+}
+
+pub(crate) fn emit_scale_new<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let positional = args.len() - names.len();
+    if positional != 1 {
+        return Err(error_at(
+            instruction,
+            format!("Scale() takes exactly one positional argument (master), got {positional}"),
+        ));
+    }
+    let parent = args[0].runtime;
+    // Normalize from_ -> from for Tcl
+    let mut norm_names = names.to_owned();
+    for n in &mut norm_names {
+        if n == "from_" {
+            *n = "from".to_owned();
+        }
+    }
+    let opts = build_tk_options(state, &norm_names, args, positional, SCALE_OPTS)
+        .map_err(|e| error_at(instruction, format!("Scale() {e}")))?;
+    let widget = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_scale_new"),
+            &[parent.payload().into(), opts.into()],
+            "scale_new",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_scale_new returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(widget, tag_const(state, TAG_WIDGET)))
+}
+
+pub(crate) fn emit_listbox_new<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let positional = args.len() - names.len();
+    if positional != 1 {
+        return Err(error_at(
+            instruction,
+            format!("Listbox() takes exactly one positional argument (master), got {positional}"),
+        ));
+    }
+    let parent = args[0].runtime;
+    let opts = build_tk_options(state, names, args, positional, LISTBOX_OPTS)
+        .map_err(|e| error_at(instruction, format!("Listbox() {e}")))?;
+    let widget = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_listbox_new"),
+            &[parent.payload().into(), opts.into()],
+            "listbox_new",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_listbox_new returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(widget, tag_const(state, TAG_WIDGET)))
+}
+
+pub(crate) fn emit_scrollbar_new<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let positional = args.len() - names.len();
+    if positional != 1 {
+        return Err(error_at(
+            instruction,
+            format!("Scrollbar() takes exactly one positional argument (master), got {positional}"),
+        ));
+    }
+    let parent = args[0].runtime;
+    let opts = build_tk_options(state, names, args, positional, SCROLLBAR_OPTS)
+        .map_err(|e| error_at(instruction, format!("Scrollbar() {e}")))?;
+    let widget = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_scrollbar_new"),
+            &[parent.payload().into(), opts.into()],
+            "scrollbar_new",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_scrollbar_new returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(widget, tag_const(state, TAG_WIDGET)))
+}
+
+pub(crate) fn emit_toplevel_new<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    // Toplevel(master=None) — master is optional, defaults to root "."
+    let positional = args.len() - names.len();
+    let (parent, opts) = if positional == 1 {
+        (args[0].runtime, build_tk_options(state, names, args, positional, TOPLEVEL_OPTS).map_err(|e| error_at(instruction, format!("Toplevel() {e}")))?)
+    } else if positional == 0 {
+        // No parent given — use root "." via pyib_tk_new id 0? Instead pass 0.0 as parent sentinel and let runtime handle.
+        let dummy = RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_WIDGET));
+        (dummy, build_tk_options(state, names, args, positional, TOPLEVEL_OPTS).map_err(|e| error_at(instruction, format!("Toplevel() {e}")))?)
+    } else {
+        return Err(error_at(instruction, format!("Toplevel() takes at most one positional argument (master), got {positional}")));
+    };
+    let widget = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_toplevel_new"),
+            &[parent.payload().into(), opts.into()],
+            "toplevel_new",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_toplevel_new returned void".to_owned())?
         .into_float_value();
     Ok(RuntimeValue::new(widget, tag_const(state, TAG_WIDGET)))
 }

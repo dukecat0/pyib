@@ -15,7 +15,7 @@ Each is `STDLIB.md` row + `src/compiler/tk_builtins.rs` arm + `runtime/tcl.c` `T
 ### 5.1 Toplevel widgets (inherits Wm)
 
 - [x] `Tk` — `Tcl_CreateInterp`/`Tcl_Init`/`Tk_Init`, path `.`, `Tcl_FindExecutable(NULL)` (`66b686f`)
-- [ ] `Toplevel` — `toplevel .wN`, Wm methods (`title`, `geometry`, `minsize`/`maxsize`, `resizable`, `withdraw`/`deiconify`, `transient`, `overrideredirect`, `protocol WM_DELETE_WINDOW`)
+- [x] `Toplevel` — `toplevel .wN` (`ad7e2e0`+), creation via `pyib_toplevel_new`; Wm methods (`title`, `geometry`, `minsize`/`maxsize`, `resizable`, `withdraw`/`deiconify`, `transient`, `overrideredirect`, `protocol WM_DELETE_WINDOW`) still TODO
 - [ ] `tkinter.Tk` vs `tkinter.Toplevel` as classes (currently `Tk` is function returning `WIDGET`, not class; `isinstance` not needed for hello)
 
 ### 5.2 Classic widget classes (`tkinter.Widget` subclasses)
@@ -23,12 +23,12 @@ Each is `STDLIB.md` row + `src/compiler/tk_builtins.rs` arm + `runtime/tcl.c` `T
 - [x] `Frame` — no `-text`, `width`/`height`/`bg`/`relief`/`bd` (`a313bca`)
 - [x] `Label` — `text`/`width`/`height`/`bg`/`fg`/`anchor`/`justify`/`font`/`wraplength`/`padx`/`pady`/`relief`/`bd`
 - [x] `Button` — same as Label + `command` (plain-function, capturing lambda refused at runtime `Button(command=lambda capturing) not yet supported`)
-- [ ] `Checkbutton` — `text`/`variable` (`BooleanVar`/`IntVar`)/`onvalue`/`offvalue`/`command`/`select`/`deselect`/`toggle`/`invoke`
-- [ ] `Radiobutton` — `text`/`variable`/`value`/`command`
-- [ ] `Scale` — `from`/`to`/`orient`/`variable`/`command`/`get`/`set`
-- [ ] `Listbox` — `selectmode`/`height`/`width`, methods `insert`/`delete`/`get`/`curselection`/`selection_set`/`see`/`size`
-- [ ] `Scrollbar` — `orient`/`command`, `set` (called by widget)
-- [ ] `Entry` — `textvariable`/`width`/`show`/`state`, methods `get`/`delete`/`insert`/`icursor`/`selection_*`
+- [x] `Checkbutton` — `text`/`variable` (`BooleanVar`/`IntVar`/`StringVar`)/`onvalue`/`offvalue`/`command`/`width` etc — `checkbutton .wN` via `widget_new_opts` (`ad7e2e0`+)
+- [x] `Radiobutton` — `text`/`variable`/`value`/`command` — `radiobutton .wN` (`ad7e2e0`+)
+- [x] `Scale` — `from`/`to`/`orient`/`variable`/`command` — `scale .wN` with `from_`→`from` alias (`ad7e2e0`+)
+- [x] `Listbox` — `selectmode`/`height`/`width`, creation `listbox .wN` (`ad7e2e0`+); methods `insert`/`delete`/`get` still TODO
+- [x] `Scrollbar` — `orient`/`command` — `scrollbar .wN` (`ad7e2e0`+); `set` TODO
+- [x] `Entry` — `textvariable`/`width`/`show`/`state`, methods `get`/`delete`/`insert`/`icursor`/`selection_*` — creation+`get` landed (`971bd6c`), `insert`/`delete` TODO
 - [ ] `Text` — `wrap`/`height`/`width`/`tabs`, methods `insert`/`delete`/`get`/`see`/`mark_set`/`tag_*`
 - [ ] `Canvas` — `width`/`height`/`bg`, methods `create_line`/`create_rectangle`/`create_oval`/`create_text`/`create_image`/`coords`/`delete`/`move`
 - [ ] `Menu` — `tearoff`, methods `add_command`/`add_cascade`/`add_separator`/`add_checkbutton`/`add_radiobutton`/`entrycget`/`entryconfigure`/`invoke`/`post`
@@ -58,10 +58,10 @@ Currently `pack`/`grid` take 0 args; need `**kw` dict like widget constructors. 
 
 ### 5.5 Variable classes (`tkinter.Variable` subclasses)
 
-- [ ] `Variable` — Tcl global var, `get`/`set`, `trace_add`/`trace_remove`/`trace_info` (replaces `trace`/`trace_variable`/`trace_vinfo` deprecated)
-- [ ] `StringVar`/`IntVar`/`DoubleVar`/`BooleanVar` — `value` kw, `get`/`set`
+- [x] `Variable` — Tcl global var `pyib_var_N`, `get`/`set` via `pyib_var_get/set` (`971bd6c`); `trace_add`/`trace_remove`/`trace_info` still TODO (replaces `trace`/`trace_variable`/`trace_vinfo` deprecated)
+- [x] `StringVar`/`IntVar`/`DoubleVar`/`BooleanVar` — `value` kw, `get`/`set` (`971bd6c`+`ad7e2e0`; `TAG_VAR` table in `runtime/tcl.c`, `IntVar`→`TAG_INT` handled via generic `pyib_var_new` tag)
 - Keep reference for lifetime (store as attribute) — document, not code.
-- GC: Tcl var lives in interpreter; pyib `Variable` is string id? Needs `TAG_VAR` table like `WIDGET` or reuse `STRING` with Tcl var name.
+- GC: Tcl var lives in interpreter; pyib `Variable` is `TAG_VAR` id into `pyib_var_names` table.
 
 ### 5.6 Image classes
 
@@ -154,4 +154,4 @@ PYIB_TCL_ECHO=1 PYIB_TK_NO_BLOCK=1 /tmp/hello 2>&1 | head  # diff against CPytho
 
 Stage 1 verified with `TK=$(brew --prefix tcl-tk) cc ... tk_bridge_probe.c` (`TKINTER.md:25`), Stage 2 with `PYIB_TCL_ECHO`, Stage 3 with `Button(command=fn); btn.invoke()` headless, Stage 4 with `for i in range(10000): w=Label(root); w.pack(); w.destroy()` flat RSS.
 
-Next to land: `Checkbutton`/`Radiobutton`/`Entry` + `StringVar`/`trace_add` (most real programs need entry + variable), then `Canvas`/`Text` for drawing, then `ttk` set.
+Next to land: `Canvas`/`Text` for drawing (5.2), `trace_add` for `Variable` (5.5), `Toplevel` Wm methods and `place`/`pack` options (5.4/5.7), then `ttk` set (5.3). `Checkbutton`/`Radiobutton`/`Scale`/`Listbox`/`Scrollbar`/`Entry`+`StringVar` creation landed above; their widget methods (`insert`/`delete`/`get`/`curselection`, `Scale.get/set`, `Checkbutton.select`) remain per-widget.

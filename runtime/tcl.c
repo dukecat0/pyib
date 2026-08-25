@@ -278,6 +278,7 @@ static const char *tcl_alias(const char *name) {
     if (strcmp(name, "bg") == 0) return "background";
     if (strcmp(name, "fg") == 0) return "foreground";
     if (strcmp(name, "bd") == 0) return "borderwidth";
+    if (strcmp(name, "from_") == 0) return "from";
     return name;
 }
 
@@ -520,6 +521,12 @@ double pyib_tk_new(void) {
 double pyib_label_new(double parent, double options) { return widget_new_opts(parent, "label", options); }
 double pyib_button_new(double parent, double options) { return widget_new_opts(parent, "button", options); }
 double pyib_frame_new(double parent, double options) { return widget_new_opts(parent, "frame", options); }
+double pyib_checkbutton_new(double parent, double options) { return widget_new_opts(parent, "checkbutton", options); }
+double pyib_radiobutton_new(double parent, double options) { return widget_new_opts(parent, "radiobutton", options); }
+double pyib_scale_new(double parent, double options) { return widget_new_opts(parent, "scale", options); }
+double pyib_listbox_new(double parent, double options) { return widget_new_opts(parent, "listbox", options); }
+double pyib_scrollbar_new(double parent, double options) { return widget_new_opts(parent, "scrollbar", options); }
+double pyib_toplevel_new(double parent, double options) { return widget_new_opts(parent, "toplevel", options); }
 
 #else /* !HAVE_TCL -- stub that names the build reason. */
 
@@ -534,6 +541,12 @@ double pyib_tk_new(void) { pyib_tcl_init(); return 0; }
 double pyib_label_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
 double pyib_button_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
 double pyib_frame_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_checkbutton_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_radiobutton_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_scale_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_listbox_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_scrollbar_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
+double pyib_toplevel_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
 void pyib_widget_pack(double widget) { (void)widget; pyib_tcl_init(); }
 void pyib_widget_grid(double widget) { (void)widget; pyib_tcl_init(); }
 void pyib_widget_invoke(double widget) { (void)widget; pyib_tcl_init(); }

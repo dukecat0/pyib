@@ -589,6 +589,40 @@ fn build_registry() -> Vec<StdlibModule> {
                 function("BooleanVar", Arity::Between(0, 0), TAG_VAR, emit_stringvar_new)
                     .with_dicts()
                     .keywords(&["value"]),
+                function("Checkbutton", Arity::Between(1, 1), TAG_WIDGET, emit_checkbutton_new)
+                    .with_dicts()
+                    .keywords(&[
+                        "text", "variable", "onvalue", "offvalue", "command", "width", "height", "bg",
+                        "background", "fg", "foreground", "relief", "borderwidth", "bd", "anchor",
+                        "justify", "font", "padx", "pady", "wraplength", "state", "indicatoron",
+                        "selectcolor",
+                    ]),
+                function("Radiobutton", Arity::Between(1, 1), TAG_WIDGET, emit_radiobutton_new)
+                    .with_dicts()
+                    .keywords(&[
+                        "text", "variable", "value", "command", "width", "height", "bg", "background",
+                        "fg", "foreground", "relief", "borderwidth", "bd", "anchor", "justify", "font",
+                        "padx", "pady", "wraplength", "state", "indicatoron", "selectcolor",
+                    ]),
+                function("Scale", Arity::Between(1, 1), TAG_WIDGET, emit_scale_new)
+                    .with_dicts()
+                    .keywords(&[
+                        "from_", "from", "to", "orient", "variable", "command", "width", "bg",
+                        "background", "fg", "foreground", "relief", "borderwidth", "bd", "font",
+                        "state", "length", "sliderlength", "showvalue", "resolution", "tickinterval",
+                    ]),
+                function("Listbox", Arity::Between(1, 1), TAG_WIDGET, emit_listbox_new)
+                    .with_dicts()
+                    .keywords(&[
+                        "height", "width", "bg", "background", "fg", "foreground", "relief",
+                        "borderwidth", "bd", "font", "selectmode", "state", "activestyle",
+                    ]),
+                function("Scrollbar", Arity::Between(1, 1), TAG_WIDGET, emit_scrollbar_new)
+                    .with_dicts()
+                    .keywords(&["orient", "command", "width", "bg", "background", "relief", "borderwidth", "bd"]),
+                function("Toplevel", Arity::Between(0, 1), TAG_WIDGET, emit_toplevel_new)
+                    .with_dicts()
+                    .keywords(&["bg", "background", "relief", "borderwidth", "bd", "padx", "pady"]),
             ],
         ),
         module("enum", Vec::new()),
