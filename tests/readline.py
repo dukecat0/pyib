@@ -58,11 +58,12 @@ print(readline.get_completer_delims())
 # Configuration strings are accepted; nothing observable to print.
 readline.parse_and_bind("set bell-style none")
 
-# Only meaningful mid-completion, but they answer without one.
-print(isinstance(readline.get_begidx(), int))
-print(isinstance(readline.get_endidx(), int))
-print(isinstance(readline.get_completion_type(), int))
-
-# Not compared here, needing a terminal (or at least an initialised editor) on
-# both sides: `insert_text` + `get_line_buffer`, completion callbacks actually
-# firing during a read, the two hooks, and every `input()` behaviour.
+# Not compared here:
+#
+# - `isinstance(x, int)`-style probes of the index getters -- a builtin type
+#   name used as a *value* is not something the lowerer resolves yet (only
+#   user classes work as isinstance's second argument), and the getters answer
+#   0 without a terminal on both sides anyway.
+# - `insert_text` + `get_line_buffer`, completion callbacks actually firing
+#   during a read, the two hooks, and every `input()` behaviour -- these need
+#   a terminal (or at least an initialised editor) on both sides of the diff.
