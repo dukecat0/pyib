@@ -144,6 +144,8 @@ pub(crate) const TAG_VAR: u64 = 26;
 /// plain `TAG_INT` so `Color.RED == 1` is `False` while `IntEnum` overrides.
 pub(crate) const TAG_ENUM: u64 = 27;
 
+pub(crate) const TAG_IMAGE: u64 = 28;
+
 /// The NaN-box layout (DESIGN.md, *Values*).
 ///
 /// `0xFFF8...` is a quiet NaN with the sign bit set, which no arithmetic pyib
@@ -1307,6 +1309,7 @@ mod tests {
             ("WIDGET", super::TAG_WIDGET),
             ("VAR", super::TAG_VAR),
             ("ENUM", super::TAG_ENUM),
+            ("IMAGE", super::TAG_IMAGE),
         ];
 
         for (name, value) in expected {

@@ -160,6 +160,7 @@ fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<BuiltinMethod> 
         Tag::Array => Some(BuiltinMethod::Array),
         Tag::Widget => Some(BuiltinMethod::Widget),
         Tag::Var => Some(BuiltinMethod::Var),
+        Tag::Image => Some(BuiltinMethod::Image),
         _ => None,
     }
 }
@@ -189,6 +190,7 @@ enum BuiltinMethod {
     Widget,
     /// A Tk variable: `v.get()`/`v.set(x)`/`v.trace_add(...)`. `TKINTER_TODO.md` 5.1.
     Var,
+    Image,
     /// `"{}".format(x)`. Not a string method in pyib's sense -- it substitutes
     /// into a template that must be a compile-time constant -- so the emitter
     /// gives it its own call target and so does this.
@@ -354,6 +356,7 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         Tag::Widget => Some(TAG_WIDGET),
         Tag::Var => Some(TAG_VAR),
         Tag::Enum => Some(TAG_ENUM),
+        Tag::Image => Some(TAG_IMAGE),
         Tag::Top | Tag::Bottom => None,
     }
 }
@@ -932,6 +935,7 @@ ir::Inst::GetIter { iterable, .. } => {
                                     | BuiltinMethod::Argparser
                                     | BuiltinMethod::Widget
                                     | BuiltinMethod::Var
+                                    | BuiltinMethod::Image
                             )
                         {
                             return Err(format!("'{name}' is a builtin method with keywords"));
@@ -4063,6 +4067,11 @@ fn emit_inst<'ctx>(
                 Some(BuiltinMethod::Var) => {
                     let receiver = pop_value(state, scratch)?;
                     let value = emit_var_method(state, name, receiver, &bound, keywords(kwnames).unwrap_or(&[]))?;
+                    push_value(state, scratch, value)?
+                }
+                Some(BuiltinMethod::Image) => {
+                    let receiver = pop_value(state, scratch)?;
+                    let value = emit_image_method(state, name, receiver, &bound)?;
                     push_value(state, scratch, value)?
                 }
                 None => {

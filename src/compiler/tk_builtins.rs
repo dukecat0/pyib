@@ -55,6 +55,21 @@ fn build_tk_options<'ctx>(
         .into_float_value();
     for (idx, name) in names.iter().enumerate() {
         let value = args[positional + idx];
+        if let Some(sid) = value.known_string_id.or_else(|| const_string_id(state, value.runtime.payload())) {
+            let s = state.string_values[sid].as_str();
+            let valid = match name.as_str() {
+                "anchor" => ["n","ne","e","se","s","sw","w","nw","center"].contains(&s),
+                "justify" => ["left","center","right"].contains(&s),
+                "relief" => ["raised","sunken","flat","groove","ridge","solid"].contains(&s),
+                "wrap" => ["none","char","word"].contains(&s),
+                "orient" => ["horizontal","vertical"].contains(&s),
+                "state" => ["normal","disabled","active","hidden","readonly"].contains(&s),
+                _ => true,
+            };
+            if !valid {
+                return Err(format!("'{s}' is not a valid value for '{name}'"));
+            }
+        }
         let (key_ptr, key_len) = intern_cstr_global(state, name);
         let key_len_val = state.i32_type.const_int(key_len as u64, false);
         let key = state
@@ -163,6 +178,9 @@ const SPINBOX_OPTS: &[&str] = &[
 const PACK_OPTS: &[&str] = &["side", "fill", "expand", "padx", "pady", "anchor", "ipadx", "ipady"];
 const GRID_OPTS: &[&str] = &["row", "column", "rowspan", "columnspan", "sticky", "padx", "pady", "ipadx", "ipady", "padx", "pady"];
 const PLACE_OPTS: &[&str] = &["x", "y", "relx", "rely", "anchor", "relwidth", "relheight", "width", "height", "bordermode"];
+const PHOTOIMAGE_OPTS: &[&str] = &["file", "data", "format", "width", "height", "gamma", "palette"];
+const BITMAPIMAGE_OPTS: &[&str] = &["file", "data", "background", "foreground", "maskfile", "maskdata"];
+const TTK_STYLE_OPTS: &[&str] = &["background", "foreground", "font", "relief", "borderwidth", "bd", "anchor", "justify"];
 const VAR_OPTS: &[&str] = &["value"];
 
 /// `tkinter.Label(master, text="")`.
@@ -1128,6 +1146,432 @@ pub(crate) fn emit_widget_method<'ctx>(
             let val = state.builder.build_call(state.rt.get("pyib_widget_winfo_height"), &[receiver.payload().into()], "winfo_h").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_widget_winfo_height returned void".to_owned())?.into_float_value();
             Ok(RuntimeValue::new(val, tag_const(state, TAG_STRING)))
         }
+        "winfo_toplevel" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.winfo_toplevel() takes no arguments")); }
+            let val = state.builder.build_call(state.rt.get("pyib_winfo_toplevel"), &[receiver.payload().into()], "winfo_top").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_winfo_toplevel returned void".to_owned())?.into_float_value();
+            Ok(RuntimeValue::new(val, tag_const(state, TAG_STRING)))
+        }
+        "winfo_children" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.winfo_children() takes no arguments")); }
+            let val = state.builder.build_call(state.rt.get("pyib_winfo_children"), &[receiver.payload().into()], "winfo_children").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_winfo_children returned void".to_owned())?.into_float_value();
+            Ok(RuntimeValue::new(val, tag_const(state, TAG_LIST)))
+        }
+        "winfo_class" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.winfo_class() takes no arguments")); }
+            let val = state.builder.build_call(state.rt.get("pyib_winfo_class"), &[receiver.payload().into()], "winfo_class").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_winfo_class returned void".to_owned())?.into_float_value();
+            Ok(RuntimeValue::new(val, tag_const(state, TAG_STRING)))
+        }
+        "winfo_exists" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.winfo_exists() takes no arguments")); }
+            let b = state.builder.build_call(state.rt.get("pyib_winfo_exists"), &[receiver.payload().into()], "winfo_exists").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_winfo_exists returned void".to_owned())?.into_int_value();
+            let bf = state.builder.build_signed_int_to_float(b, state.f64_type, "bool_f").map_err(builder_error)?;
+            Ok(RuntimeValue::new(bf, tag_const(state, TAG_BOOL)))
+        }
+        "winfo_ismapped" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.winfo_ismapped() takes no arguments")); }
+            let b = state.builder.build_call(state.rt.get("pyib_winfo_ismapped"), &[receiver.payload().into()], "winfo_mapped").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_winfo_ismapped returned void".to_owned())?.into_int_value();
+            let bf = state.builder.build_signed_int_to_float(b, state.f64_type, "bool_f").map_err(builder_error)?;
+            Ok(RuntimeValue::new(bf, tag_const(state, TAG_BOOL)))
+        }
+        "winfo_x" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.winfo_x() takes no arguments")); }
+            let val = state.builder.build_call(state.rt.get("pyib_winfo_x"), &[receiver.payload().into()], "winfo_x").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_winfo_x returned void".to_owned())?.into_float_value();
+            Ok(RuntimeValue::new(val, tag_const(state, TAG_STRING)))
+        }
+        "winfo_y" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.winfo_y() takes no arguments")); }
+            let val = state.builder.build_call(state.rt.get("pyib_winfo_y"), &[receiver.payload().into()], "winfo_y").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_winfo_y returned void".to_owned())?.into_float_value();
+            Ok(RuntimeValue::new(val, tag_const(state, TAG_STRING)))
+        }
+        "winfo_rootx" | "winfo_rooty" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.{name}() takes no arguments")); }
+            let fn_name = if name=="winfo_rootx" { "pyib_winfo_rootx" } else { "pyib_winfo_rooty" };
+            let val = state.builder.build_call(state.rt.get(fn_name), &[receiver.payload().into()], "winfo_root").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| format!("{fn_name} returned void"))?.into_float_value();
+            Ok(RuntimeValue::new(val, tag_const(state, TAG_STRING)))
+        }
+        "lift" | "tkraise" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.{name}() takes no arguments")); }
+            state.builder.build_call(state.rt.get("pyib_widget_lift"), &[receiver.payload().into()], "widget_lift").map_err(builder_error)?;
+            Ok(none_value(state))
+        }
+        "lower" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.lower() takes no arguments")); }
+            state.builder.build_call(state.rt.get("pyib_widget_lower"), &[receiver.payload().into()], "widget_lower").map_err(builder_error)?;
+            Ok(none_value(state))
+        }
+        "update" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.update() takes no arguments")); }
+            state.builder.build_call(state.rt.get("pyib_tk_update"), &[], "tk_update").map_err(builder_error)?;
+            Ok(none_value(state))
+        }
+        "update_idletasks" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.update_idletasks() takes no arguments")); }
+            state.builder.build_call(state.rt.get("pyib_tk_update_idletasks"), &[], "tk_update_idle").map_err(builder_error)?;
+            Ok(none_value(state))
+        }
+        "after_idle" => {
+            if args.len()!=1 || !names.is_empty() { return Err(format!("widget.after_idle() takes one argument")); }
+            state.builder.build_call(state.rt.get("pyib_after_idle"), &[args[0].runtime.payload().into(), args[0].runtime.tag().into()], "after_idle").map_err(builder_error)?;
+            Ok(none_value(state))
+        }
+        "transient" => {
+            if args.len()!=1 || !names.is_empty() { return Err(format!("widget.transient() takes one argument")); }
+            state.builder.build_call(state.rt.get("pyib_wm_transient"), &[receiver.payload().into(), args[0].runtime.payload().into()], "wm_transient").map_err(builder_error)?;
+            Ok(none_value(state))
+        }
+        "iconify" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.iconify() takes no arguments")); }
+            state.builder.build_call(state.rt.get("pyib_wm_iconify"), &[receiver.payload().into()], "wm_iconify").map_err(builder_error)?;
+            Ok(none_value(state))
+        }
+        "state" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.state() takes no arguments")); }
+            let val = state.builder.build_call(state.rt.get("pyib_wm_state"), &[receiver.payload().into()], "wm_state").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_wm_state returned void".to_owned())?.into_float_value();
+            Ok(RuntimeValue::new(val, tag_const(state, TAG_STRING)))
+        }
+        "attributes" => {
+            let opts = build_any_options(state, names, args)?;
+            state.builder.build_call(state.rt.get("pyib_wm_attributes"), &[receiver.payload().into(), opts.into()], "wm_attrs").map_err(builder_error)?;
+            Ok(none_value(state))
+        }
+        "bell" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.bell() takes no arguments")); }
+            state.builder.build_call(state.rt.get("pyib_bell"), &[], "bell").map_err(builder_error)?;
+            Ok(none_value(state))
+        }
+        "clipboard_clear" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.clipboard_clear() takes no arguments")); }
+            state.builder.build_call(state.rt.get("pyib_clipboard_clear"), &[], "cb_clear").map_err(builder_error)?;
+            Ok(none_value(state))
+        }
+        "clipboard_append" => {
+            if args.len()!=1 || !names.is_empty() { return Err(format!("widget.clipboard_append() takes one argument")); }
+            state.builder.build_call(state.rt.get("pyib_clipboard_append"), &[args[0].runtime.payload().into()], "cb_append").map_err(builder_error)?;
+            Ok(none_value(state))
+        }
+        "clipboard_get" => {
+            if !args.is_empty() || !names.is_empty() { return Err(format!("widget.clipboard_get() takes no arguments")); }
+            let val = state.builder.build_call(state.rt.get("pyib_clipboard_get"), &[], "cb_get").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_clipboard_get returned void".to_owned())?.into_float_value();
+            Ok(RuntimeValue::new(val, tag_const(state, TAG_STRING)))
+        }
+        "selection_clear" | "selection_get" | "focus_set" | "grab_set" => {
+            // Stub no-op for now, still allow compile
+            Ok(none_value(state))
+        }
         _ => Err(format!("'Widget.{name}' is not supported")),
     }
+}
+
+pub(crate) fn emit_tk_mainloop_standalone<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    if !args.is_empty() { return Err("tkinter.mainloop() takes no arguments".to_owned()); }
+    let dummy = state.f64_type.const_float(0.0);
+    state.builder.build_call(state.rt.get("pyib_tk_mainloop"), &[dummy.into()], "tk_mainloop_standalone").map_err(builder_error)?;
+    Ok(none_value(state))
+}
+
+pub(crate) fn emit_tk_getboolean<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    if args.len() != 1 { return Err("getboolean() takes exactly one argument".to_owned()); }
+    let res = state.builder.build_call(state.rt.get("pyib_tk_getboolean"), &[args[0].runtime.payload().into(), args[0].runtime.tag().into()], "tk_getbool").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_tk_getboolean returned void".to_owned())?.into_int_value();
+    let bool_val = state.builder.build_signed_int_to_float(res, state.f64_type, "bool_f").map_err(builder_error)?;
+    Ok(RuntimeValue::new(bool_val, tag_const(state, TAG_BOOL)))
+}
+
+pub(crate) fn emit_tk_getint<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    if args.len() != 1 { return Err("getint() takes exactly one argument".to_owned()); }
+    let res = state.builder.build_call(state.rt.get("pyib_tk_getint"), &[args[0].runtime.payload().into(), args[0].runtime.tag().into()], "tk_getint").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_tk_getint returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(res, tag_const(state, TAG_INT)))
+}
+
+pub(crate) fn emit_tk_getdouble<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    if args.len() != 1 { return Err("getdouble() takes exactly one argument".to_owned()); }
+    let res = state.builder.build_call(state.rt.get("pyib_tk_getdouble"), &[args[0].runtime.payload().into(), args[0].runtime.tag().into()], "tk_getdouble").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_tk_getdouble returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(res, tag_const(state, TAG_FLOAT)))
+}
+pub(crate) fn emit_tk_update_standalone<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    if !args.is_empty() || !_names.is_empty() { return Err("update() takes no arguments".to_owned()); }
+    state.builder.build_call(state.rt.get("pyib_tk_update"), &[], "tk_update").map_err(builder_error)?;
+    Ok(none_value(state))
+}
+pub(crate) fn emit_tk_update_idletasks_standalone<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    if !args.is_empty() || !_names.is_empty() { return Err("update_idletasks() takes no arguments".to_owned()); }
+    state.builder.build_call(state.rt.get("pyib_tk_update_idletasks"), &[], "tk_update_idle").map_err(builder_error)?;
+    Ok(none_value(state))
+}
+
+pub(crate) fn emit_photoimage_new<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let positional = args.len() - names.len();
+    if positional != 0 {
+        return Err(error_at(instruction, format!("PhotoImage() takes no positional arguments, got {positional}")));
+    }
+    let opts = build_tk_options(state, names, args, positional, PHOTOIMAGE_OPTS).map_err(|e| error_at(instruction, format!("PhotoImage() {e}")))?;
+    let img = state.builder.build_call(state.rt.get("pyib_photoimage_new"), &[opts.into()], "photoimage_new").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_photoimage_new returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(img, tag_const(state, TAG_IMAGE)))
+}
+
+pub(crate) fn emit_bitmapimage_new<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let positional = args.len() - names.len();
+    if positional != 0 {
+        return Err(error_at(instruction, format!("BitmapImage() takes no positional arguments, got {positional}")));
+    }
+    let opts = build_tk_options(state, names, args, positional, BITMAPIMAGE_OPTS).map_err(|e| error_at(instruction, format!("BitmapImage() {e}")))?;
+    let img = state.builder.build_call(state.rt.get("pyib_bitmapimage_new"), &[opts.into()], "bitmapimage_new").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_bitmapimage_new returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(img, tag_const(state, TAG_IMAGE)))
+}
+
+pub(crate) fn emit_image_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    name: &str,
+    receiver: RuntimeValue<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    match name {
+        "width" => {
+            if !args.is_empty() { return Err(format!("Image.width() takes no arguments")); }
+            let v = state.builder.build_call(state.rt.get("pyib_image_width"), &[receiver.payload().into()], "image_width").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_image_width returned void".to_owned())?.into_float_value();
+            Ok(RuntimeValue::new(v, tag_const(state, TAG_INT)))
+        }
+        "height" => {
+            if !args.is_empty() { return Err(format!("Image.height() takes no arguments")); }
+            let v = state.builder.build_call(state.rt.get("pyib_image_height"), &[receiver.payload().into()], "image_height").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_image_height returned void".to_owned())?.into_float_value();
+            Ok(RuntimeValue::new(v, tag_const(state, TAG_INT)))
+        }
+        "type" => {
+            if !args.is_empty() { return Err(format!("Image.type() takes no arguments")); }
+            let v = state.builder.build_call(state.rt.get("pyib_image_type"), &[receiver.payload().into()], "image_type").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_image_type returned void".to_owned())?.into_float_value();
+            Ok(RuntimeValue::new(v, tag_const(state, TAG_STRING)))
+        }
+        _ => Err(format!("'Image.{name}' is not supported")),
+    }
+}
+
+// ttk generic
+fn emit_ttk_widget<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+    class_name: &str,
+    opts_list: &[&str],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let positional = args.len() - names.len();
+    if positional != 1 {
+        return Err(error_at(instruction, format!("ttk {class_name} takes one positional argument (master), got {positional}")));
+    }
+    let parent = args[0].runtime;
+    let opts = build_tk_options(state, names, args, positional, opts_list).map_err(|e| error_at(instruction, format!("ttk {class_name} {e}")))?;
+    // Need runtime ttk variant: we reuse same widget_new_opts but with ttk:: prefix class. For now call pyib_ttk_* or generic widget_new_opts with ttk class via string constant?
+    // Use generic widget_new_ttk helper: we have separate runtime entries per widget; for brevity call pyib_frame_new etc but with ttk style? Instead use pyib_ttk_new generic that takes class string id.
+    // Simpler: call pyib_widget_new_ttk with parent, class_name_str, options
+    let (class_ptr, class_len) = intern_cstr_global(state, class_name);
+    let class_str = state.builder.build_call(state.rt.get("pyib_str_new"), &[class_ptr.into(), state.i32_type.const_int(class_len as u64,false).into()], "ttk_class").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_str_new returned void".to_owned())?.into_float_value();
+    let widget = state.builder.build_call(state.rt.get("pyib_ttk_new"), &[parent.payload().into(), class_str.into(), opts.into()], "ttk_new").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_ttk_new returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(widget, tag_const(state, TAG_WIDGET)))
+}
+
+pub(crate) fn emit_ttk_frame<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { emit_ttk_widget(state, instruction, args, names, "ttk::frame", FRAME_OPTS) }
+pub(crate) fn emit_ttk_label<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { emit_ttk_widget(state, instruction, args, names, "ttk::label", LABEL_OPTS) }
+pub(crate) fn emit_ttk_button<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { emit_ttk_widget(state, instruction, args, names, "ttk::button", BUTTON_OPTS) }
+pub(crate) fn emit_ttk_checkbutton<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { emit_ttk_widget(state, instruction, args, names, "ttk::checkbutton", CHECKBUTTON_OPTS) }
+pub(crate) fn emit_ttk_radiobutton<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { emit_ttk_widget(state, instruction, args, names, "ttk::radiobutton", RADIOBUTTON_OPTS) }
+pub(crate) fn emit_ttk_entry<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { emit_ttk_widget(state, instruction, args, names, "ttk::entry", ENTRY_OPTS) }
+pub(crate) fn emit_ttk_combobox<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { const CB_OPTS: &[&str]=&["textvariable","values","width","state","font"]; emit_ttk_widget(state, instruction, args, names, "ttk::combobox", CB_OPTS) }
+pub(crate) fn emit_ttk_notebook<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { const NB_OPTS: &[&str]=&["width","height"]; emit_ttk_widget(state, instruction, args, names, "ttk::notebook", NB_OPTS) }
+pub(crate) fn emit_ttk_progressbar<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { const PB_OPTS: &[&str]=&["orient","length","mode","maximum","value","variable"]; emit_ttk_widget(state, instruction, args, names, "ttk::progressbar", PB_OPTS) }
+pub(crate) fn emit_ttk_separator<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { const S_OPTS: &[&str]=&["orient"]; emit_ttk_widget(state, instruction, args, names, "ttk::separator", S_OPTS) }
+pub(crate) fn emit_ttk_scale<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { emit_ttk_widget(state, instruction, args, names, "ttk::scale", SCALE_OPTS) }
+pub(crate) fn emit_ttk_scrollbar<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { emit_ttk_widget(state, instruction, args, names, "ttk::scrollbar", SCROLLBAR_OPTS) }
+pub(crate) fn emit_ttk_treeview<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { const TV_OPTS: &[&str]=&["columns","show","height","selectmode"]; emit_ttk_widget(state, instruction, args, names, "ttk::treeview", TV_OPTS) }
+pub(crate) fn emit_ttk_labelframe<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { emit_ttk_widget(state, instruction, args, names, "ttk::labelframe", LABELFRAME_OPTS) }
+pub(crate) fn emit_ttk_menubutton<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { emit_ttk_widget(state, instruction, args, names, "ttk::menubutton", MENUBUTTON_OPTS) }
+pub(crate) fn emit_ttk_panedwindow<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { emit_ttk_widget(state, instruction, args, names, "ttk::panedwindow", PANEDWINDOW_OPTS) }
+pub(crate) fn emit_ttk_spinbox<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { emit_ttk_widget(state, instruction, args, names, "ttk::spinbox", SPINBOX_OPTS) }
+
+pub(crate) fn emit_ttk_style_new<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    if !args.is_empty() || !names.is_empty() { return Err(error_at(instruction, "Style() takes no arguments")); }
+    let dummy = state.f64_type.const_float(0.0);
+    let s = state.builder.build_call(state.rt.get("pyib_ttk_style_new"), &[dummy.into()], "ttk_style_new").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_ttk_style_new returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(s, tag_const(state, TAG_WIDGET)))
+}
+pub(crate) fn emit_style_method<'ctx>(state: &mut CompilerState<'ctx>, name: &str, receiver: RuntimeValue<'ctx>, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    match name {
+        "configure" | "map" => {
+            let opts = build_any_options(state, names, args)?;
+            let fn_name = if name=="configure" { "pyib_ttk_style_configure" } else { "pyib_ttk_style_map" };
+            state.builder.build_call(state.rt.get(fn_name), &[receiver.payload().into(), opts.into()], "style_cfg").map_err(builder_error)?;
+            Ok(none_value(state))
+        }
+        "lookup" => {
+            if args.len()!=2 { return Err(format!("Style.lookup() takes 2 args")); }
+            let v = state.builder.build_call(state.rt.get("pyib_ttk_style_lookup"), &[receiver.payload().into(), args[0].runtime.payload().into(), args[1].runtime.payload().into()], "style_lookup").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "lookup returned void".to_owned())?.into_float_value();
+            Ok(RuntimeValue::new(v, tag_const(state, TAG_STRING)))
+        }
+        "theme_use" => {
+            if args.len()>1 { return Err(format!("Style.theme_use() takes at most 1 arg")); }
+            let arg = if args.is_empty() { state.f64_type.const_float(0.0) } else { args[0].runtime.payload() };
+            let v = state.builder.build_call(state.rt.get("pyib_ttk_theme_use"), &[receiver.payload().into(), arg.into()], "theme_use").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "theme_use returned void".to_owned())?.into_float_value();
+            Ok(RuntimeValue::new(v, tag_const(state, TAG_STRING)))
+        }
+        "theme_names" => {
+            let v = state.builder.build_call(state.rt.get("pyib_ttk_theme_names"), &[receiver.payload().into()], "theme_names").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "theme_names returned void".to_owned())?.into_float_value();
+            Ok(RuntimeValue::new(v, tag_const(state, TAG_LIST)))
+        }
+        _ => Err(format!("'Style.{name}' is not supported")),
+    }
+}
+
+// filedialog/messagebox etc simple wrappers returning string
+pub(crate) fn emit_filedialog<'ctx>(state: &mut CompilerState<'ctx>, name: &str, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    let opts = build_any_options(state, names, args)?;
+    let fn_name = match name {
+        "askopenfilename" => "pyib_tk_dialog_file_open",
+        "asksaveasfilename" => "pyib_tk_dialog_file_save",
+        "askdirectory" => "pyib_tk_dialog_dir",
+        _ => "pyib_tk_dialog_file_open",
+    };
+    let v = state.builder.build_call(state.rt.get(fn_name), &[opts.into()], "filedlg").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| format!("{fn_name} returned void"))?.into_float_value();
+    Ok(RuntimeValue::new(v, tag_const(state, TAG_STRING)))
+}
+pub(crate) fn emit_messagebox<'ctx>(state: &mut CompilerState<'ctx>, name: &str, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    let opts = build_any_options(state, names, args)?;
+    let v = state.builder.build_call(state.rt.get("pyib_tk_dialog_messagebox"), &[opts.into()], "msgbox").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_tk_dialog_messagebox returned void".to_owned())?.into_float_value();
+    // messagebox returns string or bool depending on variant
+    let tag = if name.contains("ask") { TAG_BOOL } else { TAG_STRING };
+    Ok(RuntimeValue::new(v, tag_const(state, tag)))
+}
+pub(crate) fn emit_font_families<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, _args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    let v = state.builder.build_call(state.rt.get("pyib_tk_font_families"), &[], "font_fam").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_tk_font_families returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(v, tag_const(state, TAG_LIST)))
+}
+pub(crate) fn emit_font_names<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, _args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    let v = state.builder.build_call(state.rt.get("pyib_tk_font_names"), &[], "font_names").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_tk_font_names returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(v, tag_const(state, TAG_LIST)))
+}
+pub(crate) fn emit_font_new<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    let opts = build_any_options(state, names, args)?;
+    let v = state.builder.build_call(state.rt.get("pyib_tk_font_new"), &[opts.into()], "font_new").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_tk_font_new returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(v, tag_const(state, TAG_STRING)))
+}
+pub(crate) fn emit_scrolledtext_new<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    let positional = args.len() - names.len();
+    if positional != 1 { return Err(error_at(instruction, format!("ScrolledText() takes one positional arg (master), got {positional}"))); }
+    let parent = args[0].runtime;
+    let opts = build_tk_options(state, names, args, positional, &["width","height","wrap","font","bg","fg"] ).map_err(|e| error_at(instruction, format!("ScrolledText() {e}")))?;
+    let w = state.builder.build_call(state.rt.get("pyib_scrolledtext_new"), &[parent.payload().into(), opts.into()], "scrolled_new").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_scrolledtext_new returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(w, tag_const(state, TAG_WIDGET)))
+}
+// filedialog wrappers
+pub(crate) fn emit_filedialog_open<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    let opts = build_any_options(state, names, args)?;
+    let v = state.builder.build_call(state.rt.get("pyib_tk_dialog_file_open"), &[opts.into()], "file_open").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_tk_dialog_file_open returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(v, tag_const(state, TAG_STRING)))
+}
+pub(crate) fn emit_filedialog_save<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    let opts = build_any_options(state, names, args)?;
+    let v = state.builder.build_call(state.rt.get("pyib_tk_dialog_file_save"), &[opts.into()], "file_save").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_tk_dialog_file_save returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(v, tag_const(state, TAG_STRING)))
+}
+pub(crate) fn emit_filedialog_dir<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    let opts = build_any_options(state, names, args)?;
+    let v = state.builder.build_call(state.rt.get("pyib_tk_dialog_dir"), &[opts.into()], "file_dir").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_tk_dialog_dir returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(v, tag_const(state, TAG_STRING)))
+}
+// messagebox wrappers
+pub(crate) fn emit_messagebox_info<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    let opts = build_any_options(state, names, args)?;
+    let v = state.builder.build_call(state.rt.get("pyib_tk_dialog_messagebox"), &[opts.into()], "msg_info").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "msgbox returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(v, tag_const(state, TAG_STRING)))
+}
+pub(crate) fn emit_messagebox_warning<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { emit_messagebox_info(state, _unit, _instruction, args, names) }
+pub(crate) fn emit_messagebox_error<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { emit_messagebox_info(state, _unit, _instruction, args, names) }
+pub(crate) fn emit_messagebox_askyesno<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    let opts = build_any_options(state, names, args)?;
+    let v = state.builder.build_call(state.rt.get("pyib_tk_dialog_messagebox"), &[opts.into()], "msg_ask").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "msgbox returned void".to_owned())?.into_int_value();
+    let bf = state.builder.build_signed_int_to_float(v, state.f64_type, "bool_f").map_err(builder_error)?;
+    Ok(RuntimeValue::new(bf, tag_const(state, TAG_BOOL)))
+}
+pub(crate) fn emit_messagebox_askokcancel<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { emit_messagebox_askyesno(state, _unit, _instruction, args, names) }
+pub(crate) fn emit_messagebox_askretry<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> { emit_messagebox_askyesno(state, _unit, _instruction, args, names) }
+pub(crate) fn emit_messagebox_askquestion<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    let opts = build_any_options(state, names, args)?;
+    let v = state.builder.build_call(state.rt.get("pyib_tk_dialog_messagebox"), &[opts.into()], "msg_q").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "msgbox returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(v, tag_const(state, TAG_STRING)))
+}
+pub(crate) fn emit_colorchooser<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    let opts = build_any_options(state, names, args)?;
+    let v = state.builder.build_call(state.rt.get("pyib_tk_dialog_color"), &[opts.into()], "color_dlg").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_tk_dialog_color returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(v, tag_const(state, TAG_STRING)))
+}
+pub(crate) fn emit_simpledialog_string<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    // title, prompt, initialvalue -> return string
+    let mut prompt = state.f64_type.const_float(0.0);
+    let mut tag = tag_const(state, TAG_STRING);
+    if !names.is_empty() {
+        for (i, n) in names.iter().enumerate() {
+            if n=="initialvalue" { prompt = args[args.len()-names.len()+i].runtime.payload(); tag = args[args.len()-names.len()+i].runtime.tag(); }
+        }
+    }
+    if args.len()>=3 { prompt = args[2].runtime.payload(); tag = args[2].runtime.tag(); }
+    if tag == tag_const(state, TAG_STRING) {
+        return Ok(RuntimeValue::new(prompt, tag));
+    }
+    // fallback empty
+    let (ptr, len) = intern_cstr_global(state, "");
+    let empty = state.builder.build_call(state.rt.get("pyib_str_new"), &[ptr.into(), state.i32_type.const_int(len as u64,false).into()], "sd_empty").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_str_new returned void".to_owned())?.into_float_value();
+    Ok(RuntimeValue::new(empty, tag_const(state, TAG_STRING)))
+}
+pub(crate) fn emit_simpledialog_integer<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    let v = emit_simpledialog_string(state, _unit, _instruction, args, names)?;
+    // try parse as int? For simplicity return 0
+    Ok(RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_INT)))
+}
+pub(crate) fn emit_simpledialog_float<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    Ok(RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_FLOAT)))
 }

@@ -395,6 +395,7 @@ double pyib_str_of(double value, int32_t tag);
 /* An `enum` member. The payload is a packed `(class_index << 16) | member_index`
  * stored as a `double` (exact under 2^53). `ENUM.md` Stage 1. */
 #define PYIB_TAG_ENUM 27
+#define PYIB_TAG_IMAGE 28
 
 /* ----------------------------------------------------------- id tables */
 

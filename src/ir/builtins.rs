@@ -346,6 +346,33 @@ static WIDGET: BuiltinType = BuiltinType {
         method("unbind", Tag::None),
         method("winfo_width", Tag::Str),
         method("winfo_height", Tag::Str),
+        method("winfo_toplevel", Tag::Str),
+        method("winfo_children", Tag::List),
+        method("winfo_class", Tag::Str),
+        method("winfo_exists", Tag::Bool),
+        method("winfo_ismapped", Tag::Bool),
+        method("winfo_x", Tag::Str),
+        method("winfo_y", Tag::Str),
+        method("winfo_rootx", Tag::Str),
+        method("winfo_rooty", Tag::Str),
+        method("lift", Tag::None),
+        method("tkraise", Tag::None),
+        method("lower", Tag::None),
+        method("update", Tag::None),
+        method("update_idletasks", Tag::None),
+        method("after_idle", Tag::None),
+        method("transient", Tag::None),
+        method("iconify", Tag::None),
+        method("state", Tag::Str),
+        method("attributes", Tag::None),
+        method("bell", Tag::None),
+        method("clipboard_clear", Tag::None),
+        method("clipboard_append", Tag::None),
+        method("clipboard_get", Tag::Str),
+        method("selection_clear", Tag::None),
+        method("selection_get", Tag::Str),
+        method("focus_set", Tag::None),
+        method("grab_set", Tag::None),
         method("add", Tag::None),
         method("forget", Tag::None),
     ],
@@ -365,9 +392,25 @@ static VAR: BuiltinType = BuiltinType {
     attributes: &[],
 };
 
+static IMAGE: BuiltinType = BuiltinType {
+    tag: Tag::Image,
+    methods: &[
+        method("width", Tag::Int),
+        method("height", Tag::Int),
+        method("type", Tag::Str),
+        method("copy", Tag::Top),
+        method("zoom", Tag::Top),
+        method("subsample", Tag::Top),
+        method("get", Tag::Str),
+        method("put", Tag::None),
+        method("write", Tag::None),
+    ],
+    attributes: &[("width", Tag::Int), ("height", Tag::Int)],
+};
+
 static TYPES: &[&BuiltinType] = &[
     &STR, &LIST, &DICT, &SET, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION, &ARRAY,
-    &WIDGET, &VAR,
+    &WIDGET, &VAR, &IMAGE,
 ];
 
 /// The table for a settled receiver tag, if it names a builtin type.

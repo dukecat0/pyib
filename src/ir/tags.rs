@@ -162,6 +162,9 @@ pub enum Tag {
     /// A Tk variable (`StringVar` etc.). The payload is an id into the Tcl
     /// variable table. `TKINTER_TODO.md` 5.1.
     Var,
+    /// A Tk image (`PhotoImage`/`BitmapImage`). The payload is an id into the
+    /// Tcl image table. `TKINTER_TODO.md` 5.6.
+    Image,
     /// An `enum` member. The payload is a packed `(class_index << 16) | member_index`
     /// as a `double` (exact under 2^53). Distinct from `TAG_INT` so
     /// `Color.RED == 1` is `False` for a plain `Enum`; `IntEnum` overrides.

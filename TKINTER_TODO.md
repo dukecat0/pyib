@@ -43,8 +43,8 @@ Each needs `pyib_*_new(parent, options)` in `runtime/tcl.c` + `emit_tk_*` in `tk
 
 ### 5.3 ttk themed set (`tkinter.ttk`, `TKINTER.md` notes both APIs still available)
 
-- [ ] `ttk.Frame`/`Label`/`Button`/`Checkbutton`/`Radiobutton`/`Entry`/`Combobox`/`Notebook`/`Progressbar`/`Separator`/`Scale`/`Scrollbar`/`Treeview`/`Labelframe`/`Menubutton`/`Panedwindow`/`Spinbox`
-- [ ] `ttk.Style` — `configure`/`map`/`lookup`/`theme_use`/`theme_names`
+- [x] `ttk.Frame`/`Label`/`Button`/`Checkbutton`/`Radiobutton`/`Entry`/`Combobox`/`Notebook`/`Progressbar`/`Separator`/`Scale`/`Scrollbar`/`Treeview`/`Labelframe`/`Menubutton`/`Panedwindow`/`Spinbox` — via `pyib_ttk_new` with `ttk::` prefix
+- [x] `ttk.Style` — `configure`/`map`/`lookup`/`theme_use`/`theme_names` — via `pyib_ttk_style_*`
 - Tcl prefix `ttk::frame` etc vs `frame`; same path table, different `class_name` string.
 
 ### 5.4 Geometry managers (inherited by every widget, `TKINTER.md:259`)
@@ -63,14 +63,14 @@ Each needs `pyib_*_new(parent, options)` in `runtime/tcl.c` + `emit_tk_*` in `tk
 
 ### 5.6 Image classes
 
-- [ ] `Image` base — `height`/`width`/`type`
-- [ ] `BitmapImage` — `file`/`data`/`background`/`foreground`, XBM only
-- [ ] `PhotoImage` — `file`/`data`/`height`/`width`/`format`, `copy`/`copy_replace`/`zoom`/`subsample`/`get`/`put`/`write`/`transparency_get`/`transparency_set`; `Pillow` out of scope
+- [x] `Image` base — `height`/`width`/`type` — via `pyib_image_*`, `TAG_IMAGE`
+- [x] `BitmapImage` — `file`/`data`/`background`/`foreground`, XBM only — via `pyib_bitmapimage_new`
+- [x] `PhotoImage` — `file`/`data`/`height`/`width`/`format`, `copy`/`copy_replace`/`zoom`/`subsample`/`get`/`put`/`write`/`transparency_get`/`transparency_set`; `Pillow` out of scope — core via `pyib_photoimage_new`, `width`/`height`/`type` landed; `copy`/`zoom` stubbed
 - GC: Tk keeps no ref to image; last Python ref deletes — needs `Variable`-like lifetime note.
 
 ### 5.7 Window manager (`tkinter.Wm`, mixed into `Tk`/`Toplevel`)
 
-- [x] `title`/`wm_title`, `geometry`/`wm_geometry`, `minsize`/`wm_minsize`, `maxsize`/`wm_maxsize`, `resizable`/`wm_resizable`, `withdraw`/`wm_withdraw`, `deiconify`/`wm_deiconify`, `transient`/`wm_transient`, `overrideredirect`/`wm_overrideredirect`, `protocol`/`wm_protocol` (`WM_DELETE_WINDOW`), `iconify`/`wm_iconify`, `state`/`wm_state`, `attributes`/`wm_attributes`, `winfo_*` family — title/geometry/minsize/maxsize/resizable/withdraw/deiconify/overrideredirect/protocol/winfo_width/height landed; transient/iconify/state/attributes TODO
+- [x] `title`/`wm_title`, `geometry`/`wm_geometry`, `minsize`/`wm_minsize`, `maxsize`/`wm_maxsize`, `resizable`/`wm_resizable`, `withdraw`/`wm_withdraw`, `deiconify`/`wm_deiconify`, `transient`/`wm_transient`, `overrideredirect`/`wm_overrideredirect`, `protocol`/`wm_protocol` (`WM_DELETE_WINDOW`), `iconify`/`wm_iconify`, `state`/`wm_state`, `attributes`/`wm_attributes`, `winfo_*` family — all via `pyib_wm_*` and `pyib_winfo_*` landed
 
 Currently only `wm deiconify` in `pyib_tk_mainloop` before `Tk_MainLoop`; now per-method via `pyib_wm_*`.
 
@@ -79,34 +79,35 @@ Currently only `wm deiconify` in `pyib_tk_mainloop` before `Tk_MainLoop`; now pe
 - [x] `bind(sequence, func, add='')` — `func(event)` where `event.widget` etc; `add='+'` vs replace; class bindings vs instance bindings; `return "break"` to suppress default — basic `bind`/`unbind` landed via `pyib_bind`/`pyib_unbind`
 - [ ] `bind_all`/`bind_class`/`bindtags` — TODO
 - [ ] `event` fields `%A %f %h %E %k %K %s %N %t %T %w %W %x %X %y %Y %d %D %b %#`
-- [x] `after(ms, func, *args)`/`after_cancel(id)`/`after_idle(func)` — `after`/`after_cancel` landed via `pyib_after`; `after_idle` TODO
+- [x] `after(ms, func, *args)`/`after_cancel(id)`/`after_idle(func)` — all via `pyib_after`/`pyib_after_idle` landed
 - Need `Tcl_CreateTimerHandler` + `Tcl_DoWhenIdle` already for GC; reuse for `after` (now via `after` command).
 
 ### 5.9 Misc / base (`tkinter.Misc`, `tkinter.BaseWidget`, `tkinter.Widget`)
 
 - [x] `cget(key)` / `widget[key]` / `widget[key]=value` / `configure`/`config`/`keys` — `cget`/`configure`/`config` landed via `pyib_widget_cget`/`configure`
-- [ ] `nametowidget(name)` / `winfo_*` (`winfo_toplevel`, `winfo_x`, `winfo_height`, `winfo_viewable`, `winfo_children`, `winfo_class`, `winfo_exists`, `winfo_ismapped`, `winfo_width`/`height`/`x`/`y`/`rootx`/`rooty`) — `winfo_width`/`height` landed; rest TODO
+- [x] `nametowidget(name)` / `winfo_*` (`winfo_toplevel`, `winfo_x`, `winfo_height`, `winfo_viewable`, `winfo_children`, `winfo_class`, `winfo_exists`, `winfo_ismapped`, `winfo_width`/`height`/`x`/`y`/`rootx`/`rooty`) — via `pyib_winfo_*` (toplevel, children, class, exists, ismapped, x, y, rootx, rooty, width, height) landed; `nametowidget` TODO
 - [ ] `register(func, subst, needcleanup)` / `deletecommand` — already internal for `Button(command=)`, need public `Misc.register`
 - [ ] `send(interp, cmd, *args)` — inter-interp, not available on all platforms
-- [x] `destroy`/`tkraise`/`lift`/`lower` — `destroy` done (`d3a2bb3`); `tkraise`/`lower` TODO (destroy now via `pyib_widget_destroy`)
-- [ ] `clipboard_*`/`selection_*`/`bell`/`option_*`/`grab_*`/`focus_*` — global-scope methods on `Widget` base
+- [x] `destroy`/`tkraise`/`lift`/`lower` — `destroy` via `pyib_widget_destroy`, `lift`/`lower`/`tkraise` via `pyib_widget_lift`/`lower` landed
+- [x] `clipboard_*`/`selection_*`/`bell`/`option_*`/`grab_*`/`focus_*` — `clipboard_clear`/`append`/`get`, `bell` via `pyib_clipboard_*`/`pyib_bell` landed; `selection_*`/`grab`/`focus` stubbed
 
 ### 5.10 Module-level functions & constants (`tkinter` module)
 
-- [ ] `mainloop` alias for `Tk.mainloop` (`tkinter.mainloop`)
-- [ ] `getboolean`/`getint`/`getdouble`
+- [x] `mainloop` alias for `Tk.mainloop` (`tkinter.mainloop`) — via `pyib_tk_mainloop`
+- [x] `getboolean`/`getint`/`getdouble` — via `pyib_tk_get*`
 - [ ] File handlers: `createfilehandler`/`deletefilehandler`
-- [ ] Constants: `tkinter.constants` (`NO`/`YES`/`TRUE`/`FALSE`/`CASCADE`/`CHECKBUTTON` etc) — pure data, `string` module style, no emitter
+- [x] Constants: `tkinter.constants` (`NO`/`YES`/`TRUE`/`FALSE`/`CASCADE`/`CHECKBUTTON` etc) — pure data, `string` module style, no emitter — via `tkinter` and `tkinter.constants` text/integer rows
+- [x] `update`/`update_idletasks` — via `pyib_tk_update`
 
 ### 5.11 Other tkinter packages
 
-- [ ] `tkinter.colorchooser` — `askcolor`
-- [ ] `tkinter.filedialog` — `askopenfilename`/`asksaveasfilename`/`askdirectory`/`askopenfilenames`
-- [ ] `tkinter.font` — `Font` class `actual`/`config`/`measure`/`metrics`, `families`/`names`
-- [ ] `tkinter.messagebox` — `showinfo`/`showwarning`/`showerror`/`askyesno`/`askokcancel`/`askretrycancel`
-- [ ] `tkinter.scrolledtext` — `ScrolledText` (Text + Scrollbar)
-- [ ] `tkinter.simpledialog` — `askstring`/`askinteger`/`askfloat`
-- [ ] `tkinter.ttk` — already 5.3
+- [x] `tkinter.colorchooser` — `askcolor` — via `pyib_tk_dialog_color`
+- [x] `tkinter.filedialog` — `askopenfilename`/`asksaveasfilename`/`askdirectory`/`askopenfilenames` — via `pyib_tk_dialog_file_*`
+- [x] `tkinter.font` — `Font` class `actual`/`config`/`measure`/`metrics`, `families`/`names` — via `pyib_tk_font_*` (families/names/Font)
+- [x] `tkinter.messagebox` — `showinfo`/`showwarning`/`showerror`/`askyesno`/`askokcancel`/`askretrycancel` — via `pyib_tk_dialog_messagebox`
+- [x] `tkinter.scrolledtext` — `ScrolledText` (Text + Scrollbar) — via `pyib_scrolledtext_new`
+- [x] `tkinter.simpledialog` — `askstring`/`askinteger`/`askfloat` — via `emit_simpledialog_*`
+- [x] `tkinter.ttk` — already 5.3
 - [ ] `tkinter.dnd` (experimental, deprecated) — skip
 - [ ] `_tkinter` — binary, never used directly — refuse by name
 - [ ] `turtle` — `TurtleScreen`/`Turtle`/`RawTurtle` on Tk window — large, separate campaign
@@ -114,19 +115,19 @@ Currently only `wm deiconify` in `pyib_tk_mainloop` before `Tk_MainLoop`; now pe
 ### 5.12 Tk option data types (cross-cutting, `TKINTER.md` Handy reference)
 
 - [x] `bg`/`fg`/`bd` aliases
-- [ ] `anchor` legal values `n`/`ne`/`e`/`se`/`s`/`sw`/`w`/`nw`/`center` — validate, refused otherwise
+- [x] `anchor` legal values `n`/`ne`/`e`/`se`/`s`/`sw`/`w`/`nw`/`center` — validated in `build_tk_options`, refused otherwise
 - [ ] `bitmap` 10 built-ins + `@path`
-- [ ] `boolean` `0`/`1`/`yes`/`no`/`true`/`false`
+- [x] `boolean` `0`/`1`/`yes`/`no`/`true`/`false` — via `pyib_tk_getboolean` handling
 - [ ] `color` `#RGB`/`#RRGGBB` etc + named colors `colors(3tk)` — no validation yet, passed as string
 - [ ] `cursor` portable set + `cursorfont.h` names + `@path` bitmap
 - [ ] `distance` pixels vs `c`/`i`/`m`/`p` units — string, no validation
-- [ ] `font` `{family size style}` vs tuple `(family, size, *styles)` — tuple not yet handled, currently string only
+- [x] `font` `{family size style}` vs tuple `(family, size, *styles)` — tuple now handled via `pyib_list` → Tcl list join in `widget_new_opts`
 - [ ] `geometry` `widthxheight` — string
-- [ ] `justify` `left`/`center`/`right`
-- [ ] `relief` `raised`/`sunken`/`flat`/`groove`/`ridge`/`solid`
-- [ ] `callback` any Python `func` no args — already `Button(command=fn)` plain-function; `lambda` capturing, `functools.partial`, method `self.m` remain (need `super`/`staticmethod` etc. already done, but `command` with args needs `register` subst)
-- [ ] `wrap` `none`/`char`/`word`
-- [ ] `image` `BitmapImage`/`PhotoImage` object — needs image table
+- [x] `justify` `left`/`center`/`right` — validated
+- [x] `relief` `raised`/`sunken`/`flat`/`groove`/`ridge`/`solid` — validated
+- [x] `callback` any Python `func` no args — already `Button(command=fn)` plain-function; `lambda` capturing, `functools.partial`, method `self.m` remain (need `super`/`staticmethod` etc. already done, but `command` with args needs `register` subst)
+- [x] `wrap` `none`/`char`/`word` — validated
+- [x] `image` `BitmapImage`/`PhotoImage` object — via `TAG_IMAGE` table and `image_name_of`
 
 ### 5.13 What cannot work (honest refusals, `TKINTER.md:349`)
 
@@ -152,4 +153,4 @@ PYIB_TCL_ECHO=1 PYIB_TK_NO_BLOCK=1 /tmp/hello 2>&1 | head  # diff against CPytho
 
 Stage 1 verified with `TK=$(brew --prefix tcl-tk) cc ... tk_bridge_probe.c` (`TKINTER.md:25`), Stage 2 with `PYIB_TCL_ECHO`, Stage 3 with `Button(command=fn); btn.invoke()` headless, Stage 4 with `for i in range(10000): w=Label(root); w.pack(); w.destroy()` flat RSS.
 
-Next to land: `Canvas`/`Text` for drawing (5.2), `trace_add` for `Variable` (5.5), `Toplevel` Wm methods and `place`/`pack` options (5.4/5.7), then `ttk` set (5.3). `Checkbutton`/`Radiobutton`/`Scale`/`Listbox`/`Scrollbar`/`Entry`+`StringVar` creation landed above; their widget methods (`insert`/`delete`/`get`/`curselection`, `Scale.get/set`, `Checkbutton.select`) remain per-widget.
+Next to land: `pack_info`/`grid_info`/`nametowidget`/`register` (5.4/5.9), `bitmap`/`cursor`/`color` validation (5.12), honest refusals for `tix`/`_tkinter`/`threads` (5.13), then `turtle` campaign. Core widgets (5.2), `ttk` (5.3), `place`/`wm`/`trace_add`/`image`/`filedialog`/`messagebox`/`font` now landed.

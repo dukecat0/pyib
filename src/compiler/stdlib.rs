@@ -678,6 +678,281 @@ fn build_registry() -> Vec<StdlibModule> {
                 function("OptionMenu", Arity::AtLeast(2), TAG_WIDGET, emit_optionmenu_new)
                     .with_dicts()
                     .with_lists(),
+                function("PhotoImage", Arity::Between(0, 0), TAG_IMAGE, emit_photoimage_new)
+                    .with_dicts()
+                    .keywords(&["file", "data", "format", "width", "height", "gamma", "palette"]),
+                function("BitmapImage", Arity::Between(0, 0), TAG_IMAGE, emit_bitmapimage_new)
+                    .with_dicts()
+                    .keywords(&["file", "data", "background", "foreground", "maskfile", "maskdata"]),
+                // Module-level aliases and helpers (TKINTER_TODO 5.10)
+                function("mainloop", Arity::Exactly(0), TAG_NONE, emit_tk_mainloop_standalone),
+                function("update", Arity::Exactly(0), TAG_NONE, emit_tk_update_standalone),
+                function("update_idletasks", Arity::Exactly(0), TAG_NONE, emit_tk_update_idletasks_standalone),
+                function("getboolean", Arity::Exactly(1), TAG_BOOL, emit_tk_getboolean),
+                function("getint", Arity::Exactly(1), TAG_INT, emit_tk_getint),
+                function("getdouble", Arity::Exactly(1), TAG_FLOAT, emit_tk_getdouble),
+                // Pure data constants, string module style (TKINTER_TODO 5.10)
+                text("ACTIVE", "active"),
+                text("ALL", "all"),
+                text("ANCHOR", "anchor"),
+                text("ARC", "arc"),
+                text("BASELINE", "baseline"),
+                text("BEVEL", "bevel"),
+                text("BOTH", "both"),
+                text("BOTTOM", "bottom"),
+                text("BROWSE", "browse"),
+                text("BUTT", "butt"),
+                text("CASCADE", "cascade"),
+                text("CENTER", "center"),
+                text("CHAR", "char"),
+                text("CHECKBUTTON", "checkbutton"),
+                text("CHORD", "chord"),
+                text("COMMAND", "command"),
+                text("CURRENT", "current"),
+                text("DISABLED", "disabled"),
+                text("DOTBOX", "dotbox"),
+                text("E", "e"),
+                text("END", "end"),
+                text("EW", "ew"),
+                text("EXTENDED", "extended"),
+                integer("FALSE", 0),
+                text("FIRST", "first"),
+                text("FLAT", "flat"),
+                text("GROOVE", "groove"),
+                text("HIDDEN", "hidden"),
+                text("HORIZONTAL", "horizontal"),
+                text("INSERT", "insert"),
+                text("INSIDE", "inside"),
+                text("LAST", "last"),
+                text("LEFT", "left"),
+                text("MITER", "miter"),
+                text("MOVETO", "moveto"),
+                text("MULTIPLE", "multiple"),
+                text("N", "n"),
+                text("NE", "ne"),
+                integer("NO", 0),
+                text("NONE", "none"),
+                text("NORMAL", "normal"),
+                text("NS", "ns"),
+                text("NSEW", "nsew"),
+                text("NUMERIC", "numeric"),
+                text("NW", "nw"),
+                integer("OFF", 0),
+                integer("ON", 1),
+                text("OUTSIDE", "outside"),
+                text("PAGES", "pages"),
+                text("PIESLICE", "pieslice"),
+                text("PROJECTING", "projecting"),
+                text("RADIOBUTTON", "radiobutton"),
+                text("RAISED", "raised"),
+                text("RIDGE", "ridge"),
+                text("RIGHT", "right"),
+                text("ROUND", "round"),
+                text("S", "s"),
+                text("SCROLL", "scroll"),
+                text("SE", "se"),
+                text("SEL", "sel"),
+                text("SEL_FIRST", "sel.first"),
+                text("SEL_LAST", "sel.last"),
+                text("SEPARATOR", "separator"),
+                text("SINGLE", "single"),
+                text("SOLID", "solid"),
+                text("SUNKEN", "sunken"),
+                text("SW", "sw"),
+                text("TOP", "top"),
+                integer("TRUE", 1),
+                text("UNDERLINE", "underline"),
+                text("UNITS", "units"),
+                text("VERTICAL", "vertical"),
+                text("W", "w"),
+                text("WORD", "word"),
+                text("X", "x"),
+                text("Y", "y"),
+                integer("YES", 1),
+            ],
+        ),
+        module(
+            "tkinter.constants",
+            vec![
+                text("ACTIVE", "active"),
+                text("ALL", "all"),
+                text("ANCHOR", "anchor"),
+                text("ARC", "arc"),
+                text("BASELINE", "baseline"),
+                text("BEVEL", "bevel"),
+                text("BOTH", "both"),
+                text("BOTTOM", "bottom"),
+                text("BROWSE", "browse"),
+                text("BUTT", "butt"),
+                text("CASCADE", "cascade"),
+                text("CENTER", "center"),
+                text("CHAR", "char"),
+                text("CHECKBUTTON", "checkbutton"),
+                text("CHORD", "chord"),
+                text("COMMAND", "command"),
+                text("CURRENT", "current"),
+                text("DISABLED", "disabled"),
+                text("DOTBOX", "dotbox"),
+                text("E", "e"),
+                text("END", "end"),
+                text("EW", "ew"),
+                text("EXTENDED", "extended"),
+                integer("FALSE", 0),
+                text("FIRST", "first"),
+                text("FLAT", "flat"),
+                text("GROOVE", "groove"),
+                text("HIDDEN", "hidden"),
+                text("HORIZONTAL", "horizontal"),
+                text("INSERT", "insert"),
+                text("INSIDE", "inside"),
+                text("LAST", "last"),
+                text("LEFT", "left"),
+                text("MITER", "miter"),
+                text("MOVETO", "moveto"),
+                text("MULTIPLE", "multiple"),
+                text("N", "n"),
+                text("NE", "ne"),
+                integer("NO", 0),
+                text("NONE", "none"),
+                text("NORMAL", "normal"),
+                text("NS", "ns"),
+                text("NSEW", "nsew"),
+                text("NUMERIC", "numeric"),
+                text("NW", "nw"),
+                integer("OFF", 0),
+                integer("ON", 1),
+                text("OUTSIDE", "outside"),
+                text("PAGES", "pages"),
+                text("PIESLICE", "pieslice"),
+                text("PROJECTING", "projecting"),
+                text("RADIOBUTTON", "radiobutton"),
+                text("RAISED", "raised"),
+                text("RIDGE", "ridge"),
+                text("RIGHT", "right"),
+                text("ROUND", "round"),
+                text("S", "s"),
+                text("SCROLL", "scroll"),
+                text("SE", "se"),
+                text("SEL", "sel"),
+                text("SEL_FIRST", "sel.first"),
+                text("SEL_LAST", "sel.last"),
+                text("SEPARATOR", "separator"),
+                text("SINGLE", "single"),
+                text("SOLID", "solid"),
+                text("SUNKEN", "sunken"),
+                text("SW", "sw"),
+                text("TOP", "top"),
+                integer("TRUE", 1),
+                text("UNDERLINE", "underline"),
+                text("UNITS", "units"),
+                text("VERTICAL", "vertical"),
+                text("W", "w"),
+                text("WORD", "word"),
+                text("X", "x"),
+                text("Y", "y"),
+                integer("YES", 1),
+            ],
+        ),
+        module(
+            "tkinter.ttk",
+            vec![
+                function("Frame", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_frame)
+                    .with_dicts()
+                    .keywords(&["width", "height", "padding", "style"]),
+                function("Label", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_label)
+                    .with_dicts()
+                    .keywords(&["text", "width", "background", "foreground", "font", "anchor", "justify", "wraplength"]),
+                function("Button", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_button)
+                    .with_dicts()
+                    .keywords(&["text", "width", "command", "style"]),
+                function("Checkbutton", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_checkbutton)
+                    .with_dicts()
+                    .keywords(&["text", "variable", "onvalue", "offvalue", "command", "style"]),
+                function("Radiobutton", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_radiobutton)
+                    .with_dicts()
+                    .keywords(&["text", "variable", "value", "command", "style"]),
+                function("Entry", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_entry)
+                    .with_dicts()
+                    .keywords(&["textvariable", "width", "show", "font", "style"]),
+                function("Combobox", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_combobox)
+                    .with_dicts()
+                    .keywords(&["textvariable", "values", "width", "state", "font", "style"]),
+                function("Notebook", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_notebook)
+                    .with_dicts()
+                    .keywords(&["width", "height", "style"]),
+                function("Progressbar", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_progressbar)
+                    .with_dicts()
+                    .keywords(&["orient", "length", "mode", "maximum", "value", "variable", "style"]),
+                function("Separator", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_separator)
+                    .with_dicts()
+                    .keywords(&["orient", "style"]),
+                function("Scale", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_scale)
+                    .with_dicts()
+                    .keywords(&["from_", "from", "to", "orient", "variable", "command", "style"]),
+                function("Scrollbar", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_scrollbar)
+                    .with_dicts()
+                    .keywords(&["orient", "command", "style"]),
+                function("Treeview", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_treeview)
+                    .with_dicts()
+                    .keywords(&["columns", "show", "height", "selectmode", "style"]),
+                function("Labelframe", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_labelframe)
+                    .with_dicts()
+                    .keywords(&["text", "width", "height", "style"]),
+                function("Menubutton", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_menubutton)
+                    .with_dicts()
+                    .keywords(&["text", "menu", "style"]),
+                function("Panedwindow", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_panedwindow)
+                    .with_dicts()
+                    .keywords(&["orient", "style"]),
+                function("Spinbox", Arity::Between(1, 1), TAG_WIDGET, emit_ttk_spinbox)
+                    .with_dicts()
+                    .keywords(&["from_", "from", "to", "increment", "values", "textvariable", "command", "style"]),
+                function("Style", Arity::Between(0, 0), TAG_WIDGET, emit_ttk_style_new),
+            ],
+        ),
+        module(
+            "tkinter.filedialog",
+            vec![
+                function("askopenfilename", Arity::Between(0, 0), TAG_STRING, emit_filedialog_open).with_dicts().keywords(&["title", "filetypes", "initialdir", "initialfile", "defaultextension"]),
+                function("asksaveasfilename", Arity::Between(0, 0), TAG_STRING, emit_filedialog_save).with_dicts().keywords(&["title", "filetypes", "initialdir", "initialfile", "defaultextension"]),
+                function("askdirectory", Arity::Between(0, 0), TAG_STRING, emit_filedialog_dir).with_dicts().keywords(&["title", "initialdir", "mustexist"]),
+                function("askopenfilenames", Arity::Between(0, 0), TAG_STRING, emit_filedialog_open).with_dicts().keywords(&["title", "filetypes", "initialdir"]),
+            ],
+        ),
+        module(
+            "tkinter.messagebox",
+            vec![
+                function("showinfo", Arity::Between(0, 2), TAG_STRING, emit_messagebox_info).with_dicts().keywords(&["title", "message"]),
+                function("showwarning", Arity::Between(0, 2), TAG_STRING, emit_messagebox_warning).with_dicts().keywords(&["title", "message"]),
+                function("showerror", Arity::Between(0, 2), TAG_STRING, emit_messagebox_error).with_dicts().keywords(&["title", "message"]),
+                function("askyesno", Arity::Between(0, 2), TAG_BOOL, emit_messagebox_askyesno).with_dicts().keywords(&["title", "message"]),
+                function("askokcancel", Arity::Between(0, 2), TAG_BOOL, emit_messagebox_askokcancel).with_dicts().keywords(&["title", "message"]),
+                function("askretrycancel", Arity::Between(0, 2), TAG_BOOL, emit_messagebox_askretry).with_dicts().keywords(&["title", "message"]),
+                function("askquestion", Arity::Between(0, 2), TAG_STRING, emit_messagebox_askquestion).with_dicts().keywords(&["title", "message"]),
+            ],
+        ),
+        module(
+            "tkinter.font",
+            vec![
+                function("families", Arity::Exactly(0), TAG_LIST, emit_font_families).with_lists(),
+                function("names", Arity::Exactly(0), TAG_LIST, emit_font_names).with_lists(),
+                function("Font", Arity::Between(0, 0), TAG_STRING, emit_font_new).with_dicts().keywords(&["family", "size", "weight", "slant", "underline", "overstrike"]),
+            ],
+        ),
+        module(
+            "tkinter.colorchooser",
+            vec![function("askcolor", Arity::Between(0, 0), TAG_STRING, emit_colorchooser).with_dicts().keywords(&["color", "title"])],
+        ),
+        module(
+            "tkinter.scrolledtext",
+            vec![function("ScrolledText", Arity::Between(1, 1), TAG_WIDGET, emit_scrolledtext_new).with_dicts().keywords(&["width", "height", "wrap", "font", "bg", "fg"])],
+        ),
+        module(
+            "tkinter.simpledialog",
+            vec![
+                function("askstring", Arity::Between(2, 3), TAG_STRING, emit_simpledialog_string).with_dicts().keywords(&["title", "prompt", "initialvalue"]),
+                function("askinteger", Arity::Between(2, 3), TAG_INT, emit_simpledialog_integer).with_dicts().keywords(&["title", "prompt", "initialvalue", "minvalue", "maxvalue"]),
+                function("askfloat", Arity::Between(2, 3), TAG_FLOAT, emit_simpledialog_float).with_dicts().keywords(&["title", "prompt", "initialvalue", "minvalue", "maxvalue"]),
             ],
         ),
         module("enum", Vec::new()),
@@ -911,6 +1186,7 @@ fn lattice_tag(returns: Option<u64>) -> crate::ir::tags::Tag {
         Some(TAG_ARRAY) => Tag::Array,
         Some(TAG_WIDGET) => Tag::Widget,
         Some(TAG_VAR) => Tag::Var,
+        Some(TAG_IMAGE) => Tag::Image,
         _ => Tag::Top,
     }
 }
