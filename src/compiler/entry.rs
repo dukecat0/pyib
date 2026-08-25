@@ -473,6 +473,15 @@ fn compile_units_inner(
     let exc_args_ptr = shared_global!(&module, column_ptr_type(&context, "pyib_exc_args"), "pyib_exc_args");
     let exc_causes_ptr =
         internal_global!(&module, column_ptr_type(&context, "pyib_exc_causes"), "pyib_exc_causes");
+    // The generation column is *shared*: `pyib_exc_index` in runtime/pyib_rt.h
+    // checks an id against it, the way it checks every other table's. The link
+    // column and the free head stay internal -- only this module and the
+    // collector touch them, and the collector is handed their addresses.
+    let exc_gens_ptr =
+        shared_global!(&module, column_ptr_type(&context, "pyib_exc_gens"), "pyib_exc_gens");
+    let exc_links_ptr =
+        internal_global!(&module, column_ptr_type(&context, "pyib_exc_links"), "pyib_exc_links");
+    let exc_free_head_ptr = internal_global!(&module, i32_type, "pyib_exc_free_head");
     let next_exc_id_ptr = shared_global!(&module, i32_type, "pyib_next_exc_id");
     let exc_table_capacity_ptr = internal_global!(&module, i32_type, "pyib_exc_table_capacity");
     let new_exception_fn = module.add_function(
@@ -1098,6 +1107,9 @@ fn compile_units_inner(
         exc_messages_ptr,
         exc_args_ptr,
         exc_causes_ptr,
+        exc_gens_ptr,
+        exc_links_ptr,
+        exc_free_head_ptr,
         next_exc_id_ptr,
         exc_table_capacity_ptr,
         new_exception_fn,

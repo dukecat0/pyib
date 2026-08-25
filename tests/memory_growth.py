@@ -61,6 +61,17 @@ SHAPES: dict[str, str] = {
     "string": "    s = str(i)\n    total = total + len(s)\n",
     "list": "    xs = [i, i + 1, i + 2]\n    total = total + len(xs)\n",
     "dict": "    d = {\"k\": i}\n    total = total + len(d)\n",
+    # Raise and catch one exception per iteration.
+    #
+    # The exception table is the *generated module*'s, so no region reaches
+    # it and the collector's sweep is the only thing that hands a row back.
+    # Before it had a free list this was 33 B/iter and linear -- 58MB at
+    # 1.6M iterations -- because `pyib_next_exc_id` was every exception the
+    # program had ever raised. Module level is the only place it can be
+    # measured flat: a loop inside a function reaches no safepoint, so
+    # nothing collects and the same shape still grows there (MEMORY.md,
+    # *Known limits*).
+    "exception": "    try:\n        raise ValueError(\"bad\")\n    except ValueError:\n        total = total + 1\n",
 }
 
 # The same list allocation, inside a function instead of at module level.
@@ -212,6 +223,92 @@ ABANDONED_GENERATOR = (
     "    k = k + 1\n"
     "print(total)\n"
 )
+# Five shapes whose loop is *inside a function*, so no safepoint runs and the
+# collector never sees them: whatever a region does not take, nothing does. That
+# is what makes this group the sharp instrument -- the module-level version of
+# any of them measures a few bytes an iteration whatever happens, because
+# collection is triggered by allocation volume and a bounded amount of garbage
+# is always in flight. Here the honest answer is 0.0 or it is a leak.
+#
+# Every one of them measured between 25 and 205 B/iter and grew without bound
+# until the work MEMORY.md records under *Untracked intermediates*. They are
+# here because a ratchet only holds what it measures, and four of the five are
+# the allocation no site names: one made inside a single instruction, with no
+# ValueId for the escape analysis to reach and so no site for a region to track.
+
+# `{i, i + 1, i + 2}`. A set literal is built through a list -- the members go
+# into one and `pyib_set_from_list` copies them out -- and that list was the
+# allocation nothing could name. 124 B/iter.
+SET_IN_FN = (
+    "def work(n):\n"
+    "    total = 0\n"
+    "    for i in range(n):\n"
+    "        s = {i, i + 1, i + 2}\n"
+    "        total = total + len(s)\n"
+    "    return total\n"
+    "\n"
+    "print(work({count}))\n"
+)
+# `f"a{i}b"`. Three parts and two concatenations, of which only the second is
+# the instruction's result; the first was the same unnamed intermediate, 36
+# B/iter. Worth its own row beside `string_in_call` because it is the shape most
+# real code allocates in.
+FSTRING_IN_FN = (
+    "def work(n):\n"
+    "    total = 0\n"
+    "    for i in range(n):\n"
+    "        s = f\"a{i}b\"\n"
+    "        total = total + len(s)\n"
+    "    return total\n"
+    "\n"
+    "print(work({count}))\n"
+)
+# `base[1:]`. Not an intermediate at all: the escape analysis had always called
+# a slice an allocation site, and codegen never handed the result to the region
+# -- a verdict nothing acted on, which measures exactly like no analysis. 125
+# B/iter.
+SLICE_IN_FN = (
+    "base = [1, 2, 3, 4]\n"
+    "\n"
+    "def work(n):\n"
+    "    total = 0\n"
+    "    for i in range(n):\n"
+    "        xs = base[1:]\n"
+    "        total = total + len(xs)\n"
+    "    return total\n"
+    "\n"
+    "print(work({count}))\n"
+)
+# `range(3)` as a value. The range table was grow-only by design, on the
+# argument that a row owns no memory so there is nothing to reclaim; the row
+# itself is 24 bytes, and a program evaluating `range()` in a loop kept every
+# one of them. 25 B/iter. `for x in range(n)` allocates no row and is not this
+# shape.
+RANGE_IN_FN = (
+    "def work(n):\n"
+    "    total = 0\n"
+    "    for i in range(n):\n"
+    "        r = range(3)\n"
+    "        total = total + len(r)\n"
+    "    return total\n"
+    "\n"
+    "print(work({count}))\n"
+)
+# `",".join([...])`. The list is built in the frame and handed to a method, and
+# a method's arguments were treated as escaping whatever the receiver -- so the
+# list and every string in it leaked, 161 B/iter. A `str` receiver is immutable,
+# which is the proof its methods keep nothing: there is no `s.append(x)`.
+JOIN_IN_FN = (
+    "def work(n):\n"
+    "    total = 0\n"
+    "    for i in range(n):\n"
+    "        s = \",\".join([\"a\", str(i)])\n"
+    "        total = total + len(s)\n"
+    "    return total\n"
+    "\n"
+    "print(work({count}))\n"
+)
+
 SHAPES_WHOLE_PROGRAM: dict[str, str] = {
     "generator_in_loop": GENERATOR_SCOPED,
     "abandoned_generators": ABANDONED_GENERATOR,
@@ -229,6 +326,11 @@ SHAPES_WHOLE_PROGRAM: dict[str, str] = {
         "    total = total + tally(i)\n"
         "print(total)\n"
     ),
+    "set_in_fn": SET_IN_FN,
+    "fstring_in_fn": FSTRING_IN_FN,
+    "slice_in_fn": SLICE_IN_FN,
+    "range_in_fn": RANGE_IN_FN,
+    "join_in_fn": JOIN_IN_FN,
 }
 
 # The one ceiling table. Regions and id reuse run on every build now, and these
@@ -265,6 +367,11 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
     # 29808K@800k, 40576K@1600k). Highest of the three for the same reason and
     # more of it: a dict is nine table columns and six buffers.
     "dict": 30.0,
+    # 0.0 B/iter (2624K@200k, 2716K@800k, 2724K@1600k), against 33 B/iter and
+    # 58MB at 1.6M before the exception table recycled anything. Flat rather
+    # than merely bounded because an exception dies at the end of its handler,
+    # so almost every row is free again by the next safepoint.
+    "exception": 5.0,
     # The function-scoped shapes, which regions and reuse handle between them
     # and the collector never sees -- a loop inside a function gets no
     # safepoint. All four settle at 0.0: their RSS is flat at every count
@@ -302,6 +409,18 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
     # waits for a collection, so a bounded amount of garbage is always in
     # flight -- the same reason the module-level shapes above are not zero.
     "abandoned_generators": 5.0,
+    # The five loop-inside-a-function shapes. All measure 0.0 to within the
+    # noise (~1800-1900K flat at every count), against 124 / 36 / 125 / 25 /
+    # 161 B/iter before, each of which grew linearly and without bound -- 99MB,
+    # 30MB, 102MB, 21MB and 128MB at 800k iterations. The ceiling is the same
+    # 5.0 regression threshold the other reclaimed shapes carry: nothing here
+    # should cost anything at all, and a change that stopped reclaiming one
+    # would clear it by more than an order of magnitude.
+    "set_in_fn": 5.0,
+    "fstring_in_fn": 5.0,
+    "slice_in_fn": 5.0,
+    "range_in_fn": 5.0,
+    "join_in_fn": 5.0,
 }
 
 # Below this the slope is noise rather than a leak, and the shape of the line

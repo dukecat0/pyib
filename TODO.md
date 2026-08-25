@@ -36,7 +36,7 @@ a workaround; a wrong answer costs them a day and they may never find out.
 cargo build --release
 cargo test -- --test-threads=1     # single-threaded: the tests share the runtime's tables
 python3.12 tests/run_compare.py    # the differential suite
-python3.12 tests/memory_growth.py  # the allocation ratchet, ten shapes
+python3.12 tests/memory_growth.py  # the allocation ratchet, sixteen shapes
 python3.12 tests/codon_compare.py  # the external corpus, currently 8 of 13
 make compare-mem                   # CPython vs pyib vs Codon, peak RSS
 ```
@@ -49,7 +49,10 @@ stays green while silently checking less — look for a count, not "skipped".
 
 ## P0 — wrong answers
 
-One item. It is the only known place the compiler is wrong rather than absent.
+Three items. Numbering is global across this file, so the two added below carry
+the next free numbers rather than shuffling P1's. Both were found by probing
+memory shapes rather than by a failing test, which is the pattern recorded at the
+bottom of this file.
 
 ### 1. A string as the iterable of `list()` / `tuple()` / `set()` / `sorted()`
 
@@ -77,6 +80,49 @@ sequence (`walks_a_sequence`). A string needs the same arm.
 covering all four conversions plus `min`/`max`/`sum`/`reversed`/`enumerate` on a
 string. Deliberately: the range fix landed with exactly that file shape, and the
 string case was missed because no test asked.
+
+### 16. A string slice segfaults
+
+```python
+s = "abcdef"
+print(s[1:3])               # CPython: bc
+                            # pyib:    Segmentation fault
+```
+
+Every form does it: constant bounds, variable bounds, inside a function. The
+slice emitter routes a `Str` container into the *list* machinery, which reads
+`pyib_list_value_ptrs` at the string's payload -- so a program that slices a
+string indexes the list table with a string id. The same family as #1, and the
+worse end of it: #1 traps with a message, this reads whatever is at row 0.
+
+It also constrains the memory work, which is how it was found. `ir_codegen.rs`
+tracks a slice result in the region only where the lattice settled the container
+on a `List`, `Tuple` or `Array`, because releasing what the string path returns
+would put row 0 of the list table on the free list -- a wrong answer promoted to
+a corrupted heap. When this is fixed, that guard is what to widen.
+
+**Verify:** slices of a string with constant, variable and omitted bounds, and a
+negative step, in `tests/string_sequences.py` beside #1.
+
+### 17. A range stored in a list reads back empty
+
+```python
+xs = []
+for i in range(2):
+    xs.append(range(i, i + 3))
+print(len(xs[0]))           # CPython: 3
+                            # pyib:    0
+```
+
+Wrong answer, no message. A range read back out of a container loses its bounds;
+`len` of it is 0 and iterating it yields nothing. Direct binding is fine
+(`r = range(0, 3); len(r)` is 3) and so is a list literal of ranges, so it is the
+store-then-load path rather than the table. Predates the range table recycling
+its rows -- it reproduces identically before that change -- but it is the reason
+`tests/reclaimed_intermediates.py` holds its ranges in names rather than a list.
+
+**Verify:** a `tests/range_containers.py` covering a range in a list, in a dict
+value, in a tuple, and passed to and returned from a function.
 
 ---
 
@@ -149,9 +195,13 @@ Two notes worth keeping, both learned the expensive way:
 |---|---|
 | 12 | **Windows build.** `llvm-sys` fails under MSVC. Fix it or document the WSL requirement in the README, but stop leaving it ambiguous. |
 | 13 | **Differential fuzzing.** Generate small random programs in the supported subset and diff against CPython. The three `fuzz_*` harnesses each cover one subsystem; nothing generates *programs*. |
+| 14 | **Release an exception where its handler ends.** The table recycles now, so a module-level loop that raises is flat; a loop *inside a function* reaches no safepoint and still grows at 161 B/iter. Needs an analysis that can prove the instance dead at the end of the handler — not stored, not re-raised, not still named by `pyib_exc_current_value` — which is what `Reason::Raised` stands in for today. `MEMORY.md`, *Known limits*. |
+| 15 | **Own elements, not just containers.** `str.split()`'s strings are allocated by the runtime and named by no site, so a region frees the list and leaks its contents: 55 B/iter. Needs per-element ownership in `escape.rs`, because `parts[0]` may be returned out of a list the analysis still calls frame-local. |
 
 Item 13 is the one that would have found P0 on its own, which is the argument
-for it.
+for it — and the same argument applies to the memory work: every one of the ten
+leaks fixed in the round that added items 14 and 15 was found by writing a shape
+the ratchet did not have, not by a test going red.
 
 ---
 
@@ -174,12 +224,21 @@ for it.
 
 ## Two things that are true right now and worth not losing
 
-**There is no known unbounded leak.** Every table recycles its rows and all ten
-shapes in `tests/memory_growth.py` are flat. The generalisable finding from that
-work: **the collector's threshold counts allocations the runtime made**, so
-anything allocated by *emitted* code must bump `pyib_gc_allocated` or the sweep
-that reclaims it changes nothing — a correct collector with nothing to trigger it
-measures exactly like no collector.
+**Two unbounded leaks are known, and both are in `MEMORY.md`'s *Known limits*
+with their measurements.** An exception raised in a loop *inside a function* is
+never reclaimed (161 B/iter; the same loop at module level is flat now that the
+exception table recycles), and a container of elements the *runtime* allocated
+leaks the elements, which is `str.split()` at 55 B/iter. Everything else
+measures flat: sixteen shapes in `tests/memory_growth.py`, six of them added
+when eleven leaks were found by probing shapes the ratchet did not have.
+
+The generalisable finding from the first round of that work: **the collector's
+threshold counts allocations the runtime made**, so anything allocated by
+*emitted* code must bump `pyib_gc_allocated` or the sweep that reclaims it
+changes nothing — a correct collector with nothing to trigger it measures
+exactly like no collector. From the second round: **an allocation an instruction
+makes but its `dst` does not name has no site**, so no region will ever free it,
+and the instruction has to release it itself.
 
 **Every P0 this project has had was found by probing, not by a failing test** —
 because a test that would have failed was a test nobody had written. P0 #1 above

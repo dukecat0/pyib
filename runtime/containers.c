@@ -1075,53 +1075,106 @@ void pyib_dict_free_all(void) {
  * bounds were built, and `GetIter` reads them back out wherever the value
  * arrived from. See DESIGN.md, *A range's payload*.
  *
- * SHAPE. Three `double` columns, `pyib_range_starts[id]` etc. The payload is
- * the row id with generation 0, which makes it a bare index -- no guard bits,
- * because the row is never handed out twice. The table is grow-only: a range
- * row owns no memory of its own, so there is nothing to reclaim, no free list
- * to hand a row back to, and no generation to bump on the way out;
- * `pyib_next_range_id` really is every range ever built. That is also why the
- * rows are not allocation the collector's trigger counts: `pyib_gc_allocated`
- * grows with *objects* the collector may be asked to free, and a row with
- * nothing to free is not one of them.
+ * SHAPE. Three `double` columns, `pyib_range_starts[id]` etc., plus the two any
+ * recycling table needs: a generation beside each row and a link column
+ * threading the free list. The payload is the row id under its generation, the
+ * same encoding every other table-backed value wears.
+ *
+ * The table used to be grow-only, on the argument that a range row owns no
+ * memory of its own so there is nothing to reclaim. The row *is* the thing:
+ * 24 bytes of columns per `range()` a program evaluates, and
+ * `pyib_next_range_id` was every range ever built. A comprehension over
+ * `range(3)` inside a loop inside a function -- where no safepoint runs and no
+ * region reached this table -- grew at 24 B/iter and never came down. Rows come
+ * back now, which is why `pyib_range_new` bumps `pyib_gc_allocated` like every
+ * other allocation the collector may be asked to free.
+ *
+ * `pyib_range_links` is what says which rows are which: `PYIB_RANGE_LIVE` for a
+ * row in use, otherwise the next free row's index (-1 ends the list). The sweep
+ * reads it to skip a row already on the list, exactly as the other tables read
+ * a NULL buffer or a negative class.
  *
  * The growth is the same one-doubling as the containers above; ids are handed
  * out one at a time, so `id` is never more than one past the end. */
 double *pyib_range_starts = NULL;
 double *pyib_range_ends = NULL;
 double *pyib_range_steps = NULL;
+uint32_t *pyib_range_gens = NULL;
+int32_t *pyib_range_links = NULL;
 int32_t pyib_next_range_id = 0;
 int32_t pyib_range_table_capacity = 0;
+static int32_t pyib_range_free_head = -1;
 
 /* Matches INITIAL_RANGE_TABLE_CAPACITY in src/compiler/types.rs. */
 #define PYIB_INITIAL_RANGE_TABLE_CAPACITY 256
 
+/* A recycled row when one is free, a fresh one otherwise. The generation on a
+ * recycled row was already bumped by the release that put it on the list, so
+ * the id handed out here can never equal one issued against its last
+ * occupant. */
 double pyib_range_new(double start, double end, double step) {
-    int32_t id = pyib_next_range_id;
-    if (id >= pyib_range_table_capacity) {
-        int32_t capacity =
-            grown_table_capacity(pyib_range_table_capacity, PYIB_INITIAL_RANGE_TABLE_CAPACITY);
-        pyib_range_starts = realloc(pyib_range_starts, (size_t)capacity * sizeof(double));
-        pyib_range_ends = realloc(pyib_range_ends, (size_t)capacity * sizeof(double));
-        pyib_range_steps = realloc(pyib_range_steps, (size_t)capacity * sizeof(double));
-        pyib_range_table_capacity = capacity;
+    int32_t id = pyib_range_free_head;
+    if (id >= 0) {
+        pyib_range_free_head = pyib_range_links[id];
+    } else {
+        id = pyib_next_range_id;
+        if (id >= pyib_range_table_capacity) {
+            int32_t capacity =
+                grown_table_capacity(pyib_range_table_capacity, PYIB_INITIAL_RANGE_TABLE_CAPACITY);
+            pyib_range_starts = realloc(pyib_range_starts, (size_t)capacity * sizeof(double));
+            pyib_range_ends = realloc(pyib_range_ends, (size_t)capacity * sizeof(double));
+            pyib_range_steps = realloc(pyib_range_steps, (size_t)capacity * sizeof(double));
+            pyib_range_gens = realloc(pyib_range_gens, (size_t)capacity * sizeof(uint32_t));
+            pyib_range_links = realloc(pyib_range_links, (size_t)capacity * sizeof(int32_t));
+            pyib_range_table_capacity = capacity;
+        }
+        pyib_range_gens[id] = 0;
+        pyib_next_range_id = id + 1;
     }
+    pyib_range_links[id] = PYIB_RANGE_LIVE;
     pyib_range_starts[id] = start;
     pyib_range_ends[id] = end;
     pyib_range_steps[id] = step;
-    pyib_next_range_id = id + 1;
-    return pyib_id_pack(id, 0);
+    /* Invariant 3 in MEMORY.md: a row the collector may free has to move the
+     * threshold, or the sweep that would reclaim it never runs. */
+    pyib_gc_allocated++;
+    return pyib_id_pack((uint32_t)id, pyib_range_gens[id]);
+}
+
+/* Hand a range row back. Nothing to free -- the row is three numbers -- so this
+ * is the generation bump and the push, in that order, which is what makes a
+ * still-held id fail its check rather than read the next occupant.
+ *
+ * Through the *checked* accessor, as `pyib_set_release` is and unlike
+ * `pyib_list_release`, which tolerates a stale id by bounds-checking it itself.
+ * The tolerant form cannot tell the harmless double release from the dangerous
+ * one -- a row released, handed out again, and released a second time reads as
+ * live and would go on the free list twice -- and the generation is exactly the
+ * bit that separates them. */
+void pyib_range_release(double packed) {
+    int32_t id = pyib_range_index(packed);
+    if (pyib_range_links[id] != PYIB_RANGE_LIVE) {
+        return; /* already free: a double release would list the row twice */
+    }
+    pyib_range_gens[id] = (pyib_range_gens[id] + 1) & (uint32_t)PYIB_ID_GEN_MASK;
+    pyib_range_links[id] = pyib_range_free_head;
+    pyib_range_free_head = id;
 }
 
 void pyib_range_free_all(void) {
     free(pyib_range_starts);
     free(pyib_range_ends);
     free(pyib_range_steps);
+    free(pyib_range_gens);
+    free(pyib_range_links);
     pyib_range_starts = NULL;
     pyib_range_ends = NULL;
     pyib_range_steps = NULL;
+    pyib_range_gens = NULL;
+    pyib_range_links = NULL;
     pyib_next_range_id = 0;
     pyib_range_table_capacity = 0;
+    pyib_range_free_head = -1;
 }
 
 /* `len(r)`, CPython's formula: the count of numbers in [start, end) at

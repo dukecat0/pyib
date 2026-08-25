@@ -424,12 +424,18 @@ extern int32_t *pyib_dict_capacities;
 extern int32_t pyib_dict_table_capacity;
 
 /* Ranges: three flat `double` columns indexed by a row id that is the range's
- * payload -- `pyib_range_starts[id]` etc. Grow-only and generationless (see
- * containers.c); a payload carries nothing above the index, so `emit_id_index`
- * is the whole of decoding it. */
+ * payload -- `pyib_range_starts[id]` etc. Recycled through a free list and
+ * generationed like the containers above (see containers.c). */
 extern double *pyib_range_starts;
 extern double *pyib_range_ends;
 extern double *pyib_range_steps;
+extern uint32_t *pyib_range_gens;
+/* `PYIB_RANGE_LIVE` while the row is in use, otherwise the next free row (-1
+ * ends the list). The column the free list is threaded through, and the one
+ * thing that tells a live row from a dead one -- a range owns no buffer whose
+ * NULL could say so. */
+extern int32_t *pyib_range_links;
+#define PYIB_RANGE_LIVE (-2)
 extern int32_t pyib_next_range_id;
 extern int32_t pyib_range_table_capacity;
 
@@ -467,6 +473,10 @@ extern double *pyib_exc_args;
  * watermark rather than lowering it. */
 extern int32_t pyib_next_list_id;
 extern int32_t pyib_next_dict_id;
+/* The generation each exception row currently wears. Defined by the generated
+ * module beside the other exception columns; `pyib_exc_index` checks against it,
+ * and `collect.c` bumps it when the sweep hands a row back. */
+extern int32_t *pyib_exc_gens;
 extern int32_t pyib_next_exc_id;
 
 /* Allocate a fresh empty container and return its id: a recycled row when one
@@ -548,7 +558,9 @@ void pyib_gc_init(const double *const *global_values, const int32_t *const *glob
  * silent read at the wrong stride. */
 void pyib_gc_register_exceptions(double *const *messages, double *const *args,
                                  const int32_t *const *causes, const int32_t *next_id,
-                                 const int32_t *in_flight, const int32_t *current);
+                                 const int32_t *in_flight, const int32_t *current,
+                                 int32_t *const *codes, uint32_t *const *gens,
+                                 int32_t *const *links, int32_t *free_head);
 /* `os.environ`: the generated module keeps its dict under an internal global,
  * so it is registered by pointer to that index rather than through the module
  * globals table. */
@@ -807,6 +819,10 @@ void pyib_list_delete_at(double id, int32_t index);
 void pyib_list_free_all(void);
 void pyib_dict_free_all(void);
 void pyib_set_free_all(void);
+/* Hand one range row back to the free list. Called by a region rolling back and
+ * by the collector's sweep; both give it a packed id. */
+void pyib_range_release(double packed);
+
 void pyib_range_free_all(void);
 
 /* Named for the tables above, so a trap message says which one. The first
@@ -829,15 +845,22 @@ static inline int32_t pyib_slots_index(double id) {
     return pyib_id_index_checked(id, "slots", pyib_next_slots_id, pyib_slot_gens);
 }
 
-/* A range's row never recycles and carries generation 0 (see containers.c), so
- * the watermark is the whole check -- the exception table's shape, not the
- * list table's. */
+/* A range row recycles like any other now, so the generation column is half the
+ * check: the watermark says the row exists, the generation says it is still the
+ * one this id was issued against. */
 static inline int32_t pyib_range_index(double id) {
-    return pyib_id_index_checked(id, "range", pyib_next_range_id, NULL);
+    return pyib_id_index_checked(id, "range", pyib_next_range_id, pyib_range_gens);
 }
 
+/* The exception table recycles its rows now, so an id is checked against the
+ * generation column the same way a list's or a set's is: the watermark says the
+ * row exists, the generation says it is still the occupant this id names. */
 static inline int32_t pyib_exc_index(double id) {
-    return pyib_id_index_checked(id, "exception", pyib_next_exc_id, NULL);
+    /* Cast rather than declared unsigned: the column is emitted as `int32_t`
+     * like every other module-owned one, and a generation never uses the sign
+     * bit -- it is masked to 21 bits on every bump. */
+    return pyib_id_index_checked(id, "exception", pyib_next_exc_id,
+                                 (const uint32_t *)pyib_exc_gens);
 }
 
 /* Class names by code, for `repr()` and the uncaught-exception report. The

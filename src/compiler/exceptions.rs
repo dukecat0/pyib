@@ -339,13 +339,29 @@ pub(crate) fn emit_exception_code<'ctx>(
     emit_exc_field(state, state.exc_codes_ptr, id, "exc_code")
 }
 
-/// Emit the body of `pyib_new_exception(code, message, args) -> id`: take the
-/// next instance id, grow the tables if needed, and fill the four columns.
+/// Emit the body of `pyib_new_exception(code, message, args) -> id`: take a
+/// row -- recycled where one is free, fresh otherwise -- and fill its columns.
+///
+/// The free list is why this is not simply a counter any more. Every exception
+/// a program raised used to keep its row for the life of the process, because
+/// this table had no way to give one back: 33 B/iter in a module-level loop that
+/// raises and catches, growing linearly and without bound. `collect.c`'s sweep
+/// puts an unreachable row on the list this reads.
+///
+/// The head is biased by one so that zero -- what the global starts at -- means
+/// the list is empty, and a released row carries a negative `codes` entry, which
+/// is what tells the sweep and the tracer that there is nothing behind it. Both
+/// devices are `generators.rs`'s, and for the same reason: this table belongs to
+/// the generated module, so `regions.c` cannot name it and only emitted code and
+/// the collector can touch it.
 pub(crate) fn emit_new_exception_function<'ctx>(
     state: &mut CompilerState<'ctx>,
 ) -> Result<(), String> {
     let function = state.new_exception_fn;
     let entry_bb = state.context.append_basic_block(function, "entry");
+    let reuse_bb = state.context.append_basic_block(function, "exc_row_reuse");
+    let fresh_bb = state.context.append_basic_block(function, "exc_row_fresh");
+    let taken_bb = state.context.append_basic_block(function, "exc_row_taken");
     state.builder.position_at_end(entry_bb);
     let code = function
         .get_nth_param(0)
@@ -360,14 +376,53 @@ pub(crate) fn emit_new_exception_function<'ctx>(
         .ok_or_else(|| "pyib_new_exception is missing its args parameter".to_owned())?
         .into_float_value();
 
-    let id = state
+    let head = state
+        .builder
+        .build_load(state.i32_type, state.exc_free_head_ptr, "exc_free_head")
+        .map_err(builder_error)?
+        .into_int_value();
+    let has_free = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            head,
+            state.i32_type.const_zero(),
+            "exc_row_has_free",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(has_free, reuse_bb, fresh_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(reuse_bb);
+    let reused_id = state
+        .builder
+        .build_int_sub(head, state.i32_type.const_int(1, false), "exc_row_reused")
+        .map_err(builder_error)?;
+    let link = emit_exc_field(state, state.exc_links_ptr, reused_id, "exc_row_link")?;
+    state
+        .builder
+        .build_store(state.exc_free_head_ptr, link)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(taken_bb)
+        .map_err(builder_error)?;
+    let reuse_end = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| "missing block after reusing an exception row".to_owned())?;
+
+    state.builder.position_at_end(fresh_bb);
+    let fresh_id = state
         .builder
         .build_load(state.i32_type, state.next_exc_id_ptr, "exc_id")
         .map_err(builder_error)?
         .into_int_value();
     let next = state
         .builder
-        .build_int_add(id, state.i32_type.const_int(1, false), "next_exc_id")
+        .build_int_add(fresh_id, state.i32_type.const_int(1, false), "next_exc_id")
         .map_err(builder_error)?;
     state
         .builder
@@ -375,16 +430,64 @@ pub(crate) fn emit_new_exception_function<'ctx>(
         .map_err(builder_error)?;
     emit_grow_id_table(
         state,
-        id,
+        fresh_id,
         state.exc_table_capacity_ptr,
         &[state.exc_messages_ptr, state.exc_args_ptr],
         &[
             state.exc_codes_ptr,
             state.exc_causes_ptr,
+            state.exc_gens_ptr,
+            state.exc_links_ptr,
         ],
         INITIAL_EXC_TABLE_CAPACITY,
         "exc",
     )?;
+    // A fresh row starts at generation 1, never 0, so every exception id has a
+    // bit set above its index and an accessor that forgot to unpack one indexes
+    // far off the end on the first exception rather than on some later reuse.
+    // The generator table does the same, and MEMORY.md records why.
+    let fresh_gen_slot = emit_exc_field_ptr(state, state.exc_gens_ptr, fresh_id, "exc_fresh_gen")?;
+    state
+        .builder
+        .build_store(fresh_gen_slot, state.i32_type.const_int(1, false))
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(taken_bb)
+        .map_err(builder_error)?;
+    // `emit_grow_id_table` splits the block, so the edge into `taken_bb` leaves
+    // from wherever the builder ended up rather than from `fresh_bb`.
+    let fresh_end = state
+        .builder
+        .get_insert_block()
+        .ok_or_else(|| "missing block after growing the exception table".to_owned())?;
+
+    state.builder.position_at_end(taken_bb);
+    let id_phi = state
+        .builder
+        .build_phi(state.i32_type, "exc_row_id")
+        .map_err(builder_error)?;
+    id_phi.add_incoming(&[(&reused_id, reuse_end), (&fresh_id, fresh_end)]);
+    let id = id_phi.as_basic_value().into_int_value();
+
+    // Invariant 3 in MEMORY.md. The threshold counts allocations, and this one
+    // is made by the generated module rather than by the runtime, so nothing
+    // else would count it -- and a sweep that never runs reclaims nothing,
+    // which is exactly how the generator table measured before it did this.
+    let allocated = state
+        .builder
+        .build_load(state.i32_type, state.gc_allocated_ptr, "gc_allocated")
+        .map_err(builder_error)?
+        .into_int_value();
+    let bumped = state
+        .builder
+        .build_int_add(allocated, state.i32_type.const_int(1, false), "gc_allocated_next")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(state.gc_allocated_ptr, bumped)
+        .map_err(builder_error)?;
+
     for (table, value, name) in [
         (state.exc_codes_ptr, code, "exc_new_code"),
         (
@@ -411,6 +514,21 @@ pub(crate) fn emit_new_exception_function<'ctx>(
     }
     state.builder.build_return(Some(&id)).map_err(builder_error)?;
     Ok(())
+}
+
+/// The generation row `id` currently wears, for packing into a TAG_EXCEPTION
+/// value.
+///
+/// Every exception *value* carries it, and every reader masks it off with
+/// `emit_id_index`, so the only consumer is `pyib_exc_index` in
+/// runtime/pyib_rt.h -- which is the point: a handler that kept `e` past the
+/// collection that swept it now traps naming the table instead of reading
+/// whichever exception took the row next.
+pub(crate) fn emit_exc_generation<'ctx>(
+    state: &CompilerState<'ctx>,
+    id: IntValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    emit_exc_field(state, state.exc_gens_ptr, id, "exc_generation")
 }
 
 /// Emit the body of `pyib_exc_matches(exc_code, cls_code) -> i1`: walk the
@@ -595,9 +713,12 @@ pub(crate) fn emit_construct_exception<'ctx>(
     }
     let message = emit_exception_message(state, code, args)?;
     let instance = emit_new_exception_call(state, code, message, args_tuple.payload())?;
+    // The row's generation travels in the value: the table recycles now, so an
+    // id issued against a row's previous occupant has to be distinguishable
+    // from one issued against this occupant.
+    let generation = emit_exc_generation(state, instance)?;
     Ok(RuntimeValue::new(
-        // exception table id, generation 0 (the exception table never recycles)
-        emit_pack_id(state, instance, state.i32_type.const_zero(), "exc_instance_f64")?,
+        emit_pack_id(state, instance, generation, "exc_instance_f64")?,
         tag_const(state, TAG_EXCEPTION),
     ))
 }
@@ -845,10 +966,25 @@ pub(crate) fn emit_exception_attribute<'ctx>(
                     "exc_attr_no_cause",
                 )
                 .map_err(builder_error)?;
-            let cause_f64 = state
+            // Packed, not converted: `causes` holds a bare row index, and the
+            // value handed back has to carry that row's generation like every
+            // other exception value does. The index is clamped to zero when
+            // there is no cause, because the generation column is read
+            // unconditionally and `EXC_NO_CAUSE` is not an index -- the select
+            // below throws the value away in that case anyway.
+            let cause_index = state
                 .builder
-                .build_unsigned_int_to_float(cause, state.f64_type, "exc_attr_cause_f64")
-                .map_err(builder_error)?;
+                .build_select(
+                    missing,
+                    state.i32_type.const_zero(),
+                    cause,
+                    "exc_attr_cause_index",
+                )
+                .map_err(builder_error)?
+                .into_int_value();
+            let cause_generation = emit_exc_generation(state, cause_index)?;
+            let cause_f64 =
+                emit_pack_id(state, cause_index, cause_generation, "exc_attr_cause_f64")?;
             // `None` and the instance differ in tag as well as payload, so both
             // halves are selected.
             let value = state
@@ -1397,8 +1533,9 @@ pub(crate) fn emit_catch_current<'ctx>(
         .build_store(state.exc_current_value_ptr, instance)
         .map_err(builder_error)?;
     store_exc_type(state, state.i32_type.const_zero())?;
+    let generation = emit_exc_generation(state, instance)?;
     Ok(RuntimeValue::new(
-        emit_pack_id(state, instance, state.i32_type.const_zero(), "catch_value_f64")?,
+        emit_pack_id(state, instance, generation, "catch_value_f64")?,
         tag_const(state, TAG_EXCEPTION),
     ))
 }

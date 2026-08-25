@@ -9,9 +9,10 @@ collector*. This file is what it does now and how to change it safely.
 
 - Three layers built, all on the IR path. There is no other path; the emitter
   was removed.
-- Every table recycles its rows.
-- No known unbounded leak.
-- Goal, met: `peak memory = peak live data + garbage in the current region chain`.
+- Every table recycles its rows, the exception table included: it was the last
+  one that did not, and its rows are swept now.
+- Goal, met for everything the layers reach:
+  `peak memory = peak live data + garbage in the current region chain`.
   A program that retains data still grows. That is correct.
 
 Measured now by `tests/memory_growth.py`, bytes per iteration for a loop that
@@ -19,22 +20,33 @@ allocates and drops one value, at 50k through 1.6M iterations:
 
 | shape | B/iter | ceiling |
 |---|---|---|
-| `string` | 0.8 | 5.0 |
-| `list` | 4.7 | 10.0 |
-| `dict` | 13.5 | 30.0 |
+| `string` | 1.6 | 5.0 |
+| `list` | 5.3 | 10.0 |
+| `dict` | 14.5 | 30.0 |
+| `exception` | 0.0 | 5.0 |
 | `list_in_call` | 0.0 | 5.0 |
 | `list_in_fn` | 0.0 | 5.0 |
 | `string_in_call` | 0.0 | 5.0 |
 | `dict_in_call` | 0.0 | 5.0 |
-| `object_in_call` | 0.6 | 5.0 |
+| `object_in_call` | 1.6 | 5.0 |
 | `generator_in_loop` | 0.0 | 5.0 |
 | `abandoned_generators` | 0.0 | 5.0 |
+| `set_in_fn` | 0.0 | 5.0 |
+| `fstring_in_fn` | 0.0 | 5.0 |
+| `slice_in_fn` | 0.0 | 5.0 |
+| `range_in_fn` | 0.0 | 5.0 |
+| `join_in_fn` | 0.0 | 5.0 |
 
 The `_in_call` / `_in_fn` shapes are function-scoped and reach 0.0 — layer 0
 alone. The first three are module-level, which only the collector reaches, and
 they are non-zero because collection is triggered by allocation volume, so a
 bounded amount of garbage is always in flight. `PYIB_GC_STRESS=1` takes them to
 ~0.
+
+The five `_in_fn` shapes and `exception` are the ones added when the ratchet was
+probed rather than trusted; every one of them grew without bound at the time.
+What the five have in common is in *Untracked intermediates* below; `exception`
+was the last table that could not hand a row back at all.
 
 ## Invariants
 
@@ -55,6 +67,12 @@ Break any of these and the failure is a wrong answer or a crash, not a leak.
    safe; tracking something that escapes is a use-after-free.
 6. **`pyib_pool_free` must receive the same size the block was allocated with.**
    That size names the class it returns to.
+7. **An argument may only be treated as non-escaping where the callee provably
+   cannot store it.** `str` and `tuple` receivers qualify because they are
+   immutable; a `list` receiver does not, and widening it to every builtin
+   receiver frees the instance in `points.append(Point(...))` at the end of the
+   iteration while the list still names it. `tests/object_regions.py` segfaults
+   on exactly that, which is what it is for.
 
 ## The three layers
 
@@ -85,18 +103,34 @@ payload double.
 | slots (attribute storage) | `runtime/containers.c` | yes | yes | yes |
 | sets / frozensets | `runtime/sets.c` | yes | yes | yes |
 | arrays (numpy) | `runtime/arrays.c` | yes | yes | yes |
+| ranges | `runtime/containers.c` | yes | yes | yes |
 | generators | frames from emitted code | yes | — | yes |
 | widgets (tkinter) | `runtime/tcl.c` | yes | — | no |
-| exceptions | module-owned columns | no | no | traced only |
+| exceptions | module-owned columns | yes | yes | yes |
 
-Exceptions are traced but never swept: the table has no free list. They are
-marked so a `__cause__` cycle terminates.
+Exceptions recycle through the same two-writer arrangement generators use, and
+for the same reason: the columns belong to the *generated module*, so
+`regions.c` cannot name them and only emitted code and the collector may touch
+them. `emit_new_exception_function` in `src/compiler/exceptions.rs` takes a row
+off the free list, `sweep_exceptions` in `runtime/collect.c` puts one back, and
+they have to agree on all three conventions — a **negative `codes` entry** marks
+a row dead, `links` threads the list, and its head is **biased by one** so zero
+means empty. A row is marked as well as swept, because `e.__cause__` can be
+another exception and the bitmap is what stops a cause cycle.
+
+Ranges recycle now and used not to, on an argument worth recording because it
+was wrong in an instructive way: a range row owns no memory, so there was said
+to be nothing to reclaim. The row *is* the thing — three `double` columns, a
+generation and a link, 24 bytes of table per `range()` a program evaluates — and
+`pyib_next_range_id` was every range ever built. A free list costs one `links`
+column, which is also what tells the sweep a live row from a dead one, since a
+range has no buffer whose NULL could say so.
 
 Release entry points, all taking a **packed** id:
 
 ```
 pyib_str_release   pyib_list_release   pyib_dict_release   pyib_object_release
-pyib_slots_release pyib_set_release    pyib_array_release
+pyib_slots_release pyib_set_release    pyib_array_release  pyib_range_release
 ```
 
 ## Layer 0 — regions
@@ -122,6 +156,36 @@ can reach it call `pyib_region_track`. The emitter side is `region.track` /
 
 `Reason` in `escape.rs` enumerates why a value escapes; `Reason::StoredInto`
 carries the container, which is what makes a report actionable.
+
+### Untracked intermediates
+
+The gate above has a blind spot with a name now, because five shapes fell
+through it and every one grew without bound in a loop inside a function — where
+no safepoint runs, so a region is the only thing that could have freed them.
+They divide into three kinds, and the third is the one to remember when writing
+new codegen.
+
+1. **A verdict nothing acted on.** `escape.rs` called a slice an allocation site
+   and `ir_codegen.rs` never called `region.track` on the result. An analysis
+   whose answer is not emitted measures exactly like no analysis: 125 B/iter.
+2. **A site the analysis did not name.** `frozenset(...)` was missing from the
+   builtin arm that already had `set(...)`; `range(...)` was not a site because
+   the table could not reclaim; a `set` receiver was not on the list of tags
+   whose methods provably cannot keep what they are handed, so `s.add(i)` made
+   the set escape and `",".join(xs)` made the list escape.
+3. **An allocation with no `ValueId` at all.** A set literal builds a list to
+   hand to `pyib_set_from_list`; an f-string of three parts concatenates twice
+   and only the second result is the instruction's `dst`. These are allocations
+   made *inside* one instruction, so no site exists for the analysis to reach
+   and no region will ever free them.
+
+The rule that follows, and the one to check when adding an instruction that
+allocates more than once: **if an instruction allocates something its `dst` does
+not name, that instruction has to free it.** `pyib_release_value(id, tag)` is
+the call — the same one `release_before_rebind` uses — and the proof it needs is
+local: the value was built here, nothing else has it, and the consumer copied
+what it wanted. A region cannot help, because a region only frees what a site
+handed it.
 
 ## Layer 1 — id reuse
 
@@ -249,14 +313,21 @@ PYIB_POOL_CHUNK   65536
 6. `src/ir/escape.rs` if the value can hold or alias others.
 7. A ratchet shape in `tests/memory_growth.py`.
 
-The array table is the most recent worked example; follow `runtime/arrays.c`.
+The array table is the fullest worked example; follow `runtime/arrays.c`. For a
+table the *generated module* owns, where steps 2 to 5 land in
+`src/compiler/exceptions.rs` and `runtime/collect.c` instead, the exception
+table is the worked example and `generators.rs` the one it copied. The
+**range** table is the smallest, and it is the whole procedure in about forty
+lines of `runtime/containers.c` — a `gens` column, a `links` column doubling as
+the free list and the liveness flag, a release, a region arm, a `mark_value`
+arm, a sweep loop and one ratchet shape. Read that one first.
 
 ## Verifying a change
 
 ```bash
 cargo test -- --test-threads=1     # shared runtime tables; must be single-threaded
 python3.12 tests/run_compare.py    # a reclamation bug that frees something live shows up here
-python3.12 tests/memory_growth.py  # the ratchet: ten shapes, per-iteration ceilings
+python3.12 tests/memory_growth.py  # the ratchet: sixteen shapes, per-iteration ceilings
 PYIB_GC_STRESS=1 python3.12 tests/run_compare.py
 ```
 
@@ -271,16 +342,41 @@ the allocator left behind, which is usually still the right number. ASan reports
 it; a green differential suite does not.
 
 `tests/memory_growth.py` holds per-shape byte-per-iteration ceilings in
-`CEILINGS_WITH_REGIONS`. A ceiling is roughly 2x the measured rate. Update it
+`CEILINGS_WITH_REGIONS`, and `tests/reclaimed_intermediates.py` is the
+correctness half of the same work: every shape whose allocation is now released
+early, printed rather than counted, so a release that came too soon shows as a
+wrong string rather than as a number nobody reads. A ceiling is roughly 2x the measured rate. Update it
 only with a measurement, and record the counts you measured at.
 
 ## Known limits
 
-- **A loop inside a function never collects.** By design; layer 0 covers it.
+Two of these are leaks that grow without bound. They are first, with the
+measurement, because nothing else here does.
+
+- **An exception raised in a loop inside a function is never reclaimed.** The
+  table recycles now, but only the collector hands a row back, and a loop inside
+  a function reaches no safepoint: **161 B/iter**, linear, where the same loop at
+  module level is flat. Nothing cheaper will reach it — a region cannot, because
+  the instance leaves the frame that built it through the unwind (`Reason::Raised`
+  in `escape.rs`) and is commonly caught in a *different* frame than it was
+  raised in. Reclaiming it means a release where a handler ends, guarded by an
+  analysis that can prove the instance is dead at that point: neither stored, nor
+  re-raised, nor still named by `pyib_exc_current_value`.
+- **A container of values the *runtime* allocated leaks its contents.** A region
+  frees the container's row and buffers, never its elements, because elements
+  are ordinarily owned by their own sites. `str.split()` allocates the element
+  strings itself, so nothing names them: **55 B/iter** in a loop inside a
+  function. It is not fixable by tracking them at the call site — `parts[0]` may
+  be returned while the analysis still calls the *list* frame-local, which is
+  sound today only because releasing a list does not touch its elements. It
+  needs the analysis to answer ownership per element, not per container.
+- **A loop inside a function never collects.** By design; layer 0 covers it —
+  which is exactly why it is the sharp instrument for finding what layer 0
+  misses. Five of the fifteen ratchet shapes are that loop for that reason.
 - **A frame left by an exception leaks its region.** Deliberate: the alternative
   unbalances every other frame's mark.
-- **`dict` is the most expensive shape at 13.5 B/iter** — nine table columns and
-  six buffers. `list` is 4.7. Both are within ceiling and both are module-level
+- **`dict` is the most expensive shape at 14.5 B/iter** — nine table columns and
+  six buffers. `list` is 5.3. Both are within ceiling and both are module-level
   shapes, so they are collector-bound rather than leaking.
 - **Generation wrap** after 2^21 reuses of a single row.
 - **A module-level loop whose header carries more than its block parameters gets

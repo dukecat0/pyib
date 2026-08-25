@@ -110,6 +110,13 @@ static void pyib_release(double id, int32_t kind) {
     case PYIB_TAG_ARRAY:
         pyib_array_release(id);
         break;
+    /* A range row is three numbers and no buffer, so releasing one is purely
+     * the row going back on its free list -- and it is worth doing precisely
+     * because nothing else would: a range in a function's loop is out of the
+     * collector's reach entirely. */
+    case PYIB_TAG_RANGE:
+        pyib_range_release(id);
+        break;
     case PYIB_TAG_STRING:
         pyib_str_release(id);
         break;

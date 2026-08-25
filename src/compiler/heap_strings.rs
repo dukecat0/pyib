@@ -205,6 +205,14 @@ pub(crate) fn emit_gc_init<'ctx>(
                     state.next_exc_id_ptr.into(),
                     state.exc_value_ptr.into(),
                     state.exc_current_value_ptr.into(),
+                    // What the sweep needs to hand a row back: the class column
+                    // it marks dead, the generation it bumps, the link column
+                    // the free list runs through, and the head that
+                    // `pyib_new_exception` reads.
+                    state.exc_codes_ptr.into(),
+                    state.exc_gens_ptr.into(),
+                    state.exc_links_ptr.into(),
+                    state.exc_free_head_ptr.into(),
                 ],
                 "gc_exceptions",
             )

@@ -61,10 +61,22 @@ static int32_t pyib_gc_global_count = 0;
 
 /* The exception tables and the in-flight exception. An exception
  * instance holds a message (a string id) and an args tuple (a list id), both of
- * which are sweepable. */
+ * which are sweepable -- and the row itself is swept now, which is what the
+ * last four of these are for: `codes` (negative on a free row, which is how a
+ * dead one is told from a live one), `gens` to bump on release, `links` to
+ * thread the free list through, and the head `pyib_new_exception` reads.
+ *
+ * Every one of them is the address of a global in the generated module rather
+ * than a table this file can name, because the columns are realloc'd as the
+ * table grows -- hence the extra level of indirection on the five that are
+ * columns. */
 static double *const *pyib_gc_exc_messages = NULL;
 static double *const *pyib_gc_exc_args = NULL;
 static const int32_t *const *pyib_gc_exc_causes = NULL;
+static int32_t *const *pyib_gc_exc_codes = NULL;
+static uint32_t *const *pyib_gc_exc_gens = NULL;
+static int32_t *const *pyib_gc_exc_links = NULL;
+static int32_t *pyib_gc_exc_free_head = NULL;
 static const int32_t *pyib_gc_next_exc_id = NULL;
 static const int32_t *pyib_gc_exc_value = NULL;
 static const int32_t *pyib_gc_exc_current_value = NULL;
@@ -117,13 +129,19 @@ void pyib_gc_init(const double *const *global_values, const int32_t *const *glob
 
 void pyib_gc_register_exceptions(double *const *messages, double *const *args,
                                  const int32_t *const *causes, const int32_t *next_id,
-                                 const int32_t *in_flight, const int32_t *current) {
+                                 const int32_t *in_flight, const int32_t *current,
+                                 int32_t *const *codes, uint32_t *const *gens,
+                                 int32_t *const *links, int32_t *free_head) {
     pyib_gc_exc_messages = messages;
     pyib_gc_exc_args = args;
     pyib_gc_exc_causes = causes;
     pyib_gc_next_exc_id = next_id;
     pyib_gc_exc_value = in_flight;
     pyib_gc_exc_current_value = current;
+    pyib_gc_exc_codes = codes;
+    pyib_gc_exc_gens = gens;
+    pyib_gc_exc_links = links;
+    pyib_gc_exc_free_head = free_head;
 }
 
 void pyib_gc_register_environ(const int32_t *env_dict_index) {
@@ -208,10 +226,14 @@ typedef struct {
     uint8_t *strings;
     uint8_t *slots;
     uint8_t *objects;
-    /* Exceptions are never swept -- their table has no free list -- but they
-     * are traced, and `e.__cause__` can be another exception, so the trace
-     * needs somewhere to record that it has been here. Without it a cause cycle
-     * would not terminate. */
+    /* Ranges are three numbers and a row. Nothing points *out* of one, so the
+     * bitmap is only ever read by the sweep -- but the sweep needs it, because
+     * a range in a module global is as live as any list there. */
+    uint8_t *ranges;
+    /* Exceptions are swept now that their table has a free list. The bitmap is
+     * also what terminates the trace: `e.__cause__` can be another exception,
+     * and without somewhere to record having been here a cause cycle would not
+     * terminate. */
     uint8_t *exceptions;
     /* Generators are swept, and the bitmap is also what terminates the trace:
      * a `yield from` puts one generator's id in another's frame, and a frame
@@ -250,10 +272,18 @@ static void mark_slots(PyibMarks *marks, double packed) {
 }
 
 /* An exception instance: its message, its args tuple, and whatever it was
- * raised `from`. Not swept itself -- the exception table has no free list --
- * but everything it points at is. */
+ * raised `from`. Swept now, so the bitmap decides the row's fate as well as
+ * terminating a `__cause__` cycle.
+ *
+ * A row whose `codes` is negative is already on the free list. Marking one
+ * would be harmless -- the sweep skips it too -- but *walking* one would follow
+ * a stale message id into the string table, so it stops here. */
 static void mark_exception(PyibMarks *marks, int32_t instance) {
     if (pyib_gc_next_exc_id == NULL || instance < 0 || instance >= *pyib_gc_next_exc_id) {
+        return;
+    }
+    if (pyib_gc_exc_codes != NULL && *pyib_gc_exc_codes != NULL
+        && (*pyib_gc_exc_codes)[instance] < 0) {
         return;
     }
     if (mark_bit(marks->exceptions, instance)) {
@@ -379,6 +409,13 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         }
         mark_slots(marks, pyib_object_attrs[id]);
         return;
+    case PYIB_TAG_RANGE:
+        /* Marked, not walked: a range holds start, end and step and no ids, so
+         * there is nothing behind it to recurse into. */
+        if (id >= 0 && id < pyib_next_range_id) {
+            mark_bit(marks->ranges, id);
+        }
+        return;
     case PYIB_TAG_EXCEPTION:
         mark_exception(marks, id);
         return;
@@ -389,8 +426,8 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         mark_generator(marks, value);
         return;
     default:
-        /* Numbers, bools, None, ranges, slices and class markers: nothing with
-         * a sweepable row behind it. */
+        /* Numbers, bools, None, slices and class markers: nothing with a
+         * sweepable row behind it. */
         return;
     }
 }
@@ -534,6 +571,46 @@ static int32_t sweep_generators(PyibMarks *marks) {
     return live;
 }
 
+/* Exception rows nothing marked.
+ *
+ * The release agrees with `emit_new_exception_function` in
+ * src/compiler/exceptions.rs, which is the only other writer of this free list:
+ * negative `codes` marks the row dead, the generation is bumped so an id issued
+ * against this occupant fails its check, and the row goes on the list whose head
+ * is biased by one. Order matters -- bump, then push (MEMORY.md invariant 2).
+ *
+ * Nothing is freed here beyond the row. The message string and the args tuple
+ * are ordinary table-backed values with their own sweeps; what kept them alive
+ * was being marked through this instance, and an instance nothing marks marks
+ * neither. */
+static int32_t sweep_exceptions(PyibMarks *marks) {
+    if (pyib_gc_next_exc_id == NULL || pyib_gc_exc_codes == NULL || pyib_gc_exc_gens == NULL
+        || pyib_gc_exc_links == NULL || pyib_gc_exc_free_head == NULL) {
+        return 0;
+    }
+    int32_t *codes = *pyib_gc_exc_codes;
+    uint32_t *gens = *pyib_gc_exc_gens;
+    int32_t *links = *pyib_gc_exc_links;
+    if (codes == NULL || gens == NULL || links == NULL) {
+        return 0;
+    }
+    int32_t live = 0;
+    for (int32_t id = 0; id < *pyib_gc_next_exc_id; id++) {
+        if (codes[id] < 0) {
+            continue; /* already on the free list */
+        }
+        if (is_marked(marks->exceptions, id)) {
+            live++;
+            continue;
+        }
+        codes[id] = -1;
+        gens[id] = (gens[id] + 1) & (uint32_t)PYIB_ID_GEN_MASK;
+        links[id] = *pyib_gc_exc_free_head;
+        *pyib_gc_exc_free_head = id + 1;
+    }
+    return live;
+}
+
 /* Rows still live after the mark, so the next threshold can be set against
  * what survived rather than against a constant. */
 static int32_t sweep(PyibMarks *marks) {
@@ -613,6 +690,20 @@ static int32_t sweep(PyibMarks *marks) {
         }
         pyib_slots_release(pyib_id_pack(id, pyib_slot_gens[id]));
     }
+    /* A row on the free list has `links` at something other than `PYIB_RANGE_LIVE`,
+     * which is the only way to tell a dead range from a live one -- it owns no
+     * buffer whose NULL would say so. */
+    for (int32_t id = 0; id < pyib_next_range_id; id++) {
+        if (pyib_range_links[id] != PYIB_RANGE_LIVE) {
+            continue;
+        }
+        if (is_marked(marks->ranges, id)) {
+            live++;
+            continue;
+        }
+        pyib_range_release(pyib_id_pack((uint32_t)id, pyib_range_gens[id]));
+    }
+    live += sweep_exceptions(marks);
     live += sweep_generators(marks);
     return live;
 }
@@ -634,11 +725,12 @@ static void collect(void) {
     marks.strings = bitmap(pyib_next_string_id);
     marks.slots = bitmap(pyib_next_slots_id);
     marks.objects = bitmap(pyib_next_object_id);
+    marks.ranges = bitmap(pyib_next_range_id);
     marks.exceptions = bitmap(pyib_gc_next_exc_id != NULL ? *pyib_gc_next_exc_id : 0);
     marks.generators = bitmap(pyib_gc_gen_next_id != NULL ? *pyib_gc_gen_next_id : 0);
     if (marks.lists == NULL || marks.dicts == NULL || marks.sets == NULL
         || marks.arrays == NULL || marks.strings == NULL || marks.slots == NULL
-        || marks.objects == NULL || marks.exceptions == NULL
+        || marks.objects == NULL || marks.ranges == NULL || marks.exceptions == NULL
         || marks.generators == NULL) {
         /* No bitmap, no mark, and sweeping without one would free everything.
          * Skipping the collection leaks; that is the safe direction. */
@@ -649,6 +741,7 @@ static void collect(void) {
         free(marks.strings);
         free(marks.slots);
         free(marks.objects);
+        free(marks.ranges);
         free(marks.exceptions);
         free(marks.generators);
         return;
@@ -664,6 +757,7 @@ static void collect(void) {
     free(marks.strings);
     free(marks.slots);
     free(marks.objects);
+    free(marks.ranges);
     free(marks.exceptions);
     free(marks.generators);
 

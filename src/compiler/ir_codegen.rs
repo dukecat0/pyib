@@ -3691,6 +3691,26 @@ fn emit_inst<'ctx>(
             emit_build_sequence(state, scratch, &instruction, TAG_LIST)?;
             let list = pop_value(state, scratch)?;
             let result = emit_set_from_list(state, list)?;
+            // The list is dead the moment the set has copied its members, and
+            // it is an allocation with no `ValueId` -- built inside this
+            // instruction rather than by one of its own -- so the escape
+            // analysis never saw it and no region will ever free it. That made
+            // `{i, i + 1, i + 2}` in a loop inside a function leak the list
+            // forever: 124 B/iter, the largest of the shapes probed for
+            // MEMORY.md's *Untracked intermediates*. Released here rather than
+            // tracked because the proof is local and complete --
+            // `pyib_set_from_list` copies each member and keeps nothing.
+            state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_release_value"),
+                    &[
+                        list.payload().into(),
+                        state.i32_type.const_int(TAG_LIST, false).into(),
+                    ],
+                    "",
+                )
+                .map_err(builder_error)?;
             region.track(state, *dst, result)?;
             values.insert(*dst, result);
         }
@@ -3757,7 +3777,13 @@ fn emit_inst<'ctx>(
             // for one that crossed an edge -- see DESIGN.md, *A range's
             // payload*.
             let row = emit_range_new(state, start, end, step)?;
-            values.insert(*dst, RuntimeValue::new(row, tag_const(state, TAG_RANGE)));
+            let value = RuntimeValue::new(row, tag_const(state, TAG_RANGE));
+            // The range table recycles its rows now, so a range built and
+            // dropped inside a frame is the region's to hand back -- 24 bytes a
+            // row that used to be kept for the life of the program, which a
+            // comprehension over `range(3)` paid once per iteration.
+            region.track(state, *dst, value)?;
+            values.insert(*dst, value);
         }
         ir::Inst::GetIter { dst, iterable } => {
             let mut value = lookup(values, *iterable, &func.name)?;
@@ -5174,6 +5200,28 @@ fn emit_inst<'ctx>(
                 }
                 _ => emit_list_slice_operands(state, scratch, &instruction, source, operands)?,
             };
+            // A slice builds a fresh container, and `escape.rs` has always
+            // called this site an allocation (`Inst::Slice => Some("slice")`),
+            // so a site the analysis proved frame-local was simply never handed
+            // to the region here. `xs[1:]` in a loop inside a function leaked
+            // the whole result, 125 B/iter. An *array* slice is a view, which
+            // owns no buffer: releasing one frees its descriptor only, and the
+            // base is kept alive by `escape.rs`'s view-to-base edge.
+            //
+            // Only where the lattice settled the container on a sequence this
+            // path really builds. A `Str` container reaches the *list*
+            // machinery above and comes back holding a list id built from the
+            // string's payload -- a wrong answer that predates this and is
+            // recorded in TODO.md -- so releasing what it returns hands row 0
+            // of the list table to the free list and turns that wrong answer
+            // into a corrupted heap. `Top` is the same risk without the
+            // certainty. Not tracking is always safe; this is that rule.
+            if matches!(
+                tags.tag(*container),
+                ir::tags::Tag::List | ir::tags::Tag::Tuple | ir::tags::Tag::Array
+            ) {
+                region.track(state, *dst, result)?;
+            }
             values.insert(*dst, result);
         }
         // `os.sep`, `string.digits`, `os.environ`. Through the registry's own

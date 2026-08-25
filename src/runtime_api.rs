@@ -103,6 +103,11 @@ pub(crate) const COLUMNS: &[Column] = &[
     Column { name: "pyib_exc_messages", elem: Elem::F64, shape: Shape::Pointer },
     Column { name: "pyib_exc_args", elem: Elem::F64, shape: Shape::Pointer },
     Column { name: "pyib_exc_causes", elem: Elem::I32, shape: Shape::Pointer },
+    // The two columns a recycling table needs. `pyib_exc_links` is internal to
+    // the generated module -- the collector is handed its address rather than
+    // naming the symbol -- so only the generation column is checked here.
+    Column { name: "pyib_exc_gens", elem: Elem::I32, shape: Shape::Pointer },
+    Column { name: "pyib_exc_links", elem: Elem::I32, shape: Shape::Pointer },
     // The constant tables, whose rows are compile-time facts rather than a
     // growing side table. They are here for the *shape* check as much as the
     // width one -- see `Shape`.
@@ -307,6 +312,10 @@ runtime_api! {
         next_id: Ptr,
         in_flight: Ptr,
         current: Ptr,
+        codes: Ptr,
+        gens: Ptr,
+        links: Ptr,
+        free_head: Ptr,
     ) -> Void;
     fn pyib_gc_register_environ(env_dict_index: Ptr) -> Void;
     // A suspended generator's locals, and what the sweep needs to hand an
@@ -683,6 +692,10 @@ runtime_tables! {
     pyib_exc_codes: *mut i32 = std::ptr::null_mut();
     pyib_exc_messages: *mut i32 = std::ptr::null_mut();
     pyib_exc_args: *mut i32 = std::ptr::null_mut();
+    // The generation column, added when the exception table started recycling
+    // its rows: `pyib_exc_index` in the header checks against it, so the
+    // runtime references it and pyib's own link needs a definition.
+    pyib_exc_gens: *mut i32 = std::ptr::null_mut();
     pyib_next_exc_id: i32 = 0;
     // An array in the header, so an array here: a pointer would link fine and
     // read the wrong memory. The count stays 0, which is what keeps the arm

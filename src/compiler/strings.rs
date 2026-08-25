@@ -41,11 +41,40 @@ pub(crate) fn emit_string_parts<'ctx>(
     }
 
     // At least one part is only known at runtime: build the string on the heap.
+    //
+    // The fold's *intermediates* are freed here, and nowhere else could free
+    // them: `f"a{i}b"` is three parts and two concatenations, and only the
+    // second result is the instruction's `dst`, so only that one has a ValueId
+    // for the escape analysis to reach and a region to track. The first
+    // concatenation's row and buffer had no name at all and leaked -- 36 B/iter
+    // for an f-string in a loop inside a function, which is the shape most real
+    // code allocates in.
+    //
+    // Only the values *this fold* built are released. The initial `acc` and
+    // every `rendered` part are somebody else's -- a constant, or a value with
+    // its own ValueId that the region may already track -- and releasing one of
+    // those twice would hand back a row a later `pyib_region_exit` still names.
     let mut iter = parts.into_iter();
     let mut acc = emit_to_string(state, iter.next().expect("non-empty"))?;
+    let mut acc_is_intermediate = false;
     for part in iter {
         let rendered = emit_to_string(state, part)?;
-        acc = emit_runtime_concat(state, acc, rendered)?;
+        let joined = emit_runtime_concat(state, acc, rendered)?;
+        if acc_is_intermediate {
+            state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_release_value"),
+                    &[
+                        acc.payload().into(),
+                        state.i32_type.const_int(TAG_STRING, false).into(),
+                    ],
+                    "",
+                )
+                .map_err(builder_error)?;
+        }
+        acc = joined;
+        acc_is_intermediate = true;
     }
     Ok(acc)
 }

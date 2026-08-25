@@ -627,6 +627,11 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
             Some("exception")
         }
         Inst::MakeGenerator { .. } => Some("generator"),
+        // A `range(...)` is a row in `runtime/containers.c`'s range table, and
+        // that table recycles now, so the row is this frame's to hand back.
+        // Until it did there was nothing to say here: an untrackable
+        // allocation and an untracked one measure alike.
+        Inst::MakeRange { .. } => Some("range"),
         Inst::Slice { .. } => Some("slice"),
         // Tag-dependent: an allocation only when the result lives on the heap.
         // For `+` that means string concatenation rather than arithmetic; for
@@ -635,6 +640,11 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         // free the list's buffers with the string releaser.
         Inst::Bin { dst, .. } => match tags.tag(*dst) {
             Tag::List => Some("list"),
+            // `a | b`, `a & b`, `a - b`, `a ^ b` between sets each build a
+            // fresh row and slot table -- `pyib_set_union` and its neighbours
+            // start with `pyib_set_new()` -- so the result is this frame's the
+            // same way a list repetition is.
+            Tag::Set => Some("set"),
             _ => heap(*dst).then_some("string"),
         },
         // A builtin's result is an allocation only when it provably builds a
@@ -655,7 +665,10 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
             Builtin::Sorted | Builtin::Enumerate | Builtin::Zip | Builtin::Map => Some("list"),
             Builtin::DivMod => Some("tuple"),
             Builtin::Dict => Some("dict"),
-            Builtin::Set => Some("set"),
+            // `frozenset(...)` builds the same row a `set(...)` does -- one
+            // table, one flag apart -- so it is the same allocation and was
+            // missing only because the tag arm above was written for `set`.
+            Builtin::Set | Builtin::Frozenset => Some("set"),
             // `repr(x)` renders into a fresh string; `chr`/`hex` build one too.
             Builtin::Repr | Builtin::Chr | Builtin::Hex => Some("string"),
             // `any`/`all`/`round`/`pow`/`ord`/`isinstance` answer a number or a
@@ -686,6 +699,21 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
     }
 }
 
+/// Whether a method on this receiver provably cannot retain its *arguments*.
+///
+/// True only for the builtin types with no mutating method at all: a `str` and a
+/// `tuple` are immutable, so every method the runtime offers on one reads its
+/// arguments and returns something fresh. There is no `s.append(x)` to put an
+/// argument anywhere that outlives the call.
+///
+/// A mutable builtin -- list, dict, set -- is deliberately not here even though
+/// its methods are equally the runtime's, because the question is not who runs
+/// the method but where the argument ends up: `xs.append(v)` puts `v` in `xs`,
+/// and `xs` may outlive the loop the argument was allocated in.
+fn method_receiver_is_immutable(tag: Tag) -> bool {
+    matches!(tag, Tag::Str | Tag::Tuple)
+}
+
 /// Whether a method reached on a receiver of this tag could keep the receiver
 /// past the call.
 ///
@@ -705,6 +733,13 @@ fn method_can_retain_receiver(tag: Tag) -> bool {
             | Tag::List
             | Tag::Tuple
             | Tag::Dict
+            // A `set` receiver is `runtime/sets.c`'s, exactly as a dict's is:
+            // `s.add`, `s.update` and the rest have nowhere to keep `s` either.
+            // Its absence here was not a judgement about sets -- the tag simply
+            // was not added when they landed -- and it cost the whole shape:
+            // `s = set()` followed by `s.add(i)` in a loop inside a function
+            // left the set untracked and leaked 205 B/iter.
+            | Tag::Set
             | Tag::Path
             | Tag::File
             | Tag::Range
@@ -983,8 +1018,31 @@ fn escaping_values_seeded(
                     escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                 }
                 Inst::CallMethod { dst, obj, name, args, generator, .. } => {
-                    for arg in args {
-                        escape(&mut escaping, *arg, Reason::PassedTo(name.clone()));
+                    // An argument escapes by being passed unless the receiver
+                    // is an *immutable* builtin, which is the one case where
+                    // the callee provably has nowhere to put it: a method on a
+                    // string or a tuple runs in the runtime, and the runtime
+                    // cannot store into a value it may not mutate, so every
+                    // such method reads its arguments and builds fresh.
+                    //
+                    // `",".join(parts)` is the shape this frees: the list is
+                    // built in the frame, join copies characters out of it and
+                    // keeps nothing, and treating it as escaping leaked the
+                    // list and every string in it -- 161 B/iter in a loop
+                    // inside a function.
+                    //
+                    // A *mutable* receiver keeps the conservative answer, and
+                    // the `stored_into` edge below is not a substitute for it:
+                    // `points.append(Point(...))` in a loop stores into a list
+                    // that is itself frame-local, so nothing in the chain
+                    // escapes the frame, and the instance would be freed at the
+                    // end of the iteration while the list still names it. That
+                    // is `tests/object_regions.py`, which segfaults when this
+                    // is widened to every builtin receiver.
+                    if *generator || !method_receiver_is_immutable(tags.tag(*obj)) {
+                        for arg in args {
+                            escape(&mut escaping, *arg, Reason::PassedTo(name.clone()));
+                        }
                     }
                     // The *receiver* can leave too, and two things have to agree
                     // that it cannot before it stays. The lattice has to say
