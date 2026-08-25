@@ -1,5 +1,9 @@
 # The `readline` module, against CPython.
 #
+# Named `stdlib_readline.py` deliberately: a file called `readline.py` here
+# would shadow the stdlib module on CPython's side -- the script's own
+# directory is `sys.path[0]` -- and the import would find the test itself.
+#
 # Only the parts whose answers are the same without a terminal are compared:
 # history manipulation, completer registration and the delimiter round-trip.
 # The interactive behaviour -- line editing, completion callbacks firing, the
