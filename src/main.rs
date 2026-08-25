@@ -160,9 +160,16 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
         // Codegen for the machine the program will run on, not the baseline ISA --
         // the same decision `optimize_module_for_output` makes for the module's own
         // pass pipeline. Auto-vectorization of string scans and container loops is
-        // what this buys; a cross-compile target can override it through
-        // `PYIB_CLANG_OPT="-O2 -mcpu=generic"`.
-        command.arg("-mcpu=native");
+        // what this buys. The flag's spelling is per architecture: x86 clang
+        // rejects `-mcpu=` outright (the error names it unsupported for
+        // x86_64-unknown-linux-gnu), while ARM takes `-mcpu`. A cross-compile
+        // target can override through `PYIB_CLANG_OPT="-O2 -march=x86-64"` plus
+        // a matching second flag if it needs to cancel this one.
+        command.arg(if cfg!(any(target_arch = "x86", target_arch = "x86_64")) {
+            "-march=native"
+        } else {
+            "-mcpu=native"
+        });
         // A non-Apple clang (Homebrew LLVM) has no default SDK and guesses
         // CommandLineTools' path, which does not exist on a machine that has full
         // Xcode instead -- the link then dies with "library 'System' not found".
