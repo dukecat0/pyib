@@ -376,6 +376,12 @@ fn emit_bitcode() {
     };
 
     let tcl_inc = tcl_available().map(|(inc, _)| inc);
+    // The same readline defines `archive()` applies. Without them the guard
+    // keeps the headers out of readline.c, so this compile *succeeds* -- as
+    // inert stubs -- and a program linking the bitcode answers every history
+    // query from the stub while pyib itself, linked against the archive, saw
+    // the real module. The two builds of one runtime have to agree.
+    let readline = readline_available();
     let mut entries = Vec::new();
     for source in RUNTIME_SOURCES {
         let stem = Path::new(source)
@@ -390,6 +396,18 @@ fn emit_bitcode() {
         if let Some(ref inc) = tcl_inc {
             cmd.arg(format!("-I{inc}"));
             cmd.arg("-DHAVE_TCL=1");
+        }
+        match &readline {
+            Some((flavor, inc, _)) => {
+                if let Some(inc) = inc {
+                    cmd.arg(format!("-I{inc}"));
+                }
+                cmd.arg("-DHAVE_READLINE=1");
+                if *flavor == "editline" {
+                    cmd.arg("-DHAVE_EDITLINE=1");
+                }
+            }
+            None => {}
         }
         let status = cmd.status();
         match status {
