@@ -49,6 +49,14 @@ jobs:
           sudo apt-get install -y tcl-dev tk-dev pkg-config
           pkg-config --cflags tcl || echo "tcl pkg-config not found, fallback to /usr/include search"
 
+      # Same shape as the Tcl headers above: build.rs probes for
+      # `readline/readline.h` and gates the whole `readline` module (and the
+      # interactive half of `input()`) on finding it.
+      - name: Install readline dev headers (for the readline module)
+        run: |
+          sudo apt-get install -y libreadline-dev
+          pkg-config --modversion readline || echo "no readline pkg-config; /usr/include probe will decide"
+
       # `numpy_arrays.py` is a differential test: run_compare.py compiles it and
       # diffs against CPython, whose `import numpy` needs the real package. The
       # `fuzz_numpy_*` harnesses diff pyib's array output against numpy itself
@@ -124,6 +132,9 @@ jobs:
         run: |
           sudo apt-get install -y tcl-dev tk-dev pkg-config
           pkg-config --cflags tcl || echo "tcl pkg-config not found, fallback to /usr/include search"
+
+      - name: Install readline dev headers (for the readline module)
+        run: sudo apt-get install -y libreadline-dev
 
       - name: Install numpy
         run: python3 -m pip install numpy
