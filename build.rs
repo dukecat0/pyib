@@ -68,7 +68,56 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/process.c",
     "runtime/tcl.c",
     "runtime/random.c",
+    "runtime/readline.c",
 ];
+
+/// Where readline's headers live on this machine, if it has them.
+///
+/// GNU readline is probed first, libedit second -- macOS ships the latter as
+/// `editline/readline.h` with a `readline`-compatible API, which is what makes
+/// one C source serve both. Homebrew's readline needs an explicit include and
+/// lib dir; the system paths need neither.
+fn readline_available() -> Option<(&'static str, Option<String>, Option<String>)> {
+    // (header flavour, include dir, lib dir)
+    const INCLUDES: &[&str] = &[
+        "/opt/homebrew/opt/readline/include",
+        "/usr/local/opt/readline/include",
+        "/usr/local/include",
+        "/usr/include",
+    ];
+    for inc in INCLUDES {
+        if Path::new(&format!("{inc}/readline/readline.h")).exists() {
+            let homebrew = inc.starts_with("/opt/homebrew") || inc.starts_with("/usr/local/opt");
+            let libdir = if homebrew {
+                Some(inc.replace("/include", "/lib"))
+            } else {
+                None
+            };
+            return Some(("readline", Some(inc.to_string()), libdir));
+        }
+    }
+    for inc in INCLUDES {
+        if Path::new(&format!("{inc}/editline/readline.h")).exists() {
+            return Some(("editline", Some(inc.to_string()), None));
+        }
+    }
+    if let Ok(out) = Command::new("pkg-config")
+        .args(["--cflags-only-I", "readline"])
+        .output()
+    {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout);
+            for tok in s.split_whitespace() {
+                if let Some(dir) = tok.strip_prefix("-I") {
+                    if Path::new(&format!("{dir}/readline/readline.h")).exists() {
+                        return Some(("readline", Some(dir.to_owned()), None));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
 
 fn tcl_available() -> Option<(String, String)> {
     // `pkg-config --cflags tcl` gives `-I/.../include/tcl-tk` on this machine;
@@ -122,11 +171,44 @@ fn main() {
     println!("cargo:rerun-if-env-changed=PYIB_SANITIZE");
     println!("cargo::rustc-check-cfg=cfg(pyib_sanitize)");
     println!("cargo::rustc-check-cfg=cfg(pyib_tk)");
+    println!("cargo::rustc-check-cfg=cfg(pyib_readline)");
+    println!("cargo::rustc-check-cfg=cfg(pyib_readline_editline)");
 
     if sanitizing() {
         println!("cargo:rustc-cfg=pyib_sanitize");
     }
     let tcl = tcl_available();
+    let readline = readline_available();
+    if readline.is_some() {
+        println!("cargo:rustc-cfg=pyib_readline");
+        if matches!(readline, Some(("editline", _, _))) {
+            println!("cargo:rustc-cfg=pyib_readline_editline");
+        }
+        // The search path a *compiled program* needs to link the library too;
+        // `main.rs` adds the `-l` itself, gated on the program actually calling
+        // into the module. pyib links the stubs unconditionally either way.
+        if let Ok(out) = Command::new("pkg-config")
+            .args(["--libs-only-L", "readline"])
+            .output()
+        {
+            let s = String::from_utf8_lossy(&out.stdout);
+            for tok in s.split_whitespace() {
+                if let Some(dir) = tok.strip_prefix("-L") {
+                    println!("cargo:rustc-link-search=native={dir}");
+                }
+            }
+        }
+        if let Some((_, _, libdir)) = &readline {
+            if let Some(dir) = libdir {
+                println!("cargo:rustc-link-search=native={dir}");
+            }
+        }
+        match readline {
+            Some(("editline", _, _)) => println!("cargo:rustc-link-lib=edit"),
+            Some(_) => println!("cargo:rustc-link-lib=readline"),
+            None => {}
+        }
+    }
     if tcl.is_some() {
         println!("cargo:rustc-cfg=pyib_tk");
         // Link pyib itself against Tcl/Tk so the `LINK_GUARD` references in
@@ -199,6 +281,25 @@ fn archive(name: &str, instrumented: bool) {
     if let Some((inc, _)) = tcl_available() {
         build.include(inc);
         build.define("HAVE_TCL", Some("1"));
+    }
+    // readline: the same probe main() ran, so a build without the library
+    // compiles `runtime/readline.c` as inert stubs and every `pyib_rl_*`
+    // declaration in `runtime_api.rs` still resolves.
+    match readline_available() {
+        Some(("editline", inc, _)) => {
+            if let Some(inc) = inc {
+                build.include(inc);
+            }
+            build.define("HAVE_READLINE", Some("1"));
+            build.define("HAVE_EDITLINE", Some("1"));
+        }
+        Some((_, inc, _)) => {
+            if let Some(inc) = inc {
+                build.include(inc);
+            }
+            build.define("HAVE_READLINE", Some("1"));
+        }
+        None => {}
     }
     if instrumented {
         build.cargo_metadata(false);

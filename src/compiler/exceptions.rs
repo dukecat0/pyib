@@ -32,6 +32,9 @@ pub(crate) const EXC_CODE_KEY: u64 = 6;
 pub(crate) const EXC_CODE_ARITHMETIC: u64 = 12;
 pub(crate) const EXC_CODE_LOOKUP: u64 = 13;
 pub(crate) const EXC_CODE_ATTRIBUTE: u64 = 14;
+/// `input()` at end of file. Appended last, so its code is the list length --
+/// codes are dense positions, and nothing before it may move.
+pub(crate) const EXC_CODE_EOF: u64 = 15;
 /// `__cause__` of an exception raised without `from`.
 pub(crate) const EXC_NO_CAUSE: u64 = u32::MAX as u64;
 pub(crate) const INITIAL_EXC_TABLE_CAPACITY: u64 = 64;
@@ -55,6 +58,7 @@ static BUILTIN_EXCEPTIONS: &[(&str, u64)] = &[
     ("ArithmeticError", EXC_CODE_EXCEPTION),
     ("LookupError", EXC_CODE_EXCEPTION),
     ("AttributeError", EXC_CODE_EXCEPTION),
+    ("EOFError", EXC_CODE_EXCEPTION),
 ];
 
 /// The names a program can write for a builtin exception class, `BaseException`

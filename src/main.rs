@@ -201,6 +201,17 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
             }
         }
     }
+    // Readline: same shape as the Tcl block above. `ir_needs_readline` greps
+    // for a symbol only a readline-configuring program calls, so nothing else
+    // pays the link -- and on a machine without the library the stub runtime
+    // references no readline symbols, so every other program still links.
+    if ir_needs_readline(ir_path) {
+        if let Some(args) = readline_link_args() {
+            for arg in args {
+                command.arg(arg);
+            }
+        }
+    }
     command.arg("-o").arg(output_path);
     // math intrinsics (e.g. llvm.floor.f64) lower to libm calls; on macOS and
     // Windows these live in the default system libraries, but ELF targets need
@@ -302,5 +313,52 @@ fn tcl_link_args() -> Option<Vec<String>> {
     }
     args.push("-ltcl8.6".to_owned());
     args.push("-ltk8.6".to_owned());
+    Some(args)
+}
+
+/// `pyib_input` is emitted for every program that reads a line, but only a
+/// readline-configured one calls into `pyib_rl_*` -- so this greps for the
+/// module's own symbols, not input's.
+fn ir_needs_readline(ir_path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(ir_path) else {
+        return false;
+    };
+    text.contains("pyib_rl_")
+}
+
+/// The `-L`/`-l` pair for readline, mirroring what `build.rs` probed -- the
+/// same facts arrive here as the `pyib_readline*` cfgs it prints. Homebrew
+/// needs the explicit search path; system installs need neither, and libedit
+/// links as `-ledit`.
+fn readline_link_args() -> Option<Vec<String>> {
+    if !cfg!(pyib_readline) {
+        return None;
+    }
+    let mut args = Vec::new();
+    if let Ok(out) = Command::new("pkg-config")
+        .args(["--libs-only-L", "readline"])
+        .output()
+    {
+        if out.status.success() {
+            for tok in String::from_utf8_lossy(&out.stdout).split_whitespace() {
+                if let Some(dir) = tok.strip_prefix("-L") {
+                    args.push("-L".to_owned());
+                    args.push(dir.to_owned());
+                }
+            }
+        }
+    }
+    for prefix in ["/opt/homebrew/opt/readline", "/usr/local/opt/readline"] {
+        let lib = format!("{prefix}/lib");
+        if Path::new(&lib).exists() && !args.contains(&lib) {
+            args.push("-L".to_owned());
+            args.push(lib);
+        }
+    }
+    if cfg!(pyib_readline_editline) {
+        args.push("-ledit".to_owned());
+    } else {
+        args.push("-lreadline".to_owned());
+    }
     Some(args)
 }

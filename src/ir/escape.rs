@@ -669,8 +669,9 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
             // table, one flag apart -- so it is the same allocation and was
             // missing only because the tag arm above was written for `set`.
             Builtin::Set | Builtin::Frozenset => Some("set"),
-            // `repr(x)` renders into a fresh string; `chr`/`hex` build one too.
-            Builtin::Repr | Builtin::Chr | Builtin::Hex => Some("string"),
+            // `repr(x)` renders into a fresh string; `chr`/`hex` build one
+            // too, and `input()` copies the line into the string table.
+            Builtin::Repr | Builtin::Chr | Builtin::Hex | Builtin::Input => Some("string"),
             // `any`/`all`/`round`/`pow`/`ord`/`isinstance` answer a number or a
             // bool, and `min`/`max` hand back an element, so those allocate
             // nothing here.

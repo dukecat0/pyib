@@ -651,6 +651,43 @@ runtime_api! {
     fn pyib_random_sample(seq: F64, k: I32) -> F64;
     fn pyib_random_getrandbits(k: I32) -> F64;
 
+    // readline -- runtime/readline.c. Strings cross as pyib string ids; the
+    // `Ptr` parameters are out-slots the runtime stores a tag into (a completer
+    // getter answers `function or None`, so a bare tag will not do). Every
+    // function exists even in a build without readline, where it is an inert
+    // stub -- `input()`'s fgets fallback is what keeps working there.
+    fn pyib_rl_register_callback(index: I32, func: Ptr) -> Void;
+    fn pyib_rl_parse_and_bind(text: F64) -> Void;
+    fn pyib_rl_insert_text(text: F64) -> Void;
+    fn pyib_rl_get_line_buffer() -> F64;
+    fn pyib_rl_read_init_file(filename: F64, has_file: I32) -> Void;
+    fn pyib_rl_redisplay() -> Void;
+    fn pyib_rl_add_history(line: F64) -> Void;
+    fn pyib_rl_clear_history() -> Void;
+    fn pyib_rl_get_current_history_length() -> F64;
+    fn pyib_rl_get_history_length() -> F64;
+    fn pyib_rl_set_history_length(length: F64) -> Void;
+    fn pyib_rl_set_auto_history(enabled: I32) -> Void;
+    fn pyib_rl_get_history_item(index: F64, out_tag: Ptr) -> F64;
+    fn pyib_rl_remove_history_item(position: F64) -> Void;
+    fn pyib_rl_replace_history_item(position: F64, line: F64) -> Void;
+    fn pyib_rl_read_history_file(filename: F64, has_file: I32) -> Void;
+    fn pyib_rl_write_history_file(filename: F64, has_file: I32) -> Void;
+    fn pyib_rl_append_history_file(nelements: F64, filename: F64, has_file: I32) -> Void;
+    fn pyib_rl_set_completer(func: F64, tag: I32) -> Void;
+    fn pyib_rl_get_completer(out_tag: Ptr) -> F64;
+    fn pyib_rl_get_completer_delims() -> F64;
+    fn pyib_rl_set_completer_delims(text: F64) -> Void;
+    fn pyib_rl_get_begidx() -> F64;
+    fn pyib_rl_get_endidx() -> F64;
+    fn pyib_rl_get_completion_type() -> F64;
+    fn pyib_rl_set_startup_hook(func: F64, tag: I32) -> Void;
+    fn pyib_rl_set_pre_input_hook(func: F64, tag: I32) -> Void;
+
+    // `input(prompt)` -- runtime/readline.c. Returns the line's string id and
+    // clears `*out_ok` at end of file, which the emitter raises as EOFError.
+    fn pyib_input(prompt: F64, prompt_tag: I32, out_ok: Ptr) -> F64;
+
     // `os.uname`, `os.times`, `os.getloadavg` -- runtime/os.c. Each fills a C
     // struct (`struct utsname`, `struct tms`) or a bare buffer, builds the
     // result tuple in the list tables, and returns its id; the emitter tags it

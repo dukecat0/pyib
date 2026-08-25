@@ -162,6 +162,15 @@ than a fabricated value — `sys.prefix` and `sys.path` in particular describe a
 Python installation the compiled binary does not have. The values are those of
 the machine pyib was built for, which is also the machine it targets.
 
+The `readline` module configures the line editor behind the builtin `input()`:
+history (`add_history`, the item/length queries, the history-file readers and
+writers, `set_history_length`, `set_auto_history`), completion
+(`set_completer`/`get_completer`, the delimiters, `parse_and_bind`), and the
+startup/pre-input hooks. `input(prompt)` reads an edited line when stdin is a
+terminal and raises `EOFError` at end of file, as CPython's does. The module is
+present when the build machine has GNU readline or libedit; without either,
+`input()` still works (an unedited read) while the module provides nothing.
+
 Module-level variables live in LLVM globals, so functions and methods see them;
 `global x` rebinds one. A function-local of the same name still shadows rather
 than writes, following CPython's own `LOAD_FAST`/`LOAD_GLOBAL` split.

@@ -300,6 +300,18 @@ fn compile_units_inner(
     }) || import_names.values().any(|name| name.contains("tkinter"))
         || module_refs.values().any(|name| name.contains("tkinter"))
         || aliases.values().any(|name| name.contains("tkinter"));
+    // Readline callbacks (completer, hooks) need the same kind of table of
+    // function pointers Tk's trampolines read -- `runtime/readline.c` keeps
+    // its own, so a readline program never touches the Tcl stub that traps on
+    // a machine built without Tcl headers.
+    let uses_readline = units.iter().any(|unit| {
+        unit.instructions.iter().any(|instr| {
+            instr.opname == "IMPORT_NAME"
+                && extract_name(instr).is_some_and(|name| name.contains("readline"))
+        })
+    }) || import_names.values().any(|name| name.contains("readline"))
+        || module_refs.values().any(|name| name.contains("readline"))
+        || aliases.values().any(|name| name.contains("readline"));
     let (mut uses_list, mut uses_dict) = scan_list_dict_usage(units);
     // A source unit has no opcodes for the scan above to read, so the frontend
     // answers the same question from the HIR it walked.
@@ -1433,6 +1445,29 @@ fn compile_units_inner(
                 )
                 .map_err(builder_error)?;
         }
+        }
+    }
+    // The readline table, for the same reason: a completer or hook is called
+    // from inside readline's C stack, which cannot go through CallValue's
+    // per-site switch. Registered whenever the module is imported rather than
+    // when a callback is provably set -- the analysis to prove the latter is
+    // worth more than the 2048-pointer store loop it would save.
+    if uses_readline {
+        for (qualname, idx) in &state.function_indices {
+            if let Some(func) = state.functions.get(qualname) {
+                let ptr = func.as_global_value().as_pointer_value();
+                state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_rl_register_callback"),
+                        &[
+                            state.i32_type.const_int(*idx, false).into(),
+                            ptr.into(),
+                        ],
+                        "",
+                    )
+                    .map_err(builder_error)?;
+            }
         }
     }
     // Run every module body, imports before the module that imports them, so a

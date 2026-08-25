@@ -69,6 +69,11 @@ mod string_methods;
 mod strings;
 mod tk_builtins;
 mod random_builtins;
+// The emitters are only referenced from the registry rows that exist when the
+// build found readline, so the module is gated with them -- otherwise a
+// machine without readline compiles 26 never-called functions.
+#[cfg(pyib_readline)]
+mod readline_builtins;
 #[cfg(test)]
 pub(crate) mod testing;
 mod types;
@@ -109,4 +114,6 @@ use string_methods::*;
 use strings::*;
 use tk_builtins::*;
 use random_builtins::*;
+#[cfg(pyib_readline)]
+use readline_builtins::*;
 use types::*;

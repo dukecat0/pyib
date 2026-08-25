@@ -784,6 +784,12 @@ pub enum Builtin {
     /// lazy like CPython's `map`, but a list is the shape every consumer pyib
     /// has (`sum`, a `for` loop) expects, so that is what it builds.
     Map,
+    /// `input(prompt)`: one line from stdin. Edited by readline when the
+    /// program configured it and stdin is a terminal; a plain read otherwise.
+    /// End of file raises `EOFError`, which is why this is a builtin with an
+    /// emitter rather than a registry row -- the raise has to happen at the
+    /// call site.
+    Input,
 }
 
 impl Builtin {
@@ -821,6 +827,7 @@ impl Builtin {
             Builtin::Chr => "chr",
             Builtin::Hex => "hex",
             Builtin::Map => "map",
+            Builtin::Input => "input",
         }
     }
 
@@ -863,6 +870,7 @@ impl Builtin {
             "set" => Some(Builtin::Set),
             "frozenset" => Some(Builtin::Frozenset),
             "repr" => Some(Builtin::Repr),
+            "input" => Some(Builtin::Input),
             "isinstance" => Some(Builtin::IsInstance),
             "ord" => Some(Builtin::Ord),
             "chr" => Some(Builtin::Chr),

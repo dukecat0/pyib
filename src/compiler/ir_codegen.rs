@@ -1316,6 +1316,14 @@ ir::Inst::GetIter { iterable, .. } => {
                             args.len()
                         ));
                     }
+                    // `input()` takes a prompt or nothing, like `exit` takes a
+                    // status or nothing.
+                    if matches!(builtin, ir::Builtin::Input) && args.len() > 1 {
+                        return Err(format!(
+                            "input takes at most one argument, got {}",
+                            args.len()
+                        ));
+                    }
                     if matches!(builtin, ir::Builtin::Round) && !(1..=2).contains(&args.len()) {
                         return Err(format!(
                             "round takes one or two arguments, got {}",
@@ -1358,6 +1366,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             | ir::Builtin::Exit
                             | ir::Builtin::Open
                             | ir::Builtin::Dict
+                            | ir::Builtin::Input
                             // `set()` is empty, `set(xs)` is from a sequence;
                             // frozenset has both forms too.
                             | ir::Builtin::Set
@@ -5151,6 +5160,81 @@ fn emit_inst<'ctx>(
                         .ok_or_else(|| "pyib_hex_value returned void".to_owned())?
                         .into_float_value();
                     RuntimeValue::new(out, tag_const(state, TAG_STRING))
+                }
+                // `input(prompt)`: one line, edited by readline when the program
+                // configured it and stdin is a terminal. End of file raises
+                // EOFError here rather than in the runtime -- the runtime cannot
+                // build a Python exception, so it clears a flag and this is
+                // where the flag is read. Same split as int()'s ValueError.
+                ir::Builtin::Input => {
+                    let prompt = match bound.first() {
+                        Some(arg) if arg.known_tag != Some(TAG_NONE) => {
+                            Some(emit_to_string(state, *arg)?)
+                        }
+                        _ => None,
+                    };
+                    let (payload, tag) = match &prompt {
+                        Some(value) => (value.payload(), value.tag()),
+                        None => (state.f64_type.const_float(0.0), tag_const(state, TAG_NONE)),
+                    };
+                    let ok_slot = state
+                        .builder
+                        .build_alloca(state.i32_type, "input_ok")
+                        .map_err(builder_error)?;
+                    let line = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_input"),
+                            &[payload.into(), tag.into(), ok_slot.into()],
+                            "input_line",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_input returned void".to_owned())?
+                        .into_float_value();
+                    let ok = state
+                        .builder
+                        .build_load(state.i32_type, ok_slot, "input_ok_load")
+                        .map_err(builder_error)?
+                        .into_int_value();
+
+                    let function = state
+                        .builder
+                        .get_insert_block()
+                        .and_then(|block| block.get_parent())
+                        .ok_or_else(|| "no current function for input()".to_owned())?;
+                    let eof_bb = state.context.append_basic_block(function, "input_eof");
+                    let done_bb = state.context.append_basic_block(function, "input_done");
+                    state
+                        .builder
+                        .build_conditional_branch(ok, done_bb, eof_bb)
+                        .map_err(builder_error)?;
+
+                    state.builder.position_at_end(eof_bb);
+                    if state.uses_exceptions {
+                        let code = state.i32_type.const_int(EXC_CODE_EOF, false);
+                        let instance = emit_construct_exception(state, scratch, code, &[])?;
+                        // exception table id
+                        let instance_id =
+                            emit_id_index(state, instance.payload(), "input_eof_instance")?;
+                        store_raised(state, code, instance_id)?;
+                        emit_raise_transfer(state, scratch, &placeholder_instruction("CALL", 0))?;
+                    } else {
+                        // Nothing could catch it, so stop here.
+                        state
+                            .builder
+                            .build_call(
+                                state.exit_fn,
+                                &[state.i32_type.const_int(1, false).into()],
+                                "input_eof_exit",
+                            )
+                            .map_err(builder_error)?;
+                        state.builder.build_unreachable().map_err(builder_error)?;
+                    }
+
+                    state.builder.position_at_end(done_bb);
+                    RuntimeValue::new(line, tag_const(state, TAG_STRING))
                 }
             };
             // `str(n)` and the copy builtins allocate a fresh value; the rest

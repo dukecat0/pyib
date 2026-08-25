@@ -276,6 +276,133 @@ pub(crate) const fn target_platform() -> &'static str {
 // The registry itself. One row per member; see STDLIB.md before adding to it.
 // ---------------------------------------------------------------------------
 
+/// The `readline` surface, present only when the build found readline's
+/// headers. Split out rather than inlined into `build_registry` because the
+/// whole table has to vanish on a machine without the library: the emitters
+/// call runtime functions whose bodies are stubs there, and a member that
+/// compiled against a stub would silently do nothing -- exactly the plausible
+/// wrong behaviour STDLIB.md's rule forbids.
+#[cfg(pyib_readline)]
+fn readline_members() -> Vec<StdlibMember> {
+    vec![
+        // CPython 3.13's backend attribute: which library the module wrapped.
+        text(
+            "backend",
+            if cfg!(pyib_readline_editline) {
+                "editline"
+            } else {
+                "readline"
+            },
+        ),
+        untagged_function("parse_and_bind", Arity::Exactly(1), emit_rl_parse_and_bind),
+        function(
+            "get_line_buffer",
+            Arity::Exactly(0),
+            TAG_STRING,
+            emit_rl_get_line_buffer,
+        ),
+        untagged_function("insert_text", Arity::Exactly(1), emit_rl_insert_text),
+        untagged_function(
+            "read_init_file",
+            Arity::Between(0, 1),
+            emit_rl_read_init_file,
+        ),
+        untagged_function("redisplay", Arity::Exactly(0), emit_rl_redisplay),
+        untagged_function("add_history", Arity::Exactly(1), emit_rl_add_history),
+        untagged_function("clear_history", Arity::Exactly(0), emit_rl_clear_history),
+        function(
+            "get_current_history_length",
+            Arity::Exactly(0),
+            TAG_INT,
+            emit_rl_get_current_history_length,
+        ),
+        function(
+            "get_history_length",
+            Arity::Exactly(0),
+            TAG_INT,
+            emit_rl_get_history_length,
+        ),
+        function(
+            "set_history_length",
+            Arity::Exactly(1),
+            TAG_NONE,
+            emit_rl_set_history_length,
+        ),
+        function(
+            "set_auto_history",
+            Arity::Exactly(1),
+            TAG_NONE,
+            emit_rl_set_auto_history,
+        ),
+        untagged_function(
+            "get_history_item",
+            Arity::Exactly(1),
+            emit_rl_get_history_item,
+        ),
+        untagged_function(
+            "remove_history_item",
+            Arity::Exactly(1),
+            emit_rl_remove_history_item,
+        ),
+        untagged_function(
+            "replace_history_item",
+            Arity::Exactly(2),
+            emit_rl_replace_history_item,
+        ),
+        untagged_function(
+            "read_history_file",
+            Arity::Between(0, 1),
+            emit_rl_read_history_file,
+        ),
+        untagged_function(
+            "write_history_file",
+            Arity::Between(0, 1),
+            emit_rl_write_history_file,
+        ),
+        untagged_function(
+            "append_history_file",
+            Arity::Between(1, 2),
+            emit_rl_append_history_file,
+        ),
+        untagged_function("set_completer", Arity::Between(0, 1), emit_rl_set_completer),
+        untagged_function("get_completer", Arity::Exactly(0), emit_rl_get_completer),
+        function(
+            "get_completer_delims",
+            Arity::Exactly(0),
+            TAG_STRING,
+            emit_rl_get_completer_delims,
+        ),
+        untagged_function(
+            "set_completer_delims",
+            Arity::Exactly(1),
+            emit_rl_set_completer_delims,
+        ),
+        function("get_begidx", Arity::Exactly(0), TAG_INT, emit_rl_get_begidx),
+        function("get_endidx", Arity::Exactly(0), TAG_INT, emit_rl_get_endidx),
+        function(
+            "get_completion_type",
+            Arity::Exactly(0),
+            TAG_INT,
+            emit_rl_get_completion_type,
+        ),
+        untagged_function(
+            "set_startup_hook",
+            Arity::Between(0, 1),
+            emit_rl_set_startup_hook,
+        ),
+        untagged_function(
+            "set_pre_input_hook",
+            Arity::Between(0, 1),
+            emit_rl_set_pre_input_hook,
+        ),
+    ]
+}
+
+#[cfg(not(pyib_readline))]
+fn readline_members() -> Vec<StdlibMember> {
+    Vec::new()
+}
+
 fn build_registry() -> Vec<StdlibModule> {
     let windows = cfg!(target_os = "windows");
     vec![
@@ -543,6 +670,12 @@ fn build_registry() -> Vec<StdlibModule> {
         // than used (see `collect_classes`).
         module("__future__", Vec::new()),
         module("abc", Vec::new()),
+        // `readline` configures the line editor `input()` uses. The whole
+        // module is conditional on the build having found readline's headers
+        // (the `pyib_readline` cfg build.rs prints); without them the module
+        // exists but provides nothing, so a member read is refused by name
+        // rather than failing at link time against symbols that were stubbed.
+        module("readline", readline_members()),
         // `TYPE_CHECKING` is `False` at runtime and `True` only to a type
         // checker, so an `if TYPE_CHECKING:` block never executes -- but its
         // body still has to *compile*, and what it holds is imports that exist
