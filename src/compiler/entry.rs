@@ -1629,14 +1629,28 @@ pub(crate) fn optimize_module_for_output(module: &Module<'_>) -> Result<(), Stri
 
     let (pipeline, machine_level) = module_opt_level();
 
+    // The host CPU and its feature set, not "generic": every runtime function
+    // linked in as bitcode is inlined into this module before the pipeline
+    // runs, so this one target machine decides what the *whole* program's
+    // backend may assume. Generic means baseline ISA -- no auto-vectorization
+    // of string scans or container loops, no POPCNT/BMI. The same trade
+    // stdlib.rs makes for `sys.platform` applies: a binary is for the machine
+    // that built it, and `-mcpu=native` on the clang link (main.rs) agrees.
+    // Measure against `tests/bench_compare.py` before/after when touching the
+    // pipeline; the level itself stays `PYIB_MODULE_OPT`.
+    let cpu = TargetMachine::get_host_cpu_name().to_string_lossy().into_owned();
+    let features = TargetMachine::get_host_cpu_features()
+        .to_string_lossy()
+        .into_owned();
+
     let target_triple = TargetMachine::get_default_triple();
     let target = Target::from_triple(&target_triple)
         .map_err(|msg| format!("failed to resolve LLVM target: {msg}"))?;
     let target_machine = target
         .create_target_machine(
             &target_triple,
-            "generic",
-            "",
+            &cpu,
+            &features,
             machine_level,
             RelocMode::PIC,
             CodeModel::Default,

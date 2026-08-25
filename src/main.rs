@@ -140,12 +140,22 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
         true => None,
         false => Some(runtime::archive_path()?),
     };
+    let mut command = Command::new("clang");
     // The level clang links at, overridable with `PYIB_CLANG_OPT` so it can be
     // moved independently of the module pipeline in `optimize_module_for_output`
-    // and the two measured apart. Codon links at `-O3`.
+    // and the two measured apart. Codon links at `-O3`. Split on whitespace so
+    // an override can carry several flags.
     let clang_opt =
         std::env::var("PYIB_CLANG_OPT").unwrap_or_else(|_| "-O2".to_owned());
-    let mut command = Command::new("clang");
+    for flag in clang_opt.split_whitespace() {
+        command.arg(flag);
+    }
+    // Codegen for the machine the program will run on, not the baseline ISA --
+    // the same decision `optimize_module_for_output` makes for the module's own
+    // pass pipeline. Auto-vectorization of string scans and container loops is
+    // what this buys; a cross-compile target can override it through
+    // `PYIB_CLANG_OPT="-O2 -mcpu=generic"`.
+    command.arg("-mcpu=native");
     // A non-Apple clang (Homebrew LLVM) has no default SDK and guesses
     // CommandLineTools' path, which does not exist on a machine that has full
     // Xcode instead -- the link then dies with "library 'System' not found".
@@ -167,7 +177,6 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
         .arg("-fno-omit-frame-pointer")
         .arg("-fno-sanitize-recover=all");
     command
-        .arg(&clang_opt)
         // Per-function sections on the generated module too, not just on the
         // runtime archive (see build.rs) -- a unit whose only caller was
         // constant-folded away is otherwise kept for the same reason.
