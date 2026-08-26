@@ -1414,7 +1414,9 @@ ir::Inst::GetIter { iterable, .. } => {
                     // The sequence builtins walk the list tables, so they need
                     // a list or a tuple. `sorted` and `enumerate` are the ones
                     // CPython would accept a string for, which is why the
-                    // message names the tag.
+                    // message names the tag -- and a string *is* accepted now:
+                    // it converts at emission the way a set or a range does,
+                    // so it belongs in this set.
                     // A set is accepted wherever a sequence is, and reaches
                     // the same emitters: `walks_a_sequence` below materialises
                     // its members into a list first, so nothing downstream has
@@ -1440,6 +1442,7 @@ ir::Inst::GetIter { iterable, .. } => {
                                 | ir::tags::Tag::Set
                                 | ir::tags::Tag::Generator
                                 | ir::tags::Tag::Range
+                                | ir::tags::Tag::Str
                         ) || known_tag_of(tag).is_none()
                     };
                     // An enum class is a sequence for everything that walks it
@@ -4500,6 +4503,40 @@ fn emit_inst<'ctx>(
                                     ..arg
                                 })
                             }
+                            // A settled string converts like anything else:
+                            // its payload indexes the *string* table, so
+                            // handing it straight to an emitter that reads
+                            // list tables read string ids as list ids -- the
+                            // same shape that made a settled range convert.
+                            // `pyib_iterable_to_list` yields one character per
+                            // element, which is what CPython iterates too.
+                            (Some(TAG_STRING), _) => {
+                                let list = state
+                                    .builder
+                                    .build_call(
+                                        state.rt.get("pyib_iterable_to_list"),
+                                        &[
+                                            arg.runtime.payload().into(),
+                                            arg.runtime.tag().into(),
+                                        ],
+                                        "string_to_list",
+                                    )
+                                    .map_err(builder_error)?
+                                    .try_as_basic_value()
+                                    .basic()
+                                    .ok_or_else(|| {
+                                        "pyib_iterable_to_list returned void".to_owned()
+                                    })?
+                                    .into_float_value();
+                                Ok(StackValueInfo {
+                                    runtime: RuntimeValue::new(
+                                        list,
+                                        tag_const(state, TAG_LIST),
+                                    ),
+                                    known_tag: Some(TAG_LIST),
+                                    ..arg
+                                })
+                            }
                             (Some(TAG_GENERATOR), _) => {
                                 emit_drain_generator(state, scratch, arg.runtime).map(|list| {
                                     StackValueInfo {
@@ -5278,9 +5315,50 @@ fn emit_inst<'ctx>(
             // out of a local carries a tag the emitter only reads at runtime, so
             // the constant-tag check inside `emit_list_slice_operands` sees
             // nothing and the slice comes back a list. Which it did.
+            //
+            // A string is its own arm, not a list-shaped corner: routing one
+            // into the list machinery read the list tables with a string id --
+            // row 0's contents once a list existed, unmapped memory before
+            // that. `pyib_str_slice` answers in characters, CPython's unit for
+            // a string slice.
             let result = match tags.tag(*container) {
                 ir::tags::Tag::Array => {
                     emit_array_slice(state, scratch, &instruction, source, operands)?
+                }
+                ir::tags::Tag::Str => {
+                    let id = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_str_slice"),
+                            &[
+                                source.payload().into(),
+                                operands.start_val.into(),
+                                state
+                                    .context
+                                    .bool_type()
+                                    .const_int(u64::from(*start_none), false)
+                                    .into(),
+                                operands.end_val.into(),
+                                state
+                                    .context
+                                    .bool_type()
+                                    .const_int(u64::from(*end_none), false)
+                                    .into(),
+                                operands.step_val.into(),
+                                state
+                                    .context
+                                    .bool_type()
+                                    .const_int(u64::from(*step_none), false)
+                                    .into(),
+                            ],
+                            "str_slice",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_str_slice returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(id, tag_const(state, TAG_STRING))
                 }
                 _ => emit_list_slice_operands(state, scratch, &instruction, source, operands)?,
             };
@@ -5293,16 +5371,15 @@ fn emit_inst<'ctx>(
             // base is kept alive by `escape.rs`'s view-to-base edge.
             //
             // Only where the lattice settled the container on a sequence this
-            // path really builds. A `Str` container reaches the *list*
-            // machinery above and comes back holding a list id built from the
-            // string's payload -- a wrong answer that predates this and is
-            // recorded in TODO.md -- so releasing what it returns hands row 0
-            // of the list table to the free list and turns that wrong answer
-            // into a corrupted heap. `Top` is the same risk without the
-            // certainty. Not tracking is always safe; this is that rule.
+            // path really builds -- and a string does now too, so its fresh
+            // heap string is tracked and released like any other. `Top` is
+            // the one tag still excluded: an unsettled value sliced here
+            // would reach the list machinery, and releasing what *that*
+            // returns for a non-list would put row 0 of the list table on the
+            // free list. Not tracking is always safe; this is that rule.
             if matches!(
                 tags.tag(*container),
-                ir::tags::Tag::List | ir::tags::Tag::Tuple | ir::tags::Tag::Array
+                ir::tags::Tag::List | ir::tags::Tag::Tuple | ir::tags::Tag::Array | ir::tags::Tag::Str
             ) {
                 region.track(state, *dst, result)?;
             }

@@ -182,6 +182,9 @@ runtime_api! {
     fn pyib_string_cmp(lhs: F64, rhs: F64) -> I32;
     fn pyib_str_char_count(id: F64) -> I32;
     fn pyib_str_char_at(subject: F64, index: I32) -> F64;
+    // `s[start:end:step]`, CPython's character semantics; the `*_none` flags
+    // mark omitted bounds and a zero step traps. runtime/strings.c.
+    fn pyib_str_slice(subject: F64, start: F64, start_none: Bool, end: F64, end_none: Bool, step: F64, step_none: Bool) -> F64;
 
     // Methods.
     fn pyib_str_startswith(subject: F64, affix: F64) -> Bool;

@@ -220,6 +220,14 @@ int32_t pyib_newline_translate(char *data, int32_t length);
  * characters and must already be in range. */
 double pyib_str_char_at(double subject, int32_t index);
 
+/* `s[start:end:step]`, over characters -- the one shape every slice lowers
+ * to. Bounds are CPython's: negatives wrap once then clamp into range,
+ * omitted bounds mean the walk's natural end (`*_none` flags), and a zero
+ * step is the ValueError that arrives here as a trap. See strings.c. */
+double pyib_str_slice(double subject, double start, bool start_none,
+                      double end, bool end_none,
+                      double step, bool step_none);
+
 /* Content equality. Equal ids short-circuit; otherwise length then memcmp. */
 bool pyib_string_eq(double lhs, double rhs);
 

@@ -37,7 +37,7 @@ cargo build --release
 cargo test -- --test-threads=1     # single-threaded: the tests share the runtime's tables
 python3.12 tests/run_compare.py    # the differential suite
 python3.12 tests/memory_growth.py  # the allocation ratchet, sixteen shapes
-python3.12 tests/codon_compare.py  # the external corpus, currently 8 of 13
+python3.12 tests/codon_compare.py  # the external corpus, currently 9 of 13
 make compare-mem                   # CPython vs pyib vs Codon, peak RSS
 ```
 
@@ -49,64 +49,11 @@ stays green while silently checking less — look for a count, not "skipped".
 
 ## P0 — wrong answers and unbounded growth
 
-Five items. Two are wrong answers; three are leaks that no ratchet covers.
+Three items. One is a wrong answer; two are leaks that no ratchet covers.
 Numbering is global across this file, so the added items carry the next free
 numbers rather than shuffling P1's. The leaks were found by probing memory
 shapes rather than by a failing test, which is the pattern recorded at the
 bottom of this file.
-
-### 1. A string as the iterable of `list()` / `tuple()` / `set()` / `sorted()`
-
-```python
-print(list("abc"))          # CPython: ['a', 'b', 'c']
-                            # pyib:    pyib: internal error: list id 0 is out of range (0 live)
-```
-
-Same for `tuple("ab")`, `set("aabbc")` and `sorted(set("cba"))`. The conversion
-emitters read every payload as a list id, and a string's payload indexes the
-*string* table — the identical shape as the range bug that corrupted
-`set_partition`, which is recorded in `DESIGN.md`.
-
-Two things make this P0 rather than a refusal:
-
-* it is **ordinary Python**, not a corner;
-* the message is `internal error`, which is a bug report about the compiler
-  rather than a statement about the program. Even the refusal would be better.
-
-The fix has a precedent to copy exactly: ranges were given a `PYIB_TAG_RANGE`
-arm in `pyib_iterative_to_list` and routed there from every emitter that walks a
-sequence (`walks_a_sequence`). A string needs the same arm.
-
-**Verify:** `tests/string_sequences.py` alongside `tests/range_sequences.py`,
-covering all four conversions plus `min`/`max`/`sum`/`reversed`/`enumerate` on a
-string. Deliberately: the range fix landed with exactly that file shape, and the
-string case was missed because no test asked.
-
-**Verify:** a `tests/range_containers.py` covering a range in a list, in a dict
-value, in a tuple, and passed to and returned from a function.
-
-### 16. A string slice segfaults
-
-```python
-s = "abcdef"
-print(s[1:3])               # CPython: bc
-                            # pyib:    Segmentation fault
-```
-
-Every form does it: constant bounds, variable bounds, inside a function. The
-slice emitter routes a `Str` container into the *list* machinery, which reads
-`pyib_list_value_ptrs` at the string's payload -- so a program that slices a
-string indexes the list table with a string id. The same family as #1, and the
-worse end of it: #1 traps with a message, this reads whatever is at row 0.
-
-It also constrains the memory work, which is how it was found. `ir_codegen.rs`
-tracks a slice result in the region only where the lattice settled the container
-on a `List`, `Tuple` or `Array`, because releasing what the string path returns
-would put row 0 of the list table on the free list -- a wrong answer promoted to
-a corrupted heap. When this is fixed, that guard is what to widen.
-
-**Verify:** slices of a string with constant, variable and omitted bounds, and a
-negative step, in `tests/string_sequences.py` beside #1.
 
 ### 17. A range stored in a list reads back empty
 
@@ -188,7 +135,6 @@ code is.
 
 | # | what | today's message |
 |---|---|---|
-| 4 | `sorted("cba")` | `sorted() of a Str` |
 | 5 | `next(it)` | `'next' has no module-global storage` |
 | 6 | `**kwargs` on a user `def` | `'f' has no parameter named 'a'` |
 | 7 | `xs[1:3] = [9, 9]` | `'STORE_SLICE' is not lowered to IR yet` |
@@ -198,9 +144,8 @@ code is.
 | 11 | a default evaluated from a global | `function 'f' is missing a value for parameter` |
 | 12 | `generator.throw()` / `.send()` / `.close()` | refused in `lower.rs` |
 
-**4 and 5 are the cheapest and the most ordinary.** `sorted("cba")` falls out of
-P0's fix — the same conversion path — so land them together. `next(it)` is a
-builtin row against generator machinery that already works.
+**5 (`next(it)`) is the cheapest.** It is a builtin row against generator
+machinery that already works.
 
 **6 (`**kwargs`) is the one with reach beyond itself.** It is the single language
 blocker for compiling real library code: `TKINTER.md` measured 205 uses across 11

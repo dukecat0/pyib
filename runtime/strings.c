@@ -298,6 +298,131 @@ double pyib_str_char_at(double subject, int32_t index) {
     return pyib_str_new(bytes + offset, width);
 }
 
+/* `s[start:end:step]`, over characters -- both `s[1:3]` and every stepped
+ * form, which all lower to one `Inst::Slice` and arrive here.
+ *
+ * The bounds follow `PySlice_AdjustIndices` exactly: negatives wrap once,
+ * then clamp into range, so an out-of-range bound slices what exists rather
+ * than erroring, and an omitted bound means the walk's natural end. A zero
+ * step is CPython's ValueError; pyib has nothing catchable, so it traps.
+ *
+ * Indices count characters, not bytes -- `s[::-1]` reverses code points --
+ * which for an all-single-byte string is the offset itself and for anything
+ * else costs a walk per selected character. Sequential access could cache
+ * the walk; a non-ASCII string long enough for that to matter is not a shape
+ * this compiler is aimed at. */
+double pyib_str_slice(double subject, double start_value, bool start_none,
+                      double end_value, bool end_none,
+                      double step_value, bool step_none) {
+    int32_t n = pyib_str_char_count(subject);
+    int32_t step = step_none ? 1 : (int32_t)step_value;
+    if (step == 0) {
+        fprintf(stderr, "pyib: slice step cannot be zero\n");
+        exit(1);
+    }
+
+    int32_t start, end;
+    /* An omitted bound IS its natural end -- 0 and n forwards, n-1 and -1
+     * backwards -- and must not go through the wrap-and-clamp below: the
+     * backwards end of -1 wrapped would become n-1, turning `s[::-1]` into
+     * `s[-1:-1:-1]`, the empty string. Only bounds the program wrote wrap. */
+    if (step > 0) {
+        if (start_none) {
+            start = 0;
+        } else {
+            start = (int32_t)start_value;
+            if (start < 0) {
+                start += n;
+                if (start < 0) start = 0;
+            } else if (start > n) {
+                start = n;
+            }
+        }
+        if (end_none) {
+            end = n;
+        } else {
+            end = (int32_t)end_value;
+            if (end < 0) {
+                end += n;
+                if (end < 0) end = 0;
+            } else if (end > n) {
+                end = n;
+            }
+        }
+    } else {
+        if (start_none) {
+            start = n - 1;
+        } else {
+            start = (int32_t)start_value;
+            if (start < 0) {
+                start += n;
+                if (start < 0) start = -1;
+            } else if (start >= n) {
+                start = n - 1;
+            }
+        }
+        if (end_none) {
+            end = -1;
+        } else {
+            end = (int32_t)end_value;
+            if (end < 0) {
+                end += n;
+                if (end < 0) end = -1;
+            } else if (end >= n) {
+                end = n - 1;
+            }
+        }
+    }
+
+    int64_t count = 0;
+    for (int64_t i = start; step > 0 ? i < end : i > end; i += step) {
+        count++;
+    }
+    if (count == 0) {
+        return pyib_str_new("", 0);
+    }
+
+    int32_t id = pyib_str_index(subject);
+    const char *bytes = pyib_string_ptrs[id];
+    int32_t length = pyib_string_lengths[id];
+    /* When the character count equals the byte length every character is one
+     * byte, so character index and byte offset are the same number -- the
+     * same fast path `pyib_str_char_at` takes. */
+    bool ascii = n == length;
+
+    char *out = pyib_str_alloc((int32_t)(count * 4 + 1));
+    if (out == NULL) {
+        fprintf(stderr, "pyib: out of memory in string slice\n");
+        exit(1);
+    }
+    int32_t used = 0;
+    for (int64_t i = start; step > 0 ? i < end : i > end; i += step) {
+        int32_t offset, width;
+        if (ascii) {
+            offset = (int32_t)i;
+            width = 1;
+        } else {
+            offset = 0;
+            for (int32_t seen = 0; seen < i;) {
+                offset++;
+                while (offset < length &&
+                       ((unsigned char)bytes[offset] & 0xC0) == 0x80) {
+                    offset++;
+                }
+                seen++;
+            }
+            width = 1;
+            while (offset + width < length &&
+                   ((unsigned char)bytes[offset + width] & 0xC0) == 0x80) {
+                width++;
+            }
+        }
+        memcpy(out + used, bytes + offset, (size_t)width);
+        used += width;
+    }
+    return pyib_str_adopt(out, used);
+}
+
 /* ---------------------------------------------------------- comparison */
 
 bool pyib_string_eq(double lhs, double rhs) {
