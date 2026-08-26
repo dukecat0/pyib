@@ -93,6 +93,7 @@ Where the emitter goes:
 | `os.environ`, `os.getenv`, `expanduser` | `src/compiler/env_builtins.rs` |
 | `pathlib`, and open files | `src/compiler/pathlib_builtins.rs` |
 | `csv` | `src/compiler/csv_builtins.rs` |
+| `statistics` (exact rational arithmetic) | `src/compiler/stats_builtins.rs`, over `runtime/stats.c` |
 | a new module | a new `src/compiler/<name>_builtins.rs`, declared in `src/compiler.rs` |
 
 An emitter that is mostly a *byte scan* belongs in `runtime/` instead, with the

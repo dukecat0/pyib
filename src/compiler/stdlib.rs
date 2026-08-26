@@ -576,6 +576,33 @@ fn build_registry() -> Vec<StdlibModule> {
                 function("getrandbits", Arity::Exactly(1), TAG_INT, emit_random_getrandbits),
             ],
         ),
+        // `statistics`. The arithmetic is CPython's *exactly*: the runtime
+        // (runtime/stats.c) computes on rationals and rounds once, as
+        // CPython's Fraction-based module does, so `mean([0.1, 0.2, 0.3])`
+        // is `0.2` here too and naive summation's `0.20000000000000004`
+        // never appears. The tag column is left off where CPython's answer
+        // can be int or float depending on the data -- `mean([1, 2, 3])` is
+        // the int `2` -- and StatisticsError paths trap naming the
+        // function, since pyib has nothing catchable.
+        module(
+            "statistics",
+            vec![
+                untagged_function("mean", Arity::Exactly(1), call_stats_mean).with_lists(),
+                function("fmean", Arity::Exactly(1), TAG_FLOAT, call_stats_fmean).with_lists(),
+                untagged_function("median", Arity::Exactly(1), call_stats_median).with_lists(),
+                untagged_function("median_low", Arity::Exactly(1), call_stats_median_low)
+                    .with_lists(),
+                untagged_function("median_high", Arity::Exactly(1), call_stats_median_high)
+                    .with_lists(),
+                untagged_function("mode", Arity::Exactly(1), call_stats_mode).with_lists(),
+                untagged_function("variance", Arity::Exactly(1), call_stats_variance)
+                    .with_lists(),
+                untagged_function("pvariance", Arity::Exactly(1), call_stats_pvariance)
+                    .with_lists(),
+                function("stdev", Arity::Exactly(1), TAG_FLOAT, call_stats_stdev).with_lists(),
+                function("pstdev", Arity::Exactly(1), TAG_FLOAT, call_stats_pstdev).with_lists(),
+            ],
+        ),
         module(
             "pathlib",
             vec![

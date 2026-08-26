@@ -905,6 +905,37 @@ extern char **pyib_argv;
 double pyib_time_time(void);
 double pyib_sys_argv(void);
 
+/* ------------------------------------------------------------- statistics */
+
+/* `statistics` -- runtime/stats.c. Every function takes one sequence (a
+ * list or tuple id) and computes on *exact* rationals, matching CPython's
+ * Fraction-based module to the last digit; see the header comment there.
+ * Tags ride out through `out_tag` where CPython's result can be an int or
+ * a float depending on the data (`mean([1,2,3])` is the int `2`). Errors
+ * CPython raises as StatisticsError are traps naming the function, since
+ * pyib has nothing catchable. */
+double pyib_stats_mean(double seq, int32_t *out_tag);
+/* `fmean`: correctly-rounded sum first, then a float divide -- two
+ * roundings, unlike mean's one, which is why they can differ in the last
+ * digit. Always a float, like CPython's. */
+double pyib_stats_fmean(double seq);
+/* `variant`: 0 = median, 1 = median_low, 2 = median_high. Odd counts pass
+ * the middle element through with its own tag; even medians average the
+ * two middle elements exactly and are always floats, as `/` is in Python.
+ * Non-numeric elements are refused by name: CPython refuses them with a
+ * TypeError rather than ordering them. */
+double pyib_stats_median(double seq, int32_t *out_tag, int32_t variant);
+/* Most common element, ties to the first seen (CPython 3.8+'s rule).
+ * Elements must be hashable -- CPython's Counter-based mode raises
+ * TypeError on a list, so this refuses the same data by name. */
+double pyib_stats_mode(double seq, int32_t *out_tag);
+/* `sample` selects variance/stdev over pvariance/pstdev. Variance of
+ * all-int data is an int when exact, else a float; stdev is always a
+ * float. Sampled forms need at least two points, population at least one.
+ * Both are traps naming the function, like every StatisticsError here. */
+double pyib_stats_variance(double seq, int32_t *out_tag, bool sample);
+double pyib_stats_stdev(double seq, bool sample);
+
 /* ------------------------------------------------------- print and equal */
 
 /* Print one value with no separator and no trailing newline.

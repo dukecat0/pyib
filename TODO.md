@@ -197,7 +197,6 @@ code is.
 | 10 | `complex()`, `0j`, `abs(z)` | `'complex' has no module-global storage` |
 | 11 | a default evaluated from a global | `function 'f' is missing a value for parameter` |
 | 12 | `generator.throw()` / `.send()` / `.close()` | refused in `lower.rs` |
-| 13 | `import statistics` | `cannot import 'statistics'` |
 
 **4 and 5 are the cheapest and the most ordinary.** `sorted("cba")` falls out of
 P0's fix — the same conversion path — so land them together. `next(it)` is a
@@ -208,7 +207,7 @@ blocker for compiling real library code: `TKINTER.md` measured 205 uses across 1
 files in the stdlib's `tkinter` alone. Everything else pyib refuses in that
 library is already supported.
 
-**8, 9, 10, 11 and 13 are each one Codon benchmark** — see P2.
+**8, 9, 10 and 11 are each one Codon benchmark** — see P2.
 
 **Verify:** one line in a `tests/*.py` per item, and for anything that stays
 refused, a case in `tests/unguarded_errors.py`, which is the harness for a
@@ -218,20 +217,23 @@ program asserting on stderr and an exit code.
 
 ## P2 — the campaign: Codon's benchmark suite
 
-**8 of 13 run and match CPython**, measured just now by
+**9 of 13 run and match CPython**, measured just now by
 `python3.12 tests/codon_compare.py`, which fetches, adapts, compiles, runs beside
 CPython and reports. **The count is the deliverable**; the features are the
 means.
 
 ```
-binary_trees  fannkuch  float  primes  set_partition  spectral_norm  sum  word_count   MATCH
+binary_trees  fannkuch  float  primes  set_partition  spectral_norm  sum  word_count  taq   MATCH
 
 chaos         format template has no '%s' placeholder          → P1 #8
 go            '__name__' has no module-global storage          → P1 #9
 mandelbrot    complex numbers                                  → P1 #10
 nbody         a default evaluated from a global                → P1 #11
-taq           the statistics module                            → P1 #13
 ```
+
+`taq` was the `statistics` blocker (P1, now landed); it also needed
+`make_input` to write pipe-separated rows — taq.py splits on `|`, and the tab
+rows it used to write made CPython itself crash on the data.
 
 Two notes worth keeping, both learned the expensive way:
 

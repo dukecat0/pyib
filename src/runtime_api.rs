@@ -713,6 +713,22 @@ runtime_api! {
     // name a `char **` type).
     fn pyib_time_time() -> F64;
     fn pyib_sys_argv() -> F64;
+
+    // `statistics` -- runtime/stats.c. Exact-rational computation matching
+    // CPython's Fraction-based module to the last digit; the out-parameter
+    // carries the tag where CPython's answer can be int or float depending
+    // on the data (`mean([1,2,3])` is the int `2`). StatisticsError paths
+    // are traps naming the function, since pyib has nothing catchable.
+    // `median`'s variant: 0 = median, 1 = median_low, 2 = median_high.
+    // `sample` selects variance/stdev over pvariance/pstdev.
+    fn pyib_stats_mean(seq: F64, out_tag: Ptr) -> F64;
+    fn pyib_stats_fmean(seq: F64) -> F64;
+    // `median`'s variant: 0 = median, 1 = median_low, 2 = median_high.
+    // `sample` selects variance/stdev over pvariance/pstdev.
+    fn pyib_stats_median(seq: F64, out_tag: Ptr, variant: I32) -> F64;
+    fn pyib_stats_mode(seq: F64, out_tag: Ptr) -> F64;
+    fn pyib_stats_variance(seq: F64, out_tag: Ptr, sample: Bool) -> F64;
+    fn pyib_stats_stdev(seq: F64, sample: Bool) -> F64;
 }
 
 // The exception columns are defined by the *generated module*, not by the

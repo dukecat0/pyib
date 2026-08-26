@@ -61,6 +61,31 @@ SHAPES = [
         "    print(\"unreachable\")\n",
         "pyib: The truth value of an array with more than one element is ambiguous.",
     ),
+    # `statistics` errors are StatisticsError in CPython; pyib has nothing
+    # catchable, so each is a trap carrying the same wording. The empty-data
+    # and non-numeric refusals live here rather than in the differential
+    # suite because CPython answers with a traceback, which stderr can never
+    # match.
+    (
+        "statistics_mean_empty",
+        "import statistics\nprint(statistics.mean([]))\n",
+        "pyib: mean requires at least one data point",
+    ),
+    (
+        "statistics_variance_short",
+        "import statistics\nprint(statistics.variance([5]))\n",
+        "pyib: variance requires at least two data points",
+    ),
+    (
+        "statistics_mode_unhashable",
+        "import statistics\nprint(statistics.mode([[1], [2]]))\n",
+        "pyib: mode requires hashable values",
+    ),
+    (
+        "statistics_median_non_numeric",
+        "import statistics\nprint(statistics.median([\"a\", \"b\"]))\n",
+        "pyib: median requires numeric data",
+    ),
 ]
 
 

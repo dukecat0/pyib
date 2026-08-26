@@ -65,6 +65,7 @@ mod stack;
 // The registry of natively provided stdlib modules. Adding a function is a row
 // there plus an emitter; see STDLIB.md.
 mod stdlib;
+mod stats_builtins;
 mod string_methods;
 mod strings;
 mod tk_builtins;
@@ -110,6 +111,7 @@ use runtime_decls::*;
 use sets::*;
 use specialize::*;
 use stack::*;
+use stats_builtins::*;
 use stdlib::*;
 use string_methods::*;
 use strings::*;

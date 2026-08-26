@@ -67,6 +67,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/builtins.c",
     "runtime/os.c",
     "runtime/process.c",
+    "runtime/stats.c",
     "runtime/tcl.c",
     "runtime/random.c",
     "runtime/readline.c",

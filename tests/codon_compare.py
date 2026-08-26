@@ -123,10 +123,11 @@ def make_input(name: str, path: Path) -> None:
             words.append(" ".join(f"word{line % 7}{k}" for k in range(line % 6 + 1)))
         path.write_text("\n".join(words) + "\n", encoding="utf-8")
     elif name == "taq":
-        rows = ["timestamp\\tsymbol\\texchange\\tx\\tvolume"]
+        # taq.py splits on `|`, so the rows are pipe-separated.
+        rows = ["timestamp|symbol|exchange|x|volume"]
         for i in range(200):
-            rows.append(f"{1_000_000_000 + i * 500_000}\tSYM{i % 3}\tX\t1\t{i % 11}")
-        rows.append("END\tEND\tEND\tEND\tENDP")
+            rows.append(f"{1_000_000_000 + i * 500_000}|SYM{i % 3}|X|1|{i % 11}")
+        rows.append("END|END|END|END|ENDP")
         path.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
