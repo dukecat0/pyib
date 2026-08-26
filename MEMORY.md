@@ -11,7 +11,9 @@ collector*. This file is what it does now and how to change it safely.
   was removed.
 - Every table recycles its rows, the exception table included: it was the last
   one that did not, and its rows are swept now.
-- Goal, met for everything the layers reach:
+- **Four known unbounded leaks remain — see *The open leaks* below.** None is
+  in the ratchet, which is why all four survived.
+- Goal, met for every shape the ratchet covers:
   `peak memory = peak live data + garbage in the current region chain`.
   A program that retains data still grows. That is correct.
 
@@ -47,6 +49,110 @@ The five `_in_fn` shapes and `exception` are the ones added when the ratchet was
 probed rather than trusted; every one of them grew without bound at the time.
 What the five have in common is in *Untracked intermediates* below; `exception`
 was the last table that could not hand a row back at all.
+
+## The open leaks
+
+Four shapes grow without bound, and no ratchet shape covers any of them — which
+is why each survived a round of probing that fixed eleven others.
+
+### 1. An exception raised in a loop inside a function is never reclaimed
+
+The exception table recycles now, but only the collector hands a row back, and a
+loop inside a function reaches no safepoint: **161 B/iter**, linear, where the
+same loop at module level is flat. Nothing cheaper will reach it — a region
+cannot, because the instance leaves the frame that built it through the unwind
+(`Reason::Raised` in `escape.rs`) and is commonly caught in a *different* frame
+than it was raised in. Reclaiming it means a release where a handler ends,
+guarded by an analysis that can prove the instance is dead at that point:
+neither stored, nor re-raised, nor still named by `pyib_exc_current_value`.
+
+### 2. A container of values the *runtime* allocated leaks its contents
+
+A region frees the container's row and buffers, never its elements, because
+elements are ordinarily owned by their own sites. `str.split()` allocates the
+element strings itself, so nothing names them: **55 B/iter** in a loop inside a
+function. It is not fixable by tracking them at the call site — `parts[0]` may
+be returned while the analysis still calls the *list* frame-local, which is
+sound today only because releasing a list does not touch its elements. It needs
+the analysis to answer ownership per element, not per container.
+
+### 3. A call result in a loop inside a function
+
+**An allocation the escape analysis cannot prove frame-local, inside a loop
+inside a function, is reclaimed by nothing.** Regions do not track it (not
+provably frame-local) and the collector never runs there (a function body gets
+no safepoint).
+
+The commonest spelling is a helper returning a container:
+
+```python
+def build(i):
+    return [i, i + 1, i + 2]
+
+def work(n):
+    i = 0
+    while i < n:
+        xs = build(i)          # not tracked: a call result
+        i = i + 1              # no safepoint: this loop is inside a function
+```
+
+Measured, against CPython flat at 13.1 MB:
+
+| iterations | pyib | CPython |
+|---|---|---|
+| 100,000 | 13.7 MB | 13.1 MB |
+| 800,000 | 90.4 MB | 13.1 MB |
+| 1,600,000 | 179.3 MB | 13.1 MB |
+| 3,200,000 | 357.0 MB | 13.1 MB |
+
+Linear, ~112 bytes per iteration, no plateau.
+
+This is not the shape `list_in_call` measures: there the list dies *inside* the
+callee (`return len(xs)`), so the callee's frame region frees it. Here the value
+escapes the callee, so the callee does not track it, and the caller cannot prove
+it frame-local either.
+
+**This shape is already named in `runtime/collect.c`** as the counterexample
+that explains why the safepoint is restricted to module bodies. What was never
+done is measure the consequence.
+
+Fixing it means one of:
+
+1. **Promotion.** A region hands an escaping id to its parent instead of
+   dropping it, so every live id sits in some region's buffer and a safepoint
+   inside a function becomes enumerable. This is the change `collect.c` says was
+   assumed and never built.
+2. **Caller-side tracking.** The call site tracks the returned id in *its* own
+   region when the callee is known to return a fresh value. `escape.rs` already
+   computes `returns_fresh`.
+3. **Refuse to promise.** Document it and add the ratchet shape so it cannot
+   regress further.
+
+Option 2 is the narrowest and uses machinery that exists.
+
+### 4. Widgets
+
+`runtime/tcl.c` has a free list but no collector integration, and a widget
+created and destroyed in a loop leaks — **with `.destroy()` called**:
+
+| widgets | RSS |
+|---|---|
+| 2,000 | 99.2 MB |
+| 20,000 | 132.0 MB |
+| 40,000 | 166.4 MB |
+| 80,000 | 237.2 MB |
+
+Linear, ~1.8 KB per widget. The ~99 MB floor is the Tk interpreter itself and is
+not a leak.
+
+Creating and destroying widgets dynamically is a GUI's most ordinary pattern, so
+this matters as soon as anyone writes a real tkinter program. Whether the row,
+the Tcl-side object, or both are leaking is the first thing to establish.
+`TKINTER.md` Stage 4 flagged the surrounding area — a `mainloop()` program never
+reaches a safepoint either — and neither half is done.
+
+**First step for all four:** add the shapes to `tests/memory_growth.py`. A leak
+with no ratchet is a leak that comes back.
 
 ## Invariants
 
@@ -350,29 +456,13 @@ only with a measurement, and record the counts you measured at.
 
 ## Known limits
 
-Two of these are leaks that grow without bound. They are first, with the
-measurement, because nothing else here does.
+Four of these are leaks that grow without bound. They are in *The open leaks*
+above, with the measurement, because nothing else here does.
 
-- **An exception raised in a loop inside a function is never reclaimed.** The
-  table recycles now, but only the collector hands a row back, and a loop inside
-  a function reaches no safepoint: **161 B/iter**, linear, where the same loop at
-  module level is flat. Nothing cheaper will reach it — a region cannot, because
-  the instance leaves the frame that built it through the unwind (`Reason::Raised`
-  in `escape.rs`) and is commonly caught in a *different* frame than it was
-  raised in. Reclaiming it means a release where a handler ends, guarded by an
-  analysis that can prove the instance is dead at that point: neither stored, nor
-  re-raised, nor still named by `pyib_exc_current_value`.
-- **A container of values the *runtime* allocated leaks its contents.** A region
-  frees the container's row and buffers, never its elements, because elements
-  are ordinarily owned by their own sites. `str.split()` allocates the element
-  strings itself, so nothing names them: **55 B/iter** in a loop inside a
-  function. It is not fixable by tracking them at the call site — `parts[0]` may
-  be returned while the analysis still calls the *list* frame-local, which is
-  sound today only because releasing a list does not touch its elements. It
-  needs the analysis to answer ownership per element, not per container.
 - **A loop inside a function never collects.** By design; layer 0 covers it —
   which is exactly why it is the sharp instrument for finding what layer 0
-  misses. Five of the fifteen ratchet shapes are that loop for that reason.
+  misses. Five of the fifteen ratchet shapes are that loop for that reason, and
+  where layer 0 does not cover it, see *The open leaks*.
 - **A frame left by an exception leaks its region.** Deliberate: the alternative
   unbalances every other frame's mark.
 - **`dict` is the most expensive shape at 14.5 B/iter** — nine table columns and
@@ -381,8 +471,7 @@ measurement, because nothing else here does.
 - **Generation wrap** after 2^21 reuses of a single row.
 - **A module-level loop whose header carries more than its block parameters gets
   no safepoint.** The check refuses rather than guessing.
-- **Widgets are not swept.** `runtime/tcl.c` has a free list but no collector
-  integration; Tcl holds the real reference.
+- **Widgets are not swept** and they leak — see *The open leaks* #4.
 
 ## Where the history is
 

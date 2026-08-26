@@ -47,11 +47,12 @@ stays green while silently checking less — look for a count, not "skipped".
 
 ---
 
-## P0 — wrong answers
+## P0 — wrong answers and unbounded growth
 
-Three items. Numbering is global across this file, so the two added below carry
-the next free numbers rather than shuffling P1's. Both were found by probing
-memory shapes rather than by a failing test, which is the pattern recorded at the
+Five items. Two are wrong answers; three are leaks that no ratchet covers.
+Numbering is global across this file, so the added items carry the next free
+numbers rather than shuffling P1's. The leaks were found by probing memory
+shapes rather than by a failing test, which is the pattern recorded at the
 bottom of this file.
 
 ### 1. A string as the iterable of `list()` / `tuple()` / `set()` / `sorted()`
@@ -80,6 +81,9 @@ sequence (`walks_a_sequence`). A string needs the same arm.
 covering all four conversions plus `min`/`max`/`sum`/`reversed`/`enumerate` on a
 string. Deliberately: the range fix landed with exactly that file shape, and the
 string case was missed because no test asked.
+
+**Verify:** a `tests/range_containers.py` covering a range in a list, in a dict
+value, in a tuple, and passed to and returned from a function.
 
 ### 16. A string slice segfaults
 
@@ -124,6 +128,57 @@ its rows -- it reproduces identically before that change -- but it is the reason
 **Verify:** a `tests/range_containers.py` covering a range in a list, in a dict
 value, in a tuple, and passed to and returned from a function.
 
+### 18. An unbounded leak: a call result in a loop inside a function
+
+```python
+def build(i):
+    return [i, i + 1, i + 2]
+
+def work(n):
+    i = 0
+    while i < n:
+        xs = build(i)      # not tracked: a call result, not provably frame-local
+        i = i + 1          # no safepoint: a function body never gets one
+```
+
+357 MB at 3.2M iterations against CPython's flat 13.1 MB. Linear, ~112
+bytes/iteration, no plateau.
+
+Reclaimed by nothing: regions do not track it, and the collector does not run
+inside a function. `runtime/collect.c` already names this exact shape as the
+counterexample that explains the safepoint restriction — what was never done is
+measure it. Not the shape `list_in_call` covers: there the list dies *inside*
+the callee (`return len(xs)`), so the callee's region frees it; here it escapes
+the callee and no caller tracks it either. **No ratchet shape covers it.**
+
+`MEMORY.md`, *The open leaks* #3, has the options. The narrowest is caller-side
+tracking using `escape.rs`'s existing `returns_fresh`.
+
+**Verify:** add the shape to `tests/memory_growth.py` **first** — a leak with no
+ratchet is a leak that comes back — then
+`python3.12 tests/memory_growth.py`.
+
+### 19. An unbounded leak: widgets
+
+```python
+w = tk.Label(root, text="x")
+w.destroy()                    # called, and it still leaks
+```
+
+2,000 widgets → 99.2 MB; 80,000 → 237.2 MB. Linear, ~1.8 KB each. (The ~99 MB
+floor is the Tk interpreter, not a leak.)
+
+`runtime/tcl.c` has a free list but no collector integration. Creating and
+destroying widgets is a GUI's most ordinary pattern, so this bites the first
+real tkinter program. Establish first whether the leaking side is the row, the
+Tcl object, or both.
+
+`TKINTER.md` Stage 4 flagged the surrounding area — a `mainloop()` program never
+reaches a safepoint either, so nothing in it is collected at all — and neither
+half is done.
+
+**Verify:** a ratchet shape, then `python3.12 tests/memory_growth.py`.
+
 ---
 
 ## P1 — refusals on ordinary Python
@@ -133,27 +188,27 @@ code is.
 
 | # | what | today's message |
 |---|---|---|
-| 2 | `sorted("cba")` | `sorted() of a Str` |
-| 3 | `next(it)` | `'next' has no module-global storage` |
-| 4 | `**kwargs` on a user `def` | `'f' has no parameter named 'a'` |
-| 5 | `xs[1:3] = [9, 9]` | `'STORE_SLICE' is not lowered to IR yet` |
-| 6 | `"%s" % v` with no placeholder in the template | `format template has no '%s' placeholder` |
-| 7 | `__name__` | `'__name__' has no module-global storage` |
-| 8 | `complex()`, `0j`, `abs(z)` | `'complex' has no module-global storage` |
-| 9 | a default evaluated from a global | `function 'f' is missing a value for parameter` |
-| 10 | `generator.throw()` / `.send()` / `.close()` | refused in `lower.rs` |
-| 11 | `import statistics` | `cannot import 'statistics'` |
+| 4 | `sorted("cba")` | `sorted() of a Str` |
+| 5 | `next(it)` | `'next' has no module-global storage` |
+| 6 | `**kwargs` on a user `def` | `'f' has no parameter named 'a'` |
+| 7 | `xs[1:3] = [9, 9]` | `'STORE_SLICE' is not lowered to IR yet` |
+| 8 | `"%s" % v` with no placeholder in the template | `format template has no '%s' placeholder` |
+| 9 | `__name__` | `'__name__' has no module-global storage` |
+| 10 | `complex()`, `0j`, `abs(z)` | `'complex' has no module-global storage` |
+| 11 | a default evaluated from a global | `function 'f' is missing a value for parameter` |
+| 12 | `generator.throw()` / `.send()` / `.close()` | refused in `lower.rs` |
+| 13 | `import statistics` | `cannot import 'statistics'` |
 
-**2 and 3 are the cheapest and the most ordinary.** `sorted("cba")` falls out of
+**4 and 5 are the cheapest and the most ordinary.** `sorted("cba")` falls out of
 P0's fix — the same conversion path — so land them together. `next(it)` is a
 builtin row against generator machinery that already works.
 
-**4 (`**kwargs`) is the one with reach beyond itself.** It is the single language
+**6 (`**kwargs`) is the one with reach beyond itself.** It is the single language
 blocker for compiling real library code: `TKINTER.md` measured 205 uses across 11
 files in the stdlib's `tkinter` alone. Everything else pyib refuses in that
 library is already supported.
 
-**6, 7, 8, 9 and 11 are each one Codon benchmark** — see P2.
+**8, 9, 10, 11 and 13 are each one Codon benchmark** — see P2.
 
 **Verify:** one line in a `tests/*.py` per item, and for anything that stays
 refused, a case in `tests/unguarded_errors.py`, which is the harness for a
@@ -171,11 +226,11 @@ means.
 ```
 binary_trees  fannkuch  float  primes  set_partition  spectral_norm  sum  word_count   MATCH
 
-chaos         format template has no '%s' placeholder          → P1 #6
-go            '__name__' has no module-global storage          → P1 #7
-mandelbrot    complex numbers                                  → P1 #8
-nbody         a default evaluated from a global                → P1 #9
-taq           the statistics module                            → P1 #11
+chaos         format template has no '%s' placeholder          → P1 #8
+go            '__name__' has no module-global storage          → P1 #9
+mandelbrot    complex numbers                                  → P1 #10
+nbody         a default evaluated from a global                → P1 #11
+taq           the statistics module                            → P1 #13
 ```
 
 Two notes worth keeping, both learned the expensive way:
@@ -195,8 +250,8 @@ Two notes worth keeping, both learned the expensive way:
 |---|---|
 | 12 | **Windows build.** `llvm-sys` fails under MSVC. Fix it or document the WSL requirement in the README, but stop leaving it ambiguous. |
 | 13 | **Differential fuzzing.** Generate small random programs in the supported subset and diff against CPython. The three `fuzz_*` harnesses each cover one subsystem; nothing generates *programs*. |
-| 14 | **Release an exception where its handler ends.** The table recycles now, so a module-level loop that raises is flat; a loop *inside a function* reaches no safepoint and still grows at 161 B/iter. Needs an analysis that can prove the instance dead at the end of the handler — not stored, not re-raised, not still named by `pyib_exc_current_value` — which is what `Reason::Raised` stands in for today. `MEMORY.md`, *Known limits*. |
-| 15 | **Own elements, not just containers.** `str.split()`'s strings are allocated by the runtime and named by no site, so a region frees the list and leaks its contents: 55 B/iter. Needs per-element ownership in `escape.rs`, because `parts[0]` may be returned out of a list the analysis still calls frame-local. |
+| 14 | **Release an exception where its handler ends.** The table recycles now, so a module-level loop that raises is flat; a loop *inside a function* reaches no safepoint and still grows at 161 B/iter. Needs an analysis that can prove the instance dead at the end of the handler — not stored, not re-raised, not still named by `pyib_exc_current_value` — which is what `Reason::Raised` stands in for today. `MEMORY.md`, *The open leaks* #1. |
+| 15 | **Own elements, not just containers.** `str.split()`'s strings are allocated by the runtime and named by no site, so a region frees the list and leaks its contents: 55 B/iter. Needs per-element ownership in `escape.rs`, because `parts[0]` may be returned out of a list the analysis still calls frame-local. `MEMORY.md`, *The open leaks* #2. |
 
 Item 13 is the one that would have found P0 on its own, which is the argument
 for it — and the same argument applies to the memory work: every one of the ten
@@ -224,13 +279,15 @@ the ratchet did not have, not by a test going red.
 
 ## Two things that are true right now and worth not losing
 
-**Two unbounded leaks are known, and both are in `MEMORY.md`'s *Known limits*
-with their measurements.** An exception raised in a loop *inside a function* is
-never reclaimed (161 B/iter; the same loop at module level is flat now that the
-exception table recycles), and a container of elements the *runtime* allocated
-leaks the elements, which is `str.split()` at 55 B/iter. Everything else
-measures flat: sixteen shapes in `tests/memory_growth.py`, six of them added
-when eleven leaks were found by probing shapes the ratchet did not have.
+**Four unbounded leaks are known, and all four are in `MEMORY.md`'s *The open
+leaks* with their measurements.** An exception raised in a loop *inside a
+function* is never reclaimed (161 B/iter; the same loop at module level is flat
+now that the exception table recycles); a container of elements the *runtime*
+allocated leaks the elements (`str.split()`, 55 B/iter); a call result in a loop
+inside a function is tracked by nothing (112 B/iter — P0 #18); and widgets leak
+~1.8 KB each even with `.destroy()` called (P0 #19). Everything else measures
+flat: sixteen shapes in `tests/memory_growth.py`, six of them added when eleven
+leaks were found by probing shapes the ratchet did not have.
 
 The generalisable finding from the first round of that work: **the collector's
 threshold counts allocations the runtime made**, so anything allocated by
