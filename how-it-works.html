@@ -141,10 +141,10 @@
     to produce a standalone binary.
   </p>
   <div class="fact-strip">
-    <div class="fact"><b>~32k lines of Rust</b><span>compiler + IR pipeline, one crate</span></div>
-    <div class="fact"><b>~340k bytes of C runtime</b><span>tables, GC, printing, containers</span></div>
+    <div class="fact"><b>~59k lines of Rust</b><span>compiler + IR pipeline, one crate</span></div>
+    <div class="fact"><b>~600k bytes of C runtime</b><span>tables, GC, printing, containers, stdlib backends</span></div>
     <div class="fact"><b>Two frontends</b><span>CPython 3.12 bytecode (default) or Rust source parser</span></div>
-    <div class="fact"><b>One shared IR</b><span>both frontends converge on <code>ir::Func</code></span></div>
+    <div class="fact"><b>One shared IR</b><span>both frontends converge on <code>ir::Func</code>; every unit routes through it — the old emitter dispatch loop is gone</span></div>
   </div>
 </header>
 
@@ -265,8 +265,8 @@
     <!-- 7. LINK -->
     <rect class="pbox warn" x="300" y="1200" width="600" height="80"/>
     <text class="ptitle" x="600" y="1226" text-anchor="middle">clang -O2</text>
-    <text class="psub" x="600" y="1246" text-anchor="middle">script.ll + (bitcode already in module | libpyib_rt.a) + -fsanitize when instrumented</text>
-    <text class="psub2" x="600" y="1264" text-anchor="middle">PYIB_CLANG_OPT overrides · dead-stripped with --gc-sections / -dead_strip</text>
+    <text class="psub" x="600" y="1246" text-anchor="middle">script.ll + (bitcode already in module | libpyib_rt.a) · host-CPU codegen: -mcpu=native, or -march=native where clang demands it</text>
+    <text class="psub2" x="600" y="1264" text-anchor="middle">PYIB_PGO=1 adds a training run + profile link · PYIB_CLANG_OPT overrides · dead-stripped with --gc-sections / -dead_strip</text>
 
     <!-- 7 -> 8 -->
     <line class="flow arrow-anim" x1="600" y1="1280" x2="600" y2="1314"/>
@@ -320,8 +320,9 @@
   <div class="card">
     <h3>Where they meet</h3>
     <p>
-      A source unit skips the bytecode lowerer entirely — its body <i>is</i> the IR. A unit that
-      refused to lower from bytecode takes the old emitter path; a source <code>Func</code> that broke a
+      A source unit skips the bytecode lowerer entirely — its body <i>is</i> the IR. There is no
+      second path anymore: the old emitter dispatch loop was deleted, so every unit — bytecode or
+      source — is lowered, verified and emitted from its IR. A <code>Func</code> that broke a
       codegen rule is refused as <code>Invalid</code> by the verifier, exactly like a lowerer bug.
       Unsupported units don't fail the build by default: they become stubs that write one line to
       stderr and <code>exit(1)</code> if ever called, and the compiler lists what it stubbed.
@@ -339,7 +340,7 @@
   </p>
   <div class="card">
     <div class="step-flow">
-      <div class="step"><span class="num">lower</span><b>bytecode → CFG</b><span>Refuses a construct with a named error + offset, rather than guessing. Unit then falls back to the old emitter.</span></div>
+      <div class="step"><span class="num">lower</span><b>bytecode → CFG</b><span>Refuses a construct with a named error + offset, rather than guessing. The unit becomes a stub — there is no fallback emitter anymore.</span></div>
       <div class="step"><span class="num">tag fixpoint</span><b>interprocedural typing</b><span>Global types first, then an alternating params↔returns fixpoint (up to 8 rounds, joined from Bottom so Top is never a ceiling).</span></div>
       <div class="step"><span class="num">escape analysis</span><b>receivers · fresh</b><span>Which methods provably don't keep the receiver; which calls hand back an allocation the caller may own.</span></div>
       <div class="step"><span class="num">degen</span><b>generators</b><span>Rewrites suspension into resume points + iterator slots; also drives generator loops. Verify runs before and after.</span></div>
@@ -407,6 +408,10 @@
       <tr><td>builtins.c</td><td>builtin functions not worth emitting per-program</td></tr>
       <tr><td>arrays.c · array_format.c · array_bridge.c</td><td>numpy array model and repr</td></tr>
       <tr><td>csv.c</td><td>csv.reader / csv.writer</td></tr>
+      <tr><td>urllib.c</td><td><code>urllib.parse</code> — quote/unquote (+ plus forms), <code>urlencode</code>, <code>parse_qs</code>/<code>parse_qsl</code></td></tr>
+      <tr><td>random.c · process.c</td><td><code>random</code> (seed/randint/choice/shuffle/uniform/getrandbits/sample), <code>time.time()</code>, <code>os.getuid</code>/<code>getloadavg</code></td></tr>
+      <tr><td>readline.c</td><td>GNU readline under <code>input()</code>: history and tab completion (built only when libreadline is present)</td></tr>
+      <tr><td>tcl.c</td><td>the tkinter bridge: widgets as table rows, a Tcl interpreter driven from emitted code</td></tr>
       <tr><td>files.c · os.c · process.c</td><td>whole-file reads, <code>access</code>/<code>mkdir</code>/<code>getcwd</code>, <code>environ</code>, <code>argv</code></td></tr>
       <tr><td>trap.c · case_tables.h</td><td>trap reporting and generated case tables</td></tr>
     </table>
@@ -415,6 +420,21 @@
       optimization, so calls inline and unused arms are dead-stripped) or as a static
       <b>archive</b> <code>libpyib_rt.a</code> on the clang command line. Either way it is embedded
       in the pyib binary and materialised to a content-hashed temp path at compile time.
+    </p>
+  </div>
+
+  <div class="card">
+    <h3>Memory: three layers, not a single collector</h3>
+    <ul>
+      <li><b>Layer 0 — regions</b> (<code>regions.c</code>): a frame's allocations the escape analysis proved frame-local are freed in one walk at frame exit. Opt-in per allocation site — not tracking is safe, tracking an escaping value is a use-after-free.</li>
+      <li><b>Layer 1 — id reuse</b> (<code>pyib_id.h</code>): every table-backed value packs row index + generation into the payload; a release bumps the generation and pushes the row onto a free list threaded through the table itself.</li>
+      <li><b>Layer 2 — collector</b> (<code>collect.c</code>): precise mark-sweep at safepoints, placed only at module-body loop headers whose live set is exactly the header's block parameters. Triggered by allocation volume, not time.</li>
+    </ul>
+    <p>
+      Sixteen shapes in <code>tests/memory_growth.py</code> hold bytes-per-iteration ceilings as a
+      ratchet. Four unbounded leaks are known and documented (an exception raised in a loop inside a
+      function; <code>str.split()</code>'s runtime-allocated elements; a call result in a loop
+      inside a function; tkinter widgets) — none is silent, all are measured in <code>MEMORY.md</code>.
     </p>
   </div>
 </section>
@@ -426,6 +446,26 @@
     <code>platformdirs</code> 4.2.0, unmodified and vendored beside the script, compiles to a native
     binary whose output matches CPython byte for byte. That is what the stub-and-retry design is for.
   </p>
+  <div class="card">
+    <h3>Stdlib modules with native backends</h3>
+    <p style="margin-bottom:8px">Each member either computes CPython's answer or is absent from the registry — the rule is <b>never fabricate a value</b>: an error naming the member beats a subtly different one.</p>
+    <div class="tagrow">
+      <span class="tagchip k">os<i>+ os.path</i></span>
+      <span class="tagchip k">sys</span>
+      <span class="tagchip k">math</span>
+      <span class="tagchip k">string</span>
+      <span class="tagchip k">random</span>
+      <span class="tagchip k">time</span>
+      <span class="tagchip k">pathlib</span>
+      <span class="tagchip k">argparse</span>
+      <span class="tagchip ct">csv</span>
+      <span class="tagchip ct">urllib.parse</span>
+      <span class="tagchip ct">readline<i>libreadline</i></span>
+      <span class="tagchip p">numpy</span>
+      <span class="tagchip p">tkinter<i>+ ttk · filedialog · messagebox · font · colorchooser · scrolledtext · simpledialog</i></span>
+      <span class="tagchip c">stubs: __future__ · typing (TYPE_CHECKING) · abc · enum</span>
+    </div>
+  </div>
   <div class="code2">
     <div>
       <pre><span class="c"># input — script.py</span>
@@ -474,7 +514,10 @@ $ ./script   <span class="c"># matches CPython byte-for-byte</span>
       <tr><td>PYIB_MODULE_OPT</td><td>0–3, override the LLVM pass level (default <code>O1</code>)</td></tr>
       <tr><td>PYIB_CLANG_OPT</td><td>override the <code>clang -O2</code> link level, moved independently of the module pipeline</td></tr>
       <tr><td>PYIB_NO_BITCODE</td><td>link the runtime as the archive instead of bitcode — makes the two strategies comparable</td></tr>
+      <tr><td>PYIB_PGO=1</td><td>opt-in profile-guided optimization: compile, run the program as its own training run, relink with the profile (skipped for tkinter programs)</td></tr>
+      <tr><td>PYIB_GC_STRESS=1</td><td>run the collector at every safepoint; the suite runs under it so small programs still exercise mark and sweep</td></tr>
       <tr><td>PYIB_SANITIZE=1</td><td>build-time: instrument the C runtime with ASan + UBSan; every compiled program links it</td></tr>
+      <tr><td>PYIB_RT_CLANG</td><td>build-time: which clang compiles the runtime to bitcode (defaults to the one beside <code>llvm-config</code>)</td></tr>
     </table>
   </div>
   <div class="card">
@@ -493,8 +536,10 @@ print(a + b)</pre>
 
 <footer>
   Generated from the pyib source tree — <code>src/frontend.rs</code>, <code>src/compiler/entry.rs</code>,
-  <code>src/ir/program.rs</code>, <code>src/python_bridge.rs</code>, <code>src/runtime.rs</code>,
-  <code>runtime/*.c</code>. Open <code>how-it-works.html</code> in a browser.
+  <code>src/compiler/stdlib.rs</code>, <code>src/ir/program.rs</code>, <code>src/python_bridge.rs</code>,
+  <code>src/runtime.rs</code>, <code>runtime/*.c</code>. Design record: <code>DESIGN.md</code>;
+  memory system: <code>MEMORY.md</code>; open work: <code>TODO.md</code>. Open
+  <code>how-it-works.html</code> in a browser.
 </footer>
 
 </div>
