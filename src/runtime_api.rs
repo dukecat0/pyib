@@ -255,6 +255,16 @@ runtime_api! {
     fn pyib_csv_write_dict(writer: F64, row: F64, delim: I32, quote: I32) -> Void;
     fn pyib_csv_write_header(writer: F64, delim: I32, quote: I32) -> Void;
 
+    // `urllib.parse` -- runtime/urllib.c. A `safe` id of zero means "no safe
+    // argument", and each quoter applies its own default.
+    fn pyib_url_quote(text: F64, safe: F64) -> F64;
+    fn pyib_url_quote_plus(text: F64, safe: F64) -> F64;
+    fn pyib_url_unquote(text: F64) -> F64;
+    fn pyib_url_unquote_plus(text: F64) -> F64;
+    fn pyib_url_parse_qsl(qs: F64, keep_blank_values: F64) -> F64;
+    fn pyib_url_parse_qs(qs: F64, keep_blank_values: F64) -> F64;
+    fn pyib_url_encode_pairs(items: F64) -> F64;
+
     // Frame regions. Only allocation sites the escape analysis proved local are
     // tracked, so the runtime frees exactly what it is handed and decides
     // nothing -- see MEMORY.md.

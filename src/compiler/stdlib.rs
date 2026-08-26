@@ -641,6 +641,47 @@ fn build_registry() -> Vec<StdlibModule> {
                 integer("QUOTE_NOTNULL", 5),
             ],
         ),
+        // `urllib.parse`: percent-encoding and query strings. The emitters are
+        // thin over `runtime/urllib.c`; what is absent (`urlsplit` and the
+        // rest, which return a `SplitResult`) is recorded there. The parent
+        // module exists so `import urllib.parse` and the attribute path both
+        // resolve -- a submodule is only ever reached through its parent.
+        module("urllib", Vec::new()),
+        module(
+            "urllib.parse",
+            vec![
+                function("quote", Arity::Between(1, 2), TAG_STRING, emit_url_quote)
+                    .keywords(&["safe"]),
+                function(
+                    "quote_plus",
+                    Arity::Between(1, 2),
+                    TAG_STRING,
+                    emit_url_quote_plus,
+                )
+                .keywords(&["safe"]),
+                function("unquote", Arity::Exactly(1), TAG_STRING, emit_url_unquote),
+                function(
+                    "unquote_plus",
+                    Arity::Exactly(1),
+                    TAG_STRING,
+                    emit_url_unquote_plus,
+                ),
+                function("urlencode", Arity::Exactly(1), TAG_STRING, emit_url_encode)
+                    .with_lists(),
+                function(
+                    "parse_qsl",
+                    Arity::Between(1, 2),
+                    TAG_LIST,
+                    emit_url_parse_qsl,
+                )
+                .with_lists()
+                .keywords(&["keep_blank_values"]),
+                function("parse_qs", Arity::Between(1, 2), TAG_DICT, emit_url_parse_qs)
+                    .with_lists()
+                    .with_dicts()
+                    .keywords(&["keep_blank_values"]),
+            ],
+        ),
         // Pure data, and the simplest possible module: no emitters at all.
         // CPython's values, which are fixed by the language rather than by the
         // machine, so there is nothing to fabricate.
