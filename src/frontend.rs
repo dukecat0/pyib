@@ -142,6 +142,7 @@ fn load_source(script_path: &Path) -> Result<Loaded, Diagnostic> {
             is_package: false,
             arg_count: function.params.len(),
             vararg_name: None,
+            kwarg_name: None,
             is_generator: false,
             // Only a generator's frame is sized from this, and a generator is
             // outside the subset. Everything else reads the IR.

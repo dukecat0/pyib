@@ -11,6 +11,9 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
         if unit.vararg_name.is_some() {
             uses_list = true;
         }
+        if unit.kwarg_name.is_some() {
+            uses_dict = true;
+        }
         for instr in &unit.instructions {
             match instr.opname.as_str() {
                 // UNPACK_EX collects the starred targets into a fresh list, so
@@ -827,8 +830,11 @@ fn compile_units_inner(
             params.push(i32_type.into());
         } else {
             // One `(value, tag)` pair per positional parameter, plus one more
-            // for the `*args` tuple when the function takes one.
-            let pair_count = unit.arg_count + usize::from(unit.vararg_name.is_some());
+            // for the `*args` tuple and one for the `**kwargs` dict when the
+            // function takes them.
+            let pair_count = unit.arg_count
+                + usize::from(unit.vararg_name.is_some())
+                + usize::from(unit.kwarg_name.is_some());
             for _ in 0..pair_count {
                 params.push(f64_type.into());
                 params.push(i32_type.into());
@@ -889,6 +895,14 @@ fn compile_units_inner(
         .iter()
         .filter_map(|unit| {
             unit.vararg_name
+                .clone()
+                .map(|name| (unit.name.clone(), name))
+        })
+        .collect();
+    let function_kwargs: HashMap<String, String> = units
+        .iter()
+        .filter_map(|unit| {
+            unit.kwarg_name
                 .clone()
                 .map(|name| (unit.name.clone(), name))
         })
@@ -1074,6 +1088,7 @@ fn compile_units_inner(
         function_indices,
         function_params,
         function_varargs,
+        function_kwargs,
         function_defaults,
         string_ids,
         string_values,

@@ -1421,6 +1421,13 @@ pub struct Func {
     /// site -- so counting it would have the parameter fixpoint join the first
     /// spare argument's tag into a local that always holds a tuple.
     pub vararg: Option<LocalId>,
+    /// The local a `**kwargs` parameter binds, if there is one.
+    ///
+    /// Like `vararg`, not counted in `param_count`: extra keywords are packed
+    /// into a dict at the call site and passed as one extra pair, so the
+    /// dict's element type would otherwise join into the first spare
+    /// positional's.
+    pub kwarg: Option<LocalId>,
     /// Whether this unit is a generator, whose frame outlives each call and so
     /// cannot live in allocas. `degen` reads it; nothing else may.
     pub is_generator: bool,
@@ -1444,6 +1451,7 @@ impl Func {
             block_offsets: Vec::new(),
             is_module_body: false,
             vararg: None,
+            kwarg: None,
             is_generator: false,
             next_value: 0,
         }

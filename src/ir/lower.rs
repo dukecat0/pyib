@@ -1150,6 +1150,9 @@ pub fn lower_unit(
     if let Some(name) = &unit.vararg_name {
         func.vararg = Some(func.local(name));
     }
+    if let Some(name) = &unit.kwarg_name {
+        func.kwarg = Some(func.local(name));
+    }
 
     // Split into runs, each starting at a leader.
     let heads = leaders(&instructions, &unit.exception_table);

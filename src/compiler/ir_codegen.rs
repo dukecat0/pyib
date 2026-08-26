@@ -76,6 +76,9 @@ fn unknown_keyword<'a>(
     kwnames: &'a [String],
 ) -> Option<&'a String> {
     let params = state.function_params.get(qualname)?;
+    if state.function_kwargs.contains_key(qualname) {
+        return None;
+    }
     kwnames.iter().find(|keyword| !params.contains(keyword))
 }
 
@@ -1838,6 +1841,20 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             let tag = function
                 .get_nth_param((index * 2 + 1) as u32)
                 .ok_or_else(|| format!("{} is missing its *args tag", func.name))?
+                .into_int_value();
+            let slot = &slots[local.0 as usize];
+            state.builder.build_store(slot.value, value).map_err(builder_error)?;
+            state.builder.build_store(slot.tag, tag).map_err(builder_error)?;
+        }
+        if let Some(local) = func.kwarg {
+            let index = func.param_count + usize::from(func.vararg.is_some());
+            let value = function
+                .get_nth_param((index * 2) as u32)
+                .ok_or_else(|| format!("{} is missing its **kwargs pair", func.name))?
+                .into_float_value();
+            let tag = function
+                .get_nth_param((index * 2 + 1) as u32)
+                .ok_or_else(|| format!("{} is missing its **kwargs tag", func.name))?
                 .into_int_value();
             let slot = &slots[local.0 as usize];
             state.builder.build_store(slot.value, value).map_err(builder_error)?;

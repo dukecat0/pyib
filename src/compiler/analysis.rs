@@ -1749,6 +1749,11 @@ pub(crate) fn collect_unit_string_constants(
                     }
                 }
             }
+            "KW_NAMES" => {
+                if let JsonValue::Array(elements) = &instruction.argval {
+                    intern_nested_strings(elements, ids, values);
+                }
+            }
             "LOAD_NAME" | "LOAD_FAST" | "LOAD_GLOBAL" => {
                 let value = extract_name(instruction)
                     .and_then(|name| locals.get(&name).cloned())

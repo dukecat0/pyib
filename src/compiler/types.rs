@@ -351,6 +351,11 @@ pub struct CodeUnit {
     /// site packs whatever positional arguments are left over into a tuple and
     /// passes it as one extra parameter pair.
     pub vararg_name: Option<String>,
+    /// The `**kwargs` parameter's name, when the function has one. Like `*args`,
+    /// it is not among the first `arg_count` varnames; the call site packs any
+    /// keyword arguments not matching a declared parameter into a dict and passes
+    /// it as one extra parameter pair, empty when there is nothing left over.
+    pub kwarg_name: Option<String>,
     /// Whether this unit is a generator. Calling it builds a generator instead
     /// of running the body.
     pub is_generator: bool,
@@ -525,6 +530,10 @@ pub(crate) struct CompilerState<'ctx> {
     /// what tells a call site to pack leftover positional arguments into a
     /// tuple instead of rejecting them.
     pub(crate) function_varargs: HashMap<String, String>,
+    /// The `**kwargs` parameter name per function that has one. Like `*args`,
+    /// its presence tells a call site to pack leftover keyword arguments into a
+    /// dict instead of rejecting them.
+    pub(crate) function_kwargs: HashMap<String, String>,
     pub(crate) function_defaults: HashMap<String, Vec<JsonValue>>,
     pub(crate) string_ids: HashMap<String, usize>,
     pub(crate) string_values: Vec<String>,

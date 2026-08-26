@@ -58,6 +58,7 @@ pub(crate) fn function(name: &str, instructions: Vec<PyInstruction>) -> CodeUnit
         simple_name: name.to_owned(),
         arg_count: 0,
         vararg_name: None,
+        kwarg_name: None,
         is_generator: false,
         stack_size: 8,
         varnames: Vec::new(),

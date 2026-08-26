@@ -39,6 +39,8 @@ struct ExtractedCodeUnit {
     #[serde(default)]
     vararg_name: Option<String>,
     #[serde(default)]
+    kwarg_name: Option<String>,
+    #[serde(default)]
     is_generator: bool,
     #[serde(default)]
     stack_size: usize,
@@ -115,6 +117,7 @@ def exception_table(code_obj):
 
 
 CO_VARARGS = 0x04
+CO_VARKEYWORDS = 0x08
 CO_GENERATOR = 0x20
 
 
@@ -128,6 +131,18 @@ def vararg_name(code_obj):
     if not code_obj.co_flags & CO_VARARGS:
         return None
     index = code_obj.co_argcount + code_obj.co_kwonlyargcount
+    if index >= len(code_obj.co_varnames):
+        return None
+    return code_obj.co_varnames[index]
+
+
+def kwarg_name(code_obj):
+    """The `**kwargs` parameter's name, or None."""
+    if not code_obj.co_flags & CO_VARKEYWORDS:
+        return None
+    index = code_obj.co_argcount + code_obj.co_kwonlyargcount
+    if code_obj.co_flags & CO_VARARGS:
+        index += 1
     if index >= len(code_obj.co_varnames):
         return None
     return code_obj.co_varnames[index]
@@ -172,6 +187,7 @@ def convert_code(code_obj, module, is_package, seen, rename_from="", rename_to="
             "is_package": is_package,
             "arg_count": code_obj.co_argcount,
             "vararg_name": vararg_name(code_obj),
+            "kwarg_name": kwarg_name(code_obj),
             # A generator suspends and resumes, so its frame outlives each call
             # and cannot live in allocas like every other unit's.
             "is_generator": bool(code_obj.co_flags & CO_GENERATOR),
@@ -395,6 +411,7 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
                 is_package: unit.is_package,
                 arg_count: unit.arg_count,
                 vararg_name: unit.vararg_name,
+                kwarg_name: unit.kwarg_name,
                 is_generator: unit.is_generator,
                 stack_size: unit.stack_size,
                 varnames: unit.varnames,

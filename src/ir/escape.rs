@@ -351,6 +351,7 @@ pub fn returns_fresh(func: &Func, tags: &TagInfo, receivers: &Receivers) -> bool
     let caller_owned: BTreeSet<LocalId> = (0..func.param_count as u32)
         .map(LocalId)
         .chain(func.vararg)
+        .chain(func.kwarg)
         .collect();
     let mut returns_anything = false;
     for block in &func.blocks {
@@ -448,6 +449,7 @@ pub fn rebind_reclaimable_locals(
     let caller_owned: BTreeSet<LocalId> = (0..func.param_count as u32)
         .map(LocalId)
         .chain(func.vararg)
+        .chain(func.kwarg)
         .collect();
 
     let mut stored: BTreeMap<LocalId, Vec<ValueId>> = BTreeMap::new();
@@ -816,10 +818,11 @@ fn escaping_values_seeded(
     // A parameter belongs to the caller, so storing into one stores into
     // something that outlives this frame -- `self.items = []` in an `__init__`
     // is the case that matters, and it is in essentially every class. The
-    // `*args` tuple is a parameter too.
+    // `*args` tuple and `**kwargs` dict are parameters too.
     let caller_owned: BTreeSet<LocalId> = (0..func.param_count as u32)
         .map(LocalId)
         .chain(func.vararg)
+        .chain(func.kwarg)
         .filter(|local| Some(*local) != exempt)
         .collect();
 

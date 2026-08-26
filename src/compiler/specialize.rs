@@ -828,6 +828,7 @@ pub(crate) fn collect_param_names(unit: &CodeUnit) -> HashSet<String> {
         .iter()
         .take(unit.arg_count)
         .chain(unit.vararg_name.iter())
+        .chain(unit.kwarg_name.iter())
         .cloned()
         .collect()
 }
@@ -1172,9 +1173,10 @@ pub(crate) fn infer_parameter_types(
                 // A generator's arguments are written into its frame when it is
                 // *built*, not passed at the step call.
                 && !unit.is_generator
-                // `*args` arrives packed by the call site, and a star call is
-                // not modelled below either.
+                // `*args` / `**kwargs` arrive packed by the call site, and a star
+                // call is not modelled below either.
                 && unit.vararg_name.is_none()
+                && unit.kwarg_name.is_none()
         })
         .map(|unit| unit.name.clone())
         .collect();

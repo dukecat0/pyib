@@ -119,8 +119,8 @@ fn eligible(
     // The same exclusions `specialize.rs`'s `refinable` draws, and for the same
     // reasons: a module body is the program, a method is reached by runtime
     // dispatch on its receiver, a generator's arguments go into a frame rather
-    // than across a call, and `*args` arrives packed by the caller.
-    if func.is_module_body || func.is_generator || func.vararg.is_some() {
+    // than across a call, and `*args` / `**kwargs` arrive packed by the caller.
+    if func.is_module_body || func.is_generator || func.vararg.is_some() || func.kwarg.is_some() {
         return false;
     }
     if func.param_count == 0 {

@@ -31,6 +31,7 @@ pub(crate) fn bind_call_arguments<'ctx>(
         .cloned()
         .ok_or_else(|| error_at(instruction, format!("function '{name}' has no parameter list")))?;
     let vararg = state.function_varargs.get(name).cloned();
+    let kwarg = state.function_kwargs.get(name).cloned();
     let kw_names = kw_names.unwrap_or(&[]);
     let positional_count = args.len() - kw_names.len();
 
@@ -49,20 +50,24 @@ pub(crate) fn bind_call_arguments<'ctx>(
         slots[index] = Some(arg.runtime);
     }
 
+    let mut extra_kwargs: Vec<(String, RuntimeValue<'ctx>)> = Vec::new();
     for (keyword, arg) in kw_names.iter().zip(args.iter().skip(positional_count)) {
-        let index = params.iter().position(|param| param == keyword).ok_or_else(|| {
-            error_at(
-                instruction,
-                format!("function '{name}' has no parameter named '{keyword}'"),
-            )
-        })?;
-        if slots[index].is_some() {
+        if let Some(index) = params.iter().position(|param| param == keyword) {
+            if slots[index].is_some() {
+                return Err(error_at(
+                    instruction,
+                    format!("function '{name}' got multiple values for parameter '{keyword}'"),
+                ));
+            }
+            slots[index] = Some(arg.runtime);
+        } else if kwarg.is_some() {
+            extra_kwargs.push((keyword.clone(), arg.runtime));
+        } else {
             return Err(error_at(
                 instruction,
-                format!("function '{name}' got multiple values for parameter '{keyword}'"),
+                format!("function '{name}' has no parameter named '{keyword}'"),
             ));
         }
-        slots[index] = Some(arg.runtime);
     }
 
     // Defaults cover the trailing parameters: with `def f(a, b=1, c=2)`, the
@@ -108,6 +113,39 @@ pub(crate) fn bind_call_arguments<'ctx>(
             .map(|arg| arg.runtime)
             .collect::<Vec<_>>();
         bound.push(emit_build_tuple_value(state, unit, &extra)?);
+    }
+    if kwarg.is_some() {
+        let dict_payload = state
+            .builder
+            .build_call(state.rt.get("pyib_dict_new"), &[], "kwargs_dict")
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_dict_new returned void".to_owned())?
+            .into_float_value();
+        let dict = RuntimeValue::new(dict_payload, tag_const(state, TAG_DICT));
+        for (k, v) in extra_kwargs {
+            let key_id = string_id(state, &k)? as f64;
+            let key = RuntimeValue::new(
+                state.f64_type.const_float(key_id),
+                tag_const(state, TAG_STRING),
+            );
+            state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_dict_store"),
+                    &[
+                        dict.payload().into(),
+                        key.payload().into(),
+                        key.tag().into(),
+                        v.payload().into(),
+                        v.tag().into(),
+                    ],
+                    "",
+                )
+                .map_err(builder_error)?;
+        }
+        bound.push(dict);
     }
     Ok(bound)
 }
