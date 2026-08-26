@@ -1473,6 +1473,32 @@ fn emit_payload_nonzero<'ctx>(
         .map_err(builder_error)
 }
 
+/// `len(r)` of a range: how many numbers its row's bounds yield. The payload
+/// is a `double` here and an `i32` out, which is what both truthiness arms
+/// and nothing else needs -- `emit_len_value` has its own copy that keeps the
+/// length a float.
+fn emit_range_length<'ctx>(
+    state: &CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let len = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_range_length"),
+            &[value.payload().into()],
+            "range_length",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_range_length returned void".to_owned())?
+        .into_float_value();
+    state
+        .builder
+        .build_float_to_signed_int(len, state.i32_type, "range_length_int")
+        .map_err(builder_error)
+}
+
 /// Python truthiness as an `i1`, dispatching on the tag.
 ///
 /// `if`/`while`/`not` used to test the payload against 0.0, which is only right
@@ -1555,6 +1581,22 @@ pub(crate) fn emit_truthy<'ctx>(
                     )
                     .map_err(builder_error)
             }
+            // A range is false exactly when it would yield nothing --
+            // `range(0)` is falsy in CPython, and this arm is what lets
+            // `if r:` on a directly-bound one answer that rather than the
+            // always-true default below.
+            TAG_RANGE => {
+                let len = emit_range_length(state, value.runtime)?;
+                state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::NE,
+                        len,
+                        state.i32_type.const_zero(),
+                        "truthy_range",
+                    )
+                    .map_err(builder_error)
+            }
             _ => Ok(bool_type.const_int(1, false)),
         };
     }
@@ -1632,9 +1674,29 @@ pub(crate) fn emit_truthy<'ctx>(
     let payload = emit_payload_nonzero(state, value.runtime.payload())?;
     store_and_join!(state, payload);
 
+    // A range whose tag is only known at runtime -- read out of a container,
+    // usually. No `uses_*` gate, matching the known-tag `len` arm: a range
+    // tag at runtime means some `MakeRange` minted a row for it, so the
+    // table it reads exists.
     state.builder.position_at_end(rest_bb);
-    let (string_bb, mut rest_bb) = next_check(state, &[TAG_STRING, TAG_PATH], "string")?;
-    state.builder.position_at_end(string_bb);
+    let (range_bb, rest_bb) = next_check(state, &[TAG_RANGE], "range")?;
+    state.builder.position_at_end(range_bb);
+    let range_len = emit_range_length(state, value.runtime)?;
+    store_and_join!(
+        state,
+        state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::NE,
+                range_len,
+                state.i32_type.const_zero(),
+                "truthy_dyn_range",
+            )
+            .map_err(builder_error)?
+    );
+
+    state.builder.position_at_end(rest_bb);
+    let (string_bb, mut rest_bb) = next_check(state, &[TAG_STRING, TAG_PATH], "string")?;    state.builder.position_at_end(string_bb);
     // string table id
     let id = emit_id_index(state, value.runtime.payload(), "truthy_dyn_string_id")?;
     let len = emit_string_len(state, id)?;

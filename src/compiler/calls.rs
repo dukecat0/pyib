@@ -1201,6 +1201,58 @@ pub(crate) fn emit_len_value<'ctx>(
             // only known at runtime -- an environment lookup, or a function
             // returning a string on some paths -- took the list path and
             // evaluated to 0.
+            //
+            // A range read out of a container is the same shape: its payload
+            // is a *range*-table row, so falling through to the list tail
+            // answered whatever that row id named in the wrong table -- which
+            // is how `for r in xs: len(r)` came out 0 while `len(xs[i])`,
+            // whose lattice knew more, was right. `pyib_range_length` reads
+            // the bounds from the row.
+            let range_bb = state.context.append_basic_block(function, "len_range_dyn");
+            let non_range_bb = state
+                .context
+                .append_basic_block(function, "len_non_range");
+            let is_range = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    value.runtime.tag(),
+                    tag_const(state, TAG_RANGE),
+                    "len_is_range",
+                )
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_conditional_branch(is_range, range_bb, non_range_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(range_bb);
+            let range_len = state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_range_length"),
+                    &[value.runtime.payload().into()],
+                    "len_range_payload",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_range_length returned void".to_owned())?
+                .into_float_value();
+            let range_len_int = state
+                .builder
+                .build_float_to_signed_int(range_len, state.i32_type, "len_range_int")
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(len_ptr, range_len_int)
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(non_range_bb);
             let string_bb = state.context.append_basic_block(function, "len_string_dyn");
             let non_string_bb = state
                 .context

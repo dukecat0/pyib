@@ -49,31 +49,10 @@ stays green while silently checking less — look for a count, not "skipped".
 
 ## P0 — wrong answers and unbounded growth
 
-Three items. One is a wrong answer; two are leaks that no ratchet covers.
-Numbering is global across this file, so the added items carry the next free
-numbers rather than shuffling P1's. The leaks were found by probing memory
-shapes rather than by a failing test, which is the pattern recorded at the
-bottom of this file.
-
-### 17. A range stored in a list reads back empty
-
-```python
-xs = []
-for i in range(2):
-    xs.append(range(i, i + 3))
-print(len(xs[0]))           # CPython: 3
-                            # pyib:    0
-```
-
-Wrong answer, no message. A range read back out of a container loses its bounds;
-`len` of it is 0 and iterating it yields nothing. Direct binding is fine
-(`r = range(0, 3); len(r)` is 3) and so is a list literal of ranges, so it is the
-store-then-load path rather than the table. Predates the range table recycling
-its rows -- it reproduces identically before that change -- but it is the reason
-`tests/reclaimed_intermediates.py` holds its ranges in names rather than a list.
-
-**Verify:** a `tests/range_containers.py` covering a range in a list, in a dict
-value, in a tuple, and passed to and returned from a function.
+Two items, both leaks that no ratchet covers. Numbering is global across this
+file, so the added items carry the next free numbers rather than shuffling
+P1's. The leaks were found by probing memory shapes rather than by a failing
+test, which is the pattern recorded at the bottom of this file.
 
 ### 18. An unbounded leak: a call result in a loop inside a function
 
