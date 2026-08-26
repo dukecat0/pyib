@@ -891,3 +891,116 @@ pub(crate) fn emit_generator_done<'ctx>(
         )
         .map_err(builder_error)
 }
+
+pub(crate) fn emit_next<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(format!("next expected 1 or 2 arguments, got {}", args.len()));
+    }
+    let generator = args[0].runtime;
+    let default = if args.len() == 2 { Some(args[1]) } else { None };
+
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function for next()".to_owned())?;
+    let entry = function
+        .get_first_basic_block()
+        .ok_or_else(|| "next() in a function with no entry block".to_owned())?;
+    let (value_ptr, tag_ptr) = {
+        let resume = state
+            .builder
+            .get_insert_block()
+            .ok_or_else(|| "missing block for next()".to_owned())?;
+        match entry.get_first_instruction() {
+            Some(first) => state.builder.position_before(&first),
+            None => state.builder.position_at_end(entry),
+        }
+        let vp = state
+            .builder
+            .build_alloca(state.f64_type, "next_value")
+            .map_err(builder_error)?;
+        let tp = state
+            .builder
+            .build_alloca(state.i32_type, "next_tag")
+            .map_err(builder_error)?;
+        state.builder.position_at_end(resume);
+        (vp, tp)
+    };
+
+    let stepped = emit_generator_step(state, generator)?;
+    let done = emit_generator_done(state)?;
+    let exhausted_bb = state.context.append_basic_block(function, "next_exhausted");
+    let ok_bb = state.context.append_basic_block(function, "next_ok");
+    let after_bb = state.context.append_basic_block(function, "next_after");
+    state
+        .builder
+        .build_conditional_branch(done, exhausted_bb, ok_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(exhausted_bb);
+    if let Some(default_val) = default {
+        state
+            .builder
+            .build_store(value_ptr, default_val.runtime.payload())
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(tag_ptr, default_val.runtime.tag())
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+    } else if state.uses_exceptions {
+        crate::compiler::exceptions::emit_raise_builtin(
+            state,
+            unit,
+            instruction,
+            crate::compiler::exceptions::EXC_CODE_STOPITERATION,
+            "",
+        )?;
+    } else {
+        state
+            .builder
+            .build_call(
+                state.exit_fn,
+                &[state.i32_type.const_int(1, false).into()],
+                "next_stopiteration_exit",
+            )
+            .map_err(builder_error)?;
+        state.builder.build_unreachable().map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(ok_bb);
+    state
+        .builder
+        .build_store(value_ptr, stepped.payload())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(tag_ptr, stepped.tag())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(after_bb);
+    let value = state
+        .builder
+        .build_load(state.f64_type, value_ptr, "next_value_load")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_ptr, "next_tag_load")
+        .map_err(builder_error)?
+        .into_int_value();
+    Ok(RuntimeValue::new(value, tag))
+}

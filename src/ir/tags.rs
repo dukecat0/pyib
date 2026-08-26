@@ -296,6 +296,7 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         Builtin::IsInstance => Tag::Bool,
         Builtin::Ord => Tag::Int,
         Builtin::Chr | Builtin::Hex | Builtin::Input => Tag::Str,
+            Builtin::Next => Tag::Top,
     }
 }
 

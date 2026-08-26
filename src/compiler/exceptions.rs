@@ -35,6 +35,8 @@ pub(crate) const EXC_CODE_ATTRIBUTE: u64 = 14;
 /// `input()` at end of file. Appended last, so its code is the list length --
 /// codes are dense positions, and nothing before it may move.
 pub(crate) const EXC_CODE_EOF: u64 = 15;
+/// `next()` on an exhausted iterator.
+pub(crate) const EXC_CODE_STOPITERATION: u64 = 8;
 /// `__cause__` of an exception raised without `from`.
 pub(crate) const EXC_NO_CAUSE: u64 = u32::MAX as u64;
 pub(crate) const INITIAL_EXC_TABLE_CAPACITY: u64 = 64;

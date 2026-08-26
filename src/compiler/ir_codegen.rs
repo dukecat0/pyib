@@ -1324,6 +1324,22 @@ ir::Inst::GetIter { iterable, .. } => {
                             args.len()
                         ));
                     }
+                    if matches!(builtin, ir::Builtin::Next) && !(1..=2).contains(&args.len()) {
+                        return Err(format!(
+                            "next expected 1 or 2 arguments, got {}",
+                            args.len()
+                        ));
+                    }
+                    if matches!(builtin, ir::Builtin::Next)
+                        && !matches!(
+                            tags.tag(args[0]),
+                            ir::tags::Tag::Generator
+                                | ir::tags::Tag::Top
+                                | ir::tags::Tag::Bottom
+                        )
+                    {
+                        return Err(format!("next() of a {:?}", tags.tag(args[0])));
+                    }
                     if matches!(builtin, ir::Builtin::Round) && !(1..=2).contains(&args.len()) {
                         return Err(format!(
                             "round takes one or two arguments, got {}",
@@ -1379,6 +1395,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             | ir::Builtin::Min
                             | ir::Builtin::Max
                             | ir::Builtin::Map
+                            | ir::Builtin::Next
                     ) && args.len() != 1
                     {
                         return Err(format!(
@@ -5272,6 +5289,14 @@ fn emit_inst<'ctx>(
 
                     state.builder.position_at_end(done_bb);
                     RuntimeValue::new(line, tag_const(state, TAG_STRING))
+                }
+                ir::Builtin::Next => {
+                    crate::compiler::generators::emit_next(
+                        state,
+                        scratch,
+                        &placeholder_instruction("CALL", 0),
+                        &bound,
+                    )?
                 }
             };
             // `str(n)` and the copy builtins allocate a fresh value; the rest

@@ -790,6 +790,11 @@ pub enum Builtin {
     /// emitter rather than a registry row -- the raise has to happen at the
     /// call site.
     Input,
+    /// `next(it)` / `next(it, default)`: the next value from an iterator,
+    /// raising `StopIteration` if exhausted and no default was given.
+    /// A generator is the one iterator this program can build, so this is a
+    /// builtin row against generator machinery that already works.
+    Next,
 }
 
 impl Builtin {
@@ -828,6 +833,7 @@ impl Builtin {
             Builtin::Hex => "hex",
             Builtin::Map => "map",
             Builtin::Input => "input",
+            Builtin::Next => "next",
         }
     }
 
@@ -870,12 +876,13 @@ impl Builtin {
             "set" => Some(Builtin::Set),
             "frozenset" => Some(Builtin::Frozenset),
             "repr" => Some(Builtin::Repr),
-            "input" => Some(Builtin::Input),
             "isinstance" => Some(Builtin::IsInstance),
             "ord" => Some(Builtin::Ord),
             "chr" => Some(Builtin::Chr),
             "hex" => Some(Builtin::Hex),
             "map" => Some(Builtin::Map),
+            "input" => Some(Builtin::Input),
+            "next" => Some(Builtin::Next),
             _ => None,
         }
     }

@@ -84,7 +84,6 @@ code is.
 
 | # | what | today's message |
 |---|---|---|
-| 5 | `next(it)` | `'next' has no module-global storage` |
 | 6 | `**kwargs` on a user `def` | `'f' has no parameter named 'a'` |
 | 7 | `xs[1:3] = [9, 9]` | `'STORE_SLICE' is not lowered to IR yet` |
 | 8 | `"%s" % v` with no placeholder in the template | `format template has no '%s' placeholder` |
@@ -92,9 +91,6 @@ code is.
 | 10 | `complex()`, `0j`, `abs(z)` | `'complex' has no module-global storage` |
 | 11 | a default evaluated from a global | `function 'f' is missing a value for parameter` |
 | 12 | `generator.throw()` / `.send()` / `.close()` | refused in `lower.rs` |
-
-**5 (`next(it)`) is the cheapest.** It is a builtin row against generator
-machinery that already works.
 
 **6 (`**kwargs`) is the one with reach beyond itself.** It is the single language
 blocker for compiling real library code: `TKINTER.md` measured 205 uses across 11
