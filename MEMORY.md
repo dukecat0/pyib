@@ -11,8 +11,8 @@ collector*. This file is what it does now and how to change it safely.
   was removed.
 - Every table recycles its rows, the exception table included: it was the last
   one that did not, and its rows are swept now.
-- **Four known unbounded leaks remain — see *The open leaks* below.** None is
-  in the ratchet, which is why all four survived.
+- **Three known unbounded leaks remain — see *The open leaks* below.** None is
+  in the ratchet, which is why all three survived.
 - Goal, met for every shape the ratchet covers:
   `peak memory = peak live data + garbage in the current region chain`.
   A program that retains data still grows. That is correct.
@@ -52,8 +52,8 @@ was the last table that could not hand a row back at all.
 
 ## The open leaks
 
-Four shapes grow without bound, and no ratchet shape covers any of them — which
-is why each survived a round of probing that fixed eleven others.
+Three shapes grow without bound, and no ratchet shape covers any of them — which
+is why each survived a round of probing that fixed twelve others.
 
 ### 1. An exception raised in a loop inside a function is never reclaimed
 
@@ -76,61 +76,7 @@ be returned while the analysis still calls the *list* frame-local, which is
 sound today only because releasing a list does not touch its elements. It needs
 the analysis to answer ownership per element, not per container.
 
-### 3. A call result in a loop inside a function
-
-**An allocation the escape analysis cannot prove frame-local, inside a loop
-inside a function, is reclaimed by nothing.** Regions do not track it (not
-provably frame-local) and the collector never runs there (a function body gets
-no safepoint).
-
-The commonest spelling is a helper returning a container:
-
-```python
-def build(i):
-    return [i, i + 1, i + 2]
-
-def work(n):
-    i = 0
-    while i < n:
-        xs = build(i)          # not tracked: a call result
-        i = i + 1              # no safepoint: this loop is inside a function
-```
-
-Measured, against CPython flat at 13.1 MB:
-
-| iterations | pyib | CPython |
-|---|---|---|
-| 100,000 | 13.7 MB | 13.1 MB |
-| 800,000 | 90.4 MB | 13.1 MB |
-| 1,600,000 | 179.3 MB | 13.1 MB |
-| 3,200,000 | 357.0 MB | 13.1 MB |
-
-Linear, ~112 bytes per iteration, no plateau.
-
-This is not the shape `list_in_call` measures: there the list dies *inside* the
-callee (`return len(xs)`), so the callee's frame region frees it. Here the value
-escapes the callee, so the callee does not track it, and the caller cannot prove
-it frame-local either.
-
-**This shape is already named in `runtime/collect.c`** as the counterexample
-that explains why the safepoint is restricted to module bodies. What was never
-done is measure the consequence.
-
-Fixing it means one of:
-
-1. **Promotion.** A region hands an escaping id to its parent instead of
-   dropping it, so every live id sits in some region's buffer and a safepoint
-   inside a function becomes enumerable. This is the change `collect.c` says was
-   assumed and never built.
-2. **Caller-side tracking.** The call site tracks the returned id in *its* own
-   region when the callee is known to return a fresh value. `escape.rs` already
-   computes `returns_fresh`.
-3. **Refuse to promise.** Document it and add the ratchet shape so it cannot
-   regress further.
-
-Option 2 is the narrowest and uses machinery that exists.
-
-### 4. Widgets
+### 3. Widgets
 
 `runtime/tcl.c` has a free list but no collector integration, and a widget
 created and destroyed in a loop leaks — **with `.destroy()` called**:
@@ -151,7 +97,7 @@ the Tcl-side object, or both are leaking is the first thing to establish.
 `TKINTER.md` Stage 4 flagged the surrounding area — a `mainloop()` program never
 reaches a safepoint either — and neither half is done.
 
-**First step for all four:** add the shapes to `tests/memory_growth.py`. A leak
+**First step for all three:** add the shapes to `tests/memory_growth.py`. A leak
 with no ratchet is a leak that comes back.
 
 ## Invariants

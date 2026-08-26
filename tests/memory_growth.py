@@ -309,6 +309,24 @@ JOIN_IN_FN = (
     "print(work({count}))\n"
 )
 
+# A call result in a loop inside a function, where neither side of the call
+# tracks it unless the callee is known to return fresh -- the one case the
+# escape analysis has an interprocedural answer for. See MEMORY.md, *The open
+# leaks* #3.
+CALL_RESULT_IN_FN = (
+    "def build(i):\n"
+    "    return [i, i + 1, i + 2]\n"
+    "\n"
+    "def work(n):\n"
+    "    i = 0\n"
+    "    while i < n:\n"
+    "        xs = build(i)\n"
+    "        i = i + 1\n"
+    "    return 0\n"
+    "\n"
+    "work({count})\n"
+)
+
 SHAPES_WHOLE_PROGRAM: dict[str, str] = {
     "generator_in_loop": GENERATOR_SCOPED,
     "abandoned_generators": ABANDONED_GENERATOR,
@@ -331,6 +349,7 @@ SHAPES_WHOLE_PROGRAM: dict[str, str] = {
     "slice_in_fn": SLICE_IN_FN,
     "range_in_fn": RANGE_IN_FN,
     "join_in_fn": JOIN_IN_FN,
+    "call_result_in_fn": CALL_RESULT_IN_FN,
 }
 
 # The one ceiling table. Regions and id reuse run on every build now, and these
@@ -409,18 +428,19 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
     # waits for a collection, so a bounded amount of garbage is always in
     # flight -- the same reason the module-level shapes above are not zero.
     "abandoned_generators": 5.0,
-    # The five loop-inside-a-function shapes. All measure 0.0 to within the
+    # The loop-inside-a-function shapes. All measure 0.0 to within the
     # noise (~1800-1900K flat at every count), against 124 / 36 / 125 / 25 /
-    # 161 B/iter before, each of which grew linearly and without bound -- 99MB,
-    # 30MB, 102MB, 21MB and 128MB at 800k iterations. The ceiling is the same
-    # 5.0 regression threshold the other reclaimed shapes carry: nothing here
-    # should cost anything at all, and a change that stopped reclaiming one
-    # would clear it by more than an order of magnitude.
+    # 161 / 112 B/iter before, each of which grew linearly and without bound --
+    # 99MB, 30MB, 102MB, 21MB, 128MB and 357MB at 800k/3.2M iterations. The
+    # ceiling is the same 5.0 regression threshold the other reclaimed shapes
+    # carry: nothing here should cost anything at all, and a change that
+    # stopped reclaiming one would clear it by more than an order of magnitude.
     "set_in_fn": 5.0,
     "fstring_in_fn": 5.0,
     "slice_in_fn": 5.0,
     "range_in_fn": 5.0,
     "join_in_fn": 5.0,
+    "call_result_in_fn": 5.0,
 }
 
 # Below this the slope is noise rather than a leak, and the shape of the line

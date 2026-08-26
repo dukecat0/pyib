@@ -49,40 +49,10 @@ stays green while silently checking less — look for a count, not "skipped".
 
 ## P0 — wrong answers and unbounded growth
 
-Two items, both leaks that no ratchet covers. Numbering is global across this
-file, so the added items carry the next free numbers rather than shuffling
-P1's. The leaks were found by probing memory shapes rather than by a failing
-test, which is the pattern recorded at the bottom of this file.
-
-### 18. An unbounded leak: a call result in a loop inside a function
-
-```python
-def build(i):
-    return [i, i + 1, i + 2]
-
-def work(n):
-    i = 0
-    while i < n:
-        xs = build(i)      # not tracked: a call result, not provably frame-local
-        i = i + 1          # no safepoint: a function body never gets one
-```
-
-357 MB at 3.2M iterations against CPython's flat 13.1 MB. Linear, ~112
-bytes/iteration, no plateau.
-
-Reclaimed by nothing: regions do not track it, and the collector does not run
-inside a function. `runtime/collect.c` already names this exact shape as the
-counterexample that explains the safepoint restriction — what was never done is
-measure it. Not the shape `list_in_call` covers: there the list dies *inside*
-the callee (`return len(xs)`), so the callee's region frees it; here it escapes
-the callee and no caller tracks it either. **No ratchet shape covers it.**
-
-`MEMORY.md`, *The open leaks* #3, has the options. The narrowest is caller-side
-tracking using `escape.rs`'s existing `returns_fresh`.
-
-**Verify:** add the shape to `tests/memory_growth.py` **first** — a leak with no
-ratchet is a leak that comes back — then
-`python3.12 tests/memory_growth.py`.
+One item, a leak that no ratchet covers. Numbering is global across this file,
+so the added items carry the next free numbers rather than shuffling P1's. The
+leak was found by probing memory shapes rather than by a failing test, which is
+the pattern recorded at the bottom of this file.
 
 ### 19. An unbounded leak: widgets
 
@@ -205,15 +175,14 @@ the ratchet did not have, not by a test going red.
 
 ## Two things that are true right now and worth not losing
 
-**Four unbounded leaks are known, and all four are in `MEMORY.md`'s *The open
+**Three unbounded leaks are known, and all three are in `MEMORY.md`'s *The open
 leaks* with their measurements.** An exception raised in a loop *inside a
 function* is never reclaimed (161 B/iter; the same loop at module level is flat
 now that the exception table recycles); a container of elements the *runtime*
-allocated leaks the elements (`str.split()`, 55 B/iter); a call result in a loop
-inside a function is tracked by nothing (112 B/iter — P0 #18); and widgets leak
+allocated leaks the elements (`str.split()`, 55 B/iter); and widgets leak
 ~1.8 KB each even with `.destroy()` called (P0 #19). Everything else measures
-flat: sixteen shapes in `tests/memory_growth.py`, six of them added when eleven
-leaks were found by probing shapes the ratchet did not have.
+flat: seventeen shapes in `tests/memory_growth.py`, seven of them added when
+twelve leaks were found by probing shapes the ratchet did not have.
 
 The generalisable finding from the first round of that work: **the collector's
 threshold counts allocations the runtime made**, so anything allocated by
@@ -224,7 +193,7 @@ makes but its `dst` does not name has no site**, so no region will ever free it,
 and the instruction has to release it itself.
 
 **Every P0 this project has had was found by probing, not by a failing test** —
-because a test that would have failed was a test nobody had written. P0 #1 above
-is the current instance. When a change adds syntax, the refusals that syntax
-makes newly reachable are part of the change, and the way to find them is to
-compile the list rather than reason about it.
+because a test that would have failed was a test nobody had written. The
+current P0 above is the instance. When a change adds syntax, the refusals
+that syntax makes newly reachable are part of the change, and the way to find
+them is to compile the list rather than reason about it.
