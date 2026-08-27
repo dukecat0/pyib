@@ -901,6 +901,11 @@ extern const int32_t pyib_user_class_bases[];
 double pyib_os_uname(void);
 double pyib_os_times(void);
 double pyib_os_getloadavg(void);
+double pyib_os_listdir(double path);
+double pyib_os_get_exec_path(void);
+double pyib_os_strerror(int32_t code);
+double pyib_os_getlogin(void);
+double pyib_os_cpu_count(void);
 
 /* --------------------------------------------- the process: clock and argv */
 

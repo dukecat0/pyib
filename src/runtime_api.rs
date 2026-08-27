@@ -708,6 +708,11 @@ runtime_api! {
     fn pyib_os_uname() -> F64;
     fn pyib_os_times() -> F64;
     fn pyib_os_getloadavg() -> F64;
+    fn pyib_os_listdir(path: F64) -> F64;
+    fn pyib_os_get_exec_path() -> F64;
+    fn pyib_os_strerror(code: I32) -> F64;
+    fn pyib_os_getlogin() -> F64;
+    fn pyib_os_cpu_count() -> F64;
 
     // `time.time()` and `sys.argv` -- runtime/process.c. The wall clock is one
     // libc call with no buffer; `sys.argv` is built in the list tables from the

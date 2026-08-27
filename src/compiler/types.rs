@@ -422,6 +422,24 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) mkdir_fn: FunctionValue<'ctx>,
     pub(crate) access_fn: FunctionValue<'ctx>,
     pub(crate) getuid_fn: FunctionValue<'ctx>,
+    pub(crate) getpid_fn: FunctionValue<'ctx>,
+    pub(crate) getppid_fn: FunctionValue<'ctx>,
+    pub(crate) getgid_fn: FunctionValue<'ctx>,
+    pub(crate) getegid_fn: FunctionValue<'ctx>,
+    pub(crate) geteuid_fn: FunctionValue<'ctx>,
+    pub(crate) chdir_fn: FunctionValue<'ctx>,
+    pub(crate) getpriority_fn: FunctionValue<'ctx>,
+    pub(crate) setpriority_fn: FunctionValue<'ctx>,
+    pub(crate) rmdir_fn: FunctionValue<'ctx>,
+    pub(crate) unlink_fn: FunctionValue<'ctx>,
+    pub(crate) rename_fn: FunctionValue<'ctx>,
+    pub(crate) chmod_fn: FunctionValue<'ctx>,
+    pub(crate) symlink_fn: FunctionValue<'ctx>,
+    pub(crate) readlink_fn: FunctionValue<'ctx>,
+    pub(crate) link_fn: FunctionValue<'ctx>,
+    pub(crate) strerror_fn: FunctionValue<'ctx>,
+    pub(crate) getlogin_fn: FunctionValue<'ctx>,
+    pub(crate) sysconf_fn: FunctionValue<'ctx>,
     /// `getcwd(buf, size)`, behind `os.getcwd()` and `os.path.abspath`.
     pub(crate) getcwd_fn: FunctionValue<'ctx>,
     /// Whole-file reads. `Path.open()` slurps the file at open time and the
@@ -625,6 +643,7 @@ pub(crate) struct CompilerState<'ctx> {
     /// Compile-time argument definitions per parser id, accumulated by
     /// `add_argument` calls and consumed by `parse_args`.
     pub(crate) argparse_defs: Vec<Vec<ArgparserDef>>,
+    pub(crate) argparse_infos: Vec<ArgParserInfo>,
     /// Next parser id to assign when `ArgumentParser(...)` is compiled.
     pub(crate) next_argparse_id: usize,
     /// Name resolution, shared with the IR pipeline. The tables above are still

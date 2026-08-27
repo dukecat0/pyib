@@ -14,6 +14,8 @@
 
 #include "pyib_rt.h"
 
+#include <dirent.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/times.h>
@@ -81,4 +83,62 @@ double pyib_os_getloadavg(void) {
         pyib_list_append(tuple, loadavg[i], PYIB_TAG_FLOAT);
     }
     return tuple;
+}
+
+double pyib_os_listdir(double path_id) {
+    const char *path = pyib_str_buffer(path_id);
+    DIR *dir = opendir(path);
+    if (!dir) {
+        fprintf(stderr, "pyib: listdir failed for '%s'\n", path);
+        exit(1);
+    }
+    double list = pyib_list_new();
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+        pyib_list_append(list, pyib_str_new(ent->d_name, (int32_t)strlen(ent->d_name)),
+                         PYIB_TAG_STRING);
+    }
+    closedir(dir);
+    return list;
+}
+
+double pyib_os_get_exec_path(void) {
+    const char *path = getenv("PATH");
+    if (!path) {
+        return pyib_list_new();
+    }
+    double list = pyib_list_new();
+    const char *start = path;
+    for (const char *p = path;; p++) {
+        if (*p == ':' || *p == '\0') {
+            size_t len = (size_t)(p - start);
+            pyib_list_append(list, pyib_str_new(start, (int32_t)len), PYIB_TAG_STRING);
+            if (*p == '\0')
+                break;
+            start = p + 1;
+        }
+    }
+    return list;
+}
+
+double pyib_os_strerror(int32_t code) {
+    const char *s = strerror(code);
+    return pyib_str_new(s, (int32_t)strlen(s));
+}
+
+double pyib_os_getlogin(void) {
+    const char *s = getlogin();
+    if (!s) {
+        fprintf(stderr, "pyib: getlogin failed\n");
+        exit(1);
+    }
+    return pyib_str_new(s, (int32_t)strlen(s));
+}
+
+double pyib_os_cpu_count(void) {
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1) n = 1;
+    return (double)n;
 }

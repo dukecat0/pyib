@@ -432,7 +432,55 @@ fn build_registry() -> Vec<StdlibModule> {
                     .posix()
                     .with_dicts(),
                 function("getuid", Arity::Exactly(0), TAG_FLOAT, emit_getuid).posix(),
+                function("getpid", Arity::Exactly(0), TAG_INT, emit_getpid).posix(),
+                function("getppid", Arity::Exactly(0), TAG_INT, emit_getppid).posix(),
+                function("getgid", Arity::Exactly(0), TAG_INT, emit_getgid).posix(),
+                function("getegid", Arity::Exactly(0), TAG_INT, emit_getegid).posix(),
+                function("geteuid", Arity::Exactly(0), TAG_INT, emit_geteuid).posix(),
+                function("ctermid", Arity::Exactly(0), TAG_STRING, emit_ctermid).posix(),
+                function("getlogin", Arity::Exactly(0), TAG_STRING, emit_getlogin).posix(),
+                function("strerror", Arity::Exactly(1), TAG_STRING, emit_strerror),
                 function("getcwd", Arity::Exactly(0), TAG_STRING, emit_getcwd).posix(),
+                function("getcwdb", Arity::Exactly(0), TAG_STRING, emit_getcwd).posix(),
+                function("chdir", Arity::Exactly(1), TAG_NONE, emit_chdir).posix(),
+                function("mkdir", Arity::Between(1, 2), TAG_NONE, emit_mkdir).posix(),
+                function("rmdir", Arity::Exactly(1), TAG_NONE, emit_rmdir).posix(),
+                function("remove", Arity::Exactly(1), TAG_NONE, emit_unlink).posix(),
+                function("unlink", Arity::Exactly(1), TAG_NONE, emit_unlink).posix(),
+                function("rename", Arity::Exactly(2), TAG_NONE, emit_rename).posix(),
+                function("replace", Arity::Exactly(2), TAG_NONE, emit_rename).posix(),
+                function("chmod", Arity::Exactly(2), TAG_NONE, emit_chmod).posix(),
+                function("symlink", Arity::Exactly(2), TAG_NONE, emit_symlink).posix(),
+                function("link", Arity::Exactly(2), TAG_NONE, emit_link).posix(),
+                function("readlink", Arity::Exactly(1), TAG_STRING, emit_readlink).posix(),
+                function("access", Arity::Exactly(2), TAG_BOOL, emit_access).posix(),
+                function("cpu_count", Arity::Exactly(0), TAG_INT, emit_cpu_count),
+                function("getpriority", Arity::Exactly(2), TAG_INT, emit_getpriority).posix(),
+                function("setpriority", Arity::Exactly(3), TAG_NONE, emit_setpriority).posix(),
+                integer("PRIO_PROCESS", 0),
+                integer("PRIO_PGRP", 1),
+                integer("PRIO_USER", 2),
+                function("listdir", Arity::Between(0, 1), TAG_LIST, emit_listdir)
+                    .posix()
+                    .with_lists(),
+                function("get_exec_path", Arity::Between(0, 1), TAG_LIST, emit_get_exec_path)
+                    .with_lists()
+                    .with_dicts(),
+                function("fspath", Arity::Exactly(1), TAG_STRING, emit_fspath),
+                function("fsencode", Arity::Exactly(1), TAG_STRING, emit_fsencode),
+                function("fsdecode", Arity::Exactly(1), TAG_STRING, emit_fsdecode),
+                function("putenv", Arity::Exactly(2), TAG_NONE, emit_putenv).with_dicts(),
+                function("unsetenv", Arity::Exactly(1), TAG_NONE, emit_unsetenv).with_dicts(),
+                untagged_function("getenvb", Arity::Between(1, 2), call_os_getenv)
+                    .posix()
+                    .with_dicts(),
+                value("environb", TAG_DICT, emit_environ_member).with_dicts(),
+                boolean("supports_bytes_environ", true),
+                text("defpath", "/bin:/usr/bin"),
+                integer("F_OK", 0),
+                integer("R_OK", 4),
+                integer("W_OK", 2),
+                integer("X_OK", 1),
                 function("uname", Arity::Exactly(0), TAG_TUPLE, emit_os_uname)
                     .posix()
                     .with_lists(),
@@ -1482,7 +1530,7 @@ pub(crate) fn builtin_constant_texts(referenced: &HashSet<String>) -> Vec<&'stat
             _ => None,
         })
         .collect();
-    texts.extend_from_slice(&["", "/", "//", ".", "..", "HOME"]);
+    texts.extend_from_slice(&["", "/", "//", ".", "..", "HOME", "PATH", ":", "/bin:/usr/bin", "/dev/tty"]);
     texts.sort_unstable();
     texts.dedup();
     texts
@@ -1787,7 +1835,10 @@ mod tests {
         let texts = builtin_constant_texts(&HashSet::new());
         // Only the literals the builtin implementations construct internally,
         // which no source name implies.
-        assert_eq!(texts, vec!["", ".", "..", "/", "//", "HOME"]);
+        assert_eq!(
+            texts,
+            vec!["", ".", "..", "/", "//", "/bin:/usr/bin", "/dev/tty", ":", "HOME", "PATH"]
+        );
 
         // Naming one member brings in that member and nothing else.
         let referenced: HashSet<String> = ["hexdigits".to_owned()].into_iter().collect();

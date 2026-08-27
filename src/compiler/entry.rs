@@ -649,10 +649,52 @@ fn compile_units_inner(
         i32_type.fn_type(&[ptr_type.into(), i32_type.into()], false),
         None,
     );
-    let getuid_fn = module.add_function("getuid", i32_type.fn_type(&[], false), None);
     // Whole-file reads, via stdio so the size comes from `ftell` rather than
     // `struct stat`. Offsets are `long`, hence i64.
     let i64_type = context.i64_type();
+    let getuid_fn = module.add_function("getuid", i32_type.fn_type(&[], false), None);
+    let getpid_fn = module.add_function("getpid", i32_type.fn_type(&[], false), None);
+    let getppid_fn = module.add_function("getppid", i32_type.fn_type(&[], false), None);
+    let getgid_fn = module.add_function("getgid", i32_type.fn_type(&[], false), None);
+    let getegid_fn = module.add_function("getegid", i32_type.fn_type(&[], false), None);
+    let geteuid_fn = module.add_function("geteuid", i32_type.fn_type(&[], false), None);
+    let chdir_fn = module.add_function("chdir", i32_type.fn_type(&[ptr_type.into()], false), None);
+    let getpriority_fn = module.add_function("getpriority", i32_type.fn_type(&[i32_type.into(), i32_type.into()], false), None);
+    let setpriority_fn = module.add_function("setpriority", i32_type.fn_type(&[i32_type.into(), i32_type.into(), i32_type.into()], false), None);
+    let rmdir_fn = module.add_function("rmdir", i32_type.fn_type(&[ptr_type.into()], false), None);
+    let unlink_fn = module.add_function("unlink", i32_type.fn_type(&[ptr_type.into()], false), None);
+    let rename_fn = module.add_function(
+        "rename",
+        i32_type.fn_type(&[ptr_type.into(), ptr_type.into()], false),
+        None,
+    );
+    let chmod_fn = module.add_function(
+        "chmod",
+        i32_type.fn_type(&[ptr_type.into(), i32_type.into()], false),
+        None,
+    );
+    let symlink_fn = module.add_function(
+        "symlink",
+        i32_type.fn_type(&[ptr_type.into(), ptr_type.into()], false),
+        None,
+    );
+    let readlink_fn = module.add_function(
+        "readlink",
+        i64_type.fn_type(&[ptr_type.into(), ptr_type.into(), i64_type.into()], false),
+        None,
+    );
+    let link_fn = module.add_function(
+        "link",
+        i32_type.fn_type(&[ptr_type.into(), ptr_type.into()], false),
+        None,
+    );
+    let strerror_fn = module.add_function(
+        "strerror",
+        ptr_type.fn_type(&[i32_type.into()], false),
+        None,
+    );
+    let getlogin_fn = module.add_function("getlogin", ptr_type.fn_type(&[], false), None);
+    let sysconf_fn = module.add_function("sysconf", i64_type.fn_type(&[i32_type.into()], false), None);
     // `char *getcwd(char *buf, size_t size)`; the size is `size_t`, hence i64.
     let getcwd_fn = module.add_function(
         "getcwd",
@@ -1065,6 +1107,24 @@ fn compile_units_inner(
         mkdir_fn,
         access_fn,
         getuid_fn,
+        getpid_fn,
+        getppid_fn,
+        getgid_fn,
+        getegid_fn,
+        geteuid_fn,
+        chdir_fn,
+        getpriority_fn,
+        setpriority_fn,
+        rmdir_fn,
+        unlink_fn,
+        rename_fn,
+        chmod_fn,
+        symlink_fn,
+        readlink_fn,
+        link_fn,
+        strerror_fn,
+        getlogin_fn,
+        sysconf_fn,
         getcwd_fn,
         fopen_fn,
         fseek_fn,
@@ -1145,6 +1205,7 @@ fn compile_units_inner(
         exc_classes,
         uses_argparse: false,
         argparse_defs: Vec::new(),
+        argparse_infos: Vec::new(),
         next_argparse_id: 0,
         symbols,
     };
