@@ -1702,6 +1702,166 @@ fn has_range_row(
         })
 }
 
+/// The `enumerate`/`zip` calls this function consumes directly as a `for`
+/// target, keyed by the call's result; and, keyed by the consuming `ForIter`'s
+/// `iter` value, the call each loop reads.
+///
+/// Three structural facts, each checked rather than assumed: the call's result
+/// is read by exactly one instruction and that instruction is a `GetIter`
+/// (`list(enumerate(xs))` and a stored result need the materialised list); that
+/// iterator drives a plain `for` and not a `yield from` (delegation hands the
+/// *tuple* to the caller); and the loop element is read by exactly the two
+/// constant subscripts an `UNPACK_SEQUENCE 2` lowers to (a single-target
+/// `for pair in enumerate(xs)` wants the tuple itself).
+///
+/// Everything the builtin accepts reaches its call already materialised to a
+/// list -- `walks_a_sequence` converts a string, a range, a set and a
+/// generator, and a list or a tuple passes through -- so iterating that list by
+/// index and reading `sources[k]` per unpacked position is exactly what
+/// `pyib_enumerate` would have built, without building it.
+///
+/// A **generator** is refused outright, and that is worth stating: its loop
+/// body is re-entered from the resume switch without running the block that
+/// built the call, so a source the body loads (a converted string, a drained
+/// generator) would be read on a path that never produced it. Spilling the
+/// source to a frame slot the way `degen` does for iterators would admit the
+/// shape again; until then the materialising path serves, which is what it did
+/// before.
+fn enumerate_index_loops(
+    func: &ir::Func,
+) -> (
+    HashMap<ir::ValueId, Vec<ir::ValueId>>,
+    HashMap<ir::ValueId, ir::ValueId>,
+) {
+    use ir::Inst as I;
+
+    if func.is_generator {
+        return (HashMap::new(), HashMap::new());
+    }
+
+    // Every instruction reads, keyed by the value read, plus the one GetIter
+    // per iterable -- the two tables the checks below join.
+    let mut readers: HashMap<ir::ValueId, usize> = HashMap::new();
+    let mut getiters: HashMap<ir::ValueId, ir::ValueId> = HashMap::new();
+    let mut consts: HashMap<ir::ValueId, i64> = HashMap::new();
+    let mut candidates: Vec<(ir::ValueId, Vec<ir::ValueId>)> = Vec::new();
+    let mut subscripts: Vec<(ir::ValueId, ir::ValueId)> = Vec::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            for value in inst.used_values() {
+                *readers.entry(value).or_default() += 1;
+            }
+            match inst {
+                I::CallBuiltin { dst, builtin, args, .. }
+                    if matches!(builtin, ir::Builtin::Enumerate | ir::Builtin::Zip) =>
+                {
+                    candidates.push((*dst, args.clone()));
+                }
+                I::GetIter { dst, iterable } => {
+                    getiters.insert(*iterable, *dst);
+                }
+                I::Const { dst, value: ir::Const::Int(number) } => {
+                    consts.insert(*dst, *number);
+                }
+                I::Subscript { container, index, .. } => {
+                    subscripts.push((*container, *index));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // The call whose result feeds exactly one GetIter, keyed by that GetIter's
+    // own result -- the value the loop header receives over its entry edge.
+    let mut loop_calls: HashMap<ir::ValueId, (ir::ValueId, Vec<ir::ValueId>)> = HashMap::new();
+    for (dst, args) in candidates {
+        if readers.get(&dst).copied() != Some(1) {
+            continue;
+        }
+        let Some(&gi) = getiters.get(&dst) else {
+            continue;
+        };
+        loop_calls.insert(gi, (dst, args));
+    }
+    if loop_calls.is_empty() {
+        return (HashMap::new(), HashMap::new());
+    }
+
+    // The loop element read by exactly the two constant subscripts an
+    // `UNPACK_SEQUENCE 2` lowers to: position 1 (the element) first, position 0
+    // (the index) on top, which is the order the `STORE_FAST`s consume. A
+    // single-target `for pair in enumerate(xs)` reads the element directly and
+    // keeps the materialised list.
+    let unpacked: HashMap<ir::ValueId, ()> = subscripts
+        .iter()
+        .filter(|(container, index)| {
+            readers.get(container).copied() == Some(2)
+                && matches!(consts.get(index), Some(0) | Some(1))
+        })
+        .filter(|(container, _)| {
+            subscripts
+                .iter()
+                .filter(|(other, _)| other == container)
+                .map(|(_, index)| consts.get(index).copied())
+                .collect::<std::collections::BTreeSet<_>>()
+                == std::collections::BTreeSet::from([Some(0), Some(1)])
+        })
+        .map(|(container, _)| (*container, ()))
+        .collect();
+
+    // Which `ForIter`s the surviving iterators drive. `iter` is the loop
+    // header's parameter for the iterator, so the GetIter result reaches it
+    // over an edge -- the entry edge carries the GetIter's own result in the
+    // position this header's parameter occupies -- or is it directly, when the
+    // two share a block.
+    let mut for_iter_call: HashMap<ir::ValueId, ir::ValueId> = HashMap::new();
+    for (index, block) in func.blocks.iter().enumerate() {
+        let ir::Terminator::ForIter { iter, element, exhausted: None, .. } = &block.term else {
+            continue;
+        };
+        if !unpacked.contains_key(element) {
+            continue;
+        }
+        let carried = match loop_calls.get(iter) {
+            Some((call, _)) => Some(*call),
+            None => {
+                // `iter` is this header's parameter for the iterator; the entry
+                // edge lands the GetIter's result in exactly that position.
+                let position = func.blocks[index]
+                    .params
+                    .iter()
+                    .position(|param| param == iter);
+                let entry = position.and_then(|position| {
+                    func.blocks
+                        .iter()
+                        .flat_map(|source| source.term.edges())
+                        .find(|(target, edge_args)| {
+                            let carried = edge_args.get(position).copied();
+                            carried.is_some_and(|carried| loop_calls.contains_key(&carried))
+                                && target.0 as usize == index
+                        })
+                        .and_then(|(_, edge_args)| edge_args.get(position).copied())
+                });
+                entry.and_then(|gi| loop_calls.get(&gi).map(|(call, _)| *call))
+            }
+        };
+        if let Some(call) = carried {
+            for_iter_call.insert(*iter, call);
+        }
+    }
+
+    let call_loops: HashMap<ir::ValueId, Vec<ir::ValueId>> = for_iter_call
+        .values()
+        .filter_map(|call| {
+            loop_calls
+                .values()
+                .find(|(candidate, _)| candidate == call)
+                .map(|(_, args)| (*call, args.clone()))
+        })
+        .collect();
+    (call_loops, for_iter_call)
+}
+
 pub(crate) fn emit_func_from_ir<'ctx>(
     state: &mut CompilerState<'ctx>,
     func: &ir::Func,
@@ -1874,7 +2034,16 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // analysis calls frame-local is still reachable from a local after the next
     // resume, so freeing at the step's return would be a use-after-free. Both
     // are exclusions of the region, not of the analysis -- see MEMORY.md.
-    let region = frame_region(state, func, tags, receivers, fresh, module)?;
+    // The `enumerate`/`zip` calls this function consumes directly as a `for`
+    // target, found by the pre-scan in `enumerate_index_loops`. A call that
+    // qualifies is never built: the loop below iterates its (already
+    // materialised) source list by index, so the region must not free what the
+    // call's dst names either -- that is the *source*, which the caller holds.
+    let (call_loops, for_iter_call) = enumerate_index_loops(func);
+    let mut region = frame_region(state, func, tags, receivers, fresh, module)?;
+    for call in call_loops.keys() {
+        region.temporaries.remove(call);
+    }
     // Where the collector may run in this unit. Empty for everything but a
     // module body, and empty there too unless the program's roots are all
     // reachable -- `safepoint_blocks` decides both.
@@ -1914,6 +2083,14 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // writes with the same delimiter. Tracked here rather than in the runtime
     // writer row, which holds only the file.
     let mut csv_delimiters: HashMap<ir::ValueId, u64> = HashMap::new();
+    // The `enumerate`/`zip` calls this function consumes directly as a `for`
+    // target, lowered as index loops. `enumerate_sources` carries the
+    // (already-materialised) source lists from the call's own block to the loop
+    // header, where they subscript; `index_loops` carries the counter from the
+    // loop header to the body's unpacking subscripts.
+    let mut enumerate_sources: HashMap<ir::ValueId, Vec<RuntimeValue<'ctx>>> = HashMap::new();
+    let mut index_loops: HashMap<ir::ValueId, (FloatValue<'ctx>, Vec<RuntimeValue<'ctx>>)> =
+        HashMap::new();
 
     // Blocks up front, so a jump can name one that has not been emitted.
     let blocks: Vec<BasicBlock<'ctx>> = (0..func.blocks.len())
@@ -2048,9 +2225,20 @@ pub(crate) fn emit_func_from_ir<'ctx>(
         // one is about to.
         region.begin_iteration(state, ir::BlockId(index as u32))?;
         // And the collector's turn, at the top of a module body's loop header
-        // and nowhere else -- see `emit_safepoint`.
+        // and nowhere else -- see `emit_safepoint`. An index loop's sources ride
+        // beside the params: only the first is the iterator the params name,
+        // and the rest are read by the body alone (see the GC-stress find in
+        // `enumerate_index_loops`).
         if safepoints.contains(&ir::BlockId(index as u32)) {
-            emit_safepoint(state, &values, &block.params)?;
+            let mut extra: Vec<RuntimeValue<'ctx>> = Vec::new();
+            if let ir::Terminator::ForIter { iter, .. } = &block.term {
+                if let Some(call) = for_iter_call.get(iter) {
+                    if let Some(sources) = enumerate_sources.get(call) {
+                        extra = sources.clone();
+                    }
+                }
+            }
+            emit_safepoint(state, &values, &block.params, &extra)?;
         }
 
         for inst in &block.insts {
@@ -2066,6 +2254,9 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 &mut ranges,
                 &mut argparsers,
                 &mut csv_delimiters,
+                &call_loops,
+                &mut enumerate_sources,
+                &mut index_loops,
                 origins,
                 tags,
                 degen,
@@ -2085,6 +2276,9 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             degen,
             &region,
             &slots,
+            &for_iter_call,
+            &enumerate_sources,
+            &mut index_loops,
         )?;
 
         // The pad, once the block that raises into it is complete: it hands the
@@ -2404,11 +2598,27 @@ fn emit_safepoint<'ctx>(
     state: &CompilerState<'ctx>,
     values: &HashMap<ir::ValueId, RuntimeValue<'ctx>>,
     params: &[ir::ValueId],
+    extra: &[RuntimeValue<'ctx>],
 ) -> Result<(), String> {
     for param in params {
         let Some(value) = values.get(param) else {
             continue;
         };
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_gc_root_push"),
+                &[value.payload().into(), value.tag().into()],
+                "",
+            )
+            .map_err(builder_error)?;
+    }
+    // An index loop's `zip` sources are read by the *body* without being the
+    // iterator itself, so the params above do not root them: the second source
+    // of a zip would be collected while the loop still reads it. The first
+    // source is the iterator and is already among the params; a second push of
+    // it is harmless.
+    for value in extra {
         state
             .builder
             .build_call(
@@ -2760,6 +2970,12 @@ fn emit_inst<'ctx>(
     // memory read by then.
     argparsers: &mut HashMap<ir::ValueId, usize>,
     csv_delimiters: &mut HashMap<ir::ValueId, u64>,
+    // The index-loop rewrite's state: which `enumerate`/`zip` calls the
+    // pre-scan proved are consumed directly by an unpacking `for`, and the
+    // source lists each call will iterate. See `enumerate_index_loops`.
+    call_loops: &HashMap<ir::ValueId, Vec<ir::ValueId>>,
+    enumerate_sources: &mut HashMap<ir::ValueId, Vec<RuntimeValue<'ctx>>>,
+    index_loops: &mut HashMap<ir::ValueId, (FloatValue<'ctx>, Vec<RuntimeValue<'ctx>>)>,
     origins: &ir::origin::Origins,
     tags: &ir::tags::TagInfo,
     degen: Option<&ir::degen::Degen>,
@@ -3763,6 +3979,45 @@ fn emit_inst<'ctx>(
         // Pushed onto the scratch stack and handed to the emitter's own
         // builders, so the allocation and growth policy stay in one place.
         ir::Inst::Subscript { dst, container, index } => {
+            // An index loop's unpacking subscript: the container is the loop
+            // *counter*, not a container at all, and the constant position
+            // selects what it stands for. `enumerate(xs)` unpacks to
+            // `(index, xs[index])` -- position 0 is the counter itself, tagged
+            // `Int`, and position 1 reads the source at it. `zip(xs, ys)`
+            // unpacks to `(xs[index], ys[index])` -- every position reads its
+            // own source. Anything else on an index-loop element is a shape the
+            // pre-scan excluded, so it cannot reach here.
+            if let Some((counter, sources)) = index_loops.get(container).cloned() {
+                let name = &func.name;
+                let ordinal = lookup(values, *index, name)?
+                    .payload()
+                    .get_constant()
+                    .map(|(raw, _)| raw as i64)
+                    .ok_or_else(|| format!("{name}: index loop subscript is not constant"))?;
+                let read = |state: &mut CompilerState<'ctx>,
+                            scratch: &mut UnitState<'ctx>,
+                            which: usize|
+                 -> Result<RuntimeValue<'ctx>, String> {
+                    let source = sources
+                        .get(which)
+                        .copied()
+                        .ok_or_else(|| format!("{name}: index loop source missing"))?;
+                    let position = float_to_i32(state, counter, "index_loop_ordinal")?;
+                    emit_list_load_index(state, scratch, source, position)
+                };
+                let item = match (sources.len(), ordinal) {
+                    // `for index, element in enumerate(xs)`: the counter is the
+                    // index the source named.
+                    (1, 0) => RuntimeValue::new(counter, tag_const(state, TAG_INT)),
+                    (1, 1) => read(state, scratch, 0)?,
+                    // `for x, y in zip(xs, ys)`: each position reads its own.
+                    (2, 0) => read(state, scratch, 0)?,
+                    (2, 1) => read(state, scratch, 1)?,
+                    _ => return Err(format!("{name}: index loop subscript out of shape")),
+                };
+                values.insert(*dst, item);
+                return Ok(());
+            }
             let container_value = lookup(values, *container, &func.name)?;
             let index_value = lookup(values, *index, &func.name)?;
             // `Color["RED"]`: lookup by name on an enum class (ENUM.md Stage
@@ -4124,6 +4379,25 @@ fn emit_inst<'ctx>(
                     emit_runtime_iter_end(state, scratch, value)?,
                     state.f64_type.const_float(1.0),
                 ),
+            };
+            // An index-loop `zip(xs, ys)` iterates to the *shorter* source,
+            // which is what `pyib_zip2` would have built. The first source
+            // sized the end above; the second clamps it.
+            let end = match enumerate_sources.get(iterable).map(Vec::len) {
+                Some(2) => {
+                    let second = enumerate_sources.get(iterable).and_then(|sources| sources.get(1).copied());
+                    let other = emit_runtime_iter_end(state, scratch, second.expect("two sources stored"))?;
+                    let shorter = state
+                        .builder
+                        .build_float_compare(FloatPredicate::OLT, other, end, "zip_shorter")
+                        .map_err(builder_error)?;
+                    state
+                        .builder
+                        .build_select(shorter, other, end, "zip_iter_end")
+                        .map_err(builder_error)?
+                        .into_float_value()
+                }
+                _ => end,
             };
             state.builder.build_store(current_ptr, start).map_err(builder_error)?;
             state.builder.build_store(end_ptr, end).map_err(builder_error)?;
@@ -5243,6 +5517,23 @@ fn emit_inst<'ctx>(
                 }
                 // `enumerate(xs)` and `zip(xs, ys)`: fresh lists of fresh
                 // tuples, both built by one runtime walk.
+                //
+                // Consumed directly by a `for` whose body unpacks, neither list
+                // is built at all: the pre-scan (`enumerate_index_loops`) proved
+                // the result is read only by the loop, so the loop iterates the
+                // source -- which `walks_a_sequence` above has already
+                // materialised to a list for every shape the builtin accepts --
+                // and the element is the loop counter. What the dst names below
+                // is that source, which is what `GetIter` then iterates.
+                ir::Builtin::Enumerate | ir::Builtin::Zip
+                    if call_loops.contains_key(dst) =>
+                {
+                    enumerate_sources.insert(
+                        *dst,
+                        bound.iter().map(|arg| arg.runtime).collect(),
+                    );
+                    bound[0].runtime
+                }
                 ir::Builtin::Enumerate => {
                     let out = state
                         .builder
@@ -5933,6 +6224,12 @@ fn emit_terminator<'ctx>(
     degen: Option<&ir::degen::Degen>,
     region: &FrameRegion<'ctx>,
     slots: &[Slot<'ctx>],
+    // The index-loop rewrite's state, shared with `emit_inst`: which
+    // `ForIter`s consume an `enumerate`/`zip` result directly, the source lists
+    // each call iterates, and the counter each loop's element is.
+    for_iter_call: &HashMap<ir::ValueId, ir::ValueId>,
+    enumerate_sources: &HashMap<ir::ValueId, Vec<RuntimeValue<'ctx>>>,
+    index_loops: &mut HashMap<ir::ValueId, (FloatValue<'ctx>, Vec<RuntimeValue<'ctx>>)>,
 ) -> Result<(), String> {
     match term {
         ir::Terminator::Jump { target, args } => {
@@ -6032,8 +6329,25 @@ fn emit_terminator<'ctx>(
                 .builder
                 .build_store(slots.current_ptr, step.next)
                 .map_err(builder_error)?;
-            let receiver = lookup(values, *iter, func_name)?;
-            let item = emit_iter_item(state, scratch, tagged(receiver), step.current)?;
+            // An index-loop `enumerate`/`zip` needs no element fetch at all:
+            // the counter the loop is already stepping *is* the index, and the
+            // body's unpacking subscripts read the sources with it. One counter,
+            // tagged `Int`, in place of the tuple `pyib_enumerate` would have
+            // built.
+            let item = match for_iter_call.get(iter) {
+                Some(call) => {
+                    let sources = enumerate_sources
+                        .get(call)
+                        .ok_or_else(|| format!("{func_name}: index loop has no sources"))?
+                        .clone();
+                    index_loops.insert(*element, (step.current, sources));
+                    RuntimeValue::new(step.current, tag_const(state, TAG_INT))
+                }
+                None => {
+                    let receiver = lookup(values, *iter, func_name)?;
+                    emit_iter_item(state, scratch, tagged(receiver), step.current)?
+                }
+            };
             // The element is the body's last parameter, so it goes on the end of
             // the edge's arguments -- no edge carries it, the step made it.
             let mut with_element = values.clone();

@@ -167,14 +167,50 @@ that is the case the `Tag::List` return exists for.
 `python3.12 tests/codon_compare.py` for the number, and a profile to confirm the
 `pyib_list_append` / `realloc` samples are gone rather than merely smaller.
 
+**Implemented.** The rewrite lives in codegen, `enumerate_index_loops` in
+`src/compiler/ir_codegen.rs`, and it is three checked facts rather than one
+lowering rule, because the third is what makes it safe:
+
+1. the call's result is read by exactly one instruction and that instruction is
+   a `GetIter` — `list(enumerate(xs))` and a stored result keep the
+   materialised list;
+2. that iterator drives a plain `for`, not a `yield from` — delegation hands
+   the *tuple* to the caller;
+3. the loop element is read by exactly the two constant subscripts an
+   `UNPACK_SEQUENCE 2` lowers to — a single-target `for pair in enumerate(xs)`
+   wants the tuple itself, and keeps the materialised list.
+
+When all three hold, the call is never emitted. The loop's element becomes the
+counter the loop is already stepping (tagged `Int`), and the body's unpacking
+subscripts read the source lists with it — `xs[index]`, and for `zip` each
+position its own source, truncated to the shorter by clamping the iterator's
+end bound at `GetIter`. **Correctness rests on one existing fact**: every source
+the builtin accepts reaches the call already materialised to a list
+(`walks_a_sequence` converts a string, a range, a set and a generator; a list
+or tuple passes through), so indexing that list is what `pyib_enumerate` would
+have built, element for element.
+
+A **generator** is refused outright: its body is re-entered from the resume
+switch without running the block that built the call, so a converted source
+would be read on a path that never produced it (`range_sequences.py`'s
+`enumerate` inside `pf` is exactly that shape, and LLVM's dominance check
+caught it). Spilling the source to a frame slot the way `degen` does for
+iterators would admit the shape again.
+
+Measured on `tests/codon_compare.py`'s corpus (this machine, so not comparable
+to the table at the top): **spectral_norm 286.3ms → 65.6ms**, against Codon at
+34.1ms — `vs codon` moves from **0.07x to 0.52x**, and the emitted `.ll` for
+the benchmark contains no `pyib_enumerate` and no `pyib_zip2`. `tests/
+enumerate_index_loops.py` pins the shapes: mixed-type elements, both zip
+truncation directions, single-target `for pair`, `list(enumerate(...))`,
+nested loops, the same function twice, and the generator refusals.
+
 ---
 
 ## Sequencing
 
-**Finding 1 is done; finding 2 is diagnosed and not yet fixed.** 1's cause was
-provable from the IR, which is why it was cheap. 2 needed a profiler, and the
-fix — lowering `enumerate`/`zip` in a `for` target to an index loop — is a
-bounded change to one lowering rule.
+**Findings 1 and 2 are done.** 1's cause was provable from the IR, which is why
+it was cheap. 2 needed a profiler, and its fix is the three checked facts above.
 
 Neither is urgent by `TODO.md`'s ordering rule — a slow correct answer beats a
 fast wrong one — but both are large, cheap and bounded, which most performance
