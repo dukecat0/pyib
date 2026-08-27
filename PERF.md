@@ -16,8 +16,14 @@ Reproduce both:
 
 ```bash
 cargo build --release
-python3.12 tests/perf_probes/isolate.py
+python3.12 tests/codon_compare.py
 ```
+
+`codon_compare.py` times every benchmark that matches after the coverage pass —
+median over `PYIB_BENCH_RUNS` runs (default 3), serial, with a Codon column
+when Codon is installed. The table below is its output for the two hot ones.
+The `isolate.py` probes this file used to cite were throwaway scripts, not part
+of the repo.
 
 The starting point, from the Codon harness:
 
