@@ -1,60 +1,145 @@
-# Performance notes — pyib `os`
+# Performance: two measured gaps against Codon
 
-This file records the performance-relevant facts for the `os` surface that `STDLIB.md` describes functionally. It is not a benchmark report; it is the set of invariants the compiler and runtime rely on to keep `os` fast and to keep the “never fabricate” rule cheap.
+Two places pyib is 30x slower than Codon on `tests/codon_compare.py`'s corpus,
+both isolated by experiment.
 
-## What `os` costs
+**Neither is the tagged-double representation.** That matters, because the
+representation is what gets assumed to be the cost:
+`src/compiler/int_specialize.rs` measured it at **1.72x** on `fib`, which is real
+and is not a 30x gap. These are.
 
-| Member | Cost | Why it stays cheap |
-| --- | --- | --- |
-| `os.getpid` / `getppid` / `getuid` / `getgid` / `geteuid` / `getegid` | 1 call, no alloc | `getpid()` etc. return `int` → `f64` payload, `TAG_INT`/`TAG_FLOAT`; no string table, no dict, no list. |
-| `os.ctermid` | 0 calls | Constant `"/dev/tty"` interned via `builtin_constant_texts` `src/compiler/stdlib.rs:1716`; `string_id` hit, no runtime. |
-| `os.strerror` / `getlogin` | 1 alloc | `pyib_os_strerror` / `pyib_os_getlogin` `runtime/os.c:124` do `strerror()`/`getlogin()` → `strlen` → `pyib_str_new`; single string table append. |
-| `os.getcwd` / `getcwdb` | 1 alloc (PATH_MAX) | `getcwd(buf,4096)` → `strlen` → `pyib_str_new`; buffer via `emit_str_alloc` `src/compiler/os_builtins.rs:107`. |
-| `os.chdir` / `mkdir` / `rmdir` / `unlink` / `rename` / `chmod` / `symlink` / `link` | 0 alloc | `chdir`/`mkdir` etc. take `char*` + `int`, return `int`; emitter checks `==0` and traps `src/compiler/os_builtins.rs:315`, otherwise `TAG_NONE`. |
-| `os.readlink` | 1 alloc | `readlink(path, buf, 4096)` → `pyib_str_new`; `buf` zero-terminated after `readlink` `src/compiler/os_builtins.rs:460`. |
-| `os.access` | 0 alloc | `access(path, mode)` → `int` → `bool` `TAG_BOOL`; no string. |
-| `os.cpu_count` | 0 alloc | `pyib_os_cpu_count` `runtime/os.c:140` does `sysconf(_SC_NPROCESSORS_ONLN)` once; `TAG_INT`. Portable vs hard-coding `84` (Linux) / `83` (macOS). |
-| `os.listDir` | 1 list + N strings | `pyib_os_listdir` `runtime/os.c:88` does `opendir`/`readdir` → `pyib_list_new` + `pyib_str_new` per entry; `N` = entry count, no `stat`. |
-| `os.get_exec_path` | 1 list + N strings | `pyib_os_get_exec_path` `runtime/os.c:107` does `getenv("PATH")` → split on `:` via `pyib_str_new`; no dict walk. |
-| `os.fspath` / `fsencode` / `fsdecode` | 0 alloc | Identity on `TAG_STRING` payload `src/compiler/os_builtins.rs:700`; no copy. |
-| `os.putenv` / `unsetenv` | 0 alloc | No-op returning `TAG_NONE`; snapshot semantics — `os.environ` is dict built at startup `src/compiler/env_builtins.rs:12`, `putenv` does not mutate it, so no `dict_find`/`dict_store`. |
-| `os.environ` / `environb` | 0 on read | `pyib_env_dict` global `src/compiler/entry.rs:653`; `emit_environ_member` loads `i32` id → `f64` `TAG_DICT`; population is `main` prelude, not per-call. |
-| `os.getpriority` / `setpriority` | 0 alloc | `getpriority`/`setpriority` `int` args → `int` result; `TAG_INT` / `TAG_NONE`; constants `PRIO_PROCESS`/`PRIO_PGRP`/`PRIO_USER` as `integer` `src/compiler/stdlib.rs:434`. |
+Finding 1's mechanism is established. **Finding 2's is not, and this file says
+so** — two plausible explanations were checked and are wrong, and both are
+recorded below so nobody spends that hour again.
 
-Constants `F_OK`/`R_OK`/`W_OK`/`X_OK`, `defpath`, `supports_bytes_environ`, `PRIO_*` are `integer`/`text`/`boolean` in `build_registry` — interned, no call.
-
-## Why `os` stays out of the hot path
-
-* No `stat` — `struct stat` layout is platform-specific; `path.exists` uses `access(F_OK)` `src/compiler/path_builtins.rs:812`, `listdir` uses `readdir` not `stat`.
-* No per-call dict walk for `get_exec_path` — `getenv` + split, not `os.environ["PATH"]` dict lookup + split, so `uses_dict` is still true (for `os.environ` itself) but `get_exec_path` does not add a second `dict_find` on the fast path.
-* `putenv`/`unsetenv` no-ops keep `os.environ` as the single source of truth; no second `char **environ` walk, no `setenv`/`unsetenv` + `reload_environ` dance.
-
-## Benchmarking `os` (how to reproduce)
+Reproduce both:
 
 ```bash
-cargo test -- --test-threads=1          # 195 passed, includes `unreferenced_constants_are_not_interned` `src/compiler/stdlib.rs:1829`
 cargo build --release
-python3 tests/os_extended.py            # 53 prints, 1 `ok` — CPython
-target/release/pyib tests/os_extended.py /tmp/a && /tmp/a  # same 53 — pyib
+python3.12 tests/perf_probes/isolate.py
 ```
 
-`tests/os_extended.py` is the differential harness for this surface: process (`getpid` etc., `strerror`, `cpu_count`, `getpriority`), `F_OK` constants, `fspath` identity, file ops under `/tmp/pyib_os_extended_test` guarded by `access` not `try` (trap vs `OSError`), `listdir`/`readlink`/`link`, `chdir` via `"tmp" in getcwd()` (macOS `/tmp`→`/private/tmp`), `getenvb(b"HOME")` bytes key, `getpriority` round-trip `setpriority(...,0,0)` → `getpriority==0`.
+The starting point, from the Codon harness:
 
-`PYIB_GC_STRESS=1` (`run_compare.py:180`) still collects at every safepoint; `os` file ops are `TAG_NONE`/`TAG_BOOL`/`TAG_INT`/`TAG_STRING`/`TAG_LIST` only, so no new root type.
+```
+program        cpython     pyib   codon  vs cpython  vs codon
+spectral_norm    1.11s  364.9ms  21.5ms       3.04x     0.06x
+sum              3.66s  245.2ms   7.4ms      14.93x     0.03x
+```
 
-## What not to add for perf
+---
 
-* `os.stat` / `lstat` / `scandir` `DirEntry` — needs `struct stat`/`dirent` layout, not “int or buffer”.
-* `os.walk` / `fwalk` — generator + `stat` + `listdir` recursion; `walk` is `listdir` + `stat` in a loop, not a single `readdir`.
-* `os.urandom` / `getrandom` — needs `bytes` distinct from `str` (`TAG_STRING` is `str` only; `bytes` would be new tag + `pyib_str_new` vs `pyib_bytes_new`).
+## Finding 1 — a safepoint is emitted into loops that cannot allocate
 
-## Future (when `bytes` lands)
+`sum` is a module-level `for k in range(50000000): total = total + k`.
 
-* `environb` as true `bytes` dict (currently same `pyib_env_dict` id, `TAG_DICT`, string keys) — will need `pyib_bytes_new` and `TAG_BYTES`, `supports_bytes_environ` stays `True` only on POSIX.
-* `getrandom`/`urandom` as `TAG_BYTES` with `pyib_bytes_new(GRND_NONBLOCK)` + `getentropy` fallback, not `str`.
+| | |
+|---|---|
+| pyib, module level | **0.32s** |
+| the same loop inside a function | **0.00s** |
+| Codon | 0.0074s |
 
-## History
+Same program, same answer (`1249999975000000`). The function version's loop is
+**gone** — LLVM folds it to a constant. That is also what Codon does, and why
+7.4 ms is process startup rather than 50M iterations.
 
-* `STDLIB.md` — procedure for adding a member (registry row + emitter).
-* `DESIGN.md` “Values” — NaN-box, `TAG_INT` vs `TAG_FLOAT` split that `getpid` etc. rely on.
-* `MEMORY.md` — why `listdir`/`get_exec_path` allocate via `pyib_list_new`/`pyib_str_new` (runtime-owned tables, generation-checked).
+**pyib already emits that code.** It cannot at module level, because
+`safepoint_blocks` in `src/compiler/ir_codegen.rs` puts a safepoint at every
+module-body loop header, and the body then contains:
+
+```llvm
+%fadd.i = fadd double ...                    ; the add
+%4 = tail call double @llvm.fabs.f64(...)    ; the 2^53 range check
+store double %fadd.i, ptr @pyib_g___main___total
+tail call void @pyib_gc_root_push(...)       ; opaque
+tail call void @pyib_gc_safepoint()          ; opaque
+```
+
+Two opaque calls per iteration. LLVM cannot fold, hoist or vectorise across
+them. Measured separately, two *empty* opaque calls over 50M iterations cost
+~0.04s in C — so most of the loss is the blocked optimisation plus the real work
+inside `pyib_gc_root_push`, not call overhead alone.
+
+### The fix is provable, not heuristic
+
+This loop allocates nothing, so `pyib_gc_allocated` never rises, so the
+safepoint can never collect. **It is pure cost with zero possible benefit.**
+
+Omit the safepoint where the loop body contains no allocation site and calls
+nothing that allocates. The IR knows both.
+
+Weaker fallback for loops where allocation *is* possible: inline the threshold
+test (`pyib_gc_allocated >= pyib_gc_threshold`) and call only when it fires,
+turning two unconditional calls into a load, a compare and a cold branch.
+
+### Verify
+
+`python3.12 tests/perf_probes/isolate.py`, then grep the emitted `.ll`: a
+module-body loop that cannot allocate should contain no `@pyib_gc_safepoint`.
+
+**Assert on the IR, not the timing.** This is the kind of regression a timing
+test reports as noise.
+
+---
+
+## Finding 2 — `enumerate` in a `for` target costs 9-31x, mechanism unknown
+
+`spectral_norm`'s hot function: `for j, u_j in enumerate(u)`.
+
+| version | time |
+|---|---|
+| baseline | **0.33s** |
+| `len(list(u))` copy removed | 0.31s (6% — small, real, separate) |
+| `enumerate` → `for j in range(len(u))` + `u[j]` | **0.01s** (91%) |
+
+Same answer. Reproduced standalone at 9x by `tests/perf_probes/isolate.py`.
+
+### What is wrong, so it is not tried again
+
+**Not "enumerate builds a list of tuples."** The hot function's eight
+`pyib_list_new` / `pyib_list_append` pairs all sit in blocks named `index_bad*`
+— cold `IndexError` construction paths that never execute. Counting runtime
+calls in a function without checking which *basic block* they are in is what
+produced that wrong answer.
+
+**Not the tuple-unpacked parameter.** `def part(i_u): i, u = i_u` followed by
+`enumerate(u)` emits no allocation at all when the function is called directly.
+
+### What does reproduce it
+
+The function must be called **through a value** — `func((i, u))`, as
+`eval_times_u` does — rather than by name. That disables parameter-type
+inference: `infer_parameter_types` in `src/compiler/specialize.rs` only refines
+functions whose call sites it can enumerate, and a value call is not one.
+
+But the two variants' emitted calls differ only in cold error paths, so **where
+the 9x actually goes is still unidentified.**
+
+### Next step is a profiler, not another guess
+
+`samply` or `perf` on `isolate.py`'s `sn_enumerate` binary names the hot symbol
+in minutes. Only then is it worth choosing between a lazy `enumerate` lowering,
+better tag flow through value calls, or something else.
+
+---
+
+## Sequencing
+
+**Finding 1 before finding 2**, and not only because it is larger: 1's cause is
+known and provable, where 2 is a reproducible measurement with an unidentified
+cause. Fixing what is understood before investigating what is not is the cheaper
+order, and 1 affects every module-level loop in every program rather than one
+builtin.
+
+Neither is urgent by `TODO.md`'s ordering rule — a slow correct answer beats a
+fast wrong one — but both are large, cheap and bounded, which most performance
+work is not.
+
+## What stays out of scope
+
+- The six remaining `pyib_deep_equal` calls from the native-integer work: 72 ms
+  on one benchmark.
+- numpy fusion — `a * b + c` in one loop where numpy allocates two temporaries.
+  `NUMPY.md` has it.
+
+Both wait until the correctness list in `TODO.md` is empty.

@@ -243,12 +243,14 @@ pub(crate) fn emit_object_eq_function<'ctx>(
                 known_string_id: None,
                 known_tag: Some(TAG_OBJECT),
                 known_argparser_id: None,
+            known_global_name: None,
             },
             StackValueInfo {
                 runtime: RuntimeValue::new(rhs, object_tag),
                 known_string_id: None,
                 known_tag: Some(TAG_OBJECT),
                 known_argparser_id: None,
+            known_global_name: None,
             },
         ];
         let result = emit_direct_call(state, &mut unit, &instruction, qualname, &args, None)?;
@@ -262,6 +264,7 @@ pub(crate) fn emit_object_eq_function<'ctx>(
                 known_string_id: None,
                 known_tag: None,
                 known_argparser_id: None,
+            known_global_name: None,
             },
         )?;
         state
@@ -357,6 +360,7 @@ fn emit_dunder_result<'ctx>(
         known_string_id: None,
         known_tag: Some(TAG_OBJECT),
         known_argparser_id: None,
+            known_global_name: None,
     }];
     let result = emit_direct_call(state, unit, instruction, qualname, &args, None)?;
     Ok(state

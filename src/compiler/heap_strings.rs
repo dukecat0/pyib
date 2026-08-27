@@ -504,6 +504,7 @@ pub(crate) fn emit_string_to_number<'ctx>(
                 known_tag: Some(TAG_STRING),
                 known_string_id: None,
                 known_argparser_id: None,
+            known_global_name: None,
             }],
         )?;
         // exception table id

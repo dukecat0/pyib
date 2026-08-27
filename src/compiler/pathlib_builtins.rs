@@ -378,6 +378,7 @@ pub(crate) fn emit_path_attribute<'ctx>(
         known_string_id: None,
         known_tag: Some(TAG_STRING),
         known_argparser_id: None,
+            known_global_name: None,
     }];
     match name {
         "name" => emit_path_basename(state, &arg),

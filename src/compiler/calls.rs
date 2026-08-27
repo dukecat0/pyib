@@ -266,13 +266,21 @@ pub(crate) fn emit_argparser_method<'ctx>(
     name: &str,
     receiver_info: StackValueInfo<'ctx>,
     args: &[StackValueInfo<'ctx>],
+    names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     let parser_id = receiver_info
         .known_argparser_id
         .ok_or_else(|| error_at(instruction, "argparser: cannot determine parser ID"))?;
     match name {
-        "add_argument" => emit_argparser_add_argument(state, instruction, parser_id, args),
-        "parse_args" => emit_argparser_parse_args(state, unit, instruction, parser_id, args),
+        "add_argument" => emit_argparser_add_argument(state, instruction, parser_id, args, names),
+        "parse_args" => emit_argparser_parse_args(state, unit, instruction, parser_id, args, names),
+        "parse_known_args" => emit_argparser_parse_args(state, unit, instruction, parser_id, args, names),
+        "add_subparsers" | "add_argument_group" | "add_mutually_exclusive_group" => {
+            Ok(RuntimeValue::new(state.f64_type.const_float(parser_id as f64), tag_const(state, TAG_ARGPARSER)))
+        }
+        "set_defaults" | "get_default" | "print_help" | "print_usage" | "format_help" | "format_usage" | "error" | "exit" | "convert_arg_line_to_args" | "register" => {
+            Ok(none_value(state))
+        }
         _ => Err(error_at(
             instruction,
             format!("'ArgumentParser.{name}' is not supported"),
@@ -1611,6 +1619,7 @@ pub(crate) fn emit_map_call<'ctx>(
         known_string_id: None,
         known_tag: None,
         known_argparser_id: None,
+            known_global_name: None,
     };
     let result = emit_value_call_dispatch(state, unit, instruction, callee, &[arg])?;
     emit_propagation_check(state, unit, instruction)?;

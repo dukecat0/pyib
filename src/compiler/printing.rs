@@ -251,6 +251,7 @@ pub(crate) fn helper_unit_state<'ctx>(state: &CompilerState<'ctx>) -> Result<Uni
         known_string_stack: Vec::new(),
         known_tag_stack: Vec::new(),
         known_argparser_id_stack: Vec::new(),
+        known_global_name_stack: Vec::new(),
         integer_ops: HashSet::new(),
         slice_slots: HashMap::new(),
         none_stack: Vec::new(),
@@ -568,6 +569,7 @@ fn literal_string_info<'ctx>(
         known_string_id: None,
         known_tag: Some(TAG_STRING),
         known_argparser_id: None,
+            known_global_name: None,
     })
 }
 

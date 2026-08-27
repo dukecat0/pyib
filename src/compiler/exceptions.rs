@@ -1143,6 +1143,7 @@ pub(crate) fn emit_missing_key_check<'ctx>(
                 known_tag: key.tag().get_zero_extended_constant(),
                 known_string_id: None,
                 known_argparser_id: None,
+            known_global_name: None,
             }],
         )?;
         // exception table id

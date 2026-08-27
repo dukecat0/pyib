@@ -36,6 +36,7 @@ pub(crate) fn push_value<'ctx>(
             known_string_id,
             known_tag,
             known_argparser_id,
+            known_global_name: None,
         },
     )
 }
@@ -178,6 +179,7 @@ pub(crate) fn push_value_info<'ctx>(
     unit.known_string_stack.push(value_info.known_string_id);
     unit.known_tag_stack.push(value_info.known_tag);
     unit.known_argparser_id_stack.push(value_info.known_argparser_id);
+    unit.known_global_name_stack.push(value_info.known_global_name);
     unit.none_stack.push(false);
     unit.known_slice_stack.push(None);
     Ok(())
@@ -198,6 +200,7 @@ pub(crate) fn pop_value_info<'ctx>(
     let known_string_id = unit.known_string_stack.pop().flatten();
     let known_tag = unit.known_tag_stack.pop().flatten();
     let known_argparser_id = unit.known_argparser_id_stack.pop().flatten();
+    let known_global_name = unit.known_global_name_stack.pop().flatten();
     let _ = unit.none_stack.pop();
     let _ = unit.known_slice_stack.pop();
     let sp = state
@@ -258,5 +261,6 @@ pub(crate) fn pop_value_info<'ctx>(
         known_string_id,
         known_tag,
         known_argparser_id,
+        known_global_name,
     })
 }

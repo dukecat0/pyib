@@ -1103,6 +1103,7 @@ pub(crate) fn emit_instantiate<'ctx>(
                 known_string_id: None,
                 known_tag: Some(TAG_OBJECT),
                 known_argparser_id: None,
+            known_global_name: None,
             }];
             call_args.extend_from_slice(args);
             let qualname = qualname.clone();
@@ -1128,6 +1129,7 @@ pub(crate) fn emit_instantiate<'ctx>(
             known_string_id: None,
             known_tag: Some(TAG_OBJECT),
             known_argparser_id: None,
+            known_global_name: None,
         },
     )
 }
@@ -1321,6 +1323,7 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
             known_string_id: None,
             known_tag: Some(TAG_OBJECT),
             known_argparser_id: None,
+            known_global_name: None,
         },
     )
 }
@@ -1745,6 +1748,7 @@ pub(crate) fn emit_property_load<'ctx>(
         known_string_id: None,
         known_tag: Some(if all_enum { TAG_ENUM } else { TAG_OBJECT }),
         known_argparser_id: None,
+            known_global_name: None,
     }];
 
     if candidates.len() == 1 {
@@ -2346,6 +2350,7 @@ pub(crate) fn emit_method_call<'ctx>(
             known_string_id: None,
             known_tag: Some(if all_enum { TAG_ENUM } else { TAG_OBJECT }),
             known_argparser_id: None,
+            known_global_name: None,
         }],
         MemberBinding::Class => {
             // `C.m()` hands the class straight over; `C().m()` has to read the
@@ -2386,6 +2391,7 @@ pub(crate) fn emit_method_call<'ctx>(
                 known_string_id: None,
                 known_tag: Some(TAG_CLASS),
                 known_argparser_id: None,
+            known_global_name: None,
             }]
         }
     };
@@ -2419,6 +2425,7 @@ pub(crate) fn emit_method_call<'ctx>(
                 known_string_id: None,
                 known_tag,
                 known_argparser_id: None,
+            known_global_name: None,
             },
         );
     }
@@ -2520,6 +2527,7 @@ pub(crate) fn emit_method_call<'ctx>(
             known_string_id: None,
             known_tag,
             known_argparser_id: None,
+            known_global_name: None,
         },
     )
 }

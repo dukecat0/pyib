@@ -800,12 +800,85 @@ fn build_registry() -> Vec<StdlibModule> {
         module("typing", vec![boolean("TYPE_CHECKING", false)]),
         module(
             "argparse",
-            vec![function(
-                "ArgumentParser",
-                Arity::Between(0, 2),
-                TAG_ARGPARSER,
-                call_argparse_argument_parser,
-            )],
+            vec![
+                function(
+                    "ArgumentParser",
+                    Arity::Between(0, 2),
+                    TAG_ARGPARSER,
+                    call_argparse_argument_parser,
+                )
+                .keywords(&[
+                    "prog",
+                    "usage",
+                    "description",
+                    "epilog",
+                    "parents",
+                    "formatter_class",
+                    "prefix_chars",
+                    "fromfile_prefix_chars",
+                    "argument_default",
+                    "allow_abbrev",
+                    "conflict_handler",
+                    "add_help",
+                    "exit_on_error",
+                    "suggest_on_error",
+                    "color",
+                ]),
+                function("Namespace", Arity::Between(0, 0), TAG_NAMESPACE, call_argparse_namespace)
+                    .with_dicts(),
+                function("FileType", Arity::Between(1, 2), TAG_STRING, call_argparse_filetype)
+                    .keywords(&["mode", "bufsize", "encoding", "errors"]),
+                function(
+                    "ArgumentError",
+                    Arity::Between(1, 2),
+                    TAG_EXCEPTION,
+                    call_argparse_argument_error,
+                ),
+                function(
+                    "ArgumentTypeError",
+                    Arity::Between(1, 1),
+                    TAG_EXCEPTION,
+                    call_argparse_argument_type_error,
+                ),
+                function("Action", Arity::Between(0, 0), TAG_NONE, call_argparse_action),
+                function(
+                    "BooleanOptionalAction",
+                    Arity::Between(0, 0),
+                    TAG_NONE,
+                    call_argparse_boolean_optional_action,
+                ),
+                function("HelpFormatter", Arity::Between(0, 0), TAG_NONE, call_argparse_help_formatter),
+                function(
+                    "RawDescriptionHelpFormatter",
+                    Arity::Between(0, 0),
+                    TAG_NONE,
+                    call_argparse_raw_description_formatter,
+                ),
+                function(
+                    "RawTextHelpFormatter",
+                    Arity::Between(0, 0),
+                    TAG_NONE,
+                    call_argparse_raw_text_formatter,
+                ),
+                function(
+                    "ArgumentDefaultsHelpFormatter",
+                    Arity::Between(0, 0),
+                    TAG_NONE,
+                    call_argparse_argument_defaults_formatter,
+                ),
+                function(
+                    "MetavarTypeHelpFormatter",
+                    Arity::Between(0, 0),
+                    TAG_NONE,
+                    call_argparse_metavar_type_formatter,
+                ),
+                text("SUPPRESS", "==SUPPRESS=="),
+                text("OPTIONAL", "?"),
+                text("ZERO_OR_MORE", "*"),
+                text("ONE_OR_MORE", "+"),
+                text("REMAINDER", "..."),
+                text("PARSER", "A..."),
+            ],
         ),
         // `tkinter` -- TKINTER.md Stage 2: options via dict, proper quoting,
         // aliases bg/fg/bd. Unknown option is a compile error, which is
@@ -1349,9 +1422,124 @@ fn call_argparse_argument_parser<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_argparser_create(state, unit, instruction, args, names)
+}
+
+fn call_argparse_namespace<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_namespace_create(state, unit, instruction, args, names)
+}
+
+fn call_argparse_filetype<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    emit_argparser_create(state, unit, instruction, args)
+    if args.is_empty() {
+        return Err(error_at(instruction, "FileType() requires at least one argument"));
+    }
+    Ok(args[0].runtime)
+}
+
+fn call_argparse_argument_error<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let code = state.i32_type.const_int(crate::compiler::exceptions::EXC_CODE_VALUE, false);
+    emit_construct_exception(state, unit, code, args)
+}
+
+fn call_argparse_argument_type_error<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let code = state.i32_type.const_int(crate::compiler::exceptions::EXC_CODE_VALUE, false);
+    emit_construct_exception(state, unit, code, args)
+}
+
+fn call_argparse_action<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    _args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    Ok(none_value(state))
+}
+
+fn call_argparse_boolean_optional_action<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    _args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    Ok(none_value(state))
+}
+
+fn call_argparse_help_formatter<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    _args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    Ok(none_value(state))
+}
+
+fn call_argparse_raw_description_formatter<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    _args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    Ok(none_value(state))
+}
+
+fn call_argparse_raw_text_formatter<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    _args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    Ok(none_value(state))
+}
+
+fn call_argparse_argument_defaults_formatter<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    _args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    Ok(none_value(state))
+}
+
+fn call_argparse_metavar_type_formatter<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    _args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    Ok(none_value(state))
 }
 
 // ---------------------------------------------------------------------------

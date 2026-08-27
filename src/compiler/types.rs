@@ -145,6 +145,7 @@ pub(crate) const TAG_VAR: u64 = 26;
 pub(crate) const TAG_ENUM: u64 = 27;
 
 pub(crate) const TAG_IMAGE: u64 = 28;
+pub(crate) const TAG_NAMESPACE: u64 = 29;
 
 /// The NaN-box layout (DESIGN.md, *Values*).
 ///
@@ -160,6 +161,33 @@ pub(crate) const NAN_BOX_PAYLOAD_MASK: u64 = (1 << NAN_BOX_TAG_SHIFT) - 1;
 /// Where a colliding NaN goes: quiet, sign bit clear, so it cannot be mistaken
 /// for a tagged value and still prints as `nan`.
 pub(crate) const CANONICAL_NAN: u64 = 0x7FF8_0000_0000_0000;
+/// How many values an argument consumes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ArgNargs {
+    None,
+    Optional,
+    ZeroOrMore,
+    OneOrMore,
+    Remainder,
+    Count(usize),
+}
+
+/// Action for an argparse argument.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ArgAction {
+    Store,
+    StoreConst,
+    StoreTrue,
+    StoreFalse,
+    Append,
+    AppendConst,
+    Count,
+    Help,
+    Version,
+    Extend,
+    BooleanOptional,
+}
+
 /// A compile-time description of one argument registered via
 /// `parser.add_argument(...)`. The name is interned; the flag byte is `b'f'`
 /// for flags (names starting with `-`) and `b'p'` for positional arguments.
@@ -167,6 +195,63 @@ pub(crate) const CANONICAL_NAN: u64 = 0x7FF8_0000_0000_0000;
 pub(crate) struct ArgparserDef {
     pub(crate) name_id: usize,
     pub(crate) kind: u8,
+    pub(crate) dest_id: usize,
+    pub(crate) action: ArgAction,
+    pub(crate) nargs: ArgNargs,
+    pub(crate) default_id: Option<usize>,
+    pub(crate) const_id: Option<usize>,
+    pub(crate) type_name: Option<String>,
+    pub(crate) choices: Vec<usize>,
+    pub(crate) required: bool,
+    pub(crate) help_id: Option<usize>,
+}
+
+impl ArgparserDef {
+    pub(crate) fn simple(name_id: usize, kind: u8, dest_id: usize) -> Self {
+        Self {
+            name_id,
+            kind,
+            dest_id,
+            action: ArgAction::Store,
+            nargs: ArgNargs::None,
+            default_id: None,
+            const_id: None,
+            type_name: None,
+            choices: Vec::new(),
+            required: false,
+            help_id: None,
+        }
+    }
+}
+
+/// Per-parser configuration accumulated from `ArgumentParser(...)` kwargs.
+#[derive(Clone, Debug)]
+pub(crate) struct ArgParserInfo {
+    pub(crate) prog: Option<usize>,
+    pub(crate) usage: Option<usize>,
+    pub(crate) description: Option<usize>,
+    pub(crate) epilog: Option<usize>,
+    pub(crate) prefix_chars: String,
+    pub(crate) allow_abbrev: bool,
+    pub(crate) add_help: bool,
+    pub(crate) exit_on_error: bool,
+    pub(crate) argument_default: Option<usize>,
+}
+
+impl Default for ArgParserInfo {
+    fn default() -> Self {
+        Self {
+            prog: None,
+            usage: None,
+            description: None,
+            epilog: None,
+            prefix_chars: "-".to_owned(),
+            allow_abbrev: true,
+            add_help: true,
+            exit_on_error: true,
+            argument_default: None,
+        }
+    }
 }
 
 /// Frame slots reserved per `FOR_ITER` in a generator body, for the iterator's
@@ -680,6 +765,7 @@ pub(crate) struct UnitState<'ctx> {
     pub(crate) known_string_stack: Vec<Option<usize>>,
     pub(crate) known_tag_stack: Vec<Option<u64>>,
     pub(crate) known_argparser_id_stack: Vec<Option<usize>>,
+    pub(crate) known_global_name_stack: Vec<Option<usize>>,
     /// See `SpecializationInfo::integer_ops`.
     pub(crate) integer_ops: HashSet<usize>,
     pub(crate) slice_slots: HashMap<u32, SliceSlots<'ctx>>,
@@ -1232,6 +1318,7 @@ pub(crate) struct StackValueInfo<'ctx> {
     pub(crate) known_string_id: Option<usize>,
     pub(crate) known_tag: Option<u64>,
     pub(crate) known_argparser_id: Option<usize>,
+    pub(crate) known_global_name: Option<usize>,
 }
 
 #[derive(Copy, Clone)]

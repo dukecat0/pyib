@@ -639,6 +639,7 @@ fn tagged_by<'ctx>(
         runtime,
         known_string_id: None,
         known_tag: known_tag_of(tags.tag(id)),
+        known_global_name: None,
         // An argparser's payload is a compile-time id, and the methods are
         // emitted from the registry it indexes -- so it has to survive the trip
         // through an SSA value the same way it survives the emitter's stack,
@@ -748,6 +749,7 @@ fn tagged(runtime: RuntimeValue<'_>) -> StackValueInfo<'_> {
         known_string_id: None,
         known_tag: None,
         known_argparser_id: None,
+            known_global_name: None,
     }
 }
 
@@ -1876,7 +1878,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // Where the collector may run in this unit. Empty for everything but a
     // module body, and empty there too unless the program's roots are all
     // reachable -- `safepoint_blocks` decides both.
-    let safepoints = safepoint_blocks(func);
+    let safepoints = safepoint_blocks(func, tags);
 
     // Before the branch below, not after: `helper_unit_state` builds its
     // allocas at the builder's current position, and appending them once the
@@ -2202,14 +2204,145 @@ fn lookup<'ctx>(
 /// as interned constants that live below the sweep's watermark, and a
 /// **generator**'s frame through `pyib_gc_register_generators`. So the flag is
 /// gone and this is back to the one structural condition -- a module body.
-fn safepoint_blocks(func: &ir::Func) -> BTreeSet<ir::BlockId> {
+fn safepoint_blocks(func: &ir::Func, tags: &ir::tags::TagInfo) -> BTreeSet<ir::BlockId> {
     if !func.is_module_body {
         return BTreeSet::new();
     }
     ir::escape::loop_headers(func)
         .into_iter()
-        .filter(|header| live_across_is_only_parameters(func, *header))
+        .filter(|header| {
+            live_across_is_only_parameters(func, *header) && loop_can_allocate(func, tags, *header)
+        })
         .collect()
+}
+
+/// The blocks a loop can run between visits to its header: the header itself,
+/// up to and including the source of every back edge that lands on it.
+///
+/// The same `target <= source` rule `escape::loop_headers` uses, read back
+/// into a set of blocks. Bodies are contiguous in offset order because Python
+/// has no `goto`; a nested loop sits inside its enclosing body and is covered
+/// by it.
+fn loop_body_blocks(func: &ir::Func, header: ir::BlockId) -> BTreeSet<ir::BlockId> {
+    let mut body = BTreeSet::new();
+    for (index, block) in func.blocks.iter().enumerate() {
+        let source = index as u32;
+        if source < header.0 {
+            continue;
+        }
+        if block.term.edges().iter().any(|(target, _)| *target == header) {
+            for id in header.0..=source {
+                body.insert(ir::BlockId(id));
+            }
+        }
+    }
+    body
+}
+
+/// Whether a loop can grow the collector's allocation counter, at an
+/// allocation site in its body or inside something the body calls.
+///
+/// A module body's safepoint exists only to run the collector once
+/// `pyib_gc_allocated` has grown past the threshold, and `collect()` is
+/// reachable from nowhere else. So a loop with neither can never collect: its
+/// safepoint is two opaque calls that cannot fire, and omitting it lets LLVM
+/// fold, hoist and vectorise the body whole. PERF.md finding 1.
+fn loop_can_allocate(func: &ir::Func, tags: &ir::tags::TagInfo, header: ir::BlockId) -> bool {
+    loop_body_blocks(func, header).iter().any(|block| {
+        func.blocks[block.0 as usize]
+            .insts
+            .iter()
+            .any(|inst| inst_can_allocate(tags, inst))
+    })
+}
+
+/// Whether an instruction can grow `pyib_gc_allocated`, directly or through a
+/// call it makes. Conservative on shapes the tag lattice cannot prove:
+/// anything unknown stays a may-allocate, so a safepoint survives exactly the
+/// loops this cannot prove safe.
+fn inst_can_allocate(tags: &ir::tags::TagInfo, inst: &ir::Inst) -> bool {
+    match inst {
+        // Container literals, instances, exceptions, generator frames,
+        // closures and ranges all take a fresh row (or bump the counter
+        // themselves, as `MakeRange` does in the runtime).
+        ir::Inst::BuildSeq { .. }
+        | ir::Inst::BuildConstKeyMap { .. }
+        | ir::Inst::BuildMap { .. }
+        | ir::Inst::BuildSet { .. }
+        | ir::Inst::Construct { .. }
+        | ir::Inst::MakeExc { .. }
+        | ir::Inst::MakeGenerator { .. }
+        | ir::Inst::MakeClosure { .. }
+        | ir::Inst::MakeRange { .. }
+        | ir::Inst::FormatValue { .. }
+        | ir::Inst::BuildString { .. }
+        | ir::Inst::Slice { .. }
+        // `raise ValueError` with no call constructs an instance at the site.
+        | ir::Inst::Raise { .. }
+        // A call to anything but a proved-non-allocating builtin may allocate
+        // inside the callee.
+        | ir::Inst::CallSuper { .. }
+        | ir::Inst::CallStatic { .. }
+        | ir::Inst::CallValue { .. }
+        | ir::Inst::CallMethod { .. }
+        | ir::Inst::CallStar { .. }
+        | ir::Inst::CallStdlib { .. } => true,
+        ir::Inst::CallBuiltin { builtin, .. } => builtin_can_allocate(*builtin),
+        // A string subscript returns a fresh one-character string; the pointer
+        // containers return the element itself.
+        ir::Inst::Subscript { container, .. } => !matches!(
+            tags.tag(*container),
+            ir::tags::Tag::List
+                | ir::tags::Tag::Tuple
+                | ir::tags::Tag::Dict
+                | ir::tags::Tag::Array
+                | ir::tags::Tag::Set
+        ),
+        // String concatenation and set/array algebra build a fresh container.
+        // A result the lattice proves numeric is the one shape that cannot.
+        ir::Inst::Bin { dst, lhs, rhs, .. } => {
+            !matches!(
+                tags.tag(*dst),
+                ir::tags::Tag::Int | ir::tags::Tag::Float | ir::tags::Tag::Bool
+            ) || matches!(
+                tags.tag(*lhs),
+                ir::tags::Tag::Str | ir::tags::Tag::Set | ir::tags::Tag::Array
+            ) || matches!(
+                tags.tag(*rhs),
+                ir::tags::Tag::Str | ir::tags::Tag::Set | ir::tags::Tag::Array
+            )
+        }
+        // An array comparison yields an array of bools.
+        ir::Inst::Cmp { lhs, rhs, .. } => {
+            tags.tag(*lhs) == ir::tags::Tag::Array || tags.tag(*rhs) == ir::tags::Tag::Array
+        }
+        _ => false,
+    }
+}
+
+/// The builtins that never allocate, so a loop calling only them stays
+/// safepoint-free. Anything not listed allocates -- `str`, `sorted`,
+/// `enumerate` and the rest all build a fresh object.
+fn builtin_can_allocate(builtin: ir::Builtin) -> bool {
+    !matches!(
+        builtin,
+        ir::Builtin::Len
+            | ir::Builtin::Abs
+            | ir::Builtin::Sum
+            | ir::Builtin::Min
+            | ir::Builtin::Max
+            | ir::Builtin::Bool
+            | ir::Builtin::Int
+            | ir::Builtin::Float
+            | ir::Builtin::Round
+            | ir::Builtin::Pow
+            | ir::Builtin::Any
+            | ir::Builtin::All
+            | ir::Builtin::IsInstance
+            | ir::Builtin::Ord
+            | ir::Builtin::Next
+            | ir::Builtin::Exit
+    )
 }
 
 /// Whether the header's parameters are the *whole* live set there.
@@ -4084,6 +4217,7 @@ fn emit_inst<'ctx>(
                         name,
                         receiver_info,
                         &named,
+                        &[],
                     )?;
                     push_value(state, scratch, value)?
                 }
