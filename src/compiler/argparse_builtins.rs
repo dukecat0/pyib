@@ -69,7 +69,7 @@ pub(crate) fn emit_argparser_create<'ctx>(
     Ok(RuntimeValue::new(state.f64_type.const_float(id as f64), tag_const(state, TAG_ARGPARSER)))
 }
 
-fn dest_from_flag(flag: &str) -> String {
+pub(crate) fn dest_from_flag(flag: &str) -> String {
     flag.trim_start_matches('-').replace('-', "_")
 }
 
@@ -477,14 +477,15 @@ pub(crate) fn emit_argparser_parse_args<'ctx>(
     let pos_skip = state.context.append_basic_block(function, "ap_pos_skip");
     state.builder.build_conditional_branch(within, pos_ok, pos_skip).map_err(builder_error)?;
     state.builder.position_at_end(pos_ok);
-    let mut first = true;
     for (i, def) in defs.iter().filter(|d| d.kind == b'p').enumerate() {
         let check = state.context.append_basic_block(function, &format!("ap_pos_chk_{i}"));
         let matched = state.context.append_basic_block(function, &format!("ap_pos_matched_{i}"));
-        if first {
-            state.builder.build_unconditional_branch(check).map_err(builder_error)?;
-            first = false;
-        }
+        // The current block is `pos_ok` on the first iteration and the
+        // previous `ap_pos_next` on later ones; both are fresh, so this
+        // terminates it. Branching only when `first` left every
+        // `ap_pos_next_{i}` with no terminator once there were two or more
+        // positional arguments -- "does not have a terminator" at verify.
+        state.builder.build_unconditional_branch(check).map_err(builder_error)?;
         state.builder.position_at_end(check);
         let is_this = state.builder.build_int_compare(inkwell::IntPredicate::EQ, pos, state.i32_type.const_int(i as u64, false), "ap_pos_eq").map_err(builder_error)?;
         let next_chk = if i + 1 < num_pos as usize {

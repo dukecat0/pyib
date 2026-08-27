@@ -86,6 +86,12 @@ def normalize(value):
     # are running the interpreter whose hashes they are.
     if isinstance(value, (set, frozenset)):
         return [normalize(item) for item in value]
+    # pyib has no bytes type: a bytes literal is a str. Decoding rather than
+    # `repr` keeps `b"HOME"` the string "HOME", which is what `os.getenvb` and
+    # the like look up -- repr would have handed over `b'HOME'` (the quotes and
+    # prefix included) and the env dict never matches it.
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
     return repr(value)
 
 

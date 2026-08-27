@@ -835,6 +835,23 @@ fn compile_units_inner(
             intern_string(&mut string_ids, &mut string_values, text);
         }
     }
+    // An argparse option's *dest* is derived from its flag at the
+    // `add_argument` site (`--count` -> `count`) and is never written out, so
+    // it is missing from the table above. The flags themselves are string
+    // constants, already interned; derive and intern their dests here, before
+    // the table freezes. Gated on the parser class being referenced, matching
+    // how `builtin_constant_texts` is. Over-including is harmless (a few bytes);
+    // under-including fails the compile with "missing from string table".
+    if referenced.contains("ArgumentParser") {
+        let dests: Vec<String> = string_values
+            .iter()
+            .filter(|text| text.starts_with('-'))
+            .map(|text| super::argparse_builtins::dest_from_flag(text))
+            .collect();
+        for dest in dests {
+            intern_string(&mut string_ids, &mut string_values, &dest);
+        }
+    }
     let num_string_constants = string_values.len();
 
     let function_names: HashSet<String> = units

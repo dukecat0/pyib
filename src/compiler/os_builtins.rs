@@ -697,7 +697,13 @@ pub(crate) fn emit_fspath<'ctx>(
     args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    Ok(args[0].runtime)
+    // `os.fspath(x)` returns x itself for a str or bytes, and for a Path the
+    // path it wraps -- a Path is a TAG_STRING payload wearing TAG_PATH, so
+    // this is a retag, not a copy.
+    Ok(RuntimeValue::new(
+        args[0].runtime.payload(),
+        tag_const(state, TAG_STRING),
+    ))
 }
 pub(crate) fn emit_fsencode<'ctx>(
     state: &mut CompilerState<'ctx>,
