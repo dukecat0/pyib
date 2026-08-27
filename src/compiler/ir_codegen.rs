@@ -2249,10 +2249,16 @@ fn loop_body_blocks(func: &ir::Func, header: ir::BlockId) -> BTreeSet<ir::BlockI
 /// fold, hoist and vectorise the body whole. PERF.md finding 1.
 fn loop_can_allocate(func: &ir::Func, tags: &ir::tags::TagInfo, header: ir::BlockId) -> bool {
     loop_body_blocks(func, header).iter().any(|block| {
-        func.blocks[block.0 as usize]
+        let block = &func.blocks[block.0 as usize];
+        block
             .insts
             .iter()
             .any(|inst| inst_can_allocate(tags, inst))
+            // Stepping a generator runs its body, which is a different unit and
+            // may allocate there -- and the driving loop is the one place a
+            // collection can run while the generator is suspended, so the
+            // safepoint is what keeps the generator's own roots honest.
+            || matches!(block.term, ir::Terminator::StepGen { .. })
     })
 }
 
@@ -2288,6 +2294,13 @@ fn inst_can_allocate(tags: &ir::tags::TagInfo, inst: &ir::Inst) -> bool {
         | ir::Inst::CallStar { .. }
         | ir::Inst::CallStdlib { .. } => true,
         ir::Inst::CallBuiltin { builtin, .. } => builtin_can_allocate(*builtin),
+        // Iterating a generator (or an enum class, whose members are
+        // materialised as a list) runs another unit's body or builds a fresh
+        // container, so it counts as a call that may allocate.
+        ir::Inst::GetIter { iterable, .. } => matches!(
+            tags.tag(*iterable),
+            ir::tags::Tag::Generator | ir::tags::Tag::Class | ir::tags::Tag::Enum
+        ),
         // A string subscript returns a fresh one-character string; the pointer
         // containers return the element itself.
         ir::Inst::Subscript { container, .. } => !matches!(
@@ -2340,7 +2353,8 @@ fn builtin_can_allocate(builtin: ir::Builtin) -> bool {
             | ir::Builtin::All
             | ir::Builtin::IsInstance
             | ir::Builtin::Ord
-            | ir::Builtin::Next
+            // `next` steps a generator when its argument is one, running the
+            // body -- a different unit that may allocate.
             | ir::Builtin::Exit
     )
 }

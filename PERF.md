@@ -31,6 +31,17 @@ sum              3.66s  245.2ms   7.4ms      14.93x     0.03x
 
 ## Finding 1 — a safepoint is emitted into loops that cannot allocate
 
+**Implemented.** `safepoint_blocks` now drops the safepoint from a module-body
+loop whose body contains no allocation site and calls nothing that allocates —
+checked instruction by instruction against the tag lattice, so a `Bin` that
+concatenates strings, a `Subscript` of a string, set/array algebra, a range
+construction and every call but a proved-non-allocating builtin keep the
+safepoint. `sum`'s loop drops it, the `.ll` shows no `@pyib_gc_safepoint`, and
+the loop LLVM previously could not see is folded/promoted the way the function
+version already was. Measured on `tests/codon_compare.py`'s `sum`: ~0.34s to
+~0.05s. The six allocating loops in `tests/collector_roots.py` keep their
+safepoints and still pass under `PYIB_GC_STRESS=1`, as does the whole suite.
+
 `sum` is a module-level `for k in range(50000000): total = total + k`.
 
 | | |
@@ -125,11 +136,9 @@ better tag flow through value calls, or something else.
 
 ## Sequencing
 
-**Finding 1 before finding 2**, and not only because it is larger: 1's cause is
-known and provable, where 2 is a reproducible measurement with an unidentified
-cause. Fixing what is understood before investigating what is not is the cheaper
-order, and 1 affects every module-level loop in every program rather than one
-builtin.
+**Finding 1 is done; finding 2 remains.** 1's cause was known and provable,
+which is why it was cheap; 2 is a reproducible measurement with an unidentified
+cause, and still needs the profiler its section points at.
 
 Neither is urgent by `TODO.md`'s ordering rule — a slow correct answer beats a
 fast wrong one — but both are large, cheap and bounded, which most performance
