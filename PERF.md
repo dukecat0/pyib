@@ -8,9 +8,10 @@ representation is what gets assumed to be the cost:
 `src/compiler/int_specialize.rs` measured it at **1.72x** on `fib`, which is real
 and is not a 30x gap. These are.
 
-Finding 1's mechanism is established. **Finding 2's is not, and this file says
-so** — two plausible explanations were checked and are wrong, and both are
-recorded below so nobody spends that hour again.
+Both mechanisms are now established — finding 1 by reading the emitted IR,
+finding 2 by a profiler after two IR-only attempts got it wrong. **How finding 2
+was got wrong is recorded with it**, because the mistake generalises: allocation
+performed by the *runtime* never appears in the caller's IR.
 
 Reproduce both:
 
@@ -91,7 +92,7 @@ turning two unconditional calls into a load, a compare and a cold branch.
 
 ### Verify
 
-`python3.12 tests/perf_probes/isolate.py`, then grep the emitted `.ll`: a
+`python3.12 tests/codon_compare.py`, then grep the emitted `.ll`: a
 module-body loop that cannot allocate should contain no `@pyib_gc_safepoint`.
 
 **Assert on the IR, not the timing.** This is the kind of regression a timing
@@ -99,9 +100,9 @@ test reports as noise.
 
 ---
 
-## Finding 2 — `enumerate` in a `for` target costs 9-31x, mechanism unknown
+## Finding 2 — `enumerate` allocates a list and a tuple per element
 
-`spectral_norm`'s hot function: `for j, u_j in enumerate(u)`.
+`spectral_norm`'s hot path: `for j, u_j in enumerate(u)`.
 
 | version | time |
 |---|---|
@@ -109,46 +110,130 @@ test reports as noise.
 | `len(list(u))` copy removed | 0.31s (6% — small, real, separate) |
 | `enumerate` → `for j in range(len(u))` + `u[j]` | **0.01s** (91%) |
 
-Same answer. Reproduced standalone at 9x by `tests/perf_probes/isolate.py`.
+**Mechanism, established by profiler and confirmed in the source.**
+`macOS sample` on the running binary:
 
-### What is wrong, so it is not tried again
+```
+    205  py_fn___main___eval_times_u      <- the hot frame (part_* is inlined into it)
+     15  pyib_list_append
+     13  pyib_list_reserve
+      9  _realloc
+      8  _malloc_zone_realloc
+      7  _platform_memmove
+      5  list_fresh_row
+      1  pyib_enumerate
+```
 
-**Not "enumerate builds a list of tuples."** The hot function's eight
-`pyib_list_new` / `pyib_list_append` pairs all sit in blocks named `index_bad*`
-— cold `IndexError` construction paths that never execute. Counting runtime
-calls in a function without checking which *basic block* they are in is what
-produced that wrong answer.
+Roughly 60 of ~215 samples are allocation churn. `pyib_enumerate` in
+`runtime/builtins.c` is why:
 
-**Not the tuple-unpacked parameter.** `def part(i_u): i, u = i_u` followed by
-`enumerate(u)` emits no allocation at all when the function is called directly.
+```c
+double out = pyib_list_new();
+for (int32_t i = 0; i < length; i++) {
+    double pair = pyib_list_new();                     /* a tuple per element */
+    pyib_list_append(pair, (double)i, PYIB_TAG_INT);
+    pyib_list_append(pair, element, element_tag);
+    pyib_list_append(out, pair, PYIB_TAG_TUPLE);
+}
+```
 
-### What does reproduce it
+For `u` of 260 elements that is **261 list allocations and 780 appends per
+call**, and the function is called ~260 times per pass. `zip` next door has the
+same shape.
 
-The function must be called **through a value** — `func((i, u))`, as
-`eval_times_u` does — rather than by name. That disables parameter-type
-inference: `infer_parameter_types` in `src/compiler/specialize.rs` only refines
-functions whose call sites it can enumerate, and a value call is not one.
+### How this was got wrong twice, because the method generalises
 
-But the two variants' emitted calls differ only in cold error paths, so **where
-the 9x actually goes is still unidentified.**
+An earlier pass concluded "not enumerate" by counting `pyib_list_new` inside the
+*caller's* emitted IR, finding eight and noting they all sat in cold
+`index_bad*` blocks. Both observations were true and the conclusion was wrong:
+**the allocation is inside a runtime C function, so it never appears in the
+caller's IR at all.**
 
-### Next step is a profiler, not another guess
+Counting calls in emitted IR can only find allocation the *compiler* emits. For
+allocation the *runtime* performs, the IR shows a single opaque call and nothing
+else. Profile first; read the runtime function second; reason about the IR last.
 
-`samply` or `perf` on `isolate.py`'s `sn_enumerate` binary names the hot symbol
-in minutes. Only then is it worth choosing between a lazy `enumerate` lowering,
-better tag flow through value calls, or something else.
+### The fix
+
+`for i, x in enumerate(xs)` used **directly as a `for` target** — overwhelmingly
+the common spelling — should lower to an index loop with no list and no tuples.
+The same applies to `zip(xs, ys)` in a `for` target, and to `reversed`.
+
+Where the result is not consumed directly by a `for`, keep building the list:
+that is the case the `Tag::List` return exists for.
+
+### Verify
+
+`python3.12 tests/codon_compare.py` for the number, and a profile to confirm the
+`pyib_list_append` / `realloc` samples are gone rather than merely smaller.
 
 ---
 
 ## Sequencing
 
-**Finding 1 is done; finding 2 remains.** 1's cause was known and provable,
-which is why it was cheap; 2 is a reproducible measurement with an unidentified
-cause, and still needs the profiler its section points at.
+**Finding 1 is done; finding 2 is diagnosed and not yet fixed.** 1's cause was
+provable from the IR, which is why it was cheap. 2 needed a profiler, and the
+fix — lowering `enumerate`/`zip` in a `for` target to an index loop — is a
+bounded change to one lowering rule.
 
 Neither is urgent by `TODO.md`'s ordering rule — a slow correct answer beats a
 fast wrong one — but both are large, cheap and bounded, which most performance
 work is not.
+
+---
+
+## What else is available, measured
+
+The Codon table after finding 1 landed:
+
+```
+program        cpython     pyib   codon  vs cpython  vs codon
+spectral_norm  775.5ms  286.3ms  19.6ms       2.71x     0.07x
+sum              3.40s   73.6ms  20.0ms      46.13x     0.27x
+binary_trees   127.0ms   20.3ms       -       6.25x         -
+primes         509.3ms   20.1ms  37.8ms      25.33x     1.88x
+fannkuch        76.5ms   10.1ms  20.2ms       7.60x     2.00x
+word_count      38.9ms    5.2ms  20.2ms       7.42x     3.86x
+set_partition   39.2ms    5.0ms  20.3ms       7.91x     4.09x
+float           39.8ms    4.9ms  20.0ms       8.13x     4.09x
+taq             39.5ms    4.9ms  20.0ms       8.15x     4.13x
+```
+
+**pyib is already faster than Codon on six of nine.** Codon's floor is ~20 ms of
+its own startup, so those six are "both fast, pyib starts quicker" rather than a
+compiler win — but they are not where work is owed.
+
+**Two benchmarks carry the whole remaining gap**, and they are the two findings
+above: `spectral_norm` at 0.07x and `sum` at 0.27x. Nothing else is below 1x.
+
+### The next lever after finding 2: widen the native-integer subset
+
+`int_specialize.rs` emits an i64 variant of a function whose every value is
+provably a Python `int`, worth **1.72x** where it fires. Measured reach on the
+corpus, by looking for `py_fn_*_i64` symbols in each `.ll`:
+
+| benchmark | i64 variant |
+|---|---|
+| `primes` | **yes** — `py_fn___main___is_prime_i64` |
+| `fannkuch`, `spectral_norm`, `float`, `sum`, `binary_trees`, `set_partition`, `word_count` | no |
+
+**One of eight.** And `primes` is the benchmark that beats Codon by the largest
+margin of the compute-bound ones, which is the argument for widening the subset
+rather than a coincidence.
+
+Note the counting trap: a variant that gets **inlined** leaves no `define` line,
+only mangled block labels like `py_fn___main___is_prime_i64.exit.i`. Grep for
+the symbol, not for `define`.
+
+What the subset excludes today is listed at the top of
+`src/compiler/int_specialize.rs`. The candidates worth measuring first, in the
+order they appear in real code: a `while` loop (only `for i in range(...)` is
+admitted), arithmetic on an element read out of a list (blocked because a list's
+element type does not survive a parameter boundary), and any block with an
+exception handler.
+
+Each is a separate measurement before it is a change: widen one, re-run
+`codon_compare.py`, keep it if the number moves.
 
 ## What stays out of scope
 
