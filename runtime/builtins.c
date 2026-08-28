@@ -327,6 +327,28 @@ double pyib_iterable_to_list(double value, int32_t tag) {
     }
 }
 
+/* The same materialisation, minus the copy when the value already *is* a list.
+ *
+ * Every builtin that reaches here only reads what it walks: `sorted` and
+ * `sorted(key=)` copy before they sort, `list`/`tuple`/`reversed` copy on the
+ * way out, and the rest -- `sum`, `any`, `all`, `min`, `max`, `set`,
+ * `frozenset`, `enumerate`, `zip` -- never write to the source at all. So a
+ * list handed to one of them is walked where it lies, and the copy this saves
+ * is the whole cost of `for i, x in enumerate(xs)` when the tag did not
+ * settle: one full duplicate of the list per call.
+ *
+ * Only `PYIB_TAG_LIST` passes through. A tuple's payload indexes its own
+ * table, so it still copies into the list every caller here reads. And the two
+ * builtins that run *user code* while the walk is live -- `map`, and `sorted`
+ * with a `key` -- keep the copy: a callback that appends to the source must
+ * not be able to move the block being walked. */
+double pyib_iterable_borrow(double value, int32_t tag) {
+    if (tag == PYIB_TAG_LIST) {
+        return value;
+    }
+    return pyib_iterable_to_list(value, tag);
+}
+
 /* `enumerate(xs)`: a fresh list of `(index, element)` tuples, indices as
  * ints. The same shape `pyib_dict_items` builds for `.items()`: a fresh pair
  * list per element, appended under the tuple tag. */

@@ -5138,6 +5138,26 @@ fn emit_inst<'ctx>(
             let walks = walks_a_sequence(builtin)
                 && !(matches!(builtin, ir::Builtin::Min | ir::Builtin::Max)
                     && bound.len() == 2);
+            // A value that already is a list is walked where it lies. Every
+            // builtin below only *reads* what it walks -- `sorted` and
+            // `list`/`tuple`/`reversed` copy on their own, the rest never write
+            // to the source at all -- so materialising a list into a fresh list
+            // duplicates it for nothing. That copy is the whole cost of
+            // `for i, x in enumerate(xs)` on an unsettled `xs`: one duplicate of
+            // the list per call, and `spectral_norm` makes the call 20,800
+            // times.
+            //
+            // `map` and a keyed `sorted` are the exceptions and keep the copy:
+            // both run *user code* per element while the walk is live, and a
+            // callback that appends to the source would move the block being
+            // walked. Everything else finishes its walk inside one runtime call,
+            // or inside a loop that re-reads the source's columns every
+            // iteration.
+            let materialiser = match builtin {
+                ir::Builtin::Map => "pyib_iterable_to_list",
+                ir::Builtin::Sorted if sorted_key.is_some() => "pyib_iterable_to_list",
+                _ => "pyib_iterable_borrow",
+            };
             let bound = match walks {
                 false => bound,
                 true => args
@@ -5218,7 +5238,7 @@ fn emit_inst<'ctx>(
                                 let list = state
                                     .builder
                                     .build_call(
-                                        state.rt.get("pyib_iterable_to_list"),
+                                        state.rt.get(materialiser),
                                         &[
                                             arg.runtime.payload().into(),
                                             arg.runtime.tag().into(),
@@ -5229,7 +5249,7 @@ fn emit_inst<'ctx>(
                                     .try_as_basic_value()
                                     .basic()
                                     .ok_or_else(|| {
-                                        "pyib_iterable_to_list returned void".to_owned()
+                                        format!("{materialiser} returned void")
                                     })?
                                     .into_float_value();
                                 Ok(StackValueInfo {

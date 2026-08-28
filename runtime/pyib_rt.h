@@ -795,6 +795,10 @@ double pyib_enumerate(double id);
 /* An unsettled iterable materialised into a fresh list, by the tag the value
  * carries: sequences copy, dicts give keys, sets members, strings chars. */
 double pyib_iterable_to_list(double value, int32_t tag);
+/* The same, minus the copy when the value already is a list: every caller
+ * here only reads what it walks. `map` and a keyed `sorted` still
+ * materialise -- they run user code while the walk is live. */
+double pyib_iterable_borrow(double value, int32_t tag);
 
 /* `zip(xs, ys)`: a fresh list of `(x, y)` tuples, truncated to the shorter. */
 double pyib_zip2(double lhs, double rhs);

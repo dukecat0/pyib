@@ -78,6 +78,9 @@ pub enum BinOp {
     BitOr,
     BitAnd,
     BitXor,
+    /// `<<`, `>>` shifts, used by `go` for board hashing.
+    Shl,
+    Shr,
 }
 
 impl BinOp {
@@ -94,6 +97,8 @@ impl BinOp {
             BinOp::BitOr => "|",
             BinOp::BitAnd => "&",
             BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
         }
     }
 
@@ -112,6 +117,8 @@ impl BinOp {
             "|" => Some(BinOp::BitOr),
             "&" => Some(BinOp::BitAnd),
             "^" => Some(BinOp::BitXor),
+            "<<" => Some(BinOp::Shl),
+            ">>" => Some(BinOp::Shr),
             _ => None,
         }
     }

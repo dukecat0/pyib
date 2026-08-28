@@ -401,6 +401,62 @@ pub(crate) fn emit_binary_op<'ctx>(
                     .build_float_sub(lhs.runtime.payload(), mul, "mod")
                     .map_err(builder_error)?
             }
+            "^" | "^=" | "|" | "|=" | "&" | "&=" => {
+                let i64t = state.context.i64_type();
+                let lhs_i = state
+                    .builder
+                    .build_float_to_signed_int(lhs.runtime.payload(), i64t, "bit_lhs")
+                    .map_err(builder_error)?;
+                let rhs_i = state
+                    .builder
+                    .build_float_to_signed_int(rhs.runtime.payload(), i64t, "bit_rhs")
+                    .map_err(builder_error)?;
+                let res_i = match symbol {
+                    "^" | "^=" => state
+                        .builder
+                        .build_xor(lhs_i, rhs_i, "bit_xor")
+                        .map_err(builder_error)?,
+                    "|" | "|=" => state
+                        .builder
+                        .build_or(lhs_i, rhs_i, "bit_or")
+                        .map_err(builder_error)?,
+                    "&" | "&=" => state
+                        .builder
+                        .build_and(lhs_i, rhs_i, "bit_and")
+                        .map_err(builder_error)?,
+                    _ => unreachable!(),
+                };
+                state
+                    .builder
+                    .build_signed_int_to_float(res_i, state.f64_type, "bit_to_float")
+                    .map_err(builder_error)?
+            }
+            "<<" | "<<=" | ">>" | ">>=" => {
+                let i64t = state.context.i64_type();
+                let lhs_i = state
+                    .builder
+                    .build_float_to_signed_int(lhs.runtime.payload(), i64t, "sh_lhs")
+                    .map_err(builder_error)?;
+                let rhs_i = state
+                    .builder
+                    .build_float_to_signed_int(rhs.runtime.payload(), i64t, "sh_rhs")
+                    .map_err(builder_error)?;
+                let res_i = if symbol.starts_with('>') {
+                    state
+                        .builder
+                        .build_right_shift(lhs_i, rhs_i, true, "shr")
+                        .map_err(builder_error)?
+                } else {
+                    state
+                        .builder
+                        .build_left_shift(lhs_i, rhs_i, "shl")
+                        .map_err(builder_error)?
+                };
+                state
+                    .builder
+                    .build_signed_int_to_float(res_i, state.f64_type, "sh_to_float")
+                    .map_err(builder_error)?
+            }
             _ => return Err(format!("binary operator '{symbol}' is not supported")),
         };
         return push_numeric(state, unit, out, tag);
@@ -790,6 +846,62 @@ pub(crate) fn emit_binary_op<'ctx>(
             state
                 .builder
                 .build_float_sub(lhs.runtime.payload(), mul, "mod")
+                .map_err(builder_error)?
+        }
+        "^" | "^=" | "|" | "|=" | "&" | "&=" => {
+            let i64t = state.context.i64_type();
+            let lhs_i = state
+                .builder
+                .build_float_to_signed_int(lhs.runtime.payload(), i64t, "bit_lhs")
+                .map_err(builder_error)?;
+            let rhs_i = state
+                .builder
+                .build_float_to_signed_int(rhs.runtime.payload(), i64t, "bit_rhs")
+                .map_err(builder_error)?;
+            let res_i = match symbol {
+                "^" | "^=" => state
+                    .builder
+                    .build_xor(lhs_i, rhs_i, "bit_xor")
+                    .map_err(builder_error)?,
+                "|" | "|=" => state
+                    .builder
+                    .build_or(lhs_i, rhs_i, "bit_or")
+                    .map_err(builder_error)?,
+                "&" | "&=" => state
+                    .builder
+                    .build_and(lhs_i, rhs_i, "bit_and")
+                    .map_err(builder_error)?,
+                _ => unreachable!(),
+            };
+            state
+                .builder
+                .build_signed_int_to_float(res_i, state.f64_type, "bit_to_float")
+                .map_err(builder_error)?
+        }
+        "<<" | "<<=" | ">>" | ">>=" => {
+            let i64t = state.context.i64_type();
+            let lhs_i = state
+                .builder
+                .build_float_to_signed_int(lhs.runtime.payload(), i64t, "sh_lhs")
+                .map_err(builder_error)?;
+            let rhs_i = state
+                .builder
+                .build_float_to_signed_int(rhs.runtime.payload(), i64t, "sh_rhs")
+                .map_err(builder_error)?;
+            let res_i = if symbol.starts_with('>') {
+                state
+                    .builder
+                    .build_right_shift(lhs_i, rhs_i, true, "shr")
+                    .map_err(builder_error)?
+            } else {
+                state
+                    .builder
+                    .build_left_shift(lhs_i, rhs_i, "shl")
+                    .map_err(builder_error)?
+            };
+            state
+                .builder
+                .build_signed_int_to_float(res_i, state.f64_type, "sh_to_float")
                 .map_err(builder_error)?
         }
         _ => return Err(format!("binary operator '{symbol}' is not supported")),
