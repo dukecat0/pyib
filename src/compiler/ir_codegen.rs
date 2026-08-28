@@ -1884,27 +1884,50 @@ fn enumerate_index_loops(
 ///
 /// 1. the producer is arithmetic this emitter can do in registers -- `+`, `-`,
 ///    `*`, `**`, a negation, a `complex()` call or a complex constant -- with
-///    every operand's tag settled. Division stays in the runtime (its Smith
-///    branch is a branch, not an expression), and an unsettled operand needs
-///    the coercion branch `as_complex_checked` emits, so both keep the row.
-/// 2. every reader is one of those same arithmetic sites, `.real`, `.imag` or
-///    `abs()`. A reader outside that set wants the row -- and so, decisively,
-///    does a *terminator*: a value that leaves through an edge is a block
-///    parameter on the other side, and a parameter has no parts.
+///    every operand's tag settled, or a load of a global that *is* two parts
+///    (`parts_globals`). Division stays in the runtime (its Smith branch is a
+///    branch, not an expression), and an unsettled operand needs the coercion
+///    branch `as_complex_checked` emits, so both keep the row.
+/// 2. every reader is one of those same arithmetic sites, `.real`, `.imag`,
+///    `abs()`, or a store into one of those same globals. A reader outside that
+///    set wants the row -- and so, decisively, does a *terminator*: a value that
+///    leaves through an edge is a block parameter on the other side, and a
+///    parameter has no parts.
 ///
 /// Fact 2 is what makes this safe without a dominance analysis. Parts live in
 /// the emitter's own map, keyed by the value that produced them; every use is
 /// in the same block as that producer, because the only way out of a block is
 /// an edge, and an edge disqualifies the value.
-fn unboxed_complexes(func: &ir::Func, tags: &ir::tags::TagInfo) -> HashSet<ir::ValueId> {
+///
+/// `parts_globals` is the names, as this unit's IR spells them, of the globals
+/// `entry.rs` gave a second slot to. They are what closes the loop the two
+/// facts above leave open: the carrier a loop assigns is read at the top of the
+/// body and written at the bottom, so with a global load producing parts and a
+/// global store consuming them, `z = z**2 + c` builds no row at all.
+fn unboxed_complexes(
+    func: &ir::Func,
+    tags: &ir::tags::TagInfo,
+    parts_globals: &HashSet<String>,
+) -> HashSet<ir::ValueId> {
     use ir::Inst as I;
     use ir::tags::Tag;
 
     // A tag the parts path can turn into `(re, im)` with no branch: a complex
     // reads its row, and a number the lattice proved is `(x, 0)` -- the lift
     // `coerce_complex` pays a row for.
+    //
+    // `Number` counts, and it is the one member of this set with no runtime tag
+    // of its own: it is `Int` joined with `Float`, so the emitter cannot say
+    // *which* the value is, but both carry the number itself in the payload and
+    // `(x, 0)` is the same answer for both. That is what `coerce_complex`'s
+    // branch computes for either arm. Without it a `complex(scale(...), ...)`
+    // whose arguments are a function's joined `int`/`float` return keeps its
+    // row, which is a row per pixel in `mandelbrot`'s outer loop.
     let settled = |id: ir::ValueId| {
-        matches!(tags.tag(id), Tag::Complex | Tag::Int | Tag::Float | Tag::Bool)
+        matches!(
+            tags.tag(id),
+            Tag::Complex | Tag::Int | Tag::Float | Tag::Bool | Tag::Number
+        )
     };
     // The operators whose result the emitter can compute in registers. `Div` is
     // absent on purpose; see the doc comment.
@@ -1941,6 +1964,17 @@ fn unboxed_complexes(func: &ir::Func, tags: &ir::tags::TagInfo) -> HashSet<ir::V
                 }
                 I::CallBuiltin { dst, builtin: ir::Builtin::Complex, args, .. }
                     if args.len() == 2 && args.iter().all(|arg| settled(*arg)) =>
+                {
+                    produces.insert(*dst);
+                }
+                // A two-slot global reads back as its two doubles. The tag is
+                // asked as well as the slot, because a load through an *import*
+                // alias reaches the same slots with no whole-program tag of its
+                // own -- the lattice keys globals by the importing module -- and
+                // a value the arithmetic below would not recognise as a complex
+                // must not be carried as one.
+                I::LoadGlobal { dst, name }
+                    if parts_globals.contains(name) && tags.tag(*dst) == Tag::Complex =>
                 {
                     produces.insert(*dst);
                 }
@@ -1981,6 +2015,14 @@ fn unboxed_complexes(func: &ir::Func, tags: &ir::tags::TagInfo) -> HashSet<ir::V
                 {
                     vec![args[0]]
                 }
+                // Storing into a two-slot global is two `store double`s, so it
+                // takes parts like the arithmetic does. `settled` for the same
+                // reason it guards an operand: a value whose tag the lattice
+                // never pinned reaches the slots through `coerce_complex`'s
+                // branch, and a branch is not the parts path.
+                I::StoreGlobal { name, val } if parts_globals.contains(name) && settled(*val) => {
+                    vec![*val]
+                }
                 _ => Vec::new(),
             };
             for value in inst.used_values() {
@@ -2000,6 +2042,141 @@ fn unboxed_complexes(func: &ir::Func, tags: &ir::tags::TagInfo) -> HashSet<ir::V
         .into_iter()
         .filter(|dst| takes_parts.contains_key(dst) && !wants_row.contains(dst))
         .collect()
+}
+
+/// The globals `func` names that are carried as two doubles, as *this* unit
+/// spells them.
+///
+/// `complex_globals` is keyed by the resolved `module:name`, and an instruction
+/// carries the name as written -- which an import alias makes a different
+/// string. The pre-scan reads instructions, so it needs this side of the map.
+fn parts_global_names(state: &CompilerState<'_>, module: &str, func: &ir::Func) -> HashSet<String> {
+    func.blocks
+        .iter()
+        .flat_map(|block| block.insts.iter())
+        .filter_map(|inst| match inst {
+            ir::Inst::LoadGlobal { name, .. } | ir::Inst::StoreGlobal { name, .. } => Some(name),
+            _ => None,
+        })
+        .filter(|name| {
+            state
+                .complex_globals
+                .contains_key(&resolve_ir_name(state, module, name))
+        })
+        .cloned()
+        .collect()
+}
+
+/// `unboxed_complexes` for a unit the compile is emitting, with the two-slot
+/// globals already decided.
+///
+/// The emitter and the growth report both ask this, and they have to get the
+/// same answer: a row the emitter never builds is not an allocation to warn
+/// about.
+pub(crate) fn unboxed_complexes_in(
+    state: &CompilerState<'_>,
+    module: &str,
+    func: &ir::Func,
+    tags: &ir::tags::TagInfo,
+) -> HashSet<ir::ValueId> {
+    unboxed_complexes(func, tags, &parts_global_names(state, module, func))
+}
+
+/// Which module globals are carried as two doubles rather than as a row id.
+///
+/// COMPLEX.md, *the carrier*. The candidates are the names the whole-program
+/// join says only ever hold a `complex`; what this adds is the second condition,
+/// and it is a *whole-program* one because the representation is:
+///
+/// > every load of the name, in every unit, is one `unboxed_complexes` can
+/// > answer with parts.
+///
+/// Without it the win comes with a loss attached. Two slots make a store free --
+/// no row is minted to hold what the registers already have -- but they make a
+/// load that genuinely wants the row, `print(z)` or `xs.append(z)`, *mint* one
+/// where before it read the id out of the slot. That trade is worth refusing:
+/// a `print` in a loop would start allocating per iteration in a program that
+/// allocated nothing, which is a regression however much the arithmetic gained.
+/// So a name with even one such reader keeps the one-slot representation and
+/// this changes nothing about it.
+///
+/// The loop is a fixpoint because the conditions refer to each other: a store
+/// into a two-slot global is itself a parts reader, so dropping one name can
+/// box a value in another name's loop and cost that name its own place. It only
+/// ever removes, so it settles in at most one round per candidate, and the
+/// common program has no candidates at all.
+pub(crate) fn complex_parts_globals(
+    state: &CompilerState<'_>,
+    program: &ir::Program,
+) -> HashSet<String> {
+    let mut candidates: HashSet<String> = program
+        .global_tags()
+        .iter()
+        .filter(|(_, tag)| **tag == ir::tags::Tag::Complex)
+        .map(|((module, name), _)| qualify(module, name))
+        // A name with no storage is a `def`, a class or an import: it resolves
+        // at its load site rather than through a slot, so there is no slot to
+        // give a second half to.
+        .filter(|key| state.module_globals.contains_key(key))
+        .collect();
+    if candidates.is_empty() {
+        return candidates;
+    }
+
+    let units: Vec<(&str, &ir::Func, &ir::tags::TagInfo)> = program
+        .units()
+        .filter_map(|(name, lowered)| match lowered {
+            crate::ir::program::Lowered::Ok { func, tags, .. } => {
+                Some((split_unit_name(name).0, func, tags))
+            }
+            crate::ir::program::Lowered::Refused { .. }
+            | crate::ir::program::Lowered::Skipped { .. } => None,
+        })
+        .collect();
+
+    loop {
+        let mut rejected: HashSet<String> = HashSet::new();
+        for (module, func, tags) in &units {
+            // The candidates as *this* unit spells them: `unboxed_complexes`
+            // reads the name in the instruction, which an import alias makes
+            // different from the resolved key.
+            let names: HashSet<String> = func
+                .blocks
+                .iter()
+                .flat_map(|block| block.insts.iter())
+                .filter_map(|inst| match inst {
+                    ir::Inst::LoadGlobal { name, .. } | ir::Inst::StoreGlobal { name, .. } => {
+                        Some(name)
+                    }
+                    _ => None,
+                })
+                // `parts_global_names` asks `state`, which cannot answer yet:
+                // the set being decided here is what will go into it.
+                .filter(|name| candidates.contains(&resolve_ir_name(state, module, name)))
+                .cloned()
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            let unboxed = unboxed_complexes(func, tags, &names);
+            for inst in func.blocks.iter().flat_map(|block| block.insts.iter()) {
+                let ir::Inst::LoadGlobal { dst, name } = inst else {
+                    continue;
+                };
+                let key = resolve_ir_name(state, module, name);
+                if candidates.contains(&key) && !unboxed.contains(dst) {
+                    rejected.insert(key);
+                }
+            }
+        }
+        if rejected.is_empty() {
+            return candidates;
+        }
+        candidates.retain(|key| !rejected.contains(key));
+        if candidates.is_empty() {
+            return candidates;
+        }
+    }
 }
 
 pub(crate) fn emit_func_from_ir<'ctx>(
@@ -2182,7 +2359,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     let (call_loops, for_iter_call) = enumerate_index_loops(func);
     // The complex values whose readers all take the two parts, so no row is
     // built for them at all -- see `unboxed_complexes`.
-    let unboxed_complex = unboxed_complexes(func, tags);
+    let unboxed_complex = unboxed_complexes_in(state, module, func, tags);
     let mut region = frame_region(state, func, tags, receivers, fresh, module)?;
     for call in call_loops.keys() {
         region.temporaries.remove(call);
@@ -2510,6 +2687,22 @@ fn global_slot<'ctx>(
         .get(&key)
         .copied()
         .ok_or_else(|| format!("no module global '{key}' after can_emit accepted it"))
+}
+
+/// The imaginary-part slot of a global carried as two doubles, or `None` for an
+/// ordinary one-slot global.
+///
+/// The set is the whole program's -- see `complex_globals` in `entry.rs` -- so
+/// every load and store of a name gets the same answer, in whatever unit it is
+/// emitted. That is the invariant the representation rests on: a slot pair is
+/// only ever written as parts and only ever read as parts.
+fn complex_global_slot<'ctx>(
+    state: &CompilerState<'ctx>,
+    scratch: &UnitState<'ctx>,
+    name: &str,
+) -> Option<PointerValue<'ctx>> {
+    let key = resolve_ir_name(state, &scratch.module, name);
+    state.complex_globals.get(&key).copied()
 }
 
 fn lookup<'ctx>(
@@ -3182,6 +3375,34 @@ fn emit_inst<'ctx>(
         }
         ir::Inst::LoadGlobal { dst, name } => {
             let (value_ptr, tag_ptr) = global_slot(state, scratch, name)?;
+            // A two-slot global reads back as the two doubles it was stored as:
+            // no table row is touched, and with the pre-scan's blessing no row
+            // is built either. `complex_parts_globals` is what makes the second
+            // half of `deliver_complex` unreachable for one of these -- a name
+            // with a reader that wants the row is not two-slot in the first
+            // place -- so this really is the end of the table traffic rather
+            // than a move of it.
+            if let Some(im_ptr) = complex_global_slot(state, scratch, name) {
+                let re = state
+                    .builder
+                    .build_load(state.f64_type, value_ptr, "ir_load_global_re")
+                    .map_err(builder_error)?
+                    .into_float_value();
+                let im = state
+                    .builder
+                    .build_load(state.f64_type, im_ptr, "ir_load_global_im")
+                    .map_err(builder_error)?
+                    .into_float_value();
+                return deliver_complex(
+                    state,
+                    *dst,
+                    (re, im),
+                    unboxed_complex,
+                    complex_parts,
+                    values,
+                    region,
+                );
+            }
             let value = state
                 .builder
                 .build_load(state.f64_type, value_ptr, "ir_load_global")
@@ -3525,7 +3746,11 @@ fn emit_inst<'ctx>(
             emit_store_attr(state, scratch, &instruction)?;
         }
         ir::Inst::StoreGlobal { name, val } => {
-            let runtime = lookup(values, *val, &func.name)?;
+            // The value is looked up *after* the two early returns below and
+            // after the two-slot path, because an unboxed complex has no entry
+            // in `values` to find -- the same ordering the four consumer sites
+            // in `Bin`, `Un`, `GetAttr` and `abs()` keep, and for the same
+            // reason.
             // `from m import x` ends in a `STORE_NAME x` whose value is the
             // placeholder `ImportFrom` left behind, and the name resolves
             // through the alias map to *m*'s global -- so storing here would
@@ -3547,6 +3772,50 @@ fn emit_inst<'ctx>(
                 return Ok(());
             }
             let (value_ptr, tag_ptr) = global_slot(state, scratch, name)?;
+            // A two-slot global is stored as its parts, which is the whole
+            // point: the carrier of a complex loop -- `z` in `z = z**2 + c` --
+            // is written here every iteration, and the row it used to mint
+            // existed only to be something to store. The parts are already in
+            // registers.
+            if let Some(im_ptr) = complex_global_slot(state, scratch, name) {
+                // A tag the lattice settled reaches its parts without a branch:
+                // the unboxed map, the row's two columns, or `(x, 0)` for a
+                // proved number. Anything else -- an unreachable store, a value
+                // the join left `Top` -- goes the long way through
+                // `coerce_complex`, which is a branch and a row, and is what the
+                // one-slot store would have paid anyway.
+                let (re, im) = match complex_parts.contains_key(val)
+                    || matches!(
+                        tags.tag(*val),
+                        ir::tags::Tag::Complex
+                            | ir::tags::Tag::Int
+                            | ir::tags::Tag::Float
+                            | ir::tags::Tag::Bool
+                            | ir::tags::Tag::Number
+                    ) {
+                    true => complex_parts_of(state, values, complex_parts, tags, *val, &func.name)?,
+                    false => {
+                        let row = coerce_complex(state, lookup(values, *val, &func.name)?)?;
+                        (
+                            emit_complex_part(state, row.payload(), "pyib_complex_real")?,
+                            emit_complex_part(state, row.payload(), "pyib_complex_imag")?,
+                        )
+                    }
+                };
+                state.builder.build_store(value_ptr, re).map_err(builder_error)?;
+                state.builder.build_store(im_ptr, im).map_err(builder_error)?;
+                // The tag is a constant for a name the whole program only ever
+                // stores a complex into, but it is still written: a load that
+                // reads the slots as parts synthesises the tag, and nothing
+                // else reads this one, so this is for the debugger and for the
+                // next reader of the module rather than for the program.
+                state
+                    .builder
+                    .build_store(tag_ptr, tag_const(state, TAG_COMPLEX))
+                    .map_err(builder_error)?;
+                return Ok(());
+            }
+            let runtime = lookup(values, *val, &func.name)?;
             state
                 .builder
                 .build_store(value_ptr, runtime.payload())

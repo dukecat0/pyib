@@ -583,6 +583,21 @@ impl Program {
         }
     }
 
+    /// Every module-level binding's tag, joined over every store in the whole
+    /// program -- keyed `(module, bare name)`, exactly as `infer_global_tags`
+    /// built it.
+    ///
+    /// A consumer wanting one global's tag reads it here rather than from a
+    /// unit's `TagInfo`: a `TagInfo` only carries the loads *that unit* makes,
+    /// and the question "is this name always a complex" is about the stores,
+    /// which live in whatever unit assigns it. Codegen asks it to decide a
+    /// global's *representation* (see `complex_globals` in `entry.rs`), and a
+    /// representation has to be the same at every load and store in the
+    /// program, so it can only come from the whole-program answer.
+    pub fn global_tags(&self) -> &GlobalTags {
+        &self.globals
+    }
+
     /// What `unit` returns, joined over every `Return` in it -- `None` when it
     /// returns nowhere the pass could see. The i64 subset reads this to choose
     /// a variant's return type (`i1` when the join is `Bool`).

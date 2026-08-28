@@ -680,6 +680,12 @@ pub(crate) struct CompilerState<'ctx> {
     /// Module-level variables, as `(value, tag)` global pointers. Shared by the
     /// module body and every function that reads them.
     pub(crate) module_globals: HashMap<String, (PointerValue<'ctx>, PointerValue<'ctx>)>,
+    /// The second payload slot of a global the whole program only ever stores a
+    /// `complex` into: its *imaginary* part, the value slot holding the real
+    /// one. Keyed like `module_globals`, and a key's presence here is what says
+    /// the global is carried as two doubles rather than as a row id -- see
+    /// `complex_globals` in `entry.rs`.
+    pub(crate) complex_globals: HashMap<String, PointerValue<'ctx>>,
     /// `from m import f` bindings: `importer:f` -> `m:f`.
     pub(crate) aliases: HashMap<String, String>,
     /// `import m` bindings: `importer:m` -> the module name `m`.
