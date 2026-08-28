@@ -1399,45 +1399,84 @@ double pyib_complex_neg(double a) {
     return pyib_complex_new(-pyib_complex_res[ia], -pyib_complex_ims[ia]);
 }
 
-/* `z ** n` for an integer exponent, which is what `c_powi` does: repeated
- * multiplication, squaring where the bit allows. Every row this builds except
- * the result is released here -- an intermediate the dst does not name has no
- * site, so the instruction could never free them (MEMORY.md's second-round
- * finding), and a `z ** 2` in a loop would otherwise grow the table 3 rows per
- * iteration.
- *
- * A negative exponent is the reciprocal's positive power. CPython raises for a
- * complex zero base; pyib's caller checks for it, which only it can do with the
- * right message. */
-double pyib_complex_pow_int(double a, int32_t n) {
-    if (n < 0) {
-        int32_t id = pyib_complex_index(a);
-        double ar = pyib_complex_res[id], ai = pyib_complex_ims[id];
-        double denom = ar * ar + ai * ai;
-        double inverted = pyib_complex_new(ar / denom, -ai / denom);
-        /* Widened before negation: `-INT32_MIN` would overflow the cast. */
-        double out = pyib_complex_pow_int(inverted, (int32_t)(-(int64_t)n));
-        pyib_complex_release(inverted);
-        return out;
-    }
-    double out = pyib_complex_new(1.0, 0.0);
-    int32_t base_id = pyib_complex_index(a);
-    double base = pyib_complex_new(pyib_complex_res[base_id], pyib_complex_ims[base_id]);
+/* Square-and-multiply over four doubles, which is `c_powi`'s own loop: the
+ * running product starts at `1 + 0j` -- not a no-op when a part is infinite,
+ * and CPython multiplies by it too -- and every step is `pyib_complex_mul`'s
+ * expression in its operand order, so the answer is bit-identical to the
+ * row-per-step version this replaced. `n` is non-negative here; the sign is
+ * the caller's business. */
+static void pow_parts(double *outr, double *outi, double br, double bi, int32_t n) {
     while (n > 0) {
         if (n & 1) {
-            double next = pyib_complex_mul(out, base);
-            pyib_complex_release(out);
-            out = next;
+            double r = *outr * br - *outi * bi;
+            double i = *outr * bi + *outi * br;
+            *outr = r;
+            *outi = i;
         }
         n >>= 1;
         if (n > 0) {
-            double next = pyib_complex_mul(base, base);
-            pyib_complex_release(base);
-            base = next;
+            double r = br * br - bi * bi;
+            double i = br * bi + bi * br;
+            br = r;
+            bi = i;
         }
     }
-    pyib_complex_release(base);
-    return out;
+}
+
+/* `z ** n` for an integer exponent, which is what `c_powi` does: repeated
+ * multiplication, squaring where the bit allows -- carried in registers, so
+ * the only row it takes is the one it returns. */
+double pyib_complex_pow_int(double a, int32_t n) {
+    /* The whole power runs in registers and mints exactly one row: the result.
+     * Every multiply below is `pyib_complex_mul`'s own expression, in its own
+     * operand order, so the answer is bit-identical to the row-per-step version
+     * this replaces -- including the opening `1 * z`, which is not a no-op when
+     * a part is infinite and is what `c_powi` does too.
+     *
+     * It was four rows and three releases for a `z ** 2`, and mandelbrot's
+     * inner loop is `z**2 + c`: half that benchmark's time was the table
+     * traffic of an exponent of two. */
+    int32_t id = pyib_complex_index(a);
+    double br = pyib_complex_res[id], bi = pyib_complex_ims[id];
+    if (n < 0) {
+        /* The reciprocal's positive power. CPython raises for a complex zero
+         * base; pyib's caller checks for it, which only it can do with the
+         * right message. Widened before negation: `-INT32_MIN` would overflow
+         * the cast. */
+        double denom = br * br + bi * bi;
+        double inverted_r = br / denom, inverted_i = -bi / denom;
+        br = inverted_r;
+        bi = inverted_i;
+        n = (int32_t)(-(int64_t)n);
+    }
+    double outr = 1.0, outi = 0.0;
+    pow_parts(&outr, &outi, br, bi, n);
+    return pyib_complex_new(outr, outi);
+}
+
+/* The same power, parts in and parts out, for a `z ** n` the emitter is
+ * carrying unboxed: no row is read and none is minted. The real part is the
+ * return value and the imaginary one goes to `out_im`, which is how
+ * `pyib_pow_value` reports its second answer too. */
+double pyib_complex_pow_parts(double re, double im, int32_t n, double *out_im) {
+    double br = re, bi = im;
+    if (n < 0) {
+        double denom = br * br + bi * bi;
+        double inverted_r = br / denom, inverted_i = -bi / denom;
+        br = inverted_r;
+        bi = inverted_i;
+        n = (int32_t)(-(int64_t)n);
+    }
+    double outr = 1.0, outi = 0.0;
+    pow_parts(&outr, &outi, br, bi, n);
+    *out_im = outi;
+    return outr;
+}
+
+/* `abs(z)` on parts the emitter is carrying. `hypot` for the same reason the
+ * row version uses it: it is what CPython's `_Py_c_abs` calls. */
+double pyib_complex_abs_parts(double re, double im) {
+    return hypot(re, im);
 }
 
 /* `abs(z)` -- the magnitude, a plain number. CPython uses `hypot`, which is
