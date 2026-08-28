@@ -506,6 +506,11 @@ runtime_api! {
     fn pyib_complex_div(a: F64, b: F64) -> F64;
     fn pyib_complex_neg(a: F64) -> F64;
     fn pyib_complex_pow_int(a: F64, n: I32) -> F64;
+    // The same power, and `abs`, over parts the emitter carries unboxed --
+    // see `unboxed_complexes`. The power reports its imaginary part through an
+    // out-parameter, the way `pyib_pow_value` reports its tag.
+    fn pyib_complex_pow_parts(re: F64, im: F64, n: I32, out_im: Ptr) -> F64;
+    fn pyib_complex_abs_parts(re: F64, im: F64) -> F64;
     fn pyib_complex_abs(a: F64) -> F64;
     fn pyib_complex_real(a: F64) -> F64;
     fn pyib_complex_imag(a: F64) -> F64;

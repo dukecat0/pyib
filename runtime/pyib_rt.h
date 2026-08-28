@@ -880,6 +880,11 @@ double pyib_complex_mul(double a, double b);
 double pyib_complex_div(double a, double b);
 double pyib_complex_neg(double a);
 double pyib_complex_pow_int(double a, int32_t n);
+/* The same power, and `abs`, over parts the emitter carries unboxed: no row is
+ * read and none is minted. The power's real part is the return value and its
+ * imaginary one goes to `out_im`. */
+double pyib_complex_pow_parts(double re, double im, int32_t n, double *out_im);
+double pyib_complex_abs_parts(double re, double im);
 double pyib_complex_abs(double a);
 double pyib_complex_real(double a);
 double pyib_complex_imag(double a);

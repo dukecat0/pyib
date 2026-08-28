@@ -1871,6 +1871,137 @@ fn enumerate_index_loops(
     (call_loops, for_iter_call)
 }
 
+/// The complex values this function computes without ever building a row.
+///
+/// A complex is a row in the runtime's table, and every arithmetic step mints
+/// one: `z**2 + c` is two rows a pass, which is where mandelbrot's inner loop
+/// spends its time. A value whose readers all want the two *parts* rather than
+/// the row -- more complex arithmetic, `.real`, `.imag`, `abs()` -- never needs
+/// the row at all, so the emitter carries `(re, im)` as two SSA doubles and
+/// mints nothing.
+///
+/// Two facts, both checked and both conservative:
+///
+/// 1. the producer is arithmetic this emitter can do in registers -- `+`, `-`,
+///    `*`, `**`, a negation, a `complex()` call or a complex constant -- with
+///    every operand's tag settled. Division stays in the runtime (its Smith
+///    branch is a branch, not an expression), and an unsettled operand needs
+///    the coercion branch `as_complex_checked` emits, so both keep the row.
+/// 2. every reader is one of those same arithmetic sites, `.real`, `.imag` or
+///    `abs()`. A reader outside that set wants the row -- and so, decisively,
+///    does a *terminator*: a value that leaves through an edge is a block
+///    parameter on the other side, and a parameter has no parts.
+///
+/// Fact 2 is what makes this safe without a dominance analysis. Parts live in
+/// the emitter's own map, keyed by the value that produced them; every use is
+/// in the same block as that producer, because the only way out of a block is
+/// an edge, and an edge disqualifies the value.
+fn unboxed_complexes(func: &ir::Func, tags: &ir::tags::TagInfo) -> HashSet<ir::ValueId> {
+    use ir::Inst as I;
+    use ir::tags::Tag;
+
+    // A tag the parts path can turn into `(re, im)` with no branch: a complex
+    // reads its row, and a number the lattice proved is `(x, 0)` -- the lift
+    // `coerce_complex` pays a row for.
+    let settled = |id: ir::ValueId| {
+        matches!(tags.tag(id), Tag::Complex | Tag::Int | Tag::Float | Tag::Bool)
+    };
+    // The operators whose result the emitter can compute in registers. `Div` is
+    // absent on purpose; see the doc comment.
+    let in_registers = |op: &ir::types::BinOp| {
+        matches!(
+            op,
+            ir::types::BinOp::Add
+                | ir::types::BinOp::Sub
+                | ir::types::BinOp::Mul
+                | ir::types::BinOp::Pow
+        )
+    };
+    // Whether this instruction is the *complex* arithmetic path at all: the
+    // emitter picks it when either operand is a complex.
+    let complex_binary = |lhs: &ir::ValueId, rhs: &ir::ValueId, op: &ir::types::BinOp| {
+        in_registers(op)
+            && (tags.tag(*lhs) == Tag::Complex || tags.tag(*rhs) == Tag::Complex)
+            && settled(*lhs)
+            && settled(*rhs)
+    };
+
+    let mut produces: HashSet<ir::ValueId> = HashSet::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            match inst {
+                I::Bin { dst, op, lhs, rhs, .. } if complex_binary(lhs, rhs, op) => {
+                    produces.insert(*dst);
+                }
+                I::Un { dst, op: ir::UnOp::Neg, val } if tags.tag(*val) == Tag::Complex => {
+                    produces.insert(*dst);
+                }
+                I::Const { dst, value: ir::Const::Complex(..) } => {
+                    produces.insert(*dst);
+                }
+                I::CallBuiltin { dst, builtin: ir::Builtin::Complex, args, .. }
+                    if args.len() == 2 && args.iter().all(|arg| settled(*arg)) =>
+                {
+                    produces.insert(*dst);
+                }
+                _ => {}
+            }
+        }
+    }
+    if produces.is_empty() {
+        return HashSet::new();
+    }
+
+    // Every reader of every value, split into the ones that take parts and the
+    // ones that want the row. A value with no reader keeps its row: nothing is
+    // saved by unboxing it, and the region still has a temporary to free.
+    let mut takes_parts: HashMap<ir::ValueId, usize> = HashMap::new();
+    let mut wants_row: HashSet<ir::ValueId> = HashSet::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            let friendly: Vec<ir::ValueId> = match inst {
+                I::Bin { op, lhs, rhs, .. } if complex_binary(lhs, rhs, op) => {
+                    // `**` reads its exponent as a number, never as parts.
+                    match op {
+                        ir::types::BinOp::Pow => vec![*lhs],
+                        _ => vec![*lhs, *rhs],
+                    }
+                }
+                I::Un { op: ir::UnOp::Neg, val, .. } if tags.tag(*val) == Tag::Complex => {
+                    vec![*val]
+                }
+                I::GetAttr { obj, name, .. }
+                    if tags.tag(*obj) == Tag::Complex
+                        && matches!(name.as_str(), "real" | "imag") =>
+                {
+                    vec![*obj]
+                }
+                I::CallBuiltin { builtin: ir::Builtin::Abs, args, .. }
+                    if args.len() == 1 && tags.tag(args[0]) == Tag::Complex =>
+                {
+                    vec![args[0]]
+                }
+                _ => Vec::new(),
+            };
+            for value in inst.used_values() {
+                if friendly.contains(&value) {
+                    *takes_parts.entry(value).or_default() += 1;
+                } else {
+                    wants_row.insert(value);
+                }
+            }
+        }
+        for value in block.term.used_values() {
+            wants_row.insert(value);
+        }
+    }
+
+    produces
+        .into_iter()
+        .filter(|dst| takes_parts.contains_key(dst) && !wants_row.contains(dst))
+        .collect()
+}
+
 pub(crate) fn emit_func_from_ir<'ctx>(
     state: &mut CompilerState<'ctx>,
     func: &ir::Func,
@@ -2049,6 +2180,9 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // materialised) source list by index, so the region must not free what the
     // call's dst names either -- that is the *source*, which the caller holds.
     let (call_loops, for_iter_call) = enumerate_index_loops(func);
+    // The complex values whose readers all take the two parts, so no row is
+    // built for them at all -- see `unboxed_complexes`.
+    let unboxed_complex = unboxed_complexes(func, tags);
     let mut region = frame_region(state, func, tags, receivers, fresh, module)?;
     for call in call_loops.keys() {
         region.temporaries.remove(call);
@@ -2099,6 +2233,11 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // loop header to the body's unpacking subscripts.
     let mut enumerate_sources: HashMap<ir::ValueId, Vec<RuntimeValue<'ctx>>> = HashMap::new();
     let mut index_loops: HashMap<ir::ValueId, (FloatValue<'ctx>, Vec<RuntimeValue<'ctx>>)> =
+        HashMap::new();
+    // `(re, im)` for every complex the pre-scan proved needs no row. Keyed by
+    // the value that produced them, and read only inside that value's own
+    // block: a value that crosses an edge is not in `unboxed_complex`.
+    let mut complex_parts: HashMap<ir::ValueId, (FloatValue<'ctx>, FloatValue<'ctx>)> =
         HashMap::new();
 
     // Blocks up front, so a jump can name one that has not been emitted.
@@ -2266,6 +2405,8 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 &call_loops,
                 &mut enumerate_sources,
                 &mut index_loops,
+                &unboxed_complex,
+                &mut complex_parts,
                 origins,
                 tags,
                 degen,
@@ -2995,12 +3136,29 @@ fn emit_inst<'ctx>(
     call_loops: &HashMap<ir::ValueId, Vec<ir::ValueId>>,
     enumerate_sources: &mut HashMap<ir::ValueId, Vec<RuntimeValue<'ctx>>>,
     index_loops: &mut HashMap<ir::ValueId, (FloatValue<'ctx>, Vec<RuntimeValue<'ctx>>)>,
+    // The complex values the pre-scan proved need no row, and the `(re, im)`
+    // pairs standing in for them. See `unboxed_complexes`.
+    unboxed_complex: &HashSet<ir::ValueId>,
+    complex_parts: &mut HashMap<ir::ValueId, (FloatValue<'ctx>, FloatValue<'ctx>)>,
     origins: &ir::origin::Origins,
     tags: &ir::tags::TagInfo,
     degen: Option<&ir::degen::Degen>,
 ) -> Result<(), String> {
     match inst {
         ir::Inst::Const { dst, value } => {
+            // A complex constant is a row like any other value -- unless the
+            // pre-scan proved nothing wants the row, in which case it is two
+            // literals and no table traffic at all.
+            if let (ir::Const::Complex(re, im), true) = (value, unboxed_complex.contains(dst)) {
+                complex_parts.insert(
+                    *dst,
+                    (
+                        state.f64_type.const_float(*re),
+                        state.f64_type.const_float(*im),
+                    ),
+                );
+                return Ok(());
+            }
             let runtime = emit_const(state, scratch, value)?;
             // A constant tuple is the one constant that allocates -- see
             // `emit_const`, which builds it row and all. Nothing else here is
@@ -3131,6 +3289,17 @@ fn emit_inst<'ctx>(
             );
         }
         ir::Inst::GetAttr { dst, obj, name } => {
+            // A complex the emitter is carrying unboxed: the part is the part,
+            // with no row to read it out of and none to look up.
+            if let Some((re, im)) = complex_parts.get(obj).copied() {
+                let part = match name.as_str() {
+                    "real" => re,
+                    "imag" => im,
+                    other => return Err(format!("a complex has no attribute '{other}'")),
+                };
+                values.insert(*dst, RuntimeValue::new(part, tag_const(state, TAG_FLOAT)));
+                return Ok(());
+            }
             let receiver = lookup(values, *obj, &func.name)?;
             // An exception carries `args` and `__cause__` in the exception
             // tables rather than in an attribute storage, and the emitter routes
@@ -3412,6 +3581,43 @@ fn emit_inst<'ctx>(
         } => {
             let lhs_id = *lhs;
             let rhs_id = *rhs;
+            // Complex arithmetic in registers, before anything is looked up:
+            // an unboxed operand is two SSA doubles and has no entry in
+            // `values` to find. Either operand being a complex decides the
+            // path, which is the same rule the row version below uses.
+            if (tags.tag(lhs_id) == ir::tags::Tag::Complex
+                || tags.tag(rhs_id) == ir::tags::Tag::Complex)
+                && (unboxed_complex.contains(dst)
+                    || complex_parts.contains_key(&lhs_id)
+                    || complex_parts.contains_key(&rhs_id))
+            {
+                let a = complex_parts_of(state, values, complex_parts, tags, lhs_id, &func.name)?;
+                // `**` reads its exponent as the number it is, never as parts:
+                // the power needs the integer, not a row carrying it.
+                let parts = match op {
+                    ir::types::BinOp::Pow => {
+                        let exponent = lookup(values, rhs_id, &func.name)?.payload();
+                        Some(emit_complex_parts_pow(state, a, exponent)?)
+                    }
+                    _ => {
+                        let b =
+                            complex_parts_of(state, values, complex_parts, tags, rhs_id, &func.name)?;
+                        emit_complex_parts_binary(state, *op, a, b)?
+                    }
+                };
+                if let Some(parts) = parts {
+                    deliver_complex(
+                        state,
+                        *dst,
+                        parts,
+                        unboxed_complex,
+                        complex_parts,
+                        values,
+                        region,
+                    )?;
+                    return Ok(());
+                }
+            }
             let lhs = lookup(values, lhs_id, &func.name)?;
             let rhs = lookup(values, rhs_id, &func.name)?;
             // Set algebra, taken before anything is pushed: `a - b` is a
@@ -4029,6 +4235,21 @@ fn emit_inst<'ctx>(
             values.insert(*dst, result);
         }
         ir::Inst::Un { dst, op, val } => {
+            // Both parts negated, in registers, before the lookup an unboxed
+            // operand would fail. `~` and `not` still refuse below.
+            if *op == ir::UnOp::Neg
+                && tags.tag(*val) == ir::tags::Tag::Complex
+                && (unboxed_complex.contains(dst) || complex_parts.contains_key(val))
+            {
+                let (re, im) =
+                    complex_parts_of(state, values, complex_parts, tags, *val, &func.name)?;
+                let parts = (
+                    state.builder.build_float_neg(re, "complex_re").map_err(builder_error)?,
+                    state.builder.build_float_neg(im, "complex_im").map_err(builder_error)?,
+                );
+                deliver_complex(state, *dst, parts, unboxed_complex, complex_parts, values, region)?;
+                return Ok(());
+            }
             let operand = lookup(values, *val, &func.name)?;
             // `-z` on a complex negates both parts through the table; `~z` has
             // no meaning and the invert arm below would read the row id as a
@@ -5108,6 +5329,28 @@ fn emit_inst<'ctx>(
             values.insert(*dst, generator);
         }
         ir::Inst::CallBuiltin { dst, builtin, args, key: sorted_key, reverse: sorted_reverse } => {
+            // `abs(z)` on parts the emitter is carrying, answered before the
+            // arguments are bound: binding reads `values`, and an unboxed
+            // complex is two registers rather than an entry there. Still
+            // `hypot`, which is what CPython's `_Py_c_abs` calls.
+            if matches!(builtin, ir::Builtin::Abs) && args.len() == 1 {
+                if let Some((re, im)) = complex_parts.get(&args[0]).copied() {
+                    let out = state
+                        .builder
+                        .build_call(
+                            state.rt.get("pyib_complex_abs_parts"),
+                            &[re.into(), im.into()],
+                            "complex_abs_parts",
+                        )
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_complex_abs_parts returned void".to_owned())?
+                        .into_float_value();
+                    values.insert(*dst, RuntimeValue::new(out, tag_const(state, TAG_FLOAT)));
+                    return Ok(());
+                }
+            }
             // Tagged, like the method and stdlib arms: `len(x)` has to tell an
             // instance from a sequence, because an instance means `__len__`.
             let bound: Vec<StackValueInfo<'ctx>> = args
@@ -6600,6 +6843,176 @@ fn coerce_complex<'ctx>(
             ))
         }
     }
+}
+
+/// One part of a complex row, through the runtime's own accessor.
+fn emit_complex_part<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    payload: FloatValue<'ctx>,
+    helper: &str,
+) -> Result<FloatValue<'ctx>, String> {
+    Ok(state
+        .builder
+        .build_call(state.rt.get(helper), &[payload.into()], "complex_part")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| format!("{helper} returned void"))?
+        .into_float_value())
+}
+
+/// The two parts of a complex operand, however it is being carried: from the
+/// unboxed map when the emitter already has them, out of the row when it does
+/// not, and `(x, 0)` for a number -- the lift `coerce_complex` pays a row for.
+fn complex_parts_of<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    values: &HashMap<ir::ValueId, RuntimeValue<'ctx>>,
+    complex_parts: &HashMap<ir::ValueId, (FloatValue<'ctx>, FloatValue<'ctx>)>,
+    tags: &ir::tags::TagInfo,
+    id: ir::ValueId,
+    name: &str,
+) -> Result<(FloatValue<'ctx>, FloatValue<'ctx>), String> {
+    if let Some(parts) = complex_parts.get(&id) {
+        return Ok(*parts);
+    }
+    let value = lookup(values, id, name)?;
+    if tags.tag(id) == ir::tags::Tag::Complex {
+        let re = emit_complex_part(state, value.payload(), "pyib_complex_real")?;
+        let im = emit_complex_part(state, value.payload(), "pyib_complex_imag")?;
+        return Ok((re, im));
+    }
+    Ok((value.payload(), state.f64_type.const_float(0.0)))
+}
+
+/// Hand on a complex the emitter computed as parts: kept as parts when the
+/// pre-scan proved nothing wants its row, minted into one when something does.
+fn deliver_complex<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    dst: ir::ValueId,
+    parts: (FloatValue<'ctx>, FloatValue<'ctx>),
+    unboxed_complex: &HashSet<ir::ValueId>,
+    complex_parts: &mut HashMap<ir::ValueId, (FloatValue<'ctx>, FloatValue<'ctx>)>,
+    values: &mut HashMap<ir::ValueId, RuntimeValue<'ctx>>,
+    region: &FrameRegion<'ctx>,
+) -> Result<(), String> {
+    if unboxed_complex.contains(&dst) {
+        complex_parts.insert(dst, parts);
+        return Ok(());
+    }
+    let id = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_complex_new"),
+            &[parts.0.into(), parts.1.into()],
+            "complex_new",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_complex_new returned void".to_owned())?
+        .into_float_value();
+    let result = RuntimeValue::new(id, tag_const(state, TAG_COMPLEX));
+    region.track(state, dst, result)?;
+    values.insert(dst, result);
+    Ok(())
+}
+
+/// `+`, `-` and `*` over parts, in `pyib_complex_mul`'s own operand order so
+/// the answer is bit-identical to the row version. `None` for an operator the
+/// registers cannot do: division's Smith algorithm is a branch rather than an
+/// expression, and the pre-scan keeps it -- and everything reading its result
+/// -- boxed.
+fn emit_complex_parts_binary<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    op: ir::types::BinOp,
+    lhs: (FloatValue<'ctx>, FloatValue<'ctx>),
+    rhs: (FloatValue<'ctx>, FloatValue<'ctx>),
+) -> Result<Option<(FloatValue<'ctx>, FloatValue<'ctx>)>, String> {
+    let (ar, ai) = lhs;
+    let (br, bi) = rhs;
+    let builder = &state.builder;
+    let parts = match op {
+        ir::types::BinOp::Add => (
+            builder.build_float_add(ar, br, "complex_re").map_err(builder_error)?,
+            builder.build_float_add(ai, bi, "complex_im").map_err(builder_error)?,
+        ),
+        ir::types::BinOp::Sub => (
+            builder.build_float_sub(ar, br, "complex_re").map_err(builder_error)?,
+            builder.build_float_sub(ai, bi, "complex_im").map_err(builder_error)?,
+        ),
+        ir::types::BinOp::Mul => {
+            let rr = builder.build_float_mul(ar, br, "complex_rr").map_err(builder_error)?;
+            let ii = builder.build_float_mul(ai, bi, "complex_ii").map_err(builder_error)?;
+            let ri = builder.build_float_mul(ar, bi, "complex_ri").map_err(builder_error)?;
+            let ir_ = builder.build_float_mul(ai, br, "complex_ir").map_err(builder_error)?;
+            (
+                builder.build_float_sub(rr, ii, "complex_re").map_err(builder_error)?,
+                builder.build_float_add(ri, ir_, "complex_im").map_err(builder_error)?,
+            )
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(parts))
+}
+
+/// `z ** n` over parts. The exponent is checked for integrality exactly as the
+/// row path checks it -- `z ** 0.5` traps rather than silently truncating --
+/// and the power itself is the runtime's square-and-multiply, which is
+/// `c_powi`'s loop, entered through the door that neither reads a row nor
+/// mints one.
+fn emit_complex_parts_pow<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    base: (FloatValue<'ctx>, FloatValue<'ctx>),
+    exponent: FloatValue<'ctx>,
+) -> Result<(FloatValue<'ctx>, FloatValue<'ctx>), String> {
+    let truncated = state
+        .builder
+        .build_float_to_signed_int(exponent, state.i32_type, "complex_pow_n")
+        .map_err(builder_error)?;
+    let back = state
+        .builder
+        .build_signed_int_to_float(truncated, state.f64_type, "complex_pow_n_back")
+        .map_err(builder_error)?;
+    let integral = state
+        .builder
+        .build_float_compare(FloatPredicate::OEQ, exponent, back, "complex_pow_integral")
+        .map_err(builder_error)?;
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "no current function for a complex power".to_owned())?;
+    let bad_bb = state.context.append_basic_block(function, "complex_pow_bad");
+    let ok_bb = state.context.append_basic_block(function, "complex_pow_ok");
+    state
+        .builder
+        .build_conditional_branch(integral, ok_bb, bad_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(bad_bb);
+    emit_trap(state, "pyib: complex ** fractional is not supported")?;
+    state.builder.position_at_end(ok_bb);
+    let out_im = state
+        .builder
+        .build_alloca(state.f64_type, "complex_pow_im")
+        .map_err(builder_error)?;
+    let re = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_complex_pow_parts"),
+            &[base.0.into(), base.1.into(), truncated.into(), out_im.into()],
+            "complex_pow_parts",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_complex_pow_parts returned void".to_owned())?
+        .into_float_value();
+    let im = state
+        .builder
+        .build_load(state.f64_type, out_im, "complex_pow_im_value")
+        .map_err(builder_error)?
+        .into_float_value();
+    Ok((re, im))
 }
 
 /// Complex arithmetic, one operator at a time. The number side of a mixed
