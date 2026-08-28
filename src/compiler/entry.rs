@@ -766,6 +766,13 @@ fn compile_units_inner(
     for text in source.iter().flat_map(|source| source.strings.iter()) {
         intern_string(&mut string_ids, &mut string_values, text);
     }
+    // Module names, for the `__name__` loads the lowerer turns into constants:
+    // a bytecode unit's `LOAD_GLOBAL __name__` never appears as a `LOAD_CONST`,
+    // so nothing above would have interned the text the constant carries.
+    let module_names: HashSet<String> = units.iter().map(|unit| unit.module.clone()).collect();
+    for module in &module_names {
+        intern_string(&mut string_ids, &mut string_values, module);
+    }
     // Reserve stable ids for the strings the runtime `str()`/f-string conversions
     // need for booleans and None.
     let true_string_id = intern_string(&mut string_ids, &mut string_values, "True");
@@ -968,6 +975,17 @@ fn compile_units_inner(
         .collect();
     let function_defaults = collect_function_defaults(units);
 
+    // The function-defaults table, one payload slot per plain function. A slot
+    // is written by the `def` that carries defaults and read by any call that
+    // omits one of them; it is registered with the collector below so the tuple
+    // it names is marked for the life of the program. Zero-length only when the
+    // program defines no callable functions, in which case nothing reads it.
+    let fn_defaults_type = f64_type.array_type(function_indices.len().max(1) as u32);
+    let fn_defaults_global = module.add_global(fn_defaults_type, None, "pyib_fn_defaults");
+    fn_defaults_global.set_linkage(Linkage::Internal);
+    fn_defaults_global.set_initializer(&fn_defaults_type.const_zero());
+    let fn_defaults_ptr = fn_defaults_global.as_pointer_value();
+
     // Module-level variables live in globals so functions can read them; see
     // `collect_module_globals`.
     let module_globals: HashMap<String, (PointerValue, PointerValue)> =
@@ -1165,8 +1183,10 @@ fn compile_units_inner(
         function_indices,
         function_params,
         function_varargs,
+        fn_defaults_ptr,
         function_kwargs,
         function_defaults,
+        function_runtime_defaults: HashMap::new(),
         string_ids,
         string_values,
         uses_list,
@@ -1256,6 +1276,40 @@ fn compile_units_inner(
         &state.symbols,
         source.map(|source| &source.funcs),
     );
+
+    // Which functions carry a *runtime* defaults tuple, and how many defaults
+    // each built: the IR's `MakeFunction` names its defaults operand, and the
+    // count is that tuple's `BuildSeq`. The constant-default case never loses
+    // its compile-time record -- a call site prefers it, because a constant
+    // binds without a table read -- so this only adds what the constant scan
+    // could not see.
+    for (_, lowered) in ir_program.units() {
+        let crate::ir::program::Lowered::Ok { func, .. } = lowered else {
+            continue;
+        };
+        for block in &func.blocks {
+            for inst in &block.insts {
+                let crate::ir::Inst::MakeFunction { func: qualname, defaults: Some(value), .. } =
+                    inst
+                else {
+                    continue;
+                };
+                let count = func.blocks.iter().flat_map(|block| &block.insts).find_map(|other| {
+                    match other {
+                        crate::ir::Inst::BuildSeq { dst, items, tuple: true }
+                            if dst == value =>
+                        {
+                            Some(items.len())
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some(count) = count {
+                    state.function_runtime_defaults.insert(qualname.clone(), count);
+                }
+            }
+        }
+    }
 
     // `degen` gives a generator locals the bytecode has no name for -- the
     // spills that carry the operand stack across a suspension, and three per

@@ -56,6 +56,11 @@ pub enum Const {
     /// `MakeFunction` consumes it. Modelled as its own variant rather than as
     /// the placeholder number it lowers to, so the IR does not claim it is one.
     CodeObject(String),
+    /// A complex literal, `0j` or `3+4j` -- the bridge hands the constant over
+    /// tagged, because its `repr` would otherwise be indistinguishable from the
+    /// *string* `"0j"`. A row in the complex table at runtime, exactly what
+    /// `complex(re, im)` builds.
+    Complex(f64, f64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -245,6 +250,15 @@ pub enum Inst {
         /// The function's qualified name (`module:f`), resolved at lowering so
         /// codegen can look its compile-time index up directly.
         func: String,
+        /// The defaults tuple the `def` built, when the flags said there was
+        /// one. CPython evaluates it once, at the definition, and every call
+        /// that omits those parameters reads *that* value -- so codegen stores
+        /// the tuple in the function-defaults table, which the collector treats
+        /// as a root, and a binding that needs one reads it back. `None` for a
+        /// `def` without defaults; a closure that has them is refused at
+        /// lowering rather than modelled, since `MakeClosure` carries no slot
+        /// for one and the shape has never come up.
+        defaults: Option<ValueId>,
     },
     /// `super().name(...)` -- the *base's* implementation, called with this
     /// method's own receiver.
@@ -381,6 +395,28 @@ pub enum Inst {
         container: ValueId,
         index: ValueId,
         value: ValueId,
+    },
+    /// `container[start:end] = value`, the step-1 slice assignment.
+    ///
+    /// `STORE_SLICE` is the two-bound form 3.12 emits for `xs[a:b] = v`; a
+    /// stepped slice comes through `BUILD_SLICE` + `STORE_SUBSCR` and the
+    /// lowerer refuses it. Which bound was omitted is a flag, exactly as
+    /// `Slice` records it -- read off the bound's *definition* rather than the
+    /// lattice, for the same reason `Slice`'s are: only a direct
+    /// `LOAD_CONST None` is an omitted bound to the emitter, and the two paths
+    /// would otherwise disagree about what `xs[x:] = v` means.
+    ///
+    /// The value must be a list or a tuple -- both live in the list tables and
+    /// the runtime copies elements out of them -- and the container a list.
+    /// Codegen refuses the immutable containers and arrays by tag before any
+    /// of this reaches the runtime.
+    SetSlice {
+        container: ValueId,
+        start: ValueId,
+        end: ValueId,
+        value: ValueId,
+        start_none: bool,
+        end_none: bool,
     },
     /// `[a, b]` or `(a, b)` -- the same allocation, differing only in the tag
     /// the result wears.
@@ -780,6 +816,11 @@ pub enum Builtin {
     Ord,
     Chr,
     Hex,
+    /// `complex(re, im)`: a row in the complex table. The one-argument form is
+    /// refused rather than modelled -- a string argument would mean parsing,
+    /// and a real-only complex is `complex(x, 0)`, which is what the source can
+    /// spell.
+    Complex,
     /// `map(fn, xs)`: a fresh list of `fn(x)` for each element, in order. Not
     /// lazy like CPython's `map`, but a list is the shape every consumer pyib
     /// has (`sum`, a `for` loop) expects, so that is what it builds.
@@ -831,6 +872,7 @@ impl Builtin {
             Builtin::Ord => "ord",
             Builtin::Chr => "chr",
             Builtin::Hex => "hex",
+            Builtin::Complex => "complex",
             Builtin::Map => "map",
             Builtin::Input => "input",
             Builtin::Next => "next",
@@ -880,6 +922,7 @@ impl Builtin {
             "ord" => Some(Builtin::Ord),
             "chr" => Some(Builtin::Chr),
             "hex" => Some(Builtin::Hex),
+            "complex" => Some(Builtin::Complex),
             "map" => Some(Builtin::Map),
             "input" => Some(Builtin::Input),
             "next" => Some(Builtin::Next),
@@ -939,6 +982,7 @@ impl Inst {
             | Inst::SetAdd { .. }
             | Inst::SetUpdate { .. }
             | Inst::SetSubscript { .. }
+            | Inst::SetSlice { .. }
             | Inst::SetCause { .. }
             | Inst::Raise { .. }
             | Inst::Reraise
@@ -1046,7 +1090,11 @@ impl Inst {
                 used
             }
             Inst::BuildString { parts, .. } => parts.iter_mut().collect(),
-            Inst::MakeFunction { .. } | Inst::BindClosure { .. } => Vec::new(),
+            Inst::BindClosure { .. } => Vec::new(),
+            Inst::MakeFunction { defaults, .. } => match defaults {
+                Some(value) => vec![value],
+                None => Vec::new(),
+            },
             Inst::MakeClosure { cells, .. } => vec![cells],
             Inst::GetAttr { obj, .. } => vec![obj],
             Inst::CallStar { sequence, .. } => vec![sequence],
@@ -1060,6 +1108,9 @@ impl Inst {
                 vec![container, start, end, step]
             }
             Inst::SetSubscript { container, index, value } => vec![container, index, value],
+            Inst::SetSlice { container, start, end, value, .. } => {
+                vec![container, start, end, value]
+            }
             Inst::BuildConstKeyMap { keys, values, .. } => {
                 let mut used = vec![keys];
                 used.extend(values.iter_mut());

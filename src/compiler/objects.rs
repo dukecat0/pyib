@@ -1174,6 +1174,7 @@ fn constructible_classes(
                     .function_defaults
                     .get(&qualname)
                     .map(Vec::len)
+                    .or_else(|| state.function_runtime_defaults.get(&qualname).copied())
                     .unwrap_or(0);
                 let required = params.len().saturating_sub(defaults);
                 args.len() + 1 - keywords <= params.len()
@@ -1429,6 +1430,7 @@ pub(crate) fn emit_dynamic_function_call<'ctx>(
             .function_defaults
             .get(name)
             .map(|d| d.len())
+            .or_else(|| state.function_runtime_defaults.get(name).copied())
             .unwrap_or(0);
         let minimum = params.saturating_sub(defaults);
         let maximum = if state.function_varargs.contains_key(name) {

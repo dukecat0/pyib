@@ -210,6 +210,9 @@ runtime_api! {
     fn pyib_str_concat(lhs: F64, rhs: F64) -> F64;
     fn pyib_str_repeat(subject: F64, count: I32) -> F64;
     fn pyib_str_from_number(value: F64) -> F64;
+    // `"%f"` and `"%i"`/`"%d"` percent conversions. runtime/strings.c.
+    fn pyib_str_percent_fixed(value: F64, precision: I32) -> F64;
+    fn pyib_str_percent_int(value: F64) -> F64;
     fn pyib_str_format_value(value: F64, tag: I32, spec: Ptr, spec_len: I32, conversion: I32) -> F64;
     fn pyib_str_format(
         prefix: Ptr,
@@ -331,6 +334,8 @@ runtime_api! {
         free_head: Ptr,
     ) -> Void;
     fn pyib_gc_register_environ(env_dict_index: Ptr) -> Void;
+    // The function-defaults table, one packed tuple id per function index.
+    fn pyib_gc_register_defaults(defaults: Ptr, count: I32) -> Void;
     // A suspended generator's locals, and what the sweep needs to hand an
     // unreachable one back. Pointers rather than tables because these belong to
     // the generated module and move as they grow, so what is handed over is the
@@ -377,6 +382,10 @@ runtime_api! {
     fn pyib_list_reserve(id: F64, index: I32) -> Void;
     fn pyib_dict_reserve(id: F64, index: I32) -> Void;
     fn pyib_list_append(id: F64, value: F64, tag: I32) -> Void;
+    // `xs[start:end] = ys`, the step-1 slice assignment `Inst::SetSlice`
+    // lowers to. The bounds clamp in the runtime; the value is a list-or-tuple
+    // id, whose elements are copied in.
+    fn pyib_list_set_slice(id: F64, start: F64, start_none: Bool, end: F64, end_none: Bool, value: F64) -> Void;
     fn pyib_slots_new(count: I32) -> F64;
     fn pyib_slots_free_all() -> Void;
     // One instance: an object row and the attribute storage that goes with it.
@@ -486,6 +495,22 @@ runtime_api! {
     fn pyib_list_free_all() -> Void;
     fn pyib_dict_free_all() -> Void;
     fn pyib_range_free_all() -> Void;
+    fn pyib_complex_free_all() -> Void;
+
+    // Complex arithmetic -- runtime/containers.c, *Complexes*. Every operation
+    // that returns a complex returns a fresh row the caller's `dst` names.
+    fn pyib_complex_new(re: F64, im: F64) -> F64;
+    fn pyib_complex_add(a: F64, b: F64) -> F64;
+    fn pyib_complex_sub(a: F64, b: F64) -> F64;
+    fn pyib_complex_mul(a: F64, b: F64) -> F64;
+    fn pyib_complex_div(a: F64, b: F64) -> F64;
+    fn pyib_complex_neg(a: F64) -> F64;
+    fn pyib_complex_pow_int(a: F64, n: I32) -> F64;
+    fn pyib_complex_abs(a: F64) -> F64;
+    fn pyib_complex_real(a: F64) -> F64;
+    fn pyib_complex_imag(a: F64) -> F64;
+    fn pyib_complex_equal(a: F64, b: F64) -> Bool;
+    fn pyib_complex_str(packed: F64) -> F64;
 
     // The P2 builtins -- runtime/builtins.c. Each is a loop or a format the
     // emitter used to have no form for, called with the value shape everything

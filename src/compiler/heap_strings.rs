@@ -193,6 +193,37 @@ pub(crate) fn emit_gc_init<'ctx>(
     // The object table needed a registration call here while it was the
     // generated module's. `collect.c` reads it directly now that it is the
     // runtime's own, so there is nothing to hand over.
+
+    // The function-defaults table: one payload per function index, each the
+    // packed id of the tuple the `def` built. Marked as a root, since nothing
+    // else names those tuples -- a global default (`bodies=SYSTEM`) would
+    // otherwise be swept at the first safepoint and the call that reads it back
+    // would read a recycled row.
+    {
+        let count = state.function_indices.len().max(1);
+        // The table is an array global; the runtime reads it as `const double *`,
+        // so hand over the address of its first element.
+        let first = unsafe {
+            state.builder.build_in_bounds_gep(
+                state.f64_type,
+                state.fn_defaults_ptr,
+                &[state.i32_type.const_zero(), state.i32_type.const_zero()],
+                "fn_defaults_elem0",
+            )
+        }
+        .map_err(builder_error)?;
+        state
+            .builder
+            .build_call(
+                state.rt.get("pyib_gc_register_defaults"),
+                &[
+                    first.into(),
+                    state.i32_type.const_int(count as u64, false).into(),
+                ],
+                "gc_defaults",
+            )
+            .map_err(builder_error)?;
+    }
     if state.uses_exceptions {
         state
             .builder
@@ -628,62 +659,6 @@ pub(crate) fn emit_to_string_runtime<'ctx>(
         .ok_or_else(|| "pyib_str_of returned void".to_owned())?
         .into_float_value();
     Ok(RuntimeValue::new(id, tag_const(state, TAG_STRING)))
-}
-
-/// Build a string by substituting `arg` (converted with `str()`) into a
-/// compile-time-constant `template` at its first `placeholder` occurrence.
-/// Used for `"..%s.." % x` and `"..{}..".format(x)` when the argument is only
-/// known at runtime.
-///
-/// The split happens here, where the template is a Rust `&str`; the copying is
-/// `pyib_str_format`. The two constant halves go across as pointers to module
-/// globals rather than string ids, because they are pieces of a template and
-/// were never interned -- see the note at the definition.
-pub(crate) fn emit_format_substitute<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    template: &str,
-    placeholder: &str,
-    arg: StackValueInfo<'ctx>,
-) -> Result<RuntimeValue<'ctx>, String> {
-    let Some(split) = template.find(placeholder) else {
-        return Err(format!("format template has no '{placeholder}' placeholder"));
-    };
-    let prefix = &template[..split];
-    let suffix = &template[split + placeholder.len()..];
-
-    let arg_string = emit_to_string(state, arg)?;
-
-    // An empty half still needs a valid pointer to hand over, and a zero-length
-    // memcpy from it never reads.
-    let half = |state: &CompilerState<'ctx>, text: &str, name: &str| {
-        state
-            .builder
-            .build_global_string_ptr(text, name)
-            .map(|global| global.as_pointer_value())
-            .map_err(builder_error)
-    };
-    let prefix_ptr = half(state, prefix, "fmt_prefix")?;
-    let suffix_ptr = half(state, suffix, "fmt_suffix")?;
-
-    let value = state
-        .builder
-        .build_call(
-            state.rt.get("pyib_str_format"),
-            &[
-                prefix_ptr.into(),
-                state.i32_type.const_int(prefix.len() as u64, false).into(),
-                arg_string.payload().into(),
-                suffix_ptr.into(),
-                state.i32_type.const_int(suffix.len() as u64, false).into(),
-            ],
-            "str_format",
-        )
-        .map_err(builder_error)?
-        .try_as_basic_value()
-        .basic()
-        .ok_or_else(|| "pyib_str_format returned void".to_owned())?
-        .into_float_value();
-    Ok(RuntimeValue::new(value, tag_const(state, TAG_STRING)))
 }
 
 /// `a + b` on two strings. `pyib_str_concat` in runtime/strings.c.

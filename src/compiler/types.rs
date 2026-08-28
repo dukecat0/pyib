@@ -146,6 +146,11 @@ pub(crate) const TAG_ENUM: u64 = 27;
 
 pub(crate) const TAG_IMAGE: u64 = 28;
 pub(crate) const TAG_NAMESPACE: u64 = 29;
+/// A Python `complex`. The payload is an id into the complex table in
+/// `runtime/containers.c` -- two number columns, no buffer -- so a row recycles
+/// exactly like a range's does. Arithmetic is runtime calls, and the collector
+/// marks the table like any other.
+pub(crate) const TAG_COMPLEX: u64 = 30;
 
 /// The NaN-box layout (DESIGN.md, *Values*).
 ///
@@ -638,6 +643,15 @@ pub(crate) struct CompilerState<'ctx> {
     /// dict instead of rejecting them.
     pub(crate) function_kwargs: HashMap<String, String>,
     pub(crate) function_defaults: HashMap<String, Vec<JsonValue>>,
+    /// Functions whose defaults are *not* compile-time constants -- a global
+    /// default (`def f(bodies=SYSTEM)`) -- mapped to how many defaults the
+    /// `def` built. A call site that omits one of those parameters reads the
+    /// tuple from the function-defaults table instead of folding a constant.
+    pub(crate) function_runtime_defaults: HashMap<String, usize>,
+    /// The function-defaults table: one payload slot per function index, 0
+    /// where the function has none. Written at each definition site, read by a
+    /// defaulted call, and marked as a collector root -- see collect.c.
+    pub(crate) fn_defaults_ptr: PointerValue<'ctx>,
     pub(crate) string_ids: HashMap<String, usize>,
     pub(crate) string_values: Vec<String>,
     pub(crate) uses_list: bool,
@@ -1433,6 +1447,9 @@ mod tests {
             ("VAR", super::TAG_VAR),
             ("ENUM", super::TAG_ENUM),
             ("IMAGE", super::TAG_IMAGE),
+            // 29 is TAG_NAMESPACE, which never reaches the runtime and so has
+            // no header define; COMPLEX takes 30 on both sides.
+            ("COMPLEX", super::TAG_COMPLEX),
         ];
 
         for (name, value) in expected {

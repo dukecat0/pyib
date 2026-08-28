@@ -188,6 +188,18 @@ fn binds_a_global(unit: &CodeUnit, opname: &str) -> bool {
     }
 }
 
+/// Whether any instruction of the unit binds `name` -- the check that keeps a
+/// compile-time spelling like `__name__` from shadowing a global the program
+/// really wrote.
+fn binds_name(unit: &CodeUnit, name: &str) -> bool {
+    unit.instructions.iter().any(|instruction| {
+        matches!(
+            instruction.opname.as_str(),
+            "STORE_NAME" | "STORE_GLOBAL" | "STORE_FAST"
+        ) && name_of(instruction).is_some_and(|bound| bound == name)
+    })
+}
+
 /// A pending callee, mirroring the emitter's `call_targets`.
 ///
 /// `PUSH_NULL` marks that a call is coming before the callable is known, and in
@@ -896,6 +908,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "IMPORT_NAME"
             | "IMPORT_FROM"
             | "BINARY_SLICE"
+            | "STORE_SLICE"
             | "MAKE_CELL"
             | "COPY_FREE_VARS"
             | "LOAD_DEREF"
@@ -2021,6 +2034,19 @@ fn const_from(instruction: &PyInstruction) -> Option<Const> {
             Some(Const::CodeObject(name.to_owned()))
         }
         JsonValue::String(text) => Some(Const::Str(text.clone())),
+        // A complex constant, tagged by the bridge -- see `normalize` there.
+        // Its `repr` would otherwise arrive as an ordinary string and `0j`
+        // would load as the text `"0j"`.
+        JsonValue::Object(map) => match map.get("__pyib_complex__") {
+            Some(JsonValue::Array(parts)) if parts.len() == 2 => {
+                let (re, im) = match (parts[0].as_f64(), parts[1].as_f64()) {
+                    (Some(re), Some(im)) => (re, im),
+                    _ => return None,
+                };
+                Some(Const::Complex(re, im))
+            }
+            _ => None,
+        },
         // Nests: a tuple constant may hold tuples.
         JsonValue::Array(items) => items
             .iter()
@@ -2312,6 +2338,19 @@ fn lower_inst(
                         return Ok(());
                     }
                     None => {}
+                }
+                // `__name__` is a compile-time fact: the unit's own module.
+                // CPython stores it like any global, but no program that never
+                // binds the name can tell the difference, and the constant
+                // folds the `if __name__ == "__main__":` guard away entirely.
+                if name == "__name__" && !binds_name(lowering.unit, "__name__") {
+                    let dst = lowering.func.new_value();
+                    lowering.func.block_mut(block).insts.push(Inst::Const {
+                        dst,
+                        value: Const::Str(lowering.unit.module.clone()),
+                    });
+                    lowering.push(dst);
+                    return Ok(());
                 }
                 if !binds_a_global(lowering.unit, &instruction.opname) {
                     return Err(lowering.refuse(
@@ -3130,6 +3169,33 @@ fn lower_inst(
             });
             lowering.push(dst);
         }
+        // `xs[a:b] = v`, the step-less form 3.12 emits for a slice assignment
+        // with no third bound. The stack is `[value, container, start, end]`,
+        // top last, with an omitted bound spelled as a `None` -- read off the
+        // operand's definition exactly as `BINARY_SLICE` reads its own. The
+        // value must be a list or a tuple, which the codegen checks by tag;
+        // here it is only gathered.
+        "STORE_SLICE" => {
+            let end = lowering.pop(instruction)?;
+            let start = lowering.pop(instruction)?;
+            let container = lowering.pop(instruction)?;
+            let value = lowering.pop(instruction)?;
+            let is_none = |lowering: &Lowering<'_>, value: ValueId| {
+                lowering.func.block(block).insts.iter().any(|inst| {
+                    matches!(inst, Inst::Const { dst, value: Const::None } if *dst == value)
+                })
+            };
+            let start_none = is_none(lowering, start);
+            let end_none = is_none(lowering, end);
+            lowering.func.block_mut(block).insts.push(Inst::SetSlice {
+                container,
+                start,
+                end,
+                value,
+                start_none,
+                end_none,
+            });
+        }
         // `xs[a:b:c]`. CPython builds a slice *object* and the emitter gives
         // it a compile-time id with allocas behind it -- all to carry three
         // values to the subscript that consumes them. Here they are values
@@ -3274,6 +3340,19 @@ fn lower_inst(
             let index = lowering.pop(instruction)?;
             let container = lowering.pop(instruction)?;
             let value = lowering.pop(instruction)?;
+            // A slice object on the index is `xs[a:b:c] = v`, whose third
+            // bound `SetSubscript` cannot carry. Refusing it beats storing
+            // through the marker -- a `Const None` at the subscript, which
+            // would silently write element zero. The step-less form does not
+            // come through here: 3.12 emits `STORE_SLICE` for it, above.
+            if let Some((marker, _)) = &lowering.pending_slice {
+                if *marker == index {
+                    return Err(lowering.refuse(
+                        Some(instruction),
+                        "a stepped slice assignment is not supported",
+                    ));
+                }
+            }
             lowering.func.block_mut(block).insts.push(Inst::SetSubscript {
                 container,
                 index,
@@ -3461,14 +3540,21 @@ fn lower_inst(
                 true => Some(lowering.pop(instruction)?),
                 false => None,
             };
-            // 0x01 defaults, 0x04 annotations. `collect_function_defaults` reads
-            // the defaults separately; annotations are erased. Both just need
-            // taking off the stack.
-            for mask in [0x01, 0x04] {
-                if flags & mask != 0 {
-                    lowering.pop(instruction)?;
-                }
+            // 0x04 annotations are erased. 0x01 defaults are the tuple the
+            // program built at the `def` -- captured rather than dropped, so
+            // codegen can store it where a call that omits the parameter reads
+            // it back. This is the runtime counterpart of what
+            // `collect_function_defaults` records for a *constant* tuple: a
+            // global default (`def f(bodies=SYSTEM)`) never reaches
+            // `MAKE_FUNCTION` as a constant, but the tuple on the stack here is
+            // exactly the value CPython would keep in the function object.
+            if flags & 0x04 != 0 {
+                lowering.pop(instruction)?;
             }
+            let defaults = match flags & 0x01 != 0 {
+                true => Some(lowering.pop(instruction)?),
+                false => None,
+            };
             // The code object's name is the bare function name; resolve it
             // against this module so the `MakeFunction` carries the qualname the
             // compile-time function index is keyed on.
@@ -3502,8 +3588,16 @@ fn lower_inst(
             let qualified = resolve_unit_instance(lowering, &qualified);
             let dst = lowering.func.new_value();
             let inst = match cells {
-                Some(cells) => Inst::MakeClosure { dst, func: qualified.clone(), cells },
-                None => Inst::MakeFunction { dst, func: qualified.clone() },
+                Some(cells) => {
+                    if defaults.is_some() {
+                        return Err(lowering.refuse(
+                            Some(instruction),
+                            "a closure with default arguments is not supported",
+                        ));
+                    }
+                    Inst::MakeClosure { dst, func: qualified.clone(), cells }
+                }
+                None => Inst::MakeFunction { dst, func: qualified.clone(), defaults },
             };
             lowering.func.block_mut(block).insts.push(inst);
             lowering.push(dst);

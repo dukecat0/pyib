@@ -30,6 +30,7 @@
 
 #include <math.h>
 #include <stdlib.h>
+#include <string.h>
 
 /* Matches INITIAL_LIST_TABLE_CAPACITY and friends in src/compiler/types.rs. */
 #define PYIB_INITIAL_LIST_TABLE_CAPACITY 256
@@ -280,6 +281,85 @@ void pyib_list_delete_at(double id_value, int32_t index) {
         tags[i - 1] = tags[i];
     }
     pyib_list_lengths[id] = length - 1;
+}
+
+/* `xs[start:end] = ys`, the step-1 slice assignment `STORE_SLICE` carries.
+ *
+ * Bounds follow CPython's: an omitted bound is its default, a negative one
+ * counts back from the length, and both clamp -- so `xs[-10:10] = ys` writes
+ * the whole list and `xs[5:2] = ys` writes nothing. The replacement may be any
+ * length: the tail shifts, which is what makes this an insert and a delete in
+ * one. The clamping happens in double space because the bounds arrive as
+ * doubles and casting an out-of-range double to int32 is undefined where the
+ * clamp that precedes it makes the cast merely exact.
+ */
+void pyib_list_set_slice(double id_value, double start_raw, bool start_none,
+                         double end_raw, bool end_none, double value_id) {
+    int32_t id = pyib_list_index(id_value);
+    int32_t length = pyib_list_lengths[id];
+
+    double start_d = start_none ? 0.0 : start_raw;
+    if (start_d < 0.0) {
+        start_d += (double)length;
+    }
+    if (start_d < 0.0) {
+        start_d = 0.0;
+    }
+    if (start_d > (double)length) {
+        start_d = (double)length;
+    }
+    double end_d = end_none ? (double)length : end_raw;
+    if (end_d < 0.0) {
+        end_d += (double)length;
+    }
+    if (end_d < 0.0) {
+        end_d = 0.0;
+    }
+    if (end_d > (double)length) {
+        end_d = (double)length;
+    }
+    int32_t start = (int32_t)start_d;
+    int32_t end = (int32_t)end_d;
+    if (end < start) {
+        end = start;
+    }
+
+    int32_t source = pyib_list_index(value_id);
+    int32_t source_length = pyib_list_lengths[source];
+
+    /* `xs[1:2] = xs`: the value being read is the list being written, so its
+     * elements are lifted out before the shift below moves them. Two different
+     * lists cannot alias -- each owns its buffer -- so only the self-assignment
+     * pays for the copy. Sized for one element even when empty, because
+     * `memcpy` of zero bytes still may not take a null pointer. */
+    double *copy_values = NULL;
+    int32_t *copy_tags = NULL;
+    if (source == id) {
+        copy_values = malloc((size_t)(source_length > 0 ? source_length : 1) * sizeof(double));
+        copy_tags = malloc((size_t)(source_length > 0 ? source_length : 1) * sizeof(int32_t));
+        memcpy(copy_values, pyib_list_value_ptrs[source], (size_t)source_length * sizeof(double));
+        memcpy(copy_tags, pyib_list_tag_ptrs[source], (size_t)source_length * sizeof(int32_t));
+    }
+
+    int32_t tail = length - end;
+    int32_t new_length = start + source_length + tail;
+    if (new_length > 0) {
+        pyib_list_reserve(id_value, new_length - 1);
+    }
+    /* Re-read after the reserve: growing the buffer can move it. */
+    double *values = pyib_list_value_ptrs[id];
+    int32_t *tags = pyib_list_tag_ptrs[id];
+
+    memmove(values + start + source_length, values + end, (size_t)tail * sizeof(double));
+    memmove(tags + start + source_length, tags + end, (size_t)tail * sizeof(int32_t));
+    const double *read_values = copy_values ? copy_values : pyib_list_value_ptrs[source];
+    const int32_t *read_tags = copy_tags ? copy_tags : pyib_list_tag_ptrs[source];
+    memcpy(values + start, read_values, (size_t)source_length * sizeof(double));
+    memcpy(tags + start, read_tags, (size_t)source_length * sizeof(int32_t));
+    pyib_list_lengths[id] = new_length;
+
+    free(copy_values);
+    free(copy_tags);
 }
 
 /* One element, so the value and its tag move together through the sort. */
@@ -1191,6 +1271,239 @@ double pyib_range_length(double id_value) {
         return floor((span - (step > 0 ? 1.0 : -1.0)) / step) + 1.0;
     }
     return 0.0;
+}
+
+/* ------------------------------------------------------------- complexes */
+
+/* A complex number is two numbers and a row, which makes it a range with one
+ * more column: no memory of its own beyond the row, generation-checked ids,
+ * and a sweep that hands rows back. The same history applies -- grow-only cost
+ * 16 B per `0j` a loop evaluated and never came down -- and the same fix, which
+ * is why `pyib_complex_new` bumps `pyib_gc_allocated` exactly as the range's
+ * does. `links` and `PYIB_RANGE_LIVE` say which rows are live, for the same
+ * reason the range's do.
+ *
+ * The layout mirrors the range table column for column, and the reason it does
+ * is the collector: `sweep` walks every table the same way, and one more table
+ * shaped like the rest is one more entry in that loop rather than a special
+ * case. */
+double *pyib_complex_res = NULL;
+double *pyib_complex_ims = NULL;
+uint32_t *pyib_complex_gens = NULL;
+int32_t *pyib_complex_links = NULL;
+int32_t pyib_next_complex_id = 0;
+int32_t pyib_complex_table_capacity = 0;
+static int32_t pyib_complex_free_head = -1;
+
+/* Matches PYIB_INITIAL_RANGE_TABLE_CAPACITY above: same table shape, same
+ * initial size. */
+#define PYIB_INITIAL_COMPLEX_TABLE_CAPACITY 256
+
+double pyib_complex_new(double re, double im) {
+    int32_t id = pyib_complex_free_head;
+    if (id >= 0) {
+        pyib_complex_free_head = pyib_complex_links[id];
+    } else {
+        id = pyib_next_complex_id;
+        if (id >= pyib_complex_table_capacity) {
+            int32_t capacity = grown_table_capacity(
+                pyib_complex_table_capacity, PYIB_INITIAL_COMPLEX_TABLE_CAPACITY);
+            pyib_complex_res = realloc(pyib_complex_res, (size_t)capacity * sizeof(double));
+            pyib_complex_ims = realloc(pyib_complex_ims, (size_t)capacity * sizeof(double));
+            pyib_complex_gens = realloc(pyib_complex_gens, (size_t)capacity * sizeof(uint32_t));
+            pyib_complex_links = realloc(pyib_complex_links, (size_t)capacity * sizeof(int32_t));
+            pyib_complex_table_capacity = capacity;
+        }
+        pyib_complex_gens[id] = 0;
+        pyib_next_complex_id = id + 1;
+    }
+    pyib_complex_links[id] = PYIB_RANGE_LIVE;
+    pyib_complex_res[id] = re;
+    pyib_complex_ims[id] = im;
+    pyib_gc_allocated++;
+    return pyib_id_pack((uint32_t)id, pyib_complex_gens[id]);
+}
+
+void pyib_complex_release(double packed) {
+    int32_t id = pyib_complex_index(packed);
+    if (pyib_complex_links[id] != PYIB_RANGE_LIVE) {
+        return; /* already free: a double release would list the row twice */
+    }
+    pyib_complex_gens[id] = (pyib_complex_gens[id] + 1) & (uint32_t)PYIB_ID_GEN_MASK;
+    pyib_complex_links[id] = pyib_complex_free_head;
+    pyib_complex_free_head = id;
+}
+
+void pyib_complex_free_all(void) {
+    free(pyib_complex_res);
+    free(pyib_complex_ims);
+    free(pyib_complex_gens);
+    free(pyib_complex_links);
+    pyib_complex_res = NULL;
+    pyib_complex_ims = NULL;
+    pyib_complex_gens = NULL;
+    pyib_complex_links = NULL;
+    pyib_next_complex_id = 0;
+    pyib_complex_table_capacity = 0;
+    pyib_complex_free_head = -1;
+}
+
+double pyib_complex_add(double a, double b) {
+    int32_t ia = pyib_complex_index(a);
+    int32_t ib = pyib_complex_index(b);
+    return pyib_complex_new(pyib_complex_res[ia] + pyib_complex_res[ib],
+                            pyib_complex_ims[ia] + pyib_complex_ims[ib]);
+}
+
+double pyib_complex_sub(double a, double b) {
+    int32_t ia = pyib_complex_index(a);
+    int32_t ib = pyib_complex_index(b);
+    return pyib_complex_new(pyib_complex_res[ia] - pyib_complex_res[ib],
+                            pyib_complex_ims[ia] - pyib_complex_ims[ib]);
+}
+
+double pyib_complex_mul(double a, double b) {
+    int32_t ia = pyib_complex_index(a);
+    int32_t ib = pyib_complex_index(b);
+    double ar = pyib_complex_res[ia], ai = pyib_complex_ims[ia];
+    double br = pyib_complex_res[ib], bi = pyib_complex_ims[ib];
+    return pyib_complex_new(ar * br - ai * bi, ar * bi + ai * br);
+}
+
+/* `z / w`, CPython's algorithm (Smith's): scale by whichever divisor component
+ * is larger so the products cannot overflow a double that the direct formula
+ * would. A zero divisor raises ZeroDivisionError in CPython; the runtime cannot
+ * build one, so this stops with a message rather than rendering an infinity
+ * that no part of the program wrote. */
+double pyib_complex_div(double a, double b) {
+    int32_t ia = pyib_complex_index(a);
+    int32_t ib = pyib_complex_index(b);
+    double br = pyib_complex_res[ib], bi = pyib_complex_ims[ib];
+    if (br == 0.0 && bi == 0.0) {
+        fprintf(stderr, "pyib: complex division by zero\n");
+        exit(1);
+    }
+    double ar = pyib_complex_res[ia], ai = pyib_complex_ims[ia];
+    if (fabs(br) >= fabs(bi)) {
+        double ratio = bi / br;
+        double denom = br + bi * ratio;
+        return pyib_complex_new((ar + ai * ratio) / denom, (ai - ar * ratio) / denom);
+    }
+    double ratio = br / bi;
+    double denom = br * ratio + bi;
+    return pyib_complex_new((ar * ratio + ai) / denom, (ai * ratio - ar) / denom);
+}
+
+double pyib_complex_neg(double a) {
+    int32_t ia = pyib_complex_index(a);
+    return pyib_complex_new(-pyib_complex_res[ia], -pyib_complex_ims[ia]);
+}
+
+/* `z ** n` for an integer exponent, which is what `c_powi` does: repeated
+ * multiplication, squaring where the bit allows. Every row this builds except
+ * the result is released here -- an intermediate the dst does not name has no
+ * site, so the instruction could never free them (MEMORY.md's second-round
+ * finding), and a `z ** 2` in a loop would otherwise grow the table 3 rows per
+ * iteration.
+ *
+ * A negative exponent is the reciprocal's positive power. CPython raises for a
+ * complex zero base; pyib's caller checks for it, which only it can do with the
+ * right message. */
+double pyib_complex_pow_int(double a, int32_t n) {
+    if (n < 0) {
+        int32_t id = pyib_complex_index(a);
+        double ar = pyib_complex_res[id], ai = pyib_complex_ims[id];
+        double denom = ar * ar + ai * ai;
+        double inverted = pyib_complex_new(ar / denom, -ai / denom);
+        /* Widened before negation: `-INT32_MIN` would overflow the cast. */
+        double out = pyib_complex_pow_int(inverted, (int32_t)(-(int64_t)n));
+        pyib_complex_release(inverted);
+        return out;
+    }
+    double out = pyib_complex_new(1.0, 0.0);
+    int32_t base_id = pyib_complex_index(a);
+    double base = pyib_complex_new(pyib_complex_res[base_id], pyib_complex_ims[base_id]);
+    while (n > 0) {
+        if (n & 1) {
+            double next = pyib_complex_mul(out, base);
+            pyib_complex_release(out);
+            out = next;
+        }
+        n >>= 1;
+        if (n > 0) {
+            double next = pyib_complex_mul(base, base);
+            pyib_complex_release(base);
+            base = next;
+        }
+    }
+    pyib_complex_release(base);
+    return out;
+}
+
+/* `abs(z)` -- the magnitude, a plain number. CPython uses `hypot`, which is
+ * what keeps a huge real part from overflowing a magnitude that fits. */
+double pyib_complex_abs(double a) {
+    int32_t id = pyib_complex_index(a);
+    return hypot(pyib_complex_res[id], pyib_complex_ims[id]);
+}
+
+double pyib_complex_real(double a) {
+    return pyib_complex_res[pyib_complex_index(a)];
+}
+
+double pyib_complex_imag(double a) {
+    return pyib_complex_ims[pyib_complex_index(a)];
+}
+
+int32_t pyib_complex_equal(double a, double b) {
+    int32_t ia = pyib_complex_index(a);
+    int32_t ib = pyib_complex_index(b);
+    return pyib_complex_res[ia] == pyib_complex_res[ib]
+        && pyib_complex_ims[ia] == pyib_complex_ims[ib];
+}
+
+/* `repr(z)`, which is also what `str(z)` gives: the real part first, the
+ * imaginary one suffixed `j`, parenthesised whenever the real part shows --
+ * CPython's `repr(complex(3, 4))` is `(3+4j)`, its `repr(complex(0, 4))` is
+ * `4j`. A part whose value is integral renders without the `.0` a float would
+ * carry, which is why the two renderers below.
+ *
+ * 64 bytes covers every shape: two 24-character number renderings, the sign,
+ * the `j` and the parentheses. */
+double pyib_complex_str(double packed) {
+    int32_t id = pyib_complex_index(packed);
+    double re = pyib_complex_res[id];
+    double im = pyib_complex_ims[id];
+    char buffer[64];
+    char *p = buffer;
+    /* One part is `pyib_format_int` when it is integral (3, not 3.0) and
+     * `pyib_format_number` otherwise, which is the shortest round-trip form. */
+    #define PYIB_APPEND_PART(out, value)                                            \
+        do {                                                                        \
+            double v_ = (value);                                                    \
+            if (v_ == floor(v_) && fabs(v_) < 1e18) {                               \
+                out += pyib_format_int(out, v_);                                    \
+            } else {                                                                \
+                out += pyib_format_number(out, v_);                                 \
+            }                                                                       \
+        } while (0)
+    if (re != 0.0) {
+        /* `(3+4j)`: the real part shows, and CPython parenthesises whenever it
+         * does. */
+        *p++ = '(';
+        PYIB_APPEND_PART(p, re);
+        *p++ = im >= 0.0 ? '+' : '-';
+        PYIB_APPEND_PART(p, fabs(im));
+        *p++ = 'j';
+        *p++ = ')';
+    } else {
+        /* `0j` and `4j`: no real part, no parentheses. */
+        PYIB_APPEND_PART(p, im);
+        *p++ = 'j';
+    }
+    #undef PYIB_APPEND_PART
+    *p = '\0';
+    return pyib_str_new(buffer, (int32_t)(p - buffer));
 }
 
 /* ---------------------------------------------------- attribute slots */

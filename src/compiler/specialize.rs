@@ -558,6 +558,13 @@ pub(crate) fn transfer_instruction(
             pop_stack(state);
             pop_stack(state);
         }
+        // `xs[a:b] = v`: value, container, start, end, and nothing back.
+        "STORE_SLICE" => {
+            pop_stack(state);
+            pop_stack(state);
+            pop_stack(state);
+            pop_stack(state);
+        }
         "LOAD_ATTR" => {
             if let Some(name) = extract_name(instruction) {
                 if matches!(

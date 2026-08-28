@@ -103,3 +103,55 @@ b = a[5:20]
 print(len(b))
 for x in b:
     print(x)
+
+# slice assignment, equal length
+a[1:3] = [9, 9]
+for x in a:
+    print(x)
+
+# slice assignment, longer replacement: the tail shifts right
+a[2:4] = [7, 8, 9, 10]
+for x in a:
+    print(x)
+
+# slice assignment, shorter replacement: the tail shifts left
+a[0:3] = [1]
+for x in a:
+    print(x)
+
+# slice assignment, empty replacement: a delete
+a[1:3] = []
+for x in a:
+    print(x)
+
+# slice assignment at the ends
+a[0:0] = [0]
+a[len(a):len(a)] = [99]
+for x in a:
+    print(x)
+
+# slice assignment with negative bounds and clamped ones
+a = [1, 2, 3, 4, 5]
+a[-2:] = [8, 8, 8]
+a[-99:99] = [0]
+for x in a:
+    print(x)
+
+# slice assignment from a tuple
+a = [1, 2, 3, 4]
+a[1:3] = (7, 7)
+for x in a:
+    print(x)
+
+# slice assignment from the list itself
+a = [1, 2, 3]
+a[1:2] = a
+for x in a:
+    print(x)
+
+# slice assignment in a function
+def splice(xs, i, v):
+    xs[i:i+1] = v
+    return xs
+
+print(splice([1, 2, 3], 1, [4, 5]))

@@ -581,6 +581,15 @@ static void render_value(pyib_render *r, double value, int32_t tag, int32_t repr
         print_array(r, value);
         return;
 
+    /* A complex renders through its own formatter, and repr and str are the
+     * same text for a complex -- CPython quotes neither. `render_bytes` takes
+     * the length rather than trusting a NUL the string table may not carry. */
+    case PYIB_TAG_COMPLEX: {
+        double text = pyib_complex_str(value);
+        render_bytes(r, pyib_str_buffer(text), pyib_str_length(text));
+        return;
+    }
+
     case PYIB_TAG_EXCEPTION:
         print_exception(r, value, repr);
         return;

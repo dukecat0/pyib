@@ -226,6 +226,7 @@ fn emit_numeric_result_tag<'ctx>(
 pub(crate) fn emit_binary_op<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
     symbol: &str,
 ) -> Result<(), String> {
     let rhs = pop_value_info(state, unit)?;
@@ -479,7 +480,7 @@ pub(crate) fn emit_binary_op<'ctx>(
     if matches!(symbol, "%" | "%=")
         && (lhs.known_string_id.is_some() || is_const_string_tag(state, lhs.runtime.tag()))
     {
-        let value = emit_percent_string_format(state, lhs, rhs)?;
+        let value = emit_percent_string_format(state, unit, instruction, lhs, rhs)?;
         return push_value(state, unit, value);
     }
 
@@ -1595,6 +1596,52 @@ pub(crate) fn emit_truthy<'ctx>(
                         state.i32_type.const_zero(),
                         "truthy_range",
                     )
+                    .map_err(builder_error)
+            }
+            // A complex is false exactly when both parts are zero -- `0j` is
+            // falsy, everything else truthy. The payload is a row id, so the
+            // parts are read out of the table.
+            TAG_COMPLEX => {
+                let re = state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_complex_real"),
+                        &[value.runtime.payload().into()],
+                        "truthy_complex_re",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "pyib_complex_real returned void".to_owned())?
+                    .into_float_value();
+                let im = state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_complex_imag"),
+                        &[value.runtime.payload().into()],
+                        "truthy_complex_im",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "pyib_complex_imag returned void".to_owned())?
+                    .into_float_value();
+                let zero = state.f64_type.const_float(0.0);
+                let re_zero = state
+                    .builder
+                    .build_float_compare(FloatPredicate::OEQ, re, zero, "truthy_re_zero")
+                    .map_err(builder_error)?;
+                let im_zero = state
+                    .builder
+                    .build_float_compare(FloatPredicate::OEQ, im, zero, "truthy_im_zero")
+                    .map_err(builder_error)?;
+                let both_zero = state
+                    .builder
+                    .build_and(re_zero, im_zero, "truthy_complex_zero")
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_not(both_zero, "truthy_complex")
                     .map_err(builder_error)
             }
             _ => Ok(bool_type.const_int(1, false)),

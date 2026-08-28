@@ -294,8 +294,501 @@ pub(crate) fn const_concat_text(
     ))
 }
 
+/// One conversion in a `%` template: the conversion character and, where the
+/// conversion takes one, the precision the template named.
+#[derive(Clone, Copy, Debug)]
+struct PercentSpec {
+    conversion: char,
+    precision: Option<usize>,
+}
+
+/// A `%` template split into literal pieces and conversions -- the percent
+/// counterpart of `split_format_template`, with CPython's rule that `%%` is a
+/// literal percent rather than a conversion.
+enum PercentPiece {
+    Literal(String),
+    Placeholder(PercentSpec),
+}
+
+/// Split a `%`-format template into its pieces.
+///
+/// What is supported is what ordinary code writes: the `s r d i u f F c`
+/// conversions, `%%`, and a `.`-precision on the fixed-point forms. Flags and
+/// a field width (`%-8s`, `%05.2f`) are CPython's next tier and are refused
+/// with a message naming which, per the rule that a refusal beats a subtly
+/// different answer -- a width pyib ignored would misrender, not fail.
+fn split_percent_template(template: &str) -> Result<Vec<PercentPiece>, String> {
+    const REFUSED_CONVERSIONS: &str = "eEgGxXoa";
+    let mut pieces = Vec::new();
+    let mut literal = String::new();
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            literal.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => literal.push('%'),
+            // `%(name)s` reads its arguments out of a mapping, which pyib does
+            // not model.
+            Some('(') => {
+                return Err("mapping format ('%(name)s') is not supported".to_owned())
+            }
+            Some(first) => {
+                // Whatever follows the `%` is either the conversion itself, a
+                // `.precision`, or a flag/width -- and pyib supports the first
+                // two only, so a flag or a width digit is refused with the
+                // shape named rather than ignored.
+                if "-+ #0123456789*".contains(first) {
+                    return Err(format!(
+                        "'%{first}' -- flags and field width in '%' formatting are not supported"
+                    ));
+                }
+                let precision = if first == '.' {
+                    let mut digits = String::new();
+                    while let Some(&digit) = chars.peek() {
+                        if digit.is_ascii_digit() {
+                            digits.push(digit);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    // CPython reads `%.f` as precision zero, not as a refusal.
+                    Some(digits.parse::<usize>().unwrap_or(0))
+                } else {
+                    None
+                };
+                let conversion = if first == '.' {
+                    match chars.next() {
+                        Some(conversion) => conversion,
+                        None => {
+                            return Err("format string ends with a lone '%'".to_owned());
+                        }
+                    }
+                } else {
+                    first
+                };
+                if precision.is_some() && !matches!(conversion, 'f' | 'F') {
+                    return Err(format!(
+                        "precision on '%{conversion}' is not supported"
+                    ));
+                }
+                if REFUSED_CONVERSIONS.contains(conversion) {
+                    return Err(format!(
+                        "'%{conversion}' is not a supported conversion"
+                    ));
+                }
+                if !matches!(conversion, 's' | 'r' | 'd' | 'i' | 'u' | 'f' | 'F' | 'c') {
+                    return Err(format!(
+                        "'%{conversion}' is not a conversion CPython defines"
+                    ));
+                }
+                // The literal accumulated before the `%` precedes the
+                // placeholder it belongs to, so it goes out first.
+                if !literal.is_empty() {
+                    pieces.push(PercentPiece::Literal(std::mem::take(&mut literal)));
+                }
+                pieces.push(PercentPiece::Placeholder(PercentSpec {
+                    conversion,
+                    precision,
+                }));
+            }
+            None => return Err("format string ends with a lone '%'".to_owned()),
+        }
+    }
+    if !literal.is_empty() {
+        pieces.push(PercentPiece::Literal(literal));
+    }
+    Ok(pieces)
+}
+
+/// The string a `%` conversion renders one argument into, ready to interleave
+/// with the template's literal pieces.
+fn emit_percent_arg<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    spec: &PercentSpec,
+    arg: StackValueInfo<'ctx>,
+) -> Result<StackValueInfo<'ctx>, String> {
+    let string_info = |runtime: RuntimeValue<'ctx>| StackValueInfo {
+        runtime,
+        known_tag: Some(TAG_STRING),
+        known_string_id: None,
+        known_argparser_id: None,
+        known_global_name: None,
+    };
+    match spec.conversion {
+        // `str(x)` of a string is x -- the argument goes through unchanged,
+        // which keeps a constant argument's id for the fold below.
+        's' if known_tag_of(arg) == Some(TAG_STRING) => Ok(arg),
+        's' => {
+            let text = emit_to_string(state, arg)?;
+            Ok(string_info(text))
+        }
+        // `repr(x)`, through the same dispatch the printer uses.
+        'r' => {
+            let id = state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_repr_of"),
+                    &[arg.runtime.payload().into(), arg.runtime.tag().into()],
+                    "percent_repr",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_repr_of returned void".to_owned())?
+                .into_float_value();
+            Ok(string_info(RuntimeValue::new(id, tag_const(state, TAG_STRING))))
+        }
+        'd' | 'i' | 'u' => {
+            let id = state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_str_percent_int"),
+                    &[arg.runtime.payload().into()],
+                    "percent_int",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_str_percent_int returned void".to_owned())?
+                .into_float_value();
+            Ok(string_info(RuntimeValue::new(id, tag_const(state, TAG_STRING))))
+        }
+        'f' | 'F' => {
+            let precision = state
+                .i32_type
+                .const_int(spec.precision.unwrap_or(6) as u64, false);
+            let id = state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_str_percent_fixed"),
+                    &[arg.runtime.payload().into(), precision.into()],
+                    "percent_fixed",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_str_percent_fixed returned void".to_owned())?
+                .into_float_value();
+            Ok(string_info(RuntimeValue::new(id, tag_const(state, TAG_STRING))))
+        }
+        // CPython renders an int as `chr(int)` and accepts a one-character
+        // string as itself. The string shape is a runtime fact -- the count is
+        // checked, and anything longer stops the program rather than rendering
+        // something else. The character form is `chr()`, whose value and
+        // limitations are the builtin's own.
+        'c' => {
+            if known_tag_of(arg) == Some(TAG_STRING) {
+                let count = state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_str_char_count"),
+                        &[arg.runtime.payload().into()],
+                        "percent_c_count",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "pyib_str_char_count returned void".to_owned())?
+                    .into_int_value();
+                let function = state
+                    .builder
+                    .get_insert_block()
+                    .and_then(|block| block.get_parent())
+                    .ok_or_else(|| "no current function for a '%c' conversion".to_owned())?;
+                let long_bb = state.context.append_basic_block(function, "percent_c_long");
+                let ok_bb = state.context.append_basic_block(function, "percent_c_ok");
+                let is_one = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        count,
+                        state.i32_type.const_int(1, false),
+                        "percent_c_is_one",
+                    )
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_conditional_branch(is_one, ok_bb, long_bb)
+                    .map_err(builder_error)?;
+                state.builder.position_at_end(long_bb);
+                emit_trap(state, "pyib: '%c' of a string with more than one character")?;
+                state.builder.position_at_end(ok_bb);
+                Ok(arg)
+            } else {
+                let id = state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_str_chr"),
+                        &[arg.runtime.payload().into()],
+                        "percent_chr",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "pyib_str_chr returned void".to_owned())?
+                    .into_float_value();
+                Ok(string_info(RuntimeValue::new(id, tag_const(state, TAG_STRING))))
+            }
+        }
+        other => Err(format!("'%{other}' has no converter here")),
+    }
+}
+
+/// Raise the TypeError CPython raises when a `%` template and its argument
+/// tuple disagree about the count. Mirrors the numeric-parse raise: built in
+/// the branch, transferred by the caller after. Which message is CPython's
+/// depends on whether the tuple came up short or long, so that is selected at
+/// runtime from the two interned texts.
+fn emit_percent_arity_raise<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    len: IntValue<'ctx>,
+    count: IntValue<'ctx>,
+) -> Result<(), String> {
+    if !state.uses_exceptions {
+        emit_trap(state, "pyib: '%' argument count does not match its placeholders")?;
+        return Ok(());
+    }
+    let short = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SLT,
+            len,
+            count,
+            "percent_args_short",
+        )
+        .map_err(builder_error)?;
+    let not_enough = string_id(state, "not enough arguments for format string")? as f64;
+    let not_all =
+        string_id(state, "not all arguments converted during string formatting")? as f64;
+    let text = state
+        .builder
+        .build_select(
+            short,
+            state.f64_type.const_float(not_enough),
+            state.f64_type.const_float(not_all),
+            "percent_arity_message",
+        )
+        .map_err(builder_error)?
+        .into_float_value();
+    let code = state.i32_type.const_int(EXC_CODE_EXCEPTION, false);
+    let instance = emit_construct_exception(
+        state,
+        unit,
+        code,
+        &[StackValueInfo {
+            runtime: RuntimeValue::new(text, tag_const(state, TAG_STRING)),
+            known_tag: Some(TAG_STRING),
+            known_string_id: None,
+            known_argparser_id: None,
+            known_global_name: None,
+        }],
+    )?;
+    let instance_id = emit_id_index(state, instance.payload(), "percent_arity_instance")?;
+    store_raised(state, code, instance_id)?;
+    emit_raise_transfer(state, unit, instruction)
+}
+
+/// The tuple form of a `%` format: `count` elements read out of the tuple, one
+/// per placeholder, after a runtime check that the counts agree -- CPython's
+/// `"%s %s" % (1,)` is a TypeError, and so is `"%s" % (1, 2)`.
+fn emit_percent_tuple_args<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    tuple: RuntimeValue<'ctx>,
+    count: usize,
+) -> Result<Vec<StackValueInfo<'ctx>>, String> {
+    let len = emit_list_length(state, unit, tuple)?;
+    let count_value = state.i32_type.const_int(count as u64, false);
+    let mismatch = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            len,
+            count_value,
+            "percent_args_count",
+        )
+        .map_err(builder_error)?;
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "no current function for a '%' format".to_owned())?;
+    let bad_bb = state.context.append_basic_block(function, "percent_args_bad");
+    let ok_bb = state.context.append_basic_block(function, "percent_args_ok");
+    state
+        .builder
+        .build_conditional_branch(mismatch, bad_bb, ok_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(bad_bb);
+    emit_percent_arity_raise(state, unit, instruction, len, count_value)?;
+    state.builder.position_at_end(ok_bb);
+
+    let mut args = Vec::with_capacity(count);
+    for index in 0..count {
+        let index_value = state.i32_type.const_int(index as u64, false);
+        let element = emit_list_load_index(state, unit, tuple, index_value)?;
+        args.push(StackValueInfo {
+            runtime: element,
+            known_tag: None,
+            known_string_id: None,
+            known_argparser_id: None,
+            known_global_name: None,
+        });
+    }
+    Ok(args)
+}
+
+/// The right-hand side of a `%` format whose tag did not settle: CPython
+/// unpacks a tuple and takes anything else as the single argument, and that is
+/// a runtime fact here. The tuple branch checks the count the way
+/// `emit_percent_tuple_args` does; the single branch is only legal with one
+/// placeholder, which is all the caller asks it for.
+fn emit_percent_arg_dispatch<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    arg: StackValueInfo<'ctx>,
+    count: usize,
+) -> Result<Vec<StackValueInfo<'ctx>>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "no current function for a '%' format".to_owned())?;
+    let is_tuple = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            arg.runtime.tag(),
+            tag_const(state, TAG_TUPLE),
+            "percent_rhs_is_tuple",
+        )
+        .map_err(builder_error)?;
+    let tuple_bb = state.context.append_basic_block(function, "percent_rhs_tuple");
+    let single_bb = state.context.append_basic_block(function, "percent_rhs_single");
+    let after_bb = state.context.append_basic_block(function, "percent_rhs_after");
+    state
+        .builder
+        .build_conditional_branch(is_tuple, tuple_bb, single_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(tuple_bb);
+    let tuple_args = emit_percent_tuple_args(state, unit, instruction, arg.runtime, count)?;
+    // The unpacked elements cross the join through allocas, one payload and
+    // one tag each -- the same shape the subscript dispatch joins on.
+    let slots: Vec<(PointerValue<'ctx>, PointerValue<'ctx>)> = (0..count)
+        .map(|index| {
+            Ok((
+                state
+                    .builder
+                    .build_alloca(state.f64_type, &format!("percent_arg{index}"))
+                    .map_err(builder_error)?,
+                state
+                    .builder
+                    .build_alloca(state.i32_type, &format!("percent_arg{index}_tag"))
+                    .map_err(builder_error)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    for (arg, (payload, tag)) in tuple_args.iter().zip(&slots) {
+        state
+            .builder
+            .build_store(*payload, arg.runtime.payload())
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(*tag, arg.runtime.tag())
+            .map_err(builder_error)?;
+    }
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(single_bb);
+    if count == 1 {
+        state
+            .builder
+            .build_store(slots[0].0, arg.runtime.payload())
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(slots[0].1, arg.runtime.tag())
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+    } else {
+        // CPython raises for a non-tuple on the right of a multi-placeholder
+        // format; every reachable message here is "not enough arguments".
+        emit_percent_arity_raise(
+            state,
+            unit,
+            instruction,
+            state.i32_type.const_int(1, false),
+            state.i32_type.const_int(count as u64, false),
+        )?;
+        // The raise transferred control away, so the join is reached only from
+        // the tuple branch.
+        state.builder.position_at_end(after_bb);
+        return Ok(args_from_slots(state, &slots)?);
+    }
+
+    state.builder.position_at_end(after_bb);
+    args_from_slots(state, &slots)
+}
+
+/// Read the dispatch's joined arguments back out of their slots.
+fn args_from_slots<'ctx>(
+    state: &CompilerState<'ctx>,
+    slots: &[(PointerValue<'ctx>, PointerValue<'ctx>)],
+) -> Result<Vec<StackValueInfo<'ctx>>, String> {
+    let mut args = Vec::with_capacity(slots.len());
+    for (payload, tag) in slots {
+        let payload = state
+            .builder
+            .build_load(state.f64_type, *payload, "percent_arg_value")
+            .map_err(builder_error)?
+            .into_float_value();
+        let tag = state
+            .builder
+            .build_load(state.i32_type, *tag, "percent_arg_tag")
+            .map_err(builder_error)?
+            .into_int_value();
+        args.push(StackValueInfo {
+            runtime: RuntimeValue::new(payload, tag),
+            known_tag: None,
+            known_string_id: None,
+            known_argparser_id: None,
+            known_global_name: None,
+        });
+    }
+    Ok(args)
+}
+
+/// `"%..." % args`, CPython's percent formatting.
+///
+/// The template is a compile-time constant, split here into literal pieces and
+/// conversions; the pieces interleave with each argument converted per its
+/// conversion (`str`, `repr`, the integer form, the fixed-point form or
+/// `chr`), and the whole is concatenated by `emit_string_parts`, which folds
+/// when every piece turned out constant.
+///
+/// The argument side follows CPython's shape: a tuple is unpacked, one element
+/// per placeholder with the counts checked at runtime; a list is *one*
+/// argument, not a sequence of them; any other value is the single argument.
 pub(crate) fn emit_percent_string_format<'ctx>(
     state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
     template: StackValueInfo<'ctx>,
     arg: StackValueInfo<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
@@ -305,16 +798,48 @@ pub(crate) fn emit_percent_string_format<'ctx>(
     else {
         return Err("format template must be a known string constant".to_owned());
     };
-    if let Some(arg_id) = arg
-        .known_string_id
-        .or_else(|| const_string_id(state, arg.runtime.payload()))
-    {
-        let rendered = state.string_values[template_id].replace("%s", &state.string_values[arg_id]);
-        return runtime_string_value(state, string_id(state, &rendered)?);
-    }
-    // The argument is only known at runtime; substitute on the heap.
     let template_text = state.string_values[template_id].clone();
-    emit_format_substitute(state, &template_text, "%s", arg)
+    let pieces = split_percent_template(&template_text)?;
+    let specs: Vec<PercentSpec> = pieces
+        .iter()
+        .filter_map(|piece| match piece {
+            PercentPiece::Placeholder(spec) => Some(*spec),
+            PercentPiece::Literal(_) => None,
+        })
+        .collect();
+    if specs.is_empty() {
+        return Err("format template has no placeholders for its arguments".to_owned());
+    }
+    let count = specs.len();
+
+    let args: Vec<StackValueInfo<'ctx>> = match known_tag_of(arg) {
+        Some(TAG_TUPLE) => {
+            emit_percent_tuple_args(state, unit, instruction, arg.runtime, count)?
+        }
+        Some(_) => {
+            if count != 1 {
+                return Err(format!(
+                    "format template has {count} placeholders but the argument is not a tuple"
+                ));
+            }
+            vec![arg]
+        }
+        None => emit_percent_arg_dispatch(state, unit, instruction, arg, count)?,
+    };
+
+    let mut parts: Vec<StackValueInfo<'ctx>> = Vec::with_capacity(pieces.len() + count);
+    let mut arg_index = 0;
+    for piece in &pieces {
+        match piece {
+            PercentPiece::Literal(text) => parts.push(literal_string_info(state, text)?),
+            PercentPiece::Placeholder(spec) => {
+                let converted = emit_percent_arg(state, spec, args[arg_index])?;
+                parts.push(converted);
+                arg_index += 1;
+            }
+        }
+    }
+    emit_string_parts(state, parts)
 }
 
 pub(crate) fn emit_string_format<'ctx>(

@@ -371,6 +371,14 @@ pub(crate) fn infer_unit_return_tag(
                 let _ = stack.pop();
                 let _ = stack.pop();
             }
+            // `xs[a:b] = v`: value, container, start, end on the stack, and
+            // nothing comes back.
+            "STORE_SLICE" => {
+                let _ = stack.pop();
+                let _ = stack.pop();
+                let _ = stack.pop();
+                let _ = stack.pop();
+            }
             "LOAD_ATTR" | "LOAD_METHOD" => {
                 let receiver_tag = stack.pop().flatten();
                 if let Some(name) = extract_name(instruction) {

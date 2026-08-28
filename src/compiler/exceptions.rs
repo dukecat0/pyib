@@ -109,6 +109,10 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         // of a message finished at runtime rather than the whole of one.
         "invalid literal for int() with base 10: ",
         "could not convert string to float: ",
+        // `%` formatting whose argument count disagrees with its placeholders.
+        // CPython's wording, both TypeError.
+        "not enough arguments for format string",
+        "not all arguments converted during string formatting",
     ]
 }
 
@@ -1170,7 +1174,7 @@ pub(crate) fn emit_binary_op_checked<'ctx>(
     instruction: &PyInstruction,
     symbol: String,
 ) -> Result<(), String> {
-    emit_binary_op(state, unit, &symbol)?;
+    emit_binary_op(state, unit, instruction, &symbol)?;
     if state.uses_exceptions && is_division_symbol(&symbol) {
         emit_propagation_check(state, unit, instruction)?;
     }

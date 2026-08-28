@@ -1510,6 +1510,36 @@ double pyib_str_from_number(double value) {
     return pyib_str_adopt(buffer, written);
 }
 
+/* `"%f" % v` and `"%.*f" % v`: CPython's fixed-point form, which is exactly
+ * libc's `%.*f` -- fixed decimals, six when the template named none, rounded
+ * the way the platform's printf rounds. `nan` and the infinities render as
+ * CPython's lowercase forms, which C's spell out the same way. */
+double pyib_str_percent_fixed(double value, int32_t precision) {
+    int written = snprintf(NULL, 0, "%.*f", precision, value);
+    if (written < 0) {
+        written = 0;
+    }
+    char *buffer = pyib_str_alloc(written + 1);
+    snprintf(buffer, (size_t)written + 1, "%.*f", precision, value);
+    return pyib_str_adopt(buffer, (int32_t)written);
+}
+
+/* `"%i" % v` / `"%d" % v`: the integer form. CPython renders the operand the
+ * way `int()` converts it -- a float truncates toward zero -- and pyib's
+ * numbers are doubles, so the render is that truncation's decimal. A NaN or an
+ * infinity has no integer form and CPython raises for them; the emitter leaves
+ * programs that can reach this to the trap, and this stops with a message
+ * rather than casting a value the cast's behaviour is undefined for. */
+double pyib_str_percent_int(double value) {
+    if (isnan(value) || isinf(value) || value > 9.0e18 || value < -9.0e18) {
+        fprintf(stderr, "pyib: '%%d' of a number with no integer form\n");
+        exit(1);
+    }
+    char buffer[32];
+    int32_t written = (int32_t)snprintf(buffer, sizeof(buffer), "%lld", (long long)value);
+    return pyib_str_new(buffer, written);
+}
+
 /* `"pre%spost" % x` and `"pre{}post".format(x)` where `x` is only known at
  * runtime. The emitter has already split the template at its placeholder and
  * converted the argument with `str()`.

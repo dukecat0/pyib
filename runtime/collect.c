@@ -86,6 +86,16 @@ static const int32_t *pyib_gc_exc_current_value = NULL;
  * its own root, by pointer to the index the generated module stores it under. */
 static const int32_t *pyib_gc_env_dict = NULL;
 
+/* Function defaults: one payload per plain function, the packed id of the
+ * tuple its `def` built, 0 where the function has none. The generated module
+ * writes each slot at the definition site -- the one moment CPython evaluates
+ * defaults -- and a call that omits a defaulted parameter reads the slot back.
+ * Nothing else names those tuples, so this is a root of its own: without it a
+ * global default (`bodies=SYSTEM`) is swept at the first safepoint and the call
+ * reads a recycled row. */
+static const double *pyib_gc_fn_defaults = NULL;
+static int32_t pyib_gc_fn_defaults_count = 0;
+
 /* Generator frames. Every one of these is the address of an internal global in
  * the generated module rather than a table this file can name, and it has to be
  * the address of the *global* because the tables move: they are realloc'd as
@@ -146,6 +156,11 @@ void pyib_gc_register_exceptions(double *const *messages, double *const *args,
 
 void pyib_gc_register_environ(const int32_t *env_dict_index) {
     pyib_gc_env_dict = env_dict_index;
+}
+
+void pyib_gc_register_defaults(const double *defaults, int32_t count) {
+    pyib_gc_fn_defaults = defaults;
+    pyib_gc_fn_defaults_count = count;
 }
 
 void pyib_gc_register_generators(double ***values, int32_t ***tags, int32_t **kinds,
@@ -230,6 +245,9 @@ typedef struct {
      * bitmap is only ever read by the sweep -- but the sweep needs it, because
      * a range in a module global is as live as any list there. */
     uint8_t *ranges;
+    /* A complex is two numbers and a row, which is a range with one more
+     * column -- same sweep story, same reason the bitmap exists. */
+    uint8_t *complexes;
     /* Exceptions are swept now that their table has a free list. The bitmap is
      * also what terminates the trace: `e.__cause__` can be another exception,
      * and without somewhere to record having been here a cause cycle would not
@@ -411,9 +429,16 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         return;
     case PYIB_TAG_RANGE:
         /* Marked, not walked: a range holds start, end and step and no ids, so
-         * there is nothing behind it to recurse into. */
+         * there is nothing here to recurse into. */
         if (id >= 0 && id < pyib_next_range_id) {
             mark_bit(marks->ranges, id);
+        }
+        return;
+    case PYIB_TAG_COMPLEX:
+        /* The same answer as a range's: two numbers and a row, nothing to
+         * walk. */
+        if (id >= 0 && id < pyib_next_complex_id) {
+            mark_bit(marks->complexes, id);
         }
         return;
     case PYIB_TAG_EXCEPTION:
@@ -508,6 +533,15 @@ static void mark_roots(PyibMarks *marks) {
      * whole program and is never recycled). */
     if (pyib_gc_env_dict != NULL && *pyib_gc_env_dict >= 0) {
         mark_value(marks, (double)(uint32_t)*pyib_gc_env_dict, PYIB_TAG_DICT);
+    }
+    /* The function-defaults tuples. A zero slot is a function without
+     * defaults -- ids are never 0 -- and marking a tuple walks every element,
+     * so a default of `SYSTEM` keeps the dict alive. */
+    for (int32_t i = 0; i < pyib_gc_fn_defaults_count; i++) {
+        double packed = pyib_gc_fn_defaults[i];
+        if (packed != 0.0) {
+            mark_value(marks, packed, PYIB_TAG_TUPLE);
+        }
     }
     /* Every row a region is holding for a frame that has not exited. At a
      * module-body safepoint there is no such frame, so this is empty -- it is
@@ -703,6 +737,16 @@ static int32_t sweep(PyibMarks *marks) {
         }
         pyib_range_release(pyib_id_pack((uint32_t)id, pyib_range_gens[id]));
     }
+    for (int32_t id = 0; id < pyib_next_complex_id; id++) {
+        if (pyib_complex_links[id] != PYIB_RANGE_LIVE) {
+            continue;
+        }
+        if (is_marked(marks->complexes, id)) {
+            live++;
+            continue;
+        }
+        pyib_complex_release(pyib_id_pack((uint32_t)id, pyib_complex_gens[id]));
+    }
     live += sweep_exceptions(marks);
     live += sweep_generators(marks);
     return live;
@@ -726,11 +770,12 @@ static void collect(void) {
     marks.slots = bitmap(pyib_next_slots_id);
     marks.objects = bitmap(pyib_next_object_id);
     marks.ranges = bitmap(pyib_next_range_id);
+    marks.complexes = bitmap(pyib_next_complex_id);
     marks.exceptions = bitmap(pyib_gc_next_exc_id != NULL ? *pyib_gc_next_exc_id : 0);
     marks.generators = bitmap(pyib_gc_gen_next_id != NULL ? *pyib_gc_gen_next_id : 0);
     if (marks.lists == NULL || marks.dicts == NULL || marks.sets == NULL
         || marks.arrays == NULL || marks.strings == NULL || marks.slots == NULL
-        || marks.objects == NULL || marks.ranges == NULL || marks.exceptions == NULL
+        || marks.objects == NULL || marks.ranges == NULL || marks.complexes == NULL || marks.exceptions == NULL
         || marks.generators == NULL) {
         /* No bitmap, no mark, and sweeping without one would free everything.
          * Skipping the collection leaks; that is the safe direction. */
@@ -742,6 +787,7 @@ static void collect(void) {
         free(marks.slots);
         free(marks.objects);
         free(marks.ranges);
+        free(marks.complexes);
         free(marks.exceptions);
         free(marks.generators);
         return;
@@ -758,6 +804,7 @@ static void collect(void) {
     free(marks.slots);
     free(marks.objects);
     free(marks.ranges);
+    free(marks.complexes);
     free(marks.exceptions);
     free(marks.generators);
 

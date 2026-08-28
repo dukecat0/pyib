@@ -336,6 +336,7 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         Tag::None => Some(TAG_NONE),
         Tag::Int => Some(TAG_INT),
         Tag::Float => Some(TAG_FLOAT),
+        Tag::Complex => Some(TAG_COMPLEX),
         // Numeric but of unknown kind, so there is no single tag to hand out.
         // All three answered TAG_FLOAT while that was the only number tag.
         Tag::Number => None,
@@ -1368,6 +1369,12 @@ ir::Inst::GetIter { iterable, .. } => {
                             args.len()
                         ));
                     }
+                    if matches!(builtin, ir::Builtin::Complex) && args.len() != 2 {
+                        return Err(format!(
+                            "complex() takes two arguments, got {}",
+                            args.len()
+                        ));
+                    }
                     // `min`/`max` take a sequence or two values, and the two
                     // forms emit differently (`emit_pair_min_max` vs
                     // `emit_list_min_max`), so the arity is checked and then
@@ -1401,6 +1408,8 @@ ir::Inst::GetIter { iterable, .. } => {
                             | ir::Builtin::Max
                             | ir::Builtin::Map
                             | ir::Builtin::Next
+                            // `complex(re, im)`: the two-argument form only.
+                            | ir::Builtin::Complex
                     ) && args.len() != 1
                     {
                         return Err(format!(
@@ -2474,6 +2483,9 @@ fn inst_can_allocate(tags: &ir::tags::TagInfo, inst: &ir::Inst) -> bool {
         | ir::Inst::MakeGenerator { .. }
         | ir::Inst::MakeClosure { .. }
         | ir::Inst::MakeRange { .. }
+        // A complex constant is a row in the complex table -- the same
+        // allocation a `MakeRange` is, one column wider.
+        | ir::Inst::Const { value: ir::Const::Complex(..), .. }
         | ir::Inst::FormatValue { .. }
         | ir::Inst::BuildString { .. }
         | ir::Inst::Slice { .. }
@@ -2505,18 +2517,25 @@ fn inst_can_allocate(tags: &ir::tags::TagInfo, inst: &ir::Inst) -> bool {
                 | ir::tags::Tag::Array
                 | ir::tags::Tag::Set
         ),
-        // String concatenation and set/array algebra build a fresh container.
-        // A result the lattice proves numeric is the one shape that cannot.
+        // String concatenation and set/array/complex algebra build a fresh
+        // container. A result the lattice proves numeric is the one shape that
+        // cannot.
         ir::Inst::Bin { dst, lhs, rhs, .. } => {
             !matches!(
                 tags.tag(*dst),
                 ir::tags::Tag::Int | ir::tags::Tag::Float | ir::tags::Tag::Bool
             ) || matches!(
                 tags.tag(*lhs),
-                ir::tags::Tag::Str | ir::tags::Tag::Set | ir::tags::Tag::Array
+                ir::tags::Tag::Str
+                    | ir::tags::Tag::Set
+                    | ir::tags::Tag::Array
+                    | ir::tags::Tag::Complex
             ) || matches!(
                 tags.tag(*rhs),
-                ir::tags::Tag::Str | ir::tags::Tag::Set | ir::tags::Tag::Array
+                ir::tags::Tag::Str
+                    | ir::tags::Tag::Set
+                    | ir::tags::Tag::Array
+                    | ir::tags::Tag::Complex
             )
         }
         // An array comparison yields an array of bools.
@@ -3023,19 +3042,51 @@ fn emit_inst<'ctx>(
         // generator or a class body has no index -- the former is called by
         // name and never read as a value, the latter is consumed by the class
         // creation -- so those keep the placeholder the emitter pushed.
-        ir::Inst::MakeFunction { dst, func: qualname } => {
+        ir::Inst::MakeFunction { dst, func: qualname, defaults } => {
             match state.function_indices.get(qualname).copied() {
-                Some(index) => values.insert(
-                    *dst,
-                    RuntimeValue::new(
-                        state.f64_type.const_float(index as f64),
-                        tag_const(state, TAG_FUNCTION),
-                    ),
-                ),
-                None => values.insert(
-                    *dst,
-                    RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_FLOAT)),
-                ),
+                Some(index) => {
+                    // The defaults tuple the `def` built goes into the
+                    // function-defaults table, one slot per function index.
+                    // The collector marks the table as a root, so the tuple --
+                    // and whatever it names -- lives as long as the program,
+                    // which is CPython's rule: defaults are evaluated once, at
+                    // the definition, and every defaulted call reads that value.
+                    if let Some(defaults) = defaults {
+                        let tuple = lookup(values, *defaults, &func.name)?;
+                        let slot = unsafe {
+                            state.builder.build_in_bounds_gep(
+                                state.f64_type,
+                                state.fn_defaults_ptr,
+                                &[state.i32_type.const_int(index, false)],
+                                "fn_defaults_slot",
+                            )
+                        }
+                        .map_err(builder_error)?;
+                        state
+                            .builder
+                            .build_store(slot, tuple.payload())
+                            .map_err(builder_error)?;
+                    }
+                    values.insert(
+                        *dst,
+                        RuntimeValue::new(
+                            state.f64_type.const_float(index as f64),
+                            tag_const(state, TAG_FUNCTION),
+                        ),
+                    );
+                }
+                None => {
+                    // A generator has no function index -- it is called by
+                    // name, never held as a value -- so there is no slot for
+                    // its defaults and the tuple is dropped. Constant defaults
+                    // for a generator bind through `function_defaults` at the
+                    // call site; a *runtime* default on a generator is refused
+                    // there instead, which is the shape that always was.
+                    values.insert(
+                        *dst,
+                        RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_FLOAT)),
+                    );
+                }
             };
         }
         // A closure: the same compile-time index a `MakeFunction` produces,
@@ -3100,6 +3151,30 @@ fn emit_inst<'ctx>(
             if tags.tag(*obj) == ir::tags::Tag::Array {
                 let value = emit_array_attribute(state, scratch, name, receiver)?;
                 values.insert(*dst, value);
+                return Ok(());
+            }
+            // A complex's attributes are its two parts, read out of the row.
+            // `z.real` is a float however integral it looks -- the `.0` CPython
+            // shows is real.
+            if tags.tag(*obj) == ir::tags::Tag::Complex {
+                let helper = match name.as_str() {
+                    "real" => "pyib_complex_real",
+                    "imag" => "pyib_complex_imag",
+                    other => return Err(format!("a complex has no attribute '{other}'")),
+                };
+                let part = state
+                    .builder
+                    .build_call(
+                        state.rt.get(helper),
+                        &[receiver.payload().into()],
+                        "complex_part",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| format!("{helper} returned void"))?
+                    .into_float_value();
+                values.insert(*dst, RuntimeValue::new(part, tag_const(state, TAG_FLOAT)));
                 return Ok(());
             }
             // A `@property` is a method body wearing an attribute's clothes, so
@@ -3370,6 +3445,19 @@ fn emit_inst<'ctx>(
                     return Ok(());
                 }
             }
+            // Complex arithmetic, one operator at a time over the complex
+            // table. Either operand being complex decides it -- the other is a
+            // number and is coerced, which is CPython's rule for `z * 2`. Ops
+            // with no complex meaning refuse here, where the operator can be
+            // named.
+            if tags.tag(lhs_id) == ir::tags::Tag::Complex
+                || tags.tag(rhs_id) == ir::tags::Tag::Complex
+            {
+                let result = emit_complex_binary(state, op.symbol(), lhs, rhs)?;
+                region.track(state, *dst, result)?;
+                values.insert(*dst, result);
+                return Ok(());
+            }
             // Flag algebra, before the value-unwrap below would flatten both
             // sides to plain ints and lose the tag (ENUM.md Stage 4): `P.R |
             // P.W` folds to a composite pseudo-member whose payload carries
@@ -3461,6 +3549,50 @@ fn emit_inst<'ctx>(
                     values.insert(*dst, result);
                     return Ok(());
                 }
+            }
+            // Complex equality is both parts equal; `z == w` gives a bool like
+            // any scalar. Ordering a complex is a TypeError, so only Eq/Ne are
+            // accepted -- anything else refuses, naming the operator.
+            if tags.tag(*lhs_id) == ir::tags::Tag::Complex
+                || tags.tag(*rhs_id) == ir::tags::Tag::Complex
+            {
+                if !matches!(op, ir::CmpOp::Eq | ir::CmpOp::Ne) {
+                    return Err(format!(
+                        "'{}' on a complex is not supported",
+                        op.symbol()
+                    ));
+                }
+                let (left, right) = coerce_complex_pair(state, (lhs, rhs))?;
+                let equal = state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_complex_equal"),
+                        &[left.payload().into(), right.payload().into()],
+                        "complex_eq",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "pyib_complex_equal returned void".to_owned())?
+                    .into_int_value();
+                let bit = match op {
+                    ir::CmpOp::Ne => state
+                        .builder
+                        .build_not(equal, "complex_ne")
+                        .map_err(builder_error)?,
+                    _ => equal,
+                };
+                values.insert(
+                    *dst,
+                    RuntimeValue::new(
+                        state
+                            .builder
+                            .build_unsigned_int_to_float(bit, state.f64_type, "complex_eq_bit")
+                            .map_err(builder_error)?,
+                        tag_const(state, TAG_BOOL),
+                    ),
+                );
+                return Ok(());
             }
             // Flag equality against a bare number (ENUM.md Stage 4):
             // an IntFlag member *is* an int, so `Q.A == 1` and `qab == 3`
@@ -3898,6 +4030,35 @@ fn emit_inst<'ctx>(
         }
         ir::Inst::Un { dst, op, val } => {
             let operand = lookup(values, *val, &func.name)?;
+            // `-z` on a complex negates both parts through the table; `~z` has
+            // no meaning and the invert arm below would read the row id as a
+            // number, so it refuses before that.
+            if tags.tag(*val) == ir::tags::Tag::Complex {
+                if *op == ir::UnOp::Invert {
+                    return Err("'~' on a complex is not supported".to_owned());
+                }
+                if *op == ir::UnOp::Not {
+                    return Err("'not' on a complex is not supported".to_owned());
+                }
+                let id = state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_complex_neg"),
+                        &[operand.payload().into()],
+                        "complex_neg",
+                    )
+                    .map_err(builder_error)?
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| "pyib_complex_neg returned void".to_owned())?
+                    .into_float_value();
+                region.track(state, *dst, RuntimeValue::new(id, tag_const(state, TAG_COMPLEX)))?;
+                values.insert(
+                    *dst,
+                    RuntimeValue::new(id, tag_const(state, TAG_COMPLEX)),
+                );
+                return Ok(());
+            }
             // `~flag` inverts within the bits the class claims, folding to a
             // composite (ENUM.md Stage 4): `~P.R` is `<P.W|X: 6>`.
             if *op == ir::UnOp::Invert {
@@ -4083,6 +4244,57 @@ fn emit_inst<'ctx>(
             push_value_info(state, scratch, tagged_by(container_value, tags, *container))?;
             push_value_info(state, scratch, tagged_by(index_value, tags, *index))?;
             emit_store_subscr(state, scratch, &placeholder_instruction("STORE_SUBSCR", 0))?;
+        }
+        ir::Inst::SetSlice { container, start, end, value, start_none, end_none } => {
+            let container_value = lookup(values, *container, &func.name)?;
+            let value_v = lookup(values, *value, &func.name)?;
+            // The runtime helper walks the list tables, so both operands are
+            // checked by lattice tag before any of it runs. An allow-list per
+            // operand, because the refusal must be loud rather than a list
+            // table indexed by a string id -- the same misroute a settled
+            // receiver prevents on the read path.
+            match tags.tag(*container) {
+                ir::tags::Tag::List | ir::tags::Tag::Top | ir::tags::Tag::Bottom => {}
+                other => {
+                    return Err(format!(
+                        "slice assignment into a {other:?} is not supported"
+                    ));
+                }
+            }
+            match tags.tag(*value) {
+                ir::tags::Tag::List
+                | ir::tags::Tag::Tuple
+                | ir::tags::Tag::Top
+                | ir::tags::Tag::Bottom => {}
+                other => {
+                    return Err(format!(
+                        "slice assignment needs a list or a tuple, not a {other:?}"
+                    ));
+                }
+            }
+            let start_value = lookup(values, *start, &func.name)?;
+            let end_value = lookup(values, *end, &func.name)?;
+            let flag = |omitted: &bool| {
+                state
+                    .context
+                    .bool_type()
+                    .const_int(u64::from(*omitted), false)
+            };
+            state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_list_set_slice"),
+                    &[
+                        container_value.payload().into(),
+                        start_value.payload().into(),
+                        flag(start_none).into(),
+                        end_value.payload().into(),
+                        flag(end_none).into(),
+                        value_v.payload().into(),
+                    ],
+                    "list_set_slice",
+                )
+                .map_err(builder_error)?;
         }
         ir::Inst::BuildConstKeyMap { dst, keys, values: items } => {
             for item in items {
@@ -5303,34 +5515,74 @@ fn emit_inst<'ctx>(
                         tag_const(state, if want_int { TAG_INT } else { TAG_FLOAT }),
                     )
                 }
-                ir::Builtin::Abs => {
-                    let kind = match known_tag_of(tags.tag(args[0])) {
-                        Some(TAG_INT) | Some(TAG_BOOL) => tag_const(state, TAG_INT),
-                        Some(TAG_FLOAT) => tag_const(state, TAG_FLOAT),
-                        _ => bound[0].runtime.tag(),
-                    };
-                    let value = bound[0].runtime.payload();
-                    let neg = state
+                // `complex(re, im)`: a fresh row. The one-argument form was
+                // refused at lowering, so exactly two arguments arrive.
+                ir::Builtin::Complex => {
+                    if bound.len() != 2 {
+                        return Err("complex() takes exactly two arguments".to_owned());
+                    }
+                    let re = bound[0].runtime.payload();
+                    let im = bound[1].runtime.payload();
+                    let id = state
                         .builder
-                        .build_float_neg(value, "ir_abs_neg")
-                        .map_err(builder_error)?;
-                    let is_negative = state
-                        .builder
-                        .build_float_compare(
-                            FloatPredicate::OLT,
-                            value,
-                            state.f64_type.const_float(0.0),
-                            "ir_abs_is_negative",
+                        .build_call(
+                            state.rt.get("pyib_complex_new"),
+                            &[re.into(), im.into()],
+                            "complex_new",
                         )
-                        .map_err(builder_error)?;
-                    RuntimeValue::new(
-                        state
-                        .builder
-                        .build_select(is_negative, neg, value, "ir_abs")
                         .map_err(builder_error)?
-                        .into_float_value(),
-                        kind,
-                    )
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| "pyib_complex_new returned void".to_owned())?
+                        .into_float_value();
+                    RuntimeValue::new(id, tag_const(state, TAG_COMPLEX))
+                }
+                ir::Builtin::Abs => {
+                    // `abs(z)` is the magnitude -- a plain number, hypot of the
+                    // two parts.
+                    if known_tag_of(tags.tag(args[0])) == Some(TAG_COMPLEX) {
+                        let id = state
+                            .builder
+                            .build_call(
+                                state.rt.get("pyib_complex_abs"),
+                                &[bound[0].runtime.payload().into()],
+                                "complex_abs",
+                            )
+                            .map_err(builder_error)?
+                            .try_as_basic_value()
+                            .basic()
+                            .ok_or_else(|| "pyib_complex_abs returned void".to_owned())?
+                            .into_float_value();
+                        RuntimeValue::new(id, tag_const(state, TAG_FLOAT))
+                    } else {
+                        let kind = match known_tag_of(tags.tag(args[0])) {
+                            Some(TAG_INT) | Some(TAG_BOOL) => tag_const(state, TAG_INT),
+                            Some(TAG_FLOAT) => tag_const(state, TAG_FLOAT),
+                            _ => bound[0].runtime.tag(),
+                        };
+                        let value = bound[0].runtime.payload();
+                        let neg = state
+                            .builder
+                            .build_float_neg(value, "ir_abs_neg")
+                            .map_err(builder_error)?;
+                        let is_negative = state
+                            .builder
+                            .build_float_compare(
+                                FloatPredicate::OLT,
+                                value,
+                                state.f64_type.const_float(0.0),
+                                "ir_abs_is_negative",
+                            )
+                            .map_err(builder_error)?;
+                        RuntimeValue::new(
+                            state
+                            .builder
+                            .build_select(is_negative, neg, value, "ir_abs")
+                            .map_err(builder_error)?
+                            .into_float_value(),
+                            kind,
+                        )
+                    }
                 }
                 // `sorted(xs)`: a fresh sorted copy. `pyib_sorted` in
                 // runtime/builtins.c is a copy plus the same in-place stable
@@ -6154,6 +6406,253 @@ fn emit_range_bounds<'ctx>(
     ))
 }
 
+/// Call a complex runtime function taking two packed rows and returning one.
+fn emit_complex_call<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    name: &str,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = state
+        .builder
+        .build_call(
+            state.rt.get(name),
+            &[lhs.payload().into(), rhs.payload().into()],
+            "complex_op",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| format!("{name} returned void"))?
+        .into_float_value();
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_COMPLEX)))
+}
+
+/// Lift a real operand into a complex row, so `z * 2` reaches the complex
+/// arithmetic as `(2+0j)` the way CPython's coercion does. Only called for an
+/// operand the lattice has *proved* is an int, a float or a bool -- an unknown
+/// tag goes through `as_complex_checked` instead.
+fn as_complex<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_complex_new"),
+            &[
+                value.payload().into(),
+                state.f64_type.const_float(0.0).into(),
+            ],
+            "complex_lift",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_complex_new returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_COMPLEX)))
+}
+
+/// Both operands of a complex operation, each either a complex row already or
+/// lifted from a proved number. An operand whose tag did not settle is checked
+/// at runtime: a complex passes through, a number is lifted, and anything else
+/// stops the program rather than reading a string id as a row.
+fn coerce_complex_pair<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    (lhs, rhs): (RuntimeValue<'ctx>, RuntimeValue<'ctx>),
+) -> Result<(RuntimeValue<'ctx>, RuntimeValue<'ctx>), String> {
+    let left = coerce_complex(state, lhs)?;
+    let right = coerce_complex(state, rhs)?;
+    Ok((left, right))
+}
+
+/// One operand, settled or not -- see `coerce_complex_pair`.
+fn coerce_complex<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let numeric = |tag: u64| matches!(tag, TAG_INT | TAG_FLOAT | TAG_BOOL);
+    match value.tag().get_zero_extended_constant() {
+        Some(tag) if tag == TAG_COMPLEX => Ok(value),
+        Some(tag) if numeric(tag) => as_complex(state, value),
+        Some(_) => Err("a complex operation reached a value that is neither".to_owned()),
+        None => {
+            let function = state
+                .builder
+                .get_insert_block()
+                .and_then(|block| block.get_parent())
+                .ok_or_else(|| "no current function for a complex coercion".to_owned())?;
+            let is_complex = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    value.tag(),
+                    tag_const(state, TAG_COMPLEX),
+                    "coerce_is_complex",
+                )
+                .map_err(builder_error)?;
+            let complex_bb = state.context.append_basic_block(function, "coerce_complex");
+            let check_number_bb =
+                state.context.append_basic_block(function, "coerce_check_number");
+            state
+                .builder
+                .build_conditional_branch(is_complex, complex_bb, check_number_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(check_number_bb);
+            let is_number = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    value.tag(),
+                    tag_const(state, TAG_INT),
+                    "coerce_is_int",
+                )
+                .map_err(builder_error)?;
+            let is_float = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    value.tag(),
+                    tag_const(state, TAG_FLOAT),
+                    "coerce_is_float",
+                )
+                .map_err(builder_error)?;
+            let is_bool = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    value.tag(),
+                    tag_const(state, TAG_BOOL),
+                    "coerce_is_bool",
+                )
+                .map_err(builder_error)?;
+            let is_number = state
+                .builder
+                .build_or(
+                    state
+                        .builder
+                        .build_or(is_number, is_float, "coerce_int_float")
+                        .map_err(builder_error)?,
+                    is_bool,
+                    "coerce_is_number",
+                )
+                .map_err(builder_error)?;
+            let number_bb = state.context.append_basic_block(function, "coerce_number");
+            let trap_bb = state.context.append_basic_block(function, "coerce_trap");
+            let after_bb = state.context.append_basic_block(function, "coerce_after");
+            state
+                .builder
+                .build_conditional_branch(is_number, number_bb, trap_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(complex_bb);
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(number_bb);
+            let lifted = as_complex(state, value)?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(trap_bb);
+            emit_trap(state, "pyib: complex arithmetic on a value that is not a number")?;
+
+            state.builder.position_at_end(after_bb);
+            let joined = state
+                .builder
+                .build_phi(state.f64_type, "coerce_join")
+                .map_err(builder_error)?;
+            let as_is = value.payload();
+            let lifted_value = lifted.payload();
+            joined.add_incoming(&[
+                (&inkwell::values::BasicValueEnum::FloatValue(as_is), complex_bb),
+                (&inkwell::values::BasicValueEnum::FloatValue(lifted_value), number_bb),
+            ]);
+            Ok(RuntimeValue::new(
+                joined.as_basic_value().into_float_value(),
+                tag_const(state, TAG_COMPLEX),
+            ))
+        }
+    }
+}
+
+/// Complex arithmetic, one operator at a time. The number side of a mixed
+/// operation is lifted; an operator with no complex meaning refuses, naming
+/// itself.
+fn emit_complex_binary<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    symbol: &str,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    // The exponent is read *before* any coercion: `**` never lifts its right
+    // operand, because the power needs the integer itself, not a row that
+    // would carry it.
+    if symbol == "**" {
+        if rhs.tag().get_zero_extended_constant() == Some(TAG_COMPLEX) {
+            return Err("complex ** complex is not supported".to_owned());
+        }
+        let base = coerce_complex(state, lhs)?;
+        let exponent = rhs.payload();
+        let truncated = state
+            .builder
+            .build_float_to_signed_int(exponent, state.i32_type, "complex_pow_n")
+            .map_err(builder_error)?;
+        let back = state
+            .builder
+            .build_signed_int_to_float(truncated, state.f64_type, "complex_pow_n_back")
+            .map_err(builder_error)?;
+        let integral = state
+            .builder
+            .build_float_compare(FloatPredicate::OEQ, exponent, back, "complex_pow_integral")
+            .map_err(builder_error)?;
+        let function = state
+            .builder
+            .get_insert_block()
+            .and_then(|block| block.get_parent())
+            .ok_or_else(|| "no current function for a complex power".to_owned())?;
+        let bad_bb = state.context.append_basic_block(function, "complex_pow_bad");
+        let ok_bb = state.context.append_basic_block(function, "complex_pow_ok");
+        state
+            .builder
+            .build_conditional_branch(integral, ok_bb, bad_bb)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(bad_bb);
+        emit_trap(state, "pyib: complex ** fractional is not supported")?;
+        state.builder.position_at_end(ok_bb);
+        let id = state
+            .builder
+            .build_call(
+                state.rt.get("pyib_complex_pow_int"),
+                &[base.payload().into(), truncated.into()],
+                "complex_pow",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_complex_pow_int returned void".to_owned())?
+            .into_float_value();
+        return Ok(RuntimeValue::new(id, tag_const(state, TAG_COMPLEX)));
+    }
+    let (lhs, rhs) = coerce_complex_pair(state, (lhs, rhs))?;
+    let call = |state: &mut CompilerState<'ctx>, name: &str| {
+        emit_complex_call(state, name, lhs, rhs)
+    };
+    match symbol {
+        "+" => call(state, "pyib_complex_add"),
+        "-" => call(state, "pyib_complex_sub"),
+        "*" => call(state, "pyib_complex_mul"),
+        "/" => call(state, "pyib_complex_div"),
+        other => Err(format!("complex {other} complex is not supported")),
+    }
+}
+
 fn emit_const<'ctx>(
     state: &mut CompilerState<'ctx>,
     scratch: &mut UnitState<'ctx>,
@@ -6206,6 +6705,24 @@ fn emit_const<'ctx>(
             // a bug rather than a runtime condition.
             let id = string_id(state, text)?;
             runtime_string_value(state, id)?
+        }
+        ir::Const::Complex(re, im) => {
+            let id = state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_complex_new"),
+                    &[
+                        state.f64_type.const_float(*re).into(),
+                        state.f64_type.const_float(*im).into(),
+                    ],
+                    "complex_const",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or_else(|| "pyib_complex_new returned void".to_owned())?
+                .into_float_value();
+            RuntimeValue::new(id, tag_const(state, TAG_COMPLEX))
         }
     })
 }

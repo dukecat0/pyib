@@ -634,6 +634,9 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         // Until it did there was nothing to say here: an untrackable
         // allocation and an untracked one measure alike.
         Inst::MakeRange { .. } => Some("range"),
+        // A complex constant or `complex(re, im)` is a row in the complex
+        // table, which recycles like a range row does.
+        Inst::Const { value: Const::Complex(_, _), .. } => Some("complex"),
         Inst::Slice { .. } => Some("slice"),
         // Tag-dependent: an allocation only when the result lives on the heap.
         // For `+` that means string concatenation rather than arithmetic; for
@@ -647,6 +650,9 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
             // start with `pyib_set_new()` -- so the result is this frame's the
             // same way a list repetition is.
             Tag::Set => Some("set"),
+            // A complex operand makes the result a fresh complex row, the same
+            // way a slice makes a slice.
+            Tag::Complex => Some("complex"),
             _ => heap(*dst).then_some("string"),
         },
         // A builtin's result is an allocation only when it provably builds a
@@ -667,6 +673,7 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
             Builtin::Sorted | Builtin::Enumerate | Builtin::Zip | Builtin::Map => Some("list"),
             Builtin::DivMod => Some("tuple"),
             Builtin::Dict => Some("dict"),
+            Builtin::Complex => Some("complex"),
             // `frozenset(...)` builds the same row a `set(...)` does -- one
             // table, one flag apart -- so it is the same allocation and was
             // missing only because the tag arm above was written for `set`.
@@ -883,8 +890,27 @@ fn escaping_values_seeded(
                 Inst::StoreGlobal { name, val } => {
                     escape(&mut escaping, *val, Reason::StoredInAGlobal(name.clone()));
                 }
+                // A defaults tuple lands in the function-defaults table, which
+                // the generated module owns the way it owns its globals -- and
+                // which the collector marks as a root. Escaping is what keeps
+                // the region analysis from ever calling it frame-local; without
+                // this, a `def` inside a loop would free the tuple the table
+                // still names.
+                Inst::MakeFunction { defaults: Some(value), .. } => {
+                    escape(&mut escaping, *value, Reason::OwnedElsewhere);
+                }
                 Inst::SetAttr { obj, val, .. } => stored_into.push((*val, *obj)),
-                Inst::SetSubscript { container, value, .. } => stored_into.push((*value, *container)),
+                // A slice store copies the value's *elements* in, so the
+                // conservative edge is the same one an element store takes:
+                // what was assigned is treated as retained by the container.
+                // The copies are shallow, so `xs[a:b] = ys` keeps `ys` itself
+                // unretained -- but `ys`'s members are now reachable through
+                // `xs`, and claiming less would let a region free them under
+                // it.
+                Inst::SetSubscript { container, value, .. }
+                | Inst::SetSlice { container, value, .. } => {
+                    stored_into.push((*value, *container))
+                }
                 Inst::ListAppend { list, value } => stored_into.push((*value, *list)),
                 // A closure *holds* its cells, so a closure that escapes takes
                 // them with it -- and each cell holds the captured value, which

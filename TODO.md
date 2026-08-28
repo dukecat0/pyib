@@ -37,7 +37,7 @@ cargo build --release
 cargo test -- --test-threads=1     # single-threaded: the tests share the runtime's tables
 python3.12 tests/run_compare.py    # the differential suite
 python3.12 tests/memory_growth.py  # the allocation ratchet, sixteen shapes
-python3.12 tests/codon_compare.py  # the external corpus, currently 9 of 13
+python3.12 tests/codon_compare.py  # the external corpus, currently 11 of 13
 make compare-mem                   # CPython vs pyib vs Codon, peak RSS
 ```
 
@@ -84,14 +84,15 @@ code is.
 
 | # | what | today's message |
 |---|---|---|
-| 7 | `xs[1:3] = [9, 9]` | `'STORE_SLICE' is not lowered to IR yet` |
-| 8 | `"%s" % v` with no placeholder in the template | `format template has no '%s' placeholder` |
-| 9 | `__name__` | `'__name__' has no module-global storage` |
-| 10 | `complex()`, `0j`, `abs(z)` | `'complex' has no module-global storage` |
-| 11 | a default evaluated from a global | `function 'f' is missing a value for parameter` |
-| 12 | `generator.throw()` / `.send()` / `.close()` | refused in `lower.rs` |
+| 7 | `generator.throw()` / `.send()` / `.close()` | refused in `lower.rs` |
+| 8 | `123 ^ 456` — bitwise xor (and `~` on a plain int is fine; this is `^`/`|`/`&` *between ints*, which `go` needs) | `binary operator '^' is not supported` |
 
-**8, 9, 10 and 11 are each one Codon benchmark** — see P2.
+The five refusals that were here — slice assignment, `%`-formatting beyond a
+literal `%s`, `__name__`, complex numbers, and a default evaluated from a
+global — landed, and each one's differential test lives in `tests/` next to
+the others (`list_slice.py`, `percent_format.py`, `complex_numbers.py`). What
+they were blocking moved with them, which is how `nbody` and `mandelbrot`
+started matching; see P2.
 
 **Verify:** one line in a `tests/*.py` per item, and for anything that stays
 refused, a case in `tests/unguarded_errors.py`, which is the harness for a
@@ -101,19 +102,32 @@ program asserting on stderr and an exit code.
 
 ## P2 — the campaign: Codon's benchmark suite
 
-**9 of 13 run and match CPython**, measured just now by
+**11 of 13 run and match CPython**, measured just now by
 `python3.12 tests/codon_compare.py`, which fetches, adapts, compiles, runs beside
 CPython and reports. **The count is the deliverable**; the features are the
 means.
 
 ```
-binary_trees  fannkuch  float  primes  set_partition  spectral_norm  sum  word_count  taq   MATCH
+binary_trees  fannkuch  float  mandelbrot  nbody  primes  set_partition  spectral_norm  sum  taq  word_count   MATCH
 
-chaos         format template has no '%s' placeholder          → P1 #8
-go            '__name__' has no module-global storage          → P1 #9
-mandelbrot    complex numbers                                  → P1 #10
-nbody         a default evaluated from a global                → P1 #11
+chaos         traps at runtime: `pyib: value is not callable` — `spl(t)` calls a
+              Spline *instance*, which needs `__call__` dispatch on
+              `TAG_OBJECT`; `derivative - basepoint` then needs the arithmetic
+              dunders (`__add__`/`__sub__`/`__mul__` with `__rmul__` aliased to
+              `__mul__`), which the class machinery does not model yet either.
+              The compile-time blockers (%-formatting, P1's old #8) are gone.
+go            'binary operator ^ is not supported'               → P1 #7
 ```
+
+`nbody` needed runtime defaults — `def advance(dt, n, bodies=SYSTEM,
+pairs=PAIRS)` evaluates the globals once, at the `def`, and every defaulted
+call reads that tuple: `Inst::MakeFunction` carries the tuple now, codegen
+stores it in the function-defaults table (a collector root, `collect.c`), and
+`bind_call_arguments` reads it back. Constant defaults still bind at compile
+time. `mandelbrot` needed `complex`: a table of two-number rows shaped like
+the range table, recycling under the same sweep, with arithmetic, `abs()`,
+`**` on an integer exponent, `.real`/`.imag`, and CPython's rendering
+(`0j`, `(3+4j)`).
 
 `taq` was the `statistics` blocker (P1, now landed); it also needed
 `make_input` to write pipe-separated rows — taq.py splits on `|`, and the tab
@@ -121,9 +135,10 @@ rows it used to write made CPython itself crash on the data.
 
 Two notes worth keeping, both learned the expensive way:
 
-* **`random` is no longer a blocker.** It landed, and `chaos`/`go` moved on to
-  the two gaps above. Re-run the harness before believing any list of blockers,
-  including this one.
+* **Blockers hide behind blockers.** `random` landed and `%`-formatting
+  landed, and `chaos` moved from a compile refusal to a *runtime* trap — the
+  first gap its class code reaches. Re-run the harness before believing any
+  list of blockers, including this one.
 * **Compiling is not running.** A deferred refusal looks like success until the
   program calls the stubbed function and exits 1. Count only benchmarks that
   produce CPython's answer.

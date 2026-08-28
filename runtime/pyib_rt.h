@@ -272,6 +272,12 @@ double pyib_str_find(double subject, double needle);
 double pyib_str_concat(double lhs, double rhs);
 double pyib_str_repeat(double subject, int32_t count);
 double pyib_str_from_number(double value);
+/* `"%f" % v`: the fixed-point conversion, libc's `%.*f` with the precision the
+ * template named (six when it named none). */
+double pyib_str_percent_fixed(double value, int32_t precision);
+/* `"%i" % v` / `"%d" % v`: the integer conversion, the operand truncated toward
+ * zero the way `int()` converts it. */
+double pyib_str_percent_int(double value);
 
 /* Every number pyib renders goes through here, whether it is becoming a string
  * or being printed straight out -- one definition so the two cannot drift.
@@ -404,6 +410,11 @@ double pyib_str_of(double value, int32_t tag);
  * stored as a `double` (exact under 2^53). `ENUM.md` Stage 1. */
 #define PYIB_TAG_ENUM 27
 #define PYIB_TAG_IMAGE 28
+/* (29 is TAG_NAMESPACE on the Rust side, which never crosses the boundary.) */
+/* A Python `complex`. The payload is an id into the complex table in
+ * `runtime/containers.c` -- two number columns, no buffer -- so it recycles
+ * exactly like a range row does. */
+#define PYIB_TAG_COMPLEX 30
 
 /* ----------------------------------------------------------- id tables */
 
@@ -446,6 +457,15 @@ extern int32_t *pyib_range_links;
 #define PYIB_RANGE_LIVE (-2)
 extern int32_t pyib_next_range_id;
 extern int32_t pyib_range_table_capacity;
+
+/* Complexes: the same shape as the range table, one column more. A complex is
+ * two numbers and a row -- see containers.c, *Complexes*. */
+extern double *pyib_complex_res;
+extern double *pyib_complex_ims;
+extern uint32_t *pyib_complex_gens;
+extern int32_t *pyib_complex_links;
+extern int32_t pyib_next_complex_id;
+extern int32_t pyib_complex_table_capacity;
 
 /* Exception instances: parallel columns indexed by instance id. Still defined
  * by the generated module.
@@ -573,6 +593,11 @@ void pyib_gc_register_exceptions(double *const *messages, double *const *args,
  * so it is registered by pointer to that index rather than through the module
  * globals table. */
 void pyib_gc_register_environ(const int32_t *env_dict_index);
+
+/* The function-defaults table: one payload per function index, each the packed
+ * id of the tuple its `def` built (0 where there are none). Marked as a root,
+ * so the tuple -- and everything it names -- outlives the frame that made it. */
+void pyib_gc_register_defaults(const double *defaults, int32_t count);
 /* Generator frames. A suspended generator's locals are a pair of heap buffers
  * the *generated module* owns, in tables it also owns, so every one of these is
  * an address of one of its internal globals rather than a table this file can
@@ -822,6 +847,12 @@ double pyib_dict_items(double id);
 void pyib_list_insert_at(double id, int32_t index, double value, int32_t tag);
 void pyib_list_delete_at(double id, int32_t index);
 
+/* `xs[start:end] = ys`, the step-1 slice assignment. Bounds follow CPython's:
+ * an omitted bound is its default, a negative one counts back from the length,
+ * and both clamp; the replacement may be any length, so the tail shifts. */
+void pyib_list_set_slice(double id, double start, bool start_none, double end,
+                         bool end_none, double value);
+
 /* Release every buffer and reset the table to empty. Only reachable from the
  * emitter's end-of-unit cleanup, which runs when nothing can still hold an id. */
 void pyib_list_free_all(void);
@@ -832,6 +863,24 @@ void pyib_set_free_all(void);
 void pyib_range_release(double packed);
 
 void pyib_range_free_all(void);
+
+/* Complex arithmetic over the complex table. Every operation that returns a
+ * complex returns a fresh row; `pyib_complex_pow_int` releases its own
+ * intermediates, so the result is the caller's only. */
+double pyib_complex_new(double re, double im);
+void pyib_complex_release(double packed);
+void pyib_complex_free_all(void);
+double pyib_complex_add(double a, double b);
+double pyib_complex_sub(double a, double b);
+double pyib_complex_mul(double a, double b);
+double pyib_complex_div(double a, double b);
+double pyib_complex_neg(double a);
+double pyib_complex_pow_int(double a, int32_t n);
+double pyib_complex_abs(double a);
+double pyib_complex_real(double a);
+double pyib_complex_imag(double a);
+int32_t pyib_complex_equal(double a, double b);
+double pyib_complex_str(double packed);
 
 /* Named for the tables above, so a trap message says which one. The first
  * four recycle their rows, so they check the generation as well as the
@@ -869,6 +918,12 @@ static inline int32_t pyib_exc_index(double id) {
      * bit -- it is masked to 21 bits on every bump. */
     return pyib_id_index_checked(id, "exception", pyib_next_exc_id,
                                  (const uint32_t *)pyib_exc_gens);
+}
+
+/* The complex table, shaped like the range's: the watermark and the generation
+ * are the whole check. */
+static inline int32_t pyib_complex_index(double id) {
+    return pyib_id_index_checked(id, "complex", pyib_next_complex_id, pyib_complex_gens);
 }
 
 /* Class names by code, for `repr()` and the uncaught-exception report. The

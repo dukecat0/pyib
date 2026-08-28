@@ -459,9 +459,17 @@ static IMAGE: BuiltinType = BuiltinType {
     attributes: &[("width", Tag::Int), ("height", Tag::Int)],
 };
 
+/// A Python `complex`: the two attributes only. Everything else -- arithmetic,
+/// `abs()` -- is an operator or a builtin, not a method of the type.
+static COMPLEX: BuiltinType = BuiltinType {
+    tag: Tag::Complex,
+    methods: &[],
+    attributes: &[("real", Tag::Float), ("imag", Tag::Float)],
+};
+
 static TYPES: &[&BuiltinType] = &[
     &STR, &LIST, &DICT, &SET, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION, &ARRAY,
-    &WIDGET, &VAR, &IMAGE,
+    &WIDGET, &VAR, &IMAGE, &COMPLEX,
 ];
 
 /// The table for a settled receiver tag, if it names a builtin type.

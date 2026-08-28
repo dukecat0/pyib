@@ -92,6 +92,11 @@ def normalize(value):
     # prefix included) and the env dict never matches it.
     if isinstance(value, bytes):
         return value.decode("utf-8", "replace")
+    # A complex constant (`0j`, or one the peephole folded) would otherwise go
+    # over as `repr(value)` -- indistinguishable from the *string* `"0j"`. The
+    # tag is what `const_from` in src/ir/lower.rs looks for.
+    if isinstance(value, complex):
+        return {"__pyib_complex__": [value.real, value.imag]}
     return repr(value)
 
 

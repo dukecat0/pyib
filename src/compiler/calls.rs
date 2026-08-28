@@ -71,25 +71,41 @@ pub(crate) fn bind_call_arguments<'ctx>(
     }
 
     // Defaults cover the trailing parameters: with `def f(a, b=1, c=2)`, the
-    // two defaults belong to `b` and `c`.
-    let defaults = state
-        .function_defaults
-        .get(name)
-        .cloned()
-        .unwrap_or_default();
-    let first_defaulted = params.len() - defaults.len();
+    // two defaults belong to `b` and `c`. A function whose defaults are
+    // compile-time constants folds them in; one whose defaults were built at
+    // the `def` from runtime values (`bodies=SYSTEM`) reads the tuple the
+    // definition stored in the function-defaults table.
+    let const_defaults = state.function_defaults.get(name).cloned();
+    let runtime_defaults = state.function_runtime_defaults.get(name).copied();
+    let default_count = match (&const_defaults, runtime_defaults) {
+        (Some(values), _) => values.len(),
+        (None, Some(count)) => count,
+        (None, None) => 0,
+    };
+    let first_defaulted = params.len() - default_count;
 
     let mut bound = Vec::with_capacity(params.len() + 1);
     for (index, slot) in slots.into_iter().enumerate() {
         match slot {
             Some(value) => bound.push(value),
-            None if index >= first_defaulted => {
-                bound.push(const_json_runtime_value(
-                    state,
-                    instruction,
-                    &defaults[index - first_defaulted],
-                )?);
-            }
+            None if index >= first_defaulted => match &const_defaults {
+                Some(values) => {
+                    bound.push(const_json_runtime_value(
+                        state,
+                        instruction,
+                        &values[index - first_defaulted],
+                    )?);
+                }
+                None => {
+                    bound.push(emit_runtime_default(
+                        state,
+                        unit,
+                        instruction,
+                        name,
+                        index - first_defaulted,
+                    )?);
+                }
+            },
             None => {
                 return Err(error_at(
                     instruction,
@@ -148,6 +164,44 @@ pub(crate) fn bind_call_arguments<'ctx>(
         bound.push(dict);
     }
     Ok(bound)
+}
+
+/// The `offset`-th default of `name`, read out of the function-defaults table
+/// the definition site filled. The table is a collector root, so the tuple --
+/// and everything it names -- is exactly the value CPython's function object
+/// would have kept.
+fn emit_runtime_default<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    offset: usize,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let index = *state
+        .function_indices
+        .get(name)
+        .ok_or_else(|| error_at(instruction, format!("function '{name}' has no function index")))?;
+    let slot = unsafe {
+        state.builder.build_in_bounds_gep(
+            state.f64_type,
+            state.fn_defaults_ptr,
+            &[state.i32_type.const_int(index, false)],
+            "fn_defaults_slot",
+        )
+    }
+    .map_err(builder_error)?;
+    let packed = state
+        .builder
+        .build_load(state.f64_type, slot, "fn_defaults_payload")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tuple = RuntimeValue::new(packed, tag_const(state, TAG_TUPLE));
+    emit_list_load_index(
+        state,
+        unit,
+        tuple,
+        state.i32_type.const_int(offset as u64, false),
+    )
 }
 
 /// A fresh TAG_TUPLE holding `items`, for packing a `*args` parameter.

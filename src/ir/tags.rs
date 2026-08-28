@@ -84,6 +84,11 @@ pub enum Tag {
     /// concatenation, and `a == b` gives an *array* where every other tag gives
     /// a bool. See DESIGN.md, *Arrays*.
     Array,
+    /// A Python `complex`. Its own tag because its payload is a table id (two
+    /// number columns in `runtime/containers.c`), not a number payload -- an
+    /// arithmetic operator between two of them is a runtime call, and applying
+    /// the numeric path would multiply two row ids.
+    Complex,
     None,
     /// An instance of some class. Which class is deliberately not tracked: the
     /// attribute slot table is indexed by class id *at runtime*, so codegen only
@@ -249,6 +254,7 @@ fn const_tag(value: &Const) -> Tag {
         Const::Int(_) => Tag::Int,
         Const::Float(_) => Tag::Float,
         Const::Str(_) => Tag::Str,
+        Const::Complex(_, _) => Tag::Complex,
         // Consumed by `MakeFunction` and never read; the placeholder it lowers
         // to is a number, so that is what it is.
         Const::CodeObject(_) => Tag::Number,
@@ -296,6 +302,7 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         Builtin::IsInstance => Tag::Bool,
         Builtin::Ord => Tag::Int,
         Builtin::Chr | Builtin::Hex | Builtin::Input => Tag::Str,
+        Builtin::Complex => Tag::Complex,
             Builtin::Next => Tag::Top,
     }
 }
@@ -436,6 +443,12 @@ fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
         // `==` does not give a bool. One array operand is enough: the other
         // broadcasts, which is what makes `a * 2` an array.
         _ if lhs == Tag::Array || rhs == Tag::Array => Tag::Array,
+        // A complex operand makes the result a complex -- `z * 2` included,
+        // where the number side is coerced the way CPython's arithmetic does.
+        // Ops that have no complex meaning (`%`, `//`, the bitwise set) claim
+        // this too and are refused at emission, which is where the message can
+        // name the operator.
+        _ if lhs == Tag::Complex || rhs == Tag::Complex => Tag::Complex,
         _ if lhs == Tag::Int && rhs == Tag::Int => Tag::Int,
         _ if lhs.is_number() && rhs.is_number() => Tag::Number,
         _ => Tag::Top,
@@ -706,6 +719,7 @@ pub fn infer_tags_full_with_symbols(
                             // the lattice has no Enum-with-kind to claim.
                             UnOp::Neg | UnOp::Invert => {
                                 match values.get(val).copied().unwrap_or(Tag::Bottom) {
+                                    Tag::Complex => Tag::Complex,
                                     other if other.is_number() => other,
                                     Tag::Bottom => Tag::Bottom,
                                     _ => Tag::Top,
@@ -924,7 +938,7 @@ pub fn infer_tags_full_with_symbols(
                         };
                         changed |= widen(&mut values, *dst, tag)
                     }
-                    Inst::SetSubscript { container, .. } => {
+                    Inst::SetSubscript { container, .. } | Inst::SetSlice { container, .. } => {
                         // A store into the sequence breaks "every element is
                         // one type", so the element type goes away -- from the
                         // value and from the local that holds it.

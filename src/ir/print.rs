@@ -20,6 +20,7 @@ fn render_const(value: &Const) -> String {
         Const::Float(number) => format!("{number:?}"),
         Const::Str(text) => format!("{text:?}"),
         Const::CodeObject(name) => format!("<code {name}>"),
+        Const::Complex(re, im) => format!("({re}+{im}j)"),
         Const::Tuple(items) => format!(
             "({})",
             items.iter().map(render_const).collect::<Vec<_>>().join(", ")
@@ -76,6 +77,17 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::SetSubscript { container, index, value } => {
             format!("{container}[{index}] = {value}")
         }
+        Inst::SetSlice { container, start, end, value, start_none, end_none } => {
+            let bound = |value: &super::types::ValueId, omitted: &bool| match omitted {
+                true => String::new(),
+                false => value.to_string(),
+            };
+            format!(
+                "{container}[{}:{}] = {value}",
+                bound(start, start_none),
+                bound(end, end_none)
+            )
+        }
         Inst::BuildSeq { dst, items, tuple } => {
             let (open, close) = if *tuple { ("(", ")") } else { ("[", "]") };
             format!("{dst} = {open}{}{close}", render_args(items))
@@ -107,7 +119,10 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
             format!("{dst} = range({start}, {end}, {step})")
         }
         Inst::SetAttr { obj, name, val } => format!("{obj}.{name} = {val}"),
-        Inst::MakeFunction { dst, func } => format!("{dst} = makefunction {func}"),
+        Inst::MakeFunction { dst, func, defaults } => match defaults {
+            Some(value) => format!("{dst} = makefunction {func} defaults={value}"),
+            None => format!("{dst} = makefunction {func}"),
+        },
         Inst::MakeClosure { dst, func, cells } => {
             format!("{dst} = makeclosure {func} over {cells}")
         }
