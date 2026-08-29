@@ -251,6 +251,11 @@ pub struct Program {
     param_mutations: ParamMutations,
     returns: ReturnTags,
     return_elems: ReturnElems,
+    /// What every instance attribute holds, joined by name over the whole
+    /// program. Computed after the other fixpoints have settled, because a
+    /// store's value is usually a call, a global, or a parameter -- and this
+    /// exists to make `self.items` a set rather than `Top`.
+    attrs: tags::AttrTags,
     origins: HashMap<String, Origins>,
     receivers: escape::Receivers,
     fresh: escape::Fresh,
@@ -347,6 +352,7 @@ impl Program {
             param_mutations: ParamMutations::new(),
             returns: ReturnTags::new(),
             return_elems: ReturnElems::new(),
+            attrs: tags::AttrTags::new(),
             origins: HashMap::new(),
             // Nothing summarised yet, and until something is, every method is
             // assumed to keep its receiver and to hand back something it
@@ -442,6 +448,24 @@ impl Program {
             program.global_elems = global_elems;
         }
 
+        // What each instance attribute holds, over the whole program. Last of
+        // the interprocedural facts and outside the fixpoint above: a store's
+        // value is nearly always a constant, a call, a global or a parameter,
+        // and all four are settled by now. An attribute assigned from *another*
+        // attribute reads `Top` on the round that decides it, which is the
+        // precision this ordering costs and the reason it is not more.
+        program.attrs = tags::infer_attr_tags(
+            &lowered,
+            &program.globals,
+            &program.global_elems,
+            &program.params,
+            &program.param_elems,
+            &program.param_mutations,
+            &program.returns,
+            &program.return_elems,
+            symbols,
+        );
+
         // The per-unit pass again, this time kept. The parameter fixpoint ran it
         // once per round and discarded the results; the last round's answer is
         // exactly what a consumer wants, so it is computed once more here rather
@@ -461,6 +485,7 @@ impl Program {
                 &program.param_mutations,
                 &program.returns,
                 &program.return_elems,
+                &program.attrs,
                 symbols,
             );
             if let Lowered::Ok { func, tags, .. } = &mut program.entries[position].lowered {
@@ -964,6 +989,7 @@ fn infer_return_tags(
                 param_mutations,
                 &returns,
                 &return_elems,
+                &tags::AttrTags::new(),
                 symbols,
             );
             for block in &func.blocks {
@@ -1073,6 +1099,7 @@ fn infer_param_tags(
                 param_mutations,
                 returns,
                 return_elems,
+                &tags::AttrTags::new(),
                 symbols,
             );
             for block in &func.blocks {

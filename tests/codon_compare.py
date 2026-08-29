@@ -87,7 +87,24 @@ BENCHMARKS: dict[str, dict] = {
     "chaos": {"replace": [("DEFAULT_ITERATIONS = 1000000", "DEFAULT_ITERATIONS = 1000"),
                           ("DEFAULT_WIDTH = 2048", "DEFAULT_WIDTH = 32"),
                           ("DEFAULT_HEIGHT = 2048", "DEFAULT_HEIGHT = 32"),
-                          ("sys.argv[1]", "'out.ppm'")]},
+                          ("sys.argv[1]", "'out.ppm'"),
+                          # `type(x)` is not modelled, and this is the message
+                          # of a `ValueError` raised on a branch the benchmark
+                          # never takes -- every `__add__` in it adds two
+                          # GVectors. Without the substitution the *whole* of
+                          # `GVector.__add__` is stubbed, which is fatal for a
+                          # program built on vector arithmetic.
+                          ("str(type(other))", '"a non-GVector"'),
+                          # pyib's strings are UTF-8 and it has no transcoding
+                          # writer, so `encoding="latin1"` would have to be
+                          # accepted and then not honoured -- a silently
+                          # different file. `newline=''` is a no-op on the
+                          # platforms pyib targets. The image is written but
+                          # never compared: the two RNGs are different, so the
+                          # pixels were never going to match, and stdout (which
+                          # is what the harness compares) is empty either way.
+                          ('with open(filename, "w", encoding="latin1", newline=\'\') as fp:',
+                           'with open(filename, "w") as fp:')]},
     "go": {},
 }
 

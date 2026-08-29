@@ -1,8 +1,9 @@
 use super::*;
 
-pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
+pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool, bool) {
     let mut uses_list = false;
     let mut uses_dict = false;
+    let mut uses_set = false;
     for unit in units {
         // A `*args` parameter arrives as a tuple, which lives in the list
         // tables -- so a program whose only sequence is a vararg still needs
@@ -22,6 +23,10 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
                 "BUILD_LIST" | "LIST_EXTEND" | "BUILD_TUPLE" | "UNPACK_SEQUENCE"
                 | "UNPACK_EX" => uses_list = true,
                 "BUILD_MAP" | "BUILD_CONST_KEY_MAP" => uses_dict = true,
+                // Every way a set enters a program: a literal, a comprehension
+                // (which builds an empty one and adds to it), and the two
+                // constructors below.
+                "BUILD_SET" | "SET_ADD" | "SET_UPDATE" => uses_set = true,
                 "LOAD_CONST" if instr.argval.is_array() => uses_list = true,
                 // A stdlib member reached by its bare name: `from os.path
                 // import normpath` then `normpath(p)`. The registry says which
@@ -38,6 +43,7 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
                             uses_list = true
                         }
                         "dict" => uses_dict = true,
+                        "set" | "frozenset" => uses_set = true,
                         _ => {}
                     }
                     let (lists, dicts) = stdlib_member_needs(name);
@@ -89,7 +95,7 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool) {
             }
         }
     }
-    (uses_list, uses_dict)
+    (uses_list, uses_dict, uses_set)
 }
 
 macro_rules! internal_global {
@@ -315,7 +321,7 @@ fn compile_units_inner(
     }) || import_names.values().any(|name| name.contains("readline"))
         || module_refs.values().any(|name| name.contains("readline"))
         || aliases.values().any(|name| name.contains("readline"));
-    let (mut uses_list, mut uses_dict) = scan_list_dict_usage(units);
+    let (mut uses_list, mut uses_dict, uses_set) = scan_list_dict_usage(units);
     // A source unit has no opcodes for the scan above to read, so the frontend
     // answers the same question from the HIR it walked.
     uses_list |= source.is_some_and(|source| source.uses_list);
@@ -358,6 +364,12 @@ fn compile_units_inner(
     let generators = collect_generators(units);
     let uses_generators = !generators.is_empty();
     let gen_done_ptr = internal_global!(&module, i32_type, "pyib_gen_done");
+    // What the current step is delivering to the suspension it resumes: the
+    // argument of `send()`, and `None` for `next()`. One pair for the whole
+    // program, written by the step and read by the resume block it lands in --
+    // see `Inst::SentValue`.
+    let gen_sent_value_ptr = internal_global!(&module, f64_type, "pyib_gen_sent_value");
+    let gen_sent_tag_ptr = internal_global!(&module, i32_type, "pyib_gen_sent_tag");
     let (
         gen_kind_ptr,
         gen_state_ptr,
@@ -1103,7 +1115,26 @@ fn compile_units_inner(
             .filter(|(_, (total, generators))| *total == *generators)
             .map(|(name, _)| name.to_owned())
             .collect()
-    });
+    })
+    // Every name a class body binds as something that is *not* an instance
+    // attribute: a method, a property, a class-level constant, and the names a
+    // class body bound in a way pyib does not model at all. `infer_attr_tags`
+    // joins the stores to an attribute and answers a read with the result, and
+    // a name in here can be produced by something other than a store -- so the
+    // join would be a different answer rather than a narrower one.
+    .with_class_members(
+        classes
+            .values()
+            .flat_map(|info| {
+                info.methods
+                    .keys()
+                    .chain(info.properties.keys())
+                    .chain(info.class_consts.keys())
+                    .chain(info.unsupported.iter())
+                    .cloned()
+            })
+            .collect(),
+    );
 
     let mut state = CompilerState {
         int_functions: HashMap::new(),
@@ -1191,6 +1222,7 @@ fn compile_units_inner(
         string_values,
         uses_list,
         uses_dict,
+        uses_set,
         uses_paths,
         classes,
         attr_slot_tables: HashMap::new(),
@@ -1221,6 +1253,8 @@ fn compile_units_inner(
         gc_allocated_ptr,
         current_closure_ptr,
         gen_done_ptr,
+        gen_sent_value_ptr,
+        gen_sent_tag_ptr,
         generators,
         unavailable_modules,
         import_names,

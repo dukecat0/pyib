@@ -1146,6 +1146,32 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                 info.methods.insert(member, qualname);
                 continue;
             }
+            // `__rmul__ = __mul__`: a method bound under a second name in the
+            // class body, which is how Python spells "these two are the same
+            // method". The value is a plain load of a name the body has already
+            // stored, so the alias resolves to whatever unit that name resolved
+            // to and both names dispatch to one implementation.
+            //
+            // Codon's `chaos` needs it: `GVector.__rmul__ = __mul__` is what
+            // makes `basis * point` work, and without the alias the reflected
+            // operand had no method to reach and the multiplication was applied
+            // to the instance's row id instead.
+            //
+            // Enums are left out: a bare name in an enum body is a *member*
+            // alias, which the block below decides with its own rules.
+            if !defines_function && info.enum_kind.is_none() {
+                let aliased = significant
+                    .get(index.wrapping_sub(1))
+                    .filter(|previous| {
+                        matches!(previous.opname.as_str(), "LOAD_NAME" | "LOAD_GLOBAL")
+                    })
+                    .and_then(|previous| extract_name(previous))
+                    .and_then(|target| info.methods.get(&target).cloned());
+                if let Some(target) = aliased {
+                    info.methods.insert(member, target);
+                    continue;
+                }
+            }
             // Enum members vs class-level constants. An `Enum`'s `STORE_NAME`
             // is an enum member, not a `class_const`; a plain class's is the
             // latter. This is Stage 1 of `ENUM.md`.
@@ -1392,6 +1418,52 @@ fn mro_over(classes: &HashMap<String, ClassInfo>, class: &str) -> Vec<String> {
     order
 }
 
+/// The local a `STORE_ATTR` stores through, when the bytecode says so plainly.
+///
+/// `STORE_ATTR` takes its receiver off the stack, so the name is not on the
+/// instruction. Two shapes account for every attribute store CPython emits for
+/// the subset pyib compiles, and both are read here rather than simulated:
+///
+/// * `obj.x = v` ends `LOAD_FAST obj; STORE_ATTR x`, so the receiver is the
+///   instruction before.
+/// * `obj.x += v` ends `... SWAP 2; STORE_ATTR x`, and the receiver was pushed
+///   at the head of the sequence: `LOAD_FAST obj; COPY 1; LOAD_ATTR x`.
+///
+/// Anything else -- a receiver that is itself an attribute, a subscript, a call
+/// -- gets `None`, which is the answer that costs a slot rather than losing
+/// one. `LOAD_FAST` is matched by prefix so the specialised forms
+/// (`LOAD_FAST_CHECK`, `LOAD_FAST_BORROW`) count as the same load.
+fn store_attr_receiver(instructions: &[PyInstruction], index: usize) -> Option<String> {
+    let is_load_fast =
+        |instruction: &PyInstruction| instruction.opname.starts_with("LOAD_FAST");
+    let previous = instructions.get(index.checked_sub(1)?)?;
+    if is_load_fast(previous) {
+        return extract_name(previous);
+    }
+    if previous.opname != "SWAP" {
+        return None;
+    }
+    // The augmented form. Walk back to the `LOAD_ATTR` of the same name that
+    // opened the read-modify-write, and take the load feeding the `COPY` under
+    // it. Stopping at the first match is right because a nested augmented
+    // store of the same name cannot appear between the two.
+    let name = extract_name(instructions.get(index)?)?;
+    let mut cursor = index.checked_sub(2)?;
+    loop {
+        let instruction = instructions.get(cursor)?;
+        if instruction.opname == "LOAD_ATTR" && extract_name(instruction).as_deref() == Some(&name)
+        {
+            let copy = instructions.get(cursor.checked_sub(1)?)?;
+            let load = instructions.get(cursor.checked_sub(2)?)?;
+            if copy.opname == "COPY" && is_load_fast(load) {
+                return extract_name(load);
+            }
+            return None;
+        }
+        cursor = cursor.checked_sub(1)?;
+    }
+}
+
 /// Give every class a fixed slot layout for its instance attributes.
 ///
 /// The set of attributes an instance can hold is knowable here: `STORE_ATTR`
@@ -1401,11 +1473,21 @@ fn mro_over(classes: &HashMap<String, ClassInfo>, class: &str) -> Vec<String> {
 /// `pyib_deep_equal` -- so an attribute read cost a string compare per attribute
 /// the instance had.
 ///
-/// A `STORE_ATTR` inside `C.method` is attributed to `C`. One anywhere else --
-/// module level, a plain function taking an instance -- names a receiver whose
-/// class is not known without tracking values across calls, so it is added to
-/// every class. Over-wide is safe (a spare slot costs one unused entry); missing
-/// a name would be a store with nowhere to go.
+/// A `STORE_ATTR` is attributed to `C` only when it is inside one of `C`'s
+/// methods *and* stores through that method's own `self`. Every other one --
+/// module level, a plain function taking an instance, and `other.x = 1` inside
+/// a method -- names a receiver whose class is not known without tracking
+/// values across calls, so it is added to every class. Over-wide is safe (a
+/// spare slot costs one unused entry); missing a name would be a store with
+/// nowhere to go.
+///
+/// The receiver used to go unread, so *any* store inside `C.method` was `C`'s.
+/// Codon's `go` is the program that shows what that costs: `Board.useful` does
+/// `neighbour_ref.temp_ledges = ...` on a `Square`, so `temp_ledges` became a
+/// slot of `Board` and `Square` never got one -- and the store landed in the
+/// slot-miss arm, which exits. A name attributed to the wrong class is a name
+/// missing from the right one, which is why the conservative direction here is
+/// *fewer* attributions rather than more.
 ///
 /// The union runs over the MRO, because a subclass instance carries whatever the
 /// base's `__init__` sets on it.
@@ -1428,14 +1510,27 @@ pub(crate) fn assign_attribute_slots(
             .filter(|name| unit.name.starts_with(&format!("{name}.")))
             .max_by_key(|name| name.len())
             .cloned();
-        for instruction in &unit.instructions {
+        for (index, instruction) in unit.instructions.iter().enumerate() {
             if instruction.opname != "STORE_ATTR" {
                 continue;
             }
             let Some(name) = extract_name(instruction) else {
                 continue;
             };
-            match &owner {
+            let claimed = owner.as_ref().filter(|class| {
+                // A static method's first parameter is not a receiver, and a
+                // classmethod's is the class rather than an instance; neither
+                // can claim a name for the class it is written in.
+                let bare = unit.name.rsplit_once('.').map_or("", |(_, bare)| bare);
+                let plain = classes.get(*class).is_none_or(|info| {
+                    !info.statics.contains(bare) && !info.classmethods.contains(bare)
+                });
+                let receiver = store_attr_receiver(&unit.instructions, index);
+                plain
+                    && unit.arg_count >= 1
+                    && receiver.as_deref() == unit.varnames.first().map(String::as_str)
+            });
+            match claimed {
                 Some(class) => {
                     own.entry(class.clone()).or_default().insert(name);
                 }

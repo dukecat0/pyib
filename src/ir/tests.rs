@@ -2441,8 +2441,32 @@ fn keyword_names_with_no_call_after_them_are_refused() {
 
 #[test]
 fn keywords_on_a_builtin_are_refused_rather_than_dropped() {
-    // `print(x, sep="")`: the emitter refuses it too, and dropping the names
-    // silently would print with the default separator.
+    // `print(x, file=f)`: `sep` and `end` are the two `print` takes, and every
+    // other keyword on a builtin is refused. Dropping the name silently would
+    // print to the wrong place with no sign of it.
+    let unit = function(
+        "f",
+        vec![
+            instruction("PUSH_NULL"),
+            instruction("LOAD_GLOBAL").val(json!("print")),
+            instruction("LOAD_FAST").val(json!("x")),
+            instruction("LOAD_CONST").val(json!("")),
+            instruction("KW_NAMES").val(json!(["file"])),
+            instruction("CALL").count(2),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["x"]);
+
+    let error = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect_err("should refuse");
+    assert!(error.message.contains("keyword arguments"), "{error}");
+}
+
+#[test]
+fn print_carries_its_separator_and_terminator() {
+    // `print(x, sep="")`: the two keywords `print` does take travel on the
+    // instruction beside the values, because the separator need not be a
+    // literal -- `print(*parts, sep=delim)` is ordinary Python.
     let unit = function(
         "f",
         vec![
@@ -2457,8 +2481,40 @@ fn keywords_on_a_builtin_are_refused_rather_than_dropped() {
     )
     .with_params(&["x"]);
 
-    let error = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect_err("should refuse");
-    assert!(error.message.contains("keyword arguments"), "{error}");
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let printed = print_func(&func);
+    assert!(printed.contains("sep="), "got {printed}");
+    // The separator is not an argument to print: it would be printed as one.
+    assert!(printed.contains("builtin print(%"), "got {printed}");
+}
+
+#[test]
+fn a_call_through_a_subscripted_attribute_is_not_a_method_call() {
+    // `self.fs[i](v)`: CPython emits a standalone `PUSH_NULL`, an attribute
+    // load with the method bit *clear*, and a subscript. Reading the marker at
+    // the load made this `self.fs(...)` and refused the unit for a method no
+    // class defines; the callee is the subscript's result.
+    let unit = function(
+        "f",
+        vec![
+            instruction("PUSH_NULL"),
+            instruction("LOAD_FAST").val(json!("self")),
+            instruction("LOAD_ATTR").count(0).val(json!("fs")),
+            instruction("LOAD_FAST").val(json!("i")),
+            instruction("BINARY_SUBSCR"),
+            instruction("LOAD_FAST").val(json!("v")),
+            instruction("CALL").count(1),
+            instruction("RETURN_VALUE"),
+        ],
+    )
+    .with_params(&["self", "i", "v"]);
+
+    let func = lower_unit(&unit, &no_functions(), &no_classes(), &symbols()).expect("should lower");
+    verify_func(&func).expect("should verify");
+    let printed = print_func(&func);
+    assert!(printed.contains(".fs"), "the attribute is still read: {printed}");
+    assert!(!printed.contains(".fs("), "not a method call: {printed}");
 }
 
 #[test]

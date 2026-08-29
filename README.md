@@ -52,6 +52,34 @@ them fail the compile instead). See DESIGN.md for details on each area.
 cargo build --release
 ```
 
+### Windows: build under WSL
+
+**pyib does not build natively on Windows.** It is not ambiguous and it is not
+a matter of having the right tools installed: `llvm-sys`, which `inkwell` links
+LLVM through, does not configure against an MSVC toolchain here, and the MSVC
+target additionally needs `link.exe` from the Visual C++ build tools before
+even the proc-macro crates compile. Nothing in the tree works around either.
+
+The supported way to build and run pyib on a Windows machine is WSL, where it
+is an ordinary Linux build:
+
+```bash
+wsl -e bash -lc "cd /mnt/c/path/to/pyib && cargo build --release"
+```
+
+Two things to know about that arrangement, both of which have cost time:
+
+* The Python the test harnesses shell out to is **WSL's** `python3.12`, not the
+  Windows one. `tests/run_compare.py` compares against the interpreter it runs
+  under, so running it from Windows would compare pyib's output against a
+  different CPython than the one the binaries were built beside.
+* The repository lives on `/mnt/c`, which is a filesystem WSL reaches over
+  9P. Builds and test runs are slower than the same tree inside the WSL
+  filesystem; if that matters more than sharing the checkout with Windows
+  tools, clone it under `~` instead.
+
+macOS and Linux need none of this.
+
 `PYIB_SANITIZE=1` builds the C runtime with AddressSanitizer and
 UndefinedBehaviorSanitizer, and every program that build compiles links the
 instrumented copy — so an out-of-bounds table index or a use-after-free inside
@@ -91,6 +119,7 @@ If output path is omitted, the executable is placed next to the script (with `.e
 - Rust toolchain (`cargo`)
 - Python 3 (`python`, `py`, or `python3` in PATH)
 - LLVM/Clang (`clang` in PATH)
+- Linux, macOS, or WSL. Not native Windows — see *Build* above.
 
 ## Example Script
 

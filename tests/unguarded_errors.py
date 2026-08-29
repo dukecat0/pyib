@@ -86,6 +86,23 @@ SHAPES = [
         "import statistics\nprint(statistics.median([\"a\", \"b\"]))\n",
         "pyib: median requires numeric data",
     ),
+    # An instance reaching an operator no class overloads. Arithmetic on an
+    # unsettled value applies the machine operation to the *payload*, so this
+    # used to print a number computed from the instance's row id -- `2 * v` gave
+    # `0.0` for a class with `__mul__` and no `__rmul__`, silently. CPython
+    # raises `TypeError: unsupported operand type(s)`; the trap says the same
+    # and names the method it looked for, which is the difference between "the
+    # answer was 0.0" and "define __rmul__".
+    (
+        "operand_without_dunder",
+        "class V:\n"
+        "    def __init__(self, x):\n"
+        "        self.x = x\n"
+        "    def __mul__(self, k):\n"
+        "        return V(self.x * k)\n"
+        "print(2 * V(3))\n",
+        "pyib: unsupported operand type(s) for *: no class here defines __rmul__",
+    ),
 ]
 
 

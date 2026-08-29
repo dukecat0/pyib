@@ -28,6 +28,26 @@ static uint64_t xorshift64(void) {
     return rng_state * 0x2545F4914F6CDD1DULL;
 }
 
+/* A double to an int64, saturating rather than trapping.
+ *
+ * pyib's one number type is a double, so a bound a program writes as
+ * `9223372036854775807` arrives here as 2^63 exactly -- one past what an
+ * int64 holds -- and the plain cast is undefined behaviour that lands on
+ * INT64_MIN in practice. `randrange(2**63 - 1)` then saw `0 >= INT64_MIN`
+ * turned around and reported an *empty* range for the largest one there is.
+ * Codon's `go` benchmark opens with exactly that call, once per board square.
+ *
+ * Saturating is the honest answer for a value the number type cannot name:
+ * the bound was already inexact when it became a double, and every value the
+ * clamped range yields is one the unclamped range holds too. */
+static int64_t to_i64(double value) {
+    /* NaN fails the first test and lands on INT64_MIN, which is as good an
+     * answer as any for a bound that is not a number at all. */
+    if (!(value >= -9223372036854775808.0)) return INT64_MIN;
+    if (value >= 9223372036854775808.0) return INT64_MAX;
+    return (int64_t)value;
+}
+
 static void ensure_seeded(void) {
     if (rng_seeded) return;
     /* No explicit seed: use time for non-determinism, but still
@@ -95,8 +115,8 @@ double pyib_random_uniform(double a, double b) {
 double pyib_random_randint(double a, int32_t a_tag, double b, int32_t b_tag) {
     (void)a_tag; (void)b_tag;
     ensure_seeded();
-    int64_t ai = (int64_t)a;
-    int64_t bi = (int64_t)b;
+    int64_t ai = to_i64(a);
+    int64_t bi = to_i64(b);
     if (ai > bi) { int64_t tmp = ai; ai = bi; bi = tmp; }
     uint64_t range = (uint64_t)(bi - ai) + 1;
     if (range == 0) return (double)ai; /* overflow, return a */
@@ -110,12 +130,12 @@ double pyib_random_randrange(double start, double stop, double step, int32_t has
     if (!has_stop) {
         /* one arg: range(stop) => 0..stop */
         s = 0;
-        e = (int64_t)start;
+        e = to_i64(start);
         st = 1;
     } else {
-        s = (int64_t)start;
-        e = (int64_t)stop;
-        st = has_step ? (int64_t)step : 1;
+        s = to_i64(start);
+        e = to_i64(stop);
+        st = has_step ? to_i64(step) : 1;
         if (st == 0) {
             fprintf(stderr, "pyib: randrange() step must not be zero\n");
             exit(1);

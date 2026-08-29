@@ -494,6 +494,8 @@ impl Lowerer {
                     args,
                     key: None,
                     reverse: None,
+                    sep: None,
+                    end: None,
                 });
                 dst
             }

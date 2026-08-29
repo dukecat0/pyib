@@ -70,6 +70,27 @@ pub type ReturnElems = HashMap<String, Tag>;
 /// which calls actually need to forget. A parameter is in here unless the
 /// callee provably only reads it.
 pub type ParamMutations = HashSet<(String, usize)>;
+/// An instance attribute's inferred tag, keyed by the attribute's *bare name*.
+///
+/// By name and not by class, because the lattice does not track which class an
+/// instance is -- `Tag::Object` is deliberately classless, since the slot table
+/// is indexed by class id at runtime. So the join is over every `SetAttr` in
+/// the program that writes that name, wherever it is, and it is right for the
+/// same reason the global join is: two classes that disagree about `items`
+/// join to `Top`, which is the answer that claims nothing.
+///
+/// This is what an unsettled receiver cost. `self.items` was `Top` however
+/// plainly `__init__` assigned a `set()` to it, so every operation on one was
+/// dispatched on a runtime tag -- and where an arm was missing, on a guess.
+/// Three of those guesses were wrong answers: `len(self.items)` read a set's
+/// row id out of the *list* table, `self.items.add(x)` reached a Tk menu's
+/// `add` in a program with no GUI, and `s & other` multiplied two row ids.
+/// Every one of them is decided by this map.
+///
+/// A name is absent -- and so reads `Top` -- when anything other than a store
+/// could produce it: a method, a property, a class constant, or a name some
+/// builtin type reads as an attribute. See `infer_attr_tags`.
+pub type AttrTags = HashMap<String, Tag>;
 
 /// What a value is known to be.
 ///
@@ -232,6 +253,92 @@ impl Tag {
     pub fn is_number(self) -> bool {
         matches!(self, Tag::Int | Tag::Float | Tag::Number)
     }
+}
+
+/// What every instance attribute in the program holds, joined by name.
+///
+/// The shape of `infer_global_tags_with_symbols`, one level in: a store names
+/// an attribute the way `StoreGlobal` names a global, and the join over all of
+/// them is the only thing true at a read. It runs *after* the global, parameter
+/// and return fixpoints rather than inside them, which costs precision when an
+/// attribute is assigned from another attribute (`self.b = self.a` reads `Top`
+/// on the round that matters) and buys a pass whose cost does not multiply.
+///
+/// Three exclusions, and each of them is a wrong answer that would otherwise be
+/// available:
+///
+/// * a name any class body binds as a **method, property or class constant**.
+///   `p.name` on a class with a `name` property is a call, not a slot read, and
+///   the join would hand it the type of an unrelated `self.name = ...`.
+/// * a name any builtin type reads as an **attribute**. The receiver of a
+///   `GetAttr` the lattice could not settle may be a `Path`, a complex, an
+///   exception -- `p.name` again -- and those attributes are the builtins
+///   table's answer, not this one's. Method names are deliberately *not*
+///   excluded: `s.upper()` lowers to a `CallMethod` rather than a `GetAttr`, so
+///   an attribute called `items` is never confused with `dict.items`, and
+///   excluding it would give up the very shape this exists for -- a set behind
+///   an attribute, whose `update` was being emitted as a *list*'s and silently
+///   did nothing.
+/// * a name **nothing stores**, which simply never enters the map.
+pub fn infer_attr_tags(
+    units: &[(String, Func)],
+    globals: &GlobalTags,
+    global_elems: &GlobalElems,
+    params: &ParamTags,
+    param_elems: &ParamElems,
+    param_mutations: &ParamMutations,
+    returns: &ReturnTags,
+    return_elems: &ReturnElems,
+    symbols: &Symbols,
+) -> AttrTags {
+    let mut attrs = AttrTags::new();
+    let mut refused: HashSet<String> = HashSet::new();
+    for (module, func) in units {
+        let tags = infer_tags_full_with_symbols(
+            func,
+            module,
+            globals,
+            global_elems,
+            params,
+            param_elems,
+            param_mutations,
+            returns,
+            return_elems,
+            &AttrTags::new(),
+            symbols,
+        );
+        for block in &func.blocks {
+            for inst in &block.insts {
+                let Inst::SetAttr { name, val, .. } = inst else {
+                    continue;
+                };
+                if symbols.is_class_member(name) || super::builtins::any_type_has_attribute(name) {
+                    refused.insert(name.clone());
+                    continue;
+                }
+                let tag = tags.tag(*val);
+                // A store whose value this pass could not settle refuses the
+                // *name*, rather than joining `Bottom` and vanishing.
+                //
+                // `Bottom` means "no rule reached it", and this pass runs once
+                // -- there is no second round to come back and settle it. So a
+                // class with `self.best = None` in `__init__` and
+                // `node.best = child` somewhere the pass could not follow would
+                // read the join of the stores it *did* see, and answer `None`
+                // for an attribute that holds an instance. Codon's `go` is that
+                // program, and the wrong answer was a compile refusal on
+                // `self.bestchild.pos` -- loud, but wrong.
+                if tag == Tag::Bottom {
+                    refused.insert(name.clone());
+                    continue;
+                }
+                let entry = attrs.entry(name.clone()).or_insert(Tag::Bottom);
+                *entry = entry.join(tag);
+            }
+        }
+    }
+    attrs.retain(|name, tag| !refused.contains(name) && *tag != Tag::Bottom);
+    attrs
 }
 
 /// One tag per value, as inferred over a whole function.
@@ -610,6 +717,7 @@ pub fn infer_tags_with_globals(
         &ParamMutations::new(),
         &ReturnTags::new(),
         &ReturnElems::new(),
+        &AttrTags::new(),
         &Symbols::default(),
     )
 }
@@ -632,6 +740,7 @@ pub fn infer_tags_full(
         &ParamMutations::new(),
         returns,
         &ReturnElems::new(),
+        &AttrTags::new(),
         &Symbols::default(),
     )
 }
@@ -654,6 +763,11 @@ pub fn infer_tags_full_with_symbols(
     param_mutations: &ParamMutations,
     returns: &ReturnTags,
     return_elems: &ReturnElems,
+    // What each instance attribute holds, joined by name over the whole
+    // program. Empty while the interprocedural fixpoints are still running --
+    // this pass is one of their rounds -- and filled for the pass that is kept,
+    // which is the one codegen reads.
+    attrs: &AttrTags,
     symbols: &Symbols,
 ) -> TagInfo {
     let mut values: HashMap<ValueId, Tag> = HashMap::new();
@@ -768,6 +882,12 @@ pub fn infer_tags_full_with_symbols(
                     _ => {}
                 }
                 match inst {
+                    // Whatever the caller sent, which nothing here can narrow:
+                    // `g.send(x)` may hand over anything, and `next(g)` sends
+                    // `None`, so even the two callers together say nothing.
+                    Inst::SentValue { dst } => {
+                        changed |= widen(&mut values, *dst, Tag::Top);
+                    }
                     Inst::Const { dst, value } => {
                         changed |= widen(&mut values, *dst, const_tag(value));
                         // A constant tuple is built rather than carried, and
@@ -903,16 +1023,19 @@ pub fn infer_tags_full_with_symbols(
                             list_elems.insert(*dst, element);
                         }
                     }
-                    // An attribute holds whatever was last written to it, from
-                    // anywhere; nothing here can narrow that -- except on an
-                    // exception, which has exactly two and both are fixed. The
-                    // args tuple is built when the instance is, and `__cause__`
-                    // is an instance or `None`, which join to nothing useful.
+                    // An attribute holds whatever was written to it, from
+                    // anywhere -- and `attrs` is the join of every one of those
+                    // writes, over the whole program. Before it existed this
+                    // arm could only answer `Top` for an instance, and three
+                    // wrong answers lived in that gap; see `AttrTags`.
+                    //
+                    // An exception's two attributes are fixed and are the
+                    // builtins table's answer: the args tuple is built when the
+                    // instance is, and `__cause__` is an instance or `None`.
                     Inst::GetAttr { dst, obj, name } => {
                         let receiver = values.get(obj).copied().unwrap_or(Tag::Bottom);
                         // A builtin's attributes are fixed and known; a class
-                        // instance's hold whatever was last written from
-                        // anywhere, which nothing here can narrow.
+                        // instance's are the whole-program join.
                         let tag = match receiver {
                             Tag::Bottom => Tag::Bottom,
                             Tag::Class if symbols.is_enum_member(name) => Tag::Enum,
@@ -921,6 +1044,20 @@ pub fn infer_tags_full_with_symbols(
                                 "value" => Tag::Top,
                                 _ => Tag::Top,
                             },
+                            // A receiver that could be an instance -- settled as
+                            // one, or not settled at all. `Top` is the second
+                            // case and it is the common one: `self` is a
+                            // parameter, so a method reading its own attribute
+                            // arrives here with nothing settled. The join is
+                            // still sound for it, because the name is only in
+                            // the map when *nothing* but a store to an instance
+                            // could have produced it -- no method, no property,
+                            // no class constant, and no builtin type's
+                            // attribute.
+                            settled if settled.could_be_object() => attrs
+                                .get(name.as_str())
+                                .copied()
+                                .unwrap_or(Tag::Top),
                             settled => super::builtins::attribute_of(settled, name)
                                 .unwrap_or(Tag::Top),
                         };
@@ -1089,7 +1226,7 @@ pub fn infer_tags_full_with_symbols(
                             local_elems.insert(local, joined);
                         }
                     }
-                    Inst::SetAttr { .. } => {}
+                    Inst::SetAttr { .. } | Inst::SetSent { .. } => {}
                     Inst::StoreGlobal { name, val } => {
                         // The flow view, for the loads that follow in this
                         // function. A store *replaces* rather than joins, the
@@ -1540,6 +1677,7 @@ pub fn infer_global_tags_with_symbols(
                 &ParamMutations::new(),
                 returns,
                 &ReturnElems::new(),
+                &AttrTags::new(),
                 symbols,
             );
             // Which globals this unit *mutates* rather than stores, and what

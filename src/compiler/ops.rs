@@ -223,6 +223,43 @@ fn emit_numeric_result_tag<'ctx>(
         .into_int_value())
 }
 
+/// The dunder pair an operator dispatches to on an instance: the forward name
+/// and the reflected one.
+///
+/// Only the arithmetic operators. Comparison dunders are a different mechanism
+/// -- `__eq__` is reached from `pyib_deep_equal` as well as from a call site,
+/// so it is registered with the runtime rather than emitted here -- and the
+/// in-place forms (`__iadd__`) are deliberately absent: without one Python
+/// falls back to `__add__` and rebinds, which is what the augmented symbols
+/// below already do.
+fn operator_dunders(symbol: &str) -> Option<(&'static str, &'static str)> {
+    Some(match symbol.trim_end_matches('=') {
+        "+" => ("__add__", "__radd__"),
+        "-" => ("__sub__", "__rsub__"),
+        "*" => ("__mul__", "__rmul__"),
+        "/" => ("__truediv__", "__rtruediv__"),
+        "//" => ("__floordiv__", "__rfloordiv__"),
+        "%" => ("__mod__", "__rmod__"),
+        "**" => ("__pow__", "__rpow__"),
+        _ => return None,
+    })
+}
+
+/// `a + b` where one side may be a class instance.
+///
+/// Python asks the left operand's type first and the right one's reflected
+/// method second, and pyib can ask neither at compile time: an instance
+/// attribute has no type in the lattice, so `self.points[i] * basis` arrives
+/// with both sides unsettled. So the question is asked of the tag, at runtime,
+/// and the ordinary numeric path is one arm of the same branch -- the shape
+/// `emit_object_or_builtin_method` uses for a method name a builtin and a class
+/// both claim.
+///
+/// An arm exists only when some class in the program defines that dunder, so a
+/// program with no operator overloading anywhere emits exactly what it always
+/// did. Codon's `chaos` is the program this is for: a `GVector` with `__add__`,
+/// `__sub__`, `__mul__` and `__rmul__ = __mul__`, all reached through values
+/// the lattice cannot name.
 pub(crate) fn emit_binary_op<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -231,6 +268,383 @@ pub(crate) fn emit_binary_op<'ctx>(
 ) -> Result<(), String> {
     let rhs = pop_value_info(state, unit)?;
     let lhs = pop_value_info(state, unit)?;
+
+    // Which arms this operator could need, and whether the operands could reach
+    // them. A side the lattice settled as something other than an instance can
+    // never take the object arm, and settling both is what keeps this out of
+    // every arithmetic expression in every program that has no classes in it.
+    let could_be_object =
+        |info: StackValueInfo<'ctx>| known_tag_of(info).is_none_or(|tag| tag == TAG_OBJECT);
+    let dunders = operator_dunders(symbol).filter(|_| state.uses_objects());
+    let side = |could: bool, name: Option<&'static str>| match (could, name) {
+        (false, _) => OperandSide::Settled,
+        (true, Some(name)) if !state.member_implementations(name, false).is_empty() => {
+            OperandSide::Dunder(name)
+        }
+        (true, _) => OperandSide::Refuse,
+    };
+    let forward = side(dunders.is_some() && could_be_object(lhs), dunders.map(|(n, _)| n));
+    let reflected = side(dunders.is_some() && could_be_object(rhs), dunders.map(|(_, n)| n));
+    if !matches!((forward, reflected), (OperandSide::Settled, OperandSide::Settled)) {
+        return emit_operator_dunder(state, unit, instruction, symbol, lhs, rhs, forward, reflected);
+    }
+
+    emit_binary_op_or_set(state, unit, instruction, symbol, lhs, rhs)
+}
+
+/// The set arm and then the ordinary operator.
+///
+/// Reached from two places -- straight from `emit_binary_op` when no operand
+/// could be an instance, and from the dunder branch's fall-through when one
+/// could be and turned out not to be. Both need it: `pair.union() - set()` has
+/// an unsettled left operand, so *any* class in the program sends it down the
+/// dunder branch, and what that branch falls through to has to be the whole of
+/// what `-` means rather than the arithmetic half.
+fn emit_binary_op_or_set<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    symbol: &str,
+    lhs: StackValueInfo<'ctx>,
+    rhs: StackValueInfo<'ctx>,
+) -> Result<(), String> {
+    // Set algebra between operands the lattice could not both settle.
+    //
+    // `a - b` is a difference when both are sets and a subtraction otherwise,
+    // and the IR arm that decides it needs *both* tags at compile time -- so a
+    // set behind an attribute fell through to arithmetic and `s & other`
+    // returned a number computed from two row ids. `tests/fuzz_programs.py`
+    // wrote the program that found it, which is the argument for that harness
+    // in one line.
+    let could_be_set = |info: StackValueInfo<'ctx>| {
+        known_tag_of(info).is_none_or(|tag| tag == TAG_SET)
+    };
+    let unsettled = known_tag_of(lhs).is_none() || known_tag_of(rhs).is_none();
+    if state.uses_set
+        && is_set_operator(symbol)
+        && unsettled
+        && could_be_set(lhs)
+        && could_be_set(rhs)
+    {
+        return emit_set_or_arithmetic(state, unit, instruction, symbol, lhs, rhs);
+    }
+
+    emit_binary_op_settled(state, unit, instruction, symbol, lhs, rhs)
+}
+
+/// The four operators that mean set algebra between two sets.
+///
+/// `-` is the one that matters: it is the only one of the four with an
+/// arithmetic meaning pyib also emits, so it is the only one where falling
+/// through was a wrong answer rather than a trap. The other three are here
+/// because the same test decides all four.
+fn is_set_operator(symbol: &str) -> bool {
+    matches!(symbol.trim().trim_end_matches('='), "|" | "&" | "-" | "^")
+}
+
+/// `a - b` where either side may be a set: the difference when both turn out to
+/// be, the arithmetic otherwise.
+///
+/// Both, because a set operation needs two sets -- unlike the object arms
+/// above, where one instance is enough to decide. A program with no set in it
+/// never reaches here at all: `uses_set` is read at the call site.
+fn emit_set_or_arithmetic<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    symbol: &str,
+    lhs: StackValueInfo<'ctx>,
+    rhs: StackValueInfo<'ctx>,
+) -> Result<(), String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "no function for a set operator"))?;
+    let set_tag = tag_const(state, TAG_SET);
+    let lhs_is_set = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            lhs.runtime.tag(),
+            set_tag,
+            "setop_lhs_is_set",
+        )
+        .map_err(builder_error)?;
+    let rhs_is_set = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            rhs.runtime.tag(),
+            set_tag,
+            "setop_rhs_is_set",
+        )
+        .map_err(builder_error)?;
+    let both = state
+        .builder
+        .build_and(lhs_is_set, rhs_is_set, "setop_both_sets")
+        .map_err(builder_error)?;
+    let value_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "setop_value")
+        .map_err(builder_error)?;
+    let tag_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "setop_tag")
+        .map_err(builder_error)?;
+    let set_bb = state.context.append_basic_block(function, "setop_sets");
+    let plain_bb = state.context.append_basic_block(function, "setop_plain");
+    let after_bb = state.context.append_basic_block(function, "setop_after");
+    state
+        .builder
+        .build_conditional_branch(both, set_bb, plain_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(set_bb);
+    let result = emit_set_binary(state, symbol, lhs.runtime, rhs.runtime)?
+        .ok_or_else(|| error_at(instruction, format!("'{symbol}' is not a set operator")))?;
+    state
+        .builder
+        .build_store(value_ptr, result.payload())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(tag_ptr, result.tag())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(plain_bb);
+    emit_binary_op_settled(state, unit, instruction, symbol, lhs, rhs)?;
+    let plain = pop_value(state, unit)?;
+    state
+        .builder
+        .build_store(value_ptr, plain.payload())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(tag_ptr, plain.tag())
+        .map_err(builder_error)?;
+    if !block_has_terminator(state) {
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(after_bb);
+    let value = state
+        .builder
+        .build_load(state.f64_type, value_ptr, "setop_result")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_ptr, "setop_result_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+    push_value(state, unit, RuntimeValue::new(value, tag))
+}
+
+/// What one operand of an arithmetic operator needs, once the program has
+/// classes in it at all.
+///
+/// `Refuse` is the arm that makes the other two worth having. Arithmetic on an
+/// unsettled value applies the machine operation to the *payload*, so an
+/// instance with no matching dunder used to come back as a number computed from
+/// its row id -- `2 * v` printed `0.0` for a `V` whose class defines `__mul__`
+/// but not `__rmul__`. Nothing said so. A trap naming the operator and the
+/// method it looked for is the whole of the fix, and it costs one tag compare
+/// on a branch the settled path never takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OperandSide {
+    /// The lattice ruled an instance out; no arm, and no compare.
+    Settled,
+    /// Some class defines this dunder: call it on whichever operand is the
+    /// instance.
+    Dunder(&'static str),
+    /// Could be an instance, and no class defines the method it would need.
+    Refuse,
+}
+
+/// The branch itself: the forward dunder, then the reflected one, then the
+/// operator as it would have been emitted with no classes in the program.
+#[allow(clippy::too_many_arguments)]
+fn emit_operator_dunder<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    symbol: &str,
+    lhs: StackValueInfo<'ctx>,
+    rhs: StackValueInfo<'ctx>,
+    forward: OperandSide,
+    reflected: OperandSide,
+) -> Result<(), String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "no function for an operator dunder"))?;
+    let value_ptr = state
+        .builder
+        .build_alloca(state.f64_type, "op_dunder_value")
+        .map_err(builder_error)?;
+    let tag_ptr = state
+        .builder
+        .build_alloca(state.i32_type, "op_dunder_tag")
+        .map_err(builder_error)?;
+    let after_bb = state.context.append_basic_block(function, "op_dunder_after");
+    let plain_bb = state.context.append_basic_block(function, "op_plain");
+
+    let object_tag = tag_const(state, TAG_OBJECT);
+    // `receiver.name(other)`, with the result stored and control merged. The
+    // receiver goes on the scratch stack because that is where
+    // `emit_method_call` takes it from.
+    let mut arm = |state: &mut CompilerState<'ctx>,
+                   unit: &mut UnitState<'ctx>,
+                   name: &str,
+                   receiver: StackValueInfo<'ctx>,
+                   other: StackValueInfo<'ctx>|
+     -> Result<(), String> {
+        push_value_info(state, unit, receiver)?;
+        emit_method_call(state, unit, instruction, name, &[other], None, None)?;
+        let result = pop_value(state, unit)?;
+        state
+            .builder
+            .build_store(value_ptr, result.payload())
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(tag_ptr, result.tag())
+            .map_err(builder_error)?;
+        if !block_has_terminator(state) {
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+        }
+        Ok(())
+    };
+
+    // Left operand first, which is the order Python asks in.
+    if forward != OperandSide::Settled {
+        let hit_bb = state.context.append_basic_block(function, "op_forward");
+        let next_bb = state.context.append_basic_block(function, "op_reflected");
+        let is_object = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                lhs.runtime.tag(),
+                object_tag,
+                "op_lhs_is_object",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_conditional_branch(is_object, hit_bb, next_bb)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(hit_bb);
+        match forward {
+            OperandSide::Dunder(name) => arm(state, unit, name, lhs, rhs)?,
+            _ => emit_operand_refusal(state, symbol, operator_dunders(symbol).map(|(n, _)| n))?,
+        }
+        state.builder.position_at_end(next_bb);
+    }
+
+    if reflected != OperandSide::Settled {
+        let hit_bb = state.context.append_basic_block(function, "op_reflected_hit");
+        let is_object = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                rhs.runtime.tag(),
+                object_tag,
+                "op_rhs_is_object",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_conditional_branch(is_object, hit_bb, plain_bb)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(hit_bb);
+        match reflected {
+            OperandSide::Dunder(name) => arm(state, unit, name, rhs, lhs)?,
+            _ => emit_operand_refusal(state, symbol, operator_dunders(symbol).map(|(_, n)| n))?,
+        }
+    } else {
+        state
+            .builder
+            .build_unconditional_branch(plain_bb)
+            .map_err(builder_error)?;
+    }
+
+    // Neither side was an instance, so this is the operator the rest of the
+    // compiler emits -- reached through the one function that emits it, so the
+    // two can never disagree about what `%` or `//` means. Set algebra
+    // included: `-` between two sets is a difference whether or not the program
+    // also has a class with a `__sub__`.
+    state.builder.position_at_end(plain_bb);
+    emit_binary_op_or_set(state, unit, instruction, symbol, lhs, rhs)?;
+    let plain = pop_value(state, unit)?;
+    state
+        .builder
+        .build_store(value_ptr, plain.payload())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(tag_ptr, plain.tag())
+        .map_err(builder_error)?;
+    if !block_has_terminator(state) {
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+    }
+
+    state.builder.position_at_end(after_bb);
+    let value = state
+        .builder
+        .build_load(state.f64_type, value_ptr, "op_dunder_result")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_ptr, "op_dunder_result_tag")
+        .map_err(builder_error)?
+        .into_int_value();
+    push_value(state, unit, RuntimeValue::new(value, tag))
+}
+
+/// An instance reached an operator no class in this program overloads.
+///
+/// CPython raises `TypeError: unsupported operand type(s)`; there is nothing to
+/// raise from here, so it says the same thing and exits. Naming the dunder is
+/// the point: it turns "the answer was 0.0" into "define __rmul__".
+fn emit_operand_refusal<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    symbol: &str,
+    dunder: Option<&'static str>,
+) -> Result<(), String> {
+    let operator = symbol.trim_end_matches('=');
+    let wanted = dunder.unwrap_or("the operator method");
+    emit_trap(
+        state,
+        &format!(
+            "pyib: unsupported operand type(s) for {operator}: no class here defines {wanted}"
+        ),
+    )
+}
+
+fn emit_binary_op_settled<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    symbol: &str,
+    lhs: StackValueInfo<'ctx>,
+    rhs: StackValueInfo<'ctx>,
+) -> Result<(), String> {
 
     // `%` is string formatting when its left operand is a string and numeric
     // modulo otherwise, and the zero-divisor check must only fire on the
@@ -553,14 +967,22 @@ pub(crate) fn emit_binary_op<'ctx>(
         }
     }
 
-    // When `*` reaches here, neither operand's tag was known at compile time.
-    // A *list* on either side is repetition, decided at runtime: whichever
-    // side carries `TAG_LIST` is the sequence and the other is the count. A
-    // *tuple* on either side is still unsupported -- the numeric path below
-    // would apply `fmul` to the id -- so that is a runtime trap rather than a
-    // silently wrong answer. A string on either side is string repetition,
-    // which is supported.
-    if matches!(symbol, "*" | "*=") && known_tag_of(lhs).is_none() && known_tag_of(rhs).is_none()
+    // When `*` reaches here, at least one operand's tag was not known at
+    // compile time. A *list* on either side is repetition, decided at runtime:
+    // whichever side carries `TAG_LIST` is the sequence and the other is the
+    // count. A *tuple* on either side is still unsupported -- the numeric path
+    // below would apply `fmul` to the id -- so that is a runtime trap rather
+    // than a silently wrong answer. A string on either side is string
+    // repetition, which is supported.
+    //
+    // *One* unsettled side is enough, and requiring both was a wrong answer:
+    // `s * 2` where `s` is an instance attribute has a perfectly settled
+    // right-hand side, so the guard declined and `fmul` multiplied the
+    // string's row id by two. It printed `6.0` for `'ab' * 2`. Every arm the
+    // dispatch below tests is on a tag, so a side whose tag *is* constant
+    // folds its comparisons away and costs nothing; the sequence cases that
+    // could be decided here have already returned above.
+    if matches!(symbol, "*" | "*=") && (known_tag_of(lhs).is_none() || known_tag_of(rhs).is_none())
     {
         let list_tag = tag_const(state, TAG_LIST);
         let tuple_tag = tag_const(state, TAG_TUPLE);

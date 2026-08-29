@@ -72,6 +72,10 @@ pub struct Symbols {
     /// `Color.RED` is `GetAttr` on `Class` with `RED`; without this the lattice
     /// leaves the result `Top` and `Color.RED.name` sees `Top` rather than `Enum`.
     enum_members: HashSet<String>,
+    /// Names a class body binds as a method, a property, or a class-level
+    /// constant -- everything an attribute read could resolve to that is not
+    /// an instance attribute. `infer_attr_tags` may not claim one.
+    class_members: HashSet<String>,
 }
 
 impl Symbols {
@@ -97,6 +101,7 @@ impl Symbols {
             builtin_exceptions: HashSet::new(),
             custom_exceptions: HashSet::new(),
             enum_members: HashSet::new(),
+            class_members: HashSet::new(),
         }
     }
 
@@ -186,6 +191,23 @@ impl Symbols {
     pub fn with_enum_members(mut self, members: HashSet<String>) -> Self {
         self.enum_members = members;
         self
+    }
+
+    /// Names a class body binds as something other than an instance attribute.
+    ///
+    /// What `infer_attr_tags` has to exclude. An attribute's type is joined
+    /// from the stores to it, and none of a method, a property, or a class
+    /// constant is a store: `p.name` on a class with a `name` property reads a
+    /// *call*, and the join would answer with the type of some unrelated
+    /// `self.name = ...` in another class. A name in here is refused rather
+    /// than guessed.
+    pub fn with_class_members(mut self, names: HashSet<String>) -> Self {
+        self.class_members = names;
+        self
+    }
+
+    pub fn is_class_member(&self, name: &str) -> bool {
+        self.class_members.contains(name)
     }
 
     pub fn is_enum_member(&self, name: &str) -> bool {

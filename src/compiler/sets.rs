@@ -187,6 +187,167 @@ pub(crate) fn emit_set_binary<'ctx>(
     Ok(Some(set_value(state, id)))
 }
 
+/// The set a set method's iterable argument stands for, and whether it is a
+/// temporary this call has to release.
+///
+/// `s.update(xs)` takes any iterable in Python, and every runtime entry point
+/// below takes a *set id* -- so a list argument used to be passed as one, and
+/// the runtime read row `xs` of the set tables. It reported itself ("set id 1
+/// is out of range") rather than answering wrongly, which is the only reason
+/// this was not a silent bug; the operators (`s | xs`) are spelled differently
+/// and are a `TypeError` in Python too, so this is only about the methods.
+///
+/// A list becomes a set once, here. The temporary has no `dst` for a region to
+/// name, so the caller releases it -- MEMORY.md's rule about an allocation an
+/// instruction makes but does not name.
+fn emit_iterable_as_set<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    instruction: &PyInstruction,
+    value: StackValueInfo<'ctx>,
+) -> Result<(RuntimeValue<'ctx>, Temporary<'ctx>), String> {
+    match known_tag_of(value) {
+        Some(TAG_SET) => Ok((value.runtime, Temporary::No)),
+        Some(TAG_LIST) | Some(TAG_TUPLE) => {
+            let id = call_f64(
+                state,
+                "pyib_set_from_list",
+                &[value.runtime.payload()],
+                "set_arg_from_list",
+            )?;
+            Ok((set_value(state, id), Temporary::Yes))
+        }
+        Some(tag) => Err(error_at(
+            instruction,
+            format!("a set method needs a set, a list or a tuple; this is a tag-{tag} value"),
+        )),
+        // Unsettled: the tag decides at runtime, which is the same two arms
+        // with the choice made later. A value that is neither reports itself
+        // and exits rather than being read as a row id.
+        None => {
+            let function = state
+                .builder
+                .get_insert_block()
+                .and_then(|block| block.get_parent())
+                .ok_or_else(|| error_at(instruction, "no function for a set argument"))?;
+            let slot = state
+                .builder
+                .build_alloca(state.f64_type, "set_arg")
+                .map_err(builder_error)?;
+            // Whether the arm that ran allocated. Only the build arm does, and
+            // releasing the row a *set* argument names would be a
+            // use-after-free -- so the release below reads this rather than
+            // guessing from the tag a second time.
+            let built = state
+                .builder
+                .build_alloca(state.i32_type, "set_arg_built_flag")
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(built, state.i32_type.const_zero())
+                .map_err(builder_error)?;
+            let set_bb = state.context.append_basic_block(function, "set_arg_is_set");
+            let list_bb = state.context.append_basic_block(function, "set_arg_is_list");
+            let trap_bb = state.context.append_basic_block(function, "set_arg_bad");
+            let after_bb = state.context.append_basic_block(function, "set_arg_after");
+            let is_set = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    value.runtime.tag(),
+                    tag_const(state, TAG_SET),
+                    "set_arg_tag_is_set",
+                )
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_conditional_branch(is_set, set_bb, list_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(set_bb);
+            state
+                .builder
+                .build_store(slot, value.runtime.payload())
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(list_bb);
+            let list_like = state
+                .builder
+                .build_or(
+                    state
+                        .builder
+                        .build_int_compare(
+                            inkwell::IntPredicate::EQ,
+                            value.runtime.tag(),
+                            tag_const(state, TAG_LIST),
+                            "set_arg_tag_is_list",
+                        )
+                        .map_err(builder_error)?,
+                    state
+                        .builder
+                        .build_int_compare(
+                            inkwell::IntPredicate::EQ,
+                            value.runtime.tag(),
+                            tag_const(state, TAG_TUPLE),
+                            "set_arg_tag_is_tuple",
+                        )
+                        .map_err(builder_error)?,
+                    "set_arg_tag_sequence",
+                )
+                .map_err(builder_error)?;
+            let build_bb = state.context.append_basic_block(function, "set_arg_build");
+            state
+                .builder
+                .build_conditional_branch(list_like, build_bb, trap_bb)
+                .map_err(builder_error)?;
+            state.builder.position_at_end(build_bb);
+            let id = call_f64(
+                state,
+                "pyib_set_from_list",
+                &[value.runtime.payload()],
+                "set_arg_built",
+            )?;
+            state.builder.build_store(slot, id).map_err(builder_error)?;
+            state
+                .builder
+                .build_store(built, state.i32_type.const_int(1, false))
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(trap_bb);
+            emit_trap(state, "pyib: a set method needs a set, a list or a tuple")?;
+
+            state.builder.position_at_end(after_bb);
+            let payload = state
+                .builder
+                .build_load(state.f64_type, slot, "set_arg_value")
+                .map_err(builder_error)?
+                .into_float_value();
+            let flag = state
+                .builder
+                .build_load(state.i32_type, built, "set_arg_built")
+                .map_err(builder_error)?
+                .into_int_value();
+            let allocated = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::NE,
+                    flag,
+                    state.i32_type.const_zero(),
+                    "set_arg_allocated",
+                )
+                .map_err(builder_error)?;
+            Ok((set_value(state, payload), Temporary::Runtime(allocated)))
+        }
+    }
+}
+
 /// A method on a set. The receiver is on the scratch stack, as it is for every
 /// other builtin method; the result is pushed back.
 pub(crate) fn emit_set_method<'ctx>(
@@ -274,14 +435,16 @@ pub(crate) fn emit_set_method<'ctx>(
         "update" => {
             arity(1)?;
             emit_frozen_mutation_check(state, unit, instruction, &receiver, name)?;
+            let (other, temporary) = emit_iterable_as_set(state, instruction, args[0])?;
             state
                 .builder
                 .build_call(
                     state.rt.get("pyib_set_update"),
-                    &[receiver.payload().into(), args[0].runtime.payload().into()],
+                    &[receiver.payload().into(), other.payload().into()],
                     "set_update_call",
                 )
                 .map_err(builder_error)?;
+            release_temporary_set(state, other, temporary)?;
             none_value(state)
         }
         "union" | "intersection" | "difference" | "symmetric_difference" => {
@@ -292,16 +455,20 @@ pub(crate) fn emit_set_method<'ctx>(
                 "difference" => "-",
                 _ => "^",
             };
-            emit_set_binary(state, symbol, receiver, args[0].runtime)?
-                .ok_or_else(|| error_at(instruction, "unreachable set operator"))?
+            let (other, temporary) = emit_iterable_as_set(state, instruction, args[0])?;
+            let result = emit_set_binary(state, symbol, receiver, other)?
+                .ok_or_else(|| error_at(instruction, "unreachable set operator"))?;
+            release_temporary_set(state, other, temporary)?;
+            result
         }
         "issubset" | "issuperset" => {
             arity(1)?;
+            let (other, temporary) = emit_iterable_as_set(state, instruction, args[0])?;
             // One runtime function, two orders. `a.issuperset(b)` is
             // `b.issubset(a)`, so the arguments swap rather than the code.
             let (left, right) = match name == "issubset" {
-                true => (receiver, args[0].runtime),
-                false => (args[0].runtime, receiver),
+                true => (receiver, other),
+                false => (other, receiver),
             };
             let bit = call_bool(
                 state,
@@ -309,6 +476,7 @@ pub(crate) fn emit_set_method<'ctx>(
                 &[left.payload().into(), right.payload().into()],
                 "set_issubset",
             )?;
+            release_temporary_set(state, other, temporary)?;
             bool_value(state, bit, "set_issubset_f64")?
         }
         // A copy is a union with an empty set, which is one call rather than a
@@ -329,6 +497,69 @@ pub(crate) fn emit_set_method<'ctx>(
     };
 
     push_value(state, unit, result)
+}
+
+/// Whether the set handed back by `emit_iterable_as_set` is this call's to free.
+#[derive(Clone, Copy)]
+enum Temporary<'ctx> {
+    /// The argument was already a set: it belongs to whoever made it.
+    No,
+    /// Built here from a list or tuple.
+    Yes,
+    /// Built here only on the path the tag chose, which is a runtime question.
+    Runtime(IntValue<'ctx>),
+}
+
+/// Free a set this call built from a list, and nothing else.
+///
+/// A set argument passed straight through belongs to the caller; freeing it
+/// would be a use-after-free. Only the conversion above allocates, and only its
+/// result is released here -- under the same condition that allocated it, when
+/// that condition is a runtime one.
+fn release_temporary_set<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+    temporary: Temporary<'ctx>,
+) -> Result<(), String> {
+    let guard = match temporary {
+        Temporary::No => return Ok(()),
+        Temporary::Yes => None,
+        Temporary::Runtime(condition) => Some(condition),
+    };
+    let after_bb = match guard {
+        None => None,
+        Some(condition) => {
+            let function = state
+                .builder
+                .get_insert_block()
+                .and_then(|block| block.get_parent())
+                .ok_or_else(|| "no function while releasing a set argument".to_owned())?;
+            let free_bb = state.context.append_basic_block(function, "set_arg_free");
+            let after_bb = state.context.append_basic_block(function, "set_arg_freed");
+            state
+                .builder
+                .build_conditional_branch(condition, free_bb, after_bb)
+                .map_err(builder_error)?;
+            state.builder.position_at_end(free_bb);
+            Some(after_bb)
+        }
+    };
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_set_release"),
+            &[value.payload().into()],
+            "set_arg_release",
+        )
+        .map_err(builder_error)?;
+    if let Some(after_bb) = after_bb {
+        state
+            .builder
+            .build_unconditional_branch(after_bb)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(after_bb);
+    }
+    Ok(())
 }
 
 /// `s.remove(x)` on a value that was not there: `KeyError`, with CPython's
