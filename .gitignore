@@ -5,3 +5,8 @@ tests/.bench_compare
 tests/.bench_artifacts
 __pycache__/
 tests/.codon
+# The image `chaos` writes. `codon_compare.py` adapts that benchmark with
+# `sys.argv[1]` replaced by a literal `'out.ppm'`, so the run drops it in the
+# working directory -- the repository root -- rather than under one of the
+# harness directories above.
+out.ppm
