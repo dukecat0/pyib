@@ -109,6 +109,20 @@ PYIB_COLD _Noreturn void pyib_trap_math(const char *what);
  * an exception leaks its region instead of unbalancing everyone else's. */
 int32_t pyib_region_enter(void);
 void pyib_region_track(double id, int32_t tag);
+/* A list whose *elements* the frame owns too, so the exit frees them before the
+ * list itself.
+ *
+ * MEMORY.md's second open leak. A region frees a container's row and buffers
+ * and never its elements, because an element is ordinarily owned by the site
+ * that made it -- but `"a:b".split(":")` builds its pieces itself, so nothing
+ * else names them and nothing else can free them. The compiler decides which
+ * containers those are: `escape::deep_owned` proves that every element read out
+ * of one dies with the region, and only then is this the call that tracks it.
+ *
+ * The value still arrives under `PYIB_TAG_LIST` for the collector, which marks
+ * a list by walking its elements and so keeps them exactly as long as the
+ * region does. The difference is only what the *exit* frees. */
+void pyib_region_track_deep(double id);
 /* An instance, tracked by the id of its attribute storage rather than by its
  * own. The slots table is the runtime's; the object table is the module's, so
  * this is the form of an instance `regions.c` can free without naming a column

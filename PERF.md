@@ -329,9 +329,11 @@ Measured on the loop alone (2.5M iterations):
 | the same, element type known | **382 ms** | **193 MB** |
 
 and end to end, `tests/benchmark_dataset.py`: **1747 ms / 641 MB → 1379 ms /
-193 MB**. The 193 MB that remains is MEMORY.md's open leak #2 — `str.split()`
-allocates its element strings itself, so nothing names them — which this makes
-the largest single leak in the corpus rather than a footnote.
+193 MB**. The 193 MB that remained was MEMORY.md's open leak #2 — `str.split()`
+allocates its element strings itself, so nothing names them — which this made
+the largest single leak in the corpus rather than a footnote, and which is
+fixed in turn by *Deep ownership* there: **1286 ms / 6 MB**, and the benchmark's
+system time goes to zero because nothing is faulting in a heap that grows.
 
 `tests/element_types_across_calls.py` pins the boundary in both directions: a
 callee that appends, one that appends through another call, one that stores the

@@ -354,6 +354,36 @@ ELEMENT_PARAM_IN_FN = (
     "print(work(build(8), {count}))\n"
 )
 
+# `text.split(":")`, whose pieces the *runtime* allocates inside the call. The
+# list was always freed and its contents never were: an element is ordinarily
+# owned by the site that made it, and these have no site in the IR at all --
+# MEMORY.md's second open leak, 80 B/iter and the largest in the corpus until
+# `escape::deep_owned` proved the pieces die with the list.
+#
+# Both spellings, because they read the pieces through different instructions
+# and the proof has to reach both: subscripts, and the `for` that binds each
+# piece in turn.
+SPLIT_IN_FN = (
+    "def work(n):\n"
+    "    total = 0\n"
+    "    for i in range(n):\n"
+    "        parts = (\"a\" + str(i) + \":bb:ccc\").split(\":\")\n"
+    "        total = total + len(parts[0]) + len(parts[1])\n"
+    "    return total\n"
+    "\n"
+    "print(work({count}))\n"
+)
+SPLIT_ITER_IN_FN = (
+    "def work(n):\n"
+    "    total = 0\n"
+    "    for i in range(n):\n"
+    "        for piece in (\"a\" + str(i) + \",bb,ccc\").split(\",\"):\n"
+    "            total = total + len(piece)\n"
+    "    return total\n"
+    "\n"
+    "print(work({count}))\n"
+)
+
 SHAPES_WHOLE_PROGRAM: dict[str, str] = {
     "generator_in_loop": GENERATOR_SCOPED,
     "abandoned_generators": ABANDONED_GENERATOR,
@@ -378,6 +408,8 @@ SHAPES_WHOLE_PROGRAM: dict[str, str] = {
     "join_in_fn": JOIN_IN_FN,
     "call_result_in_fn": CALL_RESULT_IN_FN,
     "element_param_in_fn": ELEMENT_PARAM_IN_FN,
+    "split_in_fn": SPLIT_IN_FN,
+    "split_iter_in_fn": SPLIT_ITER_IN_FN,
 }
 
 # The one ceiling table. Regions and id reuse run on every build now, and these
@@ -476,6 +508,15 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
     # site for the analysis to name. It is here because that is a second way to
     # lose a value, and a ratchet that only watched releases would not see it.
     "element_param_in_fn": 5.0,
+    # 0.0 B/iter (8.6MB flat), against 80 B/iter and 130MB at 1.6M while the
+    # pieces had no owner. The ceiling is the usual regression threshold, and
+    # for these two it guards something sharper than a leak: the release is
+    # only sound while `escape::deep_owned` refuses every shape that lets a
+    # piece out, so a change that widened it would show up in
+    # `tests/split_ownership.py` as a wrong answer long before it showed up
+    # here as a number.
+    "split_in_fn": 5.0,
+    "split_iter_in_fn": 5.0,
 }
 
 # Below this the slope is noise rather than a leak, and the shape of the line

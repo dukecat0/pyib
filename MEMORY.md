@@ -11,8 +11,9 @@ collector*. This file is what it does now and how to change it safely.
   was removed.
 - Every table recycles its rows, the exception table included: it was the last
   one that did not, and its rows are swept now.
-- **Three known unbounded leaks remain — see *The open leaks* below.** None is
-  in the ratchet, which is why all three survived.
+- **Two known unbounded leaks remain — see *The open leaks* below.** Neither is
+  in the ratchet, which is why they survived. The third, a container of values
+  the runtime allocated, is fixed: see *Deep ownership* under Layer 0.
 - Goal, met for every shape the ratchet covers:
   `peak memory = peak live data + garbage in the current region chain`.
   A program that retains data still grows. That is correct.
@@ -40,6 +41,8 @@ allocates and drops one value, at 50k through 1.6M iterations:
 | `join_in_fn` | 0.0 | 5.0 |
 | `call_result_in_fn` | 0.0 | 5.0 |
 | `element_param_in_fn` | 0.0 | 5.0 |
+| `split_in_fn` | 0.0 | 5.0 |
+| `split_iter_in_fn` | 0.0 | 5.0 |
 
 The `_in_call` / `_in_fn` shapes are function-scoped and reach 0.0 — layer 0
 alone. The first three are module-level, which only the collector reaches, and
@@ -54,8 +57,11 @@ was the last table that could not hand a row back at all.
 
 ## The open leaks
 
-Three shapes grow without bound, and no ratchet shape covers any of them — which
-is why each survived a round of probing that fixed twelve others.
+Two shapes grow without bound, and no ratchet shape covers either — which is why
+they survived a round of probing that fixed twelve others. A third, a container
+whose elements the runtime allocated, was here until `escape::deep_owned`; it is
+*Deep ownership* under Layer 0 now, and `split_in_fn` / `split_iter_in_fn` are
+its ratchet.
 
 ### 1. An exception raised in a loop inside a function is never reclaimed
 
@@ -68,23 +74,7 @@ than it was raised in. Reclaiming it means a release where a handler ends,
 guarded by an analysis that can prove the instance is dead at that point:
 neither stored, nor re-raised, nor still named by `pyib_exc_current_value`.
 
-### 2. A container of values the *runtime* allocated leaks its contents
-
-A region frees the container's row and buffers, never its elements, because
-elements are ordinarily owned by their own sites. `str.split()` allocates the
-element strings itself, so nothing names them: **55 B/iter** in a loop inside a
-function.
-
-This is now the **largest leak in the corpus**, and worth a number rather than a
-rank: `tests/benchmark_dataset.py` splits 2.5M records and peaks at 193 MB
-against a live set of a few kilobytes. It was 641 MB until the element-type work
-(PERF.md *Finding 4*) took the concatenation half away; what is left is all
-this, ~80 B a split. It is not fixable by tracking them at the call site — `parts[0]` may
-be returned while the analysis still calls the *list* frame-local, which is
-sound today only because releasing a list does not touch its elements. It needs
-the analysis to answer ownership per element, not per container.
-
-### 3. Widgets
+### 2. Widgets
 
 `runtime/tcl.c` has a free list but no collector integration, and a widget
 created and destroyed in a loop leaks — **with `.destroy()` called**:
@@ -200,6 +190,7 @@ pyib_slots_release pyib_set_release    pyib_array_release  pyib_range_release
 ```c
 int32_t pyib_region_enter(void);              /* returns a mark */
 void    pyib_region_track(double id, int32_t tag);
+void    pyib_region_track_deep(double id);    /* ...and its elements; see below */
 void    pyib_region_exit(int32_t mark);       /* frees everything tracked since the mark */
 ```
 
@@ -216,6 +207,59 @@ can reach it call `pyib_region_track`. The emitter side is `region.track` /
 
 `Reason` in `escape.rs` enumerates why a value escapes; `Reason::StoredInto`
 carries the container, which is what makes a report actionable.
+
+### Deep ownership
+
+`pyib_region_track_deep` is the second door into the same log, and it exists
+because a region frees a container's row and buffers and **never its
+elements**. That is right almost always: an element is owned by the site that
+made it, so `xs.append(p)` leaves `p` to be freed as `p`. `"a:b".split(":")` has
+no such site — the runtime allocates every piece inside the call, so nothing in
+the IR names one and nothing ever frees them. 80 B an iteration, and 193 MB on
+`tests/benchmark_dataset.py`, which was the largest leak pyib had.
+
+What the region needed was ownership *per element*, and `escape::deep_owned` is
+that answer. Three conditions, each of them a way to get a use-after-free wrong:
+
+1. **The container was built with its contents.** Only a call that allocates
+   every element itself qualifies — `split`, `rsplit`, `splitlines` — and only
+   on a string receiver. The fact that makes them safe is in the runtime, not
+   the analysis: `pyib_str_split` builds each piece with `pyib_str_new` and
+   never hands back the subject's own id, so no piece is shared with anything
+   the caller already holds. **Adding a producer here means checking that
+   first.** `partition` is out because the emitter builds its tuple around
+   runtime strings; `keys`, `values` and `items` are out because their elements
+   are the dict's.
+2. **Nothing but a read ever touches the container.** A mutation could put a
+   value the frame does not own into it, and handing it to a callee could do the
+   same out of sight, so the uses are a whitelist: read an element, iterate it,
+   ask its length, bind it to a local, carry it along an edge. Anything else
+   disqualifies it.
+3. **No element outlives the region.** This is the one that needed a new
+   answer. `parts[0]` is seeded `OwnedElsewhere` by the ordinary pass, which is
+   the correct answer to *that* question — the list owns it, so no region should
+   track it separately — and no answer at all to this one. So `deep_owned` runs
+   the propagation again with that seeding suppressed for its candidates, and
+   asks each read the ordinary question: returned, yielded, stored in a global,
+   stored into something that escapes, passed to something that keeps it. In a
+   loop it asks `escapes_body` as well, because the region that frees the
+   container is the *iteration's*.
+
+The value is still logged under `PYIB_TAG_LIST`, so the collector marks it as
+the list it is and keeps the pieces exactly as long as the region does; the
+`deep` flag changes only what the *exit* frees. And it is intersected with the
+region's temporaries, so a container the region does not free at all cannot be
+freed deeply either — which is also what keeps a value owned by a reclaimed
+local out of it, since those are excluded from the temporaries for the same
+one-owner reason.
+
+`tests/split_ownership.py` is the shape file, and it is written to be *refused*
+six times over: a piece returned, a piece stored in a global, a piece carried
+past the iteration that frees its list, pieces collected out of a loop, a list
+appended to, a list handed to a callee. Its counts are large enough that
+released rows are handed out again many times over, which is what turns a
+mistaken release into a wrong answer rather than a leak nobody notices — with
+the escape check removed, its first line traps at `pyib_id_index_checked`.
 
 ### Untracked intermediates
 
@@ -239,7 +283,14 @@ new codegen.
    made *inside* one instruction, so no site exists for the analysis to reach
    and no region will ever free them.
 
-4. **An allocation with no *type*.** `escape.rs` decides a `Bin` allocates by
+4. **An allocation with no *name*.** The pieces `str.split()` returns had no
+   `ValueId` either, for a different reason: they are made *inside* a runtime
+   call, so the IR sees one opaque instruction and a list. That one is fixed —
+   *Deep ownership* above — and the fix is worth reading as the general shape:
+   the container is the only name they have, so ownership had to be answered
+   for the container's *contents* rather than for a site.
+
+5. **An allocation with no *type*.** `escape.rs` decides a `Bin` allocates by
    reading the tag of its result — `Inst::Bin => heap(tags.tag(dst))` — so a
    concatenation the lattice could not type was not a site either. That is how
    `names[i] + ":"` leaked 80 B/iter inside a function: `names` arrived as a
@@ -401,7 +452,7 @@ arm, a sweep loop and one ratchet shape. Read that one first.
 ```bash
 cargo test -- --test-threads=1     # shared runtime tables; must be single-threaded
 python3.12 tests/run_compare.py    # a reclamation bug that frees something live shows up here
-python3.12 tests/memory_growth.py  # the ratchet: eighteen shapes, per-iteration ceilings
+python3.12 tests/memory_growth.py  # the ratchet: twenty shapes, per-iteration ceilings
 PYIB_GC_STRESS=1 python3.12 tests/run_compare.py
 ```
 

@@ -3017,6 +3017,7 @@ fn frame_region<'ctx>(
             temporaries: Default::default(),
             reclaimed_locals: Default::default(),
             loop_marks: HashMap::new(),
+            deep_owned: Default::default(),
         });
     }
     let sites = ir::escape::analyse(func, tags, receivers);
@@ -3063,6 +3064,7 @@ fn frame_region<'ctx>(
             temporaries,
             reclaimed_locals,
             loop_marks: HashMap::new(),
+            deep_owned: Default::default(),
         });
     }
     // A slot per loop that actually has something to reclaim; a loop whose
@@ -3100,11 +3102,20 @@ fn frame_region<'ctx>(
                 .into_int_value(),
         ),
     };
+    // Of those temporaries, the ones whose elements go with them. Asked after
+    // the set is known, and intersected with it: a container the region does
+    // not free at all has nothing to free deeply either.
+    let deep_owned: std::collections::BTreeSet<ir::ValueId> =
+        ir::escape::deep_owned(func, tags, receivers)
+            .into_iter()
+            .filter(|value| temporaries.contains(value))
+            .collect();
     Ok(FrameRegion {
         mark,
         temporaries,
         reclaimed_locals,
         loop_marks,
+        deep_owned,
     })
 }
 
@@ -3134,6 +3145,10 @@ struct FrameRegion<'ctx> {
     /// free -- the slot starts at the sentinel `-1`, which `pyib_region_exit`
     /// ignores, so the first arrival needs no branch to skip the free.
     loop_marks: HashMap<ir::BlockId, PointerValue<'ctx>>,
+    /// Of `temporaries`, the containers whose elements die with them --
+    /// `escape::deep_owned`. Tracked through `pyib_region_track_deep`, which is
+    /// the same log entry with one flag set.
+    deep_owned: std::collections::BTreeSet<ir::ValueId>,
 }
 
 impl<'ctx> FrameRegion<'ctx> {
@@ -3146,6 +3161,21 @@ impl<'ctx> FrameRegion<'ctx> {
         value: RuntimeValue<'ctx>,
     ) -> Result<(), String> {
         if self.mark.is_none() || !self.temporaries.contains(&dst) {
+            return Ok(());
+        }
+        // A container the analysis proved owns its elements is tracked by the
+        // door that frees them too. MEMORY.md's second open leak, and
+        // `escape::deep_owned` is the whole of the proof -- the difference here
+        // is one call.
+        if self.deep_owned.contains(&dst) {
+            state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_region_track_deep"),
+                    &[value.payload().into()],
+                    "",
+                )
+                .map_err(builder_error)?;
             return Ok(());
         }
         state

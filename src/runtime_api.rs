@@ -276,6 +276,9 @@ runtime_api! {
     // nothing -- see MEMORY.md.
     fn pyib_region_enter() -> I32;
     fn pyib_region_track(id: F64, tag: I32) -> Void;
+    // A list whose elements the frame owns too, so the exit frees them first.
+    // `escape::deep_owned` is the proof; MEMORY.md's second open leak is why.
+    fn pyib_region_track_deep(id: F64) -> Void;
     fn pyib_region_exit(mark: I32) -> Void;
     // Outside any region: the value a store is about to overwrite, when the
     // analysis proved the slot was its only name. See `rebind_reclaimable_locals`.

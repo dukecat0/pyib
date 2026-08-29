@@ -31,6 +31,12 @@
 typedef struct {
     double id;
     int32_t kind;
+    /* Whether the exit frees the value's *elements* as well as the value. Only
+     * ever set for a list the compiler proved owns its contents -- see
+     * `pyib_region_track_deep` -- and kept beside `kind` rather than encoded
+     * into it so that the collector, which reads `kind` as a tag, sees an
+     * ordinary list and marks it the way it always did. */
+    bool deep;
 } PyibTracked;
 
 static PyibTracked *pyib_region_log = NULL;
@@ -58,7 +64,7 @@ void pyib_region_tracked_at(int32_t index, double *out_id, int32_t *out_kind) {
 }
 
 /* Append one entry, or drop it if the log cannot grow. */
-static void pyib_region_log_push(double id, int32_t kind) {
+static void pyib_region_log_push(double id, int32_t kind, bool deep) {
     if (pyib_region_log_len == pyib_region_log_capacity) {
         int32_t capacity = pyib_region_log_capacity ? pyib_region_log_capacity * 2 : 64;
         PyibTracked *grown =
@@ -74,11 +80,21 @@ static void pyib_region_log_push(double id, int32_t kind) {
     }
     pyib_region_log[pyib_region_log_len].id = id;
     pyib_region_log[pyib_region_log_len].kind = kind;
+    pyib_region_log[pyib_region_log_len].deep = deep;
     pyib_region_log_len++;
 }
 
 void pyib_region_track(double id, int32_t tag) {
-    pyib_region_log_push(id, tag);
+    pyib_region_log_push(id, tag, false);
+}
+
+/* MEMORY.md's second open leak, and the whole of this file's part in it: one
+ * flag. Everything that makes it safe is decided in `escape::deep_owned`, which
+ * has to prove that no element read out of this list is reachable once the
+ * region ends -- the same shape of proof the ordinary track already rests on,
+ * one level down. */
+void pyib_region_track_deep(double id) {
+    pyib_region_log_push(id, PYIB_TAG_LIST, true);
 }
 
 /* Free one tracked value's buffers and hand its row back.
@@ -149,11 +165,38 @@ void pyib_release_value(double id, int32_t tag) {
     pyib_release(id, tag);
 }
 
+/* A list and everything in it.
+ *
+ * The elements first, because releasing the list hands its row back and the
+ * next allocation may take it -- reading the columns afterwards would be
+ * reading whatever that allocation wrote. Each element goes through the same
+ * switch as anything else, so a piece that is a string frees its buffer and
+ * gives its row back, and one that is a number costs a compare.
+ *
+ * Only reached for a list `pyib_region_track_deep` logged. Nothing here checks
+ * that the elements are the frame's to free; that is the compiler's proof, and
+ * this file's discipline of freeing exactly what it was handed is what keeps
+ * the two from drifting into a shared responsibility neither owns. */
+static void pyib_release_deep(double id) {
+    int32_t index = pyib_list_index(id);
+    int32_t length = pyib_list_lengths[index];
+    const double *values = pyib_list_value_ptrs[index];
+    const int32_t *tags = pyib_list_tag_ptrs[index];
+    for (int32_t i = 0; i < length; i++) {
+        pyib_release(values[i], tags[i]);
+    }
+    pyib_list_release(id);
+}
+
 void pyib_region_exit(int32_t mark) {
     if (mark < 0 || mark > pyib_region_log_len) {
         return;
     }
     for (int32_t index = pyib_region_log_len - 1; index >= mark; index--) {
+        if (pyib_region_log[index].deep) {
+            pyib_release_deep(pyib_region_log[index].id);
+            continue;
+        }
         pyib_release(pyib_region_log[index].id, pyib_region_log[index].kind);
     }
     pyib_region_log_len = mark;

@@ -529,7 +529,7 @@ pub fn retains_receiver(func: &Func, tags: &TagInfo) -> bool {
         return true;
     }
     let receiver = LocalId(0);
-    let escaping = escaping_values_seeded(func, tags, &Receivers::Unknown, Some(receiver));
+    let escaping = escaping_values_seeded(func, tags, &Receivers::Unknown, Some(receiver), &BTreeSet::new());
     // `self` reaches the rest of the body through loads, so this asks whether
     // any value that came out of the slot escapes.
     func.blocks
@@ -544,7 +544,7 @@ pub fn retains_receiver(func: &Func, tags: &TagInfo) -> bool {
 /// Every allocation in one function, in definition order.
 pub fn analyse(func: &Func, tags: &TagInfo, receivers: &Receivers) -> Vec<Site> {
     let loops = loop_bodies(func);
-    let escaping = escaping_values_seeded(func, tags, receivers, None);
+    let escaping = escaping_values_seeded(func, tags, receivers, None, &BTreeSet::new());
     let mut sites = Vec::new();
 
     for (index, block) in func.blocks.iter().enumerate() {
@@ -781,6 +781,129 @@ fn on_the_heap(tag: Tag) -> bool {
     )
 }
 
+/// Which SSA ids name the same container.
+///
+/// A list travels: across an edge as the argument to the next block's
+/// parameter, and through a local slot on a store and the load after it -- and
+/// every hop mints a fresh SSA id, so `append x to %19` and `read %27 from ps`
+/// name one list through five different ids. Unioned here are exactly those two
+/// flows; nothing else is claimed to alias.
+///
+/// A local that held two different lists in its life unions them too --
+/// conservative in the direction of keeping allocations alive, which is the
+/// direction a miss-free escape analysis errs in.
+///
+/// One definition rather than two, because both questions in this file turn on
+/// it: whether an escape reaches a container, and whether every element read
+/// out of one dies with the region. A second scan that drifted from this one
+/// would answer the second question about a different set of ids than the
+/// first.
+pub(crate) struct Aliases {
+    roots: HashMap<ValueId, ValueId>,
+    members: HashMap<ValueId, Vec<ValueId>>,
+}
+
+impl Aliases {
+    pub(crate) fn of(func: &Func) -> Aliases {
+        fn find(parent: &mut HashMap<ValueId, ValueId>, value: ValueId) -> ValueId {
+            let mut root = value;
+            while let Some(next) = parent.get(&root).copied() {
+                if next == root {
+                    break;
+                }
+                root = next;
+            }
+            let mut cursor = value;
+            while let Some(next) = parent.get(&cursor).copied() {
+                if next == root {
+                    break;
+                }
+                parent.insert(cursor, root);
+                cursor = next;
+            }
+            root
+        }
+        fn union(parent: &mut HashMap<ValueId, ValueId>, a: ValueId, b: ValueId) {
+            let ra = find(parent, a);
+            let rb = find(parent, b);
+            if ra != rb {
+                parent.insert(ra, rb);
+            }
+        }
+
+        let mut parent: HashMap<ValueId, ValueId> = HashMap::new();
+        for block in &func.blocks {
+            for (target, args) in block.term.edges() {
+                let params = &func.blocks[target.0 as usize].params;
+                for (arg, param) in args.iter().zip(params) {
+                    union(&mut parent, *arg, *param);
+                }
+            }
+        }
+        let mut stored_to_local: BTreeMap<LocalId, Vec<ValueId>> = BTreeMap::new();
+        let mut loaded_from_local: BTreeMap<LocalId, Vec<ValueId>> = BTreeMap::new();
+        for block in &func.blocks {
+            for inst in &block.insts {
+                match inst {
+                    Inst::StoreLocal { local, val } => {
+                        stored_to_local.entry(*local).or_default().push(*val)
+                    }
+                    Inst::LoadLocal { dst, local } => {
+                        loaded_from_local.entry(*local).or_default().push(*dst)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (local, stored) in &stored_to_local {
+            let loads = loaded_from_local.get(local).cloned().unwrap_or_default();
+            for value in stored {
+                for load in &loads {
+                    union(&mut parent, *value, *load);
+                }
+            }
+        }
+
+        // Collapse to one root per class, and remember every member: a question
+        // about a container has to ask the *whole* class, because which member a
+        // propagation happens to mark first is an accident of union order.
+        let mut roots: HashMap<ValueId, ValueId> = HashMap::new();
+        for id in parent.keys().copied().collect::<Vec<_>>() {
+            let root = find(&mut parent, id);
+            roots.insert(id, root);
+        }
+        let mut members: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        for (id, root) in &roots {
+            members.entry(*root).or_default().push(*id);
+        }
+        // A root can be the escaped one while never appearing as a non-root key,
+        // so every class counts its own root among its members.
+        for root in roots.values().copied().collect::<BTreeSet<_>>() {
+            members.entry(root).or_default().push(root);
+        }
+        Aliases { roots, members }
+    }
+
+    /// The class `value` belongs to. An id that never aliased anything is its
+    /// own root and is not a key here, so both sides resolve with the same
+    /// fallback.
+    pub(crate) fn root_of(&self, value: ValueId) -> ValueId {
+        *self.roots.get(&value).unwrap_or(&value)
+    }
+
+    pub(crate) fn same(&self, a: ValueId, b: ValueId) -> bool {
+        self.root_of(a) == self.root_of(b)
+    }
+
+    /// Every id naming the same container as `value`, `value` included.
+    pub(crate) fn members_of(&self, value: ValueId) -> Vec<ValueId> {
+        match self.members.get(&self.root_of(value)) {
+            Some(members) => members.clone(),
+            None => vec![value],
+        }
+    }
+}
+
 /// Values that outlive the function frame, with the first reason found.
 ///
 /// A fixpoint, because escaping is transitive through containers: an element is
@@ -795,7 +918,12 @@ fn escaping_values_seeded(
     tags: &TagInfo,
     receivers: &Receivers,
     exempt: Option<LocalId>,
+    reads_are_ours: &BTreeSet<ValueId>,
 ) -> BTreeMap<ValueId, Reason> {
+    // Built before the walk rather than after it, because the `Subscript` arm
+    // asks it: `reads_are_ours` names classes, and an instruction names one id
+    // of a class.
+    let aliases = Aliases::of(func);
     let mut escaping: BTreeMap<ValueId, Reason> = BTreeMap::new();
     // (stored value, the thing it was stored into)
     let mut stored_into: Vec<(ValueId, ValueId)> = Vec::new();
@@ -881,7 +1009,18 @@ fn escaping_values_seeded(
                     reads_from.push((*dst, *obj));
                 }
                 Inst::Subscript { dst, container, .. } => {
-                    escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                    // "Owned elsewhere" is the right answer to *this* pass's
+                    // question -- the container owns the element, so no region
+                    // should track it as an allocation of its own -- and it is
+                    // no answer at all to `deep_owned`'s, which is whether the
+                    // element outlives the region. That pass runs this one
+                    // again with its candidates named here, and the seed is
+                    // what it needs left off: everything below still applies,
+                    // so a read that is returned or stored is still marked, by
+                    // the reason it actually escapes for.
+                    if !reads_are_ours.contains(&aliases.root_of(*container)) {
+                        escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                    }
                     // An array subscript is recorded as a view below as well;
                     // both edges are true, and claiming one that does not
                     // exist costs a report rather than a wrong answer.
@@ -1187,89 +1326,17 @@ fn escaping_values_seeded(
         }
     }
 
-    // Which container ids name *the same* container. A list travels: across an
-    // edge as the argument to the next block's parameter, and through a local
-    // slot on a store and the load after it -- and every hop mints a fresh SSA
-    // id, so `append x to %19` and `read %27 from ps` name one list through
-    // five different ids. Unioned here are exactly those two flows, which is
-    // what the read-back rule below walks; nothing else is claimed to alias.
-    //
-    // A local that held two different lists in its life unions them too --
-    // conservative in the direction of keeping allocations alive, which is the
-    // direction a miss-free escape analysis errs in.
-    let mut alias_parent: HashMap<ValueId, ValueId> = HashMap::new();
-    fn alias_find(parent: &mut HashMap<ValueId, ValueId>, value: ValueId) -> ValueId {
-        let mut root = value;
-        while let Some(next) = parent.get(&root).copied() {
-            if next == root {
-                break;
-            }
-            root = next;
-        }
-        let mut cursor = value;
-        while let Some(next) = parent.get(&cursor).copied() {
-            if next == root {
-                break;
-            }
-            parent.insert(cursor, root);
-            cursor = next;
-        }
-        root
-    }
-    fn alias_union(parent: &mut HashMap<ValueId, ValueId>, a: ValueId, b: ValueId) {
-        let ra = alias_find(parent, a);
-        let rb = alias_find(parent, b);
-        if ra != rb {
-            parent.insert(ra, rb);
-        }
-    }
-    for block in &func.blocks {
-        for (target, args) in block.term.edges() {
-            let params = &func.blocks[target.0 as usize].params;
-            for (arg, param) in args.iter().zip(params) {
-                alias_union(&mut alias_parent, *arg, *param);
-            }
-        }
-    }
-    for (local, stored) in &stored_to_local {
-        let loads = loaded_from_local.get(local).cloned().unwrap_or_default();
-        for value in stored {
-            for load in &loads {
-                alias_union(&mut alias_parent, *value, *load);
-            }
-        }
-    }
-
-    // Collapse the union-find to one root per class, and remember every
-    // member: "does this container count as escaped?" has to ask the *whole*
-    // class, because which member the propagation happens to mark first is an
-    // accident of union order.
-    let mut container_roots: HashMap<ValueId, ValueId> = HashMap::new();
-    for id in alias_parent.keys().copied().collect::<Vec<_>>() {
-        let root = alias_find(&mut alias_parent, id);
-        container_roots.insert(id, root);
-    }
-    let mut class_members: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
-    for (id, root) in &container_roots {
-        class_members.entry(*root).or_default().push(*id);
-    }
-    // A root can be the escaped one while never appearing as a non-root key,
-    // so every class counts its own root among its members.
-    for root in container_roots.values().copied().collect::<BTreeSet<_>>() {
-        class_members.entry(root).or_default().push(root);
-    }
-    // An id can be a class's root without being a *key* here -- `find` returns
-    // it untouched -- so both sides resolve with the same fallback.
-    let root_of = |value: ValueId| -> ValueId { *container_roots.get(&value).unwrap_or(&value) };
-    let same_container = |a: ValueId, b: ValueId| -> bool { root_of(a) == root_of(b) };
+    // `aliases` is built at the top of this function, because the walk above
+    // needs it too -- see `Aliases`, the one definition of "the same
+    // container", shared with `deep_owned` so the two cannot drift.
+    let same_container = |a: ValueId, b: ValueId| -> bool { aliases.same(a, b) };
     // A container counts as escaped when it or any id aliased to it does.
-    let container_escaped =
-        |escaping: &BTreeMap<ValueId, Reason>, container: ValueId| -> bool {
-            class_members
-                .get(&root_of(container))
-                .map(|members| members.iter().any(|member| escaping.contains_key(member)))
-                .unwrap_or_else(|| escaping.contains_key(&container))
-        };
+    let container_escaped = |escaping: &BTreeMap<ValueId, Reason>, container: ValueId| -> bool {
+        aliases
+            .members_of(container)
+            .iter()
+            .any(|member| escaping.contains_key(member))
+    };
 
     // A local is a container too: what a store puts in, a load takes out, and
     // the two are different SSA values. Joining them is what makes `xs = [1, 2]`
@@ -1353,15 +1420,250 @@ fn escaping_values_seeded(
     }
     if std::env::var_os("PYIB_DEBUG_ESCAPE").is_some() {
         eprintln!(
-            "SEED[{}] stored={:?} reads={:?} roots={:?} esc={:?}",
+            "SEED[{}] stored={:?} reads={:?} esc={:?}",
             func.name,
             stored_into,
             reads_from,
-            container_roots,
             escaping.iter().map(|(v, r)| (v.0, r.to_string())).collect::<Vec<_>>()
         );
     }
     escaping
+}
+
+/// Containers whose *elements* the frame owns as well.
+///
+/// MEMORY.md's second open leak. A region frees a container's row and buffers
+/// and never its elements, because an element is ordinarily owned by the site
+/// that made it — `xs.append(p)` puts an instance in a list and `p` is the
+/// site. `"a:b".split(":")` has no such site: the runtime allocates the pieces
+/// inside the call, so nothing in the IR names them and nothing ever frees
+/// them. 80 B an iteration, and 193 MB on `tests/benchmark_dataset.py`.
+///
+/// What the region needs before it can free them is ownership *per element*,
+/// which is three conditions and every one of them is a way to get a
+/// use-after-free wrong:
+///
+/// 1. **The container was built with its contents.** Only a call that allocates
+///    every element itself qualifies (`split` and its neighbours), and only
+///    when the receiver is a string — `pyib_str_split` builds each piece with
+///    `pyib_str_new`, never handing back the subject's own id, so no element is
+///    shared with anything the caller already holds.
+/// 2. **Nothing but a read ever touches it.** A mutation could put a value the
+///    frame does *not* own into the list (`parts.append(kept)`), and handing the
+///    list to a callee could do the same out of sight — so the uses are a
+///    whitelist: read an element, iterate it, ask its length, bind it to a
+///    local, carry it along an edge. Anything else disqualifies it.
+/// 3. **No element outlives the region.** This is the one MEMORY.md said needed
+///    a new answer, and it does: `parts[0]` is seeded "owned elsewhere" by the
+///    ordinary analysis, which is the right answer to *that* question (the list
+///    owns it, so no region should track it separately) and no answer at all to
+///    this one. So the seeding is suppressed for reads of a candidate and the
+///    propagation is asked again: returned, yielded, stored in a global, stored
+///    into something that escapes, passed to something that keeps it — every
+///    route the analysis already knows, now asked of the element rather than of
+///    the list.
+///
+/// A container in a loop has a fourth thing to prove, and it is the same one
+/// its own site proves: the region that frees it is the *iteration's*, so an
+/// element read in one iteration and used after the loop would be freed under
+/// the reader. `escapes_body` is that question and is asked of every read.
+pub fn deep_owned(func: &Func, tags: &TagInfo, receivers: &Receivers) -> BTreeSet<ValueId> {
+    let candidates: Vec<ValueId> = func
+        .blocks
+        .iter()
+        .flat_map(|block| block.insts.iter())
+        .filter_map(|inst| match inst {
+            Inst::CallMethod { dst, obj, name, .. }
+                if builds_its_elements(name) && tags.tag(*obj) == Tag::Str =>
+            {
+                Some(*dst)
+            }
+            _ => None,
+        })
+        .collect();
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let aliases = Aliases::of(func);
+    // Condition 2, and every element read out of the containers that pass it.
+    // A read is a subscript, or the element a `for` binds — which arrives
+    // through a `GetIter` on the container, so the iterator is followed to the
+    // loop that steps it.
+    let reading: Vec<(ValueId, Vec<ValueId>)> = candidates
+        .into_iter()
+        .filter_map(|value| {
+            container_reads(func, &aliases.members_of(value)).map(|reads| (value, reads))
+        })
+        .collect();
+    if reading.is_empty() {
+        return BTreeSet::new();
+    }
+
+    // Condition 3: one run of the propagation with those reads left unseeded,
+    // then every read is asked the ordinary question.
+    let roots: BTreeSet<ValueId> = reading
+        .iter()
+        .map(|(value, _)| aliases.root_of(*value))
+        .collect();
+    let escaping = escaping_values_seeded(func, tags, receivers, None, &roots);
+    // Innermost-first, the order `analyse` uses, so a container's verdict and
+    // the region that will free it are decided by the same loop.
+    let loops = loop_bodies(func);
+    let deep: BTreeSet<ValueId> = reading
+        .into_iter()
+        .filter(|(value, reads)| {
+            let body = loops
+                .iter()
+                .find(|body| body.iter().any(|block| defines_in(func, *block, *value)));
+            reads.iter().all(|read| {
+                !escaping.contains_key(read)
+                    && match body {
+                        Some(body) => !escapes_body(func, *read, body),
+                        None => true,
+                    }
+            })
+        })
+        .map(|(value, _)| value)
+        .collect();
+    if std::env::var_os("PYIB_DEBUG_ESCAPE").is_some() {
+        eprintln!("DEEP[{}]: {:?}", func.name, deep);
+    }
+    deep
+}
+
+/// Whether `block` is where `value` is defined.
+fn defines_in(func: &Func, block: BlockId, value: ValueId) -> bool {
+    func.blocks[block.0 as usize]
+        .insts
+        .iter()
+        .any(|inst| inst.defined_value() == Some(value))
+}
+
+/// The methods that allocate every element of what they return.
+///
+/// A short list on purpose, and the test each entry has to pass is in the
+/// runtime rather than here: `pyib_str_split` and its neighbours build each
+/// piece with `pyib_str_new`, so no piece is an id the caller already holds.
+/// `partition` is absent because it is a *tuple* the emitter builds around
+/// runtime strings, and `keys` / `values` / `items` are absent because their
+/// elements are the dict's, not fresh.
+fn builds_its_elements(name: &str) -> bool {
+    matches!(name, "split" | "rsplit" | "splitlines")
+}
+
+/// Every element read out of this container class, or `None` if some use of it
+/// is not a read at all.
+///
+/// The whitelist is condition 2 of `deep_owned`, and it is deliberately short.
+/// Anything not here — a method call on the container, being passed to a
+/// function, being stored into another container, being returned — either can
+/// put something the frame does not own into the list or can take an element
+/// somewhere this cannot follow, and either is a use-after-free rather than a
+/// missed reclamation.
+fn container_reads(func: &Func, members: &[ValueId]) -> Option<Vec<ValueId>> {
+    let is_member = |value: ValueId| members.iter().any(|member| *member == value);
+    let mut reads: Vec<ValueId> = Vec::new();
+    // Iterators over the container, so the element a `for` binds counts as a
+    // read of it. The iterator is not the container -- it is a cursor over one
+    // -- so it gets its own set rather than joining the alias class, which
+    // would make an escape of the iterator an escape of the list.
+    let mut iterators: BTreeSet<ValueId> = BTreeSet::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let Inst::GetIter { dst, iterable } = inst {
+                if is_member(*iterable) {
+                    iterators.insert(*dst);
+                }
+            }
+        }
+    }
+    // An iterator travels along the loop's back edge like anything else, so the
+    // block parameter it arrives as is the same cursor.
+    loop {
+        let mut grew = false;
+        for block in &func.blocks {
+            for (target, args) in block.term.edges() {
+                let params = &func.blocks[target.0 as usize].params;
+                for (arg, param) in args.iter().zip(params) {
+                    if iterators.contains(arg) && iterators.insert(*param) {
+                        grew = true;
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    // An iterator that is used for anything but stepping is one this cannot
+    // follow -- `yield from` hands a sub-iterator to the caller, and the caller
+    // pulls the elements. No syntax reaches here today, which is exactly why it
+    // is checked rather than assumed.
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if inst.used_values().iter().any(|used| iterators.contains(used)) {
+                return None;
+            }
+        }
+        let stepping = matches!(&block.term, Terminator::ForIter { iter, .. } if iterators.contains(iter));
+        if !stepping && block.term.used_values().iter().any(|used| iterators.contains(used)) {
+            // An edge argument is the same cursor arriving in the next block,
+            // which the fixpoint above already followed.
+            let carried: BTreeSet<ValueId> = block
+                .term
+                .edges()
+                .into_iter()
+                .flat_map(|(_, args)| args.iter().copied().collect::<Vec<_>>())
+                .collect();
+            if block
+                .term
+                .used_values()
+                .iter()
+                .any(|used| iterators.contains(used) && !carried.contains(used))
+            {
+                return None;
+            }
+        }
+    }
+
+    for block in &func.blocks {
+        for inst in &block.insts {
+            for used in inst.used_values() {
+                if !is_member(used) {
+                    continue;
+                }
+                match inst {
+                    Inst::Subscript { dst, container, .. } if is_member(*container) => {
+                        reads.push(*dst)
+                    }
+                    Inst::GetIter { iterable, .. } if is_member(*iterable) => {}
+                    // `len(parts)`, which reads a count and keeps nothing.
+                    Inst::CallBuiltin { builtin: Builtin::Len, args, .. }
+                        if args.len() == 1 && is_member(args[0]) => {}
+                    // Binding it to a local, which `Aliases` has already made
+                    // part of the class.
+                    Inst::StoreLocal { val, .. } if is_member(*val) => {}
+                    _ => return None,
+                }
+            }
+        }
+        match &block.term {
+            // The element a `for` binds is a read of whatever the iterator is
+            // stepping. Every other terminator use of a member -- returning it,
+            // yielding it -- is not a read at all and disqualifies the class.
+            Terminator::ForIter { iter, element, .. } if iterators.contains(iter) => {
+                reads.push(*element);
+            }
+            term => {
+                if term.used_values().iter().any(|used| is_member(*used)) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(reads)
 }
 
 /// The header of the innermost loop containing `block`, if any.
