@@ -36,7 +36,7 @@ a workaround; a wrong answer costs them a day and they may never find out.
 cargo build --release
 cargo test -- --test-threads=1     # single-threaded: the tests share the runtime's tables
 python3.12 tests/run_compare.py    # the differential suite
-python3.12 tests/memory_growth.py  # the allocation ratchet, twenty-two shapes
+python3.12 tests/memory_growth.py  # the allocation ratchet, twenty-three shapes
 python3.12 tests/codon_compare.py  # the external corpus, currently 11 of 13
 make compare-mem                   # CPython vs pyib vs Codon, peak RSS
 ```
@@ -49,33 +49,18 @@ stays green while silently checking less — look for a count, not "skipped".
 
 ## P0 — wrong answers and unbounded growth
 
-One item, a leak that no ratchet covers. Numbering is global across this file,
-so the added items carry the next free numbers rather than shuffling P1's. The
-leak was found by probing memory shapes rather than by a failing test, which is
-the pattern recorded at the bottom of this file.
+**Empty.** The one item here was the widget leak (#19), and it is fixed:
+`runtime/tcl.c` never released a single Tk command object, 605 B a widget
+against CPython tkinter's 70 for the same program. MEMORY.md, *Tk's own
+commands*, with `widgets_in_loop` as its ratchet.
 
-### 19. An unbounded leak: widgets
+Numbering stays global across this file, so a new item here takes the next free
+number rather than reusing 19. Every one of the three leaks that lived in this
+section was found by probing memory shapes rather than by a failing test, which
+is the pattern recorded at the bottom of this file -- and each left a ratchet
+shape behind so the next one has to be found the same way rather than the same
+way twice.
 
-```python
-w = tk.Label(root, text="x")
-w.destroy()                    # called, and it still leaks
-```
-
-2,000 widgets → 99.2 MB; 80,000 → 237.2 MB. Linear, ~1.8 KB each. (The ~99 MB
-floor is the Tk interpreter, not a leak.)
-
-`runtime/tcl.c` has a free list but no collector integration. Creating and
-destroying widgets is a GUI's most ordinary pattern, so this bites the first
-real tkinter program. Establish first whether the leaking side is the row, the
-Tcl object, or both.
-
-`TKINTER.md` Stage 4 flagged the surrounding area — a `mainloop()` program never
-reaches a safepoint either, so nothing in it is collected at all — and neither
-half is done.
-
-**Verify:** a ratchet shape, then `python3.12 tests/memory_growth.py`.
-
----
 
 ## P1 — refusals on ordinary Python
 
@@ -180,15 +165,15 @@ the ratchet did not have, not by a test going red.
 
 ## Two things that are true right now and worth not losing
 
-**One unbounded leak is known, and it is in `MEMORY.md`'s *The open leak* with
-its measurements:** widgets leak ~1.8 KB each even with `.destroy()` called
-(P0 #19). The other two are fixed -- a container of elements the *runtime*
-allocated (`str.split()`, which was the largest at 193 MB on
-`tests/benchmark_dataset.py`): MEMORY.md, *Deep ownership*; and an exception
-raised in a loop *inside a function* (152 B/iter): MEMORY.md, *The handler's
-end*. Everything else measures flat: twenty-two shapes in
-`tests/memory_growth.py`, twelve of them added when leaks were found by probing
-shapes the ratchet did not have.
+**No unbounded leak is known.** The three that were are fixed and written up in
+`MEMORY.md`: a container of elements the *runtime* allocated (`str.split()`,
+which was the largest at 193 MB on `tests/benchmark_dataset.py`) under *Deep
+ownership*; an exception raised in a loop *inside a function* (152 B/iter) under
+*The handler's end*; and a widget created and destroyed in a loop (605 B each,
+against CPython's tkinter at 70 on the same machine) under *Tk's own commands*.
+Everything measures flat: twenty-three shapes in `tests/memory_growth.py`,
+thirteen of them added when leaks were found by probing shapes the ratchet did
+not have.
 
 The generalisable finding from the first round of that work: **the collector's
 threshold counts allocations the runtime made**, so anything allocated by

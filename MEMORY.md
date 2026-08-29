@@ -11,10 +11,11 @@ collector*. This file is what it does now and how to change it safely.
   was removed.
 - Every table recycles its rows, the exception table included: it was the last
   one that did not, and its rows are swept now.
-- **One known unbounded leak remains — see *The open leaks* below.** It is not
-  in the ratchet, which is why it survived. Two others are fixed: a container of
-  values the runtime allocated (*Deep ownership* under Layer 0), and an
-  exception raised in a loop inside a function (*The handler's end*, below it).
+- **No known unbounded leak remains.** The three that were here are fixed: a
+  container of values the runtime allocated (*Deep ownership* under Layer 0), an
+  exception raised in a loop inside a function (*The handler's end*), and a
+  widget created and destroyed in a loop (*Tk's own commands*). Each has a
+  ratchet shape now, which is what the note under them asked for.
 - Goal, met for every shape the ratchet covers:
   `peak memory = peak live data + garbage in the current region chain`.
   A program that retains data still grows. That is correct.
@@ -46,6 +47,7 @@ allocates and drops one value, at 50k through 1.6M iterations:
 | `split_iter_in_fn` | 0.0 | 5.0 |
 | `exception_in_fn` | 0.0 | 5.0 |
 | `exception_from_callee_in_fn` | 0.0 | 5.0 |
+| `widgets_in_loop` | 12.3 | 30.0 |
 
 The `_in_call` / `_in_fn` shapes are function-scoped and reach 0.0 — layer 0
 alone. The first three are module-level, which only the collector reaches, and
@@ -58,41 +60,63 @@ probed rather than trusted; every one of them grew without bound at the time.
 What the five have in common is in *Untracked intermediates* below; `exception`
 was the last table that could not hand a row back at all.
 
-## The open leak
+## The leaks that were open
 
-One shape grows without bound, and no ratchet shape covers it — which is why it
-survived a round of probing that fixed twelve others. Two others were here:
+All three are closed, and each is written up where the mechanism lives rather
+than here: *Deep ownership* and *The handler's end* under Layer 0, and *Tk's own
+commands* below. What they had in common is worth keeping: **none of them was a
+region failing to free something.** One was a value the analysis could not name,
+one was a value no region could own, and one was memory a *library* held that
+pyib never asked it to release. A ratchet that only watches regions would have
+missed all three, which is why each left a shape behind in
+`tests/memory_growth.py`.
 
-* a container whose elements the runtime allocated, until `escape::deep_owned`
-  — *Deep ownership* under Layer 0, with `split_in_fn` / `split_iter_in_fn` as
-  its ratchet;
-* an exception raised in a loop inside a function, until
-  `escape::handled_exceptions` — *The handler's end*, with `exception_in_fn` /
-  `exception_from_callee_in_fn` as its ratchet.
+### Tk's own commands
 
-### Widgets
+`runtime/tcl.c` builds every Tk command as a `Tcl_Obj` list -- `Tcl_NewListObj`,
+a `Tcl_ListObjAppendElement` per word, `Tcl_EvalObjv` -- and until this was
+fixed **not one of them was ever released**: 72 creations, no `Tcl_DecrRefCount`
+anywhere in the file. A fresh object starts at refcount 0 and the elements
+appended to it are owned by the list, so each call leaked the whole command,
+list and strings together. That is what "a widget created and destroyed in a
+loop leaks ~1.8 KB, with `.destroy()` called" was.
 
-`runtime/tcl.c` has a free list but no collector integration, and a widget
-created and destroyed in a loop leaks — **with `.destroy()` called**:
+`tcl_eval_cmd` is the fix and is now the only way this file evaluates a command:
+raise the refcount, get the elements, eval, lower it. `tcl_eval_cmd_or_die` is
+the same for the callers whose failure message is the command's *own* text,
+which has to be read before the release -- the mistake this change exists to
+stop making. Two paths needed the release written out by hand: a headless run
+returns before the eval, and that is the path every widget takes on a machine
+with no `$DISPLAY`.
 
-| widgets | RSS |
+Measured on this machine, a `Label` created and destroyed in a loop, peak RSS
+divided by widgets:
+
+| | B/widget |
 |---|---|
-| 2,000 | 99.2 MB |
-| 20,000 | 132.0 MB |
-| 40,000 | 166.4 MB |
-| 80,000 | 237.2 MB |
+| before | **605** |
+| after | **109** |
+| CPython's `tkinter`, same program, same machine | 70 |
 
-Linear, ~1.8 KB per widget. The ~99 MB floor is the Tk interpreter itself and is
-not a leak.
+The comparison is the point. What is left is not pyib's: Tcl and Tk retain some
+per-window memory that neither binding controls, and CPython pays 70 B of it for
+the same program. pyib's own side is *flat* -- run headless, where no Tcl widget
+is created at all, the same loop grows 36 B an iteration, and under
+`PYIB_GC_STRESS=1` it grows **0.0**, which is the signature of ordinary
+collection lag rather than a leak.
 
-Creating and destroying widgets dynamically is a GUI's most ordinary pattern, so
-this matters as soon as anyone writes a real tkinter program. Whether the row,
-the Tcl-side object, or both are leaking is the first thing to establish.
-`TKINTER.md` Stage 4 flagged the surrounding area — a `mainloop()` program never
-reaches a safepoint either — and neither half is done.
+The ratchet shape is `widgets_in_loop`, and it runs headless for the reason the
+table above gives: what a harness can hold to account is pyib's side. It is
+skipped entirely when the compiler was built without Tcl/Tk headers, which
+`tkinter_available` asks by compiling `tk.Tk()` and running it -- a build
+without them compiles the import and refuses at the first call.
 
-**First step for all three:** add the shapes to `tests/memory_growth.py`. A leak
-with no ratchet is a leak that comes back.
+**A note on the tools.** `valgrind` cannot run a pyib binary on this machine: it
+dies with `SIGILL` at `main` before any of the program runs, and its leak
+summary for a program that never ran is a page of zeros that looks like
+success. Every number above is peak RSS at several sizes, which is what
+`tests/memory_growth.py` measures and the only instrument here that was
+telling the truth.
 
 ## Invariants
 
@@ -522,7 +546,7 @@ arm, a sweep loop and one ratchet shape. Read that one first.
 ```bash
 cargo test -- --test-threads=1     # shared runtime tables; must be single-threaded
 python3.12 tests/run_compare.py    # a reclamation bug that frees something live shows up here
-python3.12 tests/memory_growth.py  # the ratchet: twenty-two shapes, per-iteration ceilings
+python3.12 tests/memory_growth.py  # the ratchet: twenty-three shapes, per-iteration ceilings
 PYIB_GC_STRESS=1 python3.12 tests/run_compare.py
 ```
 

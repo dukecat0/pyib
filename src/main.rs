@@ -434,19 +434,27 @@ fn wait_up_to(child: &mut Child, seconds: u64) -> Option<ExitStatus> {
     }
 }
 
+/// Whether the emitted module refers to Tcl or Tk at all.
+///
+/// The question the *linker* is about to ask, asked the same way: does anything
+/// in this module name a `Tcl_`/`Tk_` symbol. It used to be a list of pyib's own
+/// entry points -- `pyib_tk_new`, `pyib_label_new` and so on -- and that list
+/// reads the wrong artefact: the `.ll` is written after optimisation, and a
+/// small enough program has those calls *inlined away*. `import tkinter; tk.Tk()`
+/// is exactly small enough, so it compiled and then failed to link with
+/// `undefined reference to Tcl_CreateInterp`.
+///
+/// The library's own symbols cannot be inlined away, because there is no body
+/// for them here to inline -- they are what the module declares and the linker
+/// resolves. A program that never touches tkinter names none of them and still
+/// links without Tcl, which is the property `TKINTER.md: Paying the cost` is
+/// about -- and that file's own check, `ldd` over a compiled `hello.py`, is what
+/// says so.
 fn ir_needs_tk(ir_path: &Path) -> bool {
     let Ok(text) = fs::read_to_string(ir_path) else {
         return false;
     };
-    text.contains("pyib_tk_new")
-        || text.contains("pyib_label_new")
-        || text.contains("pyib_button_new")
-        || text.contains("pyib_frame_new")
-        || text.contains("pyib_entry_new")
-        || text.contains("pyib_var_new")
-        || text.contains("pyib_widget_pack")
-        || text.contains("pyib_widget_destroy")
-        || text.contains("pyib_tk_mainloop")
+    text.contains("@Tcl_") || text.contains("@Tk_")
 }
 
 fn tcl_link_args() -> Option<Vec<String>> {

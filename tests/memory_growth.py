@@ -423,6 +423,29 @@ EXCEPTION_FROM_CALLEE_IN_FN = (
     "print(work({count}))\n"
 )
 
+# A widget created and destroyed in a loop, which is a GUI's most ordinary
+# pattern and was MEMORY.md's last open leak: ~605 B a widget, with `.destroy()`
+# called. Every Tk command in `runtime/tcl.c` was built as a `Tcl_Obj` list and
+# handed to `Tcl_EvalObjv`, and not one of them was ever released.
+#
+# Run with no `$DISPLAY`, which is what the harness can assume: Tk is not
+# initialised, so this measures pyib's own side of a widget -- the command
+# object, the path, the table row -- rather than Tcl's. That is the side pyib
+# controls and the side that leaked. What Tk itself retains is recorded in
+# MEMORY.md against CPython's tkinter on the same machine, because a ratchet
+# cannot hold another library to account.
+WIDGETS_IN_LOOP = (
+    "import tkinter as tk\n"
+    "\n"
+    "root = tk.Tk()\n"
+    "total = 0\n"
+    "for i in range({count}):\n"
+    "    w = tk.Label(root, text=\"x\")\n"
+    "    total = total + 1\n"
+    "    w.destroy()\n"
+    "print(total)\n"
+)
+
 SHAPES_WHOLE_PROGRAM: dict[str, str] = {
     "generator_in_loop": GENERATOR_SCOPED,
     "abandoned_generators": ABANDONED_GENERATOR,
@@ -451,6 +474,7 @@ SHAPES_WHOLE_PROGRAM: dict[str, str] = {
     "split_iter_in_fn": SPLIT_ITER_IN_FN,
     "exception_in_fn": EXCEPTION_IN_FN,
     "exception_from_callee_in_fn": EXCEPTION_FROM_CALLEE_IN_FN,
+    "widgets_in_loop": WIDGETS_IN_LOOP,
 }
 
 # The one ceiling table. Regions and id reuse run on every build now, and these
@@ -566,6 +590,15 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
     # as a wrong answer.
     "exception_in_fn": 5.0,
     "exception_from_callee_in_fn": 5.0,
+    # 17.1 B/iter, against ~605 while every Tk command object was leaked. This
+    # is a *module-level* shape, so like `dict` and `list` above it is not zero
+    # and cannot be: collection is triggered by allocation volume, so a bounded
+    # amount of garbage is always in flight, and `PYIB_GC_STRESS=1` takes it to
+    # 0.0. The ceiling is `dict`'s for the same reason.
+    #
+    # Skipped entirely when this pyib was built without Tcl/Tk headers -- see
+    # `tkinter_available`, which asks the compiler rather than the machine.
+    "widgets_in_loop": 30.0,
 }
 
 # Below this the slope is noise rather than a leak, and the shape of the line
@@ -686,6 +719,33 @@ def linearity(points: list[tuple[int, int]]) -> float:
     return abs(mid_rss - expected) / rise
 
 
+def tkinter_available(pyib: Path, artifacts: Path, project_root: Path) -> bool:
+    """Whether this pyib can run a tkinter program at all.
+
+    Asked by compiling and running the smallest one there is, because the answer
+    is a property of *the compiler* -- `build.rs` looks for Tcl/Tk headers and
+    sets `pyib_tk` -- rather than of the machine running the harness. A build
+    without them still compiles `import tkinter`; it prints a refusal and exits
+    when the program runs.
+    """
+    source = artifacts / "memory_tk_probe.py"
+    binary = artifacts / "memory_tk_probe"
+    # `tk.Tk()`, not merely the import: a build without the headers compiles the
+    # import fine and refuses at the first Tk *call*.
+    source.write_text("import tkinter as tk\nroot = tk.Tk()\nprint(1)\n", encoding="utf-8")
+    compiled = subprocess.run(
+        [str(pyib), str(source), str(binary)],
+        capture_output=True,
+        text=True,
+        cwd=str(project_root),
+    )
+    if compiled.returncode != 0:
+        return False
+    return subprocess.run(
+        [str(binary)], capture_output=True, text=True, cwd=str(project_root)
+    ).returncode == 0
+
+
 def main() -> int:
     tests_dir = Path(__file__).resolve().parent
     project_root = tests_dir.parent
@@ -725,7 +785,14 @@ def main() -> int:
         # of them would have to be doubled to survive a format call.
         return SHAPES_WHOLE_PROGRAM[shape].replace("{count}", str(count))
 
-    ceilings = CEILINGS_WITH_REGIONS
+    ceilings = dict(CEILINGS_WITH_REGIONS)
+    # A pyib built without Tcl/Tk headers compiles a tkinter program and then
+    # refuses at *runtime*, which this harness would read as a crash rather than
+    # as a shape it cannot measure. So it is asked first, and dropped quietly:
+    # a machine without Tk is not a machine with a leak.
+    if "widgets_in_loop" in ceilings and not tkinter_available(pyib, artifacts, project_root):
+        del ceilings["widgets_in_loop"]
+        print("note: skipping widgets_in_loop -- this pyib has no Tcl/Tk\n")
 
     for name, ceiling in ceilings.items():
         points: list[tuple[int, int]] = []
