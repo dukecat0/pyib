@@ -327,6 +327,33 @@ CALL_RESULT_IN_FN = (
     "work({count})\n"
 )
 
+# A string built from an element of a list that arrived as a *parameter*. The
+# leak was not in the concatenation but in what the compiler knew about it: a
+# parameter's element type stopped at the call boundary, so `names[i]` was
+# unknown, so `names[i] + ":"` had no result type -- and an allocation site is
+# named by that type. The escape analysis never saw an allocation, so no region
+# ever freed one: 80 B/iter, 130MB at 1.6M iterations.
+#
+# The list is built by `append` and handed over by a `return`, which is the
+# shape that needs both halves of the interprocedural element type -- what a
+# function returns and what a parameter receives.
+ELEMENT_PARAM_IN_FN = (
+    "def build(count):\n"
+    "    names = []\n"
+    "    for i in range(count):\n"
+    "        names.append(\"cat\" + str(i))\n"
+    "    return names\n"
+    "\n"
+    "def work(names, n):\n"
+    "    total = 0\n"
+    "    for i in range(n):\n"
+    "        s = names[i % 8] + \":\" + str(i % 500)\n"
+    "        total = total + len(s)\n"
+    "    return total\n"
+    "\n"
+    "print(work(build(8), {count}))\n"
+)
+
 SHAPES_WHOLE_PROGRAM: dict[str, str] = {
     "generator_in_loop": GENERATOR_SCOPED,
     "abandoned_generators": ABANDONED_GENERATOR,
@@ -350,6 +377,7 @@ SHAPES_WHOLE_PROGRAM: dict[str, str] = {
     "range_in_fn": RANGE_IN_FN,
     "join_in_fn": JOIN_IN_FN,
     "call_result_in_fn": CALL_RESULT_IN_FN,
+    "element_param_in_fn": ELEMENT_PARAM_IN_FN,
 }
 
 # The one ceiling table. Regions and id reuse run on every build now, and these
@@ -441,6 +469,13 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
     "range_in_fn": 5.0,
     "join_in_fn": 5.0,
     "call_result_in_fn": 5.0,
+    # 0.0 B/iter (6MB flat), against 80 B/iter and 130MB at 1.6M before the
+    # element type crossed the call boundary. Unlike its neighbours this one
+    # was never a missing *release* -- the region machinery was working and had
+    # nothing to work on, because with no element type there was no allocation
+    # site for the analysis to name. It is here because that is a second way to
+    # lose a value, and a ratchet that only watched releases would not see it.
+    "element_param_in_fn": 5.0,
 }
 
 # Below this the slope is noise rather than a leak, and the shape of the line

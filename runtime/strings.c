@@ -74,6 +74,9 @@ static void str_free(char *data) {
 char **pyib_string_ptrs = NULL;
 int32_t *pyib_string_lengths = NULL;
 int32_t *pyib_string_char_lengths = NULL;
+/* Content hashes, filled lazily by `pyib_hash_value` in equal.c; 0 is "not yet
+ * hashed". See the note on the column in pyib_rt.h. */
+uint32_t *pyib_string_hashes = NULL;
 /* The generation column (runtime/pyib_id.h). Zero-initialised and bumped by
  * `pyib_str_release` before a row is recycled, so an id issued against the
  * previous occupant fails the generation compare in `pyib_id_index_checked`. */
@@ -109,6 +112,7 @@ static void str_reserve(int32_t id) {
     pyib_string_char_lengths =
         realloc(pyib_string_char_lengths, (size_t)capacity * sizeof(int32_t));
     pyib_string_gens = realloc(pyib_string_gens, (size_t)capacity * sizeof(uint32_t));
+    pyib_string_hashes = realloc(pyib_string_hashes, (size_t)capacity * sizeof(uint32_t));
     pyib_string_table_capacity = capacity;
 }
 
@@ -124,6 +128,7 @@ __attribute__((noinline)) static int32_t str_fresh_row(void) {
     int32_t id = pyib_next_string_id;
     str_reserve(id);
     pyib_string_gens[id] = 0;
+    pyib_string_hashes[id] = 0;
     pyib_next_string_id = id + 1;
     pyib_gc_allocated++;
     return id;
@@ -152,12 +157,16 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
     pyib_string_lengths = malloc((size_t)count * sizeof(int32_t));
     pyib_string_char_lengths = malloc((size_t)count * sizeof(int32_t));
     pyib_string_gens = malloc((size_t)count * sizeof(uint32_t));
+    pyib_string_hashes = malloc((size_t)count * sizeof(uint32_t));
     for (int32_t i = 0; i < count; i++) {
         /* Constants point at static globals in the generated module, so the
          * table borrows them; only runtime strings are owned. */
         pyib_string_ptrs[i] = (char *)data[i];
         pyib_string_lengths[i] = lengths[i];
         pyib_string_char_lengths[i] = -1;
+        /* Not yet hashed. A constant is hashed at most once however many times
+         * it is used as a key, which is the case this column exists for. */
+        pyib_string_hashes[i] = 0;
         /* Generation 0, and permanently: a constant's id is baked into the
          * generated module as a bare index, so this is the one range of the
          * table whose ids carry nothing above the index. `pyib_str_release`
@@ -190,6 +199,10 @@ double pyib_str_adopt(char *buffer, int32_t length) {
     pyib_string_lengths[id] = length;
     /* Counted on demand; see pyib_str_char_count. */
     pyib_string_char_lengths[id] = -1;
+    /* Hashed on demand; see `hash_at` in equal.c. A recycled row's previous
+     * occupant left its own hash here, so this must be cleared with the rest of
+     * the row rather than left to the release. */
+    pyib_string_hashes[id] = 0;
     return pyib_id_pack(id, pyib_string_gens[id]);
 }
 
@@ -223,6 +236,7 @@ void pyib_str_release(double packed) {
     /* -1 is "not counted yet", which is what an empty row should say rather
      * than "zero characters". */
     pyib_string_char_lengths[id] = -1;
+    pyib_string_hashes[id] = 0;
     /* Bump the generation before the row is reachable again, so an id issued
      * against this occupant no longer matches the next one. Masked to the 21
      * generation bits, so a row reused 2^21 times wraps back to 0 -- the trade

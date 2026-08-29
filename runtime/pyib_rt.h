@@ -60,6 +60,17 @@ extern char **pyib_string_ptrs;
 extern int32_t *pyib_string_lengths;
 /* Character counts, filled lazily; -1 means not yet counted. */
 extern int32_t *pyib_string_char_lengths;
+/* Content hashes, filled lazily by `pyib_hash_value`; 0 means not yet hashed.
+ *
+ * The licence is the paragraph above: a buffer is never mutated in place, so a
+ * row's hash is a property of the row for as long as that occupant lives. A
+ * released row is reset to 0 and the next occupant hashes itself.
+ *
+ * 0 as the "not yet" mark rather than a fourth column of flags. A string whose
+ * hash really is 0 is stored as 1 instead, which is still a function of the
+ * content alone -- the obligation `pyib_hash_value` carries is that equal
+ * values hash alike, and both of them take the same detour. */
+extern uint32_t *pyib_string_hashes;
 extern int32_t pyib_next_string_id;
 extern int32_t pyib_string_table_capacity;
 /* Ids `0..pyib_string_constant_count` are the compile-time constants, whose

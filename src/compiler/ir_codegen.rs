@@ -1692,20 +1692,27 @@ fn has_range_row(
     // from -- is in it. The `origins` hop is what gets from the *use* to that
     // result: a load of a sole-written global, a phi that folded to one path.
     //
-    // A parameter, and a local or global load, are the shapes `origins` does
-    // not resolve: a `load items` reads a slot, and a `load global nums` reads
-    // a store that lives in a different function. All three are still row-
-    // backed -- the tag could only have come from a `Range` argument or a
-    // `MakeRange` somewhere, and the payload that reaches the loop is that
-    // row's id.
+    // A parameter, a local or global load, and an element read out of a
+    // container are the shapes `origins` does not resolve: a `load items` reads
+    // a slot, a `load global nums` reads a store that lives in a different
+    // function, and `xs[1]` reads a buffer. All four are still row-backed --
+    // the tag could only have come from a `Range` argument, or from a
+    // `MakeRange` whose result something put in the container, and the payload
+    // that reaches the loop is that row's id.
+    //
+    // The subscript arm was added when the element type of a global list built
+    // by `append` started being inferred: `for n in xs[1]` over a list of
+    // ranges had read as unknown and taken the runtime path, and the moment the
+    // lattice could see it was a range this refusal was the only thing standing
+    // in the way of the better one.
     range_dsts.contains(&value)
         || origins.of(value).is_some_and(|src| range_dsts.contains(&src))
         || func.blocks.iter().any(|block| block.params.contains(&value))
         || func.blocks.iter().any(|block| {
             block.insts.iter().any(|inst| match inst {
-                ir::Inst::LoadLocal { dst, .. } | ir::Inst::LoadGlobal { dst, .. } => {
-                    *dst == value
-                }
+                ir::Inst::LoadLocal { dst, .. }
+                | ir::Inst::LoadGlobal { dst, .. }
+                | ir::Inst::Subscript { dst, .. } => *dst == value,
                 _ => false,
             })
         })

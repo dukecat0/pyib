@@ -38,6 +38,8 @@ allocates and drops one value, at 50k through 1.6M iterations:
 | `slice_in_fn` | 0.0 | 5.0 |
 | `range_in_fn` | 0.0 | 5.0 |
 | `join_in_fn` | 0.0 | 5.0 |
+| `call_result_in_fn` | 0.0 | 5.0 |
+| `element_param_in_fn` | 0.0 | 5.0 |
 
 The `_in_call` / `_in_fn` shapes are function-scoped and reach 0.0 — layer 0
 alone. The first three are module-level, which only the collector reaches, and
@@ -71,7 +73,13 @@ neither stored, nor re-raised, nor still named by `pyib_exc_current_value`.
 A region frees the container's row and buffers, never its elements, because
 elements are ordinarily owned by their own sites. `str.split()` allocates the
 element strings itself, so nothing names them: **55 B/iter** in a loop inside a
-function. It is not fixable by tracking them at the call site — `parts[0]` may
+function.
+
+This is now the **largest leak in the corpus**, and worth a number rather than a
+rank: `tests/benchmark_dataset.py` splits 2.5M records and peaks at 193 MB
+against a live set of a few kilobytes. It was 641 MB until the element-type work
+(PERF.md *Finding 4*) took the concatenation half away; what is left is all
+this, ~80 B a split. It is not fixable by tracking them at the call site — `parts[0]` may
 be returned while the analysis still calls the *list* frame-local, which is
 sound today only because releasing a list does not touch its elements. It needs
 the analysis to answer ownership per element, not per container.
@@ -231,6 +239,20 @@ new codegen.
    made *inside* one instruction, so no site exists for the analysis to reach
    and no region will ever free them.
 
+4. **An allocation with no *type*.** `escape.rs` decides a `Bin` allocates by
+   reading the tag of its result — `Inst::Bin => heap(tags.tag(dst))` — so a
+   concatenation the lattice could not type was not a site either. That is how
+   `names[i] + ":"` leaked 80 B/iter inside a function: `names` arrived as a
+   parameter, a parameter had no *element* type, so the subscript was unknown,
+   so the concatenation was unknown, so nothing was ever tracked. The region
+   machinery was working and had nothing to work on.
+
+   The fix was three interprocedural maps rather than anything in this file —
+   `ParamElems`, `ReturnElems` and `ParamMutations` in `src/ir/tags.rs`; PERF.md
+   *Finding 4* has the measurements. What is worth carrying away is the shape of
+   the failure: **a value the analysis cannot name is a value nothing reclaims**,
+   and it looks exactly like a missing release from the outside.
+
 The rule that follows, and the one to check when adding an instruction that
 allocates more than once: **if an instruction allocates something its `dst` does
 not name, that instruction has to free it.** `pyib_release_value(id, tag)` is
@@ -379,7 +401,7 @@ arm, a sweep loop and one ratchet shape. Read that one first.
 ```bash
 cargo test -- --test-threads=1     # shared runtime tables; must be single-threaded
 python3.12 tests/run_compare.py    # a reclamation bug that frees something live shows up here
-python3.12 tests/memory_growth.py  # the ratchet: sixteen shapes, per-iteration ceilings
+python3.12 tests/memory_growth.py  # the ratchet: eighteen shapes, per-iteration ceilings
 PYIB_GC_STRESS=1 python3.12 tests/run_compare.py
 ```
 

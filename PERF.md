@@ -1,19 +1,25 @@
-# Performance: two measured gaps against Codon
+# Performance: four measured gaps, and how each was found
 
-Two places pyib is 30x slower than Codon on `tests/codon_compare.py`'s corpus,
-both isolated by experiment.
+Four places pyib was much slower than it needed to be, each isolated by
+experiment before it was changed. The first two came from the Codon corpus,
+where pyib was 30x behind; the second two came from asking a different question
+of the *same* corpus tests/ already had — not "where is pyib slower than Codon"
+but **"where is pyib barely faster than CPython"**, which turned out to point
+somewhere else entirely.
 
-**Neither is the tagged-double representation.** That matters, because the
-representation is what gets assumed to be the cost:
+**None of the four is the tagged-double representation.** That matters, because
+the representation is what gets assumed to be the cost:
 `src/compiler/int_specialize.rs` measured it at **1.72x** on `fib`, which is real
 and is not a 30x gap. These are.
 
-Both mechanisms are now established — finding 1 by reading the emitted IR,
-finding 2 by a profiler after two IR-only attempts got it wrong. **How finding 2
-was got wrong is recorded with it**, because the mistake generalises: allocation
-performed by the *runtime* never appears in the caller's IR.
+Every mechanism here is established rather than argued — finding 1 by reading
+the emitted IR, finding 2 by a profiler after two IR-only attempts got it wrong,
+3 by making the keys longer and watching the time scale with them, 4 by reading
+the tag the emitter had for the value that leaked. **How finding 2 was got wrong
+is recorded with it**, because the mistake generalises: allocation performed by
+the *runtime* never appears in the caller's IR.
 
-Reproduce both:
+Reproduce 1 and 2:
 
 ```bash
 cargo build --release
@@ -25,6 +31,14 @@ median over `PYIB_BENCH_RUNS` runs (default 3), serial, with a Codon column
 when Codon is installed. The table below is its output for the two hot ones.
 The `isolate.py` probes this file used to cite were throwaway scripts, not part
 of the repo.
+
+3 and 4 are in `tests/benchmark_dataset.py`, which `tests/bench_compare.py`
+times and which is the only program in either corpus that runs long enough for
+process startup not to be most of the measurement:
+
+```bash
+python3.12 tests/bench_compare.py
+```
 
 The starting point, from the Codon harness:
 
@@ -207,14 +221,172 @@ nested loops, the same function twice, and the generator refusals.
 
 ---
 
+---
+
+## Finding 3 — a string key is hashed by content on every probe
+
+`benchmark_dataset` is the corpus's only program that runs for a second rather
+than for milliseconds, and it was **2.15x CPython** where the next-worst is
+3.4x. It is a group-by: 20M records into two `str -> int` dicts, which is four
+dict operations a record and 80M in total.
+
+Split by hand, on this machine:
+
+| | time |
+|---|---|
+| the loop with the dict operations removed | 200 ms |
+| the same with **int** keys | 538 ms |
+| the same with **string** keys | 1180 ms |
+
+So the dict machinery costs 4.2 ns an operation and a string key costs **12.3**,
+and the gap is not the table: `containers.c` is open-addressed, keeps a hash
+column beside the keys, and reaches `pyib_deep_equal` only for an entry whose
+stored hash already matched. One `pyib_hash_value` per operation is the whole
+of it.
+
+**The mechanism is length.** Padding the keys from ~5 bytes to ~24 took the same
+program from 1180 ms to 2264 ms — linear in the key, which is FNV-1a walking the
+bytes, one multiply per byte on a dependency chain.
+
+### The fix
+
+Cache it in the row. `runtime/strings.c` already keeps a lazily filled column of
+this shape — `pyib_string_char_lengths`, filled by the first `len()` — and the
+licence is the same one, stated in `pyib_rt.h`: **a string's buffer is never
+rewritten in place**, so a row's hash is a property of its occupant. The
+column is cleared where the rest of the row is: `pyib_str_adopt` for a new
+occupant, `pyib_str_release` for a dead one.
+
+0 is the "not yet hashed" mark and a string that really hashes to 0 is stored as
+1 — still a function of the content alone, which is all the obligation
+`pyib_hash_value` carries (equal values must hash alike; a collision only costs
+a comparison).
+
+A `Path` is deliberately *not* cached: its payload is a string id like a str's,
+so one row can be hashed under either tag and one column cannot hold both
+answers.
+
+Measured, same three programs:
+
+| | before | after |
+|---|---|---|
+| string keys, ~5 bytes | 1180 ms | **888 ms** |
+| string keys, ~24 bytes | 2264 ms | **919 ms** |
+| int keys, for scale | 538 ms | 550 ms |
+
+The length dependence is gone, which is the check that the mechanism was the one
+claimed. `tests/run_compare.py` is unchanged and
+`runtime_api::tests::a_recycled_row_hashes_its_new_content` pins the one hazard:
+a recycled row must hash its *new* content.
+
+---
+
+## Finding 4 — a list's element type stopped at every call boundary
+
+The other half of the same benchmark. About the same again in time, and the
+only one of the four that moves *memory*: this is a leak as much as it is a
+slowdown, and the leak is what led to it.
+
+`parse_records` builds a string per record and splits it. It ran at ~250 B an
+iteration and reached **641 MB** — for a loop whose values all die at the end of
+the iteration, in a function whose region is supposed to free exactly that. The
+region was not broken. It had nothing to free, and the reason is a *type*:
+
+```
+%16 = %10[%15]     ; Bottom     <- names[i], element type unknown
+%18 = %16 + %17    ; Bottom     <- names[i] + ":", so is this
+```
+
+`escape.rs` decides an instruction allocates by looking at its **result tag**
+(`Inst::Bin => heap(tags.tag(dst))`). A concatenation the lattice cannot type is
+not an allocation site, so no region ever tracked it, so nothing was ever freed.
+An analysis that cannot name a value cannot reclaim it either.
+
+The element type was known where the list was *built* and lost at the first
+boundary it crossed. Three of them, each fixed by its own map:
+
+* **a parameter** (`ParamElems`, joined over call sites exactly as `ParamTags`
+  is). A callee saw a list, never a list *of* anything.
+* **a return** (`ReturnElems`). `names = build_names(64)` is where a list's
+  element type is most often born and lost in the same breath.
+* **a call the caller makes afterwards** (`ParamMutations`). Handing a list to a
+  callee dropped what the caller knew, because the callee might append something
+  else — so `names = build(); aggregate(names); parse(names)` lost it at the
+  *first* call however read-only that callee was. The summary says which
+  parameters a function can actually change; `aggregate` only subscripts its
+  list, so the caller keeps its answer.
+
+The third is what makes the first two reach real code, and it is why the
+benchmark did not move until all three were in.
+
+Measured on the loop alone (2.5M iterations):
+
+| | wall | peak RSS |
+|---|---|---|
+| `names[i] + ":" + str(n)` | 227 ms | 174 MB |
+| the same, element type known | **132 ms** | **6 MB** |
+| with `record.split(":")` too | 618 ms | 641 MB |
+| the same, element type known | **382 ms** | **193 MB** |
+
+and end to end, `tests/benchmark_dataset.py`: **1747 ms / 641 MB → 1379 ms /
+193 MB**. The 193 MB that remains is MEMORY.md's open leak #2 — `str.split()`
+allocates its element strings itself, so nothing names them — which this makes
+the largest single leak in the corpus rather than a footnote.
+
+`tests/element_types_across_calls.py` pins the boundary in both directions: a
+callee that appends, one that appends through another call, one that stores the
+list under another name, and one that only reads. `element_param_in_fn` in
+`tests/memory_growth.py` is the ratchet — 71.9 B/iter before, 0.0 after.
+
+### It was also three wrong answers
+
+Chasing the same fact found a soundness hole with nothing to do with speed. The
+whole-program element type of a *global* was joined over its **stores**, and a
+store is not the only way something gets into a list:
+
+```python
+xs = ["a"]
+def add():
+    global xs
+    xs.append(2)
+def second():
+    return xs[1] + 1
+add()
+print(second())        # CPython: 3.  pyib: __main__append
+```
+
+The join said "list of strings", so `xs[1] + 1` compiled as a string
+concatenation and printed the id of one. The same happened for a global mutated
+through a parameter and for one assigned into by index. The per-unit pass
+already defended the reads that *follow* a mutation in the same unit; all three
+shapes put the mutation and the read in different units.
+
+`globals_with_unnamed_mutations` in `src/ir/tags.rs` is the fix, and its shape is
+worth keeping: a mutation that **names** what it adds (`append`, `extend`) is
+joined in, and one that does not — an unknown method, an indexed store, being
+handed to a callee, being aliased or returned — takes the global's element type
+away entirely. *Away*, not to `Top`: the two are the same answer to codegen but
+not to the passes, since a `Bottom` argument is skipped where a `Top` one is
+joined into the callee's parameter. Writing `Top` here cost
+`range_containers.py` its answer before the difference was understood.
+`tests/global_element_types.py` is the five shapes.
+
+---
+
 ## Sequencing
 
-**Findings 1 and 2 are done.** 1's cause was provable from the IR, which is why
+**All four findings are done.** 1's cause was provable from the IR, which is why
 it was cheap. 2 needed a profiler, and its fix is the three checked facts above.
+3 and 4 came out of a different question — not "where is pyib slower than
+Codon" but "where is pyib barely faster than *CPython*", which is a signal the
+Codon corpus does not carry because its programs are microbenchmarks whose
+timing is dominated by process startup. `benchmark_dataset` was 2.15x CPython
+where everything else was 3.4x or better, and both findings were in it.
 
-Neither is urgent by `TODO.md`'s ordering rule — a slow correct answer beats a
-fast wrong one — but both are large, cheap and bounded, which most performance
-work is not.
+None of the four is urgent by `TODO.md`'s ordering rule — a slow correct answer
+beats a fast wrong one — but all are large, cheap and bounded, which most
+performance work is not. 4 turned out to carry three wrong answers with it,
+which moved that half of it to the front of the queue on its own.
 
 ---
 

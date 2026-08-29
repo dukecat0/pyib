@@ -1911,6 +1911,32 @@ mod tests {
         unsafe { assert_stale(pyib_string_gens, first, row(first)) };
     }
 
+    /// A row's cached hash belongs to its *occupant*, not to the row.
+    ///
+    /// `pyib_hash_value` keeps a string's hash in a column of the string table
+    /// so a dict probe does not walk the bytes again, which is sound only
+    /// because a buffer is never rewritten in place. A *recycled* row is the one
+    /// way the content behind an index changes, so the answer has to change with
+    /// it -- a stale hash here is a dict that cannot find a key it holds.
+    #[test]
+    fn a_recycled_row_hashes_its_new_content() {
+        let _tables = tables();
+        let first = unsafe { pyib_str_new(b"stale".as_ptr(), 5) };
+        let stale_hash = unsafe { pyib_hash_value(first, TAG_STRING) };
+        unsafe { pyib_str_release(first) };
+        let second = unsafe { pyib_str_new(b"fresh".as_ptr(), 5) };
+        assert_eq!(row(first), row(second), "the row is handed out again");
+        let fresh_hash = unsafe { pyib_hash_value(second, TAG_STRING) };
+        // Its own content, and the same answer a string built anywhere else
+        // gives -- which is the property the dict actually depends on.
+        let elsewhere = unsafe { pyib_str_new(b"fresh".as_ptr(), 5) };
+        assert_eq!(fresh_hash, unsafe { pyib_hash_value(elsewhere, TAG_STRING) });
+        assert_ne!(
+            fresh_hash, stale_hash,
+            "the recycled row kept the previous occupant's hash"
+        );
+    }
+
     /// The emitter looks functions up by name, so a duplicate row would make
     /// one of them unreachable and the shadowed signature silently wrong.
     #[test]

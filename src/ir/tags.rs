@@ -15,7 +15,7 @@
 
 use super::symbols::Symbols;
 use super::types::{BinOp, Builtin, Const, Func, Inst, LocalId, Terminator, UnOp, ValueId};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// A module-level binding's inferred tag, keyed by `(module, bare name)`.
 ///
@@ -38,12 +38,38 @@ pub type GlobalElems = HashMap<(String, String), Tag>;
 /// or one reached only through method dispatch, never appears here and keeps
 /// `Top`, which is exactly the conservative answer.
 pub type ParamTags = HashMap<(String, usize), Tag>;
+/// The element type of a parameter that is a sequence, keyed like `ParamTags`.
+///
+/// `ParamTags` says `xs` is a list; this says a list *of what*. The pair is the
+/// same one `GlobalTags`/`GlobalElems` make for a module binding, and it is
+/// needed for the same reason: a subscript reads an element, so without it
+/// every `xs[i]` in a function that took `xs` as an argument is unknown -- and
+/// with it, `xs[i] + ":"` is a string concatenation the emitter can name, which
+/// is what makes it an allocation site a region can free.
+pub type ParamElems = HashMap<(String, usize), Tag>;
 /// What each function returns, by qualified name. Joined over every `Return` in
 /// the function, so a callee that returns a string on one path and a number on
 /// another is `Top` -- the join is the whole point, because the *optimistic*
 /// version of this fact is what the emitter carries and what cannot be trusted
 /// to decide anything (see DESIGN.md, *Stage 4*).
 pub type ReturnTags = HashMap<String, Tag>;
+/// The element type of what a function returns, keyed like `ReturnTags`.
+///
+/// `ReturnTags` and `ParamElems`'s reason, one hop earlier: `names =
+/// build_names(64)` is where a list's element type is most often lost, because
+/// the list is *built* in the callee and every caller sees only the return.
+pub type ReturnElems = HashMap<String, Tag>;
+/// The parameters a function may change the contents of, keyed like
+/// `ParamTags`.
+///
+/// Handing a list to a callee is what makes the caller forget what it holds:
+/// the callee may append something else, and nothing at the call site says
+/// otherwise. That rule costs the common shape everything --
+/// `names = build(); aggregate(names); parse(names)` loses the element type at
+/// the *first* call and never gets it back -- so this is the summary that says
+/// which calls actually need to forget. A parameter is in here unless the
+/// callee provably only reads it.
+pub type ParamMutations = HashSet<(String, usize)>;
 
 /// What a value is known to be.
 ///
@@ -216,6 +242,15 @@ pub struct TagInfo {
     /// of `tag()` because a list's tag is `List`; this is what a `Subscript` on
     /// it reads back.
     elems: HashMap<ValueId, Tag>,
+    /// The element type an argument had *as it was handed to a call*.
+    ///
+    /// A separate map because `elems` cannot answer this: passing a list to a
+    /// callee drops its element type, since the callee may append something
+    /// else (see `mutable_arguments`), so by the end of the pass the fact is
+    /// gone from `elems` for every argument. It is still the right answer for
+    /// the *callee's parameter*, which holds what the caller passed on entry --
+    /// which is what `ParamElems` is joined from.
+    arg_elems: HashMap<ValueId, Tag>,
 }
 
 impl TagInfo {
@@ -244,6 +279,15 @@ impl TagInfo {
     /// elements all agree. `None` otherwise.
     pub fn element_of(&self, value: ValueId) -> Option<Tag> {
         self.elems.get(&value).copied()
+    }
+
+    /// The element type `value` held where it was passed to a call.
+    ///
+    /// `element_of` is `None` for such a value by construction -- the call
+    /// clears it -- so this is the only way to ask what the callee's parameter
+    /// receives. See `arg_elems`.
+    pub fn element_at_call(&self, value: ValueId) -> Option<Tag> {
+        self.arg_elems.get(&value).copied()
     }
 }
 
@@ -489,6 +533,40 @@ fn mutable_arguments(inst: &Inst) -> &[ValueId] {
     }
 }
 
+/// The arguments of `inst` whose *contents* the callee may change.
+///
+/// `mutable_arguments` answers "which values does this hand over"; this answers
+/// the narrower question the element type actually turns on. A call to a named
+/// function is asked position by position, so `aggregate(names, records)` --
+/// which only ever subscripts `names` -- leaves the caller knowing what `names`
+/// holds. Anything else is every argument, as before: a method, a call through
+/// a value, a builtin, a star call and a function this cannot resolve are all
+/// targets with no summary to read.
+pub fn changed_arguments(
+    inst: &Inst,
+    module: &str,
+    param_mutations: &ParamMutations,
+    symbols: &Symbols,
+) -> Vec<ValueId> {
+    let Inst::CallStatic { func: callee, args, .. } = inst else {
+        return mutable_arguments(inst).to_vec();
+    };
+    let qualname = symbols.resolve(module, callee);
+    if !symbols.is_static_callee(&qualname) {
+        return args.clone();
+    }
+    // A callee that did not lower has no entry here and so reads as changing
+    // nothing, which would be a stale element type in the caller if it could be
+    // observed. It cannot: a unit that did not lower is emitted as a stub that
+    // prints its reason and exits, so the call this argument crosses is the end
+    // of the program.
+    args.iter()
+        .enumerate()
+        .filter(|(index, _)| param_mutations.contains(&(qualname.clone(), *index)))
+        .map(|(_, argument)| *argument)
+        .collect()
+}
+
 fn widen(values: &mut HashMap<ValueId, Tag>, id: ValueId, tag: Tag) -> bool {
     let existing = values.get(&id).copied().unwrap_or(Tag::Bottom);
     let joined = existing.join(tag);
@@ -528,7 +606,10 @@ pub fn infer_tags_with_globals(
         globals,
         global_elems,
         &ParamTags::new(),
+        &ParamElems::new(),
+        &ParamMutations::new(),
         &ReturnTags::new(),
+        &ReturnElems::new(),
         &Symbols::default(),
     )
 }
@@ -542,7 +623,16 @@ pub fn infer_tags_full(
     returns: &ReturnTags,
 ) -> TagInfo {
     infer_tags_full_with_symbols(
-        func, module, globals, global_elems, params, returns, &Symbols::default(),
+        func,
+        module,
+        globals,
+        global_elems,
+        params,
+        &ParamElems::new(),
+        &ParamMutations::new(),
+        returns,
+        &ReturnElems::new(),
+        &Symbols::default(),
     )
 }
 
@@ -560,7 +650,10 @@ pub fn infer_tags_full_with_symbols(
     globals: &GlobalTags,
     global_elems: &GlobalElems,
     params: &ParamTags,
+    param_elems: &ParamElems,
+    param_mutations: &ParamMutations,
     returns: &ReturnTags,
+    return_elems: &ReturnElems,
     symbols: &Symbols,
 ) -> TagInfo {
     let mut values: HashMap<ValueId, Tag> = HashMap::new();
@@ -569,6 +662,9 @@ pub fn infer_tags_full_with_symbols(
     // back as `Str` rather than `Top`. Recomputed each pass from the item tags
     // below, which only widen.
     let mut list_elems: HashMap<ValueId, Tag> = HashMap::new();
+    // What each argument held at the call that consumed it, recorded just
+    // before the call drops it from `list_elems`. See the field it becomes.
+    let mut arg_elems: HashMap<ValueId, Tag> = HashMap::new();
     // Entry locals per block. `None` until an edge reaches the block, which is
     // what keeps unreachable code from seeding facts into live code.
     let mut entry_locals: Vec<Option<HashMap<LocalId, Tag>>> = vec![None; func.blocks.len()];
@@ -592,18 +688,28 @@ pub fn infer_tags_full_with_symbols(
     // element type travels through `entry_local_elems`.
     let mut entry_global_elems: Vec<Option<HashMap<String, Tag>>> = vec![None; func.blocks.len()];
     if func.blocks.is_empty() {
-        return TagInfo { values, elems: list_elems };
+        return TagInfo { values, elems: list_elems, arg_elems };
     }
 
     // A parameter arrives holding whatever the callers pass -- `Top` unless the
     // interprocedural pass proved every call site agrees on one type. Every
     // other local holds nothing until something stores to it.
     let mut start: HashMap<LocalId, Tag> = HashMap::new();
+    // And the element type of one that is a sequence, from the parallel map --
+    // absent when no call site agreed on one, which reads exactly as it did
+    // before this map existed. A subscript claims nothing from a missing entry
+    // (see the `Subscript` arm), so an unknown element type costs the same
+    // `Bottom` it always did.
+    let mut start_elems: HashMap<LocalId, Tag> = HashMap::new();
     for index in 0..func.param_count {
         let tag = params.get(&(func.name.clone(), index)).copied().unwrap_or(Tag::Top);
         start.insert(LocalId(index as u32), tag);
+        if let Some(element) = param_elems.get(&(func.name.clone(), index)).copied() {
+            start_elems.insert(LocalId(index as u32), element);
+        }
     }
     entry_locals[0] = Some(start);
+    entry_local_elems[0] = Some(start_elems);
 
     // The local a `LoadLocal` read from, so a `SetSubscript` on the loaded value
     // can invalidate the local's element type too. Static -- the loads do not
@@ -632,6 +738,7 @@ pub fn infer_tags_full_with_symbols(
     for _ in 0..MAX_PASSES {
         let mut changed = false;
         list_elems.clear();
+        arg_elems.clear();
         for (index, block) in func.blocks.iter().enumerate() {
             let Some(mut locals) = entry_locals[index].clone() else {
                 continue;
@@ -1040,6 +1147,14 @@ pub fn infer_tags_full_with_symbols(
                             .get(&qualname)
                             .copied()
                             .unwrap_or(Tag::Top);
+                        // A returned sequence keeps its element type. `names =
+                        // build_names(64)` is where one is most often lost:
+                        // the list is built in the callee, so the caller sees
+                        // only the return and every `names[i]` after it read
+                        // `Bottom`.
+                        if let Some(element) = return_elems.get(&qualname).copied() {
+                            list_elems.insert(*dst, element);
+                        }
                         changed |= widen(&mut values, *dst, tag)
                     }
                     // Building one is the only way to get a generator, so this
@@ -1199,7 +1314,21 @@ pub fn infer_tags_full_with_symbols(
                 // `xs.reverse()` permute a list without changing what is in it,
                 // and clearing there would give back the memory bug this pass
                 // exists to fix.
+                // Every argument's element type is recorded for the callee
+                // before anything is dropped, and then dropped only for the
+                // positions the callee may actually change -- see
+                // `ParamMutations`. A call whose target this cannot name keeps
+                // the old rule: forget everything handed over.
                 for argument in mutable_arguments(inst) {
+                    // Before the removal: this is the callee's view of its
+                    // parameter, and the removal is only about what the *caller*
+                    // may assume afterwards.
+                    if let Some(element) = list_elems.get(argument).copied() {
+                        arg_elems.insert(*argument, element);
+                    }
+                }
+                for argument in changed_arguments(inst, module, param_mutations, symbols) {
+                    let argument = &argument;
                     list_elems.remove(argument);
                     if let Some(local) = local_of.get(argument).copied() {
                         local_elems.remove(&local);
@@ -1337,7 +1466,7 @@ pub fn infer_tags_full_with_symbols(
         }
     }
 
-    TagInfo { values, elems: list_elems }
+    TagInfo { values, elems: list_elems, arg_elems }
 }
 
 /// Infer one tag per module global, joined over every store in every unit.
@@ -1385,12 +1514,55 @@ pub fn infer_global_tags_with_symbols(
             }
         }
     }
+    // The names whose element type nothing may claim, over the whole program --
+    // one unit mutating a global behind the join's back is enough, and the read
+    // that would be wrong is usually in another unit. Structural, so it is
+    // computed once rather than per round.
+    let unnamed: std::collections::HashSet<(String, String)> = units
+        .iter()
+        .flat_map(|(module, func)| {
+            globals_with_unnamed_mutations(func)
+                .into_iter()
+                .map(|name| (module.clone(), name))
+        })
+        .collect();
+    elems.retain(|key, _| !unnamed.contains(key));
     for _ in 0..MAX_PASSES {
         let mut changed = false;
         for (module, func) in units {
             let tags = infer_tags_full_with_symbols(
-                func, module, &globals, &elems, &ParamTags::new(), returns, symbols,
+                func,
+                module,
+                &globals,
+                &elems,
+                &ParamTags::new(),
+                &ParamElems::new(),
+                &ParamMutations::new(),
+                returns,
+                &ReturnElems::new(),
+                symbols,
             );
+            // Which globals this unit *mutates* rather than stores, and what
+            // that lets into them. The store loop below cannot see any of it:
+            // `xs = ["a"]` is the only store, so a whole-program join built
+            // from stores alone says `xs` is a list of strings however many
+            // ints another function appends to it -- and `xs[1] + 1` then
+            // compiles as a string concatenation and prints garbage. Three
+            // shapes did exactly that (`tests/global_element_types.py`), and
+            // the flow-sensitive view in the pass above cannot reach them
+            // because the mutation is in a *different unit* from the read.
+            for (name, element) in global_element_joins(func, &tags) {
+                let key = (module.clone(), name);
+                if unnamed.contains(&key) {
+                    continue;
+                }
+                let existing = elems.get(&key).copied().unwrap_or(Tag::Bottom);
+                let joined = existing.join(element);
+                if joined != existing {
+                    elems.insert(key, joined);
+                    changed = true;
+                }
+            }
             for block in &func.blocks {
                 for inst in &block.insts {
                     if let Inst::StoreGlobal { name, val } = inst {
@@ -1409,7 +1581,12 @@ pub fn infer_global_tags_with_symbols(
                             }
                         }
                         // The element type, joined the same way. `Bottom` claims
-                        // nothing, exactly like the value tag.
+                        // nothing, exactly like the value tag -- and neither
+                        // does a store into a name something else mutates
+                        // behind the join's back.
+                        if unnamed.contains(&(module.clone(), name.clone())) {
+                            continue;
+                        }
                         if let Some(element) = tags.element_of(*val) {
                             if element != Tag::Bottom {
                                 let key = (module.clone(), name.clone());
@@ -1430,6 +1607,164 @@ pub fn infer_global_tags_with_symbols(
         }
     }
     (globals, elems)
+}
+
+
+/// Globals whose element type no join can name, because something mutates one
+/// in a way the mutation does not describe.
+///
+/// The companion to the `StoreGlobal` join in `infer_global_tags_with_symbols`,
+/// and the reason it exists is that a store is not the only way something gets
+/// into a list. `xs.append(2)`, `xs[1] = 7`, and handing `xs` to a callee that
+/// appends are all invisible to a join over stores, so the element type such a
+/// join publishes is *stale* -- and a stale element type is a wrong answer, not
+/// a missed optimisation: the emitter compiles `xs[1] + 1` as a string
+/// concatenation on a number. Three shapes did exactly that, and
+/// `tests/global_element_types.py` is them.
+///
+/// The per-unit pass already defends the reads that follow a mutation *in the
+/// same unit* (`global_elems_flow`, and the `Top` it writes when a global is
+/// handed to a callee). This is the same defence for a read in another unit,
+/// which is where all three of those shapes lived.
+///
+/// Absent, not `Top`. The two are the same answer to codegen but not to the
+/// passes: the `Subscript` arm claims nothing from a missing entry and leaves
+/// the value `Bottom`, while a `Top` entry *widens* the subscript -- and a
+/// `Top` argument is joined into the callee's parameter where a `Bottom` one is
+/// skipped. Writing `Top` here cost `range_containers.py` its answer, by
+/// turning a parameter that was `Range` into one that was not.
+///
+/// Structural, so it is computed once from the units rather than per round: no
+/// arm of it reads a tag.
+fn globals_with_unnamed_mutations(func: &Func) -> BTreeSet<String> {
+    let mut global_of: HashMap<ValueId, &str> = HashMap::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let Inst::LoadGlobal { dst, name } = inst {
+                global_of.insert(*dst, name.as_str());
+            }
+        }
+    }
+    let mut unnamed: BTreeSet<String> = BTreeSet::new();
+    if global_of.is_empty() {
+        return unnamed;
+    }
+    let mut poison = |value: &ValueId, unnamed: &mut BTreeSet<String>| {
+        if let Some(name) = global_of.get(value) {
+            unnamed.insert((*name).to_owned());
+        }
+    };
+    for block in &func.blocks {
+        for inst in &block.insts {
+            match inst {
+                // `append` and `extend` name what they add and are joined in
+                // by `global_element_joins`; every other method is taken at
+                // its word only when it provably cannot introduce a new
+                // element type -- a sort permutes, a pop removes -- and
+                // anything else, known or not, could.
+                Inst::CallMethod { obj, name, .. } => match name.as_str() {
+                    "append" | "extend" | "sort" | "reverse" | "pop" | "remove" | "clear"
+                    | "index" | "count" | "copy" | "keys" | "values" | "items" | "get" => {}
+                    _ => poison(obj, &mut unnamed),
+                },
+                // A store into the sequence replaces an element with something
+                // the store's own value names, but nothing here follows which
+                // index -- and one element of another type is enough.
+                Inst::SetSubscript { container, .. } | Inst::SetSlice { container, .. } => {
+                    poison(container, &mut unnamed)
+                }
+                _ => {}
+            }
+            // A global handed to a callee, which may append anything to it --
+            // the shape the per-unit pass writes `Top` for, extended to the
+            // units that only *read* the global and so never see the call.
+            for argument in mutable_arguments(inst) {
+                poison(argument, &mut unnamed);
+            }
+            // An alias is a mutation waiting to happen: `ys = xs` then
+            // `ys.append(2)` mutates `xs`, and the append is claimed for `ys`.
+            // Nothing here tracks aliases, so the honest answer for a global
+            // whose load is stored anywhere is that it is unknown.
+            match inst {
+                Inst::StoreGlobal { val, .. } | Inst::StoreLocal { val, .. } => {
+                    poison(val, &mut unnamed)
+                }
+                _ => {}
+            }
+        }
+        // Returning one hands it to a caller that may do any of the above.
+        if let Terminator::Return(value) = &block.term {
+            poison(value, &mut unnamed);
+        }
+    }
+    unnamed
+}
+
+/// What each global sequence this unit adds to is thereby known to hold.
+///
+/// The precise half of the pair above: `append` and `extend` say what goes in,
+/// and joining it is what gives a global list built by appending -- which is
+/// how most global lists exist -- an element type at all. A name in
+/// `globals_with_unnamed_mutations` is not asked; nothing it holds can be
+/// trusted.
+fn global_element_joins(func: &Func, tags: &TagInfo) -> Vec<(String, Tag)> {
+    let mut global_of: HashMap<ValueId, &str> = HashMap::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let Inst::LoadGlobal { dst, name } = inst {
+                global_of.insert(*dst, name.as_str());
+            }
+        }
+    }
+    let mut found: Vec<(String, Tag)> = Vec::new();
+    if global_of.is_empty() {
+        return found;
+    }
+    let mut claim = |value: &ValueId, element: Tag, found: &mut Vec<(String, Tag)>| {
+        // `Bottom` claims nothing, exactly as it does in the store join: the
+        // value has no tag *yet*, and the round after this one will have it.
+        if element == Tag::Bottom {
+            return;
+        }
+        if let Some(name) = global_of.get(value) {
+            found.push(((*name).to_owned(), element));
+        }
+    };
+    for block in &func.blocks {
+        for inst in &block.insts {
+            match inst {
+                Inst::CallMethod { obj, name, args, .. } if name == "append" => {
+                    if let Some(value) = args.first() {
+                        claim(obj, tags.tag(*value), &mut found);
+                    }
+                }
+                Inst::CallMethod { obj, name, args, .. } if name == "extend" => {
+                    // Only when the source's element type is known; an unknown
+                    // one is what `globals_with_unnamed_mutations` is for.
+                    if let Some(source) = args.first() {
+                        match tags.element_of(*source) {
+                            Some(element) => claim(obj, element, &mut found),
+                            None => found.push((
+                                global_of.get(obj).map(|name| (*name).to_owned()).unwrap_or_default(),
+                                Tag::Top,
+                            )),
+                        }
+                    }
+                }
+                // The comprehension append, which is a different instruction
+                // from the method of the same name.
+                Inst::ListAppend { list, value } => claim(list, tags.tag(*value), &mut found),
+                Inst::ListExtend { list, source } => {
+                    if let Some(element) = tags.element_of(*source) {
+                        claim(list, element, &mut found);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    found.retain(|(name, _)| !name.is_empty());
+    found
 }
 
 pub fn infer_global_tags(
