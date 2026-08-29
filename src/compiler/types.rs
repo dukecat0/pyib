@@ -582,6 +582,10 @@ pub(crate) struct CompilerState<'ctx> {
     /// goes through a runtime function that bumps this; a generator frame is
     /// malloc'd by emitted code, so the emitter has to bump it instead.
     pub(crate) gc_allocated_ptr: PointerValue<'ctx>,
+    /// `pyib_gc_threshold`, the count at which the next collection is due.
+    /// A loop header compares the counter above against this inline and only
+    /// then pushes its roots and calls the safepoint -- see `emit_safepoint`.
+    pub(crate) gc_threshold_ptr: PointerValue<'ctx>,
     /// The closure a `CallValue` is dispatching through, read by the callee's
     /// `BindClosure`. See the comment where it is created.
     pub(crate) current_closure_ptr: PointerValue<'ctx>,

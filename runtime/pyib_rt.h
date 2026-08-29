@@ -664,6 +664,21 @@ void pyib_gc_safepoint(void);
  * table's fresh-row path, which is why it is shared rather than private to
  * collect.c. */
 extern int32_t pyib_gc_allocated;
+/* The count at which the next collection is due.
+ *
+ * Shared so that a loop header can ask `allocated >= threshold` *inline*, and
+ * make the two calls a safepoint costs -- a `pyib_gc_root_push` per live value,
+ * then `pyib_gc_safepoint` -- only on the iteration where the answer is yes.
+ * Every other iteration pays a load, a compare and a branch it does not take.
+ * PERF.md finding 1 called this the weaker fallback and took the stronger one,
+ * which drops the safepoint entirely from a loop that cannot allocate; this is
+ * for the loops where it can, which finding 1 leaves paying in full.
+ *
+ * Two values are outside the ordinary policy and both are set in collect.c: 0,
+ * which `PYIB_GC_STRESS` pins it at so that every safepoint collects even
+ * though the inline test cannot read the environment, and INT32_MAX, which a
+ * collector that has given up takes so the test stops firing. */
+extern int32_t pyib_gc_threshold;
 /* Set when the collector cannot guarantee it has seen every root -- so far,
  * only when the root stack could not grow. Refusing to collect leaks, which is
  * the safe direction; the alternative is freeing something live. */

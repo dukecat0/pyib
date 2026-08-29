@@ -414,6 +414,9 @@ fn compile_units_inner(
     // own counter, and only a program with generators in it ever bumps it from
     // here.
     let gc_allocated_ptr = extern_global(&module, i32_type, "pyib_gc_allocated");
+    // The count that counter is measured against, so a loop header can ask
+    // whether a safepoint is due without calling into the runtime to find out.
+    let gc_threshold_ptr = extern_global(&module, i32_type, "pyib_gc_threshold");
 
     // The closure a call is being made through, written by the call site and
     // read by the callee's `COPY_FREE_VARS` before it does anything else.
@@ -1251,6 +1254,7 @@ fn compile_units_inner(
         gen_done_flags_ptr,
         gen_free_head_ptr,
         gc_allocated_ptr,
+        gc_threshold_ptr,
         current_closure_ptr,
         gen_done_ptr,
         gen_sent_value_ptr,

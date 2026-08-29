@@ -3183,12 +3183,64 @@ fn live_across_is_only_parameters(func: &ir::Func, header: ir::BlockId) -> bool 
 /// whole of the "spill only what the analysis already computed" idea: a
 /// statepoint would spill every live value at every call, and this spills a
 /// handful at one instruction per loop.
+///
+/// All of it now sits under an inlined `pyib_gc_allocated >= pyib_gc_threshold`.
+/// The pushes exist only so that a collection can see what is live, so on an
+/// iteration that cannot collect they are pure cost -- and `pyib_gc_safepoint`
+/// on such an iteration is a call that loads, compares and resets a stack that
+/// nothing pushed to. What is left in the common case is a load, a compare and
+/// a branch that is not taken.
+///
+/// PERF.md finding 1 names this as the weaker fallback and takes the stronger
+/// one instead: drop the safepoint entirely from a loop whose body cannot
+/// allocate. That is `loop_can_allocate`, and it still runs first. This is for
+/// the loops it leaves behind -- the ones that *can* allocate, and so pay in
+/// full on every iteration for a collection that happens on almost none.
+///
+/// Two facts make the guard sound. The threshold is a real variable rather than
+/// a compile-time constant, so `PYIB_GC_STRESS` still collects at every
+/// safepoint by pinning it at 0, and a collector that has disabled itself puts
+/// it out of reach; both are collect.c's doing, and neither needs the emitted
+/// test to know anything. And nothing allocates between the test and the pushes
+/// -- they are adjacent in the same block -- so a counter that has not reached
+/// the threshold here cannot have reached it by the time the roots would have
+/// mattered.
 fn emit_safepoint<'ctx>(
     state: &CompilerState<'ctx>,
     values: &HashMap<ir::ValueId, RuntimeValue<'ctx>>,
     params: &[ir::ValueId],
     extra: &[RuntimeValue<'ctx>],
 ) -> Result<(), String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "safepoint emitted outside a function".to_owned())?;
+    let take = state.context.append_basic_block(function, "safepoint_take");
+    let after = state.context.append_basic_block(function, "safepoint_after");
+
+    let allocated = state
+        .builder
+        .build_load(state.i32_type, state.gc_allocated_ptr, "gc_allocated")
+        .map_err(builder_error)?
+        .into_int_value();
+    let threshold = state
+        .builder
+        .build_load(state.i32_type, state.gc_threshold_ptr, "gc_threshold")
+        .map_err(builder_error)?
+        .into_int_value();
+    // Signed: the threshold reaches INT32_MAX when the collector gives up, and
+    // both operands are `int32_t` in the runtime.
+    let due = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SGE, allocated, threshold, "gc_due")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(due, take, after)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(take);
+
     for param in params {
         let Some(value) = values.get(param) else {
             continue;
@@ -3221,6 +3273,13 @@ fn emit_safepoint<'ctx>(
         .builder
         .build_call(state.rt.get("pyib_gc_safepoint"), &[], "")
         .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after)
+        .map_err(builder_error)?;
+    // The caller goes on emitting the loop body here, so the builder has to
+    // leave on the join rather than inside the branch it just filled.
+    state.builder.position_at_end(after);
     Ok(())
 }
 

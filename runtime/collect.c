@@ -46,6 +46,8 @@
 
 #include "pyib_rt.h"
 
+/* For INT32_MAX, the "never fire again" threshold a disabled collector takes. */
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -187,8 +189,15 @@ void pyib_gc_root_push(double value, int32_t tag) {
         if (grown == NULL) {
             /* Dropping a root would let the sweep free something live, which is
              * a wrong answer rather than a shortage. Refusing to collect is the
-             * safe failure. */
+             * safe failure.
+             *
+             * The threshold goes out of reach with it, so the inline test at
+             * the loop header stops firing too -- otherwise a disabled
+             * collector would still pay a root push per live value per
+             * iteration to reach a `pyib_gc_safepoint` that does nothing but
+             * reset them. */
             pyib_gc_disabled = 1;
+            pyib_gc_threshold = INT32_MAX;
             return;
         }
         pyib_gc_stack = grown;
@@ -213,7 +222,20 @@ int32_t pyib_gc_disabled = 0;
  * retains everything collects rarely instead of collecting constantly and
  * freeing nothing. */
 int32_t pyib_gc_allocated = 0;
-static int32_t pyib_gc_threshold = 4096;
+/* Not static any more: generated code reads it to decide whether a safepoint is
+ * worth taking, so the two calls a loop header used to make unconditionally --
+ * a root push per live value and `pyib_gc_safepoint` itself -- now happen only
+ * on the iteration that can actually collect. See the note on the declaration
+ * in pyib_rt.h.
+ *
+ * It starts at 0 rather than at 4096 so that the *first* safepoint always
+ * enters this file, whatever the caller. That is what makes the arrangement
+ * self-bootstrapping: `PYIB_GC_STRESS` is an environment variable, so no
+ * initialiser can read it, and the inline test cannot consult it. One trivial
+ * collection at the first loop header settles the question -- `collect` sets
+ * the threshold below, consulting stress, and every later check reads the
+ * answer. */
+int32_t pyib_gc_threshold = 0;
 
 /* Set from the environment once, and only for testing: collect at *every*
  * safepoint. The suite runs under it so that programs which would never reach
@@ -809,8 +831,13 @@ static void collect(void) {
     free(marks.generators);
 
     /* Collect again once allocation has produced as much as survived, with a
-     * floor so a small program does not collect on every handful of rows. */
-    pyib_gc_threshold = live > 2048 ? live * 2 : 4096;
+     * floor so a small program does not collect on every handful of rows.
+     *
+     * Under stress the threshold is 0, which is how "collect at every
+     * safepoint" survives the check being inlined into the caller: the caller
+     * can only test `allocated >= threshold`, so stress has to be expressed as
+     * a threshold rather than as a flag this file reads on its own. */
+    pyib_gc_threshold = gc_stress() ? 0 : (live > 2048 ? live * 2 : 4096);
     pyib_gc_allocated = 0;
 }
 
