@@ -16,6 +16,97 @@ pub(crate) fn allocate_list<'ctx>(
         .into_float_value())
 }
 
+/// The same, with the element buffers already sized for `room` elements.
+/// Still empty -- the caller writes the elements and the length.
+pub(crate) fn allocate_list_reserved<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &UnitState<'ctx>,
+    room: usize,
+) -> Result<FloatValue<'ctx>, String> {
+    Ok(state
+        .builder
+        .build_call(
+            state.rt.get("pyib_list_new_reserved"),
+            &[state.i32_type.const_int(room as u64, false).into()],
+            "list_new_reserved",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_list_new_reserved returned void".to_owned())?
+        .into_float_value())
+}
+
+/// A fresh sequence holding `items`, wearing `tag`, built in place.
+///
+/// This is what a list or tuple literal lowers to, and it replaces
+/// `pyib_list_new` followed by one `pyib_list_append` per element. The appends
+/// were the cost: each one unpacked the id again, checked its generation
+/// again, reloaded the length, capacity and both base-pointer columns, and
+/// called `pyib_list_reserve`, which checked the id a second time -- all of it
+/// to decide something the construction site already knew, which is how many
+/// elements there are. `tests/benchmark_alloc.py` is four of those per
+/// iteration.
+///
+/// So: one reservation for the whole literal, the two base pointers read once,
+/// and the elements stored at constant offsets.
+///
+/// **The length is written last**, and that is what makes filling the buffers
+/// by hand safe. Between the allocation and that store the row is a
+/// zero-length list, so a collector walking the table -- or anything else that
+/// reaches the row -- sees no element, rather than `items.len()` of them with
+/// whatever the pool last left in the block. Nothing between the two can
+/// allocate: the elements are already values here, and every instruction
+/// emitted in the loop below is a `getelementptr` and a `store`.
+pub(crate) fn emit_build_sequence_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    items: &[RuntimeValue<'ctx>],
+    tag: u64,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = allocate_list_reserved(state, unit, items.len())?;
+    let sequence = RuntimeValue::new(id, tag_const(state, tag));
+    if items.is_empty() {
+        return Ok(sequence);
+    }
+
+    let index = emit_id_index(state, id, "seq_build_id")?;
+    let value_base = emit_list_value_base(state, unit, index)?;
+    let tag_base = emit_list_tag_base(state, unit, index)?;
+    for (offset, item) in items.iter().enumerate() {
+        let offset = state.i32_type.const_int(offset as u64, false);
+        let value_ptr = unsafe {
+            state
+                .builder
+                .build_in_bounds_gep(state.f64_type, value_base, &[offset], "seq_value_ptr")
+                .map_err(builder_error)?
+        };
+        let tag_ptr = unsafe {
+            state
+                .builder
+                .build_in_bounds_gep(state.i32_type, tag_base, &[offset], "seq_tag_ptr")
+                .map_err(builder_error)?
+        };
+        state
+            .builder
+            .build_store(value_ptr, item.payload())
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(tag_ptr, item.tag())
+            .map_err(builder_error)?;
+    }
+    let length_ptr = emit_list_length_ptr(state, unit, index)?;
+    state
+        .builder
+        .build_store(
+            length_ptr,
+            state.i32_type.const_int(items.len() as u64, false),
+        )
+        .map_err(builder_error)?;
+    Ok(sequence)
+}
+
 
 /// Build the `{payload, tag}` struct a user function returns.
 pub(crate) fn emit_pack_tagged<'ctx>(

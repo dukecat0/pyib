@@ -156,19 +156,36 @@ static int32_t list_take_row(void) {
     return list_fresh_row();
 }
 
-double pyib_list_new(void) {
+/* An empty row whose buffers already hold `room` elements.
+ *
+ * `pyib_list_new` is this with no room asked for, and the two share a body
+ * because the only difference is the capacity: a literal knows how many
+ * elements it is about to write, and reserving for them here is what lets the
+ * emitter store them straight into the buffers instead of appending. See
+ * `emit_build_sequence_value` in src/compiler/lists.rs for the other half.
+ *
+ * The length stays zero. Filling the buffers is the caller's, and so is the
+ * length that publishes them -- a row whose length covered slots nothing had
+ * written would be readable, by a collector walking the table if by nothing
+ * else, before it held values. */
+double pyib_list_new_reserved(int32_t room) {
     int32_t id = list_take_row();
+    int32_t capacity = room > PYIB_INITIAL_LIST_CAPACITY ? room : PYIB_INITIAL_LIST_CAPACITY;
 
     pyib_list_lengths[id] = 0;
-    pyib_list_capacities[id] = PYIB_INITIAL_LIST_CAPACITY;
+    pyib_list_capacities[id] = capacity;
     /* From the pool rather than `malloc`: a fresh list is two blocks of 64 and
      * 32 bytes, which is exactly the size the pool is for, and a loop that
      * builds a list per iteration pays for both of them every time round. The
      * capacity recorded above is what `pyib_pool_free` is given back -- see the
      * contract at the top of pool.h. */
-    pyib_list_value_ptrs[id] = pyib_pool_alloc(PYIB_INITIAL_LIST_CAPACITY * sizeof(double));
-    pyib_list_tag_ptrs[id] = pyib_pool_alloc(PYIB_INITIAL_LIST_CAPACITY * sizeof(int32_t));
+    pyib_list_value_ptrs[id] = pyib_pool_alloc((size_t)capacity * sizeof(double));
+    pyib_list_tag_ptrs[id] = pyib_pool_alloc((size_t)capacity * sizeof(int32_t));
     return pyib_id_pack(id, pyib_list_gens[id]);
+}
+
+double pyib_list_new(void) {
+    return pyib_list_new_reserved(0);
 }
 
 /* Make room to write at `index`.

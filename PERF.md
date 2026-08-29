@@ -1,23 +1,30 @@
-# Performance: four measured gaps, and how each was found
+# Performance: five measured gaps, and how each was found
 
-Four places pyib was much slower than it needed to be, each isolated by
+Five places pyib was much slower than it needed to be, each isolated by
 experiment before it was changed. The first two came from the Codon corpus,
-where pyib was 30x behind; the second two came from asking a different question
+where pyib was 30x behind; the next two came from asking a different question
 of the *same* corpus tests/ already had — not "where is pyib slower than Codon"
 but **"where is pyib barely faster than CPython"**, which turned out to point
-somewhere else entirely.
+somewhere else entirely. The fifth came from a third question, asked of the
+three-way table `tests/bench_compare.py` prints: **which benchmarks does pyib
+lose to Codon, and what do they have in common?** All six of them allocate in
+their hot loop, and none of the ones pyib wins does.
 
-**None of the four is the tagged-double representation.** That matters, because
+**None of the five is the tagged-double representation.** That matters, because
 the representation is what gets assumed to be the cost:
 `src/compiler/int_specialize.rs` measured it at **1.72x** on `fib`, which is real
-and is not a 30x gap. These are.
+and is not a 30x gap. These are. Finding 5 puts a number on it from the other
+side: in `benchmark_alloc`, the arithmetic is 0.4 ms of a 7.7 ms program.
 
 Every mechanism here is established rather than argued — finding 1 by reading
 the emitted IR, finding 2 by a profiler after two IR-only attempts got it wrong,
 3 by making the keys longer and watching the time scale with them, 4 by reading
-the tag the emitter had for the value that leaked. **How finding 2 was got wrong
-is recorded with it**, because the mistake generalises: allocation performed by
-the *runtime* never appears in the caller's IR.
+the tag the emitter had for the value that leaked, 5 by subtracting two control
+programs from the benchmark. **How finding 2 was got wrong is recorded with
+it**, because the mistake generalises: allocation performed by the *runtime*
+never appears in the caller's IR. **Finding 5 records a wrong prediction** for
+the same reason, pointing the other way: a fix to the emitter's allocation
+cannot reach the runtime's.
 
 Reproduce 1 and 2:
 
@@ -39,6 +46,12 @@ process startup not to be most of the measurement:
 ```bash
 python3.12 tests/bench_compare.py
 ```
+
+5 is in `tests/benchmark_alloc.py`, and `bench_compare.py` prints the three-way
+table it was found in. Its own measurement is not in the repo: the three
+controls under it are the benchmark with one line taken out, written as
+throwaway programs the way finding 2's probes were. What *is* checkable without
+them is the emitted IR — see *Verify* there.
 
 The starting point, from the Codon harness:
 
@@ -375,9 +388,133 @@ joined into the callee's parameter. Writing `Top` here cost
 
 ---
 
+## Finding 5 — a sequence literal is one runtime call per element
+
+**Implemented.** The starting point was the three-way table, where pyib loses to
+Codon on exactly six programs:
+
+```
+program               cpython     pyib    codon  vs cpython  vs codon
+benchmark_dataset       6.44s    1.81s  834.2ms       3.55x     0.46x
+benchmark_dict         76.4ms   19.9ms    9.3ms       3.84x     0.47x
+benchmark_alloc        90.7ms   19.4ms    5.6ms       4.67x     0.29x
+benchmark_sort        187.9ms   15.9ms    7.5ms      11.80x     0.47x
+benchmark_objects     162.9ms   14.0ms    6.9ms      11.65x     0.50x
+benchmark_generators  324.4ms   13.2ms   11.7ms      24.61x     0.89x
+```
+
+The five it wins — `fib`, `benchmark_float`, `benchmark_strings`,
+`benchmark_n_queens`, `benchmark_knapsack` — have no allocation in their hot
+loop. All six above do. That is the whole pattern, and `benchmark_alloc` at
+**0.29x** is the extreme of it.
+
+**Established by subtraction, not by reading.** Three control programs, each the
+benchmark with one thing taken out, timed on this machine at the benchmark's own
+400,000 iterations (min of 25 runs, all five in one sitting):
+
+| | time |
+|---|---|
+| an empty program — pyib's process floor | 1.0 ms |
+| `total = total + i + (i + 3)` — the arithmetic alone | 1.4 ms |
+| the same, reading and writing one list hoisted out of the loop | 2.2 ms |
+| the benchmark: a fresh `[i, i+1, i+2, i+3]` every iteration | **7.7 ms** |
+
+So constructing the list is **5.5 of 7.7 ms — 71% of the benchmark** — and the
+tagged-double arithmetic everyone suspects is 0.4 ms of it.
+
+### The mechanism
+
+`[i, i+1, i+2, i+3]` emitted `pyib_list_new` and then one
+`pyib_list_append` **per element**, out of line:
+
+```llvm
+tail call fastcc void @pyib_list_append(double %256, double %ir_iter_current, i32 18)
+tail call fastcc void @pyib_list_append(double %256, double %iter_next600, i32 18)
+tail call fastcc void @pyib_list_append(double %256, double %fadd86, i32 18)
+tail call fastcc void @pyib_list_append(double %256, double %fadd159, i32 18)
+```
+
+Each of those unpacks the id, checks its generation, reloads
+`pyib_list_lengths`, and calls `pyib_list_reserve` — which unpacks the id and
+checks its generation *again*, reloads `pyib_list_capacities`, and compares
+against a length it has just been told. Four times, to decide something the
+construction site knew before it started: **how many elements there are.**
+
+### The fix
+
+`pyib_list_new_reserved(room)` in `runtime/containers.c` — the same body
+`pyib_list_new` now calls with no room asked for — sizes both element buffers
+once. `emit_build_sequence_value` in `src/compiler/lists.rs` then reads the two
+base pointers once and stores the elements at constant offsets. One call and
+2N stores, where it was 1 + N calls.
+
+**The length is written last, and that is what makes filling the buffers by
+hand safe.** Between the allocation and that store the row is a *zero-length*
+list, so anything that reaches it — a collector walking the table included —
+sees no element rather than N of them holding whatever the pool block last
+held. Nothing between the two can allocate: the elements are already values by
+then, and every instruction emitted in between is a `getelementptr` and a
+`store`.
+
+Three sites build through it: `emit_build_sequence` (list and tuple literals,
+and the intermediate list a set literal folds), `emit_build_tuple_value`
+(packing a `*args` parameter), and `ir::Const::Tuple` (a constant tuple, which
+CPython emits for `[1, 2, 3]` and which has no length bound).
+
+Measured, the same five programs in the same sitting:
+
+| | before | after |
+|---|---|---|
+| `benchmark_alloc` | **7.7 ms** | **4.6 ms** |
+| the indexing control | 2.2 ms | 2.2 ms |
+| the arithmetic control | 1.4 ms | 1.4 ms |
+
+Construction goes from 5.5 ms to 2.4 ms — **56% of it removed** — and the two
+controls do not move, which is the check that the saving came from where it was
+claimed and not from the loop around it.
+
+### The prediction that was wrong, because it generalises
+
+This was expected to move `benchmark_dataset` too, and it does not. Dataset's
+hot loop **has no literal in it**: its allocation is `record.split(":")`, and
+the `pyib_list_append` calls that build that list are inside `pyib_str_split`,
+in the runtime. The only appends left in `dataset.ll` are those and the
+explicit `names.append(...)`, which is one append and already minimal.
+
+Finding 2 records that allocation performed by the runtime never appears in the
+caller's IR. This is the same boundary read from the other side: **a fix to the
+allocation the emitter writes cannot reach the allocation the runtime
+performs.** Counting `pyib_list_append` in a benchmark's `.ll` says what this
+change can help with, and dataset's count was already two.
+
+`benchmark_objects`, `benchmark_sort` and `benchmark_dict` are unchanged for the
+same reason — 5.9/8.1/10.4 ms before and 6.1/8.1/10.4 ms after — and their
+causes are separate, listed under *What else is available* below.
+
+### Verify
+
+`benchmark_alloc.py`'s emitted `.ll` contains **no** `@pyib_list_append`:
+
+```bash
+grep -c pyib_list_append tests/benchmark_alloc.ll
+```
+
+**Assert on the IR, not the timing**, the same way finding 1 does — 7.7 ms
+against 4.6 ms is inside the noise a loaded machine produces.
+
+No new pinning test: the shapes this touches are the ones the suite already
+covers everywhere — every list and tuple literal in `tests/`, `*args` packing,
+constant tuples, set literals. `tests/memory_growth.py` is the ratchet that
+matters, because the change moves when a row's length becomes visible and how
+its buffers are sized: all 22 shapes stay within their ceilings, and `list`
+(5.1 B/iter), `dict` (14.3) and `string` (1.7) are where MEMORY.md recorded
+them.
+
+---
+
 ## Sequencing
 
-**All four findings are done.** 1's cause was provable from the IR, which is why
+**All five findings are done.** 1's cause was provable from the IR, which is why
 it was cheap. 2 needed a profiler, and its fix is the three checked facts above.
 3 and 4 came out of a different question — not "where is pyib slower than
 Codon" but "where is pyib barely faster than *CPython*", which is a signal the
@@ -385,7 +522,12 @@ Codon corpus does not carry because its programs are microbenchmarks whose
 timing is dominated by process startup. `benchmark_dataset` was 2.15x CPython
 where everything else was 3.4x or better, and both findings were in it.
 
-None of the four is urgent by `TODO.md`'s ordering rule — a slow correct answer
+5 came from a third question and needed neither a profiler nor a read of the
+IR to *find* — three control programs and a subtraction said where the time was
+before anything was opened. The IR was then read to say what the time was
+*spent on*, which is the order the other four arrived at the hard way.
+
+None of the five is urgent by `TODO.md`'s ordering rule — a slow correct answer
 beats a fast wrong one — but all are large, cheap and bounded, which most
 performance work is not. 4 turned out to carry three wrong answers with it,
 which moved that half of it to the front of the queue on its own.
@@ -415,6 +557,53 @@ compiler win — but they are not where work is owed.
 
 **Two benchmarks carry the whole remaining gap**, and they are the two findings
 above: `spectral_norm` at 0.07x and `sum` at 0.27x. Nothing else is below 1x.
+
+### The five that remain in the six pyib loses to Codon
+
+Finding 5 closed `benchmark_alloc`'s largest share and left the other five
+programs where they were, on purpose: each has its own cause, and each was
+measured the same way — a control program with one thing taken out. Sizes are
+scaled up from the benchmarks so the timing clears this machine's noise, and the
+pyib figures repeated across runs; the Codon column did not, so it is not
+quoted here.
+
+**`benchmark_objects` — the instance, and the five loads an attribute costs.**
+One `Point` created per iteration is 54 ms over 4M; one `Point` hoisted out and
+its attributes read and written in the loop is **12.3 ms**. So creation is ~78%
+of it. What is left is not free either: `p.x` in `objects.ll` is a five-load
+dependent chain — `@pyib_object_attrs`, `attrs[obj]`, `fptoui`,
+`@pyib_slot_values`, `slots[i]` — plus a tag load and an is-set branch, and
+every one of those globals is *reloaded* on every access. That is the general
+shape of the next item.
+
+**Every table base is a mutable global, so nothing hoists across a call.** The
+tables `realloc`, so LLVM must assume any call moves them, and a base pointer
+can never stay in a register across one. Codon reaches a field at a constant
+offset from a pointer. Not measured on its own yet; the 12.3 ms above is the
+closest thing to a bound on it.
+
+**A container is two pool blocks, not one.** `pyib_list_value_ptrs[id]` and
+`pyib_list_tag_ptrs[id]` are separate allocations from separate size classes,
+so every container allocates twice, frees twice and touches two cache lines per
+element. Interleaving them, or dropping the tag column where a list is proven
+homogeneous, halves both. This is the part of `benchmark_alloc` finding 5 did
+*not* take: 2.4 ms of construction remains.
+
+**`benchmark_dict` probes the table four times an iteration.** `dict.ll` has
+`pyib_dict_find` at three sites plus `pyib_dict_store`, which hashes and probes
+again inside — `in`, read, store, read, for source that reads as three
+operations. Pre-seeding the keys so the `in` branch never runs takes 3M
+iterations from 70.5 ms to **51.9 ms**, against 13.4 ms for the same loop with
+the dict removed: one redundant probe is a third of the dict work. A fused
+"probe once, then read or increment through the entry index" is the fix.
+
+**`benchmark_sort`'s inner comparison is a function call.** `values[j] >
+current` lowers to `pyib_value_cmp(double, i32, double, i32)`, because
+`src/compiler/ops.rs` keeps a compare inline only when *both* tags are
+statically known numerics, and an element's tag is a load. The list is
+homogeneous ints and nothing knows it. A per-list "all elements share tag T"
+fact, or a check-once-then-specialize on the loop, turns the call back into one
+`fcmp`.
 
 ### The next lever after finding 2: widen the native-integer subset
 

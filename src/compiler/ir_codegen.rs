@@ -7775,21 +7775,20 @@ fn emit_const<'ctx>(
             tag_const(state, TAG_FLOAT),
         ),
         // Built element by element rather than carried across as a literal:
-        // the elements are constants themselves, so this appends each one to a
-        // fresh tuple. Appending directly rather than pushing the elements and
-        // letting `BuildSeq` pop them back is what makes a long literal work:
-        // the operand stack is a fixed `STACK_DEPTH` array, and a constant
-        // tuple has no bound -- `xs = [...]` over more than a thousand items
-        // compiles to one `LOAD_CONST` of the whole tuple. The emitter builds
-        // its constant tuples the same way, in `emit_const_array_tuple`.
+        // the elements are constants themselves, so this emits each one and
+        // hands the lot to the sequence builder. Building here rather than
+        // pushing the elements and letting `BuildSeq` pop them back is what
+        // makes a long literal work: the operand stack is a fixed
+        // `STACK_DEPTH` array, and a constant tuple has no bound -- `xs =
+        // [...]` over more than a thousand items compiles to one `LOAD_CONST`
+        // of the whole tuple. The emitter builds its constant tuples the same
+        // way, in `emit_const_array_tuple`.
         ir::Const::Tuple(items) => {
-            let id = allocate_list(state, scratch)?;
-            let tuple = RuntimeValue::new(id, tag_const(state, TAG_TUPLE));
+            let mut elements = Vec::with_capacity(items.len());
             for item in items {
-                let value = emit_const(state, scratch, item)?;
-                emit_list_append_value(state, scratch, tuple, value)?;
+                elements.push(emit_const(state, scratch, item)?);
             }
-            tuple
+            emit_build_sequence_value(state, scratch, &elements, TAG_TUPLE)?
         }
         ir::Const::Str(text) => {
             // Interned by `collect_string_constants` before any unit compiles,

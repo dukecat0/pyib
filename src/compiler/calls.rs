@@ -270,12 +270,7 @@ pub(crate) fn emit_build_tuple_value<'ctx>(
     unit: &UnitState<'ctx>,
     items: &[RuntimeValue<'ctx>],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let id = allocate_list(state, unit)?;
-    let tuple = RuntimeValue::new(id, tag_const(state, TAG_TUPLE));
-    for item in items {
-        emit_list_append_value(state, unit, tuple, *item)?;
-    }
-    Ok(tuple)
+    emit_build_sequence_value(state, unit, items, TAG_TUPLE)
 }
 
 /// One of `Path`'s three methods, given its receiver and arguments.
@@ -422,11 +417,7 @@ pub(crate) fn emit_build_sequence<'ctx>(
     }
     items.reverse();
 
-    let id = allocate_list(state, unit)?;
-    let sequence = RuntimeValue::new(id, tag_const(state, tag));
-    for item in items {
-        emit_list_append_value(state, unit, sequence, item)?;
-    }
+    let sequence = emit_build_sequence_value(state, unit, &items, tag)?;
     push_value(state, unit, sequence)
 }
 

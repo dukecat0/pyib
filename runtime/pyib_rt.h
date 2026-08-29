@@ -540,6 +540,12 @@ extern int32_t pyib_next_exc_id;
  * that is the table -- handing back an index and letting the emitter build the
  * id would put the packing in the one place that must not get it wrong. */
 double pyib_list_new(void);
+/* The same, with the element buffers already sized for `room` elements and the
+ * length still zero. What a sequence literal allocates: the count is known at
+ * the construction site, so one reservation replaces the `pyib_list_reserve`
+ * each `pyib_list_append` would have done, and the caller writes the elements
+ * itself and sets the length last. */
+double pyib_list_new_reserved(int32_t room);
 double pyib_dict_new(void);
 
 /* Sets -- runtime/sets.c. The columns are the whole slot table, holes included,

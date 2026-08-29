@@ -375,6 +375,11 @@ runtime_api! {
     // which. Handing back a bare index and letting the emitter widen it would
     // put the packing in the one place that must not get it wrong.
     fn pyib_list_new() -> F64;
+    // A list whose buffers are already big enough for `room` elements, still
+    // empty. A sequence literal builds through this: `emit_build_sequence_value`
+    // stores the elements in place and sets the length itself, which is what
+    // takes the per-element `pyib_list_append` call out of a literal.
+    fn pyib_list_new_reserved(room: I32) -> F64;
     fn pyib_dict_new() -> F64;
     // A range's row, carrying start, end and step in three columns the module
     // reads back through the externs. It is the one row that owns no memory, so
