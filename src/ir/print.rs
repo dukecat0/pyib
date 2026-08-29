@@ -31,6 +31,8 @@ fn render_const(value: &Const) -> String {
 fn render_inst(func: &Func, inst: &Inst) -> String {
     match inst {
         Inst::Const { dst, value } => format!("{dst} = const {}", render_const(value)),
+        Inst::SentValue { dst } => format!("{dst} = sent"),
+        Inst::SetSent { val } => format!("set sent {val}"),
         // The offset is deliberately not printed: it is codegen's business, and
         // every block already carries the offset it starts at.
         Inst::Bin { dst, op, lhs, rhs, .. } => {
@@ -153,7 +155,18 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::MakeGenerator { dst, func: callee, args, kwnames } => {
             format!("{dst} = generator {callee}({})", render_call_args(args, kwnames))
         }
-        Inst::CallBuiltin { dst, builtin, args, key, reverse } => match (key, reverse) {
+        Inst::CallBuiltin { dst, builtin, args, key, reverse, sep, end } => {
+            if let (None, None) = (sep, end) {
+            } else {
+                return format!(
+                    "{dst} = builtin {}({}sep={} end={})",
+                    builtin.name(),
+                    render_args(args),
+                    sep.map(|value| format!("%{value}")).unwrap_or_else(|| "None".to_owned()),
+                    end.map(|value| format!("%{value}")).unwrap_or_else(|| "None".to_owned()),
+                );
+            }
+            match (key, reverse) {
             (None, None) => format!("{dst} = builtin {}({})", builtin.name(), render_args(args)),
             // The printed form is what a golden-file test diffs, so the two
             // keyword shapes read the way the source wrote them.
@@ -164,6 +177,7 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
                 key.map(|value| format!("%{value}")).unwrap_or_else(|| "None".to_owned()),
                 reverse.map(|value| format!("%{value}")).unwrap_or_else(|| "False".to_owned()),
             ),
+        }
         },
         Inst::ModuleMember { dst, qualified, .. } => format!("{dst} = member {qualified}"),
         Inst::CallStdlib { dst, member, args, .. } => {

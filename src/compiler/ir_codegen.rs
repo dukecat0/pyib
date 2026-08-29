@@ -164,6 +164,7 @@ fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<BuiltinMethod> 
         Tag::Widget => Some(BuiltinMethod::Widget),
         Tag::Var => Some(BuiltinMethod::Var),
         Tag::Image => Some(BuiltinMethod::Image),
+        Tag::Generator => Some(BuiltinMethod::Generator),
         _ => None,
     }
 }
@@ -193,6 +194,8 @@ enum BuiltinMethod {
     Widget,
     /// A Tk variable: `v.get()`/`v.set(x)`/`v.trace_add(...)`. `TKINTER_TODO.md` 5.1.
     Var,
+    /// `g.send(x)`, `g.close()`, `g.throw(E)` on a suspended generator.
+    Generator,
     Image,
     /// `"{}".format(x)`. Not a string method in pyib's sense -- it substitutes
     /// into a template that must be a compile-time constant -- so the emitter
@@ -1313,6 +1316,14 @@ ir::Inst::GetIter { iterable, .. } => {
                         ir::tags::Tag::Top | ir::tags::Tag::Bottom
                             if !state.classes.is_empty()
                                 || !state.function_indices.is_empty() => {}
+                        // An instance whose class defines `__call__`. Settled
+                        // as an object here, so there is nothing to dispatch on
+                        // -- the call is `obj.__call__(...)` and goes straight
+                        // to the method.
+                        ir::tags::Tag::Object
+                            if !state
+                                .member_implementations("__call__", false)
+                                .is_empty() => {}
                         other => {
                             return Err(format!("calling a value inferred as {other:?}"));
                         }
@@ -3599,6 +3610,37 @@ fn emit_inst<'ctx>(
     degen: Option<&ir::degen::Degen>,
 ) -> Result<(), String> {
     match inst {
+        // The value the step that resumed this generator delivered. The pair is
+        // a module global rather than a frame slot because it belongs to the
+        // *step*, not to the generator: it is written immediately before the
+        // call and read as the first thing the resume block does, so no second
+        // generator can run in between.
+        ir::Inst::SentValue { dst } => {
+            let value = state
+                .builder
+                .build_load(state.f64_type, state.gen_sent_value_ptr, "gen_sent_value")
+                .map_err(builder_error)?
+                .into_float_value();
+            let tag = state
+                .builder
+                .build_load(state.i32_type, state.gen_sent_tag_ptr, "gen_sent_tag")
+                .map_err(builder_error)?
+                .into_int_value();
+            values.insert(*dst, RuntimeValue::new(value, tag));
+        }
+        // `yield from`'s own send: the value the delegating step passes down,
+        // written where the step that reads it will find it.
+        ir::Inst::SetSent { val } => {
+            let value = lookup(values, *val, &func.name)?;
+            state
+                .builder
+                .build_store(state.gen_sent_value_ptr, value.payload())
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_store(state.gen_sent_tag_ptr, value.tag())
+                .map_err(builder_error)?;
+        }
         ir::Inst::Const { dst, value } => {
             // A complex constant is a row like any other value -- unless the
             // pre-scan proved nothing wants the row, in which case it is two
@@ -5540,6 +5582,18 @@ fn emit_inst<'ctx>(
                     let value = emit_image_method(state, name, receiver, &bound)?;
                     push_value(state, scratch, value)?
                 }
+                Some(BuiltinMethod::Generator) => {
+                    let receiver = pop_value(state, scratch)?;
+                    let value = emit_generator_method(
+                        state,
+                        scratch,
+                        &instruction,
+                        name,
+                        receiver,
+                        &bound,
+                    )?;
+                    push_value(state, scratch, value)?
+                }
                 None => {
                     // `C.m()`: the receiver is a class the call named, and the
                     // name is right here in the IR -- the lowerer turned the
@@ -5841,6 +5895,24 @@ fn emit_inst<'ctx>(
                 // answers `None` for a call through an unknown callee, so this
                 // `dst` is never among the temporaries, and claiming otherwise
                 // would hand a region a value some other frame owns.
+                // An instance whose class defines `__call__`: `spl(t)` is
+                // `spl.__call__(t)`, dispatched over the object's class the way
+                // every other method call on an unnamed class is.
+                ir::tags::Tag::Object => {
+                    push_value(state, scratch, callee_info.runtime)?;
+                    emit_method_call(
+                        state,
+                        scratch,
+                        &instruction,
+                        "__call__",
+                        &bound,
+                        keywords(kwnames),
+                        None,
+                    )?;
+                    let result = pop_value(state, scratch)?;
+                    emit_propagation_check(state, scratch, &instruction)?;
+                    values.insert(*dst, result);
+                }
                 ir::tags::Tag::Top | ir::tags::Tag::Bottom => {
                     let result = emit_call_unknown(
                         state,
@@ -5880,7 +5952,15 @@ fn emit_inst<'ctx>(
             let generator = emit_make_generator(state, scratch, &qualname, &bound)?;
             values.insert(*dst, generator);
         }
-        ir::Inst::CallBuiltin { dst, builtin, args, key: sorted_key, reverse: sorted_reverse } => {
+        ir::Inst::CallBuiltin {
+            dst,
+            builtin,
+            args,
+            key: sorted_key,
+            reverse: sorted_reverse,
+            sep: print_sep,
+            end: print_end,
+        } => {
             // `abs(z)` on parts the emitter is carrying, answered before the
             // arguments are bound: binding reads `values`, and an unboxed
             // complex is two registers rather than an entry there. Still
@@ -6108,7 +6188,23 @@ fn emit_inst<'ctx>(
             // was settled by `can_emit`.
             let result = match builtin {
                 ir::Builtin::Print => {
-                    emit_print_call(state, &bound)?;
+                    // `sep=None` and `end=None` are how Python spells "the
+                    // default", so a value the lattice settled as `None` is the
+                    // same as the keyword not being there at all. One the
+                    // lattice could not settle is printed as it comes, which is
+                    // right for every string and is what `print(x, sep=delim)`
+                    // means.
+                    let keyword = |value: &Option<ir::ValueId>| -> Result<_, String> {
+                        match value {
+                            Some(value) if tags.tag(*value) != ir::tags::Tag::None => {
+                                Ok(Some(lookup(values, *value, &func.name)?))
+                            }
+                            _ => Ok(None),
+                        }
+                    };
+                    let sep = keyword(print_sep)?;
+                    let end = keyword(print_end)?;
+                    emit_print_call(state, &bound, sep, end)?;
                     // `print` evaluates to None.
                     none_value(state)
                 }
@@ -7887,7 +7983,10 @@ fn emit_terminator<'ctx>(
             exhausted,
         } => {
             let generator = lookup(values, *gen, func_name)?;
-            let stepped = emit_generator_step(state, generator)?;
+            // `Preset`, not `NoValue`: a `yield from` wrote what it is passing
+            // down in this very block (`Inst::SetSent`), and a plain `for` over
+            // a generator wrote `None` there for the same reason.
+            let stepped = emit_generator_step(state, generator, StepSent::Preset)?;
             let finished = emit_generator_done(state)?;
 
             let function = state

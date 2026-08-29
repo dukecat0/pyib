@@ -1639,10 +1639,12 @@ fn lower_terminator(
     // survive the suspension, and it goes on the resume edge for `degen` to turn
     // into spills -- nothing travels through a return.
     //
-    // The value a `send()` would deliver is always `None` here, so the resume
-    // block materialises it rather than receiving it from a transfer: pyib does
-    // not model `send()` with a value, and a constant keeps the resume edge an
-    // ordinary edge.
+    // The value a `send()` delivers does not travel across the suspension --
+    // it is written by the step that resumes it -- so it is pushed here as a
+    // `SentValue` and `degen` re-materialises it at the top of the resume
+    // block instead of spilling it. It stays a resume argument because the
+    // *stack* has to have it: CPython's `yield` leaves it where the expression
+    // was, and the `POP_TOP` after a bare `yield` is what removes it.
     if is_suspend(opname) {
         let value = lowering.pop(instruction)?;
         let Some(next) = next_run else {
@@ -1652,10 +1654,11 @@ fn lower_terminator(
             .get(&next[0].offset)
             .expect("every run starts at a leader");
         let sent = lowering.func.new_value();
-        lowering.func.block_mut(block).insts.push(Inst::Const {
-            dst: sent,
-            value: Const::None,
-        });
+        lowering
+            .func
+            .block_mut(block)
+            .insts
+            .push(Inst::SentValue { dst: sent });
         let mut resume_args = lowering.stack.clone();
         resume_args.push(sent);
         lowering.edge(resume, &resume_args, Some(instruction))?;
@@ -1835,6 +1838,47 @@ fn synthesize_loop_iterator(
 /// and has `END_FOR` pop it on the exhausted path -- while the body additionally
 /// receives the element. That asymmetry is the reason edge arguments are per
 /// edge, and this is the first thing to use it.
+/// The receiver and name of the `GetAttr` that produced `callee`, when folding
+/// it into a method call is safe.
+///
+/// Safe means: the value is defined by a `GetAttr` in this block, and nothing
+/// else reads it. A value read twice would need its definition to stay where it
+/// is -- and cannot arise from one attribute load anyway, since the bytecode
+/// would have had to duplicate it. The instruction is removed on a match: the
+/// method call subsumes it.
+fn method_call_callee(
+    lowering: &mut Lowering<'_>,
+    block: BlockId,
+    callee: ValueId,
+    args: &[ValueId],
+) -> Option<(ValueId, String)> {
+    if args.contains(&callee) || lowering.stack.contains(&callee) {
+        return None;
+    }
+    let at = lowering
+        .func
+        .block(block)
+        .insts
+        .iter()
+        .position(|inst| matches!(inst, Inst::GetAttr { dst, .. } if *dst == callee))?;
+    let read_elsewhere = lowering
+        .func
+        .block(block)
+        .insts
+        .iter()
+        .enumerate()
+        .any(|(index, inst)| {
+            index != at && inst.used_values().contains(&callee)
+        });
+    if read_elsewhere {
+        return None;
+    }
+    match lowering.func.block_mut(block).insts.remove(at) {
+        Inst::GetAttr { obj, name, .. } => Some((obj, name)),
+        _ => None,
+    }
+}
+
 fn lower_for_iter(
     lowering: &mut Lowering<'_>,
     instruction: &PyInstruction,
@@ -1855,13 +1899,23 @@ fn lower_for_iter(
         .get(&next[0].offset)
         .expect("every run starts at a leader");
 
-    // `SEND` arrives holding the value to send, on top of the sub-iterator. It
-    // is always `None` -- pyib does not model `send()` with a value, and a
-    // nested `yield from` passes `None` along -- so it is dropped rather than
-    // carried, exactly as the emitter drops it.
+    // `SEND` arrives holding the value to send, on top of the sub-iterator:
+    // `None` on the first step of a delegation, and on every later one whatever
+    // was delivered to the enclosing generator's suspension. It does not travel
+    // on an edge -- the step reads it out of the place a step writes -- so it
+    // is recorded here and the terminator never sees it.
+    //
+    // This block is the loop header, which a generator re-enters on every
+    // resume (see the note below), so the record is refreshed once per step,
+    // which is exactly what forwarding requires.
     let delegating = is_delegation(instruction.opname.as_str());
     if delegating {
-        lowering.pop(instruction)?;
+        let sent = lowering.pop(instruction)?;
+        lowering
+            .func
+            .block_mut(block)
+            .insts
+            .push(Inst::SetSent { val: sent });
     }
 
     // The iterator is on top; it stays there on both paths. Every `FOR_ITER`
@@ -2831,6 +2885,8 @@ fn lower_inst(
                     args: vec![sequence],
                     key: None,
                     reverse: None,
+                    sep: None,
+                    end: None,
                 });
                 let count = constant(lowering, after as i64);
                 let dst = lowering.func.new_value();
@@ -2903,6 +2959,8 @@ fn lower_inst(
                 args: vec![sliced],
                 key: None,
                 reverse: None,
+                sep: None,
+                end: None,
             });
             lowering.push(star);
 
@@ -3221,6 +3279,8 @@ fn lower_inst(
                 args: vec![list],
                 key: None,
                 reverse: None,
+                sep: None,
+                end: None,
             });
             lowering.push(dst);
         }
@@ -3459,15 +3519,22 @@ fn lower_inst(
                     return Ok(());
                 }
             }
-            let heads_a_call = lowering.last_callee() == Some(&Callee::Unresolved);
-            if is_method || heads_a_call {
+            // Only the *bit* decides, and a pending `PUSH_NULL` marker does
+            // not. CPython sets bit 0 on exactly the attribute load that is a
+            // call's callee (`NULL|self + join`), and it emits the standalone
+            // `PUSH_NULL` before evaluating a callee expression that is
+            // something else -- so `self.splines[i](t)` is `PUSH_NULL`,
+            // `LOAD_ATTR splines` with the bit *clear*, a subscript, and then
+            // the call. Reading the marker as "this load heads the call" turned
+            // that into `self.splines(...)` and refused the unit for a method
+            // no class has. The marker still resolves at `CALL`, where
+            // `Callee::Unresolved` lowers to a call through a value -- which is
+            // what a callee that is not an attribute load actually is.
+            if is_method {
                 // The receiver goes back on the stack under the arguments the
                 // following `CALL` will push, and the name becomes the pending
                 // callee -- the shape the emitter uses, so `CALL` can pop the
                 // arguments and then the receiver.
-                if heads_a_call && !is_method {
-                    lowering.callees.pop();
-                }
                 lowering.push_callee(Callee::Method(name));
                 return Ok(());
             }
@@ -3642,7 +3709,7 @@ fn lower_inst(
                 return Err(lowering.refuse(Some(instruction), "call has too few arguments"));
             }
             let mut args = lowering.stack.split_off(lowering.stack.len() - argc);
-            let kwnames = lowering.pending_kwnames.take().unwrap_or_default();
+            let mut kwnames = lowering.pending_kwnames.take().unwrap_or_default();
             if kwnames.len() > args.len() {
                 return Err(lowering.refuse(Some(instruction), "more keyword names than arguments"));
             }
@@ -3737,6 +3804,8 @@ fn lower_inst(
                     args: vec![sequence],
                     key,
                     reverse,
+                    sep: None,
+                    end: None,
                 });
                 lowering.push(dst);
                 return Ok(());
@@ -3802,6 +3871,25 @@ fn lower_inst(
             // is allowed because it may be a class, and the emitter's
             // `emit_value_call` passes keywords to the constructor it dispatches
             // to.
+            // `print(x, sep=..., end=...)`: the two keywords `print` takes,
+            // and ordinary Python. They are pulled off the argument list here
+            // rather than refused, and travel on the instruction beside the
+            // values to print.
+            let mut print_sep = None;
+            let mut print_end = None;
+            if matches!(callee, Callee::Builtin(Builtin::Print))
+                && !kwnames.is_empty()
+                && kwnames.iter().all(|name| name == "sep" || name == "end")
+            {
+                for (name, value) in kwnames.iter().zip(args.iter().rev().take(kwnames.len()).collect::<Vec<_>>().into_iter().rev()) {
+                    match name.as_str() {
+                        "sep" => print_sep = Some(*value),
+                        _ => print_end = Some(*value),
+                    }
+                }
+                args.truncate(args.len() - kwnames.len());
+                kwnames.clear();
+            }
             if !kwnames.is_empty()
                 && !matches!(
                     callee,
@@ -3932,6 +4020,8 @@ fn lower_inst(
                     args,
                     key: None,
                     reverse: None,
+                    sep: print_sep,
+                    end: print_end,
                 },
                 Callee::Stdlib(member) => {
                     // The registry declared the tag; arity, keywords and
@@ -3961,7 +4051,27 @@ fn lower_inst(
                     // `TAG_CLASS` payload constructs an instance of whichever
                     // class it names, and anything else traps.
                     let callee = lowering.pop(instruction)?;
-                    Inst::CallValue { dst, callee, args, kwnames }
+                    // Unless the value *is* an attribute load, in which case
+                    // this is a method call CPython could not mark as one:
+                    // `sep.join(parts)` at module level gets a standalone
+                    // `PUSH_NULL` and an attribute load with no method bit,
+                    // because a `LOAD_NAME` has no bit to fold it into.
+                    //
+                    // The decision has to be made here rather than at the load.
+                    // The two shapes are identical up to the attribute --
+                    // `self.splines[i](t)` is the same marker and the same
+                    // clear bit -- and what tells them apart is which value the
+                    // call ends up calling, which only the call knows. Reading
+                    // the marker at the load instead turned `self.splines[i](t)`
+                    // into `self.splines(...)` and refused the unit for a
+                    // method no class defines.
+                    match method_call_callee(lowering, block, callee, &args) {
+                        Some((obj, name)) => {
+                            let generator = lowering.symbols.is_generator_method(&name);
+                            Inst::CallMethod { dst, obj, name, args, kwnames, generator }
+                        }
+                        None => Inst::CallValue { dst, callee, args, kwnames },
+                    }
                 }
             };
             lowering.func.block_mut(block).insts.push(inst);

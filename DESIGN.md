@@ -222,6 +222,40 @@ the call graph for return tags. That single pass subsumes:
 Roughly 4,000 lines of ad-hoc rescanning become one pass with a defined algebra
 and a lattice you can unit-test on hand-built IR, with no LLVM context in sight.
 
+### An instance attribute has a type, and it is keyed by name
+
+`Tag::Object` deliberately does not record *which* class an instance is: the
+slot table is indexed by class id at runtime, so codegen only needs to know it
+is an instance at all. That leaves attributes with no type -- `self.items` was
+`Top` however plainly `__init__` assigned a `set()` to it -- and everything on
+one was dispatched on the tag the value happened to carry. Where an arm was
+missing it was dispatched on a *guess*, and three of those guesses were silently
+wrong answers.
+
+So attributes get the same treatment globals and parameters do, one level in:
+`AttrTags` is a join over every `SetAttr` in the program, keyed by the
+attribute's **bare name**. By name and not by class, because the lattice has no
+class to key on -- and it is sound for the same reason the global join is: two
+classes that disagree about `items` join to `Top`, which claims nothing.
+
+Three exclusions, each of which is a wrong answer that would otherwise be
+available. A name any class body binds as a **method, property or class
+constant** -- none of those is a store, and `p.name` on a class with a `name`
+property is a call. A name any builtin type reads as an **attribute** -- the
+receiver of an unsettled `GetAttr` may be a `Path`, and that table owns its
+answer. Method names are *not* excluded, because `s.upper()` lowers to a
+`CallMethod` rather than a `GetAttr`, and excluding them gives up the very shape
+this exists for. And a name whose stores the pass could not all settle: it runs
+once, after the global/parameter/return fixpoints rather than inside them, so
+there is no second round to come back and settle a `Bottom` -- and joining only
+the stores it *could* see answered `None` for an attribute that holds an
+instance, in Codon's `go`.
+
+What is left is one shape, and it is loud rather than wrong: a method name a
+class and a builtin share, on an attribute two classes disagree about. The join
+gives up and `dispatchable_builtin` can only take the calls whose arity settles
+them.
+
 ## The runtime moves out
 
 The runtime is an ordinary separately-compiled library exposing the `pyib-api`

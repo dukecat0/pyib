@@ -1524,7 +1524,12 @@ pub(crate) fn emit_call_unknown<'ctx>(
     // So a keyword call can only be a construction, and if no class can take it
     // there is nothing left to dispatch to.
     let callable_functions = !state.function_indices.is_empty() && kw_names.is_none();
-    if constructible.is_empty() && !callable_functions {
+    // An *instance* is callable when its class defines `__call__`, and that is
+    // an ordinary method call: `spl(t)` is `spl.__call__(t)`. It reaches here
+    // rather than having its own path because the callee is a value like any
+    // other, and the tag it carries is what says which of the four it is.
+    let callable_objects = !state.member_implementations("__call__", false).is_empty();
+    if constructible.is_empty() && !callable_functions && !callable_objects {
         return Err(error_at(
             instruction,
             match kw_names.is_some() {
@@ -1582,6 +1587,13 @@ pub(crate) fn emit_call_unknown<'ctx>(
         cases.push((tag_const(state, TAG_CLOSURE), block));
         block
     });
+    let object_bb = callable_objects.then(|| {
+        let block = state
+            .context
+            .append_basic_block(function, "value_call_object");
+        cases.push((tag_const(state, TAG_OBJECT), block));
+        block
+    });
 
     state
         .builder
@@ -1632,6 +1644,24 @@ pub(crate) fn emit_call_unknown<'ctx>(
             .builder
             .build_unconditional_branch(after_bb)
             .map_err(builder_error)?;
+    }
+
+    if let Some(object_bb) = object_bb {
+        state.builder.position_at_end(object_bb);
+        // `emit_method_call` takes its receiver off the scratch stack and
+        // leaves its result there, the same way an ordinary `obj.m()` does --
+        // so the callee goes on and the result comes off. Which class's
+        // `__call__` runs is its own dispatch, over the object's class id.
+        push_value(state, unit, callee.runtime)?;
+        emit_method_call(state, unit, instruction, "__call__", args, kw_names, None)?;
+        let result = pop_value(state, unit)?;
+        store_call_result(state, value_ptr, tag_ptr, result)?;
+        if !block_has_terminator(state) {
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+        }
     }
 
     state.builder.position_at_end(trap_bb);
@@ -2300,7 +2330,7 @@ pub(crate) fn emit_method_call<'ctx>(
     // `C.m()` resolves from the class it names rather than dispatching: there
     // is no instance to read a class column from, and two classes defining `m`
     // is not an ambiguity here -- the call said which one.
-    let candidates = match receiver_class {
+    let mut candidates = match receiver_class {
         Some(class) => match state.resolve_member(class, name, false) {
             Some(qualname) => vec![(0, qualname)],
             None => {
@@ -2327,6 +2357,42 @@ pub(crate) fn emit_method_call<'ctx>(
     let binding = state
         .member_binding(name)
         .map_err(|msg| error_at(instruction, msg))?;
+    // Only the classes whose implementation can bind *this* call keep an arm.
+    //
+    // Two classes may define one name with different signatures -- `go` has an
+    // `add(self, pos)` and an `add(self)` -- and every implementation used to
+    // get an arm at every call site, so whichever of the two the call did not
+    // suit failed the compile. The receiver's class is not known here, so the
+    // honest answer is the one `constructible_classes` gives for a dynamic
+    // instantiation: leave out the arms this call could not have meant, and let
+    // the dispatch's own miss arm catch a receiver that turns out to be one of
+    // them. A call *no* class can bind is still an error, because then there is
+    // nothing it could have meant.
+    //
+    // `C.m()` named its class, so an arity mismatch there is a real error and
+    // is left to `bind_call_arguments` to report with the parameter's name.
+    if receiver_class.is_none() {
+        let argc = args.len() + usize::from(binding != MemberBinding::Static);
+        let bindable: Vec<(u64, String)> = candidates
+            .iter()
+            .filter(|(_, qualname)| call_binds(state, qualname, argc, kw_names))
+            .cloned()
+            .collect();
+        if bindable.is_empty() {
+            return Err(error_at(
+                instruction,
+                format!(
+                    "no class's '{name}' takes these arguments ({})",
+                    candidates
+                        .iter()
+                        .map(|(_, qualname)| qualname.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        }
+        candidates = bindable;
+    }
     let enum_indices: std::collections::HashSet<u64> = state
         .classes
         .values()
@@ -2496,18 +2562,17 @@ pub(crate) fn emit_method_call<'ctx>(
         state.builder.position_at_end(next_bb);
     }
 
-    // Receiver's class has no such method. CPython raises AttributeError; there
-    // is no exception to raise from here, so exit non-zero rather than call a
-    // wrong function.
-    state
-        .builder
-        .build_call(
-            state.exit_fn,
-            &[state.i32_type.const_int(1, false).into()],
-            "dispatch_miss_exit",
-        )
-        .map_err(builder_error)?;
-    state.builder.build_unreachable().map_err(builder_error)?;
+    // Receiver's class has no such method, or has one this call could not
+    // bind. CPython raises AttributeError; there is no exception to raise from
+    // here, so exit non-zero rather than call a wrong function -- but say so
+    // first. It exited silently until `go` landed here and gave nothing at all
+    // to go on, which is the failure mode the whole list is ordered against: a
+    // message naming the member costs a line of rodata and is the difference
+    // between a diagnosis and a guess.
+    emit_trap(
+        state,
+        &format!("pyib: this object has no '{name}' taking these arguments"),
+    )?;
 
     state.builder.position_at_end(after_bb);
     let value = state

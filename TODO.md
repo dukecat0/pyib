@@ -36,8 +36,9 @@ a workaround; a wrong answer costs them a day and they may never find out.
 cargo build --release
 cargo test -- --test-threads=1     # single-threaded: the tests share the runtime's tables
 python3.12 tests/run_compare.py    # the differential suite
-python3.12 tests/memory_growth.py  # the allocation ratchet, twenty-three shapes
-python3.12 tests/codon_compare.py  # the external corpus, currently 11 of 13
+python3.12 tests/memory_growth.py  # the allocation ratchet, twenty-two shapes
+python3.12 tests/fuzz_programs.py  # generated programs, diffed against CPython
+python3.12 tests/codon_compare.py  # the external corpus, currently 13 of 13
 make compare-mem                   # CPython vs pyib vs Codon, peak RSS
 ```
 
@@ -45,42 +46,59 @@ The suite needs `numpy` importable by its CPython 3.12. The two `fuzz_numpy_*`
 harnesses **skip with a note** when it is missing, so a machine without numpy
 stays green while silently checking less — look for a count, not "skipped".
 
+On Windows the build is WSL's; the README's *Build* section says why, and says
+it once rather than leaving it to be rediscovered.
+
 ---
 
 ## P0 — wrong answers and unbounded growth
 
-**Empty.** The one item here was the widget leak (#19), and it is fixed:
-`runtime/tcl.c` never released a single Tk command object, 605 B a widget
-against CPython tkinter's 70 for the same program. MEMORY.md, *Tk's own
-commands*, with `widgets_in_loop` as its ratchet.
+**Empty.** Six landed in the round that closed P2, and every one of them was an
+*unsettled operand* reaching a path that assumed a settled one:
+
+* `s * 2` where `s` is an instance attribute multiplied the string's **row id**
+  by two and printed `6.0`. The runtime dispatch for `*` required *both*
+  operands to be unknown; one is enough.
+* `a & b` between sets behind attributes did the same with two row ids, because
+  the set arm needed both tags at compile time.
+* `self.items.update(xs)` on a set attribute was emitted as a **list**'s
+  `update` and silently did nothing.
+* `2 * v` on an instance whose class defines `__mul__` and not `__rmul__`
+  multiplied the instance's row id. It traps now, naming the method.
+* An attribute stored through a receiver that is not `self` — `other.tally = 0`
+  inside another class's method — gave the slot to the wrong class, so the store
+  landed in the slot-miss arm and the program exited **silently**.
+* `a | b` between two sets produced the right members in an order CPython does
+  not use, because the union grew its table incrementally where CPython resizes
+  once up front. The same for `&`, `-` and `^`, each for its own reason.
 
 Numbering stays global across this file, so a new item here takes the next free
-number rather than reusing 19. Every one of the three leaks that lived in this
-section was found by probing memory shapes rather than by a failing test, which
-is the pattern recorded at the bottom of this file -- and each left a ratchet
-shape behind so the next one has to be found the same way rather than the same
-way twice.
-
+number. The first four were found by `tests/fuzz_programs.py` and by probing
+shapes; the fifth by Codon's `go` dying with no output at all; the sixth by the
+fuzzer again. That is the pattern recorded at the bottom of this file, and it
+has now happened often enough to be the method rather than an anecdote.
 
 ## P1 — refusals on ordinary Python
 
-Each is loud, so none is urgent by the rule above. Ordered by how ordinary the
-code is.
+**Empty.** `generator.throw()`, `.send()` and `.close()` were the last entry and
+they landed: `tests/generator_send.py` is the differential test.
 
-| # | what | today's message |
-|---|---|---|
-| 7 | `generator.throw()` / `.send()` / `.close()` | `'send' is not a method of any class here` |
+`send()` is exact, including through `yield from` — the value reaches the
+generator that is actually suspended, however many delegations deep. What a
+resumed `yield` evaluates to is the one thing on a resume edge that does *not*
+come from before the suspension, so `degen` re-materialises it at the top of the
+resume block instead of spilling it.
 
-The six refusals that were here — slice assignment, `%`-formatting beyond a
-literal `%s`, `__name__`, complex numbers, a default evaluated from a global,
-and bitwise `^`/`|`/`&` between ints — landed, and each one's differential test
-lives in `tests/` next to the others (`list_slice.py`, `percent_format.py`,
-`complex_numbers.py`). What they were blocking moved with them, which is how
-`nbody` and `mandelbrot` started matching; see P2.
+`close()` and `throw()` end the generator rather than resuming it with an
+exception in flight, which is exactly CPython's behaviour for a body with no
+handler around its `yield`. A body that *has* one is refused, naming the
+generator: pyib would skip a `finally` CPython runs, and that is a different
+answer rather than a narrower one. The refusal is program-wide — one guarded
+generator refuses `close()` on all of them — because the receiver is a runtime
+id and one call site serves every generator the value could hold.
 
-**Check before believing this table.** Bitwise was listed here as #8 long after
-it worked, and `go`'s entry in P2 still pointed at it. One `pyib` run per row
-is the whole cost of finding that out.
+**Check before believing this section.** Bitwise was listed here as #8 long after
+it worked. One `pyib` run per row is the whole cost of finding that out.
 
 **Verify:** one line in a `tests/*.py` per item, and for anything that stays
 refused, a case in `tests/unguarded_errors.py`, which is the harness for a
@@ -90,96 +108,108 @@ program asserting on stderr and an exit code.
 
 ## P2 — the campaign: Codon's benchmark suite
 
-**11 of 13 run and match CPython**, measured just now by
+**13 of 13 run and match CPython**, measured by
 `python3.12 tests/codon_compare.py`, which fetches, adapts, compiles, runs beside
-CPython and reports. **The count is the deliverable**; the features are the
-means.
+CPython and reports. **The count was the deliverable**; the features were the
+means, and this is what the last two needed.
 
-```
-binary_trees  fannkuch  float  mandelbrot  nbody  primes  set_partition  spectral_norm  sum  taq  word_count   MATCH
+`go` needed three things. Two classes define `add` with *different arities*, and
+every class defining a name used to get an arm at every call site — so whichever
+of the two the call did not suit failed the compile, over a branch the program
+could never take. Only the classes whose implementation can bind the call keep
+an arm now, and the dispatch's own miss arm catches the rest; it says which
+member missed rather than exiting silently. `Board.useful` sets `temp_ledges` on
+a `Square`, and slot layout attributed every store to the enclosing *method*'s
+class rather than to the receiver's, so `Square` never got the slot. And
+`random.randrange(2**63 - 1)` reported an *empty* range, because 2^63 as a
+double is one past what an `int64` holds and the cast was undefined behaviour
+that landed on `INT64_MIN`.
 
-chaos         traps at runtime: `pyib: value is not callable` — `spl(t)` calls a
-              Spline *instance*, which needs `__call__` dispatch on
-              `TAG_OBJECT`; `derivative - basepoint` then needs the arithmetic
-              dunders (`__add__`/`__sub__`/`__mul__` with `__rmul__` aliased to
-              `__mul__`), which the class machinery does not model yet either.
-              The compile-time blockers (%-formatting, P1's old #8) are gone.
-go            `'__main__:ZobristHash.add' expects at most 1 arguments, got 2
-              positional` — `self.hash_set.add(self.hash)` is a *set*'s `add`,
-              and the class defines an `add` of its own. Bitwise, its old
-              blocker, has worked for some time. The dispatch that mistook one
-              for the other is fixed for the shape where the arities differ
-              (`tests/set_in_attribute.py`); what `go` needs beyond that is the
-              same call with *matching* arities, which needs the receiver's type
-              rather than a guess — see the note below.
-```
+`chaos` needed `__call__` on an instance (`spl(t)`), the arithmetic dunders with
+`__rmul__` reached through a class-body alias (`__rmul__ = __mul__`), and
+`print(..., end="")`. It also needed the lowerer to stop reading a `PUSH_NULL`
+as "this attribute load heads the call": `self.splines[i](t)` has the same
+marker and the same clear method bit as `sep.join(parts)`, and what tells them
+apart is which value the call ends up calling — a question only the `CALL` can
+answer, so it is answered there now.
 
-`nbody` needed runtime defaults — `def advance(dt, n, bodies=SYSTEM,
-pairs=PAIRS)` evaluates the globals once, at the `def`, and every defaulted
-call reads that tuple: `Inst::MakeFunction` carries the tuple now, codegen
-stores it in the function-defaults table (a collector root, `collect.c`), and
-`bind_call_arguments` reads it back. Constant defaults still bind at compile
-time. `mandelbrot` needed `complex`: a table of two-number rows shaped like
-the range table, recycling under the same sweep, with arithmetic, `abs()`,
-`**` on an integer exponent, `.real`/`.imag`, and CPython's rendering
-(`0j`, `(3+4j)`).
+Two adaptations are recorded in the harness beside the sizes, in the shape the
+others already had: `str(type(other))` in a `ValueError` message on a branch
+`chaos` never takes (`type()` is not modelled, and without the substitution the
+*whole* of `GVector.__add__` is stubbed), and `encoding="latin1"` on the image
+writer (pyib's strings are UTF-8 and it has no transcoding writer, so accepting
+the keyword and not honouring it would be a silently different file).
 
-`taq` was the `statistics` blocker (P1, now landed); it also needed
-`make_input` to write pipe-separated rows — taq.py splits on `|`, and the tab
-rows it used to write made CPython itself crash on the data.
+Three notes worth keeping, all learned the expensive way:
 
-Two notes worth keeping, both learned the expensive way:
-
-* **Blockers hide behind blockers.** `random` landed and `%`-formatting
-  landed, and `chaos` moved from a compile refusal to a *runtime* trap — the
-  first gap its class code reaches. Re-run the harness before believing any
+* **Blockers hide behind blockers.** Re-run the harness before believing any
   list of blockers, including this one.
 * **Compiling is not running.** A deferred refusal looks like success until the
-  program calls the stubbed function and exits 1. Count only benchmarks that
-  produce CPython's answer.
-* **An unsettled receiver is a guess, and a guess is a wrong answer.** An
-  instance attribute has no type in the lattice, so `self.items.add(x)` is
-  dispatched by *name*: it reached a Tk menu's `add` in a program with no GUI,
-  and `len(self.items)` read a set's row id out of the *list* table and answered
-  `4294967295`. Neither failed loudly. `tests/set_in_attribute.py` is the file
-  that holds those; the remaining half is item 16.
+  program calls the stubbed function and exits 1.
+* **An unsettled receiver is a guess, and a guess is a wrong answer.** This is
+  what item 16 was, and it is now the P0 list above.
 
 ---
 
 ## P3 — infrastructure
 
+Items 12, 13, 14, 15 and 16 are all done. What each left behind:
+
+* **12, the Windows build.** Documented rather than fixed: `llvm-sys` does not
+  configure against MSVC, and the MSVC target needs `link.exe` before even the
+  proc-macro crates compile. README's *Build* section says so, gives the WSL
+  recipe, and names the two things about that arrangement that cost time (the
+  harnesses use WSL's `python3.12`, and `/mnt/c` is slow).
+* **13, differential fuzzing.** `tests/fuzz_programs.py`. It carries a *typed
+  environment* — every name it binds has a known type and every expression is
+  requested at a type — which is what makes a generated program one CPython
+  runs, and so what makes a disagreement a finding rather than a `TypeError`. It
+  found four of the six P0s above on its first two seeds.
+* **14 and 15**, the two memory leaks: `MEMORY.md`, *The handler's end* and
+  *Deep ownership*.
+* **16, an instance attribute's type.** `AttrTags` in `src/ir/tags.rs`: a join
+  by attribute *name* over every `SetAttr` in the program, the shape the three
+  interprocedural maps already had. A name is refused when anything but a store
+  could produce it — a method, a property, a class constant, or a name a builtin
+  type reads as an attribute — and refused when *any* store's value the pass
+  could not settle, because the pass runs once and has no second round to come
+  back and settle it. That last rule is not conservatism for its own sake: `go`
+  has `self.bestchild = None` in `__init__` and an instance assigned elsewhere,
+  and joining only the stores it could see answered `None` for an attribute that
+  holds an instance.
+
+  What is left of it is one shape, and it is loud rather than wrong: a method
+  name a class *and* a builtin share, on an attribute two classes disagree
+  about. The join gives up, `dispatchable_builtin` can only take the calls whose
+  arity settles them, and `self.items.update(xs)` in such a program calls the
+  class's `update`. `tests/attribute_types.py` says so where the shape would
+  otherwise look tested.
+
 | # | what |
-|---|---|
-| 12 | **Windows build.** `llvm-sys` fails under MSVC. Fix it or document the WSL requirement in the README, but stop leaving it ambiguous. |
-| 13 | **Differential fuzzing.** Generate small random programs in the supported subset and diff against CPython. The three `fuzz_*` harnesses each cover one subsystem; nothing generates *programs*. |
-| 16 | **Give an instance attribute a type.** `self.items` is `Top` however plainly `__init__` assigned a `set()` to it, so every operation on one is dispatched on a runtime tag — and where an arm was missing, on a *guess*. Three of those guesses were wrong answers (P2's note above). What is left needs the type: a method call whose name a class and a builtin share can only be decided by the tag, and `dispatchable_builtin` in `ir_codegen.rs` can only take the calls whose arity settles it. A join by attribute *name* over every `SetAttr` in the program is the shape the three interprocedural maps in `tags.rs` already have; what makes it harder than those is that a `GetAttr` can also read a class variable or a property, so the join has to cover those or refuse the name. |
-
-Items 14 and 15 were the two memory leaks, and both are fixed: `MEMORY.md`,
-*The handler's end* and *Deep ownership*.
-
-Item 13 is the one that would have found P0 on its own, which is the argument
-for it — and the same argument applies to the memory work: every one of the ten
-leaks fixed in the round that added items 14 and 15 was found by writing a shape
-the ratchet did not have, not by a test going red.
+|---|------|
+| 17 | **`str.title()` and the rest of the string breadth.** `tests/fuzz_programs.py` reports its refusals as a count; `title` is the one it hits. Not a wrong answer — a stub that reports and exits — so it is breadth, and `STDLIB.md` owns the procedure. |
 
 ---
 
 ## What is deliberately not here
 
-- **Performance.** No known wrong answer is a performance problem, and the one
-  place a number is known to be available is 72 ms on one benchmark (the six
-  remaining `pyib_deep_equal` calls from the native-integer work). The real
-  performance argument is numpy fusion — `a * b + c` in one loop where numpy
-  allocates two temporaries — and it is in `NUMPY.md`, not here, because it is
-  worth nothing until the correctness list is empty.
+- **Performance.** No known wrong answer is a performance problem. The operator
+  work above added a tag test to arithmetic in programs that have classes or
+  sets in them, and the benchmark table moved by less than the run-to-run noise;
+  measure before assuming otherwise. The real performance argument is numpy
+  fusion — `a * b + c` in one loop where numpy allocates two temporaries — and
+  it is in `NUMPY.md`.
 - **`csv` gaps.** `src/compiler/csv_builtins.rs` keeps its own list at the top
   of the file. Each entry needs a catchable exception, a dialect object, or a
   lazy iterator, so none is a `csv` task — revisit each when its blocker lands.
 - **tkinter breadth.** `TKINTER_TODO.md`, and it is current.
 - **numpy beyond v0.** `NUMPY.md`, staged.
 - **`enum`.** `ENUM.md`. Its Stage 0 — class-level variables — is a general
-  language gap that would also land value on its own; it is not in P1 above
-  only because nothing else currently needs it.
+  language gap that would also land value on its own.
+- **A generator as `__call__`.** The call dispatches at runtime and merges its
+  arms into an untagged value, so the loop that would drive the result cannot
+  tell a generator from a sequence. `list(Counting()(4))` traps naming the
+  problem. Nothing in the corpus needs it.
 
 ## Two things that are true right now and worth not losing
 
@@ -189,9 +219,8 @@ which was the largest at 193 MB on `tests/benchmark_dataset.py`) under *Deep
 ownership*; an exception raised in a loop *inside a function* (152 B/iter) under
 *The handler's end*; and a widget created and destroyed in a loop (605 B each,
 against CPython's tkinter at 70 on the same machine) under *Tk's own commands*.
-Everything measures flat: twenty-three shapes in `tests/memory_growth.py`,
-thirteen of them added when leaks were found by probing shapes the ratchet did
-not have.
+Everything measures flat: twenty-two shapes in `tests/memory_growth.py` on a
+build without Tk, twenty-three with it.
 
 The generalisable finding from the first round of that work: **the collector's
 threshold counts allocations the runtime made**, so anything allocated by
@@ -199,10 +228,14 @@ threshold counts allocations the runtime made**, so anything allocated by
 changes nothing — a correct collector with nothing to trigger it measures
 exactly like no collector. From the second round: **an allocation an instruction
 makes but its `dst` does not name has no site**, so no region will ever free it,
-and the instruction has to release it itself.
+and the instruction has to release it itself. `emit_iterable_as_set` is the
+newest instance: `s.update(xs)` builds a set from a list, and the arm that built
+it is the arm that frees it.
 
 **Every P0 this project has had was found by probing, not by a failing test** —
-because a test that would have failed was a test nobody had written. The
-current P0 above is the instance. When a change adds syntax, the refusals
-that syntax makes newly reachable are part of the change, and the way to find
-them is to compile the list rather than reason about it.
+because a test that would have failed was a test nobody had written. That is now
+mechanised rather than aspirational: `tests/fuzz_programs.py` writes the
+programs nobody would, and four of the six P0s above are its findings. When a
+change adds syntax, the refusals that syntax makes newly reachable are part of
+the change, and the way to find them is to compile the list rather than reason
+about it.

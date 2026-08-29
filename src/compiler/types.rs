@@ -293,6 +293,17 @@ pub(crate) struct GeneratorInfo {
     pub(crate) local_count: usize,
     pub(crate) iter_count: usize,
     pub(crate) stack_size: usize,
+    /// Whether the body has any exception handler at all -- a `try`, a `with`,
+    /// or a `finally`.
+    ///
+    /// What `close()` and `throw()` need to know. Both raise *inside* the
+    /// generator, at the suspension, and pyib resumes a generator only at a
+    /// resume point with nothing in flight -- so a body with a handler would
+    /// have its `finally` skipped and its `except` never entered. That is a
+    /// silently different answer, so both are refused when any generator in the
+    /// program has one; a body with no handlers cannot tell the difference
+    /// between CPython's raise-at-the-yield and simply not resuming.
+    pub(crate) has_handlers: bool,
 }
 
 impl GeneratorInfo {
@@ -578,6 +589,13 @@ pub(crate) struct CompilerState<'ctx> {
     /// finished, so the value it returned is not an item. A global rather than
     /// a wider return type, matching how exceptions are signalled.
     pub(crate) gen_done_ptr: PointerValue<'ctx>,
+    /// The `{value, tag}` pair a generator step delivers to the suspension it
+    /// resumes: `send()`'s argument, and `None` for `next()`. Written by
+    /// `emit_generator_step` just before the call and read by `Inst::SentValue`
+    /// at the top of the resume block, with nothing in between that could run
+    /// another generator.
+    pub(crate) gen_sent_value_ptr: PointerValue<'ctx>,
+    pub(crate) gen_sent_tag_ptr: PointerValue<'ctx>,
     /// Generator units by name, with the frame layout each one needs.
     pub(crate) generators: HashMap<String, GeneratorInfo>,
     /// libc's `char **environ`.
@@ -656,6 +674,14 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) string_values: Vec<String>,
     pub(crate) uses_list: bool,
     pub(crate) uses_dict: bool,
+    /// Whether a `set` can exist in this program at all.
+    ///
+    /// Read where an operator's meaning depends on its operands being sets:
+    /// `a - b` is a difference between two of them and a subtraction between
+    /// anything else, and an attribute holding a set is unsettled in the
+    /// lattice, so the decision is a runtime tag test. This is what keeps that
+    /// test out of every subtraction in every program that has no set in it.
+    pub(crate) uses_set: bool,
     /// Whether the program can produce a `Path`, so an attribute load with an
     /// unknown tag has to consider one.
     pub(crate) uses_paths: bool,

@@ -2,27 +2,44 @@ use super::*;
 
 /// Emit a `print(...)` call: values separated by a single space, one trailing
 /// newline, matching CPython's default `sep=' '` / `end='\n'`.
+/// `print(*args, sep=..., end=...)`.
+///
+/// `sep` and `end` are runtime *values*, not compile-time text: Python lets a
+/// program compute either, and printing one goes through the same value printer
+/// every argument does, so a computed separator costs nothing extra. `None`
+/// means the default -- a space between arguments and a newline after the last
+/// -- which is what a call that named neither keyword gets.
 pub(crate) fn emit_print_call<'ctx>(
     state: &mut CompilerState<'ctx>,
     args: &[StackValueInfo<'ctx>],
+    sep: Option<RuntimeValue<'ctx>>,
+    end: Option<RuntimeValue<'ctx>>,
 ) -> Result<(), String> {
     for (index, arg) in args.iter().enumerate() {
         if index > 0 {
-            let space = state
-                .builder
-                .build_global_string_ptr(" ", "print_sep")
-                .map_err(builder_error)?;
-            state
-                .builder
-                .build_call(
-                    state.printf_fn,
-                    &[space.as_pointer_value().into()],
-                    "print_sep_call",
-                )
-                .map_err(builder_error)?;
+            match sep {
+                Some(sep) => emit_print_value_call(state, sep, false)?,
+                None => {
+                    let space = state
+                        .builder
+                        .build_global_string_ptr(" ", "print_sep")
+                        .map_err(builder_error)?;
+                    state
+                        .builder
+                        .build_call(
+                            state.printf_fn,
+                            &[space.as_pointer_value().into()],
+                            "print_sep_call",
+                        )
+                        .map_err(builder_error)?;
+                }
+            }
         }
         // Top level uses str() semantics, so strings print unquoted (repr = 0).
         emit_print_value_call(state, arg.runtime, false)?;
+    }
+    if let Some(end) = end {
+        return emit_print_value_call(state, end, false);
     }
     let newline = state
         .builder

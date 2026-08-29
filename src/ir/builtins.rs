@@ -467,9 +467,23 @@ static COMPLEX: BuiltinType = BuiltinType {
     attributes: &[("real", Tag::Float), ("imag", Tag::Float)],
 };
 
+/// A suspended generator. `send` is a step that delivers a value to the
+/// `yield` it resumes, so it evaluates to whatever comes back out -- `Top`,
+/// like `next()`. `close` evaluates to `None`, and `throw` never evaluates to
+/// anything at all: it leaves with an exception in flight.
+static GENERATOR: BuiltinType = BuiltinType {
+    tag: Tag::Generator,
+    methods: &[
+        method("send", Tag::Top),
+        method("close", Tag::None),
+        method("throw", Tag::Top),
+    ],
+    attributes: &[],
+};
+
 static TYPES: &[&BuiltinType] = &[
     &STR, &LIST, &DICT, &SET, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION, &ARRAY,
-    &WIDGET, &VAR, &IMAGE, &COMPLEX,
+    &WIDGET, &VAR, &IMAGE, &COMPLEX, &GENERATOR,
 ];
 
 /// The table for a settled receiver tag, if it names a builtin type.
@@ -508,6 +522,21 @@ pub fn any_type_has_member(name: &str) -> bool {
         builtin.methods.iter().any(|method| method.name == name)
             || builtin.attributes.iter().any(|(attribute, _)| *attribute == name)
     })
+}
+
+/// Whether any builtin type reads a member of this name as an *attribute*.
+///
+/// Narrower than `any_type_has_member` on purpose, and the difference is what
+/// `infer_attr_tags` needs. A method name is never produced by a `GetAttr` --
+/// `s.upper()` lowers to a `CallMethod`, receiver and all -- so a class
+/// attribute called `items` is not in danger of being confused with `dict.items`
+/// by an attribute *read*. An attribute name is: `p.name` on a `Path` the
+/// lattice could not settle is a real read, and the builtins table owns its
+/// answer.
+pub fn any_type_has_attribute(name: &str) -> bool {
+    TYPES
+        .iter()
+        .any(|builtin| builtin.attributes.iter().any(|(attribute, _)| *attribute == name))
 }
 
 /// Method names of one builtin type, for the emitter's own predicates.

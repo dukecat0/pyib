@@ -57,12 +57,45 @@ pub(crate) fn collect_generators(units: &[CodeUnit]) -> HashMap<String, Generato
                 // sizing the frame to it rather than to STACK_DEPTH keeps each
                 // suspended generator to a few hundred bytes.
                 stack_size: unit.stack_size.max(4),
+                has_handlers: has_real_handler(unit),
             },
         );
     }
     generators
 }
 
+
+/// Whether a generator body carries a handler the program wrote.
+///
+/// Not `!exception_table.is_empty()`: CPython gives every generator handlers
+/// the program did not write, and there are two of them.
+///
+/// One covers the whole body and lands on
+/// `CALL_INTRINSIC_1 INTRINSIC_STOPITERATION_ERROR; RERAISE`, the converter
+/// that turns a `StopIteration` escaping the body into a `RuntimeError`.
+/// Counting it made `close()` refuse on every generator there is, including a
+/// three-line one with no `try` in it. The other covers the `YIELD_VALUE`
+/// inside a `yield from` and lands on `CLEANUP_THROW`, which forwards a
+/// `throw()` into the sub-generator; counting *that* one refused every
+/// delegating generator.
+///
+/// So the test is on the *target*: an entry landing anywhere but those two is
+/// a `try`, a `with`, or a `finally` the program wrote, and that is the thing
+/// `close()` and `throw()` cannot honour.
+fn has_real_handler(unit: &CodeUnit) -> bool {
+    unit.exception_table.iter().any(|entry| {
+        !unit.instructions.iter().any(|instruction| {
+            instruction.offset == entry.target
+                && match instruction.opname.as_str() {
+                    "CLEANUP_THROW" => true,
+                    "CALL_INTRINSIC_1" => {
+                        instruction.argrepr.trim() == "INTRINSIC_STOPITERATION_ERROR"
+                    }
+                    _ => false,
+                }
+        })
+    })
+}
 
 /// `pyib_gen_*[id]` for one of the i32 tables.
 fn gen_i32_slot<'ctx>(
@@ -544,9 +577,26 @@ pub(crate) fn emit_frame_slot<'ctx>(
 /// Dispatches on the stored `kind`, so a loop over a generator whose origin is
 /// only known at runtime still reaches the right function -- the same shape
 /// method calls use for a receiver's class.
+/// What a step delivers to the suspension it resumes.
+///
+/// Three answers rather than two, because "send nothing" and "send `None`" are
+/// different instructions here: a `yield from` has already written the value it
+/// is passing down (`Inst::SetSent`), and a step that helpfully stored `None`
+/// over it would drop every `send()` a delegating generator forwards.
+#[derive(Clone, Copy)]
+pub(crate) enum StepSent<'ctx> {
+    /// `next(g)`, and every `for` over a generator: what CPython sends there.
+    NoValue,
+    /// `g.send(x)`.
+    Value(RuntimeValue<'ctx>),
+    /// `yield from`: already written, immediately before this step.
+    Preset,
+}
+
 pub(crate) fn emit_generator_step<'ctx>(
     state: &mut CompilerState<'ctx>,
     generator: RuntimeValue<'ctx>,
+    sent: StepSent<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     let function = state
         .builder
@@ -675,6 +725,25 @@ pub(crate) fn emit_generator_step<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(live_bb);
+    // Written here, in the arm that actually calls: the resume block reads it
+    // as its first instruction, so nothing can run another generator between
+    // the write and the read. The finished arm never resumes anything, so it
+    // has no suspension to deliver to.
+    let delivered = match sent {
+        StepSent::NoValue => Some(none_value(state)),
+        StepSent::Value(value) => Some(value),
+        StepSent::Preset => None,
+    };
+    if let Some(delivered) = delivered {
+        state
+            .builder
+            .build_store(state.gen_sent_value_ptr, delivered.payload())
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(state.gen_sent_tag_ptr, delivered.tag())
+            .map_err(builder_error)?;
+    }
     let kind_slot = gen_i32_slot(state, state.gen_kind_ptr, id, "gen_step_kind_slot")?;
     let kind = state
         .builder
@@ -844,7 +913,7 @@ pub(crate) fn emit_drain_generator<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(loop_bb);
-    let item = emit_generator_step(state, generator)?;
+    let item = emit_generator_step(state, generator, StepSent::NoValue)?;
     let done = emit_generator_done(state)?;
     let finished = state
         .builder
@@ -870,6 +939,153 @@ pub(crate) fn emit_drain_generator<'ctx>(
 
     state.builder.position_at_end(after_bb);
     Ok(RuntimeValue::new(payload, tag_const(state, TAG_LIST)))
+}
+
+/// `g.send(x)`, `g.close()`, `g.throw(E)`.
+///
+/// `send` is a step with a value: the pair `emit_generator_step` writes is what
+/// the resumed `yield` evaluates to, so the whole of it is passing the argument
+/// along. The other two raise *inside* the generator in CPython, and pyib has
+/// no way to resume a body with an exception already in flight -- so both are
+/// modelled as "the generator ends here", which is exactly what CPython does
+/// for a body with no handler around its `yield`, and refused when any
+/// generator in the program has one. `has_handlers` carries that fact.
+///
+/// `throw` puts the exception in flight and hands back `None`; the propagation
+/// check the caller emits after every method call is what transfers to the
+/// handler or returns. That is the same route a callee's exception takes.
+pub(crate) fn emit_generator_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    receiver: RuntimeValue<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+) -> Result<RuntimeValue<'ctx>, String> {
+    match name {
+        "send" => {
+            if args.len() != 1 {
+                return Err(error_at(
+                    instruction,
+                    format!("send() takes exactly one value, got {}", args.len()),
+                ));
+            }
+            emit_generator_step(state, receiver, StepSent::Value(args[0].runtime))
+        }
+        "close" | "throw" => {
+            if let Some(reason) = generator_handler_refusal(state, name) {
+                return Err(error_at(instruction, reason));
+            }
+            let expected = usize::from(name == "throw");
+            if args.len() != expected {
+                return Err(error_at(
+                    instruction,
+                    format!(
+                        "{name}() takes exactly {expected} argument(s) here, got {}",
+                        args.len()
+                    ),
+                ));
+            }
+            emit_generator_finish(state, receiver)?;
+            if name == "throw" {
+                emit_raise_value(state, unit, args[0])?;
+            }
+            Ok(none_value(state))
+        }
+        other => Err(error_at(
+            instruction,
+            format!("'{other}' is not a method of a generator"),
+        )),
+    }
+}
+
+/// Why `close()`/`throw()` cannot be emitted in this program, if they cannot.
+///
+/// Asked of every generator rather than of the receiver's, because the receiver
+/// is a runtime id: one call site serves every generator the value could hold,
+/// so one body with a handler is enough to make the answer unknowable.
+pub(crate) fn generator_handler_refusal(
+    state: &CompilerState<'_>,
+    name: &str,
+) -> Option<String> {
+    let culprit = state
+        .generators
+        .iter()
+        .find(|(_, info)| info.has_handlers)
+        .map(|(qualname, _)| qualname.clone())?;
+    Some(format!(
+        "'{name}' would raise inside a generator, and '{culprit}' has a handler \
+(a try, with, or finally) that CPython would run and pyib cannot"
+    ))
+}
+
+/// End a generator without resuming it: mark the row done and hand it back.
+///
+/// The live test is `emit_generator_step`'s -- a handle names a live occupant
+/// only while the row's generation still matches and its done flag is clear --
+/// because closing an exhausted generator, or a stale handle to a reused row,
+/// has to be the no-op CPython's `close()` is rather than a second free of
+/// someone else's frame.
+fn emit_generator_finish<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    generator: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while closing a generator".to_owned())?;
+    let id = emit_id_index(state, generator.payload(), "gen_close_id")?;
+    let generation = emit_id_generation(state, generator.payload(), "gen_close_generation")?;
+    let row_generation_slot =
+        gen_i32_slot(state, state.gen_generation_ptr, id, "gen_close_generation_slot")?;
+    let row_generation = state
+        .builder
+        .build_load(state.i32_type, row_generation_slot, "gen_close_row_generation")
+        .map_err(builder_error)?
+        .into_int_value();
+    let same_occupant = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            generation,
+            row_generation,
+            "gen_close_same_occupant",
+        )
+        .map_err(builder_error)?;
+    let done_flag_slot = gen_i32_slot(state, state.gen_done_flags_ptr, id, "gen_close_done_slot")?;
+    let done_flag = state
+        .builder
+        .build_load(state.i32_type, done_flag_slot, "gen_close_done_flag")
+        .map_err(builder_error)?
+        .into_int_value();
+    let still_running = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            done_flag,
+            state.i32_type.const_zero(),
+            "gen_close_still_running",
+        )
+        .map_err(builder_error)?;
+    let alive = state
+        .builder
+        .build_and(same_occupant, still_running, "gen_close_alive")
+        .map_err(builder_error)?;
+    let release_bb = state.context.append_basic_block(function, "gen_close_release");
+    let after_bb = state.context.append_basic_block(function, "gen_close_after");
+    state
+        .builder
+        .build_conditional_branch(alive, release_bb, after_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(release_bb);
+    emit_release_gen_row(state, id)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(after_bb);
+    Ok(())
 }
 
 /// Whether the last `emit_generator_step` finished the generator.
@@ -933,7 +1149,7 @@ pub(crate) fn emit_next<'ctx>(
         (vp, tp)
     };
 
-    let stepped = emit_generator_step(state, generator)?;
+    let stepped = emit_generator_step(state, generator, StepSent::NoValue)?;
     let done = emit_generator_done(state)?;
     let exhausted_bb = state.context.append_basic_block(function, "next_exhausted");
     let ok_bb = state.context.append_basic_block(function, "next_ok");

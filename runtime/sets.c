@@ -425,17 +425,77 @@ double pyib_set_to_list(double id_value) {
 
 /* ------------------------------------------------------------------ operators */
 
-/* Every value of `other`, added to `dst`. The engine behind `|`, `.update()`
- * and `set(xs)`. */
-static void set_add_all_from_set(double dst, double src_value) {
+/* `set_merge`: every value of one set added to another. The engine behind `|`,
+ * `.update()` with a set argument, and `set(s)`.
+ *
+ * Not a loop of `pyib_set_add`, and the difference is the *table size*. Adding
+ * one at a time grows the table when it is three-fifths full, to four times the
+ * live count; CPython resizes once up front instead, to twice the combined
+ * count, and only then inserts. The two arrive at different sizes for the same
+ * union -- `{-3, -1, 0} | {-4, -3, -2, 8}` ends at 32 slots one way and 16 the
+ * other -- and the size is what decides which slot each value lands in, which
+ * is what decides the iteration order. So a union printed a correct set in an
+ * order CPython does not use, on a program `tests/fuzz_programs.py` wrote.
+ *
+ * The two fast paths are CPython's and are not optimisations: they are where
+ * the order comes from. A destination that is empty and the same size as the
+ * source copies slot for slot, which is what makes `s.copy()` and `set(s)`
+ * iterate exactly as `s` does; an empty destination of any size cannot hold a
+ * duplicate, so every insert is the clean one a rebuild uses. */
+static void set_add_all_from_set(double dst_value, double src_value) {
+    int32_t dst = pyib_set_index(dst_value);
     int32_t src = pyib_set_index(src_value);
-    int32_t slots = pyib_set_masks[src] + 1;
-    for (int32_t i = 0; i < slots; i++) {
+    if (dst == src) {
+        /* `s |= s`. CPython returns before merging, and merging in place while
+         * resizing would read a table it had already freed. */
+        return;
+    }
+    int32_t other_used = pyib_set_used[src];
+    if (((int64_t)pyib_set_fill[dst] + other_used) * 5 >= (int64_t)pyib_set_masks[dst] * 3) {
+        set_resize(dst, (pyib_set_used[dst] + other_used) * 2);
+    }
+    int32_t src_slots = pyib_set_masks[src] + 1;
+
+    if (pyib_set_fill[dst] == 0 && pyib_set_masks[dst] == pyib_set_masks[src] &&
+        pyib_set_fill[src] == other_used) {
+        for (int32_t i = 0; i < src_slots; i++) {
+            int32_t tag = pyib_set_tags[src][i];
+            if (tag == PYIB_SET_EMPTY || tag == PYIB_SET_DUMMY) {
+                continue;
+            }
+            pyib_set_keys[dst][i] = pyib_set_keys[src][i];
+            pyib_set_tags[dst][i] = tag;
+            pyib_set_hashes[dst][i] = pyib_set_hashes[src][i];
+        }
+        pyib_set_fill[dst] = pyib_set_fill[src];
+        pyib_set_used[dst] = other_used;
+        return;
+    }
+
+    if (pyib_set_fill[dst] == 0) {
+        double *keys = pyib_set_keys[dst];
+        int32_t *tags = pyib_set_tags[dst];
+        int64_t *hashes = pyib_set_hashes[dst];
+        uint64_t mask = (uint64_t)pyib_set_masks[dst];
+        for (int32_t i = 0; i < src_slots; i++) {
+            int32_t tag = pyib_set_tags[src][i];
+            if (tag == PYIB_SET_EMPTY || tag == PYIB_SET_DUMMY) {
+                continue;
+            }
+            set_insert_clean(keys, tags, hashes, mask, pyib_set_keys[src][i], tag,
+                             pyib_set_hashes[src][i]);
+        }
+        pyib_set_fill[dst] = other_used;
+        pyib_set_used[dst] = other_used;
+        return;
+    }
+
+    for (int32_t i = 0; i < src_slots; i++) {
         int32_t tag = pyib_set_tags[src][i];
         if (tag == PYIB_SET_EMPTY || tag == PYIB_SET_DUMMY) {
             continue;
         }
-        pyib_set_add(dst, pyib_set_keys[src][i], tag);
+        pyib_set_add(dst_value, pyib_set_keys[src][i], tag);
     }
 }
 
@@ -484,26 +544,68 @@ double pyib_set_union(double a, double b) {
     return result;
 }
 
-/* `&`, `-` and `^` in one walk each, since all three are "the members of one
- * side that are (or are not) in the other". */
+/* A fresh set holding everything in `src`, keeping its type. `set_copy`. */
+static double set_copy(double src_value) {
+    double result = pyib_set_new();
+    pyib_set_frozen[pyib_set_index(result)] = pyib_set_is_frozen(src_value);
+    set_add_all_from_set(result, src_value);
+    return result;
+}
+
+/* `&`, `-` and `^`.
+ *
+ * Each follows the *structure* of CPython's, not just its result. Which set is
+ * walked and which is probed decides the order the answer is inserted in, and
+ * that decides the order it iterates in -- so "the members of one side that are
+ * in the other" is under-specified, and choosing the other side is a set that
+ * prints its members in an order CPython does not use. All three shapes below
+ * are ones `tests/fuzz_programs.py` produced. */
 double pyib_set_intersection(double a_value, double b_value) {
-    int32_t a = pyib_set_index(a_value);
-    int32_t slots = pyib_set_masks[a] + 1;
+    /* The *smaller* side is walked and the larger probed, which is CPython's
+     * choice and is also the cheap one: a probe is O(1) and a walk is O(slots).
+     * The result's type comes from the left operand whichever way the walk
+     * goes, so the swap changes the order and nothing else. */
+    double walked = a_value;
+    double probed = b_value;
+    if (pyib_set_length(b_value) < pyib_set_length(a_value)) {
+        walked = b_value;
+        probed = a_value;
+    }
+    int32_t src = pyib_set_index(walked);
+    int32_t slots = pyib_set_masks[src] + 1;
     double result = pyib_set_new();
     pyib_set_frozen[pyib_set_index(result)] = pyib_set_is_frozen(a_value);
     for (int32_t i = 0; i < slots; i++) {
-        int32_t tag = pyib_set_tags[a][i];
+        int32_t tag = pyib_set_tags[src][i];
         if (tag == PYIB_SET_EMPTY || tag == PYIB_SET_DUMMY) {
             continue;
         }
-        if (pyib_set_contains(b_value, pyib_set_keys[a][i], tag)) {
-            pyib_set_add(result, pyib_set_keys[a][i], tag);
+        if (pyib_set_contains(probed, pyib_set_keys[src][i], tag)) {
+            pyib_set_add(result, pyib_set_keys[src][i], tag);
         }
     }
     return result;
 }
 
 double pyib_set_difference(double a_value, double b_value) {
+    /* `set_copy_and_difference`, taken when the left side is more than four
+     * times the right: copy the left -- which reproduces its table exactly --
+     * and discard the right's members from it. The threshold is CPython's, and
+     * `s - set()` is the shape that made it visible: the copy keeps `s`'s
+     * order and the element-by-element build below does not. */
+    if (pyib_set_length(a_value) > 4 * pyib_set_length(b_value)) {
+        double result = set_copy(a_value);
+        int32_t b = pyib_set_index(b_value);
+        int32_t b_slots = pyib_set_masks[b] + 1;
+        for (int32_t i = 0; i < b_slots; i++) {
+            int32_t tag = pyib_set_tags[b][i];
+            if (tag == PYIB_SET_EMPTY || tag == PYIB_SET_DUMMY) {
+                continue;
+            }
+            pyib_set_discard(result, pyib_set_keys[b][i], tag);
+        }
+        return result;
+    }
     int32_t a = pyib_set_index(a_value);
     int32_t slots = pyib_set_masks[a] + 1;
     double result = pyib_set_new();
@@ -521,10 +623,25 @@ double pyib_set_difference(double a_value, double b_value) {
 }
 
 double pyib_set_symmetric_difference(double a, double b) {
-    double result = pyib_set_difference(a, b);
-    double other = pyib_set_difference(b, a);
-    set_add_all_from_set(result, other);
-    pyib_set_release(other);
+    /* CPython builds a copy of the *right* operand and toggles the left into
+     * it: a member of the left already there is discarded, one that is not is
+     * added. The result's type still comes from the left. Building it as two
+     * differences unioned -- which is the same set -- laid it out differently,
+     * because the members go in in a different order. */
+    double result = set_copy(b);
+    pyib_set_frozen[pyib_set_index(result)] = pyib_set_is_frozen(a);
+    int32_t left = pyib_set_index(a);
+    int32_t slots = pyib_set_masks[left] + 1;
+    for (int32_t i = 0; i < slots; i++) {
+        int32_t tag = pyib_set_tags[left][i];
+        if (tag == PYIB_SET_EMPTY || tag == PYIB_SET_DUMMY) {
+            continue;
+        }
+        double key = pyib_set_keys[left][i];
+        if (!pyib_set_discard(result, key, tag)) {
+            pyib_set_add(result, key, tag);
+        }
+    }
     return result;
 }
 

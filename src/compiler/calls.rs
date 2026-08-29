@@ -8,6 +8,66 @@ pub(crate) fn push_call_target(unit: &mut UnitState<'_>, target: CallTarget) {
 
 
 
+/// Whether `name` could bind a call of `argc` arguments, `kw_names` of them by
+/// keyword.
+///
+/// The same question `bind_call_arguments` answers by trying, asked where
+/// trying is not an option: a method call over an unsettled receiver emits an
+/// arm per class defining the name, and an arm that cannot bind the call fails
+/// the *compile* rather than the branch. `go` is that program -- `EmptySet.add`
+/// takes a position and `ZobristHash.add` takes nothing, so one of the two arms
+/// at either call site was always unbindable, and the whole program was refused
+/// over a branch it would never take.
+///
+/// Deliberately a mirror of `bind_call_arguments`'s failure modes rather than a
+/// count comparison: `*args` absorbs extra positionals, `**kwargs` absorbs
+/// unknown keywords, and a keyword that names an already-filled parameter is a
+/// duplicate. A name with no parameter list is not bindable at all, which is
+/// the conservative answer -- the arm is left out rather than emitted blind.
+pub(crate) fn call_binds(
+    state: &CompilerState<'_>,
+    name: &str,
+    argc: usize,
+    kw_names: Option<&[String]>,
+) -> bool {
+    let Some(params) = state.function_params.get(name) else {
+        return false;
+    };
+    let vararg = state.function_varargs.get(name);
+    let kwarg = state.function_kwargs.get(name);
+    let kw_names = kw_names.unwrap_or(&[]);
+    let Some(positional) = argc.checked_sub(kw_names.len()) else {
+        return false;
+    };
+    if positional > params.len() && vararg.is_none() {
+        return false;
+    }
+    let mut filled = vec![false; params.len()];
+    for slot in filled.iter_mut().take(positional.min(params.len())) {
+        *slot = true;
+    }
+    for keyword in kw_names {
+        match params.iter().position(|param| param == keyword) {
+            // Already filled positionally: `f(1, a=2)` on `def f(a)`.
+            Some(index) if filled[index] => return false,
+            Some(index) => filled[index] = true,
+            None if kwarg.is_some() => {}
+            None => return false,
+        }
+    }
+    let defaults = state
+        .function_defaults
+        .get(name)
+        .map(Vec::len)
+        .or_else(|| state.function_runtime_defaults.get(name).copied())
+        .unwrap_or(0);
+    let first_defaulted = params.len() - defaults.min(params.len());
+    filled
+        .iter()
+        .enumerate()
+        .all(|(index, filled)| *filled || index >= first_defaulted)
+}
+
 /// Resolve a call's arguments into one value per parameter, in declaration
 /// order.
 ///

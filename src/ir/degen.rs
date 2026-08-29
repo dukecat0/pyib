@@ -188,23 +188,43 @@ pub fn degen(func: &mut Func) -> Result<Degen, DegenError> {
         // Only what the resume half actually reads. A value is dead the moment
         // no instruction names it -- an SSA value cannot escape its block -- and
         // spilling a dead one would cost a frame slot per suspension for
-        // nothing. The `None` a `send()` would deliver is usually exactly this:
-        // the lowerer pushes it because CPython's `POP_TOP` expects it, and the
-        // pop is gone by the time the IR exists.
+        // nothing. What `send()` delivers is usually exactly this: the lowerer
+        // pushes it because CPython's `POP_TOP` expects it, and the pop is gone
+        // by the time the IR exists.
         let used = uses_in(func, *resume);
+        // The one resume argument that must *not* be spilled. Everything else
+        // on the edge was computed before the suspension, so the frame is the
+        // only way it can survive; this one is written by the step that resumes
+        // the generator, which has not happened yet at the point the spill
+        // would run. Storing it would deliver the previous step's value, or
+        // `None` forever. So it is re-materialised at the top of the resume
+        // block, which is where the step's write is still the current one.
+        let sent: BTreeSet<ValueId> = func
+            .block(*yielded_in)
+            .insts
+            .iter()
+            .filter_map(|inst| match inst {
+                Inst::SentValue { dst } => Some(*dst),
+                _ => None,
+            })
+            .collect();
         let mut renames: BTreeMap<ValueId, ValueId> = BTreeMap::new();
         let mut reloads: Vec<Inst> = Vec::new();
         for (param, arg) in params.iter().zip(resume_args) {
             if !used.contains(param) {
                 continue;
             }
-            let local = func.local(&format!("$spill{spills}"));
-            spills += 1;
-            func.block_mut(*yielded_in)
-                .insts
-                .push(Inst::StoreLocal { local, val: *arg });
             let restored = func.new_value();
-            reloads.push(Inst::LoadLocal { dst: restored, local });
+            if sent.contains(arg) {
+                reloads.push(Inst::SentValue { dst: restored });
+            } else {
+                let local = func.local(&format!("$spill{spills}"));
+                spills += 1;
+                func.block_mut(*yielded_in)
+                    .insts
+                    .push(Inst::StoreLocal { local, val: *arg });
+                reloads.push(Inst::LoadLocal { dst: restored, local });
+            }
             renames.insert(*param, restored);
         }
 
@@ -275,6 +295,38 @@ pub fn degen(func: &mut Func) -> Result<Degen, DegenError> {
 /// Returns how many loops changed, which is what a test asserts on.
 pub fn drive(func: &mut Func, tags: &super::tags::TagInfo) -> usize {
     let mut driven = 0;
+    // The blocks to convert, decided before any of them is touched: giving one
+    // a `None` to send needs a fresh value, and minting values borrows `func`.
+    let mut converting: Vec<(BlockId, bool)> = Vec::new();
+    for (index, block) in func.blocks.iter().enumerate() {
+        let Terminator::ForIter { iter, .. } = &block.term else {
+            continue;
+        };
+        if tags.tag(*iter) != super::tags::Tag::Generator {
+            continue;
+        }
+        // A `yield from` recorded what it is passing down when it was lowered.
+        // A plain `for` over a generator did not, and CPython sends `None`
+        // there -- so it has to say so, or the step would deliver whatever the
+        // last one left behind.
+        let sends = block
+            .insts
+            .iter()
+            .any(|inst| matches!(inst, Inst::SetSent { .. }));
+        converting.push((BlockId(index as u32), sends));
+    }
+    for (block, sends) in converting {
+        if sends {
+            continue;
+        }
+        let value = func.new_value();
+        let insts = &mut func.block_mut(block).insts;
+        insts.push(Inst::Const {
+            dst: value,
+            value: super::types::Const::None,
+        });
+        insts.push(Inst::SetSent { val: value });
+    }
     for block in &mut func.blocks {
         let Terminator::ForIter {
             iter,

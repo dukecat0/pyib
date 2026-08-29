@@ -589,6 +589,27 @@ pub enum Inst {
         args: Vec<ValueId>,
         kwnames: Vec<String>,
     },
+    /// Set what the *next* generator step delivers, for `yield from`.
+    ///
+    /// `SEND` arrives holding the value to pass down, and it is a real value:
+    /// `None` on the first step of a delegation, and on every later one
+    /// whatever `send()` handed the delegating generator. So it is written to
+    /// the same place a step writes its own, immediately before the step that
+    /// reads it -- which is what forwards `o.send(3)` through `yield from` to
+    /// the generator actually suspended.
+    SetSent { val: ValueId },
+    /// What `send()` delivered: the value a suspended `yield` evaluates to when
+    /// the generator is resumed.
+    ///
+    /// The one value on a resume edge that does *not* come from before the
+    /// suspension -- everything else the resume half reads is spilled to the
+    /// frame and loaded back, because it was computed by a call that has since
+    /// returned. This comes from the step that resumed the generator, so
+    /// `degen` re-materialises it at the top of the resume block rather than
+    /// spilling it, and codegen reads the pair the step wrote. `next(g)`, and
+    /// every `for` over a generator, writes `None` there, which is what CPython
+    /// sends.
+    SentValue { dst: ValueId },
     /// `print(...)` and friends: a builtin the codegen knows how to emit.
     ///
     /// `key` and `reverse` belong to `sorted`, the one builtin taking keywords.
@@ -601,6 +622,12 @@ pub enum Inst {
         args: Vec<ValueId>,
         key: Option<ValueId>,
         reverse: Option<ValueId>,
+        /// `sep` and `end` belong to `print`, and are values for the same
+        /// reason `reverse` is: `print(*parts, sep=delim)` is ordinary Python
+        /// and the delimiter need not be a literal. `None` means the default,
+        /// which is a space and a newline.
+        sep: Option<ValueId>,
+        end: Option<ValueId>,
     },
     /// One `{...}` substitution of an f-string.
     ///
@@ -968,6 +995,7 @@ impl Inst {
             | Inst::CallStatic { dst, .. }
             | Inst::CallValue { dst, .. }
             | Inst::MakeGenerator { dst, .. }
+            | Inst::SentValue { dst }
             | Inst::CallStar { dst, .. }
             | Inst::ContextExit { dst, .. }
             | Inst::CallBuiltin { dst, .. }
@@ -981,7 +1009,8 @@ impl Inst {
             | Inst::MakeExc { dst, .. }
             | Inst::ExcMatches { dst, .. }
             | Inst::CallStdlib { dst, .. } => Some(*dst),
-            Inst::StoreLocal { .. }
+            Inst::SetSent { .. }
+            | Inst::StoreLocal { .. }
             | Inst::StoreGlobal { .. }
             | Inst::SetAttr { .. }
             | Inst::ListExtend { .. }
@@ -1063,6 +1092,7 @@ impl Inst {
             // fact, and `ImportFrom` leaves the module value it reads from
             // untouched on the stack rather than consuming it.
             Inst::Const { .. }
+            | Inst::SentValue { .. }
             | Inst::LoadLocal { .. }
             | Inst::LoadGlobal { .. }
             | Inst::Import { .. }
@@ -1127,15 +1157,24 @@ impl Inst {
                 .iter_mut()
                 .flat_map(|(key, value)| [key, value])
                 .collect(),
+            Inst::SetSent { val } => vec![val],
             Inst::ListExtend { list, source } => vec![list, source],
             Inst::ListAppend { list, value } => vec![list, value],
             Inst::SetAdd { set, value } => vec![set, value],
             Inst::SetUpdate { set, source } => vec![set, source],
             Inst::SetAttr { obj, val, .. } => vec![obj, val],
             Inst::CallStatic { args, .. }
-            | Inst::CallBuiltin { args, .. }
             | Inst::MakeGenerator { args, .. }
             | Inst::Construct { args, .. } => args.iter_mut().collect(),
+            // The keyword operands count: `print(x, sep=delim)` reads `delim`
+            // as surely as it reads `x`, and a pass that could not see that --
+            // `degen`'s spill list is the one that matters -- would let it die
+            // across a suspension.
+            Inst::CallBuiltin { args, key, reverse, sep, end, .. } => {
+                let mut used: Vec<&mut ValueId> = args.iter_mut().collect();
+                used.extend([key, reverse, sep, end].into_iter().flatten());
+                used
+            }
             Inst::CallValue { callee, args, .. } => {
                 let mut used = vec![callee];
                 used.extend(args.iter_mut());
