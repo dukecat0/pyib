@@ -159,3 +159,90 @@ jobs:
       # The job above is where that measurement is taken.
       - name: Run the differential suite against the instrumented runtime
         run: python3 tests/run_compare.py
+
+  benchmark:
+    name: Benchmark (pyib vs CPython vs Codon)
+    runs-on: ubuntu-24.04
+
+    env:
+      LLVM_SYS_181_PREFIX: /usr/lib/llvm-18
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM 18 and Clang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-18-dev libpolly-18-dev clang-18
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=/usr/lib/llvm-18/lib:${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Tcl/Tk dev headers (for tkinter, build.rs HAVE_TCL probe)
+        run: |
+          sudo apt-get install -y tcl-dev tk-dev pkg-config
+          pkg-config --cflags tcl || echo "tcl pkg-config not found, fallback to /usr/include search"
+
+      - name: Install readline dev headers (for the readline module)
+        run: sudo apt-get install -y libreadline-dev
+
+      - name: Install numpy
+        run: python3 -m pip install numpy
+
+      - name: Install hyperfine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y hyperfine
+          hyperfine --version
+
+      - name: Install Codon
+        run: |
+          set -e
+          mkdir -p "$HOME/.codon"
+          # Codon's install.sh is `curl -L ...codon-linux-x86_64.tar.gz | tar -xz -C ~/.codon --strip-components=1`.
+          # Do the same non-interactively with retries: GitHub releases redirect and CI hits them without a TTY.
+          curl -fsSL --retry 3 --retry-delay 2 \
+            https://github.com/exaloop/codon/releases/latest/download/codon-linux-x86_64.tar.gz \
+            -o /tmp/codon.tar.gz
+          tar -xzf /tmp/codon.tar.gz -C "$HOME/.codon" --strip-components=1
+          echo "$HOME/.codon/bin" >> "$GITHUB_PATH"
+          echo "CODON=$HOME/.codon/bin/codon" >> "$GITHUB_ENV"
+          "$HOME/.codon/bin/codon" --version
+          rm -f /tmp/codon.tar.gz
+
+      - name: Verify toolchain versions
+        run: |
+          clang --version
+          llvm-config --version
+          python3 --version
+          codon --version
+          hyperfine --version
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Separate from the other jobs: this toolchain also has hyperfine and Codon on PATH
+          # but more importantly we do not want a sanitized `libpyib_rt.a` to be restored here.
+          key: bench-codon-1
+
+      - name: Build pyib (release)
+        run: cargo build --release
+
+      - name: Run benchmark (pyib vs CPython vs Codon)
+        run: python3 tests/bench_compare.py --json /tmp/bench_compare
+
+      - name: Run memory benchmark (pyib vs CPython vs Codon)
+        run: python3 tests/bench_memory.py
+
+      - name: Upload hyperfine exports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-compare-json
+          path: /tmp/bench_compare
+          if-no-files-found: ignore
