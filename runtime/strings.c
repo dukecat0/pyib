@@ -175,6 +175,22 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
     }
     pyib_string_table_capacity = count;
     pyib_next_string_id = count;
+    /* The free list belonged to the table this one replaces.
+     *
+     * A compiled program calls this once, before anything has been released,
+     * so the head is already -1 there and this is a no-op. The runtime tests
+     * are the caller that re-initialises a table a previous test has used, and
+     * a head left over from that one names a row index that is now a
+     * *constant* -- so the next `pyib_str_adopt` popped it, overwrote a
+     * borrowed `.rodata` row, and then read the next link out of
+     * `pyib_string_lengths` past the end of the array these lines just
+     * malloc'd. It surfaced as one string's text appearing under another's id,
+     * in whichever test happened to take the table lock next.
+     *
+     * Resetting it here rather than in the harness because it is this
+     * function's own invariant: a table with no released rows has no free
+     * list, and every other column is being rebuilt on exactly that basis. */
+    pyib_string_free_head = -1;
     // Where the borrowed ids stop. Everything below this points at a static
     // global in the generated module and is not the table's to free; everything
     // above it was malloc'd here. `regions.c` is the first thing that needed to
