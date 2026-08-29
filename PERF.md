@@ -1,6 +1,6 @@
-# Performance: five measured gaps, and how each was found
+# Performance: eight measured gaps, and how each was found
 
-Five places pyib was much slower than it needed to be, each isolated by
+Eight places pyib was much slower than it needed to be, each isolated by
 experiment before it was changed. The first two came from the Codon corpus,
 where pyib was 30x behind; the next two came from asking a different question
 of the *same* corpus tests/ already had — not "where is pyib slower than Codon"
@@ -8,9 +8,14 @@ but **"where is pyib barely faster than CPython"**, which turned out to point
 somewhere else entirely. The fifth came from a third question, asked of the
 three-way table `tests/bench_compare.py` prints: **which benchmarks does pyib
 lose to Codon, and what do they have in common?** All six of them allocate in
-their hot loop, and none of the ones pyib wins does.
+their hot loop, and none of the ones pyib wins does. The last three came from a
+fourth question, asked of `runtime/` rather than of any corpus: **which
+operation costs more than the code calling it would guess?** — a substring
+search that was a `memcmp` per byte, a dict probe that left the file twice to
+compare two integers, and a safepoint that spilled its roots before asking
+whether it needed them.
 
-**None of the five is the tagged-double representation.** That matters, because
+**None of the eight is the tagged-double representation.** That matters, because
 the representation is what gets assumed to be the cost:
 `src/compiler/int_specialize.rs` measured it at **1.72x** on `fib`, which is real
 and is not a 30x gap. These are. Finding 5 puts a number on it from the other
@@ -20,7 +25,9 @@ Every mechanism here is established rather than argued — finding 1 by reading
 the emitted IR, finding 2 by a profiler after two IR-only attempts got it wrong,
 3 by making the keys longer and watching the time scale with them, 4 by reading
 the tag the emitter had for the value that leaked, 5 by subtracting two control
-programs from the benchmark. **How finding 2 was got wrong is recorded with
+programs from the benchmark, 6 by a profiler *after* the obvious fix failed to
+move the number, 7 by a profiler on the one benchmark that is almost entirely
+one data structure, 8 by finding 1 having already named it. **How finding 2 was got wrong is recorded with
 it**, because the mistake generalises: allocation performed by the *runtime*
 never appears in the caller's IR. **Finding 5 records a wrong prediction** for
 the same reason, pointing the other way: a fix to the emitter's allocation
@@ -512,9 +519,185 @@ them.
 
 ---
 
+## Finding 6 — every substring search tested `memcmp` at every offset, and `in` used a second copy of it
+
+**Implemented.** Found by reading `runtime/strings.c` rather than by a profiler:
+`matches_at` is a `memcmp` call, and `find`, `count`, `replace`, `split` and
+`rsplit` each called it once per offset of the subject. That is O(n*m), and
+worse than the exponent suggests: a `memcmp` that sees `needle_len` bytes at a
+time cannot use the vectorised compare libc already has, so a 4 KB subject cost
+4,000 calls per search.
+
+`str_search` anchors the scan on the needle's **first byte**. `memchr` finds
+candidate positions a cache line at a time — glibc's is SIMD — and only a
+position that clears the anchor costs a compare of the tail. `str_rsearch` is
+the same scan backwards, for `rsplit` and `rpartition`.
+
+It is a constant-factor fix, not an asymptotic one. The worst case is still
+O(n*m) on a pattern like `"aaa...b"` in `"aaa...a"`, where every position
+anchors; a two-way/Crochemore-Perrin scan buys that case at the price of a
+preprocessing pass the short needles pyib actually sees would not repay. In C,
+on a 4 KB haystack with an 11-byte needle only at the end, 20k searches:
+**38.6 ms to 0.7 ms**.
+
+### `in` never reached the runtime at all
+
+The measurement that mattered. After the runtime fix, `sub in s` had barely
+moved — 148 ms to 141 ms — and callgrind said 58% of the program was still in
+`__memcmp_avx2_movbe`, with no `memchr` anywhere.
+
+`emit_string_contains` did not call `pyib_str_find`. It called
+`emit_string_find`, which built **the same naive scan as LLVM IR in the
+emitter** — 108 lines of it. Two implementations of one search: each with its
+own empty-needle and needle-longer-than-subject edge to get right, and only one
+of them reachable by a fix to the other.
+
+The emitted one is deleted. `sub in s` calls `pyib_str_find` like
+`s.index(sub)` already did.
+
+**The generalisable part is that this is finding 2's mistake, mirrored.**
+Finding 2 records that allocation performed by the *runtime* never appears in
+the caller's IR. This is the other direction: work the *emitter* performs never
+appears in the runtime, so fixing the runtime's copy of a routine leaves every
+caller the emitter serves itself untouched. When two places implement one
+operation, a measurement that does not move is the evidence — not proof the fix
+was wrong.
+
+### Two more, found while rewriting the callers
+
+* `rpartition` walked **forwards** to the last hit, and interned a fresh copy of
+  the remaining suffix on every step just to have something to hand
+  `pyib_str_find` — O(n*k) bytes allocated to answer a question that reads no
+  more than n. One backward scan now.
+* `rsplit` with an empty separator matched without advancing: `end` and `cursor`
+  both stayed put, so it appended an empty piece for ever. It answers like
+  `split` does, which is the divergence from CPython's `ValueError` already
+  documented there, and terminates.
+
+### Measured
+
+Median of 9, 4 KB subject whose only hit is at the end:
+
+| | before | after |
+|---|---|---|
+| `sub in s` | 140.9 ms | **2.1 ms** |
+| `s.replace(a, b)` | 331.9 ms | **12.8 ms** |
+| `s.split(sep)` | 62.5 ms | **37.1 ms** |
+
+### Verify
+
+The scans were checked against the loops they replace over every
+haystack/needle pair up to 7 and 4 bytes on a 3-letter alphabet, at every
+`from` and `before` offset: 396,880 pairs, no mismatch. That is the right
+instrument here — the edges are the empty needle, the needle longer than the
+subject, and a hit at the first or last offset, and an exhaustive sweep of
+small inputs reaches all of them where a timing test reaches none. The runtime
+tests carry the anchor's own cases: a needle that anchors everywhere and
+completes once, overlapping occurrences, and hits at both ends.
+
+---
+
+## Finding 7 — a dict probe called out of the file twice to compare two integers
+
+**Implemented.** callgrind on `benchmark_dict`, which is 87% dict machinery:
+
+```
+72,720,215 (35.08%)  pyib_dict_find
+41,388,454 (19.97%)  hash_at            <- pyib_hash_value, out of line in equal.c
+33,578,916 (16.20%)  pyib_deep_equal    <- one per successful lookup
+32,958,695 (15.90%)  pyib_dict_store
+26,395,828 (12.73%)  main
+```
+
+36% of the program in two calls that, for an int key, answer in about as many
+instructions as the call costs. Neither was inlined: they live in equal.c and
+the probe lives in containers.c.
+
+Both are settled at the probe now. `pyib_hash_key` takes the numeric arm inline
+and hands everything else on — a string still goes out of line, where it reads
+the hash its row caches (finding 3). `pyib_same_value` is equal tags with an
+equal payload, which is `pyib_deep_equal`'s own identity arm and the whole of
+its numeric arm.
+
+**The obligation runs one way, and that is what makes it safe.** A true answer
+from `pyib_same_value` implies `pyib_deep_equal` would say true. A false one
+implies nothing, so the call stays for what only it can answer: two strings with
+the same text under different ids, `1` against `True` — which must still be one
+key — and a NaN, which is unequal to itself and reaches the same answer either
+way.
+
+The mixer and the numeric hash **moved** into `pyib_rt.h` rather than being
+copied. `hash_at` calls the same `pyib_hash_double`, so there is one definition
+of what a number hashes to and the inline path cannot drift from the out-of-line
+one. Given finding 6, that is not a stylistic preference.
+
+| | before | after |
+|---|---|---|
+| `benchmark_dict` | 15.8 ms | **12.7 ms** (1.25x) |
+| `benchmark_dataset` | 1364.6 ms | **1234.5 ms** (1.11x) |
+
+This is orthogonal to the lead recorded below — that `benchmark_dict` probes the
+table four times an iteration. That one is about the *number* of probes; this is
+the cost of each. Both are still available.
+
+---
+
+## Finding 8 — the safepoint spilled its roots before asking whether to collect
+
+**Implemented.** This is the fallback finding 1 names and does not take: it
+drops the safepoint entirely from a loop whose body cannot allocate, which
+leaves the loops that *can* allocate paying in full. A module-body loop header
+made two kinds of call every iteration — a `pyib_gc_root_push` per live value,
+then `pyib_gc_safepoint`.
+
+The pushes exist only so that a collection can see what is live. On an
+iteration that cannot collect they are pure cost, and the safepoint they feed is
+a call that loads, compares, and resets a stack nothing pushed to. The header
+loads `pyib_gc_allocated` and `pyib_gc_threshold` and branches on
+`allocated >= threshold`; when it is not due, the sequence is a load, a compare
+and a branch not taken.
+
+`pyib_gc_threshold` had to leave collect.c, and two of its values now carry
+meaning the emitted test cannot work out for itself. `PYIB_GC_STRESS` pins it at
+**0**, which is how "collect at every safepoint" survives the check being
+inlined — the caller can only compare two integers, so stress has to be a
+threshold rather than a flag collect.c reads on its own. A collector that has
+disabled itself sets it to **INT32_MAX**. It also starts at 0 rather than 4096,
+which makes the arrangement self-bootstrapping: no initialiser can read an
+environment variable, so the first safepoint always enters collect.c and one
+trivial collection there settles the threshold for every later check.
+
+Correctness rests on nothing allocating between the test and the pushes — they
+are adjacent in one block — so a counter below the threshold at the test cannot
+have crossed it by the time the roots would have mattered.
+
+Median of 7, module-body loops of 6M iterations:
+
+| | before | after |
+|---|---|---|
+| a list built every iteration | 134.0 ms | 131.5 ms (1.02x) |
+| one built every millionth | 25.2 ms | **21.7 ms** (1.16x) |
+
+**The second is the shape this is for, and the first is why it is reported next
+to it.** Where the body allocates every time, the allocation dominates and the
+safepoint was never the cost; the win is only where the safepoint runs far more
+often than a collection is due. `loop_can_allocate` is syntactic, so a loop with
+one rare allocation carries a safepoint on every iteration.
+
+### Verify
+
+`run_compare.py` runs every program a second time under `PYIB_GC_STRESS=1`, so a
+collector that quietly stopped collecting is a failed test rather than a faster
+one. `memory_growth.py`'s per-allocation ratchet is the other half and reads
+what it read before: list 2.9 B/iter, dict 14.3, everything else 0.0.
+
+---
+
+---
+
 ## Sequencing
 
-**All five findings are done.** 1's cause was provable from the IR, which is why
+**All eight findings are done.** 1's cause was provable from the IR, which is why
 it was cheap. 2 needed a profiler, and its fix is the three checked facts above.
 3 and 4 came out of a different question — not "where is pyib slower than
 Codon" but "where is pyib barely faster than *CPython*", which is a signal the
@@ -527,10 +710,23 @@ IR to *find* — three control programs and a subtraction said where the time wa
 before anything was opened. The IR was then read to say what the time was
 *spent on*, which is the order the other four arrived at the hard way.
 
-None of the five is urgent by `TODO.md`'s ordering rule — a slow correct answer
+6, 7 and 8 came from a fourth question, and the cheapest one yet: **read the
+runtime looking for an operation whose cost is not the one its caller would
+guess.** 6 was a `memcmp` per byte of haystack, visible in the source without
+running anything. 7 was callgrind on the one benchmark that is almost entirely
+one data structure. 8 needed no measurement to find at all — finding 1 had
+already written it down as the fallback it did not take.
+
+6 is also where the method from finding 2 paid off in reverse, and the
+paragraph there is the one worth keeping: two implementations of one operation
+mean a fix to either leaves the other's callers untouched, and the evidence is a
+measurement that does not move.
+
+None of the eight is urgent by `TODO.md`'s ordering rule — a slow correct answer
 beats a fast wrong one — but all are large, cheap and bounded, which most
 performance work is not. 4 turned out to carry three wrong answers with it,
-which moved that half of it to the front of the queue on its own.
+which moved that half of it to the front of the queue on its own, and 6 turned
+up a `rsplit` that did not terminate on an empty separator.
 
 ---
 
