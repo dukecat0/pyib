@@ -177,6 +177,39 @@ static const char *image_name_of(double img){
     return pyib_image_names[id];
 }
 
+/* A global Tcl variable, read and written through the object API.
+ *
+ * Not `Tcl_SetVar`/`Tcl_GetVar`, and the reason is a link error that names a
+ * symbol appearing nowhere in this file. Both are *macros*: `Tcl_SetVar`
+ * expands to `Tcl_SetVar2(interp, name, NULL, ...)` and `Tcl_GetVar` to
+ * `Tcl_GetVar2`. Those two are slots 238 and 176 of the stub table -- the old
+ * range -- and Tcl 9 keeps them reachable only through the stubs, not as
+ * exported symbols of the shared library. A build that does not define
+ * `USE_TCL_STUBS` compiles clean against Tcl 9's headers and then fails at the
+ * linker with "undefined reference to `Tcl_SetVar2'", which is what CI saw.
+ *
+ * `Tcl_SetVar2Ex` and `Tcl_GetVar2Ex` are slots 317 and 306, the object-based
+ * API Tcl 9 exports normally, and they have existed since 8.5 -- so one
+ * spelling serves both. `part2` is NULL for a scalar, exactly as the macros
+ * passed it.
+ *
+ * `Tcl_NewStringObj` copies the bytes, so the caller's buffer is its own
+ * afterwards, and a fresh object arrives with a reference count of zero:
+ * `Tcl_SetVar2Ex` retains it on success and releases it on failure, which is
+ * why nothing here adjusts the count itself. */
+static void set_global_var(const char *name, const char *value) {
+    Tcl_SetVar2Ex(pyib_interp, name, NULL, Tcl_NewStringObj(value, -1),
+                  TCL_GLOBAL_ONLY);
+}
+
+/* The variable's string, or NULL when it is not set. The bytes belong to the
+ * object the interpreter holds, so they are read before anything else touches
+ * that variable -- which is what every caller does. */
+static const char *get_global_var(const char *name) {
+    Tcl_Obj *held = Tcl_GetVar2Ex(pyib_interp, name, NULL, TCL_GLOBAL_ONLY);
+    return held ? Tcl_GetString(held) : NULL;
+}
+
 double pyib_var_new(double value, int32_t tag) {
     ensure_interp();
     int32_t id = var_grow();
@@ -189,25 +222,25 @@ double pyib_var_new(double value, int32_t tag) {
         char *copy = malloc((size_t)len + 1);
         memcpy(copy, s, (size_t)len);
         copy[len] = '\0';
-        Tcl_SetVar(pyib_interp, name, copy, TCL_GLOBAL_ONLY);
+        set_global_var(name, copy);
         free(copy);
     } else if (tag == PYIB_TAG_INT) {
         char buf[32];
         snprintf(buf, sizeof(buf), "%d", (int)value);
-        Tcl_SetVar(pyib_interp, name, buf, TCL_GLOBAL_ONLY);
+        set_global_var(name, buf);
     } else if (value != 0.0 || tag != 0) {
         char buf[32];
         pyib_format_number(buf, value);
-        Tcl_SetVar(pyib_interp, name, buf, TCL_GLOBAL_ONLY);
+        set_global_var(name, buf);
     } else {
-        Tcl_SetVar(pyib_interp, name, "", TCL_GLOBAL_ONLY);
+        set_global_var(name, "");
     }
     return (double)id;
 }
 
 double pyib_var_get(double var) {
     const char *name = var_name_of(var);
-    const char *val = Tcl_GetVar(pyib_interp, name, TCL_GLOBAL_ONLY);
+    const char *val = get_global_var(name);
     if (!val) val = "";
     return pyib_str_new(val, (int32_t)strlen(val));
 }
@@ -220,16 +253,16 @@ void pyib_var_set(double var, double value, int32_t tag) {
         char *copy = malloc((size_t)len + 1);
         memcpy(copy, s, (size_t)len);
         copy[len] = '\0';
-        Tcl_SetVar(pyib_interp, name, copy, TCL_GLOBAL_ONLY);
+        set_global_var(name, copy);
         free(copy);
     } else if (tag == PYIB_TAG_INT) {
         char buf[32];
         snprintf(buf, sizeof(buf), "%d", (int)value);
-        Tcl_SetVar(pyib_interp, name, buf, TCL_GLOBAL_ONLY);
+        set_global_var(name, buf);
     } else {
         char buf[32];
         pyib_format_number(buf, value);
-        Tcl_SetVar(pyib_interp, name, buf, TCL_GLOBAL_ONLY);
+        set_global_var(name, buf);
     }
 }
 
