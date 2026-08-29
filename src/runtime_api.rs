@@ -1008,6 +1008,38 @@ mod tests {
         assert_eq!(pieces(unsafe { pyib_str_rsplit(a_b_c, comma) }), ["a", "b", "c"]);
         assert_eq!(pieces(unsafe { pyib_str_rsplit(a_gap_b, comma) }), ["a", "", "b"]);
         assert_eq!(pieces(unsafe { pyib_str_rsplit(hello, comma) }), ["hello"]);
+        // An empty separator matched without advancing, so this appended an
+        // empty piece for ever. It answers like `split` does now -- the same
+        // documented divergence from CPython's ValueError, and a terminating
+        // one.
+        assert_eq!(pieces(unsafe { pyib_str_rsplit(hello, empty) }), ["hello"]);
+
+        // The scans anchor on the needle's first byte, so the cases that
+        // matter are the ones where the anchor hits and the rest does not.
+        // "aab" in "aaab": every position anchors on 'a' and only the last
+        // completes.
+        let aaab = unsafe { pyib_str_new(b"aaab".as_ptr(), 4) };
+        let aab = unsafe { pyib_str_new(b"aab".as_ptr(), 3) };
+        assert_eq!(unsafe { pyib_str_find(aaab, aab) }, 1.0);
+        assert_eq!(unsafe { pyib_str_count(aaab, aab) }, 1.0);
+        // A needle longer than the subject anchors nowhere.
+        assert_eq!(unsafe { pyib_str_find(aab, aaab) }, -1.0);
+        assert_eq!(unsafe { pyib_str_count(aab, aaab) }, 0.0);
+        // Overlapping occurrences are counted the non-overlapping way, and the
+        // step past a hit must not miss the one that follows it.
+        let aaaa = unsafe { pyib_str_new(b"aaaa".as_ptr(), 4) };
+        let aa = unsafe { pyib_str_new(b"aa".as_ptr(), 2) };
+        assert_eq!(unsafe { pyib_str_count(aaaa, aa) }, 2.0);
+        assert_eq!(text(unsafe { pyib_str_replace(aaaa, aa, big_l) }), "LL");
+        // A hit at the very start and one at the very end, which are the two
+        // offsets an off-by-one in the anchored scan loses first.
+        let bab = unsafe { pyib_str_new(b"bab".as_ptr(), 3) };
+        let b_one = unsafe { pyib_str_new(b"b".as_ptr(), 1) };
+        assert_eq!(unsafe { pyib_str_find(bab, b_one) }, 0.0);
+        assert_eq!(unsafe { pyib_str_count(bab, b_one) }, 2.0);
+        assert_eq!(pieces(unsafe { pyib_str_rsplit(bab, b_one) }), ["", "a", ""]);
+        assert_eq!(pieces(unsafe { pyib_str_split(bab, b_one) }), ["", "a", ""]);
+        assert_eq!(pieces(unsafe { pyib_str_rpartition(bab, b_one) }), ["ba", "b", ""]);
 
         // splitlines on the three terminators, terminator dropped or kept. The
         // boundary rule is CPython's `stringlib_splitlines`: a trailing newline
