@@ -141,22 +141,35 @@ double pyib_random_randrange(double start, double stop, double step, int32_t has
             exit(1);
         }
     }
+    /* The span and the count are computed *unsigned* throughout, and that is
+     * not tidiness. `randrange(2**63 - 1)` saturates `e` to INT64_MAX, so
+     * `e - s + st - 1` overflowed a signed int64 one step before the division
+     * would have brought it back -- undefined behaviour, which an ordinary
+     * build quietly got away with and the sanitizer build caught on Codon's
+     * `go`. Unsigned wraparound is defined, the span between any two int64
+     * bounds fits a uint64 exactly, and the ceiling division is written
+     * `q + (rem != 0)` so no intermediate can overflow either. */
     if (st > 0) {
         if (s >= e) {
             fprintf(stderr, "pyib: randrange() empty range\n");
             exit(1);
         }
-        int64_t n = (e - s + st - 1) / st;
-        uint64_t r = xorshift64() % (uint64_t)n;
-        return (double)(s + (int64_t)r * st);
+        uint64_t span = (uint64_t)e - (uint64_t)s;
+        uint64_t step = (uint64_t)st;
+        uint64_t n = span / step + (span % step != 0);
+        uint64_t r = xorshift64() % n;
+        return (double)(int64_t)((uint64_t)s + r * step);
     } else {
         if (s <= e) {
             fprintf(stderr, "pyib: randrange() empty range\n");
             exit(1);
         }
-        int64_t n = (s - e - st - 1) / (-st);
-        uint64_t r = xorshift64() % (uint64_t)n;
-        return (double)(s + (int64_t)r * st);
+        uint64_t span = (uint64_t)s - (uint64_t)e;
+        /* Negating INT64_MIN overflows; negating it as a uint64 does not. */
+        uint64_t step = 0u - (uint64_t)st;
+        uint64_t n = span / step + (span % step != 0);
+        uint64_t r = xorshift64() % n;
+        return (double)(int64_t)((uint64_t)s - r * step);
     }
 }
 
