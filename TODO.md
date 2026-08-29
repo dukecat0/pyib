@@ -36,7 +36,7 @@ a workaround; a wrong answer costs them a day and they may never find out.
 cargo build --release
 cargo test -- --test-threads=1     # single-threaded: the tests share the runtime's tables
 python3.12 tests/run_compare.py    # the differential suite
-python3.12 tests/memory_growth.py  # the allocation ratchet, twenty shapes
+python3.12 tests/memory_growth.py  # the allocation ratchet, twenty-two shapes
 python3.12 tests/codon_compare.py  # the external corpus, currently 11 of 13
 make compare-mem                   # CPython vs pyib vs Codon, peak RSS
 ```
@@ -180,16 +180,15 @@ the ratchet did not have, not by a test going red.
 
 ## Two things that are true right now and worth not losing
 
-**Two unbounded leaks are known, and both are in `MEMORY.md`'s *The open leaks*
-with their measurements.** An exception raised in a loop *inside a function* is
-never reclaimed (161 B/iter; the same loop at module level is flat now that the
-exception table recycles); and widgets leak ~1.8 KB each even with `.destroy()`
-called (P0 #19). The third -- a container of elements the *runtime* allocated,
-`str.split()`, which was the largest at 193 MB on
-`tests/benchmark_dataset.py` -- is fixed: MEMORY.md, *Deep ownership*.
-Everything else measures flat: twenty shapes in `tests/memory_growth.py`, ten
-of them added when leaks were found by probing shapes the ratchet did not
-have.
+**One unbounded leak is known, and it is in `MEMORY.md`'s *The open leak* with
+its measurements:** widgets leak ~1.8 KB each even with `.destroy()` called
+(P0 #19). The other two are fixed -- a container of elements the *runtime*
+allocated (`str.split()`, which was the largest at 193 MB on
+`tests/benchmark_dataset.py`): MEMORY.md, *Deep ownership*; and an exception
+raised in a loop *inside a function* (152 B/iter): MEMORY.md, *The handler's
+end*. Everything else measures flat: twenty-two shapes in
+`tests/memory_growth.py`, twelve of them added when leaks were found by probing
+shapes the ratchet did not have.
 
 The generalisable finding from the first round of that work: **the collector's
 threshold counts allocations the runtime made**, so anything allocated by

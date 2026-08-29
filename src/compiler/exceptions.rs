@@ -1551,6 +1551,122 @@ pub(crate) fn emit_catch_current<'ctx>(
     ))
 }
 
+/// Hand the row of the exception a handler just finished with back to its free
+/// list, and free the args tuple that was built with it.
+///
+/// MEMORY.md's first open leak, and the mirror of `emit_new_exception_function`:
+/// the exception table is the *generated module's*, so a release is emitted
+/// rather than called. What is written here has to agree with `sweep_exceptions`
+/// in `runtime/collect.c`, the only other writer of this free list -- a negative
+/// code marks the row dead, the generation is bumped so an id issued against
+/// this occupant fails its check, and the row goes on the list whose head is
+/// biased by one. Order matters: bump, then push (MEMORY.md invariant 2).
+///
+/// Emitted only at an `ExcHandled` that `escape::handled_exceptions` accepted,
+/// which is where the proof lives. Two things are deliberately *not* freed:
+///
+/// * the **message**, because `emit_exception_message` hands back the argument
+///   itself when it is already a string, so `raise ValueError(text)` stores a
+///   row the caller still owns;
+/// * the **cause**, which is another instance with its own life.
+///
+/// The args tuple is different: `emit_construct_exception` builds it here, for
+/// this instance, and nothing else can name it once `.args` is refused --
+/// which is condition 2 of the proof. Releasing a list is shallow, so what the
+/// program put *in* the tuple is untouched.
+pub(crate) fn emit_release_handled_exception<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<(), String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "no current function to release a handled exception in".to_owned())?;
+    let id = state
+        .builder
+        .build_load(state.i32_type, state.exc_current_value_ptr, "handled_value")
+        .map_err(builder_error)?
+        .into_int_value();
+    let code = emit_exc_field(state, state.exc_codes_ptr, id, "handled_code")?;
+    // Already on the free list. The analysis says this cannot happen; the check
+    // is here for the same reason `pyib_str_release` has one, and it is the
+    // cheap half of MEMORY.md invariant 1 -- a row pushed twice would be handed
+    // out twice, and two live instances sharing a row is a wrong answer rather
+    // than a leak.
+    let live = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::SGE,
+            code,
+            state.i32_type.const_zero(),
+            "handled_row_live",
+        )
+        .map_err(builder_error)?;
+    let release_bb = state.context.append_basic_block(function, "exc_release");
+    let after_bb = state.context.append_basic_block(function, "exc_released");
+    state
+        .builder
+        .build_conditional_branch(live, release_bb, after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(release_bb);
+    let args = emit_exc_value_field(state, state.exc_args_ptr, id, "handled_args")?;
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_release_value"),
+            &[args.into(), tag_const(state, TAG_TUPLE).into()],
+            "",
+        )
+        .map_err(builder_error)?;
+    let code_slot = emit_exc_field_ptr(state, state.exc_codes_ptr, id, "handled_code_slot")?;
+    state
+        .builder
+        .build_store(code_slot, state.i32_type.const_all_ones())
+        .map_err(builder_error)?;
+    let gen_slot = emit_exc_field_ptr(state, state.exc_gens_ptr, id, "handled_gen_slot")?;
+    let generation = state
+        .builder
+        .build_load(state.i32_type, gen_slot, "handled_gen")
+        .map_err(builder_error)?
+        .into_int_value();
+    let bumped = state
+        .builder
+        .build_int_add(generation, state.i32_type.const_int(1, false), "handled_gen_next")
+        .map_err(builder_error)?;
+    let masked = state
+        .builder
+        .build_and(
+            bumped,
+            state.i32_type.const_int(ID_GEN_MASK, false),
+            "handled_gen_masked",
+        )
+        .map_err(builder_error)?;
+    state.builder.build_store(gen_slot, masked).map_err(builder_error)?;
+    let head = state
+        .builder
+        .build_load(state.i32_type, state.exc_free_head_ptr, "handled_free_head")
+        .map_err(builder_error)?
+        .into_int_value();
+    let link_slot = emit_exc_field_ptr(state, state.exc_links_ptr, id, "handled_link_slot")?;
+    state.builder.build_store(link_slot, head).map_err(builder_error)?;
+    let biased = state
+        .builder
+        .build_int_add(id, state.i32_type.const_int(1, false), "handled_free_next")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(state.exc_free_head_ptr, biased)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(after_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(after_bb);
+    Ok(())
+}
+
 /// The class code a name resolves to, builtin or user-defined, or `None` when
 /// the name is not an exception class here.
 pub(crate) fn exception_class_code(

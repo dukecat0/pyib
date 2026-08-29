@@ -254,6 +254,7 @@ pub struct Program {
     origins: HashMap<String, Origins>,
     receivers: escape::Receivers,
     fresh: escape::Fresh,
+    keeps_exceptions: bool,
 }
 
 impl Program {
@@ -352,6 +353,9 @@ impl Program {
             // borrowed.
             receivers: escape::Receivers::Unknown,
             fresh: escape::Fresh::Unknown,
+            // Until every unit's tags are in, the safe answer is that something
+            // does -- it is only read after the loop below fills them in.
+            keeps_exceptions: true,
         };
 
         // A global's type is whatever any unit writes to it, and a parameter's
@@ -491,6 +495,19 @@ impl Program {
         // may be given away depends on whether `__init__` kept it, which is a
         // receiver question. One direction only, so no fixpoint between them.
         program.fresh = fresh_returns(&program, symbols);
+        // Whether any unit anywhere keeps an exception instance past the frame
+        // that handles it. One `true` in the whole program disables the release
+        // in every unit -- see `escape::keeps_exceptions` for why the question
+        // has to be asked this way round.
+        program.keeps_exceptions = program.entries.iter().any(|entry| match &entry.lowered {
+            Lowered::Ok { func, tags, .. } => escape::keeps_exceptions(func, tags),
+            // A unit that did not lower has no body to read, so the honest
+            // answer about it is "might" -- unless it cannot raise or catch at
+            // all, which nothing here can tell. Refusals are rare and the cost
+            // is only the optimisation.
+            Lowered::Refused { .. } => true,
+            Lowered::Skipped { .. } => false,
+        });
 
         program
     }
@@ -654,6 +671,17 @@ impl Program {
     /// the frame that built it. Everything not named is assumed to keep it.
     pub fn receivers(&self) -> &escape::Receivers {
         &self.receivers
+    }
+
+    /// Whether any unit puts an exception instance somewhere that outlives the
+    /// frame that handles it.
+    ///
+    /// The whole-program half of MEMORY.md's first open leak: a handler may only
+    /// release what it caught if *nothing* anywhere kept a name for it, because
+    /// the frame that raised it is usually not the frame that catches it. See
+    /// `escape::keeps_exceptions`.
+    pub fn keeps_exceptions(&self) -> bool {
+        self.keeps_exceptions
     }
 
     /// Which methods provably hand back an allocation the caller may own.

@@ -11,9 +11,10 @@ collector*. This file is what it does now and how to change it safely.
   was removed.
 - Every table recycles its rows, the exception table included: it was the last
   one that did not, and its rows are swept now.
-- **Two known unbounded leaks remain — see *The open leaks* below.** Neither is
-  in the ratchet, which is why they survived. The third, a container of values
-  the runtime allocated, is fixed: see *Deep ownership* under Layer 0.
+- **One known unbounded leak remains — see *The open leaks* below.** It is not
+  in the ratchet, which is why it survived. Two others are fixed: a container of
+  values the runtime allocated (*Deep ownership* under Layer 0), and an
+  exception raised in a loop inside a function (*The handler's end*, below it).
 - Goal, met for every shape the ratchet covers:
   `peak memory = peak live data + garbage in the current region chain`.
   A program that retains data still grows. That is correct.
@@ -43,6 +44,8 @@ allocates and drops one value, at 50k through 1.6M iterations:
 | `element_param_in_fn` | 0.0 | 5.0 |
 | `split_in_fn` | 0.0 | 5.0 |
 | `split_iter_in_fn` | 0.0 | 5.0 |
+| `exception_in_fn` | 0.0 | 5.0 |
+| `exception_from_callee_in_fn` | 0.0 | 5.0 |
 
 The `_in_call` / `_in_fn` shapes are function-scoped and reach 0.0 — layer 0
 alone. The first three are module-level, which only the collector reaches, and
@@ -55,26 +58,19 @@ probed rather than trusted; every one of them grew without bound at the time.
 What the five have in common is in *Untracked intermediates* below; `exception`
 was the last table that could not hand a row back at all.
 
-## The open leaks
+## The open leak
 
-Two shapes grow without bound, and no ratchet shape covers either — which is why
-they survived a round of probing that fixed twelve others. A third, a container
-whose elements the runtime allocated, was here until `escape::deep_owned`; it is
-*Deep ownership* under Layer 0 now, and `split_in_fn` / `split_iter_in_fn` are
-its ratchet.
+One shape grows without bound, and no ratchet shape covers it — which is why it
+survived a round of probing that fixed twelve others. Two others were here:
 
-### 1. An exception raised in a loop inside a function is never reclaimed
+* a container whose elements the runtime allocated, until `escape::deep_owned`
+  — *Deep ownership* under Layer 0, with `split_in_fn` / `split_iter_in_fn` as
+  its ratchet;
+* an exception raised in a loop inside a function, until
+  `escape::handled_exceptions` — *The handler's end*, with `exception_in_fn` /
+  `exception_from_callee_in_fn` as its ratchet.
 
-The exception table recycles now, but only the collector hands a row back, and a
-loop inside a function reaches no safepoint: **161 B/iter**, linear, where the
-same loop at module level is flat. Nothing cheaper will reach it — a region
-cannot, because the instance leaves the frame that built it through the unwind
-(`Reason::Raised` in `escape.rs`) and is commonly caught in a *different* frame
-than it was raised in. Reclaiming it means a release where a handler ends,
-guarded by an analysis that can prove the instance is dead at that point:
-neither stored, nor re-raised, nor still named by `pyib_exc_current_value`.
-
-### 2. Widgets
+### Widgets
 
 `runtime/tcl.c` has a free list but no collector integration, and a widget
 created and destroyed in a loop leaks — **with `.destroy()` called**:
@@ -260,6 +256,80 @@ appended to, a list handed to a callee. Its counts are large enough that
 released rows are handed out again many times over, which is what turns a
 mistaken release into a wrong answer rather than a leak nobody notices — with
 the escape check removed, its first line traps at `pyib_id_index_checked`.
+
+### The handler's end
+
+MEMORY.md's first open leak, and the one reclamation in the compiler that is
+neither a region nor a rebind. `try: ... except E as e:` in a loop inside a
+function cost **152 B an iteration** and grew without bound: the exception table
+recycles, but only the collector hands a row back, and a loop inside a function
+reaches no safepoint.
+
+A region cannot reach it, which is what made it look unfixable. The instance
+leaves the frame that built it through the unwind (`Reason::Raised`), and the
+frame that catches it is usually not the frame that made it — so there is no
+site whose rollback owns it.
+
+What there is instead is a **point**. `ExcHandled` is `POP_EXCEPT`, where the
+handler finishes normally, and Python's own answer is that the exception dies
+there — it is why CPython emits `del e` immediately after one.
+`escape::handled_exceptions` returns the `ExcHandled` sites where that is
+provably true, and `emit_release_handled_exception` in `exceptions.rs` is the
+release: the args tuple, then the row onto the free list, written to agree with
+`sweep_exceptions` in `collect.c`, which is the only other writer of it.
+
+Five conditions, and the first is not like the others:
+
+0. **No unit anywhere keeps an exception.** The frame that raised it may have
+   put a name somewhere before the unwind, and the handler cannot see that:
+
+   ```python
+   kept = []
+   def boom():
+       err = ValueError("x")
+       kept.append(err)
+       raise err
+   ```
+
+   That program printed the *third* exception's message for the first, which is
+   how the condition was found. So it is a whole-program fact —
+   `escape::keeps_exceptions` per unit, joined by `Program::keeps_exceptions`,
+   and one `true` anywhere turns the release off everywhere. Deliberately a
+   syntactic scan rather than a propagation: the question is not "does this
+   instance escape" but "does this program ever put an exception anywhere", and
+   almost no program does.
+1. **Nothing kept it here** — every carrier is a value the ordinary propagation
+   does not mark, with the `Catch` seeding suppressed the way `deep_owned`
+   suppresses a subscript's.
+2. **Nothing read `.args`.** The args tuple is built with the instance and
+   released with it.
+3. **No name survives the point**, walked forward from the site: a path ends at
+   the next `Catch`, which is where the runtime's currently-handled slot and
+   every carrier are overwritten.
+4. **Nothing re-raises it** before that same `Catch`. This is what refuses the
+   cleanup block every `try` ends with, whose shape is `catch`, `handled`,
+   `reraise`.
+
+**What it refuses, and what that costs.** Condition 0 is a blunt instrument by
+design, and the bluntest edge of it is a module-level handler: at module scope
+`except ValueError as e` binds a *global*, and a global holding an exception is
+exactly what the scan is looking for — so one of those anywhere turns the
+release off for every function in the program. It is not obviously fixable by
+being cleverer about that store, either, because the tag of a global is a
+*join*: `e` is joined with the `None` the handler clears it to, so an exception
+read back out of one is `Top` and the scan cannot recognise it in the function
+that stashes it. What makes the trade acceptable rather than merely safe is that
+a module-level handler does not leak in the first place — a module-body loop
+reaches a safepoint, which is the whole reason this leak was function-only. The
+cost is a program that has both, and it pays it as the leak it had before.
+
+Two things are deliberately **not** released with the row. The **message** may
+be borrowed — `emit_exception_message` hands back the argument itself when it is
+already a string, so `raise ValueError(text)` stores a row the caller owns — and
+the **cause** is another instance with its own life. A raise whose message is
+*built* (`raise ValueError("v" + str(i))`) therefore still grows, by the string
+rather than by the exception: 188 B/iter became 38, and `escape::analyse` says
+so with an ordinary growth note naming the string.
 
 ### Untracked intermediates
 
@@ -452,7 +522,7 @@ arm, a sweep loop and one ratchet shape. Read that one first.
 ```bash
 cargo test -- --test-threads=1     # shared runtime tables; must be single-threaded
 python3.12 tests/run_compare.py    # a reclamation bug that frees something live shows up here
-python3.12 tests/memory_growth.py  # the ratchet: twenty shapes, per-iteration ceilings
+python3.12 tests/memory_growth.py  # the ratchet: twenty-two shapes, per-iteration ceilings
 PYIB_GC_STRESS=1 python3.12 tests/run_compare.py
 ```
 

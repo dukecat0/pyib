@@ -384,6 +384,45 @@ SPLIT_ITER_IN_FN = (
     "print(work({count}))\n"
 )
 
+# `try: raise ... except ... as e:` in a loop *inside a function*, where no
+# safepoint runs. The exception table recycles, but only the collector handed a
+# row back, so this grew by 152 B an iteration without bound -- MEMORY.md's
+# first open leak, and the one a region could never reach, since the instance
+# leaves the frame that built it through the unwind.
+#
+# Two spellings, because the proof has to reach both: one that binds the
+# instance to a name and one that does not, and the bound one is the shape
+# whose local the handler has to be seen clearing.
+EXCEPTION_IN_FN = (
+    "def work(n):\n"
+    "    total = 0\n"
+    "    for i in range(n):\n"
+    "        try:\n"
+    "            raise ValueError(\"boom\")\n"
+    "        except ValueError as e:\n"
+    "            total = total + len(str(e))\n"
+    "    return total\n"
+    "\n"
+    "print(work({count}))\n"
+)
+# Raised in another frame, which is where most exceptions come from and the
+# case with no site in the catching function at all.
+EXCEPTION_FROM_CALLEE_IN_FN = (
+    "def boom():\n"
+    "    raise ValueError(\"boom\")\n"
+    "\n"
+    "def work(n):\n"
+    "    total = 0\n"
+    "    for i in range(n):\n"
+    "        try:\n"
+    "            boom()\n"
+    "        except ValueError:\n"
+    "            total = total + 1\n"
+    "    return total\n"
+    "\n"
+    "print(work({count}))\n"
+)
+
 SHAPES_WHOLE_PROGRAM: dict[str, str] = {
     "generator_in_loop": GENERATOR_SCOPED,
     "abandoned_generators": ABANDONED_GENERATOR,
@@ -410,6 +449,8 @@ SHAPES_WHOLE_PROGRAM: dict[str, str] = {
     "element_param_in_fn": ELEMENT_PARAM_IN_FN,
     "split_in_fn": SPLIT_IN_FN,
     "split_iter_in_fn": SPLIT_ITER_IN_FN,
+    "exception_in_fn": EXCEPTION_IN_FN,
+    "exception_from_callee_in_fn": EXCEPTION_FROM_CALLEE_IN_FN,
 }
 
 # The one ceiling table. Regions and id reuse run on every build now, and these
@@ -517,6 +558,14 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
     # here as a number.
     "split_in_fn": 5.0,
     "split_iter_in_fn": 5.0,
+    # 0.0 B/iter (8.6MB flat), against 152 B/iter and 245MB at 1.6M while only
+    # the collector could hand an exception row back. Like the two above, the
+    # ceiling guards something sharper than a leak: the release is sound only
+    # while `escape::handled_exceptions` refuses every shape that lets an
+    # instance out, and `tests/exception_kept.py` is where widening it shows up
+    # as a wrong answer.
+    "exception_in_fn": 5.0,
+    "exception_from_callee_in_fn": 5.0,
 }
 
 # Below this the slope is noise rather than a leak, and the shape of the line

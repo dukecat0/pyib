@@ -1466,8 +1466,24 @@ fn compile_units_inner(
             func,
             tags,
         );
+        // An exception this function's handlers hand back is not a growth site
+        // either. Asked of the function rather than of the site, because what
+        // reclaims one is the *handler* that catches it and the pass that
+        // decides that names program points, not allocations: a function with a
+        // releasing handler reclaims on the path a loop actually takes, and one
+        // with none keeps the note. See `escape::handled_exceptions`.
+        let releases_exceptions = !crate::ir::escape::handled_exceptions(
+            func,
+            tags,
+            ir_program.receivers(),
+            ir_program.keeps_exceptions(),
+        )
+        .is_empty();
         for site in crate::ir::escape::analyse(func, tags, ir_program.receivers()) {
             if !site.grows() || unboxed.contains(&site.value) {
+                continue;
+            }
+            if releases_exceptions && site.what == "exception" {
                 continue;
             }
             let offset = func

@@ -1657,6 +1657,7 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         program.degen(&unit.name),
         program.receivers(),
         program.fresh(),
+        program.keeps_exceptions(),
     )?;
     Ok(None)
 }
@@ -2203,6 +2204,10 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // can be owned by the caller rather than by nobody. The second
     // whole-program fact, and what makes `p = p.shifted(...)` reclaimable.
     fresh: &ir::escape::Fresh,
+    // Whether any unit in the program keeps an exception past the handler that
+    // caught it, which is what decides whether a finished handler may release
+    // one -- see `escape::keeps_exceptions`.
+    keeps_exceptions: bool,
 ) -> Result<(), String> {
     let function = *state
         .functions
@@ -2367,6 +2372,10 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // The complex values whose readers all take the two parts, so no row is
     // built for them at all -- see `unboxed_complexes`.
     let unboxed_complex = unboxed_complexes_in(state, module, func, tags);
+    // Where a finished handler may hand its exception's row back. MEMORY.md's
+    // first open leak; `escape::handled_exceptions` carries the proof.
+    let released_exceptions =
+        ir::escape::handled_exceptions(func, tags, receivers, keeps_exceptions);
     let mut region = frame_region(state, func, tags, receivers, fresh, module)?;
     for call in call_loops.keys() {
         region.temporaries.remove(call);
@@ -2573,12 +2582,13 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             emit_safepoint(state, &values, &block.params, &extra)?;
         }
 
-        for inst in &block.insts {
+        for (at, inst) in block.insts.iter().enumerate() {
             emit_inst(
                 state,
                 &mut scratch,
                 func,
                 inst,
+                (ir::BlockId(index as u32), at),
                 &region,
                 &slots,
                 &mut values,
@@ -2591,6 +2601,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 &mut index_loops,
                 &unboxed_complex,
                 &mut complex_parts,
+                &released_exceptions,
                 origins,
                 tags,
                 degen,
@@ -3349,6 +3360,9 @@ fn emit_inst<'ctx>(
     scratch: &mut UnitState<'ctx>,
     func: &ir::Func,
     inst: &ir::Inst,
+    // Where this instruction sits, which `released_exceptions` names its sites
+    // by: an `ExcHandled` is a program point rather than a value.
+    (block_id, inst_index): (ir::BlockId, usize),
     region: &FrameRegion<'ctx>,
     slots: &[Slot<'ctx>],
     values: &mut HashMap<ir::ValueId, RuntimeValue<'ctx>>,
@@ -3370,6 +3384,9 @@ fn emit_inst<'ctx>(
     // pairs standing in for them. See `unboxed_complexes`.
     unboxed_complex: &HashSet<ir::ValueId>,
     complex_parts: &mut HashMap<ir::ValueId, (FloatValue<'ctx>, FloatValue<'ctx>)>,
+    // The `ExcHandled` sites where the exception being handled may be released
+    // -- see `escape::handled_exceptions`.
+    released_exceptions: &std::collections::BTreeSet<(ir::BlockId, usize)>,
     origins: &ir::origin::Origins,
     tags: &ir::tags::TagInfo,
     degen: Option<&ir::degen::Degen>,
@@ -6920,7 +6937,18 @@ fn emit_inst<'ctx>(
                 RuntimeValue::new(as_float, tag_const(state, TAG_BOOL)),
             );
         }
-        ir::Inst::ExcHandled => store_exc_type(state, state.i32_type.const_zero())?,
+        ir::Inst::ExcHandled => {
+            store_exc_type(state, state.i32_type.const_zero())?;
+            // The handler finished, and at the sites `handled_exceptions`
+            // accepted that is where the instance dies -- MEMORY.md's first
+            // open leak. The set is a program *point* rather than a value,
+            // because what the release names is the runtime's
+            // currently-handled slot; the proof that nothing else names it is
+            // in `escape.rs`.
+            if released_exceptions.contains(&(block_id, inst_index)) {
+                emit_release_handled_exception(state)?;
+            }
+        }
     }
     Ok(())
 }
