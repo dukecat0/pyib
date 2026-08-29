@@ -16,10 +16,11 @@
 /* Floats, ints and bools compare across tags, so `True == 1` and `1 == 1.0`
  * as in Python. All three keep their value in the payload as a double, so the
  * comparison is the payload compare it always was -- the split is of type, not
- * of storage. */
-static bool is_numeric_tag(int32_t tag) {
-    return tag == PYIB_TAG_FLOAT || tag == PYIB_TAG_INT || tag == PYIB_TAG_BOOL;
-}
+ * of storage.
+ *
+ * In pyib_rt.h, because a probe testing the same thing inline must be testing
+ * the same predicate. This is the local spelling of it. */
+#define is_numeric_tag pyib_is_numeric_tag
 
 /* Two lists, or two tuples: same length, then element-wise. Elements recurse,
  * which is what makes nesting work.
@@ -228,29 +229,11 @@ int32_t pyib_value_cmp(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag)
  * is a lookup that silently misses. Every arm below is forced by the arm of
  * `pyib_deep_equal` it sits under; moving one means moving the other. */
 
-static uint32_t mix32(uint64_t bits) {
-    /* splitmix64's finaliser, folded to 32 bits. Doubles holding small integers
-     * differ only in a few high bits, and those are exactly what dict keys tend
-     * to be, so the low bits the probe uses have to come from a mix rather than
-     * from the payload directly. */
-    bits ^= bits >> 30;
-    bits *= 0xbf58476d1ce4e5b9ULL;
-    bits ^= bits >> 27;
-    bits *= 0x94d049bb133111ebULL;
-    bits ^= bits >> 31;
-    return (uint32_t)(bits ^ (bits >> 32));
-}
-
-static uint32_t hash_double(double value) {
-    /* `0.0 == -0.0` while their bit patterns differ, so the sign of zero cannot
-     * reach the mix. */
-    if (value == 0.0) {
-        value = 0.0;
-    }
-    uint64_t bits;
-    memcpy(&bits, &value, sizeof bits);
-    return mix32(bits);
-}
+/* The mixer and the numeric hash moved to pyib_rt.h, so that a dict or set
+ * probe can take the numeric case without a call into this file. These two
+ * names are kept as the local spelling of them; there is one definition. */
+#define mix32 pyib_hash_mix32
+#define hash_double pyib_hash_double
 
 /* Depth bound for the recursive arms.
  *

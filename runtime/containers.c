@@ -904,9 +904,17 @@ static int32_t dict_find_hashed(int32_t id, double key, int32_t key_tag, uint32_
         }
         /* The stored hash settles almost every mismatch without touching the
          * key at all, which is what makes the rare `pyib_deep_equal` call
-         * affordable -- on two strings that is a length check plus a memcmp. */
+         * affordable -- on two strings that is a length check plus a memcmp.
+         *
+         * `pyib_same_value` settles the *match* without one. A probe that finds
+         * its key still had to call out of this file to be told that two equal
+         * numbers are equal, and on an int-keyed dict that is every successful
+         * lookup: `pyib_deep_equal` was 16% of `benchmark_dict`. The call
+         * remains for the case only it can answer -- two strings with the same
+         * text under different ids. */
         if ((uint32_t)hashes[entry] == hash
-            && pyib_deep_equal(keys[entry], key_tags[entry], key, key_tag)) {
+            && (pyib_same_value(keys[entry], key_tags[entry], key, key_tag)
+                || pyib_deep_equal(keys[entry], key_tags[entry], key, key_tag))) {
             return entry;
         }
         probe = (probe + 1) & mask;
@@ -954,7 +962,7 @@ void pyib_dict_reserve(double id_value, int32_t index) {
  * match by content, but only for entries whose hash already agreed. */
 int32_t pyib_dict_find(double id_value, double key, int32_t key_tag) {
     int32_t id = pyib_dict_index(id_value);
-    return dict_find_hashed(id, key, key_tag, (uint32_t)pyib_hash_value(key, key_tag));
+    return dict_find_hashed(id, key, key_tag, pyib_hash_key(key, key_tag));
 }
 
 /* Insert or overwrite `key`.
@@ -971,7 +979,7 @@ int32_t pyib_dict_find(double id_value, double key, int32_t key_tag) {
 void pyib_dict_store(double id_value, double key, int32_t key_tag, double value,
                      int32_t value_tag) {
     int32_t id = pyib_dict_index(id_value);
-    uint32_t hash = (uint32_t)pyib_hash_value(key, key_tag);
+    uint32_t hash = pyib_hash_key(key, key_tag);
 
     int32_t found = dict_find_hashed(id, key, key_tag, hash);
     if (found >= 0) {
@@ -1018,7 +1026,7 @@ double pyib_dict_setdefault(double id_value, double key, int32_t key_tag,
                             double default_value, int32_t default_tag,
                             int32_t *out_tag) {
     int32_t id = pyib_dict_index(id_value);
-    uint32_t hash = (uint32_t)pyib_hash_value(key, key_tag);
+    uint32_t hash = pyib_hash_key(key, key_tag);
     int32_t found = dict_find_hashed(id, key, key_tag, hash);
     if (found >= 0) {
         *out_tag = pyib_dict_value_tags[id][found];

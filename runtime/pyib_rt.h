@@ -24,6 +24,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+/* For the `memcpy` in `pyib_hash_double` below -- the type pun a double's bits
+ * have to go through to be mixed. */
+#include <string.h>
 
 /* The id encoding -- an index and a generation in one payload -- lives in its
  * own header now that it is widening. Every runtime file sees it through this
@@ -780,6 +783,70 @@ void pyib_dict_remove_at(double id, int32_t index);
 /* Hash agreeing with `pyib_deep_equal`; see the note above the definition in
  * equal.c. Exposed for the test that checks the two agree. */
 int32_t pyib_hash_value(double value, int32_t tag);
+
+/* The numeric arm of that hash, and the mixer under it.
+ *
+ * They live here rather than in equal.c so a probe can take them without a
+ * call. `pyib_hash_value` is a call into another translation unit, and on an
+ * int-keyed dict -- a counter, an index, the common shape -- the call costs
+ * about as much as the two multiplies inside it. `hash_at` was 20% of
+ * `benchmark_dict` for that reason.
+ *
+ * This is a *move*, not a second copy: `hash_at`'s numeric arm calls
+ * `pyib_hash_double` too, so there is still one definition of what a number
+ * hashes to and the inline path cannot drift from the out-of-line one. The
+ * obligation both serve is stated in equal.c: equal values must hash alike. */
+static inline uint32_t pyib_hash_mix32(uint64_t bits) {
+    /* splitmix64's finaliser, folded to 32 bits. Doubles holding small integers
+     * differ only in a few high bits, and those are exactly what dict keys tend
+     * to be, so the low bits the probe uses have to come from a mix rather than
+     * from the payload directly. */
+    bits ^= bits >> 30;
+    bits *= 0xbf58476d1ce4e5b9ULL;
+    bits ^= bits >> 27;
+    bits *= 0x94d049bb133111ebULL;
+    bits ^= bits >> 31;
+    return (uint32_t)(bits ^ (bits >> 32));
+}
+
+static inline uint32_t pyib_hash_double(double value) {
+    /* `0.0 == -0.0` while their bit patterns differ, so the sign of zero cannot
+     * reach the mix. */
+    if (value == 0.0) {
+        value = 0.0;
+    }
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    return pyib_hash_mix32(bits);
+}
+
+/* Floats, ints and bools compare across tags -- `True == 1` and `1 == 1.0` --
+ * so none of the three may fold its tag into the hash. */
+static inline bool pyib_is_numeric_tag(int32_t tag) {
+    return tag == PYIB_TAG_FLOAT || tag == PYIB_TAG_INT || tag == PYIB_TAG_BOOL;
+}
+
+/* `pyib_hash_value` with the numeric case taken inline and everything else
+ * handed on. A string still goes out of line, where it reads the hash its row
+ * already cached. */
+static inline uint32_t pyib_hash_key(double value, int32_t tag) {
+    if (pyib_is_numeric_tag(tag)) {
+        return pyib_hash_double(value);
+    }
+    return (uint32_t)pyib_hash_value(value, tag);
+}
+
+/* Whether two tagged values are the *same* value, cheaply and without a call.
+ *
+ * A true answer here implies `pyib_deep_equal` would say true: equal tags with
+ * an equal payload is that function's own identity arm, and for two numbers it
+ * is the whole of its numeric arm. A false answer implies nothing, so a probe
+ * that misses here must still ask `pyib_deep_equal` -- two strings with the
+ * same text and different ids are exactly that case, and so is a NaN, which is
+ * unequal to itself and so falls through to the same answer either way. */
+static inline bool pyib_same_value(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
+    return lhs_tag == rhs_tag && lhs == rhs;
+}
 
 /* Three-way ordering agreeing with `pyib_deep_equal`: two strings by content,
  * anything else by payload. Backs `sort`, and `<`/`>` on a runtime tag. */

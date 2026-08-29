@@ -309,8 +309,11 @@ static int64_t set_lookup(int32_t id, double key, int32_t tag, int64_t hash, int
                 continue;
             }
             /* The stored hash settles almost every mismatch without touching the
-             * value, the same trade `dict_find_hashed` makes. */
-            if (hashes[slot] == hash && pyib_deep_equal(keys[slot], slot_tag, key, tag)) {
+             * value, and `pyib_same_value` settles the match without a call --
+             * the same trade `dict_find_hashed` makes, for the same reason. */
+            if (hashes[slot] == hash
+                && (pyib_same_value(keys[slot], slot_tag, key, tag)
+                    || pyib_deep_equal(keys[slot], slot_tag, key, tag))) {
                 if (out_free != NULL) {
                     *out_free = freeslot;
                 }
