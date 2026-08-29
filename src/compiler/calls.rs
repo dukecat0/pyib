@@ -1383,6 +1383,47 @@ pub(crate) fn emit_len_value<'ctx>(
                 .map_err(builder_error)?;
 
             state.builder.position_at_end(non_string_bb);
+            // A set's length, before the dict/list tail below can read its row
+            // id out of the wrong table. The same hole the range arm above was
+            // added to close, and the same symptom: `len(s)` on a set the
+            // lattice could not settle -- one held in an attribute is the
+            // ordinary way that happens -- answered with a *list's* length at
+            // that id, which is 0 in a program whose lists have not reached it
+            // and a stranger's count in one where they have.
+            //
+            // Unconditional, unlike dict and list below: a program with no
+            // set in it cannot reach a `TAG_SET` value, so the arm costs a
+            // compare that is never taken, and gating it on a `uses_sets` flag
+            // that does not exist would be the cheaper half of the same
+            // reasoning.
+            let set_bb = state.context.append_basic_block(function, "len_set_dyn");
+            let non_set_bb = state.context.append_basic_block(function, "len_not_set_dyn");
+            let is_set = state
+                .builder
+                .build_int_compare(
+                    inkwell::IntPredicate::EQ,
+                    value.runtime.tag(),
+                    tag_const(state, TAG_SET),
+                    "len_is_set",
+                )
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_conditional_branch(is_set, set_bb, non_set_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(set_bb);
+            let set_len = emit_set_length(state, value.runtime)?;
+            state
+                .builder
+                .build_store(len_ptr, set_len)
+                .map_err(builder_error)?;
+            state
+                .builder
+                .build_unconditional_branch(after_bb)
+                .map_err(builder_error)?;
+
+            state.builder.position_at_end(non_set_bb);
             if state.uses_dict && state.uses_list {
                 let dict_bb = state.context.append_basic_block(function, "len_dict");
                 let list_bb = state.context.append_basic_block(function, "len_list");

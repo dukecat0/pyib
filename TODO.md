@@ -69,15 +69,18 @@ code is.
 
 | # | what | today's message |
 |---|---|---|
-| 7 | `generator.throw()` / `.send()` / `.close()` | refused in `lower.rs` |
-| 8 | `123 ^ 456` — bitwise xor (and `~` on a plain int is fine; this is `^`/`|`/`&` *between ints*, which `go` needs) | `binary operator '^' is not supported` |
+| 7 | `generator.throw()` / `.send()` / `.close()` | `'send' is not a method of any class here` |
 
-The five refusals that were here — slice assignment, `%`-formatting beyond a
-literal `%s`, `__name__`, complex numbers, and a default evaluated from a
-global — landed, and each one's differential test lives in `tests/` next to
-the others (`list_slice.py`, `percent_format.py`, `complex_numbers.py`). What
-they were blocking moved with them, which is how `nbody` and `mandelbrot`
-started matching; see P2.
+The six refusals that were here — slice assignment, `%`-formatting beyond a
+literal `%s`, `__name__`, complex numbers, a default evaluated from a global,
+and bitwise `^`/`|`/`&` between ints — landed, and each one's differential test
+lives in `tests/` next to the others (`list_slice.py`, `percent_format.py`,
+`complex_numbers.py`). What they were blocking moved with them, which is how
+`nbody` and `mandelbrot` started matching; see P2.
+
+**Check before believing this table.** Bitwise was listed here as #8 long after
+it worked, and `go`'s entry in P2 still pointed at it. One `pyib` run per row
+is the whole cost of finding that out.
 
 **Verify:** one line in a `tests/*.py` per item, and for anything that stays
 refused, a case in `tests/unguarded_errors.py`, which is the harness for a
@@ -101,7 +104,14 @@ chaos         traps at runtime: `pyib: value is not callable` — `spl(t)` calls
               dunders (`__add__`/`__sub__`/`__mul__` with `__rmul__` aliased to
               `__mul__`), which the class machinery does not model yet either.
               The compile-time blockers (%-formatting, P1's old #8) are gone.
-go            'binary operator ^ is not supported'               → P1 #7
+go            `'__main__:ZobristHash.add' expects at most 1 arguments, got 2
+              positional` — `self.hash_set.add(self.hash)` is a *set*'s `add`,
+              and the class defines an `add` of its own. Bitwise, its old
+              blocker, has worked for some time. The dispatch that mistook one
+              for the other is fixed for the shape where the arities differ
+              (`tests/set_in_attribute.py`); what `go` needs beyond that is the
+              same call with *matching* arities, which needs the receiver's type
+              rather than a guess — see the note below.
 ```
 
 `nbody` needed runtime defaults — `def advance(dt, n, bodies=SYSTEM,
@@ -127,6 +137,12 @@ Two notes worth keeping, both learned the expensive way:
 * **Compiling is not running.** A deferred refusal looks like success until the
   program calls the stubbed function and exits 1. Count only benchmarks that
   produce CPython's answer.
+* **An unsettled receiver is a guess, and a guess is a wrong answer.** An
+  instance attribute has no type in the lattice, so `self.items.add(x)` is
+  dispatched by *name*: it reached a Tk menu's `add` in a program with no GUI,
+  and `len(self.items)` read a set's row id out of the *list* table and answered
+  `4294967295`. Neither failed loudly. `tests/set_in_attribute.py` is the file
+  that holds those; the remaining half is item 16.
 
 ---
 
@@ -136,8 +152,10 @@ Two notes worth keeping, both learned the expensive way:
 |---|---|
 | 12 | **Windows build.** `llvm-sys` fails under MSVC. Fix it or document the WSL requirement in the README, but stop leaving it ambiguous. |
 | 13 | **Differential fuzzing.** Generate small random programs in the supported subset and diff against CPython. The three `fuzz_*` harnesses each cover one subsystem; nothing generates *programs*. |
-| 14 | **Release an exception where its handler ends.** The table recycles now, so a module-level loop that raises is flat; a loop *inside a function* reaches no safepoint and still grows at 161 B/iter. Needs an analysis that can prove the instance dead at the end of the handler — not stored, not re-raised, not still named by `pyib_exc_current_value` — which is what `Reason::Raised` stands in for today. `MEMORY.md`, *The open leaks* #1. |
-| 15 | **Own elements, not just containers.** `str.split()`'s strings are allocated by the runtime and named by no site, so a region frees the list and leaks its contents: 55 B/iter. Needs per-element ownership in `escape.rs`, because `parts[0]` may be returned out of a list the analysis still calls frame-local. `MEMORY.md`, *The open leaks* #2. |
+| 16 | **Give an instance attribute a type.** `self.items` is `Top` however plainly `__init__` assigned a `set()` to it, so every operation on one is dispatched on a runtime tag — and where an arm was missing, on a *guess*. Three of those guesses were wrong answers (P2's note above). What is left needs the type: a method call whose name a class and a builtin share can only be decided by the tag, and `dispatchable_builtin` in `ir_codegen.rs` can only take the calls whose arity settles it. A join by attribute *name* over every `SetAttr` in the program is the shape the three interprocedural maps in `tags.rs` already have; what makes it harder than those is that a `GetAttr` can also read a class variable or a property, so the join has to cover those or refuse the name. |
+
+Items 14 and 15 were the two memory leaks, and both are fixed: `MEMORY.md`,
+*The handler's end* and *Deep ownership*.
 
 Item 13 is the one that would have found P0 on its own, which is the argument
 for it — and the same argument applies to the memory work: every one of the ten

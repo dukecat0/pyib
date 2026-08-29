@@ -210,6 +210,186 @@ enum BuiltinMethod {
 ///
 /// `None` means no rule applies and the call is a user method (or a refusal,
 /// which `can_emit` decides).
+/// A method call whose receiver could be an instance or a builtin container,
+/// decided where the answer actually is: at runtime, on the tag.
+///
+/// Two names meeting is ordinary Python -- a class with an `add` and a `set`
+/// with one -- and until this existed the compiler picked the class whenever a
+/// class defined the name, whatever the receiver turned out to be. That is a
+/// wrong answer rather than a refusal: `self.items.add(x)` inside a class that
+/// defines `add` called *itself*, and only ran out of stack because the
+/// recursion was infinite. `tests/method_name_collision.py` is that program.
+///
+/// The shape is the one `emit_object_or_builtin_method`'s two callees already
+/// have: each pops the receiver and pushes one result, so each arm pushes its
+/// own copy and the merge reads a slot both wrote. `TAG_OBJECT` is the only
+/// thing tested, because an instance is the only receiver a *class* method can
+/// have; everything else is the builtin's.
+#[allow(clippy::too_many_arguments)]
+fn emit_object_or_builtin_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    scratch: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    kind: BuiltinMethod,
+    receiver: RuntimeValue<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    kwnames: Option<&[String]>,
+) -> Result<(), String> {
+    // The receiver the caller pushed for the single-arm path: this one pushes
+    // its own in each branch, so the stack it left has to come back off.
+    let _ = pop_value(state, scratch)?;
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "no current function for a method dispatch".to_owned())?;
+    let payload_slot = state
+        .builder
+        .build_alloca(state.f64_type, "method_result")
+        .map_err(builder_error)?;
+    let tag_slot = state
+        .builder
+        .build_alloca(state.i32_type, "method_result_tag")
+        .map_err(builder_error)?;
+    let is_object = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            receiver.tag(),
+            tag_const(state, TAG_OBJECT),
+            "receiver_is_object",
+        )
+        .map_err(builder_error)?;
+    let object_bb = state.context.append_basic_block(function, "method_object");
+    let builtin_bb = state.context.append_basic_block(function, "method_builtin");
+    let merge_bb = state.context.append_basic_block(function, "method_dispatched");
+    state
+        .builder
+        .build_conditional_branch(is_object, object_bb, builtin_bb)
+        .map_err(builder_error)?;
+
+    let mut arm = |state: &mut CompilerState<'ctx>,
+                   scratch: &mut UnitState<'ctx>,
+                   block: inkwell::basic_block::BasicBlock<'ctx>,
+                   emit: &mut dyn FnMut(
+        &mut CompilerState<'ctx>,
+        &mut UnitState<'ctx>,
+    ) -> Result<(), String>|
+     -> Result<(), String> {
+        state.builder.position_at_end(block);
+        push_value(state, scratch, receiver)?;
+        emit(state, scratch)?;
+        let result = pop_value(state, scratch)?;
+        state
+            .builder
+            .build_store(payload_slot, result.payload())
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(tag_slot, result.tag())
+            .map_err(builder_error)?;
+        // Whichever block the arm ended in -- both callees may have split it.
+        state
+            .builder
+            .build_unconditional_branch(merge_bb)
+            .map_err(builder_error)?;
+        Ok(())
+    };
+
+    let owned: Vec<StackValueInfo<'ctx>> = args.to_vec();
+    let kw = kwnames.map(|names| names.to_vec());
+    arm(state, scratch, object_bb, &mut |state, scratch| {
+        emit_method_call(state, scratch, instruction, name, &owned, kw.as_deref(), None)
+    })?;
+    arm(state, scratch, builtin_bb, &mut |state, scratch| {
+        emit_builtin_method(state, scratch, instruction, name, kind, owned.clone())
+    })?;
+
+    state.builder.position_at_end(merge_bb);
+    let payload = state
+        .builder
+        .build_load(state.f64_type, payload_slot, "method_result_value")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_slot, "method_result_tag_value")
+        .map_err(builder_error)?
+        .into_int_value();
+    push_value(state, scratch, RuntimeValue::new(payload, tag))
+}
+
+/// One builtin method emitter, chosen by the kind rather than by the tag.
+///
+/// The arms are the same ones the `CallMethod` match has; they are here so the
+/// dispatch above can reach one without repeating that match.
+fn emit_builtin_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    scratch: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    kind: BuiltinMethod,
+    args: Vec<StackValueInfo<'ctx>>,
+) -> Result<(), String> {
+    match kind {
+        BuiltinMethod::Shared => emit_shared_method(state, scratch, instruction, name, args),
+        BuiltinMethod::List => emit_list_method(state, scratch, instruction, name, args),
+        BuiltinMethod::Str => emit_string_method(state, scratch, instruction, name, args),
+        BuiltinMethod::Dict => emit_dict_method(state, scratch, instruction, name, args),
+        BuiltinMethod::Set => emit_set_method(state, scratch, instruction, name, args),
+        BuiltinMethod::Array => emit_array_method(state, scratch, instruction, name, args),
+        // `sole_builtin_kind` only ever names the six above; a kind that needs
+        // more than the receiver and its arguments -- a path, a parser, a
+        // widget -- cannot be one arm of a two-way branch, and is refused in
+        // `can_emit` before reaching here.
+        _ => Err(format!("'{name}' has no runtime-dispatchable builtin emitter")),
+    }
+}
+
+/// The builtin emitter this *name* picks out on its own, when exactly one does.
+///
+/// The question `dynamic_method_kind` asks after it has decided no class claims
+/// the name; asked separately here because the interesting case is the one where
+/// a class *does* claim it and the receiver's type is unknown. Then neither
+/// answer can be chosen at compile time and the emitter dispatches on the
+/// runtime tag -- which it can only do if it knows which builtin emitter the
+/// other arm would be.
+///
+/// `None` unless *this* call can be sent to a builtin emitter without knowing
+/// the receiver's type, which is a narrower question than "does a builtin have
+/// this name".
+///
+/// Two things have to hold, and the second is the reason this is a short list
+/// rather than a scan of the registry. **One** builtin in this program can
+/// claim the name: a Tk menu has an `add` and so does a set, but a program that
+/// never imports tkinter cannot produce a widget, so `add` is not ambiguous in
+/// it. And the call's **arity** has to be one that builtin takes — because both
+/// arms of the dispatch are emitted, so a builtin emitter that refuses these
+/// arguments would fail the compile for a branch the program may never reach.
+/// `class_attr_slots.py` is that program: its class has a `get()` and a dict's
+/// `get` wants an argument, so the dict arm cannot be built at all.
+///
+/// The registry records names and result types, not arities, so the arities
+/// below are stated here and are the ones checked against their emitters. Every
+/// name not in this list keeps the behaviour it has always had — the class
+/// method — which is right whenever the receiver is an instance and is what the
+/// rest of the corpus depends on.
+fn dispatchable_builtin(
+    state: &CompilerState<'_>,
+    name: &str,
+    argc: usize,
+) -> Option<BuiltinMethod> {
+    // A set's mutators, all of which take exactly the one element. `add` is the
+    // one that matters: `self.items.add(x)` inside a class that also defines
+    // `add` is ordinary Python, and it used to call itself.
+    if matches!(name, "add" | "discard") && argc == 1 && !tk_types_reachable(state) {
+        return Some(BuiltinMethod::Set);
+    }
+    let _ = state;
+    None
+}
+
 fn dynamic_method_kind(state: &CompilerState<'_>, name: &str) -> Option<BuiltinMethod> {
     if state.uses_objects() && state.is_method_name(name) {
         return None;
@@ -226,16 +406,47 @@ fn dynamic_method_kind(state: &CompilerState<'_>, name: &str) -> Option<BuiltinM
     if is_string_method(name) {
         return Some(BuiltinMethod::Str);
     }
-    if ir::builtins::has_method(ir::tags::Tag::Widget, name) {
-        return Some(BuiltinMethod::Widget);
+    // The tkinter types, and only in a program that imports tkinter. Without
+    // the guard a *set* attribute's `s.add(x)` was emitted as a Tk menu's
+    // `add`: `add` is not a list or string method, so the widget arm was the
+    // first to claim it, and the answer came back wrong in a program with no
+    // GUI in it at all.
+    if tk_types_reachable(state) {
+        for (tag, kind) in [
+            (ir::tags::Tag::Widget, BuiltinMethod::Widget),
+            (ir::tags::Tag::Var, BuiltinMethod::Var),
+            (ir::tags::Tag::Image, BuiltinMethod::Image),
+        ] {
+            if ir::builtins::has_method(tag, name) {
+                return Some(kind);
+            }
+        }
     }
-    if ir::builtins::has_method(ir::tags::Tag::Var, name) {
-        return Some(BuiltinMethod::Var);
-    }
-    if ir::builtins::has_method(ir::tags::Tag::Image, name) {
-        return Some(BuiltinMethod::Image);
+    // Then the two container types the order above never reached. Last,
+    // deliberately: a name `list` claims as well -- `pop`, `remove`, `clear`,
+    // `update` -- keeps resolving the way it always has, so nothing that
+    // compiles today changes its mind. What this adds is the names *only* a
+    // set or a dict has.
+    for (tag, kind) in [
+        (ir::tags::Tag::Set, BuiltinMethod::Set),
+        (ir::tags::Tag::Dict, BuiltinMethod::Dict),
+    ] {
+        if ir::builtins::has_method(tag, name) {
+            return Some(kind);
+        }
     }
     None
+}
+
+/// Whether a Tk widget, variable or image can exist in this program at all.
+///
+/// Asked of the *imports*, not of `known_modules`, which holds every builtin
+/// module name whatever the program did with them.
+fn tk_types_reachable(state: &CompilerState<'_>) -> bool {
+    state
+        .import_names
+        .values()
+        .any(|module| module == "tkinter" || module.starts_with("tkinter."))
 }
 
 /// Which emitter a method call reaches: the tag-settled arms first, then the
@@ -960,11 +1171,7 @@ ir::Inst::GetIter { iterable, .. } => {
                     if !state.uses_objects() || !state.is_method_name(name) {
                         return Err(format!("'{name}' is not a method of any class here"));
                     }
-                    if is_list_method(name) || is_string_method(name) {
-                        return Err(format!(
-                            "'{name}' is both a class method and a builtin list/str method"
-                        ));
-                    }
+
                     // A *class* is a legitimate receiver for the two members
                     // that do not take an instance: `C.s()` on a static method
                     // and `C.m()` on a classmethod are the ordinary spellings.
@@ -5341,15 +5548,37 @@ fn emit_inst<'ctx>(
                         .then(|| class_ref_name(func, *obj))
                         .flatten()
                         .map(|name| resolve_ir_name(state, &scratch.module, &name));
-                    emit_method_call(
-                        state,
-                        scratch,
-                        &instruction,
-                        name,
-                        &bound,
-                        keywords(kwnames),
-                        named_class.as_deref(),
-                    )?
+                    // A name a builtin claims too, on a receiver the lattice
+                    // could not settle: the runtime tag decides, because
+                    // nothing here can. `can_emit` has already refused the
+                    // names no single builtin claims.
+                    let ambiguous = named_class.is_none()
+                        && known_tag_of(tags.tag(*obj)).is_none()
+                        && ir::builtins::any_type_has_member(name);
+                    match ambiguous
+                        .then(|| dispatchable_builtin(state, name, bound.len()))
+                        .flatten()
+                    {
+                        Some(kind) => emit_object_or_builtin_method(
+                            state,
+                            scratch,
+                            &instruction,
+                            name,
+                            kind,
+                            receiver,
+                            &bound,
+                            keywords(kwnames),
+                        )?,
+                        None => emit_method_call(
+                            state,
+                            scratch,
+                            &instruction,
+                            name,
+                            &bound,
+                            keywords(kwnames),
+                            named_class.as_deref(),
+                        )?,
+                    }
                 }
             }
             let result = pop_value(state, scratch)?;
