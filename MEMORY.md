@@ -11,8 +11,11 @@ collector*. This file is what it does now and how to change it safely.
   was removed.
 - Every table recycles its rows, the exception table included: it was the last
   one that did not, and its rows are swept now.
-- **Three known unbounded leaks remain — see *The open leaks* below.** None is
-  in the ratchet, which is why all three survived.
+- **No known unbounded leak remains.** The three that were here are fixed: a
+  container of values the runtime allocated (*Deep ownership* under Layer 0), an
+  exception raised in a loop inside a function (*The handler's end*), and a
+  widget created and destroyed in a loop (*Tk's own commands*). Each has a
+  ratchet shape now, which is what the note under them asked for.
 - Goal, met for every shape the ratchet covers:
   `peak memory = peak live data + garbage in the current region chain`.
   A program that retains data still grows. That is correct.
@@ -38,6 +41,13 @@ allocates and drops one value, at 50k through 1.6M iterations:
 | `slice_in_fn` | 0.0 | 5.0 |
 | `range_in_fn` | 0.0 | 5.0 |
 | `join_in_fn` | 0.0 | 5.0 |
+| `call_result_in_fn` | 0.0 | 5.0 |
+| `element_param_in_fn` | 0.0 | 5.0 |
+| `split_in_fn` | 0.0 | 5.0 |
+| `split_iter_in_fn` | 0.0 | 5.0 |
+| `exception_in_fn` | 0.0 | 5.0 |
+| `exception_from_callee_in_fn` | 0.0 | 5.0 |
+| `widgets_in_loop` | 12.3 | 30.0 |
 
 The `_in_call` / `_in_fn` shapes are function-scoped and reach 0.0 — layer 0
 alone. The first three are module-level, which only the collector reaches, and
@@ -50,55 +60,63 @@ probed rather than trusted; every one of them grew without bound at the time.
 What the five have in common is in *Untracked intermediates* below; `exception`
 was the last table that could not hand a row back at all.
 
-## The open leaks
+## The leaks that were open
 
-Three shapes grow without bound, and no ratchet shape covers any of them — which
-is why each survived a round of probing that fixed twelve others.
+All three are closed, and each is written up where the mechanism lives rather
+than here: *Deep ownership* and *The handler's end* under Layer 0, and *Tk's own
+commands* below. What they had in common is worth keeping: **none of them was a
+region failing to free something.** One was a value the analysis could not name,
+one was a value no region could own, and one was memory a *library* held that
+pyib never asked it to release. A ratchet that only watches regions would have
+missed all three, which is why each left a shape behind in
+`tests/memory_growth.py`.
 
-### 1. An exception raised in a loop inside a function is never reclaimed
+### Tk's own commands
 
-The exception table recycles now, but only the collector hands a row back, and a
-loop inside a function reaches no safepoint: **161 B/iter**, linear, where the
-same loop at module level is flat. Nothing cheaper will reach it — a region
-cannot, because the instance leaves the frame that built it through the unwind
-(`Reason::Raised` in `escape.rs`) and is commonly caught in a *different* frame
-than it was raised in. Reclaiming it means a release where a handler ends,
-guarded by an analysis that can prove the instance is dead at that point:
-neither stored, nor re-raised, nor still named by `pyib_exc_current_value`.
+`runtime/tcl.c` builds every Tk command as a `Tcl_Obj` list -- `Tcl_NewListObj`,
+a `Tcl_ListObjAppendElement` per word, `Tcl_EvalObjv` -- and until this was
+fixed **not one of them was ever released**: 72 creations, no `Tcl_DecrRefCount`
+anywhere in the file. A fresh object starts at refcount 0 and the elements
+appended to it are owned by the list, so each call leaked the whole command,
+list and strings together. That is what "a widget created and destroyed in a
+loop leaks ~1.8 KB, with `.destroy()` called" was.
 
-### 2. A container of values the *runtime* allocated leaks its contents
+`tcl_eval_cmd` is the fix and is now the only way this file evaluates a command:
+raise the refcount, get the elements, eval, lower it. `tcl_eval_cmd_or_die` is
+the same for the callers whose failure message is the command's *own* text,
+which has to be read before the release -- the mistake this change exists to
+stop making. Two paths needed the release written out by hand: a headless run
+returns before the eval, and that is the path every widget takes on a machine
+with no `$DISPLAY`.
 
-A region frees the container's row and buffers, never its elements, because
-elements are ordinarily owned by their own sites. `str.split()` allocates the
-element strings itself, so nothing names them: **55 B/iter** in a loop inside a
-function. It is not fixable by tracking them at the call site — `parts[0]` may
-be returned while the analysis still calls the *list* frame-local, which is
-sound today only because releasing a list does not touch its elements. It needs
-the analysis to answer ownership per element, not per container.
+Measured on this machine, a `Label` created and destroyed in a loop, peak RSS
+divided by widgets:
 
-### 3. Widgets
-
-`runtime/tcl.c` has a free list but no collector integration, and a widget
-created and destroyed in a loop leaks — **with `.destroy()` called**:
-
-| widgets | RSS |
+| | B/widget |
 |---|---|
-| 2,000 | 99.2 MB |
-| 20,000 | 132.0 MB |
-| 40,000 | 166.4 MB |
-| 80,000 | 237.2 MB |
+| before | **605** |
+| after | **109** |
+| CPython's `tkinter`, same program, same machine | 70 |
 
-Linear, ~1.8 KB per widget. The ~99 MB floor is the Tk interpreter itself and is
-not a leak.
+The comparison is the point. What is left is not pyib's: Tcl and Tk retain some
+per-window memory that neither binding controls, and CPython pays 70 B of it for
+the same program. pyib's own side is *flat* -- run headless, where no Tcl widget
+is created at all, the same loop grows 36 B an iteration, and under
+`PYIB_GC_STRESS=1` it grows **0.0**, which is the signature of ordinary
+collection lag rather than a leak.
 
-Creating and destroying widgets dynamically is a GUI's most ordinary pattern, so
-this matters as soon as anyone writes a real tkinter program. Whether the row,
-the Tcl-side object, or both are leaking is the first thing to establish.
-`TKINTER.md` Stage 4 flagged the surrounding area — a `mainloop()` program never
-reaches a safepoint either — and neither half is done.
+The ratchet shape is `widgets_in_loop`, and it runs headless for the reason the
+table above gives: what a harness can hold to account is pyib's side. It is
+skipped entirely when the compiler was built without Tcl/Tk headers, which
+`tkinter_available` asks by compiling `tk.Tk()` and running it -- a build
+without them compiles the import and refuses at the first call.
 
-**First step for all three:** add the shapes to `tests/memory_growth.py`. A leak
-with no ratchet is a leak that comes back.
+**A note on the tools.** `valgrind` cannot run a pyib binary on this machine: it
+dies with `SIGILL` at `main` before any of the program runs, and its leak
+summary for a program that never ran is a page of zeros that looks like
+success. Every number above is peak RSS at several sizes, which is what
+`tests/memory_growth.py` measures and the only instrument here that was
+telling the truth.
 
 ## Invariants
 
@@ -192,6 +210,7 @@ pyib_slots_release pyib_set_release    pyib_array_release  pyib_range_release
 ```c
 int32_t pyib_region_enter(void);              /* returns a mark */
 void    pyib_region_track(double id, int32_t tag);
+void    pyib_region_track_deep(double id);    /* ...and its elements; see below */
 void    pyib_region_exit(int32_t mark);       /* frees everything tracked since the mark */
 ```
 
@@ -208,6 +227,133 @@ can reach it call `pyib_region_track`. The emitter side is `region.track` /
 
 `Reason` in `escape.rs` enumerates why a value escapes; `Reason::StoredInto`
 carries the container, which is what makes a report actionable.
+
+### Deep ownership
+
+`pyib_region_track_deep` is the second door into the same log, and it exists
+because a region frees a container's row and buffers and **never its
+elements**. That is right almost always: an element is owned by the site that
+made it, so `xs.append(p)` leaves `p` to be freed as `p`. `"a:b".split(":")` has
+no such site — the runtime allocates every piece inside the call, so nothing in
+the IR names one and nothing ever frees them. 80 B an iteration, and 193 MB on
+`tests/benchmark_dataset.py`, which was the largest leak pyib had.
+
+What the region needed was ownership *per element*, and `escape::deep_owned` is
+that answer. Three conditions, each of them a way to get a use-after-free wrong:
+
+1. **The container was built with its contents.** Only a call that allocates
+   every element itself qualifies — `split`, `rsplit`, `splitlines` — and only
+   on a string receiver. The fact that makes them safe is in the runtime, not
+   the analysis: `pyib_str_split` builds each piece with `pyib_str_new` and
+   never hands back the subject's own id, so no piece is shared with anything
+   the caller already holds. **Adding a producer here means checking that
+   first.** `partition` is out because the emitter builds its tuple around
+   runtime strings; `keys`, `values` and `items` are out because their elements
+   are the dict's.
+2. **Nothing but a read ever touches the container.** A mutation could put a
+   value the frame does not own into it, and handing it to a callee could do the
+   same out of sight, so the uses are a whitelist: read an element, iterate it,
+   ask its length, bind it to a local, carry it along an edge. Anything else
+   disqualifies it.
+3. **No element outlives the region.** This is the one that needed a new
+   answer. `parts[0]` is seeded `OwnedElsewhere` by the ordinary pass, which is
+   the correct answer to *that* question — the list owns it, so no region should
+   track it separately — and no answer at all to this one. So `deep_owned` runs
+   the propagation again with that seeding suppressed for its candidates, and
+   asks each read the ordinary question: returned, yielded, stored in a global,
+   stored into something that escapes, passed to something that keeps it. In a
+   loop it asks `escapes_body` as well, because the region that frees the
+   container is the *iteration's*.
+
+The value is still logged under `PYIB_TAG_LIST`, so the collector marks it as
+the list it is and keeps the pieces exactly as long as the region does; the
+`deep` flag changes only what the *exit* frees. And it is intersected with the
+region's temporaries, so a container the region does not free at all cannot be
+freed deeply either — which is also what keeps a value owned by a reclaimed
+local out of it, since those are excluded from the temporaries for the same
+one-owner reason.
+
+`tests/split_ownership.py` is the shape file, and it is written to be *refused*
+six times over: a piece returned, a piece stored in a global, a piece carried
+past the iteration that frees its list, pieces collected out of a loop, a list
+appended to, a list handed to a callee. Its counts are large enough that
+released rows are handed out again many times over, which is what turns a
+mistaken release into a wrong answer rather than a leak nobody notices — with
+the escape check removed, its first line traps at `pyib_id_index_checked`.
+
+### The handler's end
+
+MEMORY.md's first open leak, and the one reclamation in the compiler that is
+neither a region nor a rebind. `try: ... except E as e:` in a loop inside a
+function cost **152 B an iteration** and grew without bound: the exception table
+recycles, but only the collector hands a row back, and a loop inside a function
+reaches no safepoint.
+
+A region cannot reach it, which is what made it look unfixable. The instance
+leaves the frame that built it through the unwind (`Reason::Raised`), and the
+frame that catches it is usually not the frame that made it — so there is no
+site whose rollback owns it.
+
+What there is instead is a **point**. `ExcHandled` is `POP_EXCEPT`, where the
+handler finishes normally, and Python's own answer is that the exception dies
+there — it is why CPython emits `del e` immediately after one.
+`escape::handled_exceptions` returns the `ExcHandled` sites where that is
+provably true, and `emit_release_handled_exception` in `exceptions.rs` is the
+release: the args tuple, then the row onto the free list, written to agree with
+`sweep_exceptions` in `collect.c`, which is the only other writer of it.
+
+Five conditions, and the first is not like the others:
+
+0. **No unit anywhere keeps an exception.** The frame that raised it may have
+   put a name somewhere before the unwind, and the handler cannot see that:
+
+   ```python
+   kept = []
+   def boom():
+       err = ValueError("x")
+       kept.append(err)
+       raise err
+   ```
+
+   That program printed the *third* exception's message for the first, which is
+   how the condition was found. So it is a whole-program fact —
+   `escape::keeps_exceptions` per unit, joined by `Program::keeps_exceptions`,
+   and one `true` anywhere turns the release off everywhere. Deliberately a
+   syntactic scan rather than a propagation: the question is not "does this
+   instance escape" but "does this program ever put an exception anywhere", and
+   almost no program does.
+1. **Nothing kept it here** — every carrier is a value the ordinary propagation
+   does not mark, with the `Catch` seeding suppressed the way `deep_owned`
+   suppresses a subscript's.
+2. **Nothing read `.args`.** The args tuple is built with the instance and
+   released with it.
+3. **No name survives the point**, walked forward from the site: a path ends at
+   the next `Catch`, which is where the runtime's currently-handled slot and
+   every carrier are overwritten.
+4. **Nothing re-raises it** before that same `Catch`. This is what refuses the
+   cleanup block every `try` ends with, whose shape is `catch`, `handled`,
+   `reraise`.
+
+**What it refuses, and what that costs.** Condition 0 is a blunt instrument by
+design, and the bluntest edge of it is a module-level handler: at module scope
+`except ValueError as e` binds a *global*, and a global holding an exception is
+exactly what the scan is looking for — so one of those anywhere turns the
+release off for every function in the program. It is not obviously fixable by
+being cleverer about that store, either, because the tag of a global is a
+*join*: `e` is joined with the `None` the handler clears it to, so an exception
+read back out of one is `Top` and the scan cannot recognise it in the function
+that stashes it. What makes the trade acceptable rather than merely safe is that
+a module-level handler does not leak in the first place — a module-body loop
+reaches a safepoint, which is the whole reason this leak was function-only. The
+cost is a program that has both, and it pays it as the leak it had before.
+
+Two things are deliberately **not** released with the row. The **message** may
+be borrowed — `emit_exception_message` hands back the argument itself when it is
+already a string, so `raise ValueError(text)` stores a row the caller owns — and
+the **cause** is another instance with its own life. A raise whose message is
+*built* (`raise ValueError("v" + str(i))`) therefore still grows, by the string
+rather than by the exception: 188 B/iter became 38, and `escape::analyse` says
+so with an ordinary growth note naming the string.
 
 ### Untracked intermediates
 
@@ -230,6 +376,27 @@ new codegen.
    and only the second result is the instruction's `dst`. These are allocations
    made *inside* one instruction, so no site exists for the analysis to reach
    and no region will ever free them.
+
+4. **An allocation with no *name*.** The pieces `str.split()` returns had no
+   `ValueId` either, for a different reason: they are made *inside* a runtime
+   call, so the IR sees one opaque instruction and a list. That one is fixed —
+   *Deep ownership* above — and the fix is worth reading as the general shape:
+   the container is the only name they have, so ownership had to be answered
+   for the container's *contents* rather than for a site.
+
+5. **An allocation with no *type*.** `escape.rs` decides a `Bin` allocates by
+   reading the tag of its result — `Inst::Bin => heap(tags.tag(dst))` — so a
+   concatenation the lattice could not type was not a site either. That is how
+   `names[i] + ":"` leaked 80 B/iter inside a function: `names` arrived as a
+   parameter, a parameter had no *element* type, so the subscript was unknown,
+   so the concatenation was unknown, so nothing was ever tracked. The region
+   machinery was working and had nothing to work on.
+
+   The fix was three interprocedural maps rather than anything in this file —
+   `ParamElems`, `ReturnElems` and `ParamMutations` in `src/ir/tags.rs`; PERF.md
+   *Finding 4* has the measurements. What is worth carrying away is the shape of
+   the failure: **a value the analysis cannot name is a value nothing reclaims**,
+   and it looks exactly like a missing release from the outside.
 
 The rule that follows, and the one to check when adding an instruction that
 allocates more than once: **if an instruction allocates something its `dst` does
@@ -379,7 +546,7 @@ arm, a sweep loop and one ratchet shape. Read that one first.
 ```bash
 cargo test -- --test-threads=1     # shared runtime tables; must be single-threaded
 python3.12 tests/run_compare.py    # a reclamation bug that frees something live shows up here
-python3.12 tests/memory_growth.py  # the ratchet: sixteen shapes, per-iteration ceilings
+python3.12 tests/memory_growth.py  # the ratchet: twenty-three shapes, per-iteration ceilings
 PYIB_GC_STRESS=1 python3.12 tests/run_compare.py
 ```
 

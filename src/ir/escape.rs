@@ -529,7 +529,7 @@ pub fn retains_receiver(func: &Func, tags: &TagInfo) -> bool {
         return true;
     }
     let receiver = LocalId(0);
-    let escaping = escaping_values_seeded(func, tags, &Receivers::Unknown, Some(receiver));
+    let escaping = escaping_values_seeded(func, tags, &Receivers::Unknown, Some(receiver), &Unseeded::default());
     // `self` reaches the rest of the body through loads, so this asks whether
     // any value that came out of the slot escapes.
     func.blocks
@@ -544,7 +544,7 @@ pub fn retains_receiver(func: &Func, tags: &TagInfo) -> bool {
 /// Every allocation in one function, in definition order.
 pub fn analyse(func: &Func, tags: &TagInfo, receivers: &Receivers) -> Vec<Site> {
     let loops = loop_bodies(func);
-    let escaping = escaping_values_seeded(func, tags, receivers, None);
+    let escaping = escaping_values_seeded(func, tags, receivers, None, &Unseeded::default());
     let mut sites = Vec::new();
 
     for (index, block) in func.blocks.iter().enumerate() {
@@ -781,6 +781,147 @@ fn on_the_heap(tag: Tag) -> bool {
     )
 }
 
+/// What a *second* question needs the ordinary pass to leave unseeded.
+///
+/// `escaping_values_seeded` marks a value read out of somewhere `OwnedElsewhere`
+/// on sight: an element out of a container, an instance out of a handler. That
+/// is the right answer to its own question -- no region may treat one as this
+/// frame's allocation -- and no answer at all to "is it still reachable when
+/// the thing that owns it ends", which is what `deep_owned` and
+/// `handled_exceptions` ask. Each names what it is asking about here, and the
+/// rest of the propagation is unchanged: a value that is returned or stored is
+/// still marked, by the reason it actually escapes for.
+#[derive(Default)]
+pub(crate) struct Unseeded {
+    /// Containers whose element reads the frame owns -- `deep_owned`.
+    pub(crate) containers: BTreeSet<ValueId>,
+    /// Whether a caught exception counts as the frame's -- `handled_exceptions`.
+    pub(crate) catches: bool,
+}
+
+/// Which SSA ids name the same container.
+///
+/// A list travels: across an edge as the argument to the next block's
+/// parameter, and through a local slot on a store and the load after it -- and
+/// every hop mints a fresh SSA id, so `append x to %19` and `read %27 from ps`
+/// name one list through five different ids. Unioned here are exactly those two
+/// flows; nothing else is claimed to alias.
+///
+/// A local that held two different lists in its life unions them too --
+/// conservative in the direction of keeping allocations alive, which is the
+/// direction a miss-free escape analysis errs in.
+///
+/// One definition rather than two, because both questions in this file turn on
+/// it: whether an escape reaches a container, and whether every element read
+/// out of one dies with the region. A second scan that drifted from this one
+/// would answer the second question about a different set of ids than the
+/// first.
+pub(crate) struct Aliases {
+    roots: HashMap<ValueId, ValueId>,
+    members: HashMap<ValueId, Vec<ValueId>>,
+}
+
+impl Aliases {
+    pub(crate) fn of(func: &Func) -> Aliases {
+        fn find(parent: &mut HashMap<ValueId, ValueId>, value: ValueId) -> ValueId {
+            let mut root = value;
+            while let Some(next) = parent.get(&root).copied() {
+                if next == root {
+                    break;
+                }
+                root = next;
+            }
+            let mut cursor = value;
+            while let Some(next) = parent.get(&cursor).copied() {
+                if next == root {
+                    break;
+                }
+                parent.insert(cursor, root);
+                cursor = next;
+            }
+            root
+        }
+        fn union(parent: &mut HashMap<ValueId, ValueId>, a: ValueId, b: ValueId) {
+            let ra = find(parent, a);
+            let rb = find(parent, b);
+            if ra != rb {
+                parent.insert(ra, rb);
+            }
+        }
+
+        let mut parent: HashMap<ValueId, ValueId> = HashMap::new();
+        for block in &func.blocks {
+            for (target, args) in block.term.edges() {
+                let params = &func.blocks[target.0 as usize].params;
+                for (arg, param) in args.iter().zip(params) {
+                    union(&mut parent, *arg, *param);
+                }
+            }
+        }
+        let mut stored_to_local: BTreeMap<LocalId, Vec<ValueId>> = BTreeMap::new();
+        let mut loaded_from_local: BTreeMap<LocalId, Vec<ValueId>> = BTreeMap::new();
+        for block in &func.blocks {
+            for inst in &block.insts {
+                match inst {
+                    Inst::StoreLocal { local, val } => {
+                        stored_to_local.entry(*local).or_default().push(*val)
+                    }
+                    Inst::LoadLocal { dst, local } => {
+                        loaded_from_local.entry(*local).or_default().push(*dst)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (local, stored) in &stored_to_local {
+            let loads = loaded_from_local.get(local).cloned().unwrap_or_default();
+            for value in stored {
+                for load in &loads {
+                    union(&mut parent, *value, *load);
+                }
+            }
+        }
+
+        // Collapse to one root per class, and remember every member: a question
+        // about a container has to ask the *whole* class, because which member a
+        // propagation happens to mark first is an accident of union order.
+        let mut roots: HashMap<ValueId, ValueId> = HashMap::new();
+        for id in parent.keys().copied().collect::<Vec<_>>() {
+            let root = find(&mut parent, id);
+            roots.insert(id, root);
+        }
+        let mut members: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
+        for (id, root) in &roots {
+            members.entry(*root).or_default().push(*id);
+        }
+        // A root can be the escaped one while never appearing as a non-root key,
+        // so every class counts its own root among its members.
+        for root in roots.values().copied().collect::<BTreeSet<_>>() {
+            members.entry(root).or_default().push(root);
+        }
+        Aliases { roots, members }
+    }
+
+    /// The class `value` belongs to. An id that never aliased anything is its
+    /// own root and is not a key here, so both sides resolve with the same
+    /// fallback.
+    pub(crate) fn root_of(&self, value: ValueId) -> ValueId {
+        *self.roots.get(&value).unwrap_or(&value)
+    }
+
+    pub(crate) fn same(&self, a: ValueId, b: ValueId) -> bool {
+        self.root_of(a) == self.root_of(b)
+    }
+
+    /// Every id naming the same container as `value`, `value` included.
+    pub(crate) fn members_of(&self, value: ValueId) -> Vec<ValueId> {
+        match self.members.get(&self.root_of(value)) {
+            Some(members) => members.clone(),
+            None => vec![value],
+        }
+    }
+}
+
 /// Values that outlive the function frame, with the first reason found.
 ///
 /// A fixpoint, because escaping is transitive through containers: an element is
@@ -795,7 +936,12 @@ fn escaping_values_seeded(
     tags: &TagInfo,
     receivers: &Receivers,
     exempt: Option<LocalId>,
+    ours: &Unseeded,
 ) -> BTreeMap<ValueId, Reason> {
+    // Built before the walk rather than after it, because the `Subscript` arm
+    // asks it: `reads_are_ours` names classes, and an instruction names one id
+    // of a class.
+    let aliases = Aliases::of(func);
     let mut escaping: BTreeMap<ValueId, Reason> = BTreeMap::new();
     // (stored value, the thing it was stored into)
     let mut stored_into: Vec<(ValueId, ValueId)> = Vec::new();
@@ -871,17 +1017,38 @@ fn escaping_values_seeded(
                 // most often), and the propagation below walks that backwards:
                 // if what came out escapes, everything that went in does too.
                 Inst::LoadGlobal { dst, .. }
-                | Inst::Catch { dst }
                 | Inst::ImportFrom { dst, .. }
                 | Inst::ModuleMember { dst, .. } => {
                     escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                }
+                // A caught exception, seeded the same way and for the same
+                // reason -- the instance was made somewhere else, so no region
+                // may treat it as this frame's allocation. `handled_exceptions`
+                // asks the other question, whether it is still reachable when
+                // the handler ends, and needs the seeding left off exactly as
+                // `deep_owned` does for an element read.
+                Inst::Catch { dst } => {
+                    if !ours.catches {
+                        escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                    }
                 }
                 Inst::GetAttr { dst, obj, .. } => {
                     escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                     reads_from.push((*dst, *obj));
                 }
                 Inst::Subscript { dst, container, .. } => {
-                    escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                    // "Owned elsewhere" is the right answer to *this* pass's
+                    // question -- the container owns the element, so no region
+                    // should track it as an allocation of its own -- and it is
+                    // no answer at all to `deep_owned`'s, which is whether the
+                    // element outlives the region. That pass runs this one
+                    // again with its candidates named here, and the seed is
+                    // what it needs left off: everything below still applies,
+                    // so a read that is returned or stored is still marked, by
+                    // the reason it actually escapes for.
+                    if !ours.containers.contains(&aliases.root_of(*container)) {
+                        escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                    }
                     // An array subscript is recorded as a view below as well;
                     // both edges are true, and claiming one that does not
                     // exist costs a report rather than a wrong answer.
@@ -1187,89 +1354,17 @@ fn escaping_values_seeded(
         }
     }
 
-    // Which container ids name *the same* container. A list travels: across an
-    // edge as the argument to the next block's parameter, and through a local
-    // slot on a store and the load after it -- and every hop mints a fresh SSA
-    // id, so `append x to %19` and `read %27 from ps` name one list through
-    // five different ids. Unioned here are exactly those two flows, which is
-    // what the read-back rule below walks; nothing else is claimed to alias.
-    //
-    // A local that held two different lists in its life unions them too --
-    // conservative in the direction of keeping allocations alive, which is the
-    // direction a miss-free escape analysis errs in.
-    let mut alias_parent: HashMap<ValueId, ValueId> = HashMap::new();
-    fn alias_find(parent: &mut HashMap<ValueId, ValueId>, value: ValueId) -> ValueId {
-        let mut root = value;
-        while let Some(next) = parent.get(&root).copied() {
-            if next == root {
-                break;
-            }
-            root = next;
-        }
-        let mut cursor = value;
-        while let Some(next) = parent.get(&cursor).copied() {
-            if next == root {
-                break;
-            }
-            parent.insert(cursor, root);
-            cursor = next;
-        }
-        root
-    }
-    fn alias_union(parent: &mut HashMap<ValueId, ValueId>, a: ValueId, b: ValueId) {
-        let ra = alias_find(parent, a);
-        let rb = alias_find(parent, b);
-        if ra != rb {
-            parent.insert(ra, rb);
-        }
-    }
-    for block in &func.blocks {
-        for (target, args) in block.term.edges() {
-            let params = &func.blocks[target.0 as usize].params;
-            for (arg, param) in args.iter().zip(params) {
-                alias_union(&mut alias_parent, *arg, *param);
-            }
-        }
-    }
-    for (local, stored) in &stored_to_local {
-        let loads = loaded_from_local.get(local).cloned().unwrap_or_default();
-        for value in stored {
-            for load in &loads {
-                alias_union(&mut alias_parent, *value, *load);
-            }
-        }
-    }
-
-    // Collapse the union-find to one root per class, and remember every
-    // member: "does this container count as escaped?" has to ask the *whole*
-    // class, because which member the propagation happens to mark first is an
-    // accident of union order.
-    let mut container_roots: HashMap<ValueId, ValueId> = HashMap::new();
-    for id in alias_parent.keys().copied().collect::<Vec<_>>() {
-        let root = alias_find(&mut alias_parent, id);
-        container_roots.insert(id, root);
-    }
-    let mut class_members: HashMap<ValueId, Vec<ValueId>> = HashMap::new();
-    for (id, root) in &container_roots {
-        class_members.entry(*root).or_default().push(*id);
-    }
-    // A root can be the escaped one while never appearing as a non-root key,
-    // so every class counts its own root among its members.
-    for root in container_roots.values().copied().collect::<BTreeSet<_>>() {
-        class_members.entry(root).or_default().push(root);
-    }
-    // An id can be a class's root without being a *key* here -- `find` returns
-    // it untouched -- so both sides resolve with the same fallback.
-    let root_of = |value: ValueId| -> ValueId { *container_roots.get(&value).unwrap_or(&value) };
-    let same_container = |a: ValueId, b: ValueId| -> bool { root_of(a) == root_of(b) };
+    // `aliases` is built at the top of this function, because the walk above
+    // needs it too -- see `Aliases`, the one definition of "the same
+    // container", shared with `deep_owned` so the two cannot drift.
+    let same_container = |a: ValueId, b: ValueId| -> bool { aliases.same(a, b) };
     // A container counts as escaped when it or any id aliased to it does.
-    let container_escaped =
-        |escaping: &BTreeMap<ValueId, Reason>, container: ValueId| -> bool {
-            class_members
-                .get(&root_of(container))
-                .map(|members| members.iter().any(|member| escaping.contains_key(member)))
-                .unwrap_or_else(|| escaping.contains_key(&container))
-        };
+    let container_escaped = |escaping: &BTreeMap<ValueId, Reason>, container: ValueId| -> bool {
+        aliases
+            .members_of(container)
+            .iter()
+            .any(|member| escaping.contains_key(member))
+    };
 
     // A local is a container too: what a store puts in, a load takes out, and
     // the two are different SSA values. Joining them is what makes `xs = [1, 2]`
@@ -1353,15 +1448,572 @@ fn escaping_values_seeded(
     }
     if std::env::var_os("PYIB_DEBUG_ESCAPE").is_some() {
         eprintln!(
-            "SEED[{}] stored={:?} reads={:?} roots={:?} esc={:?}",
+            "SEED[{}] stored={:?} reads={:?} esc={:?}",
             func.name,
             stored_into,
             reads_from,
-            container_roots,
             escaping.iter().map(|(v, r)| (v.0, r.to_string())).collect::<Vec<_>>()
         );
     }
     escaping
+}
+
+/// Containers whose *elements* the frame owns as well.
+///
+/// MEMORY.md's second open leak. A region frees a container's row and buffers
+/// and never its elements, because an element is ordinarily owned by the site
+/// that made it — `xs.append(p)` puts an instance in a list and `p` is the
+/// site. `"a:b".split(":")` has no such site: the runtime allocates the pieces
+/// inside the call, so nothing in the IR names them and nothing ever frees
+/// them. 80 B an iteration, and 193 MB on `tests/benchmark_dataset.py`.
+///
+/// What the region needs before it can free them is ownership *per element*,
+/// which is three conditions and every one of them is a way to get a
+/// use-after-free wrong:
+///
+/// 1. **The container was built with its contents.** Only a call that allocates
+///    every element itself qualifies (`split` and its neighbours), and only
+///    when the receiver is a string — `pyib_str_split` builds each piece with
+///    `pyib_str_new`, never handing back the subject's own id, so no element is
+///    shared with anything the caller already holds.
+/// 2. **Nothing but a read ever touches it.** A mutation could put a value the
+///    frame does *not* own into the list (`parts.append(kept)`), and handing the
+///    list to a callee could do the same out of sight — so the uses are a
+///    whitelist: read an element, iterate it, ask its length, bind it to a
+///    local, carry it along an edge. Anything else disqualifies it.
+/// 3. **No element outlives the region.** This is the one MEMORY.md said needed
+///    a new answer, and it does: `parts[0]` is seeded "owned elsewhere" by the
+///    ordinary analysis, which is the right answer to *that* question (the list
+///    owns it, so no region should track it separately) and no answer at all to
+///    this one. So the seeding is suppressed for reads of a candidate and the
+///    propagation is asked again: returned, yielded, stored in a global, stored
+///    into something that escapes, passed to something that keeps it — every
+///    route the analysis already knows, now asked of the element rather than of
+///    the list.
+///
+/// A container in a loop has a fourth thing to prove, and it is the same one
+/// its own site proves: the region that frees it is the *iteration's*, so an
+/// element read in one iteration and used after the loop would be freed under
+/// the reader. `escapes_body` is that question and is asked of every read.
+pub fn deep_owned(func: &Func, tags: &TagInfo, receivers: &Receivers) -> BTreeSet<ValueId> {
+    let candidates: Vec<ValueId> = func
+        .blocks
+        .iter()
+        .flat_map(|block| block.insts.iter())
+        .filter_map(|inst| match inst {
+            Inst::CallMethod { dst, obj, name, .. }
+                if builds_its_elements(name) && tags.tag(*obj) == Tag::Str =>
+            {
+                Some(*dst)
+            }
+            _ => None,
+        })
+        .collect();
+    if candidates.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let aliases = Aliases::of(func);
+    // Condition 2, and every element read out of the containers that pass it.
+    // A read is a subscript, or the element a `for` binds — which arrives
+    // through a `GetIter` on the container, so the iterator is followed to the
+    // loop that steps it.
+    let reading: Vec<(ValueId, Vec<ValueId>)> = candidates
+        .into_iter()
+        .filter_map(|value| {
+            container_reads(func, &aliases.members_of(value)).map(|reads| (value, reads))
+        })
+        .collect();
+    if reading.is_empty() {
+        return BTreeSet::new();
+    }
+
+    // Condition 3: one run of the propagation with those reads left unseeded,
+    // then every read is asked the ordinary question.
+    let roots: BTreeSet<ValueId> = reading
+        .iter()
+        .map(|(value, _)| aliases.root_of(*value))
+        .collect();
+    let escaping = escaping_values_seeded(
+        func,
+        tags,
+        receivers,
+        None,
+        &Unseeded { containers: roots, ..Unseeded::default() },
+    );
+    // Innermost-first, the order `analyse` uses, so a container's verdict and
+    // the region that will free it are decided by the same loop.
+    let loops = loop_bodies(func);
+    let deep: BTreeSet<ValueId> = reading
+        .into_iter()
+        .filter(|(value, reads)| {
+            let body = loops
+                .iter()
+                .find(|body| body.iter().any(|block| defines_in(func, *block, *value)));
+            reads.iter().all(|read| {
+                !escaping.contains_key(read)
+                    && match body {
+                        Some(body) => !escapes_body(func, *read, body),
+                        None => true,
+                    }
+            })
+        })
+        .map(|(value, _)| value)
+        .collect();
+    if std::env::var_os("PYIB_DEBUG_ESCAPE").is_some() {
+        eprintln!("DEEP[{}]: {:?}", func.name, deep);
+    }
+    deep
+}
+
+/// Whether `block` is where `value` is defined.
+fn defines_in(func: &Func, block: BlockId, value: ValueId) -> bool {
+    func.blocks[block.0 as usize]
+        .insts
+        .iter()
+        .any(|inst| inst.defined_value() == Some(value))
+}
+
+/// The methods that allocate every element of what they return.
+///
+/// A short list on purpose, and the test each entry has to pass is in the
+/// runtime rather than here: `pyib_str_split` and its neighbours build each
+/// piece with `pyib_str_new`, so no piece is an id the caller already holds.
+/// `partition` is absent because it is a *tuple* the emitter builds around
+/// runtime strings, and `keys` / `values` / `items` are absent because their
+/// elements are the dict's, not fresh.
+fn builds_its_elements(name: &str) -> bool {
+    matches!(name, "split" | "rsplit" | "splitlines")
+}
+
+/// Every element read out of this container class, or `None` if some use of it
+/// is not a read at all.
+///
+/// The whitelist is condition 2 of `deep_owned`, and it is deliberately short.
+/// Anything not here — a method call on the container, being passed to a
+/// function, being stored into another container, being returned — either can
+/// put something the frame does not own into the list or can take an element
+/// somewhere this cannot follow, and either is a use-after-free rather than a
+/// missed reclamation.
+fn container_reads(func: &Func, members: &[ValueId]) -> Option<Vec<ValueId>> {
+    let is_member = |value: ValueId| members.iter().any(|member| *member == value);
+    let mut reads: Vec<ValueId> = Vec::new();
+    // Iterators over the container, so the element a `for` binds counts as a
+    // read of it. The iterator is not the container -- it is a cursor over one
+    // -- so it gets its own set rather than joining the alias class, which
+    // would make an escape of the iterator an escape of the list.
+    let mut iterators: BTreeSet<ValueId> = BTreeSet::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let Inst::GetIter { dst, iterable } = inst {
+                if is_member(*iterable) {
+                    iterators.insert(*dst);
+                }
+            }
+        }
+    }
+    // An iterator travels along the loop's back edge like anything else, so the
+    // block parameter it arrives as is the same cursor.
+    loop {
+        let mut grew = false;
+        for block in &func.blocks {
+            for (target, args) in block.term.edges() {
+                let params = &func.blocks[target.0 as usize].params;
+                for (arg, param) in args.iter().zip(params) {
+                    if iterators.contains(arg) && iterators.insert(*param) {
+                        grew = true;
+                    }
+                }
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
+
+    // An iterator that is used for anything but stepping is one this cannot
+    // follow -- `yield from` hands a sub-iterator to the caller, and the caller
+    // pulls the elements. No syntax reaches here today, which is exactly why it
+    // is checked rather than assumed.
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if inst.used_values().iter().any(|used| iterators.contains(used)) {
+                return None;
+            }
+        }
+        let stepping = matches!(&block.term, Terminator::ForIter { iter, .. } if iterators.contains(iter));
+        if !stepping && block.term.used_values().iter().any(|used| iterators.contains(used)) {
+            // An edge argument is the same cursor arriving in the next block,
+            // which the fixpoint above already followed.
+            let carried: BTreeSet<ValueId> = block
+                .term
+                .edges()
+                .into_iter()
+                .flat_map(|(_, args)| args.iter().copied().collect::<Vec<_>>())
+                .collect();
+            if block
+                .term
+                .used_values()
+                .iter()
+                .any(|used| iterators.contains(used) && !carried.contains(used))
+            {
+                return None;
+            }
+        }
+    }
+
+    for block in &func.blocks {
+        for inst in &block.insts {
+            for used in inst.used_values() {
+                if !is_member(used) {
+                    continue;
+                }
+                match inst {
+                    Inst::Subscript { dst, container, .. } if is_member(*container) => {
+                        reads.push(*dst)
+                    }
+                    Inst::GetIter { iterable, .. } if is_member(*iterable) => {}
+                    // `len(parts)`, which reads a count and keeps nothing.
+                    Inst::CallBuiltin { builtin: Builtin::Len, args, .. }
+                        if args.len() == 1 && is_member(args[0]) => {}
+                    // Binding it to a local, which `Aliases` has already made
+                    // part of the class.
+                    Inst::StoreLocal { val, .. } if is_member(*val) => {}
+                    _ => return None,
+                }
+            }
+        }
+        match &block.term {
+            // The element a `for` binds is a read of whatever the iterator is
+            // stepping. Every other terminator use of a member -- returning it,
+            // yielding it -- is not a read at all and disqualifies the class.
+            Terminator::ForIter { iter, element, .. } if iterators.contains(iter) => {
+                reads.push(*element);
+            }
+            term => {
+                if term.used_values().iter().any(|used| is_member(*used)) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(reads)
+}
+
+/// Whether this unit lets an exception instance outlive the frame that handles
+/// it.
+///
+/// The one question `handled_exceptions` cannot answer from inside the function
+/// that catches: the instance was very often built somewhere else, and the
+/// frame that built it may have kept a name for it before raising —
+///
+/// ```python
+/// kept = []
+/// def boom():
+///     err = ValueError("x")
+///     kept.append(err)          # a name in a global
+///     raise err
+/// ```
+///
+/// — after which the handler's release frees a row `kept[0]` still names. That
+/// program printed the *third* exception's message for the first, which is how
+/// this was found. So the release is a whole-program fact: it is only emitted
+/// when no unit anywhere keeps one, which `Program::keeps_exceptions` joins.
+///
+/// Deliberately syntactic rather than a propagation. The question is not "does
+/// this particular instance escape" but "does this program ever put an
+/// exception anywhere", and a scan that a reader can check against the list
+/// below is worth more here than precision: a program that stashes exceptions
+/// loses the optimisation entirely, and almost none do.
+pub fn keeps_exceptions(func: &Func, tags: &TagInfo) -> bool {
+    // A generator's frame outlives the call, so a handler inside one can leave
+    // the instance in a slot the next resume reads.
+    if func.is_generator {
+        return func
+            .blocks
+            .iter()
+            .flat_map(|block| block.insts.iter())
+            .any(|inst| matches!(inst, Inst::Catch { .. }));
+    }
+    let is_exception = |value: &ValueId| tags.tag(*value) == Tag::Exception;
+    for block in &func.blocks {
+        for inst in &block.insts {
+            let kept = match inst {
+                // Frame-scoped, and what the per-site walk already reasons
+                // about.
+                Inst::StoreLocal { .. } | Inst::LoadLocal { .. } => false,
+                // The unwind, which is the whole point of building one.
+                Inst::Raise { .. } | Inst::MakeExc { .. } => false,
+                // A cause is stored into another exception and nothing ever
+                // releases a cause, so the chain stays readable.
+                Inst::SetCause { .. } => false,
+                // Reads: matching a handler, `str(e)`, `print(e)`.
+                Inst::ExcMatches { .. } | Inst::GetAttr { .. } => false,
+                Inst::CallBuiltin { builtin, args, .. } => {
+                    !matches!(
+                        builtin,
+                        Builtin::Str | Builtin::Repr | Builtin::Print | Builtin::Bool | Builtin::Len
+                    ) && args.iter().any(is_exception)
+                }
+                other => other.used_values().iter().any(is_exception),
+            };
+            if kept {
+                return true;
+            }
+        }
+        // Returning or yielding one hands it to a caller that may do anything
+        // with it. An edge argument is the same instance arriving in the next
+        // block of this frame, which is not.
+        match &block.term {
+            Terminator::Return(value) | Terminator::Yield { value, .. } => {
+                if is_exception(value) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Where the exception a handler caught may be released.
+///
+/// MEMORY.md's first open leak. The exception table recycles, but only the
+/// collector hands a row back, and a loop inside a function reaches no
+/// safepoint -- so `try: raise ValueError(...) except ValueError as e:` in one
+/// costs 152 B an iteration and grows without bound, where the same loop at
+/// module level is flat. A region cannot reach it: the instance leaves the
+/// frame that built it through the unwind (`Reason::Raised`) and is commonly
+/// caught in a different frame than it was raised in, so there is no site whose
+/// rollback owns it.
+///
+/// What there is instead is a *point*: `ExcHandled` is `POP_EXCEPT`, the moment
+/// the handler finishes normally, and Python's own answer is that the exception
+/// dies there -- which is why CPython emits `del e` immediately after it. The
+/// return value is the `ExcHandled` sites where that is provably true here,
+/// as `(block, instruction index)`.
+///
+/// Five things have to hold, and every one of them is a way to free something
+/// still reachable. The first is the whole program's and the rest are this
+/// function's:
+///
+/// 0. **No unit anywhere keeps an exception**, because the frame that *raised*
+///    it may have kept a name before the unwind and this function cannot see
+///    that. `keeps_exceptions` above, joined by `Program`.
+/// 1. **Nothing kept the instance here.** Every value that carries it -- the `Catch`
+///    result, the block parameters it is passed as, the loads of a local it was
+///    stored into -- has to be one the ordinary propagation does not mark. The
+///    `Catch` seeding is suppressed for the run (see `Unseeded`), because that
+///    seeding answers a different question.
+/// 2. **Nothing read `e.args`.** The args tuple is built with the instance and
+///    owned by it, so it is released with it; a program that read the tuple out
+///    would be left holding a freed row. Refused wholesale rather than tracked,
+///    because reading `.args` in a hot loop is not a shape worth the analysis.
+/// 3. **No name for it survives the point.** Walked forward from the site: a
+///    path ends at the next `Catch`, which is where the runtime's
+///    "currently handled" slot and every carrier are overwritten; before that,
+///    a use of a carrier or a load of a local still holding it is a hazard. The
+///    local `del e` puts in is what usually kills the last name, and it is read
+///    from the site's own block.
+/// 4. **Nothing re-raises it.** A bare `raise` re-raises whatever that same
+///    runtime slot names, so a `Reraise` reachable before the next `Catch` is
+///    the same hazard as a use. This is what refuses the cleanup block every
+///    `try` ends with, whose shape is `catch`, `handled`, `reraise`.
+pub fn handled_exceptions(
+    func: &Func,
+    tags: &TagInfo,
+    receivers: &Receivers,
+    program_keeps_exceptions: bool,
+) -> BTreeSet<(BlockId, usize)> {
+    let mut sites: BTreeSet<(BlockId, usize)> = BTreeSet::new();
+    // Condition 0, and the only one that is not about this function: somewhere
+    // in the program an instance is put where it outlives the handler. See
+    // `keeps_exceptions`.
+    if program_keeps_exceptions {
+        return sites;
+    }
+    let handled: Vec<(BlockId, usize)> = func
+        .blocks
+        .iter()
+        .enumerate()
+        .flat_map(|(index, block)| {
+            block.insts.iter().enumerate().filter_map(move |(at, inst)| {
+                matches!(inst, Inst::ExcHandled).then_some((BlockId(index as u32), at))
+            })
+        })
+        .collect();
+    if handled.is_empty() {
+        return sites;
+    }
+
+    // Condition 2, first because it is the cheapest and it settles the whole
+    // function.
+    let reads_args = func.blocks.iter().flat_map(|block| block.insts.iter()).any(|inst| {
+        matches!(inst, Inst::GetAttr { obj, name, .. }
+            if name == "args" && tags.tag(*obj) == Tag::Exception)
+    });
+    if reads_args {
+        return sites;
+    }
+
+    // Condition 1. `carriers` is every value that can name the instance and
+    // `instance_locals` every slot it was put in -- a forward flow rather than
+    // the alias class, which would also sweep in the `None` the `del` stores
+    // and every later read of it.
+    let (carriers, instance_locals) = exception_carriers(func);
+    if carriers.is_empty() {
+        return sites;
+    }
+    let escaping = escaping_values_seeded(
+        func,
+        tags,
+        receivers,
+        None,
+        &Unseeded { catches: true, ..Unseeded::default() },
+    );
+    if carriers.iter().any(|value| escaping.contains_key(value)) {
+        return sites;
+    }
+
+    for (block, at) in handled {
+        if nothing_survives(func, block, at, &carriers, &instance_locals) {
+            sites.insert((block, at));
+        }
+    }
+    if std::env::var_os("PYIB_DEBUG_ESCAPE").is_some() {
+        eprintln!("HANDLED[{}]: {:?}", func.name, sites);
+    }
+    sites
+}
+
+/// Every value that can name a caught exception, and every local one is stored
+/// into.
+///
+/// Forward flow only: the `Catch` result, what it becomes when passed along an
+/// edge, and what a load takes back out of a slot it was stored into. A load is
+/// included because the handler reads `e` through one; the price is that a load
+/// *after* the `del` is a carrier too, which costs a refusal and never an
+/// unsound acceptance.
+fn exception_carriers(func: &Func) -> (BTreeSet<ValueId>, BTreeSet<LocalId>) {
+    let mut carriers: BTreeSet<ValueId> = func
+        .blocks
+        .iter()
+        .flat_map(|block| block.insts.iter())
+        .filter_map(|inst| match inst {
+            Inst::Catch { dst } => Some(*dst),
+            _ => None,
+        })
+        .collect();
+    let mut locals: BTreeSet<LocalId> = BTreeSet::new();
+    loop {
+        let mut grew = false;
+        for block in &func.blocks {
+            for inst in &block.insts {
+                match inst {
+                    Inst::StoreLocal { local, val } if carriers.contains(val) => {
+                        grew |= locals.insert(*local);
+                    }
+                    Inst::LoadLocal { dst, local } if locals.contains(local) => {
+                        grew |= carriers.insert(*dst);
+                    }
+                    _ => {}
+                }
+            }
+            for (target, args) in block.term.edges() {
+                let params = &func.blocks[target.0 as usize].params;
+                for (arg, param) in args.iter().zip(params) {
+                    if carriers.contains(arg) {
+                        grew |= carriers.insert(*param);
+                    }
+                }
+            }
+        }
+        if !grew {
+            return (carriers, locals);
+        }
+    }
+}
+
+/// Conditions 3 and 4: nothing that can name the exception, and no `Reraise`,
+/// is reachable from this `ExcHandled` before the next `Catch`.
+///
+/// The walk stops at a `Catch` because that is where every name is replaced:
+/// the runtime's currently-handled slot is overwritten, and the carriers are
+/// re-defined by the same instruction. Without that stop a loop would refuse
+/// every site it contains, since the handler's own body is reachable from its
+/// own end by the back edge.
+///
+/// A local is killed by a store to it, and only in the site's own block, which
+/// is where the `del e` a handler ends with lands. Beyond that block a local
+/// that still holds the instance is treated as live for the rest of the walk --
+/// the conservative direction, and one that costs nothing on the shape this is
+/// for.
+fn nothing_survives(
+    func: &Func,
+    block: BlockId,
+    at: usize,
+    carriers: &BTreeSet<ValueId>,
+    instance_locals: &BTreeSet<LocalId>,
+) -> bool {
+    // What the site's own block clears after the release point.
+    let mut live_locals = instance_locals.clone();
+    for inst in func.blocks[block.0 as usize].insts.iter().skip(at + 1) {
+        if let Inst::StoreLocal { local, val } = inst {
+            if !carriers.contains(val) {
+                live_locals.remove(local);
+            }
+        }
+    }
+
+    let hazard = |inst: &Inst, live: &BTreeSet<LocalId>| -> bool {
+        match inst {
+            // Storing the `None` that ends the handler is not a read of what
+            // the slot held, which is the whole point of looking at the site's
+            // own block first.
+            Inst::StoreLocal { val, .. } => carriers.contains(val),
+            Inst::LoadLocal { local, .. } => live.contains(local),
+            Inst::Reraise => true,
+            other => other.used_values().iter().any(|used| carriers.contains(used)),
+        }
+    };
+
+    let mut seen: BTreeSet<BlockId> = BTreeSet::new();
+    let mut queue: Vec<(BlockId, usize)> = vec![(block, at + 1)];
+    while let Some((current, start)) = queue.pop() {
+        // The site's own block is walked from the release point; every other
+        // block from its top, and only once -- a second visit would carry the
+        // same state, since the only per-path fact (`live_locals`) is fixed
+        // after the first block.
+        if start == 0 && !seen.insert(current) {
+            continue;
+        }
+        let body = &func.blocks[current.0 as usize];
+        let mut stop = false;
+        for inst in body.insts.iter().skip(start) {
+            if matches!(inst, Inst::Catch { .. }) {
+                stop = true;
+                break;
+            }
+            if hazard(inst, &live_locals) {
+                return false;
+            }
+        }
+        if stop {
+            continue;
+        }
+        if body.term.used_values().iter().any(|used| carriers.contains(used)) {
+            return false;
+        }
+        for (target, _) in body.term.edges() {
+            queue.push((target, 0));
+        }
+        // A raise in this block lands in its handler, which is a path out of
+        // here like any other.
+        if let Some(handler) = &body.handler {
+            queue.push((handler.block, 0));
+        }
+    }
+    true
 }
 
 /// The header of the innermost loop containing `block`, if any.

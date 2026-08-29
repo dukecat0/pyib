@@ -36,7 +36,7 @@ a workaround; a wrong answer costs them a day and they may never find out.
 cargo build --release
 cargo test -- --test-threads=1     # single-threaded: the tests share the runtime's tables
 python3.12 tests/run_compare.py    # the differential suite
-python3.12 tests/memory_growth.py  # the allocation ratchet, sixteen shapes
+python3.12 tests/memory_growth.py  # the allocation ratchet, twenty-three shapes
 python3.12 tests/codon_compare.py  # the external corpus, currently 11 of 13
 make compare-mem                   # CPython vs pyib vs Codon, peak RSS
 ```
@@ -49,33 +49,18 @@ stays green while silently checking less — look for a count, not "skipped".
 
 ## P0 — wrong answers and unbounded growth
 
-One item, a leak that no ratchet covers. Numbering is global across this file,
-so the added items carry the next free numbers rather than shuffling P1's. The
-leak was found by probing memory shapes rather than by a failing test, which is
-the pattern recorded at the bottom of this file.
+**Empty.** The one item here was the widget leak (#19), and it is fixed:
+`runtime/tcl.c` never released a single Tk command object, 605 B a widget
+against CPython tkinter's 70 for the same program. MEMORY.md, *Tk's own
+commands*, with `widgets_in_loop` as its ratchet.
 
-### 19. An unbounded leak: widgets
+Numbering stays global across this file, so a new item here takes the next free
+number rather than reusing 19. Every one of the three leaks that lived in this
+section was found by probing memory shapes rather than by a failing test, which
+is the pattern recorded at the bottom of this file -- and each left a ratchet
+shape behind so the next one has to be found the same way rather than the same
+way twice.
 
-```python
-w = tk.Label(root, text="x")
-w.destroy()                    # called, and it still leaks
-```
-
-2,000 widgets → 99.2 MB; 80,000 → 237.2 MB. Linear, ~1.8 KB each. (The ~99 MB
-floor is the Tk interpreter, not a leak.)
-
-`runtime/tcl.c` has a free list but no collector integration. Creating and
-destroying widgets is a GUI's most ordinary pattern, so this bites the first
-real tkinter program. Establish first whether the leaking side is the row, the
-Tcl object, or both.
-
-`TKINTER.md` Stage 4 flagged the surrounding area — a `mainloop()` program never
-reaches a safepoint either, so nothing in it is collected at all — and neither
-half is done.
-
-**Verify:** a ratchet shape, then `python3.12 tests/memory_growth.py`.
-
----
 
 ## P1 — refusals on ordinary Python
 
@@ -84,15 +69,18 @@ code is.
 
 | # | what | today's message |
 |---|---|---|
-| 7 | `generator.throw()` / `.send()` / `.close()` | refused in `lower.rs` |
-| 8 | `123 ^ 456` — bitwise xor (and `~` on a plain int is fine; this is `^`/`|`/`&` *between ints*, which `go` needs) | `binary operator '^' is not supported` |
+| 7 | `generator.throw()` / `.send()` / `.close()` | `'send' is not a method of any class here` |
 
-The five refusals that were here — slice assignment, `%`-formatting beyond a
-literal `%s`, `__name__`, complex numbers, and a default evaluated from a
-global — landed, and each one's differential test lives in `tests/` next to
-the others (`list_slice.py`, `percent_format.py`, `complex_numbers.py`). What
-they were blocking moved with them, which is how `nbody` and `mandelbrot`
-started matching; see P2.
+The six refusals that were here — slice assignment, `%`-formatting beyond a
+literal `%s`, `__name__`, complex numbers, a default evaluated from a global,
+and bitwise `^`/`|`/`&` between ints — landed, and each one's differential test
+lives in `tests/` next to the others (`list_slice.py`, `percent_format.py`,
+`complex_numbers.py`). What they were blocking moved with them, which is how
+`nbody` and `mandelbrot` started matching; see P2.
+
+**Check before believing this table.** Bitwise was listed here as #8 long after
+it worked, and `go`'s entry in P2 still pointed at it. One `pyib` run per row
+is the whole cost of finding that out.
 
 **Verify:** one line in a `tests/*.py` per item, and for anything that stays
 refused, a case in `tests/unguarded_errors.py`, which is the harness for a
@@ -116,7 +104,14 @@ chaos         traps at runtime: `pyib: value is not callable` — `spl(t)` calls
               dunders (`__add__`/`__sub__`/`__mul__` with `__rmul__` aliased to
               `__mul__`), which the class machinery does not model yet either.
               The compile-time blockers (%-formatting, P1's old #8) are gone.
-go            'binary operator ^ is not supported'               → P1 #7
+go            `'__main__:ZobristHash.add' expects at most 1 arguments, got 2
+              positional` — `self.hash_set.add(self.hash)` is a *set*'s `add`,
+              and the class defines an `add` of its own. Bitwise, its old
+              blocker, has worked for some time. The dispatch that mistook one
+              for the other is fixed for the shape where the arities differ
+              (`tests/set_in_attribute.py`); what `go` needs beyond that is the
+              same call with *matching* arities, which needs the receiver's type
+              rather than a guess — see the note below.
 ```
 
 `nbody` needed runtime defaults — `def advance(dt, n, bodies=SYSTEM,
@@ -142,6 +137,12 @@ Two notes worth keeping, both learned the expensive way:
 * **Compiling is not running.** A deferred refusal looks like success until the
   program calls the stubbed function and exits 1. Count only benchmarks that
   produce CPython's answer.
+* **An unsettled receiver is a guess, and a guess is a wrong answer.** An
+  instance attribute has no type in the lattice, so `self.items.add(x)` is
+  dispatched by *name*: it reached a Tk menu's `add` in a program with no GUI,
+  and `len(self.items)` read a set's row id out of the *list* table and answered
+  `4294967295`. Neither failed loudly. `tests/set_in_attribute.py` is the file
+  that holds those; the remaining half is item 16.
 
 ---
 
@@ -151,8 +152,10 @@ Two notes worth keeping, both learned the expensive way:
 |---|---|
 | 12 | **Windows build.** `llvm-sys` fails under MSVC. Fix it or document the WSL requirement in the README, but stop leaving it ambiguous. |
 | 13 | **Differential fuzzing.** Generate small random programs in the supported subset and diff against CPython. The three `fuzz_*` harnesses each cover one subsystem; nothing generates *programs*. |
-| 14 | **Release an exception where its handler ends.** The table recycles now, so a module-level loop that raises is flat; a loop *inside a function* reaches no safepoint and still grows at 161 B/iter. Needs an analysis that can prove the instance dead at the end of the handler — not stored, not re-raised, not still named by `pyib_exc_current_value` — which is what `Reason::Raised` stands in for today. `MEMORY.md`, *The open leaks* #1. |
-| 15 | **Own elements, not just containers.** `str.split()`'s strings are allocated by the runtime and named by no site, so a region frees the list and leaks its contents: 55 B/iter. Needs per-element ownership in `escape.rs`, because `parts[0]` may be returned out of a list the analysis still calls frame-local. `MEMORY.md`, *The open leaks* #2. |
+| 16 | **Give an instance attribute a type.** `self.items` is `Top` however plainly `__init__` assigned a `set()` to it, so every operation on one is dispatched on a runtime tag — and where an arm was missing, on a *guess*. Three of those guesses were wrong answers (P2's note above). What is left needs the type: a method call whose name a class and a builtin share can only be decided by the tag, and `dispatchable_builtin` in `ir_codegen.rs` can only take the calls whose arity settles it. A join by attribute *name* over every `SetAttr` in the program is the shape the three interprocedural maps in `tags.rs` already have; what makes it harder than those is that a `GetAttr` can also read a class variable or a property, so the join has to cover those or refuse the name. |
+
+Items 14 and 15 were the two memory leaks, and both are fixed: `MEMORY.md`,
+*The handler's end* and *Deep ownership*.
 
 Item 13 is the one that would have found P0 on its own, which is the argument
 for it — and the same argument applies to the memory work: every one of the ten
@@ -180,14 +183,15 @@ the ratchet did not have, not by a test going red.
 
 ## Two things that are true right now and worth not losing
 
-**Three unbounded leaks are known, and all three are in `MEMORY.md`'s *The open
-leaks* with their measurements.** An exception raised in a loop *inside a
-function* is never reclaimed (161 B/iter; the same loop at module level is flat
-now that the exception table recycles); a container of elements the *runtime*
-allocated leaks the elements (`str.split()`, 55 B/iter); and widgets leak
-~1.8 KB each even with `.destroy()` called (P0 #19). Everything else measures
-flat: seventeen shapes in `tests/memory_growth.py`, seven of them added when
-twelve leaks were found by probing shapes the ratchet did not have.
+**No unbounded leak is known.** The three that were are fixed and written up in
+`MEMORY.md`: a container of elements the *runtime* allocated (`str.split()`,
+which was the largest at 193 MB on `tests/benchmark_dataset.py`) under *Deep
+ownership*; an exception raised in a loop *inside a function* (152 B/iter) under
+*The handler's end*; and a widget created and destroyed in a loop (605 B each,
+against CPython's tkinter at 70 on the same machine) under *Tk's own commands*.
+Everything measures flat: twenty-three shapes in `tests/memory_growth.py`,
+thirteen of them added when leaks were found by probing shapes the ratchet did
+not have.
 
 The generalisable finding from the first round of that work: **the collector's
 threshold counts allocations the runtime made**, so anything allocated by

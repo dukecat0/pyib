@@ -36,7 +36,10 @@ use super::lower::{self, LowerError};
 use super::names::extract_name;
 use super::origin::{self, Origins};
 use super::symbols::Symbols;
-use super::tags::{self, GlobalElems, GlobalTags, ParamTags, Tag, TagInfo, ReturnTags};
+use super::tags::{
+    self, GlobalElems, GlobalTags, ParamElems, ParamMutations, ParamTags, ReturnElems, ReturnTags,
+    Tag, TagInfo,
+};
 use super::types::{BinOp, Func, Inst, Terminator};
 use super::verify::{verify_func, VerifyError};
 use crate::compiler::CodeUnit;
@@ -244,10 +247,14 @@ pub struct Program {
     globals: GlobalTags,
     global_elems: GlobalElems,
     params: ParamTags,
+    param_elems: ParamElems,
+    param_mutations: ParamMutations,
     returns: ReturnTags,
+    return_elems: ReturnElems,
     origins: HashMap<String, Origins>,
     receivers: escape::Receivers,
     fresh: escape::Fresh,
+    keeps_exceptions: bool,
 }
 
 impl Program {
@@ -336,13 +343,19 @@ impl Program {
             globals: GlobalTags::new(),
             global_elems: GlobalElems::new(),
             params: ParamTags::new(),
+            param_elems: ParamElems::new(),
+            param_mutations: ParamMutations::new(),
             returns: ReturnTags::new(),
+            return_elems: ReturnElems::new(),
             origins: HashMap::new(),
             // Nothing summarised yet, and until something is, every method is
             // assumed to keep its receiver and to hand back something it
             // borrowed.
             receivers: escape::Receivers::Unknown,
             fresh: escape::Fresh::Unknown,
+            // Until every unit's tags are in, the safe answer is that something
+            // does -- it is only read after the loop below fills them in.
+            keeps_exceptions: true,
         };
 
         // A global's type is whatever any unit writes to it, and a parameter's
@@ -361,6 +374,11 @@ impl Program {
         program.globals = globals;
         program.global_elems = global_elems;
         let hidden = program.hidden_callees(units, symbols);
+        // Which parameters a callee may change the contents of. Structural --
+        // no tag is read to answer it -- so it is computed once here rather
+        // than inside the fixpoint below, and every round of that fixpoint
+        // reads the same answer.
+        program.param_mutations = infer_param_mutations(&lowered, symbols);
         // Returns and parameters are mutually dependent and have to be solved
         // together, not in sequence. `def child_of(p, name): return p / name`
         // returns a path only once `p` is known to be one, and `p` is known only
@@ -375,20 +393,25 @@ impl Program {
             // ceiling a join never comes back down from, which would freeze the
             // wrong answer for good. Rebuilding lets the better parameters this
             // round supplies produce a better result.
-            let returns = infer_return_tags(
+            let (returns, return_elems) = infer_return_tags(
                 &lowered,
                 &program.globals,
                 &program.global_elems,
                 &program.params,
+                &program.param_elems,
+                &program.param_mutations,
                 &hidden,
                 &ReturnTags::new(),
+                &ReturnElems::new(),
                 symbols,
             );
-            let params = infer_param_tags(
+            let (params, param_elems) = infer_param_tags(
                 &lowered,
                 &program.globals,
                 &program.global_elems,
                 &returns,
+                &return_elems,
+                &program.param_mutations,
                 &hidden,
                 symbols,
             );
@@ -404,13 +427,17 @@ impl Program {
                 tags::infer_global_tags_with_symbols(&lowered, &returns, symbols);
             if returns == program.returns
                 && params == program.params
+                && param_elems == program.param_elems
+                && return_elems == program.return_elems
                 && globals == program.globals
                 && global_elems == program.global_elems
             {
                 break;
             }
             program.returns = returns;
+            program.return_elems = return_elems;
             program.params = params;
+            program.param_elems = param_elems;
             program.globals = globals;
             program.global_elems = global_elems;
         }
@@ -430,7 +457,10 @@ impl Program {
                 &program.globals,
                 &program.global_elems,
                 &program.params,
+                &program.param_elems,
+                &program.param_mutations,
                 &program.returns,
+                &program.return_elems,
                 symbols,
             );
             if let Lowered::Ok { func, tags, .. } = &mut program.entries[position].lowered {
@@ -465,6 +495,19 @@ impl Program {
         // may be given away depends on whether `__init__` kept it, which is a
         // receiver question. One direction only, so no fixpoint between them.
         program.fresh = fresh_returns(&program, symbols);
+        // Whether any unit anywhere keeps an exception instance past the frame
+        // that handles it. One `true` in the whole program disables the release
+        // in every unit -- see `escape::keeps_exceptions` for why the question
+        // has to be asked this way round.
+        program.keeps_exceptions = program.entries.iter().any(|entry| match &entry.lowered {
+            Lowered::Ok { func, tags, .. } => escape::keeps_exceptions(func, tags),
+            // A unit that did not lower has no body to read, so the honest
+            // answer about it is "might" -- unless it cannot raise or catch at
+            // all, which nothing here can tell. Refusals are rare and the cost
+            // is only the optimisation.
+            Lowered::Refused { .. } => true,
+            Lowered::Skipped { .. } => false,
+        });
 
         program
     }
@@ -583,6 +626,21 @@ impl Program {
         }
     }
 
+    /// Every module-level binding's tag, joined over every store in the whole
+    /// program -- keyed `(module, bare name)`, exactly as `infer_global_tags`
+    /// built it.
+    ///
+    /// A consumer wanting one global's tag reads it here rather than from a
+    /// unit's `TagInfo`: a `TagInfo` only carries the loads *that unit* makes,
+    /// and the question "is this name always a complex" is about the stores,
+    /// which live in whatever unit assigns it. Codegen asks it to decide a
+    /// global's *representation* (see `complex_globals` in `entry.rs`), and a
+    /// representation has to be the same at every load and store in the
+    /// program, so it can only come from the whole-program answer.
+    pub fn global_tags(&self) -> &GlobalTags {
+        &self.globals
+    }
+
     /// What `unit` returns, joined over every `Return` in it -- `None` when it
     /// returns nowhere the pass could see. The i64 subset reads this to choose
     /// a variant's return type (`i1` when the join is `Bool`).
@@ -613,6 +671,17 @@ impl Program {
     /// the frame that built it. Everything not named is assumed to keep it.
     pub fn receivers(&self) -> &escape::Receivers {
         &self.receivers
+    }
+
+    /// Whether any unit puts an exception instance somewhere that outlives the
+    /// frame that handles it.
+    ///
+    /// The whole-program half of MEMORY.md's first open leak: a handler may only
+    /// release what it caught if *nothing* anywhere kept a name for it, because
+    /// the frame that raised it is usually not the frame that catches it. See
+    /// `escape::keeps_exceptions`.
+    pub fn keeps_exceptions(&self) -> bool {
+        self.keeps_exceptions
     }
 
     /// Which methods provably hand back an allocation the caller may own.
@@ -741,17 +810,126 @@ fn sole_global_writers(units: &[CodeUnit]) -> HashSet<String> {
 /// * `Yield` belongs to a generator, whose call site is `MakeGenerator` rather
 ///   than `CallStatic` -- it is tagged `Generator` where it is built.
 /// * `Trap` does not return.
+
+/// Which parameters a function may change the contents of.
+///
+/// The summary `changed_arguments` reads, and the reason it exists: without it,
+/// handing a list to any function is the end of knowing what it holds, so
+/// `names = build(); aggregate(names); parse(names)` loses the element type at
+/// the first call and `parse` sees an unknown list. `aggregate` only ever
+/// subscripts it.
+///
+/// A parameter is *in* the set -- may be changed -- unless every one of these
+/// is true of it, which is the same list `globals_with_unnamed_mutations`
+/// checks for a module binding, one scope down:
+///
+/// * no method is called on it but one that provably cannot introduce a new
+///   element -- a sort permutes, a pop removes;
+/// * nothing is assigned into it by index or slice;
+/// * it is not stored anywhere, which would alias it under another name;
+/// * it is not returned, which hands it to a caller that may do any of this;
+/// * it is not passed on to a call this cannot resolve, or to a position of a
+///   resolvable one that is itself in the set.
+///
+/// The last clause is why this is a fixpoint. It only ever *adds*, so it
+/// settles, and it starts empty -- which is the optimistic direction and is
+/// only sound because a round that discovers a mutation adds every caller that
+/// passes a parameter into it.
+fn infer_param_mutations(lowered: &[(String, Func)], symbols: &Symbols) -> ParamMutations {
+    const MAX_PASSES: usize = 64;
+    let mut mutating = ParamMutations::new();
+    for _ in 0..MAX_PASSES {
+        let mut changed = false;
+        for (module, func) in lowered {
+            if func.param_count == 0 {
+                continue;
+            }
+            // Which value is a load of which parameter. A parameter reassigned
+            // inside the body makes a later load name something else, and
+            // treating that as the parameter is the conservative direction.
+            let mut param_of: HashMap<super::types::ValueId, usize> = HashMap::new();
+            for block in &func.blocks {
+                for inst in &block.insts {
+                    if let Inst::LoadLocal { dst, local } = inst {
+                        if (local.0 as usize) < func.param_count {
+                            param_of.insert(*dst, local.0 as usize);
+                        }
+                    }
+                }
+            }
+            if param_of.is_empty() {
+                continue;
+            }
+            let mut mark = |value: &super::types::ValueId,
+                            mutating: &mut ParamMutations,
+                            changed: &mut bool| {
+                if let Some(index) = param_of.get(value).copied() {
+                    if mutating.insert((func.name.clone(), index)) {
+                        *changed = true;
+                    }
+                }
+            };
+            for block in &func.blocks {
+                for inst in &block.insts {
+                    match inst {
+                        Inst::CallMethod { obj, name, .. } => match name.as_str() {
+                            "sort" | "reverse" | "pop" | "remove" | "clear" | "index"
+                            | "count" | "copy" | "keys" | "values" | "items" | "get" => {}
+                            _ => mark(obj, &mut mutating, &mut changed),
+                        },
+                        Inst::SetSubscript { container, .. }
+                        | Inst::SetSlice { container, .. } => {
+                            mark(container, &mut mutating, &mut changed)
+                        }
+                        Inst::ListAppend { list, .. } | Inst::ListExtend { list, .. } => {
+                            mark(list, &mut mutating, &mut changed)
+                        }
+                        // Storing it gives it a second name, and this does not
+                        // follow names.
+                        Inst::StoreGlobal { val, .. } | Inst::StoreLocal { val, .. } => {
+                            mark(val, &mut mutating, &mut changed)
+                        }
+                        _ => {}
+                    }
+                    // Passed on: to a position of a named function that is
+                    // itself in the set, or to any target with no summary.
+                    for argument in tags::changed_arguments(inst, module, &mutating, symbols) {
+                        mark(&argument, &mut mutating, &mut changed);
+                    }
+                }
+                if let Terminator::Return(value) = &block.term {
+                    mark(value, &mut mutating, &mut changed);
+                }
+            }
+        }
+        if !changed {
+            return mutating;
+        }
+    }
+    mutating
+}
+
 fn infer_return_tags(
     lowered: &[(String, Func)],
     globals: &GlobalTags,
     global_elems: &GlobalElems,
     params: &ParamTags,
+    param_elems: &ParamElems,
+    param_mutations: &ParamMutations,
     hidden_callees: &HashSet<String>,
     seed: &ReturnTags,
+    seed_elems: &ReturnElems,
     symbols: &Symbols,
-) -> ReturnTags {
+) -> (ReturnTags, ReturnElems) {
     const MAX_PASSES: usize = 64;
     let mut returns = seed.clone();
+    // The element type of a returned sequence, joined the same way and over the
+    // same terminators. Absent rather than `Bottom` when the returns disagree:
+    // a missing entry is "unknown", which is what every consumer already
+    // handled, so a function returning a list of strings on one path and a list
+    // of numbers on another simply drops out.
+    let mut return_elems = seed_elems.clone();
+    let mut elem_seen: HashMap<String, Option<Tag>> = HashMap::new();
     // Seeded `Bottom` for the same reason parameters are: a missing entry reads
     // `Top`, and a function returning the result of another would be joined at
     // the ceiling on the first round, before that other one was inferred.
@@ -777,7 +955,16 @@ fn infer_return_tags(
                 continue;
             }
             let tags = tags::infer_tags_full_with_symbols(
-                func, module, globals, global_elems, params, &returns, symbols,
+                func,
+                module,
+                globals,
+                global_elems,
+                params,
+                param_elems,
+                param_mutations,
+                &returns,
+                &return_elems,
+                symbols,
             );
             for block in &func.blocks {
                 let Terminator::Return(value) = &block.term else {
@@ -793,6 +980,15 @@ fn infer_return_tags(
                     returns.insert(func.name.clone(), joined);
                     changed = true;
                 }
+                // One `Return` claiming an element type is not enough: another
+                // may return a sequence of something else, or nothing the pass
+                // can name. `None` in `elem_seen` is "these returns disagree",
+                // and it is sticky.
+                let element = tags.element_of(*value);
+                let seen = elem_seen.entry(func.name.clone()).or_insert(element);
+                if *seen != element {
+                    *seen = None;
+                }
             }
         }
         if !changed {
@@ -803,7 +999,17 @@ fn infer_return_tags(
     // path propagates, or the returns were all unreachable. `Top` is what a
     // missing entry means, and it is what such a function has to be.
     returns.retain(|_, tag| *tag != Tag::Bottom);
-    returns
+    for (name, element) in elem_seen {
+        match element {
+            Some(tag) if tag != Tag::Bottom && returns.contains_key(&name) => {
+                return_elems.insert(name, tag);
+            }
+            _ => {
+                return_elems.remove(&name);
+            }
+        }
+    }
+    (returns, return_elems)
 }
 
 fn infer_param_tags(
@@ -811,9 +1017,11 @@ fn infer_param_tags(
     globals: &GlobalTags,
     global_elems: &GlobalElems,
     returns: &ReturnTags,
+    return_elems: &ReturnElems,
+    param_mutations: &ParamMutations,
     hidden_callees: &HashSet<String>,
     symbols: &Symbols,
-) -> ParamTags {
+) -> (ParamTags, ParamElems) {
     // The lattice has finite height; the bound only stops a malformed graph
     // spinning, matching the inner pass's `MAX_PASSES`.
     const MAX_PASSES: usize = 64;
@@ -824,6 +1032,14 @@ fn infer_param_tags(
     // a hidden-caller function that itself lowers then passes `Top` on to
     // everything it calls -- which is what keeps the whole result sound.
     let mut params = ParamTags::new();
+    // The element type of an argument, joined over the same call sites. Not
+    // seeded, and absent rather than `Bottom` when the callers disagree: a
+    // missing entry means "unknown", which is what every consumer read before
+    // this map existed. `None` in `elem_seen` is that disagreement, and it is
+    // sticky -- one caller passing a list the pass cannot name an element type
+    // for is enough to take the parameter back to unknown, because the callee
+    // has to be right for every caller.
+    let mut elem_seen: HashMap<(String, usize), Option<Tag>> = HashMap::new();
     for (_, func) in lowered {
         let seed = if hidden_callees.contains(&func.name) {
             Tag::Top
@@ -832,13 +1048,32 @@ fn infer_param_tags(
         };
         for index in 0..func.param_count {
             params.insert((func.name.clone(), index), seed);
+            // A function something invisible calls is handed anything at all,
+            // so its parameters can claim no element type either.
+            if hidden_callees.contains(&func.name) {
+                elem_seen.insert((func.name.clone(), index), None);
+            }
         }
     }
     for _ in 0..MAX_PASSES {
         let mut changed = false;
+        // Built once a round rather than once a unit: the round after this one
+        // picks up whatever it learns, which is what a fixpoint is for, and
+        // rebuilding it per unit is the same answer at a cost that scales with
+        // the program.
+        let param_elems = elems_of(&elem_seen);
         for (module, func) in lowered {
             let tags = tags::infer_tags_full_with_symbols(
-                func, module, globals, global_elems, &params, returns, symbols,
+                func,
+                module,
+                globals,
+                global_elems,
+                &params,
+                &param_elems,
+                param_mutations,
+                returns,
+                return_elems,
+                symbols,
             );
             for block in &func.blocks {
                 for inst in &block.insts {
@@ -860,8 +1095,30 @@ fn infer_param_tags(
                         let existing = params.get(&key).copied().unwrap_or(Tag::Bottom);
                         let joined = existing.join(tag);
                         if joined != existing {
-                            params.insert(key, joined);
+                            params.insert(key.clone(), joined);
                             changed = true;
+                        }
+                        // The element type, agreed over callers rather than
+                        // joined: two callers passing lists of different things
+                        // leave the callee with no answer, which is the answer
+                        // it had before.
+                        // `element_at_call`, not `element_of`: handing a list
+                        // to a callee is what clears its element type in the
+                        // caller, so by the end of the pass `element_of` is
+                        // `None` for every argument. What the callee's parameter
+                        // holds is the view from *before* that clearing.
+                        let element = tags.element_at_call(*arg);
+                        match elem_seen.entry(key) {
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert(element);
+                                changed = true;
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                if *slot.get() != element && slot.get().is_some() {
+                                    slot.insert(None);
+                                    changed = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -874,5 +1131,23 @@ fn infer_param_tags(
     // A parameter still `Bottom` is one no static call site reaches. Drop it, so
     // codegen's `Top` default applies rather than a spurious "unreachable".
     params.retain(|_, tag| *tag != Tag::Bottom);
-    params
+    let mut param_elems = elems_of(&elem_seen);
+    // A parameter no static call reaches has no tag either, so it can claim no
+    // element type: the two maps have to agree about which parameters are
+    // known at all.
+    param_elems.retain(|key, _| params.contains_key(key));
+    (params, param_elems)
+}
+
+/// The entries every caller agreed on, as the map the tag pass reads.
+///
+/// `None` is a disagreement and drops out; so does `Bottom`, which is a value
+/// the pass has no answer for yet rather than a claim about one.
+fn elems_of(seen: &HashMap<(String, usize), Option<Tag>>) -> ParamElems {
+    seen.iter()
+        .filter_map(|(key, element)| match element {
+            Some(tag) if *tag != Tag::Bottom => Some((key.clone(), *tag)),
+            _ => None,
+        })
+        .collect()
 }

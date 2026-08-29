@@ -210,6 +210,186 @@ enum BuiltinMethod {
 ///
 /// `None` means no rule applies and the call is a user method (or a refusal,
 /// which `can_emit` decides).
+/// A method call whose receiver could be an instance or a builtin container,
+/// decided where the answer actually is: at runtime, on the tag.
+///
+/// Two names meeting is ordinary Python -- a class with an `add` and a `set`
+/// with one -- and until this existed the compiler picked the class whenever a
+/// class defined the name, whatever the receiver turned out to be. That is a
+/// wrong answer rather than a refusal: `self.items.add(x)` inside a class that
+/// defines `add` called *itself*, and only ran out of stack because the
+/// recursion was infinite. `tests/method_name_collision.py` is that program.
+///
+/// The shape is the one `emit_object_or_builtin_method`'s two callees already
+/// have: each pops the receiver and pushes one result, so each arm pushes its
+/// own copy and the merge reads a slot both wrote. `TAG_OBJECT` is the only
+/// thing tested, because an instance is the only receiver a *class* method can
+/// have; everything else is the builtin's.
+#[allow(clippy::too_many_arguments)]
+fn emit_object_or_builtin_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    scratch: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    kind: BuiltinMethod,
+    receiver: RuntimeValue<'ctx>,
+    args: &[StackValueInfo<'ctx>],
+    kwnames: Option<&[String]>,
+) -> Result<(), String> {
+    // The receiver the caller pushed for the single-arm path: this one pushes
+    // its own in each branch, so the stack it left has to come back off.
+    let _ = pop_value(state, scratch)?;
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "no current function for a method dispatch".to_owned())?;
+    let payload_slot = state
+        .builder
+        .build_alloca(state.f64_type, "method_result")
+        .map_err(builder_error)?;
+    let tag_slot = state
+        .builder
+        .build_alloca(state.i32_type, "method_result_tag")
+        .map_err(builder_error)?;
+    let is_object = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            receiver.tag(),
+            tag_const(state, TAG_OBJECT),
+            "receiver_is_object",
+        )
+        .map_err(builder_error)?;
+    let object_bb = state.context.append_basic_block(function, "method_object");
+    let builtin_bb = state.context.append_basic_block(function, "method_builtin");
+    let merge_bb = state.context.append_basic_block(function, "method_dispatched");
+    state
+        .builder
+        .build_conditional_branch(is_object, object_bb, builtin_bb)
+        .map_err(builder_error)?;
+
+    let mut arm = |state: &mut CompilerState<'ctx>,
+                   scratch: &mut UnitState<'ctx>,
+                   block: inkwell::basic_block::BasicBlock<'ctx>,
+                   emit: &mut dyn FnMut(
+        &mut CompilerState<'ctx>,
+        &mut UnitState<'ctx>,
+    ) -> Result<(), String>|
+     -> Result<(), String> {
+        state.builder.position_at_end(block);
+        push_value(state, scratch, receiver)?;
+        emit(state, scratch)?;
+        let result = pop_value(state, scratch)?;
+        state
+            .builder
+            .build_store(payload_slot, result.payload())
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_store(tag_slot, result.tag())
+            .map_err(builder_error)?;
+        // Whichever block the arm ended in -- both callees may have split it.
+        state
+            .builder
+            .build_unconditional_branch(merge_bb)
+            .map_err(builder_error)?;
+        Ok(())
+    };
+
+    let owned: Vec<StackValueInfo<'ctx>> = args.to_vec();
+    let kw = kwnames.map(|names| names.to_vec());
+    arm(state, scratch, object_bb, &mut |state, scratch| {
+        emit_method_call(state, scratch, instruction, name, &owned, kw.as_deref(), None)
+    })?;
+    arm(state, scratch, builtin_bb, &mut |state, scratch| {
+        emit_builtin_method(state, scratch, instruction, name, kind, owned.clone())
+    })?;
+
+    state.builder.position_at_end(merge_bb);
+    let payload = state
+        .builder
+        .build_load(state.f64_type, payload_slot, "method_result_value")
+        .map_err(builder_error)?
+        .into_float_value();
+    let tag = state
+        .builder
+        .build_load(state.i32_type, tag_slot, "method_result_tag_value")
+        .map_err(builder_error)?
+        .into_int_value();
+    push_value(state, scratch, RuntimeValue::new(payload, tag))
+}
+
+/// One builtin method emitter, chosen by the kind rather than by the tag.
+///
+/// The arms are the same ones the `CallMethod` match has; they are here so the
+/// dispatch above can reach one without repeating that match.
+fn emit_builtin_method<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    scratch: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    kind: BuiltinMethod,
+    args: Vec<StackValueInfo<'ctx>>,
+) -> Result<(), String> {
+    match kind {
+        BuiltinMethod::Shared => emit_shared_method(state, scratch, instruction, name, args),
+        BuiltinMethod::List => emit_list_method(state, scratch, instruction, name, args),
+        BuiltinMethod::Str => emit_string_method(state, scratch, instruction, name, args),
+        BuiltinMethod::Dict => emit_dict_method(state, scratch, instruction, name, args),
+        BuiltinMethod::Set => emit_set_method(state, scratch, instruction, name, args),
+        BuiltinMethod::Array => emit_array_method(state, scratch, instruction, name, args),
+        // `sole_builtin_kind` only ever names the six above; a kind that needs
+        // more than the receiver and its arguments -- a path, a parser, a
+        // widget -- cannot be one arm of a two-way branch, and is refused in
+        // `can_emit` before reaching here.
+        _ => Err(format!("'{name}' has no runtime-dispatchable builtin emitter")),
+    }
+}
+
+/// The builtin emitter this *name* picks out on its own, when exactly one does.
+///
+/// The question `dynamic_method_kind` asks after it has decided no class claims
+/// the name; asked separately here because the interesting case is the one where
+/// a class *does* claim it and the receiver's type is unknown. Then neither
+/// answer can be chosen at compile time and the emitter dispatches on the
+/// runtime tag -- which it can only do if it knows which builtin emitter the
+/// other arm would be.
+///
+/// `None` unless *this* call can be sent to a builtin emitter without knowing
+/// the receiver's type, which is a narrower question than "does a builtin have
+/// this name".
+///
+/// Two things have to hold, and the second is the reason this is a short list
+/// rather than a scan of the registry. **One** builtin in this program can
+/// claim the name: a Tk menu has an `add` and so does a set, but a program that
+/// never imports tkinter cannot produce a widget, so `add` is not ambiguous in
+/// it. And the call's **arity** has to be one that builtin takes — because both
+/// arms of the dispatch are emitted, so a builtin emitter that refuses these
+/// arguments would fail the compile for a branch the program may never reach.
+/// `class_attr_slots.py` is that program: its class has a `get()` and a dict's
+/// `get` wants an argument, so the dict arm cannot be built at all.
+///
+/// The registry records names and result types, not arities, so the arities
+/// below are stated here and are the ones checked against their emitters. Every
+/// name not in this list keeps the behaviour it has always had — the class
+/// method — which is right whenever the receiver is an instance and is what the
+/// rest of the corpus depends on.
+fn dispatchable_builtin(
+    state: &CompilerState<'_>,
+    name: &str,
+    argc: usize,
+) -> Option<BuiltinMethod> {
+    // A set's mutators, all of which take exactly the one element. `add` is the
+    // one that matters: `self.items.add(x)` inside a class that also defines
+    // `add` is ordinary Python, and it used to call itself.
+    if matches!(name, "add" | "discard") && argc == 1 && !tk_types_reachable(state) {
+        return Some(BuiltinMethod::Set);
+    }
+    let _ = state;
+    None
+}
+
 fn dynamic_method_kind(state: &CompilerState<'_>, name: &str) -> Option<BuiltinMethod> {
     if state.uses_objects() && state.is_method_name(name) {
         return None;
@@ -226,16 +406,47 @@ fn dynamic_method_kind(state: &CompilerState<'_>, name: &str) -> Option<BuiltinM
     if is_string_method(name) {
         return Some(BuiltinMethod::Str);
     }
-    if ir::builtins::has_method(ir::tags::Tag::Widget, name) {
-        return Some(BuiltinMethod::Widget);
+    // The tkinter types, and only in a program that imports tkinter. Without
+    // the guard a *set* attribute's `s.add(x)` was emitted as a Tk menu's
+    // `add`: `add` is not a list or string method, so the widget arm was the
+    // first to claim it, and the answer came back wrong in a program with no
+    // GUI in it at all.
+    if tk_types_reachable(state) {
+        for (tag, kind) in [
+            (ir::tags::Tag::Widget, BuiltinMethod::Widget),
+            (ir::tags::Tag::Var, BuiltinMethod::Var),
+            (ir::tags::Tag::Image, BuiltinMethod::Image),
+        ] {
+            if ir::builtins::has_method(tag, name) {
+                return Some(kind);
+            }
+        }
     }
-    if ir::builtins::has_method(ir::tags::Tag::Var, name) {
-        return Some(BuiltinMethod::Var);
-    }
-    if ir::builtins::has_method(ir::tags::Tag::Image, name) {
-        return Some(BuiltinMethod::Image);
+    // Then the two container types the order above never reached. Last,
+    // deliberately: a name `list` claims as well -- `pop`, `remove`, `clear`,
+    // `update` -- keeps resolving the way it always has, so nothing that
+    // compiles today changes its mind. What this adds is the names *only* a
+    // set or a dict has.
+    for (tag, kind) in [
+        (ir::tags::Tag::Set, BuiltinMethod::Set),
+        (ir::tags::Tag::Dict, BuiltinMethod::Dict),
+    ] {
+        if ir::builtins::has_method(tag, name) {
+            return Some(kind);
+        }
     }
     None
+}
+
+/// Whether a Tk widget, variable or image can exist in this program at all.
+///
+/// Asked of the *imports*, not of `known_modules`, which holds every builtin
+/// module name whatever the program did with them.
+fn tk_types_reachable(state: &CompilerState<'_>) -> bool {
+    state
+        .import_names
+        .values()
+        .any(|module| module == "tkinter" || module.starts_with("tkinter."))
 }
 
 /// Which emitter a method call reaches: the tag-settled arms first, then the
@@ -960,11 +1171,7 @@ ir::Inst::GetIter { iterable, .. } => {
                     if !state.uses_objects() || !state.is_method_name(name) {
                         return Err(format!("'{name}' is not a method of any class here"));
                     }
-                    if is_list_method(name) || is_string_method(name) {
-                        return Err(format!(
-                            "'{name}' is both a class method and a builtin list/str method"
-                        ));
-                    }
+
                     // A *class* is a legitimate receiver for the two members
                     // that do not take an instance: `C.s()` on a static method
                     // and `C.m()` on a classmethod are the ordinary spellings.
@@ -1657,6 +1864,7 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         program.degen(&unit.name),
         program.receivers(),
         program.fresh(),
+        program.keeps_exceptions(),
     )?;
     Ok(None)
 }
@@ -1692,20 +1900,27 @@ fn has_range_row(
     // from -- is in it. The `origins` hop is what gets from the *use* to that
     // result: a load of a sole-written global, a phi that folded to one path.
     //
-    // A parameter, and a local or global load, are the shapes `origins` does
-    // not resolve: a `load items` reads a slot, and a `load global nums` reads
-    // a store that lives in a different function. All three are still row-
-    // backed -- the tag could only have come from a `Range` argument or a
-    // `MakeRange` somewhere, and the payload that reaches the loop is that
-    // row's id.
+    // A parameter, a local or global load, and an element read out of a
+    // container are the shapes `origins` does not resolve: a `load items` reads
+    // a slot, a `load global nums` reads a store that lives in a different
+    // function, and `xs[1]` reads a buffer. All four are still row-backed --
+    // the tag could only have come from a `Range` argument, or from a
+    // `MakeRange` whose result something put in the container, and the payload
+    // that reaches the loop is that row's id.
+    //
+    // The subscript arm was added when the element type of a global list built
+    // by `append` started being inferred: `for n in xs[1]` over a list of
+    // ranges had read as unknown and taken the runtime path, and the moment the
+    // lattice could see it was a range this refusal was the only thing standing
+    // in the way of the better one.
     range_dsts.contains(&value)
         || origins.of(value).is_some_and(|src| range_dsts.contains(&src))
         || func.blocks.iter().any(|block| block.params.contains(&value))
         || func.blocks.iter().any(|block| {
             block.insts.iter().any(|inst| match inst {
-                ir::Inst::LoadLocal { dst, .. } | ir::Inst::LoadGlobal { dst, .. } => {
-                    *dst == value
-                }
+                ir::Inst::LoadLocal { dst, .. }
+                | ir::Inst::LoadGlobal { dst, .. }
+                | ir::Inst::Subscript { dst, .. } => *dst == value,
                 _ => false,
             })
         })
@@ -1884,27 +2099,50 @@ fn enumerate_index_loops(
 ///
 /// 1. the producer is arithmetic this emitter can do in registers -- `+`, `-`,
 ///    `*`, `**`, a negation, a `complex()` call or a complex constant -- with
-///    every operand's tag settled. Division stays in the runtime (its Smith
-///    branch is a branch, not an expression), and an unsettled operand needs
-///    the coercion branch `as_complex_checked` emits, so both keep the row.
-/// 2. every reader is one of those same arithmetic sites, `.real`, `.imag` or
-///    `abs()`. A reader outside that set wants the row -- and so, decisively,
-///    does a *terminator*: a value that leaves through an edge is a block
-///    parameter on the other side, and a parameter has no parts.
+///    every operand's tag settled, or a load of a global that *is* two parts
+///    (`parts_globals`). Division stays in the runtime (its Smith branch is a
+///    branch, not an expression), and an unsettled operand needs the coercion
+///    branch `as_complex_checked` emits, so both keep the row.
+/// 2. every reader is one of those same arithmetic sites, `.real`, `.imag`,
+///    `abs()`, or a store into one of those same globals. A reader outside that
+///    set wants the row -- and so, decisively, does a *terminator*: a value that
+///    leaves through an edge is a block parameter on the other side, and a
+///    parameter has no parts.
 ///
 /// Fact 2 is what makes this safe without a dominance analysis. Parts live in
 /// the emitter's own map, keyed by the value that produced them; every use is
 /// in the same block as that producer, because the only way out of a block is
 /// an edge, and an edge disqualifies the value.
-fn unboxed_complexes(func: &ir::Func, tags: &ir::tags::TagInfo) -> HashSet<ir::ValueId> {
+///
+/// `parts_globals` is the names, as this unit's IR spells them, of the globals
+/// `entry.rs` gave a second slot to. They are what closes the loop the two
+/// facts above leave open: the carrier a loop assigns is read at the top of the
+/// body and written at the bottom, so with a global load producing parts and a
+/// global store consuming them, `z = z**2 + c` builds no row at all.
+fn unboxed_complexes(
+    func: &ir::Func,
+    tags: &ir::tags::TagInfo,
+    parts_globals: &HashSet<String>,
+) -> HashSet<ir::ValueId> {
     use ir::Inst as I;
     use ir::tags::Tag;
 
     // A tag the parts path can turn into `(re, im)` with no branch: a complex
     // reads its row, and a number the lattice proved is `(x, 0)` -- the lift
     // `coerce_complex` pays a row for.
+    //
+    // `Number` counts, and it is the one member of this set with no runtime tag
+    // of its own: it is `Int` joined with `Float`, so the emitter cannot say
+    // *which* the value is, but both carry the number itself in the payload and
+    // `(x, 0)` is the same answer for both. That is what `coerce_complex`'s
+    // branch computes for either arm. Without it a `complex(scale(...), ...)`
+    // whose arguments are a function's joined `int`/`float` return keeps its
+    // row, which is a row per pixel in `mandelbrot`'s outer loop.
     let settled = |id: ir::ValueId| {
-        matches!(tags.tag(id), Tag::Complex | Tag::Int | Tag::Float | Tag::Bool)
+        matches!(
+            tags.tag(id),
+            Tag::Complex | Tag::Int | Tag::Float | Tag::Bool | Tag::Number
+        )
     };
     // The operators whose result the emitter can compute in registers. `Div` is
     // absent on purpose; see the doc comment.
@@ -1941,6 +2179,17 @@ fn unboxed_complexes(func: &ir::Func, tags: &ir::tags::TagInfo) -> HashSet<ir::V
                 }
                 I::CallBuiltin { dst, builtin: ir::Builtin::Complex, args, .. }
                     if args.len() == 2 && args.iter().all(|arg| settled(*arg)) =>
+                {
+                    produces.insert(*dst);
+                }
+                // A two-slot global reads back as its two doubles. The tag is
+                // asked as well as the slot, because a load through an *import*
+                // alias reaches the same slots with no whole-program tag of its
+                // own -- the lattice keys globals by the importing module -- and
+                // a value the arithmetic below would not recognise as a complex
+                // must not be carried as one.
+                I::LoadGlobal { dst, name }
+                    if parts_globals.contains(name) && tags.tag(*dst) == Tag::Complex =>
                 {
                     produces.insert(*dst);
                 }
@@ -1981,6 +2230,14 @@ fn unboxed_complexes(func: &ir::Func, tags: &ir::tags::TagInfo) -> HashSet<ir::V
                 {
                     vec![args[0]]
                 }
+                // Storing into a two-slot global is two `store double`s, so it
+                // takes parts like the arithmetic does. `settled` for the same
+                // reason it guards an operand: a value whose tag the lattice
+                // never pinned reaches the slots through `coerce_complex`'s
+                // branch, and a branch is not the parts path.
+                I::StoreGlobal { name, val } if parts_globals.contains(name) && settled(*val) => {
+                    vec![*val]
+                }
                 _ => Vec::new(),
             };
             for value in inst.used_values() {
@@ -2002,6 +2259,141 @@ fn unboxed_complexes(func: &ir::Func, tags: &ir::tags::TagInfo) -> HashSet<ir::V
         .collect()
 }
 
+/// The globals `func` names that are carried as two doubles, as *this* unit
+/// spells them.
+///
+/// `complex_globals` is keyed by the resolved `module:name`, and an instruction
+/// carries the name as written -- which an import alias makes a different
+/// string. The pre-scan reads instructions, so it needs this side of the map.
+fn parts_global_names(state: &CompilerState<'_>, module: &str, func: &ir::Func) -> HashSet<String> {
+    func.blocks
+        .iter()
+        .flat_map(|block| block.insts.iter())
+        .filter_map(|inst| match inst {
+            ir::Inst::LoadGlobal { name, .. } | ir::Inst::StoreGlobal { name, .. } => Some(name),
+            _ => None,
+        })
+        .filter(|name| {
+            state
+                .complex_globals
+                .contains_key(&resolve_ir_name(state, module, name))
+        })
+        .cloned()
+        .collect()
+}
+
+/// `unboxed_complexes` for a unit the compile is emitting, with the two-slot
+/// globals already decided.
+///
+/// The emitter and the growth report both ask this, and they have to get the
+/// same answer: a row the emitter never builds is not an allocation to warn
+/// about.
+pub(crate) fn unboxed_complexes_in(
+    state: &CompilerState<'_>,
+    module: &str,
+    func: &ir::Func,
+    tags: &ir::tags::TagInfo,
+) -> HashSet<ir::ValueId> {
+    unboxed_complexes(func, tags, &parts_global_names(state, module, func))
+}
+
+/// Which module globals are carried as two doubles rather than as a row id.
+///
+/// COMPLEX.md, *the carrier*. The candidates are the names the whole-program
+/// join says only ever hold a `complex`; what this adds is the second condition,
+/// and it is a *whole-program* one because the representation is:
+///
+/// > every load of the name, in every unit, is one `unboxed_complexes` can
+/// > answer with parts.
+///
+/// Without it the win comes with a loss attached. Two slots make a store free --
+/// no row is minted to hold what the registers already have -- but they make a
+/// load that genuinely wants the row, `print(z)` or `xs.append(z)`, *mint* one
+/// where before it read the id out of the slot. That trade is worth refusing:
+/// a `print` in a loop would start allocating per iteration in a program that
+/// allocated nothing, which is a regression however much the arithmetic gained.
+/// So a name with even one such reader keeps the one-slot representation and
+/// this changes nothing about it.
+///
+/// The loop is a fixpoint because the conditions refer to each other: a store
+/// into a two-slot global is itself a parts reader, so dropping one name can
+/// box a value in another name's loop and cost that name its own place. It only
+/// ever removes, so it settles in at most one round per candidate, and the
+/// common program has no candidates at all.
+pub(crate) fn complex_parts_globals(
+    state: &CompilerState<'_>,
+    program: &ir::Program,
+) -> HashSet<String> {
+    let mut candidates: HashSet<String> = program
+        .global_tags()
+        .iter()
+        .filter(|(_, tag)| **tag == ir::tags::Tag::Complex)
+        .map(|((module, name), _)| qualify(module, name))
+        // A name with no storage is a `def`, a class or an import: it resolves
+        // at its load site rather than through a slot, so there is no slot to
+        // give a second half to.
+        .filter(|key| state.module_globals.contains_key(key))
+        .collect();
+    if candidates.is_empty() {
+        return candidates;
+    }
+
+    let units: Vec<(&str, &ir::Func, &ir::tags::TagInfo)> = program
+        .units()
+        .filter_map(|(name, lowered)| match lowered {
+            crate::ir::program::Lowered::Ok { func, tags, .. } => {
+                Some((split_unit_name(name).0, func, tags))
+            }
+            crate::ir::program::Lowered::Refused { .. }
+            | crate::ir::program::Lowered::Skipped { .. } => None,
+        })
+        .collect();
+
+    loop {
+        let mut rejected: HashSet<String> = HashSet::new();
+        for (module, func, tags) in &units {
+            // The candidates as *this* unit spells them: `unboxed_complexes`
+            // reads the name in the instruction, which an import alias makes
+            // different from the resolved key.
+            let names: HashSet<String> = func
+                .blocks
+                .iter()
+                .flat_map(|block| block.insts.iter())
+                .filter_map(|inst| match inst {
+                    ir::Inst::LoadGlobal { name, .. } | ir::Inst::StoreGlobal { name, .. } => {
+                        Some(name)
+                    }
+                    _ => None,
+                })
+                // `parts_global_names` asks `state`, which cannot answer yet:
+                // the set being decided here is what will go into it.
+                .filter(|name| candidates.contains(&resolve_ir_name(state, module, name)))
+                .cloned()
+                .collect();
+            if names.is_empty() {
+                continue;
+            }
+            let unboxed = unboxed_complexes(func, tags, &names);
+            for inst in func.blocks.iter().flat_map(|block| block.insts.iter()) {
+                let ir::Inst::LoadGlobal { dst, name } = inst else {
+                    continue;
+                };
+                let key = resolve_ir_name(state, module, name);
+                if candidates.contains(&key) && !unboxed.contains(dst) {
+                    rejected.insert(key);
+                }
+            }
+        }
+        if rejected.is_empty() {
+            return candidates;
+        }
+        candidates.retain(|key| !rejected.contains(key));
+        if candidates.is_empty() {
+            return candidates;
+        }
+    }
+}
+
 pub(crate) fn emit_func_from_ir<'ctx>(
     state: &mut CompilerState<'ctx>,
     func: &ir::Func,
@@ -2019,6 +2411,10 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // can be owned by the caller rather than by nobody. The second
     // whole-program fact, and what makes `p = p.shifted(...)` reclaimable.
     fresh: &ir::escape::Fresh,
+    // Whether any unit in the program keeps an exception past the handler that
+    // caught it, which is what decides whether a finished handler may release
+    // one -- see `escape::keeps_exceptions`.
+    keeps_exceptions: bool,
 ) -> Result<(), String> {
     let function = *state
         .functions
@@ -2182,7 +2578,11 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     let (call_loops, for_iter_call) = enumerate_index_loops(func);
     // The complex values whose readers all take the two parts, so no row is
     // built for them at all -- see `unboxed_complexes`.
-    let unboxed_complex = unboxed_complexes(func, tags);
+    let unboxed_complex = unboxed_complexes_in(state, module, func, tags);
+    // Where a finished handler may hand its exception's row back. MEMORY.md's
+    // first open leak; `escape::handled_exceptions` carries the proof.
+    let released_exceptions =
+        ir::escape::handled_exceptions(func, tags, receivers, keeps_exceptions);
     let mut region = frame_region(state, func, tags, receivers, fresh, module)?;
     for call in call_loops.keys() {
         region.temporaries.remove(call);
@@ -2389,12 +2789,13 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             emit_safepoint(state, &values, &block.params, &extra)?;
         }
 
-        for inst in &block.insts {
+        for (at, inst) in block.insts.iter().enumerate() {
             emit_inst(
                 state,
                 &mut scratch,
                 func,
                 inst,
+                (ir::BlockId(index as u32), at),
                 &region,
                 &slots,
                 &mut values,
@@ -2407,6 +2808,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 &mut index_loops,
                 &unboxed_complex,
                 &mut complex_parts,
+                &released_exceptions,
                 origins,
                 tags,
                 degen,
@@ -2510,6 +2912,22 @@ fn global_slot<'ctx>(
         .get(&key)
         .copied()
         .ok_or_else(|| format!("no module global '{key}' after can_emit accepted it"))
+}
+
+/// The imaginary-part slot of a global carried as two doubles, or `None` for an
+/// ordinary one-slot global.
+///
+/// The set is the whole program's -- see `complex_globals` in `entry.rs` -- so
+/// every load and store of a name gets the same answer, in whatever unit it is
+/// emitted. That is the invariant the representation rests on: a slot pair is
+/// only ever written as parts and only ever read as parts.
+fn complex_global_slot<'ctx>(
+    state: &CompilerState<'ctx>,
+    scratch: &UnitState<'ctx>,
+    name: &str,
+) -> Option<PointerValue<'ctx>> {
+    let key = resolve_ir_name(state, &scratch.module, name);
+    state.complex_globals.get(&key).copied()
 }
 
 fn lookup<'ctx>(
@@ -2817,6 +3235,7 @@ fn frame_region<'ctx>(
             temporaries: Default::default(),
             reclaimed_locals: Default::default(),
             loop_marks: HashMap::new(),
+            deep_owned: Default::default(),
         });
     }
     let sites = ir::escape::analyse(func, tags, receivers);
@@ -2863,6 +3282,7 @@ fn frame_region<'ctx>(
             temporaries,
             reclaimed_locals,
             loop_marks: HashMap::new(),
+            deep_owned: Default::default(),
         });
     }
     // A slot per loop that actually has something to reclaim; a loop whose
@@ -2900,11 +3320,20 @@ fn frame_region<'ctx>(
                 .into_int_value(),
         ),
     };
+    // Of those temporaries, the ones whose elements go with them. Asked after
+    // the set is known, and intersected with it: a container the region does
+    // not free at all has nothing to free deeply either.
+    let deep_owned: std::collections::BTreeSet<ir::ValueId> =
+        ir::escape::deep_owned(func, tags, receivers)
+            .into_iter()
+            .filter(|value| temporaries.contains(value))
+            .collect();
     Ok(FrameRegion {
         mark,
         temporaries,
         reclaimed_locals,
         loop_marks,
+        deep_owned,
     })
 }
 
@@ -2934,6 +3363,10 @@ struct FrameRegion<'ctx> {
     /// free -- the slot starts at the sentinel `-1`, which `pyib_region_exit`
     /// ignores, so the first arrival needs no branch to skip the free.
     loop_marks: HashMap<ir::BlockId, PointerValue<'ctx>>,
+    /// Of `temporaries`, the containers whose elements die with them --
+    /// `escape::deep_owned`. Tracked through `pyib_region_track_deep`, which is
+    /// the same log entry with one flag set.
+    deep_owned: std::collections::BTreeSet<ir::ValueId>,
 }
 
 impl<'ctx> FrameRegion<'ctx> {
@@ -2946,6 +3379,21 @@ impl<'ctx> FrameRegion<'ctx> {
         value: RuntimeValue<'ctx>,
     ) -> Result<(), String> {
         if self.mark.is_none() || !self.temporaries.contains(&dst) {
+            return Ok(());
+        }
+        // A container the analysis proved owns its elements is tracked by the
+        // door that frees them too. MEMORY.md's second open leak, and
+        // `escape::deep_owned` is the whole of the proof -- the difference here
+        // is one call.
+        if self.deep_owned.contains(&dst) {
+            state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_region_track_deep"),
+                    &[value.payload().into()],
+                    "",
+                )
+                .map_err(builder_error)?;
             return Ok(());
         }
         state
@@ -3119,6 +3567,9 @@ fn emit_inst<'ctx>(
     scratch: &mut UnitState<'ctx>,
     func: &ir::Func,
     inst: &ir::Inst,
+    // Where this instruction sits, which `released_exceptions` names its sites
+    // by: an `ExcHandled` is a program point rather than a value.
+    (block_id, inst_index): (ir::BlockId, usize),
     region: &FrameRegion<'ctx>,
     slots: &[Slot<'ctx>],
     values: &mut HashMap<ir::ValueId, RuntimeValue<'ctx>>,
@@ -3140,6 +3591,9 @@ fn emit_inst<'ctx>(
     // pairs standing in for them. See `unboxed_complexes`.
     unboxed_complex: &HashSet<ir::ValueId>,
     complex_parts: &mut HashMap<ir::ValueId, (FloatValue<'ctx>, FloatValue<'ctx>)>,
+    // The `ExcHandled` sites where the exception being handled may be released
+    // -- see `escape::handled_exceptions`.
+    released_exceptions: &std::collections::BTreeSet<(ir::BlockId, usize)>,
     origins: &ir::origin::Origins,
     tags: &ir::tags::TagInfo,
     degen: Option<&ir::degen::Degen>,
@@ -3182,6 +3636,34 @@ fn emit_inst<'ctx>(
         }
         ir::Inst::LoadGlobal { dst, name } => {
             let (value_ptr, tag_ptr) = global_slot(state, scratch, name)?;
+            // A two-slot global reads back as the two doubles it was stored as:
+            // no table row is touched, and with the pre-scan's blessing no row
+            // is built either. `complex_parts_globals` is what makes the second
+            // half of `deliver_complex` unreachable for one of these -- a name
+            // with a reader that wants the row is not two-slot in the first
+            // place -- so this really is the end of the table traffic rather
+            // than a move of it.
+            if let Some(im_ptr) = complex_global_slot(state, scratch, name) {
+                let re = state
+                    .builder
+                    .build_load(state.f64_type, value_ptr, "ir_load_global_re")
+                    .map_err(builder_error)?
+                    .into_float_value();
+                let im = state
+                    .builder
+                    .build_load(state.f64_type, im_ptr, "ir_load_global_im")
+                    .map_err(builder_error)?
+                    .into_float_value();
+                return deliver_complex(
+                    state,
+                    *dst,
+                    (re, im),
+                    unboxed_complex,
+                    complex_parts,
+                    values,
+                    region,
+                );
+            }
             let value = state
                 .builder
                 .build_load(state.f64_type, value_ptr, "ir_load_global")
@@ -3525,7 +4007,11 @@ fn emit_inst<'ctx>(
             emit_store_attr(state, scratch, &instruction)?;
         }
         ir::Inst::StoreGlobal { name, val } => {
-            let runtime = lookup(values, *val, &func.name)?;
+            // The value is looked up *after* the two early returns below and
+            // after the two-slot path, because an unboxed complex has no entry
+            // in `values` to find -- the same ordering the four consumer sites
+            // in `Bin`, `Un`, `GetAttr` and `abs()` keep, and for the same
+            // reason.
             // `from m import x` ends in a `STORE_NAME x` whose value is the
             // placeholder `ImportFrom` left behind, and the name resolves
             // through the alias map to *m*'s global -- so storing here would
@@ -3547,6 +4033,50 @@ fn emit_inst<'ctx>(
                 return Ok(());
             }
             let (value_ptr, tag_ptr) = global_slot(state, scratch, name)?;
+            // A two-slot global is stored as its parts, which is the whole
+            // point: the carrier of a complex loop -- `z` in `z = z**2 + c` --
+            // is written here every iteration, and the row it used to mint
+            // existed only to be something to store. The parts are already in
+            // registers.
+            if let Some(im_ptr) = complex_global_slot(state, scratch, name) {
+                // A tag the lattice settled reaches its parts without a branch:
+                // the unboxed map, the row's two columns, or `(x, 0)` for a
+                // proved number. Anything else -- an unreachable store, a value
+                // the join left `Top` -- goes the long way through
+                // `coerce_complex`, which is a branch and a row, and is what the
+                // one-slot store would have paid anyway.
+                let (re, im) = match complex_parts.contains_key(val)
+                    || matches!(
+                        tags.tag(*val),
+                        ir::tags::Tag::Complex
+                            | ir::tags::Tag::Int
+                            | ir::tags::Tag::Float
+                            | ir::tags::Tag::Bool
+                            | ir::tags::Tag::Number
+                    ) {
+                    true => complex_parts_of(state, values, complex_parts, tags, *val, &func.name)?,
+                    false => {
+                        let row = coerce_complex(state, lookup(values, *val, &func.name)?)?;
+                        (
+                            emit_complex_part(state, row.payload(), "pyib_complex_real")?,
+                            emit_complex_part(state, row.payload(), "pyib_complex_imag")?,
+                        )
+                    }
+                };
+                state.builder.build_store(value_ptr, re).map_err(builder_error)?;
+                state.builder.build_store(im_ptr, im).map_err(builder_error)?;
+                // The tag is a constant for a name the whole program only ever
+                // stores a complex into, but it is still written: a load that
+                // reads the slots as parts synthesises the tag, and nothing
+                // else reads this one, so this is for the debugger and for the
+                // next reader of the module rather than for the program.
+                state
+                    .builder
+                    .build_store(tag_ptr, tag_const(state, TAG_COMPLEX))
+                    .map_err(builder_error)?;
+                return Ok(());
+            }
+            let runtime = lookup(values, *val, &func.name)?;
             state
                 .builder
                 .build_store(value_ptr, runtime.payload())
@@ -5018,15 +5548,37 @@ fn emit_inst<'ctx>(
                         .then(|| class_ref_name(func, *obj))
                         .flatten()
                         .map(|name| resolve_ir_name(state, &scratch.module, &name));
-                    emit_method_call(
-                        state,
-                        scratch,
-                        &instruction,
-                        name,
-                        &bound,
-                        keywords(kwnames),
-                        named_class.as_deref(),
-                    )?
+                    // A name a builtin claims too, on a receiver the lattice
+                    // could not settle: the runtime tag decides, because
+                    // nothing here can. `can_emit` has already refused the
+                    // names no single builtin claims.
+                    let ambiguous = named_class.is_none()
+                        && known_tag_of(tags.tag(*obj)).is_none()
+                        && ir::builtins::any_type_has_member(name);
+                    match ambiguous
+                        .then(|| dispatchable_builtin(state, name, bound.len()))
+                        .flatten()
+                    {
+                        Some(kind) => emit_object_or_builtin_method(
+                            state,
+                            scratch,
+                            &instruction,
+                            name,
+                            kind,
+                            receiver,
+                            &bound,
+                            keywords(kwnames),
+                        )?,
+                        None => emit_method_call(
+                            state,
+                            scratch,
+                            &instruction,
+                            name,
+                            &bound,
+                            keywords(kwnames),
+                            named_class.as_deref(),
+                        )?,
+                    }
                 }
             }
             let result = pop_value(state, scratch)?;
@@ -6614,7 +7166,18 @@ fn emit_inst<'ctx>(
                 RuntimeValue::new(as_float, tag_const(state, TAG_BOOL)),
             );
         }
-        ir::Inst::ExcHandled => store_exc_type(state, state.i32_type.const_zero())?,
+        ir::Inst::ExcHandled => {
+            store_exc_type(state, state.i32_type.const_zero())?;
+            // The handler finished, and at the sites `handled_exceptions`
+            // accepted that is where the instance dies -- MEMORY.md's first
+            // open leak. The set is a program *point* rather than a value,
+            // because what the release names is the runtime's
+            // currently-handled slot; the proof that nothing else names it is
+            // in `escape.rs`.
+            if released_exceptions.contains(&(block_id, inst_index)) {
+                emit_release_handled_exception(state)?;
+            }
+        }
     }
     Ok(())
 }

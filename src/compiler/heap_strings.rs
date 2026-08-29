@@ -151,8 +151,16 @@ pub(crate) fn emit_gc_init<'ctx>(
 ) -> Result<(), String> {
     // A stable order, since a HashMap's is not: two compiles of the same
     // program should produce the same module.
-    let mut globals: Vec<(&String, &(PointerValue<'ctx>, PointerValue<'ctx>))> =
-        state.module_globals.iter().collect();
+    //
+    // A complex-slotted global is left out: its value slot holds a real part
+    // rather than a row id, and there is no row behind it to keep alive. Handing
+    // it over would have the collector read that double as a complex id and mark
+    // whatever row the bit pattern lands on. See `complex_globals` in `entry.rs`.
+    let mut globals: Vec<(&String, &(PointerValue<'ctx>, PointerValue<'ctx>))> = state
+        .module_globals
+        .iter()
+        .filter(|(name, _)| !state.complex_globals.contains_key(*name))
+        .collect();
     globals.sort_by(|left, right| left.0.cmp(right.0));
     let count = globals.len();
 

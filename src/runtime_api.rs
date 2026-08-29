@@ -276,6 +276,9 @@ runtime_api! {
     // nothing -- see MEMORY.md.
     fn pyib_region_enter() -> I32;
     fn pyib_region_track(id: F64, tag: I32) -> Void;
+    // A list whose elements the frame owns too, so the exit frees them first.
+    // `escape::deep_owned` is the proof; MEMORY.md's second open leak is why.
+    fn pyib_region_track_deep(id: F64) -> Void;
     fn pyib_region_exit(mark: I32) -> Void;
     // Outside any region: the value a store is about to overwrite, when the
     // analysis proved the slot was its only name. See `rebind_reclaimable_locals`.
@@ -1909,6 +1912,32 @@ mod tests {
         assert_eq!(row(first), row(second), "the row is handed out again");
         assert_ne!(first, second, "but not under the same id");
         unsafe { assert_stale(pyib_string_gens, first, row(first)) };
+    }
+
+    /// A row's cached hash belongs to its *occupant*, not to the row.
+    ///
+    /// `pyib_hash_value` keeps a string's hash in a column of the string table
+    /// so a dict probe does not walk the bytes again, which is sound only
+    /// because a buffer is never rewritten in place. A *recycled* row is the one
+    /// way the content behind an index changes, so the answer has to change with
+    /// it -- a stale hash here is a dict that cannot find a key it holds.
+    #[test]
+    fn a_recycled_row_hashes_its_new_content() {
+        let _tables = tables();
+        let first = unsafe { pyib_str_new(b"stale".as_ptr(), 5) };
+        let stale_hash = unsafe { pyib_hash_value(first, TAG_STRING) };
+        unsafe { pyib_str_release(first) };
+        let second = unsafe { pyib_str_new(b"fresh".as_ptr(), 5) };
+        assert_eq!(row(first), row(second), "the row is handed out again");
+        let fresh_hash = unsafe { pyib_hash_value(second, TAG_STRING) };
+        // Its own content, and the same answer a string built anywhere else
+        // gives -- which is the property the dict actually depends on.
+        let elsewhere = unsafe { pyib_str_new(b"fresh".as_ptr(), 5) };
+        assert_eq!(fresh_hash, unsafe { pyib_hash_value(elsewhere, TAG_STRING) });
+        assert_ne!(
+            fresh_hash, stale_hash,
+            "the recycled row kept the previous occupant's hash"
+        );
     }
 
     /// The emitter looks functions up by name, so a duplicate row would make

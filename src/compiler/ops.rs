@@ -1221,6 +1221,37 @@ pub(crate) fn emit_contains_dynamic<'ctx>(
 
     state.builder.position_at_end(rest_bb);
 
+    // A set, before the dict/sequence tail below reads its row id out of the
+    // list table -- the same hole `emit_len_value`'s dynamic chain had, and the
+    // same shape of wrong answer: `x in s` on a set the lattice could not
+    // settle scanned a *list* at that id, which trapped in the program that
+    // found it (`tests/set_in_attribute.py`, `1 in b.show()`).
+    let set_bb = state.context.append_basic_block(function, "contains_set");
+    let non_set_bb = state.context.append_basic_block(function, "contains_not_set");
+    let is_set = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            container.tag(),
+            tag_const(state, TAG_SET),
+            "contains_is_set",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_set, set_bb, non_set_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(set_bb);
+    let set_bit = emit_set_contains(state, container, needle)?;
+    store_bit(state, set_bit)?;
+    state
+        .builder
+        .build_unconditional_branch(joined_bb)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(non_set_bb);
+
     if state.uses_dict && state.uses_list {
         let dict_bb = state.context.append_basic_block(function, "contains_dict");
         let seq_bb = state.context.append_basic_block(function, "contains_seq");

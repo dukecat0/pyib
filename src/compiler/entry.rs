@@ -1200,6 +1200,11 @@ fn compile_units_inner(
         enum_member_value_tables: HashMap::new(),
         enum_member_tag_tables: HashMap::new(),
         module_globals,
+        // Filled in below, once the whole-program tags say which globals only
+        // ever hold a complex. It cannot be decided here: the answer comes from
+        // `ir::Program`, which is lowered further down and needs `state.symbols`
+        // to do it.
+        complex_globals: HashMap::new(),
         aliases,
         module_refs,
         known_modules,
@@ -1276,6 +1281,38 @@ fn compile_units_inner(
         &state.symbols,
         source.map(|source| &source.funcs),
     );
+
+    // A global the whole program only ever stores a `complex` into gets a
+    // second payload slot, and stops holding a row id at all: the value slot
+    // becomes its real part and this new one its imaginary part.
+    //
+    // COMPLEX.md, *the carrier*. `z = z**2 + c` at module level computes its
+    // parts in registers already and then mints a row purely to have something
+    // to *store*, once per iteration; with two slots the store is two doubles
+    // and the row is never built. The decision has to be the whole program's,
+    // because it changes what a slot means: every load and store of the name,
+    // in whatever unit, has to agree, and only the interprocedural join over
+    // the stores knows that the name is a complex everywhere. A name joined to
+    // anything else -- `Top`, or a number on one path -- is absent here and
+    // keeps the one-slot representation.
+    //
+    // A name is only taken if every load of it in the whole program is one the
+    // parts path can answer; `complex_parts_globals` is where that is decided
+    // and why.
+    //
+    // Aliases need no thought: the key is the same `module:name` that
+    // `module_globals` and `resolve_ir_name` agree on, so an imported name
+    // resolves to the defining module's key and reads the same two slots.
+    let complex_globals: HashMap<String, PointerValue> =
+        crate::compiler::ir_codegen::complex_parts_globals(&state, &ir_program)
+            .into_iter()
+            .map(|key| {
+                let ident = sanitize_ident(&key);
+                let slot = internal_global!(&state.module, f64_type, &format!("pyib_g_{ident}_im"));
+                (key, slot)
+            })
+            .collect();
+    state.complex_globals = complex_globals;
 
     // Which functions carry a *runtime* defaults tuple, and how many defaults
     // each built: the IR's `MakeFunction` names its defaults operand, and the
@@ -1419,8 +1456,34 @@ fn compile_units_inner(
         let crate::ir::program::Lowered::Ok { func, tags, .. } = lowered else {
             continue;
         };
+        // A complex the emitter carries as two registers is not an allocation,
+        // so it is not a growth site either -- the escape pass reads the IR,
+        // where the row is still there to be named. Asked with the same
+        // function the emitter used, so the report cannot drift from it.
+        let unboxed = crate::compiler::ir_codegen::unboxed_complexes_in(
+            &state,
+            split_unit_name(name).0,
+            func,
+            tags,
+        );
+        // An exception this function's handlers hand back is not a growth site
+        // either. Asked of the function rather than of the site, because what
+        // reclaims one is the *handler* that catches it and the pass that
+        // decides that names program points, not allocations: a function with a
+        // releasing handler reclaims on the path a loop actually takes, and one
+        // with none keeps the note. See `escape::handled_exceptions`.
+        let releases_exceptions = !crate::ir::escape::handled_exceptions(
+            func,
+            tags,
+            ir_program.receivers(),
+            ir_program.keeps_exceptions(),
+        )
+        .is_empty();
         for site in crate::ir::escape::analyse(func, tags, ir_program.receivers()) {
-            if !site.grows() {
+            if !site.grows() || unboxed.contains(&site.value) {
+                continue;
+            }
+            if releases_exceptions && site.what == "exception" {
                 continue;
             }
             let offset = func

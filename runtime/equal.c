@@ -288,8 +288,41 @@ static uint32_t hash_at(double value, int32_t tag, int32_t depth) {
     switch (tag) {
     /* Content, not the id: ids are not canonical, so the same text can be both
      * interned and rebuilt at runtime. The tag is folded in because a Path
-     * never equals a str. */
-    case PYIB_TAG_STRING:
+     * never equals a str.
+     *
+     * A string keeps its answer in its row. Content hashing is the whole
+     * per-probe cost of a string-keyed dict -- FNV is a byte at a time and its
+     * multiply is a dependency chain, so a group-by over 20M records paid it
+     * 80M times for 64 distinct keys. Immutability is what makes the cache
+     * sound: pyib_rt.h's string-table note is that a buffer is never rewritten,
+     * so the only way a row's content changes is a release, and both the
+     * release and the next `pyib_str_adopt` clear the column.
+     *
+     * A Path is not cached. Its payload is a string id like a str's, so one row
+     * can be hashed under either tag and one column cannot hold both answers;
+     * the str is the one on the hot path. */
+    case PYIB_TAG_STRING: {
+        int32_t index = pyib_str_index(value);
+        uint32_t cached = pyib_string_hashes[index];
+        if (cached != 0) {
+            return cached;
+        }
+        const char *bytes = pyib_string_ptrs[index];
+        int32_t length = pyib_string_lengths[index];
+        uint32_t hash = 2166136261u ^ (uint32_t)tag;
+        for (int32_t i = 0; i < length; i++) {
+            hash = (hash ^ (uint8_t)bytes[i]) * 16777619u;
+        }
+        /* 0 is the column's "not yet hashed" mark, so a string that hashes to
+         * it takes 1 instead -- a function of the content like every other
+         * answer here, which is all the equality obligation asks. */
+        if (hash == 0) {
+            hash = 1;
+        }
+        pyib_string_hashes[index] = hash;
+        return hash;
+    }
+
     case PYIB_TAG_PATH: {
         const char *bytes = pyib_str_buffer(value);
         int32_t length = pyib_str_length(value);

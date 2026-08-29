@@ -60,6 +60,17 @@ extern char **pyib_string_ptrs;
 extern int32_t *pyib_string_lengths;
 /* Character counts, filled lazily; -1 means not yet counted. */
 extern int32_t *pyib_string_char_lengths;
+/* Content hashes, filled lazily by `pyib_hash_value`; 0 means not yet hashed.
+ *
+ * The licence is the paragraph above: a buffer is never mutated in place, so a
+ * row's hash is a property of the row for as long as that occupant lives. A
+ * released row is reset to 0 and the next occupant hashes itself.
+ *
+ * 0 as the "not yet" mark rather than a fourth column of flags. A string whose
+ * hash really is 0 is stored as 1 instead, which is still a function of the
+ * content alone -- the obligation `pyib_hash_value` carries is that equal
+ * values hash alike, and both of them take the same detour. */
+extern uint32_t *pyib_string_hashes;
 extern int32_t pyib_next_string_id;
 extern int32_t pyib_string_table_capacity;
 /* Ids `0..pyib_string_constant_count` are the compile-time constants, whose
@@ -98,6 +109,20 @@ PYIB_COLD _Noreturn void pyib_trap_math(const char *what);
  * an exception leaks its region instead of unbalancing everyone else's. */
 int32_t pyib_region_enter(void);
 void pyib_region_track(double id, int32_t tag);
+/* A list whose *elements* the frame owns too, so the exit frees them before the
+ * list itself.
+ *
+ * MEMORY.md's second open leak. A region frees a container's row and buffers
+ * and never its elements, because an element is ordinarily owned by the site
+ * that made it -- but `"a:b".split(":")` builds its pieces itself, so nothing
+ * else names them and nothing else can free them. The compiler decides which
+ * containers those are: `escape::deep_owned` proves that every element read out
+ * of one dies with the region, and only then is this the call that tracks it.
+ *
+ * The value still arrives under `PYIB_TAG_LIST` for the collector, which marks
+ * a list by walking its elements and so keeps them exactly as long as the
+ * region does. The difference is only what the *exit* frees. */
+void pyib_region_track_deep(double id);
 /* An instance, tracked by the id of its attribute storage rather than by its
  * own. The slots table is the runtime's; the object table is the module's, so
  * this is the form of an instance `regions.c` can free without naming a column
