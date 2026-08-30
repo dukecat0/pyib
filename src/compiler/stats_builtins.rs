@@ -18,10 +18,7 @@ fn call_stats_with_tag<'ctx>(
     symbol: &str,
     extra: &[BasicMetadataValueEnum<'ctx>],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let tag_slot = state
-        .builder
-        .build_alloca(state.i32_type, "stats_tag")
-        .map_err(builder_error)?;
+    let tag_slot = entry_alloca(state, state.i32_type, "stats_tag")?;
     let mut params: Vec<BasicMetadataValueEnum<'ctx>> =
         vec![args[0].runtime.payload().into(), tag_slot.into()];
     params.extend_from_slice(extra);

@@ -168,10 +168,7 @@ pub(crate) fn emit_random_choice<'ctx>(
     if args.len() != 1 {
         return Err(format!("choice() takes exactly 1 argument, got {}", args.len()));
     }
-    let tag_slot = state
-        .builder
-        .build_alloca(state.i32_type, "choice_tag")
-        .map_err(builder_error)?;
+    let tag_slot = entry_alloca(state, state.i32_type, "choice_tag")?;
     let v = state
         .builder
         .build_call(

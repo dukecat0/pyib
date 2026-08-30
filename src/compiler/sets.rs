@@ -229,18 +229,12 @@ fn emit_iterable_as_set<'ctx>(
                 .get_insert_block()
                 .and_then(|block| block.get_parent())
                 .ok_or_else(|| error_at(instruction, "no function for a set argument"))?;
-            let slot = state
-                .builder
-                .build_alloca(state.f64_type, "set_arg")
-                .map_err(builder_error)?;
+            let slot = entry_alloca(state, state.f64_type, "set_arg")?;
             // Whether the arm that ran allocated. Only the build arm does, and
             // releasing the row a *set* argument names would be a
             // use-after-free -- so the release below reads this rather than
             // guessing from the tag a second time.
-            let built = state
-                .builder
-                .build_alloca(state.i32_type, "set_arg_built_flag")
-                .map_err(builder_error)?;
+            let built = entry_alloca(state, state.i32_type, "set_arg_built_flag")?;
             state
                 .builder
                 .build_store(built, state.i32_type.const_zero())

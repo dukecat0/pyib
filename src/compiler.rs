@@ -6,7 +6,9 @@ use inkwell::memory_buffer::MemoryBuffer;
 use inkwell::module::{Linkage, Module};
 use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine};
-use inkwell::types::{ArrayType, BasicTypeEnum, FloatType, IntType, PointerType, StructType};
+use inkwell::types::{
+    ArrayType, BasicType, BasicTypeEnum, FloatType, IntType, PointerType, StructType,
+};
 use inkwell::values::{
     BasicMetadataValueEnum, FloatValue, FunctionValue, IntValue, PointerValue, StructValue,
 };

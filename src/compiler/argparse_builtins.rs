@@ -357,9 +357,9 @@ pub(crate) fn emit_argparser_parse_args<'ctx>(
     let input_len = emit_list_length(state, unit, input_list)?;
     let one = state.i32_type.const_int(1, false);
     let two = state.i32_type.const_int(2, false);
-    let pos_ptr = state.builder.build_alloca(state.i32_type, "ap_pos").map_err(builder_error)?;
+    let pos_ptr = entry_alloca(state, state.i32_type, "ap_pos")?;
     state.builder.build_store(pos_ptr, state.i32_type.const_zero()).map_err(builder_error)?;
-    let idx_ptr = state.builder.build_alloca(state.i32_type, "ap_idx").map_err(builder_error)?;
+    let idx_ptr = entry_alloca(state, state.i32_type, "ap_idx")?;
     state.builder.build_store(idx_ptr, state.i32_type.const_zero()).map_err(builder_error)?;
 
     let function = state.builder.get_insert_block().ok_or_else(|| "argparse: no current block".to_owned())?.get_parent().ok_or_else(|| "argparse: no parent function".to_owned())?;

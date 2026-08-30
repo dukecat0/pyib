@@ -115,10 +115,7 @@ pub(crate) fn emit_path_join_step<'ctx>(
         .build_or(head_empty, head_ends_sep, "join_no_sep_needed")
         .map_err(builder_error)?;
 
-    let result_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "join_result")
-        .map_err(builder_error)?;
+    let result_ptr = entry_alloca(state, state.f64_type, "join_result")?;
     let absolute_bb = state.context.append_basic_block(function, "join_absolute");
     let relative_bb = state.context.append_basic_block(function, "join_relative");
     let direct_bb = state.context.append_basic_block(function, "join_direct");
@@ -213,20 +210,14 @@ pub(crate) fn emit_path_join_sequence<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     let empty = string_id(state, "")?;
     let seed = runtime_string_value(state, empty)?;
-    let result_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "join_seq_result")
-        .map_err(builder_error)?;
+    let result_ptr = entry_alloca(state, state.f64_type, "join_seq_result")?;
     state
         .builder
         .build_store(result_ptr, seed.payload())
         .map_err(builder_error)?;
 
     let length = emit_list_length(state, unit, seq)?;
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "join_seq_i")
-        .map_err(builder_error)?;
+    let index_ptr = entry_alloca(state, state.i32_type, "join_seq_i")?;
     state
         .builder
         .build_store(index_ptr, state.i32_type.const_zero())
@@ -283,10 +274,7 @@ pub(crate) fn emit_after_last_byte<'ctx>(
     wanted: u8,
     name: &str,
 ) -> Result<IntValue<'ctx>, String> {
-    let cursor_ptr = state
-        .builder
-        .build_alloca(state.i32_type, &format!("{name}_cursor"))
-        .map_err(builder_error)?;
+    let cursor_ptr = entry_alloca(state, state.i32_type, &format!("{name}_cursor"))?;
     state
         .builder
         .build_store(cursor_ptr, length)
@@ -383,10 +371,7 @@ pub(crate) fn emit_path_dirname<'ctx>(
     let head_end = emit_after_last_separator(state, text, length, "dirname_scan")?;
 
     // Strip the trailing separators of the head.
-    let stripped_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "dirname_stripped")
-        .map_err(builder_error)?;
+    let stripped_ptr = entry_alloca(state, state.i32_type, "dirname_stripped")?;
     state
         .builder
         .build_store(stripped_ptr, head_end)
@@ -549,10 +534,7 @@ pub(crate) fn emit_path_normpath<'ctx>(
         .map_err(builder_error)?;
 
     let count = emit_list_length(state, unit, parts)?;
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "norm_i")
-        .map_err(builder_error)?;
+    let index_ptr = entry_alloca(state, state.i32_type, "norm_i")?;
     state
         .builder
         .build_store(index_ptr, zero)
@@ -694,10 +676,7 @@ pub(crate) fn emit_path_normpath<'ctx>(
 
     // Re-attach the leading separators, then fall back to "." for an empty
     // relative result.
-    let prefix_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "norm_prefix")
-        .map_err(builder_error)?;
+    let prefix_ptr = entry_alloca(state, state.f64_type, "norm_prefix")?;
     let single = runtime_string_value(state, string_id(state, "/")?)?;
     let double = runtime_string_value(state, string_id(state, "//")?)?;
     let two_bb = state.context.append_basic_block(function, "norm_lead_two");
@@ -899,10 +878,7 @@ pub(crate) fn emit_path_splitext<'ctx>(
 
     // Walk the leading dots of the filename. If they run all the way to the
     // last dot, the whole name is dots and there is no extension.
-    let cursor_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "splitext_cursor")
-        .map_err(builder_error)?;
+    let cursor_ptr = entry_alloca(state, state.i32_type, "splitext_cursor")?;
     state
         .builder
         .build_store(cursor_ptr, name_start)

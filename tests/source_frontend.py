@@ -41,6 +41,7 @@ HARNESSES = {
     "bench_memory.py",
     "memory_growth.py",
     "unguarded_errors.py",
+    "ir_entry_allocas.py",
 }
 
 

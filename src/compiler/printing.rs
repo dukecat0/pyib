@@ -238,18 +238,9 @@ pub(crate) fn emit_print_value_call<'ctx>(
 /// local slots are never used, so those get fresh throwaway allocas.
 pub(crate) fn helper_unit_state<'ctx>(state: &CompilerState<'ctx>) -> Result<UnitState<'ctx>, String> {
     Ok(UnitState {
-        stack_ptr: state
-            .builder
-            .build_alloca(state.stack_type, "print_stack")
-            .map_err(builder_error)?,
-        tag_stack_ptr: state
-            .builder
-            .build_alloca(state.tag_stack_type, "print_stack_tags")
-            .map_err(builder_error)?,
-        sp_ptr: state
-            .builder
-            .build_alloca(state.i32_type, "print_sp")
-            .map_err(builder_error)?,
+        stack_ptr: entry_alloca(state, state.stack_type, "print_stack")?,
+        tag_stack_ptr: entry_alloca(state, state.tag_stack_type, "print_stack_tags")?,
+        sp_ptr: entry_alloca(state, state.i32_type, "print_sp")?,
         stack_type: state.stack_type,
         tag_stack_type: state.tag_stack_type,
         list_value_ptrs_ptr: state.list_value_ptrs_ptr,
@@ -703,14 +694,8 @@ fn emit_percent_arg_dispatch<'ctx>(
     let slots: Vec<(PointerValue<'ctx>, PointerValue<'ctx>)> = (0..count)
         .map(|index| {
             Ok((
-                state
-                    .builder
-                    .build_alloca(state.f64_type, &format!("percent_arg{index}"))
-                    .map_err(builder_error)?,
-                state
-                    .builder
-                    .build_alloca(state.i32_type, &format!("percent_arg{index}_tag"))
-                    .map_err(builder_error)?,
+                entry_alloca(state, state.f64_type, &format!("percent_arg{index}"))?,
+                entry_alloca(state, state.i32_type, &format!("percent_arg{index}_tag"))?,
             ))
         })
         .collect::<Result<Vec<_>, String>>()?;

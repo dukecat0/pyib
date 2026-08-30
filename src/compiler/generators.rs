@@ -639,14 +639,8 @@ pub(crate) fn emit_generator_step<'ctx>(
             Some(first) => state.builder.position_before(&first),
             None => state.builder.position_at_end(entry),
         }
-        let value_ptr = state
-            .builder
-            .build_alloca(state.f64_type, "gen_step_value")
-            .map_err(builder_error)?;
-        let tag_ptr = state
-            .builder
-            .build_alloca(state.i32_type, "gen_step_tag")
-            .map_err(builder_error)?;
+        let value_ptr = entry_alloca(state, state.f64_type, "gen_step_value")?;
+        let tag_ptr = entry_alloca(state, state.i32_type, "gen_step_tag")?;
         state.builder.position_at_end(resume);
         (value_ptr, tag_ptr)
     };
@@ -1137,14 +1131,8 @@ pub(crate) fn emit_next<'ctx>(
             Some(first) => state.builder.position_before(&first),
             None => state.builder.position_at_end(entry),
         }
-        let vp = state
-            .builder
-            .build_alloca(state.f64_type, "next_value")
-            .map_err(builder_error)?;
-        let tp = state
-            .builder
-            .build_alloca(state.i32_type, "next_tag")
-            .map_err(builder_error)?;
+        let vp = entry_alloca(state, state.f64_type, "next_value")?;
+        let tp = entry_alloca(state, state.i32_type, "next_tag")?;
         state.builder.position_at_end(resume);
         (vp, tp)
     };

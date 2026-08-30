@@ -472,10 +472,7 @@ pub(crate) fn emit_string_to_number<'ctx>(
     // `pyib_str_parse_number` in runtime/strings.c does the parsing and the
     // whole-string check; only the ValueError stays here, because the runtime
     // cannot build a Python exception. Same split as `pyib_str_find`.
-    let out_slot = state
-        .builder
-        .build_alloca(state.f64_type, "parse_out")
-        .map_err(builder_error)?;
+    let out_slot = entry_alloca(state, state.f64_type, "parse_out")?;
     let valid = state
         .builder
         .build_call(

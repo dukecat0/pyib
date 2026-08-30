@@ -213,14 +213,8 @@ fn emit_maybe_string_iter_item<'ctx>(
     let joined_bb = state
         .context
         .append_basic_block(function, "iter_yield_joined");
-    let value_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "iter_string_item_value")
-        .map_err(builder_error)?;
-    let tag_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "iter_string_item_tag")
-        .map_err(builder_error)?;
+    let value_ptr = entry_alloca(state, state.f64_type, "iter_string_item_value")?;
+    let tag_ptr = entry_alloca(state, state.i32_type, "iter_string_item_tag")?;
     let is_string = state
         .builder
         .build_int_compare(
@@ -301,14 +295,8 @@ fn emit_sequence_iter_item<'ctx>(
     let after_bb = state
         .context
         .append_basic_block(function, "iter_yield_after");
-    let value_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "iter_item_value")
-        .map_err(builder_error)?;
-    let tag_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "iter_item_tag")
-        .map_err(builder_error)?;
+    let value_ptr = entry_alloca(state, state.f64_type, "iter_item_value")?;
+    let tag_ptr = entry_alloca(state, state.i32_type, "iter_item_tag")?;
     // Lists and tuples share the same storage; a dict's keys live in a
     // separate table entirely, so the wrong one is read at the same index --
     // hence the explicit tag check rather than falling through. Only ranges
@@ -695,10 +683,7 @@ pub(crate) fn emit_list_pop_at_index<'ctx>(
         .builder
         .build_int_sub(len, one, "pop_idx_next_len")
         .map_err(builder_error)?;
-    let shift_i_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "pop_idx_shift_i")
-        .map_err(builder_error)?;
+    let shift_i_ptr = entry_alloca(state, state.i32_type, "pop_idx_shift_i")?;
     state
         .builder
         .build_store(shift_i_ptr, pop_idx)
@@ -756,14 +741,8 @@ pub(crate) fn emit_list_index_value<'ctx>(
     needle: RuntimeValue<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
     let length = emit_list_length(state, unit, list)?;
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "list_index_i")
-        .map_err(builder_error)?;
-    let result_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "list_index_result")
-        .map_err(builder_error)?;
+    let index_ptr = entry_alloca(state, state.i32_type, "list_index_i")?;
+    let result_ptr = entry_alloca(state, state.i32_type, "list_index_result")?;
     state
         .builder
         .build_store(index_ptr, state.i32_type.const_zero())
@@ -1440,10 +1419,7 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
         .build_float_to_signed_int(actual_step, state.i32_type, "step_i32")
         .map_err(builder_error)?;
 
-    let current_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "slice_current")
-        .map_err(builder_error)?;
+    let current_ptr = entry_alloca(state, state.i32_type, "slice_current")?;
     state
         .builder
         .build_store(current_ptr, actual_start)

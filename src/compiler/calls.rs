@@ -501,14 +501,8 @@ pub(crate) fn emit_binary_subscr<'ctx>(
                 error_at(instruction, "missing current function for BINARY_SUBSCR")
             })?;
             let after_bb = state.context.append_basic_block(function, "subscr_after");
-            let value_ptr = state
-                .builder
-                .build_alloca(state.f64_type, "subscr_value")
-                .map_err(builder_error)?;
-            let tag_ptr = state
-                .builder
-                .build_alloca(state.i32_type, "subscr_tag")
-                .map_err(builder_error)?;
+            let value_ptr = entry_alloca(state, state.f64_type, "subscr_value")?;
+            let tag_ptr = entry_alloca(state, state.i32_type, "subscr_tag")?;
 
             let is_slice_index = state
                 .builder
@@ -1108,10 +1102,7 @@ pub(crate) fn emit_numeric_conversion<'ctx>(
                 .get_insert_block()
                 .and_then(|block| block.get_parent())
                 .ok_or_else(|| error_at(instruction, "no current function for int()/float()"))?;
-            let result_ptr = state
-                .builder
-                .build_alloca(state.f64_type, "convert_result")
-                .map_err(builder_error)?;
+            let result_ptr = entry_alloca(state, state.f64_type, "convert_result")?;
             let string_bb = state.context.append_basic_block(function, "convert_string");
             let number_bb = state.context.append_basic_block(function, "convert_number");
             let after_bb = state.context.append_basic_block(function, "convert_after");
@@ -1189,10 +1180,7 @@ pub(crate) fn emit_shared_method<'ctx>(
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| error_at(instruction, format!("no current function for '{name}'")))?;
-    let result_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "shared_result")
-        .map_err(builder_error)?;
+    let result_ptr = entry_alloca(state, state.f64_type, "shared_result")?;
     let string_bb = state.context.append_basic_block(function, "shared_string");
     let list_bb = state.context.append_basic_block(function, "shared_list");
     let after_bb = state.context.append_basic_block(function, "shared_after");
@@ -1342,10 +1330,7 @@ pub(crate) fn emit_len_value<'ctx>(
                 .get_parent()
                 .ok_or_else(|| "missing current function for len".to_owned())?;
             let after_bb = state.context.append_basic_block(function, "len_after");
-            let len_ptr = state
-                .builder
-                .build_alloca(state.i32_type, "len_result")
-                .map_err(builder_error)?;
+            let len_ptr = entry_alloca(state, state.i32_type, "len_result")?;
 
             // A string's length lives in the string table, not in the list or
             // dict tables. Without this branch `len(x)` on a value whose tag is
@@ -1568,10 +1553,7 @@ pub(crate) fn emit_list_sum<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     // The tag comes back through an out-parameter, like `min`/`max`'s: whether
     // the answer is an int depends on every element, which only the scan sees.
-    let tag_slot = state
-        .builder
-        .build_alloca(state.i32_type, "list_sum_tag")
-        .map_err(builder_error)?;
+    let tag_slot = entry_alloca(state, state.i32_type, "list_sum_tag")?;
     let total = state
         .builder
         .build_call(
@@ -1603,10 +1585,7 @@ pub(crate) fn emit_list_min_max<'ctx>(
     list: RuntimeValue<'ctx>,
     want_max: bool,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let tag_slot = state
-        .builder
-        .build_alloca(state.i32_type, "list_min_max_tag")
-        .map_err(builder_error)?;
+    let tag_slot = entry_alloca(state, state.i32_type, "list_min_max_tag")?;
     let value = state
         .builder
         .build_call(
@@ -1641,10 +1620,7 @@ pub(crate) fn emit_pair_min_max<'ctx>(
     b: RuntimeValue<'ctx>,
     want_max: bool,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let tag_slot = state
-        .builder
-        .build_alloca(state.i32_type, "pair_min_max_tag")
-        .map_err(builder_error)?;
+    let tag_slot = entry_alloca(state, state.i32_type, "pair_min_max_tag")?;
     let value = state
         .builder
         .build_call(
@@ -1730,10 +1706,7 @@ pub(crate) fn emit_map_call<'ctx>(
     let loop_body = state.context.append_basic_block(function, "map_loop_body");
     let loop_after = state.context.append_basic_block(function, "map_loop_after");
 
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "map_index")
-        .map_err(builder_error)?;
+    let index_ptr = entry_alloca(state, state.i32_type, "map_index")?;
     state
         .builder
         .build_store(index_ptr, state.i32_type.const_zero())

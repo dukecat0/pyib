@@ -289,10 +289,7 @@ pub(crate) fn emit_rl_get_history_item<'ctx>(
     args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let tag_slot = state
-        .builder
-        .build_alloca(state.i32_type, "rl_item_tag")
-        .map_err(builder_error)?;
+    let tag_slot = entry_alloca(state, state.i32_type, "rl_item_tag")?;
     let value = state
         .builder
         .build_call(
@@ -408,10 +405,7 @@ pub(crate) fn emit_rl_get_completer<'ctx>(
     _args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let tag_slot = state
-        .builder
-        .build_alloca(state.i32_type, "rl_completer_tag")
-        .map_err(builder_error)?;
+    let tag_slot = entry_alloca(state, state.i32_type, "rl_completer_tag")?;
     let value = state
         .builder
         .build_call(

@@ -563,14 +563,8 @@ pub(crate) fn emit_exc_matches_function<'ctx>(
         .get_nth_param(1)
         .ok_or_else(|| "pyib_exc_matches is missing its class parameter".to_owned())?
         .into_int_value();
-    let result_ptr = state
-        .builder
-        .build_alloca(state.context.bool_type(), "match_result")
-        .map_err(builder_error)?;
-    let current_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "match_current")
-        .map_err(builder_error)?;
+    let result_ptr = entry_alloca(state, state.context.bool_type(), "match_result")?;
+    let current_ptr = entry_alloca(state, state.i32_type, "match_current")?;
     state
         .builder
         .build_store(result_ptr, state.context.bool_type().const_zero())
@@ -824,10 +818,7 @@ fn emit_exception_message<'ctx>(
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| "missing function while building an exception message".to_owned())?;
-    let result_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "exc_message_slot")
-        .map_err(builder_error)?;
+    let result_ptr = entry_alloca(state, state.f64_type, "exc_message_slot")?;
     let quoted_bb = state.context.append_basic_block(function, "exc_message_quoted");
     let plain_bb = state.context.append_basic_block(function, "exc_message_plain");
     let after_bb = state.context.append_basic_block(function, "exc_message_ready");
@@ -892,10 +883,7 @@ pub(crate) fn emit_exception_instance<'ctx>(
                 .get_insert_block()
                 .and_then(|block| block.get_parent())
                 .ok_or_else(|| "missing function while raising a value".to_owned())?;
-            let result_ptr = state
-                .builder
-                .build_alloca(state.i32_type, "raise_instance_slot")
-                .map_err(builder_error)?;
+            let result_ptr = entry_alloca(state, state.i32_type, "raise_instance_slot")?;
             let class_bb = state.context.append_basic_block(function, "raise_class");
             let instance_bb = state.context.append_basic_block(function, "raise_exc");
             let after_bb = state.context.append_basic_block(function, "raise_ready");
@@ -1739,18 +1727,12 @@ pub(crate) fn emit_exc_match_info<'ctx>(
     let is_tuple = cls.known_tag == Some(TAG_TUPLE) || cls.known_tag == Some(TAG_LIST);
     let matched = if is_tuple {
         // `except (A, B):` matches when the exception matches any tuple element.
-        let acc_ptr = state
-            .builder
-            .build_alloca(state.context.bool_type(), "exc_tuple_match")
-            .map_err(builder_error)?;
+        let acc_ptr = entry_alloca(state, state.context.bool_type(), "exc_tuple_match")?;
         state
             .builder
             .build_store(acc_ptr, state.context.bool_type().const_zero())
             .map_err(builder_error)?;
-        let index_ptr = state
-            .builder
-            .build_alloca(state.i32_type, "exc_tuple_i")
-            .map_err(builder_error)?;
+        let index_ptr = entry_alloca(state, state.i32_type, "exc_tuple_i")?;
         state
             .builder
             .build_store(index_ptr, state.i32_type.const_zero())

@@ -89,10 +89,7 @@ pub(crate) fn emit_pathlib_normalize<'ctx>(
     let empty = runtime_string_value(state, string_id(state, "")?)?;
 
     let count = emit_list_length(state, unit, parts)?;
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "pn_i")
-        .map_err(builder_error)?;
+    let index_ptr = entry_alloca(state, state.i32_type, "pn_i")?;
     state
         .builder
         .build_store(index_ptr, zero)
@@ -132,10 +129,7 @@ pub(crate) fn emit_pathlib_normalize<'ctx>(
     let body = emit_string_join(state, unit, separator, kept)?;
 
     // Re-attach the leading separators.
-    let prefix_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "pn_prefix")
-        .map_err(builder_error)?;
+    let prefix_ptr = entry_alloca(state, state.f64_type, "pn_prefix")?;
     let single = runtime_string_value(state, string_id(state, "/")?)?;
     let double = runtime_string_value(state, string_id(state, "//")?)?;
     let two_bb = state.context.append_basic_block(function, "pn_lead_two");
@@ -287,14 +281,8 @@ pub(crate) fn emit_dynamic_truediv<'ctx>(
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| "missing function while dividing".to_owned())?;
-    let result_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "div_result")
-        .map_err(builder_error)?;
-    let tag_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "div_result_tag")
-        .map_err(builder_error)?;
+    let result_ptr = entry_alloca(state, state.f64_type, "div_result")?;
+    let tag_ptr = entry_alloca(state, state.i32_type, "div_result_tag")?;
     let path_bb = state.context.append_basic_block(function, "div_path");
     let numeric_bb = state.context.append_basic_block(function, "div_numeric");
     let after_bb = state.context.append_basic_block(function, "div_after");
@@ -852,10 +840,7 @@ pub(crate) fn emit_path_mkdir<'ctx>(
         // Every prefix ending at a separator, terminated in place so no second
         // buffer is needed. Starting at 1 keeps a leading "/" from being
         // created as the empty path.
-        let index_ptr = state
-            .builder
-            .build_alloca(state.i32_type, "mkdir_i")
-            .map_err(builder_error)?;
+        let index_ptr = entry_alloca(state, state.i32_type, "mkdir_i")?;
         state
             .builder
             .build_store(index_ptr, state.i32_type.const_int(1, false))

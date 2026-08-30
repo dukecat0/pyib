@@ -247,14 +247,8 @@ fn emit_object_or_builtin_method<'ctx>(
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| "no current function for a method dispatch".to_owned())?;
-    let payload_slot = state
-        .builder
-        .build_alloca(state.f64_type, "method_result")
-        .map_err(builder_error)?;
-    let tag_slot = state
-        .builder
-        .build_alloca(state.i32_type, "method_result_tag")
-        .map_err(builder_error)?;
+    let payload_slot = entry_alloca(state, state.f64_type, "method_result")?;
+    let tag_slot = entry_alloca(state, state.i32_type, "method_result_tag")?;
     let is_object = state
         .builder
         .build_int_compare(
@@ -2487,14 +2481,8 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             });
             continue;
         }
-        let value = state
-            .builder
-            .build_alloca(state.f64_type, &format!("{ident}_value"))
-            .map_err(builder_error)?;
-        let tag = state
-            .builder
-            .build_alloca(state.i32_type, &format!("{ident}_tag"))
-            .map_err(builder_error)?;
+        let value = entry_alloca(state, state.f64_type, &format!("{ident}_value"))?;
+        let tag = entry_alloca(state, state.i32_type, &format!("{ident}_tag"))?;
         // Zeroed so a local read before its first store is a deterministic
         // `0`/TAG_FLOAT rather than whatever the frame held. CPython raises
         // UnboundLocalError; pyib has no unbound locals anywhere, so this
@@ -3364,10 +3352,7 @@ fn frame_region<'ctx>(
         .filter_map(|site| ir::escape::enclosing_loop_header(func, site.block))
         .collect();
     for header in reclaiming_loops {
-        let slot = state
-            .builder
-            .build_alloca(state.i32_type, "loop_mark_slot")
-            .map_err(builder_error)?;
+        let slot = entry_alloca(state, state.i32_type, "loop_mark_slot")?;
         state
             .builder
             .build_store(slot, state.i32_type.const_all_ones())
@@ -5409,18 +5394,9 @@ fn emit_inst<'ctx>(
             let (current_ptr, end_ptr, step_ptr) = match frame_slots {
                 Some([current, end, step]) => (current, end, step),
                 None => (
-                    state
-                        .builder
-                        .build_alloca(state.f64_type, "ir_iter_current")
-                        .map_err(builder_error)?,
-                    state
-                        .builder
-                        .build_alloca(state.f64_type, "ir_iter_end")
-                        .map_err(builder_error)?,
-                    state
-                        .builder
-                        .build_alloca(state.f64_type, "ir_iter_step")
-                        .map_err(builder_error)?,
+                    entry_alloca(state, state.f64_type, "ir_iter_current")?,
+                    entry_alloca(state, state.f64_type, "ir_iter_end")?,
+                    entry_alloca(state, state.f64_type, "ir_iter_step")?,
                 ),
             };
             // A range counts between its own bounds; anything else counts from
@@ -6686,10 +6662,7 @@ fn emit_inst<'ctx>(
                 // ints *and* the exponent is non-negative, which is a fact
                 // about the exponent's value, not its tag.
                 ir::Builtin::Pow => {
-                    let tag_slot = state
-                        .builder
-                        .build_alloca(state.i32_type, "pow_tag")
-                        .map_err(builder_error)?;
+                    let tag_slot = entry_alloca(state, state.i32_type, "pow_tag")?;
                     let out = state
                         .builder
                         .build_call(
@@ -6909,10 +6882,7 @@ fn emit_inst<'ctx>(
                         Some(value) => (value.payload(), value.tag()),
                         None => (state.f64_type.const_float(0.0), tag_const(state, TAG_NONE)),
                     };
-                    let ok_slot = state
-                        .builder
-                        .build_alloca(state.i32_type, "input_ok")
-                        .map_err(builder_error)?;
+                    let ok_slot = entry_alloca(state, state.i32_type, "input_ok")?;
                     let line = state
                         .builder
                         .build_call(
@@ -7709,10 +7679,7 @@ fn emit_complex_parts_pow<'ctx>(
     state.builder.position_at_end(bad_bb);
     emit_trap(state, "pyib: complex ** fractional is not supported")?;
     state.builder.position_at_end(ok_bb);
-    let out_im = state
-        .builder
-        .build_alloca(state.f64_type, "complex_pow_im")
-        .map_err(builder_error)?;
+    let out_im = entry_alloca(state, state.f64_type, "complex_pow_im")?;
     let re = state
         .builder
         .build_call(

@@ -612,10 +612,7 @@ pub(crate) fn emit<'ctx>(
     // Locals are allocas, as on the tagged path, so mem2reg can promote them.
     let slots: Vec<PointerValue<'ctx>> = (0..func.locals.len())
         .map(|index| {
-            state
-                .builder
-                .build_alloca(i64_type, &format!("i64_local{index}"))
-                .map_err(builder_error)
+            entry_alloca(state, i64_type, &format!("i64_local{index}"))
         })
         .collect::<Result<_, _>>()?;
     for slot in &slots {
@@ -649,10 +646,7 @@ pub(crate) fn emit<'ctx>(
             if let ir::Inst::GetIter { dst, .. } = inst {
                 iters.insert(
                     *dst,
-                    state
-                        .builder
-                        .build_alloca(i64_type, "i64_iter_current")
-                        .map_err(builder_error)?,
+                    entry_alloca(state, i64_type, "i64_iter_current")?,
                 );
             }
         }

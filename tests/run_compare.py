@@ -274,6 +274,9 @@ def main() -> int:
         # test: it fetches, adapts and compiles its own programs and reports
         # the count that run. See the file's header.
         "codon_compare.py",
+        # Reads the emitted `.ll` rather than running anything: asserts every
+        # alloca is in an entry block. See the file's header.
+        "ir_entry_allocas.py",
     }
     tests = sorted(
         p
@@ -328,6 +331,10 @@ def main() -> int:
             # DESIGN.md stage 6's measurement: how much of the corpus the source
             # frontend reaches, and whether what it reaches still matches CPython.
             tests_dir / "source_frontend.py",
+            # An IR ratchet, not a differential test: an alloca outside an entry
+            # block is a per-iteration stack allocation, which is a crash on a
+            # big enough input and invisible on everything smaller.
+            tests_dir / "ir_entry_allocas.py",
         ]
         for backend in BACKENDS
     ]

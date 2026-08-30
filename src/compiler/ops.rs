@@ -18,14 +18,8 @@ pub(crate) fn emit_dynamic_add<'ctx>(
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| "missing function while adding values".to_owned())?;
-    let result_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "add_result")
-        .map_err(builder_error)?;
-    let result_tag_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "add_result_tag")
-        .map_err(builder_error)?;
+    let result_ptr = entry_alloca(state, state.f64_type, "add_result")?;
+    let result_tag_ptr = entry_alloca(state, state.i32_type, "add_result_tag")?;
     let concat_bb = state.context.append_basic_block(function, "add_concat");
     let seq_concat_bb = state.context.append_basic_block(function, "add_seq_concat");
     let seq_mixed_bb = state.context.append_basic_block(function, "add_seq_mixed");
@@ -384,14 +378,8 @@ fn emit_set_or_arithmetic<'ctx>(
         .builder
         .build_and(lhs_is_set, rhs_is_set, "setop_both_sets")
         .map_err(builder_error)?;
-    let value_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "setop_value")
-        .map_err(builder_error)?;
-    let tag_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "setop_tag")
-        .map_err(builder_error)?;
+    let value_ptr = entry_alloca(state, state.f64_type, "setop_value")?;
+    let tag_ptr = entry_alloca(state, state.i32_type, "setop_tag")?;
     let set_bb = state.context.append_basic_block(function, "setop_sets");
     let plain_bb = state.context.append_basic_block(function, "setop_plain");
     let after_bb = state.context.append_basic_block(function, "setop_after");
@@ -487,14 +475,8 @@ fn emit_operator_dunder<'ctx>(
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| error_at(instruction, "no function for an operator dunder"))?;
-    let value_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "op_dunder_value")
-        .map_err(builder_error)?;
-    let tag_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "op_dunder_tag")
-        .map_err(builder_error)?;
+    let value_ptr = entry_alloca(state, state.f64_type, "op_dunder_value")?;
+    let tag_ptr = entry_alloca(state, state.i32_type, "op_dunder_tag")?;
     let after_bb = state.context.append_basic_block(function, "op_dunder_after");
     let plain_bb = state.context.append_basic_block(function, "op_plain");
 
@@ -724,10 +706,7 @@ fn emit_binary_op_settled<'ctx>(
                 }
             }
         }
-        let tag_slot = state
-            .builder
-            .build_alloca(state.i32_type, "pow_result_tag")
-            .map_err(builder_error)?;
+        let tag_slot = entry_alloca(state, state.i32_type, "pow_result_tag")?;
         let out = state
             .builder
             .build_call(
@@ -997,14 +976,8 @@ fn emit_binary_op_settled<'ctx>(
         let after_bb = state.context.append_basic_block(function, "mul_after");
         let tuple_trap_bb = state.context.append_basic_block(function, "mul_tuple_trap");
         let repeat_bb = state.context.append_basic_block(function, "mul_list_repeat");
-        let result_ptr = state
-            .builder
-            .build_alloca(state.f64_type, "mul_result")
-            .map_err(builder_error)?;
-        let result_tag_ptr = state
-            .builder
-            .build_alloca(state.i32_type, "mul_result_tag")
-            .map_err(builder_error)?;
+        let result_ptr = entry_alloca(state, state.f64_type, "mul_result")?;
+        let result_tag_ptr = entry_alloca(state, state.i32_type, "mul_result_tag")?;
 
         // Check if either operand is a list (repeat), a tuple (trap), or a
         // string (repeat); otherwise it is the numeric path.
@@ -1589,10 +1562,7 @@ pub(crate) fn emit_contains_dynamic<'ctx>(
     container: RuntimeValue<'ctx>,
     needle: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    let result_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "contains_result")
-        .map_err(builder_error)?;
+    let result_ptr = entry_alloca(state, state.i32_type, "contains_result")?;
 
     let store_bit = |state: &CompilerState<'ctx>, bit: IntValue<'ctx>| -> Result<(), String> {
         let widened = state
@@ -2221,10 +2191,7 @@ pub(crate) fn emit_truthy<'ctx>(
         .get_parent()
         .ok_or_else(|| "missing current function for truthiness".to_owned())?;
     let after_bb = state.context.append_basic_block(function, "truthy_after");
-    let result_ptr = state
-        .builder
-        .build_alloca(bool_type, "truthy_result")
-        .map_err(builder_error)?;
+    let result_ptr = entry_alloca(state, bool_type, "truthy_result")?;
 
     // Each arm stores its answer and jumps to `after_bb`; `store_and_join` is
     // the tail every one of them shares.

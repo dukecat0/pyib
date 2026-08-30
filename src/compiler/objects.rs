@@ -657,14 +657,8 @@ pub(crate) fn emit_enum_attribute<'ctx>(
             .get_insert_block()
             .and_then(|b| b.get_parent())
             .ok_or_else(|| "missing function for enum attribute".to_owned())?;
-        let result_value_ptr = state
-            .builder
-            .build_alloca(state.f64_type, "enum_attr_value")
-            .map_err(builder_error)?;
-        let result_tag_ptr = state
-            .builder
-            .build_alloca(state.i32_type, "enum_attr_tag")
-            .map_err(builder_error)?;
+        let result_value_ptr = entry_alloca(state, state.f64_type, "enum_attr_value")?;
+        let result_tag_ptr = entry_alloca(state, state.i32_type, "enum_attr_tag")?;
         let after_bb = state.context.append_basic_block(function, "enum_attr_after");
         let mut cases = Vec::new();
         let mut case_blocks = Vec::new();
@@ -917,10 +911,7 @@ pub(crate) fn emit_enum_call_by_value<'ctx>(
         })
         .collect();
     let after_bb = state.context.append_basic_block(function, "enum_lookup_after");
-    let result_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "enum_lookup_payload")
-        .map_err(builder_error)?;
+    let result_ptr = entry_alloca(state, state.f64_type, "enum_lookup_payload")?;
     if !numeric.is_empty() {
         let payload_i32 = float_to_i32(state, arg.payload(), "enum_lookup_arg")?;
         let cases: Vec<(inkwell::values::IntValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> =
@@ -1236,10 +1227,7 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
     let after_bb = state
         .context
         .append_basic_block(function, "class_call_after");
-    let result_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "class_call_result")
-        .map_err(builder_error)?;
+    let result_ptr = entry_alloca(state, state.f64_type, "class_call_result")?;
 
     // A value that is not a class at all reaches the default arm too.
     let trap_bb = state
@@ -1363,14 +1351,8 @@ pub(crate) fn emit_dynamic_function_call<'ctx>(
     let after_bb = state
         .context
         .append_basic_block(function, "func_call_after");
-    let value_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "func_call_value")
-        .map_err(builder_error)?;
-    let tag_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "func_call_tag")
-        .map_err(builder_error)?;
+    let value_ptr = entry_alloca(state, state.f64_type, "func_call_value")?;
+    let tag_ptr = entry_alloca(state, state.i32_type, "func_call_tag")?;
 
     let trap_bb = state
         .context
@@ -1547,14 +1529,8 @@ pub(crate) fn emit_call_unknown<'ctx>(
         ));
     }
 
-    let value_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "value_call_value")
-        .map_err(builder_error)?;
-    let tag_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "value_call_tag")
-        .map_err(builder_error)?;
+    let value_ptr = entry_alloca(state, state.f64_type, "value_call_value")?;
+    let tag_ptr = entry_alloca(state, state.i32_type, "value_call_tag")?;
     let after_bb = state
         .context
         .append_basic_block(function, "value_call_after");
@@ -1809,14 +1785,8 @@ pub(crate) fn emit_property_load<'ctx>(
     } else {
         emit_object_class(state, unit, receiver)?
     };
-    let result_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "property_value")
-        .map_err(builder_error)?;
-    let result_tag_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "property_tag")
-        .map_err(builder_error)?;
+    let result_ptr = entry_alloca(state, state.f64_type, "property_value")?;
+    let result_tag_ptr = entry_alloca(state, state.i32_type, "property_tag")?;
     let after_bb = state.context.append_basic_block(function, "property_after");
 
     for (index, qualname) in &candidates {
@@ -1929,14 +1899,8 @@ pub(crate) fn emit_object_load_attr<'ctx>(
     let has_class_const = state.has_class_const(name);
     if has_class_const {
         let class_id = emit_object_class(state, unit, object)?;
-        let result_value_ptr = state
-            .builder
-            .build_alloca(state.f64_type, "attr_result_value")
-            .map_err(builder_error)?;
-        let result_tag_ptr = state
-            .builder
-            .build_alloca(state.i32_type, "attr_result_tag")
-            .map_err(builder_error)?;
+        let result_value_ptr = entry_alloca(state, state.f64_type, "attr_result_value")?;
+        let result_tag_ptr = entry_alloca(state, state.i32_type, "attr_result_tag")?;
         let after_bb = state.context.append_basic_block(function, "attr_after");
         let has_slot_bb = state.context.append_basic_block(function, "attr_has_slot");
         let no_slot_bb = state.context.append_basic_block(function, "attr_no_slot");
@@ -2175,14 +2139,8 @@ pub(crate) fn emit_dynamic_load_attr<'ctx>(
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| "missing function while loading an attribute".to_owned())?;
-    let value_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "dynattr_value")
-        .map_err(builder_error)?;
-    let tag_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "dynattr_tag")
-        .map_err(builder_error)?;
+    let value_ptr = entry_alloca(state, state.f64_type, "dynattr_value")?;
+    let tag_ptr = entry_alloca(state, state.i32_type, "dynattr_tag")?;
     let path_bb = state.context.append_basic_block(function, "dynattr_path");
     let object_bb = state.context.append_basic_block(function, "dynattr_object");
     let after_bb = state.context.append_basic_block(function, "dynattr_after");
@@ -2517,14 +2475,8 @@ pub(crate) fn emit_method_call<'ctx>(
     } else {
         emit_object_class(state, unit, receiver)?
     };
-    let result_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "dispatch_value")
-        .map_err(builder_error)?;
-    let result_tag_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "dispatch_tag")
-        .map_err(builder_error)?;
+    let result_ptr = entry_alloca(state, state.f64_type, "dispatch_value")?;
+    let result_tag_ptr = entry_alloca(state, state.i32_type, "dispatch_tag")?;
     let after_bb = state.context.append_basic_block(function, "dispatch_after");
 
     for (index, qualname) in &candidates {

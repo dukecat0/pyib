@@ -21,10 +21,7 @@ pub(crate) fn emit_environ_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result
         .map_err(builder_error)?;
     let dict = RuntimeValue::new(dict_id, tag_const(state, TAG_DICT));
 
-    let index_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "environ_i")
-        .map_err(builder_error)?;
+    let index_ptr = entry_alloca(state, state.i32_type, "environ_i")?;
     state
         .builder
         .build_store(index_ptr, state.i32_type.const_zero())
@@ -86,10 +83,7 @@ pub(crate) fn emit_environ_init<'ctx>(state: &mut CompilerState<'ctx>) -> Result
 
             // Split at the first '='. A malformed entry without one is skipped
             // by treating the whole string as the key with an empty value.
-            let split_ptr = state
-                .builder
-                .build_alloca(state.i32_type, "environ_split")
-                .map_err(builder_error)?;
+            let split_ptr = entry_alloca(state, state.i32_type, "environ_split")?;
             state
                 .builder
                 .build_store(split_ptr, state.i32_type.const_zero())
@@ -311,10 +305,7 @@ pub(crate) fn emit_path_expanduser<'ctx>(
     let zero = state.i32_type.const_zero();
     let one = state.i32_type.const_int(1, false);
 
-    let result_ptr = state
-        .builder
-        .build_alloca(state.f64_type, "expand_result")
-        .map_err(builder_error)?;
+    let result_ptr = entry_alloca(state, state.f64_type, "expand_result")?;
     state
         .builder
         .build_store(result_ptr, path.payload())
@@ -348,10 +339,7 @@ pub(crate) fn emit_path_expanduser<'ctx>(
 
     state.builder.position_at_end(expand_bb);
     // The tail starts at the first '/' after the tilde, or at the end.
-    let tail_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "expand_tail")
-        .map_err(builder_error)?;
+    let tail_ptr = entry_alloca(state, state.i32_type, "expand_tail")?;
     state
         .builder
         .build_store(tail_ptr, one)
@@ -450,10 +438,7 @@ pub(crate) fn emit_path_expanduser<'ctx>(
     let home_idx = emit_string_index(state, home, "expand_home_idx")?;
     let home_len = emit_string_len(state, home_idx)?;
     let home_src = emit_string_ptr(state, home_idx)?;
-    let keep_ptr = state
-        .builder
-        .build_alloca(state.i32_type, "expand_home_keep")
-        .map_err(builder_error)?;
+    let keep_ptr = entry_alloca(state, state.i32_type, "expand_home_keep")?;
     state
         .builder
         .build_store(keep_ptr, home_len)
@@ -688,10 +673,7 @@ pub(crate) fn emit_dict_method<'ctx>(
                 .unwrap_or_else(|| none_value(state));
             // `pyib_dict_setdefault` returns the payload and writes the tag
             // through an out-parameter, the same shape as `list.sum`.
-            let tag_slot = state
-                .builder
-                .build_alloca(state.i32_type, "setdefault_tag")
-                .map_err(builder_error)?;
+            let tag_slot = entry_alloca(state, state.i32_type, "setdefault_tag")?;
             let value = state
                 .builder
                 .build_call(
@@ -742,14 +724,8 @@ pub(crate) fn emit_dict_method<'ctx>(
                         .get_insert_block()
                         .and_then(|block| block.get_parent())
                         .ok_or_else(|| error_at(instruction, "no current function for dict.pop"))?;
-                    let result_ptr = state
-                        .builder
-                        .build_alloca(state.f64_type, "pop_result")
-                        .map_err(builder_error)?;
-                    let result_tag_ptr = state
-                        .builder
-                        .build_alloca(state.i32_type, "pop_result_tag")
-                        .map_err(builder_error)?;
+                    let result_ptr = entry_alloca(state, state.f64_type, "pop_result")?;
+                    let result_tag_ptr = entry_alloca(state, state.i32_type, "pop_result_tag")?;
                     let found_bb = state.context.append_basic_block(function, "pop_found");
                     let miss_bb = state.context.append_basic_block(function, "pop_miss");
                     let after_bb = state.context.append_basic_block(function, "pop_after");

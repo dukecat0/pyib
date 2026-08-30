@@ -2185,6 +2185,56 @@ pub(crate) fn builder_error(err: BuilderError) -> String {
     format!("LLVM builder error: {err}")
 }
 
+/// A scratch slot in the current function's **entry** block, wherever the
+/// builder happens to be standing.
+///
+/// `build_alloca` puts the allocation at the insert point, and almost every
+/// scratch slot here is created while emitting an instruction -- so it lands
+/// inside whatever block that instruction occupies. An `alloca` reached twice
+/// allocates twice: the stack it takes is only given back when the *function*
+/// returns, so one inside a loop grows the stack once per iteration, without
+/// bound. `mandelbrot` in the Codon corpus is a module-body loop nest whose
+/// `z ** 2` slot did exactly that, and it overflowed an 8 MB stack at N=64
+/// under ASan, whose redzones make each allocation bigger. Its need scaled with
+/// the iteration count, which is the signature.
+///
+/// Two things follow from putting it in the entry block instead. The stack cost
+/// becomes one slot per *site* rather than one per execution, and `mem2reg` can
+/// promote it -- it only promotes allocas in the entry block, so every one of
+/// these was also a store and a load LLVM was obliged to keep.
+///
+/// Hoisting is sound for a slot that is written and read within the iteration
+/// that makes it, which is what all of these are: an out-parameter for a
+/// runtime call, read back immediately after. It would *not* be sound for a
+/// slot whose address outlives the iteration, and there are none -- an address
+/// that escapes a frame here goes into a table, not onto the stack.
+///
+/// A separate builder rather than saving and restoring the caller's position:
+/// the caller keeps emitting where it was, and no path through this can leave
+/// the insert point moved.
+pub(crate) fn entry_alloca<'ctx, T: BasicType<'ctx>>(
+    state: &CompilerState<'ctx>,
+    ty: T,
+    name: &str,
+) -> Result<PointerValue<'ctx>, String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| format!("alloca `{name}` emitted outside a function"))?;
+    let entry = function
+        .get_first_basic_block()
+        .ok_or_else(|| format!("alloca `{name}` emitted into a function with no entry block"))?;
+    let at = state.context.create_builder();
+    // Before the entry block's first instruction, so repeated calls stack up in
+    // a run at the top rather than after a terminator the block already has.
+    match entry.get_first_instruction() {
+        Some(first) => at.position_before(&first),
+        None => at.position_at_end(entry),
+    }
+    at.build_alloca(ty, name).map_err(builder_error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -43,10 +43,7 @@ fn emit_tagged_iter_end<'ctx>(
         .get_insert_block()
         .and_then(|block| block.get_parent())
         .ok_or_else(|| "missing function while sizing an iterator".to_owned())?;
-    let end_ptr = state
-        .builder
-        .build_alloca(state.f64_type, &format!("iter_end_value_{label}"))
-        .map_err(builder_error)?;
+    let end_ptr = entry_alloca(state, state.f64_type, &format!("iter_end_value_{label}"))?;
     state
         .builder
         .build_store(end_ptr, end)
