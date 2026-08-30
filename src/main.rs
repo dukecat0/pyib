@@ -450,11 +450,74 @@ fn wait_up_to(child: &mut Child, seconds: u64) -> Option<ExitStatus> {
 /// links without Tcl, which is the property `TKINTER.md: Paying the cost` is
 /// about -- and that file's own check, `ldd` over a compiled `hello.py`, is what
 /// says so.
+///
+/// **That is true of the bitcode link and false of the archive link**, which is
+/// the other half and was missing. When the runtime is linked as bitcode, its
+/// `tcl.c` is merged into this module and its calls to `Tcl_NewStringObj` and
+/// friends are right there to be found. When it is linked as an *archive* --
+/// which is what a `PYIB_SANITIZE=1` build does, for the reason build.rs
+/// records -- `tcl.c` stays on the far side of the linker: the module names
+/// `@pyib_var_set`, the archive's `tcl.o` names `Tcl_SetVar2Ex`, and nothing in
+/// the `.ll` says `Tcl_` at all. So the flags were dropped and the link failed
+/// on exactly the symbols `tcl.o` needed.
+///
+/// Both are covered by asking both questions. In the archive build pyib's own
+/// entry points *cannot* be inlined away -- they are external there, which is
+/// the whole difference -- so naming one is a reliable signal precisely where
+/// the `Tcl_` grep goes blind, and the two blind spots do not overlap.
 fn ir_needs_tk(ir_path: &Path) -> bool {
     let Ok(text) = fs::read_to_string(ir_path) else {
         return false;
     };
-    text.contains("@Tcl_") || text.contains("@Tk_")
+    if text.contains("@Tcl_") || text.contains("@Tk_") {
+        return true;
+    }
+    let defined = tcl_runtime_symbols();
+    // One pass over the module's `@name` references rather than a search per
+    // entry point: there are 130-odd of them and the `.ll` can be megabytes.
+    text.split("@").skip(1).any(|rest| {
+        let name: &str = rest
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .next()
+            .unwrap_or("");
+        !name.is_empty() && defined.contains(name)
+    })
+}
+
+/// The `pyib_*` functions `runtime/tcl.c` defines.
+///
+/// Read out of the file itself rather than written down here. A hand-kept list
+/// is what this check used to be, and the note above is about how it went
+/// wrong; a list that is *derived* cannot drift from the file it describes, so
+/// a widget added to `tcl.c` is covered without anyone remembering this.
+///
+/// A definition starts at column 0 and has its name immediately before the
+/// `(`; a call is indented, and a declaration ends in `;` before any body. That
+/// is enough to tell them apart in this file, and a name matched too eagerly
+/// would only ever link Tcl into a program that did not need it -- the failure
+/// direction that is a bigger binary rather than a broken one.
+fn tcl_runtime_symbols() -> &'static std::collections::HashSet<&'static str> {
+    static SYMBOLS: std::sync::OnceLock<std::collections::HashSet<&'static str>> =
+        std::sync::OnceLock::new();
+    SYMBOLS.get_or_init(|| {
+        const TCL_C: &str = include_str!("../runtime/tcl.c");
+        let mut names = std::collections::HashSet::new();
+        for line in TCL_C.lines() {
+            if line.starts_with(|c: char| c.is_whitespace()) {
+                continue;
+            }
+            let Some(open) = line.find('(') else { continue };
+            let head = &line[..open];
+            let name = head
+                .rsplit(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
+            if name.starts_with("pyib_") {
+                names.insert(name);
+            }
+        }
+        names
+    })
 }
 
 fn tcl_link_args() -> Option<Vec<String>> {
