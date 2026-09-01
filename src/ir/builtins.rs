@@ -182,6 +182,38 @@ static WFILE: BuiltinType = BuiltinType {
 /// plain writer is therefore a runtime error rather than a compile one, which
 /// is the price of one tag; the alternative was a second tag whose only job was
 /// to make that one mistake earlier.
+/// A compiled pattern, and one match from it.
+///
+/// `p.match(s)` and `p.search(s)` answer a match *or* `None`, which is not one
+/// tag -- `Tag::Top` is the honest lattice answer and the emitter builds the
+/// pair. `m.group()` is the same one level down, for a group that did not take
+/// part.
+static PATTERN: BuiltinType = BuiltinType {
+    tag: Tag::Pattern,
+    methods: &[
+        method("search", Tag::Top),
+        method("match", Tag::Top),
+        method("fullmatch", Tag::Top),
+        method("findall", Tag::List),
+        method("sub", Tag::Str),
+        method("subn", Tag::Tuple),
+        method("split", Tag::List),
+    ],
+    attributes: &[],
+};
+
+static MATCH: BuiltinType = BuiltinType {
+    tag: Tag::Match,
+    methods: &[
+        method("group", Tag::Top),
+        method("groups", Tag::Tuple),
+        method("start", Tag::Int),
+        method("end", Tag::Int),
+        method("span", Tag::Tuple),
+    ],
+    attributes: &[],
+};
+
 static CSVWRITER: BuiltinType = BuiltinType {
     tag: Tag::CsvWriter,
     methods: &[
@@ -483,7 +515,7 @@ static GENERATOR: BuiltinType = BuiltinType {
 
 static TYPES: &[&BuiltinType] = &[
     &STR, &LIST, &DICT, &SET, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION, &ARRAY,
-    &WIDGET, &VAR, &IMAGE, &COMPLEX, &GENERATOR,
+    &WIDGET, &VAR, &IMAGE, &COMPLEX, &GENERATOR, &PATTERN, &MATCH,
 ];
 
 /// The table for a settled receiver tag, if it names a builtin type.

@@ -193,6 +193,11 @@ pub enum Tag {
     /// DictWriter a field order too. The payload indexes a runtime table rather
     /// than being the file id, because two things do not fit in one number.
     CsvWriter,
+    /// A compiled regular expression, and one match from it. Both are their own
+    /// tag rather than `Object`, because every method on either routes to the
+    /// `re` emitters by exactly this.
+    Pattern,
+    Match,
     /// A file open for writing: what `Path.open("w")` returns.
     ///
     /// Separate from `File` because the payload is a different thing — a live

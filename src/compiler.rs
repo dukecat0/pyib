@@ -74,6 +74,8 @@ mod stats_builtins;
 mod string_methods;
 mod strings;
 mod tk_builtins;
+// `re`, over the Thompson NFA in runtime/regex.c.
+mod re_builtins;
 mod random_builtins;
 mod urllib_builtins;
 // The emitters are only referenced from the registry rows that exist when the
@@ -121,6 +123,7 @@ use stdlib::*;
 use string_methods::*;
 use strings::*;
 use tk_builtins::*;
+use re_builtins::*;
 use random_builtins::*;
 use urllib_builtins::*;
 #[cfg(pyib_readline)]

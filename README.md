@@ -38,8 +38,10 @@ Python script, but in binary
 - **Standard library** ([STDLIB.md](STDLIB.md)): selected `os`/`os.path`/
   `sys`/`string` members, `os.environ`, `pathlib.Path` (construction, `/`,
   `.name`, `.parent`, `mkdir`, `exists`, `open`), `readline` behind `input()`,
-  and `statistics` (exact rational arithmetic, matching CPython to the last
-  digit).
+  `statistics` (exact rational arithmetic, matching CPython to the last
+  digit), and `re` (a Thompson NFA: linear in the subject, so no pattern makes
+  it blow up -- backreferences and lookaround are refused by name rather than
+  approximated).
 - **Context managers**: `with` over files opened via `Path.open()`.
 
 Unsupported constructs are rejected with an error naming them, or lowered to a

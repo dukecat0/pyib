@@ -94,6 +94,7 @@ Where the emitter goes:
 | `pathlib`, and open files | `src/compiler/pathlib_builtins.rs` |
 | `csv` | `src/compiler/csv_builtins.rs` |
 | `statistics` (exact rational arithmetic) | `src/compiler/stats_builtins.rs`, over `runtime/stats.c` |
+| `re` (Thompson NFA) | `src/compiler/re_builtins.rs`, over `runtime/regex.c` |
 | a new module | a new `src/compiler/<name>_builtins.rs`, declared in `src/compiler.rs` |
 
 An emitter that is mostly a *byte scan* belongs in `runtime/` instead, with the
@@ -212,6 +213,20 @@ a table of `FILE *` handles in `runtime/files.c`. Reading needs none of this —
 which is why the two are separate tags rather than one tag with a mode: the
 payload means a different thing, and every reader of a file value has to know
 which.
+
+**A value that may be absent.** `re.search(p, s)` answers a match *or* `None`,
+which is not one tag -- so it is an `untagged_function`, and the emitter builds
+the pair itself: the runtime returns `-1` for a miss, and `match_or_none` in
+`re_builtins.rs` turns that into two `select`s, one for the payload and one for
+the tag. Nothing downstream has to know a miss was possible, because every
+consumer already dispatches on the tag. `m.group(2)` on a group that did not
+take part is the same shape one level down.
+
+The receiver of `m.group()` is therefore never *settled*, which is the second
+half: `dynamic_method_kind` routes a method name to the `re` emitters when the
+program imports `re`, exactly as it does for tkinter's types, and for the same
+reason -- `group` and `span` are ordinary words, and claiming them in a program
+with no regular expressions in it would take a name away from something else.
 
 **An object with methods.** `csv.writer(f)` then `w.writerow(...)` is two
 statements, so the writer has to carry the file between them. `TAG_CSVWRITER`'s

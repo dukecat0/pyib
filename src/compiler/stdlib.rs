@@ -663,6 +663,38 @@ fn build_registry() -> Vec<StdlibModule> {
         // for what is deliberately absent and why -- in short, anything needing
         // a keyword argument, a dialect object, or a catchable exception.
         //
+        // `re`, over the Thompson NFA in runtime/regex.c. Linear in the subject
+        // with no pattern that makes it worse, which is why it is an engine
+        // here rather than a port of CPython's backtracker. The two features
+        // backtracking has and this does not -- backreferences and lookaround
+        // -- are refused by name rather than approximated.
+        //
+        // `finditer` is absent for STDLIB.md's reason: CPython returns an
+        // iterator, and a list would be a different object the moment anything
+        // printed it. `findall` covers what `finditer` is used for.
+        module(
+            "re",
+            vec![
+                // CPython's own bit values, so `re.I | re.M` means what it says.
+                integer("IGNORECASE", 2),
+                integer("I", 2),
+                integer("MULTILINE", 8),
+                integer("M", 8),
+                integer("DOTALL", 16),
+                integer("S", 16),
+                function("compile", Arity::Between(1, 2), TAG_PATTERN, emit_re_compile),
+                // A match or `None`, which is not one tag -- see `match_or_none`.
+                untagged_function("search", Arity::Between(2, 3), emit_re_search),
+                untagged_function("match", Arity::Between(2, 3), emit_re_match),
+                untagged_function("fullmatch", Arity::Between(2, 3), emit_re_fullmatch),
+                function("findall", Arity::Between(2, 3), TAG_LIST, emit_re_findall)
+                    .with_lists(),
+                function("sub", Arity::Between(3, 4), TAG_STRING, emit_re_sub),
+                function("subn", Arity::Between(3, 4), TAG_TUPLE, emit_re_subn).with_lists(),
+                function("split", Arity::Between(2, 3), TAG_LIST, emit_re_split).with_lists(),
+                function("escape", Arity::Exactly(1), TAG_STRING, emit_re_escape),
+            ],
+        ),
         // `reader` and `DictReader` return the rows already parsed rather than a
         // lazy iterator, so they are lists. `for row in csv.reader(f)` and
         // `list(csv.reader(f))` behave exactly as in CPython; `next(reader)` and
@@ -1633,6 +1665,8 @@ fn lattice_tag(returns: Option<u64>) -> crate::ir::tags::Tag {
         Some(TAG_FILE) => Tag::File,
         Some(TAG_WFILE) => Tag::WFile,
         Some(TAG_CSVWRITER) => Tag::CsvWriter,
+        Some(TAG_PATTERN) => Tag::Pattern,
+        Some(TAG_MATCH) => Tag::Match,
         Some(TAG_ARGPARSER) => Tag::Argparser,
         Some(TAG_ARRAY) => Tag::Array,
         Some(TAG_WIDGET) => Tag::Widget,

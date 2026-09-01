@@ -259,6 +259,26 @@ runtime_api! {
     fn pyib_csv_write_row(writer: F64, row: F64, delim: I32, quote: I32) -> Void;
     fn pyib_csv_write_rows(writer: F64, rows: F64, delim: I32, quote: I32) -> Void;
     fn pyib_csv_write_dict(writer: F64, row: F64, delim: I32, quote: I32) -> Void;
+
+    // Regular expressions -- runtime/regex.c. `pyib_re_compile` mints a row a
+    // `TAG_PATTERN` payload indexes; the three entry points mint a match row or
+    // answer -1, which the emitter turns into `None`.
+    fn pyib_re_compile(pattern: F64, flags: I32) -> F64;
+    fn pyib_re_search(pattern: F64, subject: F64) -> F64;
+    fn pyib_re_match(pattern: F64, subject: F64) -> F64;
+    fn pyib_re_fullmatch(pattern: F64, subject: F64) -> F64;
+    fn pyib_re_pattern_source(pattern: F64) -> F64;
+    fn pyib_re_group_count(pattern: F64) -> F64;
+    fn pyib_re_group(match_id: F64, which: F64, is_name: I32) -> F64;
+    fn pyib_re_start(match_id: F64, which: F64, is_name: I32) -> F64;
+    fn pyib_re_end(match_id: F64, which: F64, is_name: I32) -> F64;
+    fn pyib_re_groups(match_id: F64) -> F64;
+    fn pyib_re_span(match_id: F64, which: F64, is_name: I32) -> F64;
+    fn pyib_re_findall(pattern: F64, subject: F64) -> F64;
+    fn pyib_re_sub(pattern: F64, repl: F64, subject: F64, count: I32) -> F64;
+    fn pyib_re_subn(pattern: F64, repl: F64, subject: F64, count: I32) -> F64;
+    fn pyib_re_split(pattern: F64, subject: F64, maxsplit: I32) -> F64;
+    fn pyib_re_escape(subject: F64) -> F64;
     fn pyib_csv_write_header(writer: F64, delim: I32, quote: I32) -> Void;
 
     // `urllib.parse` -- runtime/urllib.c. A `safe` id of zero means "no safe

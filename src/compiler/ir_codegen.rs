@@ -159,6 +159,8 @@ fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<BuiltinMethod> 
         Tag::File => Some(BuiltinMethod::File),
         Tag::WFile => Some(BuiltinMethod::WFile),
         Tag::CsvWriter => Some(BuiltinMethod::CsvWriter),
+        Tag::Pattern => Some(BuiltinMethod::Pattern),
+        Tag::Match => Some(BuiltinMethod::Match),
         Tag::Argparser => Some(BuiltinMethod::Argparser),
         Tag::Array => Some(BuiltinMethod::Array),
         Tag::Widget => Some(BuiltinMethod::Widget),
@@ -186,6 +188,10 @@ enum BuiltinMethod {
     WFile,
     /// `writer.writerow`, `.writerows`, `.writeheader`.
     CsvWriter,
+    /// `p.search`, `.match`, `.fullmatch`, `.findall`, `.sub`, `.subn`, `.split`.
+    Pattern,
+    /// `m.group`, `.groups`, `.start`, `.end`, `.span`.
+    Match,
     /// `parser.add_argument`, `parser.parse_args`.
     Argparser,
     /// `a.sum`, `a.mean`, `a.min`, `a.max`, `a.copy`, `a.reshape`.
@@ -397,6 +403,27 @@ fn dynamic_method_kind(state: &CompilerState<'_>, name: &str) -> Option<BuiltinM
     if is_shared_string_method(name) {
         return Some(BuiltinMethod::Shared);
     }
+    // A match or a pattern, before the string and list arms: `re.search` answers
+    // a match *or* `None`, so its receiver is never settled and every
+    // `m.group()` arrives here. `group`, `groups`, `span` and `fullmatch` are
+    // names nothing else in this list claims, and `match`/`sub`/`subn` are
+    // claimed by nothing but a pattern -- `split` and `findall` are left to the
+    // string and list arms, which is why a pattern's are only reached through a
+    // settled `Tag::Pattern` receiver.
+    if re_types_reachable(state) {
+        for (tag, kind) in [
+            (ir::tags::Tag::Match, BuiltinMethod::Match),
+            (ir::tags::Tag::Pattern, BuiltinMethod::Pattern),
+        ] {
+            if ir::builtins::has_method(tag, name)
+                && !is_shared_string_method(name)
+                && !is_list_method(name)
+                && !is_string_method(name)
+            {
+                return Some(kind);
+            }
+        }
+    }
     if is_list_method(name) {
         return Some(BuiltinMethod::List);
     }
@@ -439,6 +466,19 @@ fn dynamic_method_kind(state: &CompilerState<'_>, name: &str) -> Option<BuiltinM
 ///
 /// Asked of the *imports*, not of `known_modules`, which holds every builtin
 /// module name whatever the program did with them.
+/// Whether this program imports `re`, which is what lets a method name below
+/// resolve to a pattern or a match.
+///
+/// The same guard `tk_types_reachable` is, and for the same reason: `match`,
+/// `group` and `split` are ordinary words, and claiming them in a program with
+/// no regular expressions in it would take a name away from something else.
+fn re_types_reachable(state: &CompilerState<'_>) -> bool {
+    state
+        .import_names
+        .values()
+        .any(|module| module == "re")
+}
+
 fn tk_types_reachable(state: &CompilerState<'_>) -> bool {
     state
         .import_names
@@ -573,6 +613,8 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         // What routes `.writerow()` to the csv emitters rather than to a user
         // method, the same way the argparser tag routes `add_argument`.
         Tag::CsvWriter => Some(TAG_CSVWRITER),
+        Tag::Pattern => Some(TAG_PATTERN),
+        Tag::Match => Some(TAG_MATCH),
         Tag::Argparser => Some(TAG_ARGPARSER),
         Tag::Widget => Some(TAG_WIDGET),
         Tag::Var => Some(TAG_VAR),
@@ -5633,6 +5675,18 @@ fn emit_inst<'ctx>(
                         receiver,
                         &bound,
                     )?;
+                    push_value(state, scratch, value)?
+                }
+                Some(BuiltinMethod::Pattern) => {
+                    let receiver = pop_value(state, scratch)?;
+                    let value =
+                        emit_pattern_method(state, scratch, &instruction, name, receiver, &bound)?;
+                    push_value(state, scratch, value)?
+                }
+                Some(BuiltinMethod::Match) => {
+                    let receiver = pop_value(state, scratch)?;
+                    let value =
+                        emit_match_method(state, scratch, &instruction, name, receiver, &bound)?;
                     push_value(state, scratch, value)?
                 }
                 Some(BuiltinMethod::CsvWriter) => {

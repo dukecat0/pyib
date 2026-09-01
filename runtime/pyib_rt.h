@@ -444,6 +444,14 @@ double pyib_str_of(double value, int32_t tag);
  * exactly like a range row does. */
 #define PYIB_TAG_COMPLEX 30
 
+/* A compiled regular expression. The payload indexes the pattern table in
+ * `runtime/regex.c`, which holds the NFA program the Thompson simulation runs
+ * -- a `re.compile` result has to outlive the call that built it. */
+#define PYIB_TAG_PATTERN 31
+/* One match. The payload indexes the match table beside it: the subject, the
+ * pattern it came from, and the capture slots. */
+#define PYIB_TAG_MATCH 32
+
 /* ----------------------------------------------------------- id tables */
 
 /* The list and dict tables are defined in `containers.c`, like the string table

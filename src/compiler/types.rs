@@ -152,6 +152,15 @@ pub(crate) const TAG_NAMESPACE: u64 = 29;
 /// marks the table like any other.
 pub(crate) const TAG_COMPLEX: u64 = 30;
 
+/// A compiled regular expression: the payload indexes `runtime/regex.c`'s
+/// pattern table, which holds the NFA program. Its own tag rather than a
+/// flavour of anything else because every method on it dispatches here.
+pub(crate) const TAG_PATTERN: u64 = 31;
+/// One match, whose payload indexes the table holding the subject and the
+/// capture slots. Separate from `TAG_PATTERN` because the payload means a
+/// different thing and every reader has to know which.
+pub(crate) const TAG_MATCH: u64 = 32;
+
 /// The NaN-box layout (DESIGN.md, *Values*).
 ///
 /// `0xFFF8...` is a quiet NaN with the sign bit set, which no arithmetic pyib
@@ -1483,6 +1492,8 @@ mod tests {
             ("VAR", super::TAG_VAR),
             ("ENUM", super::TAG_ENUM),
             ("IMAGE", super::TAG_IMAGE),
+            ("PATTERN", super::TAG_PATTERN),
+            ("MATCH", super::TAG_MATCH),
             // 29 is TAG_NAMESPACE, which never reaches the runtime and so has
             // no header define; COMPLEX takes 30 on both sides.
             ("COMPLEX", super::TAG_COMPLEX),
