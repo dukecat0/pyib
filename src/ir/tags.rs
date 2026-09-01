@@ -47,6 +47,37 @@ pub type ParamTags = HashMap<(String, usize), Tag>;
 /// with it, `xs[i] + ":"` is a string concatenation the emitter can name, which
 /// is what makes it an allocation site a region can free.
 pub type ParamElems = HashMap<(String, usize), Tag>;
+
+/// The tag of each *position* of a tuple parameter, agreed over every call site.
+///
+/// `ParamElems` cannot answer this and never could: it carries one tag for a
+/// whole sequence, which is the right shape for a list and the wrong one for a
+/// tuple, whose entire purpose is that position 0 and position 1 hold different
+/// things. `def part(i_u): i, u = i_u` therefore read both halves as `Bottom`,
+/// and `Bottom` operands are what expand five arithmetic operators into a
+/// runtime type dispatch -- PERF.md finding 10.
+///
+/// Keyed and joined exactly as `ParamElems` is, with one simplification a list
+/// does not get: **a tuple is immutable**, so handing one to a callee cannot
+/// invalidate what the caller knew about it. There is no `arg_tuples` shadow
+/// map here for the same reason `ParamElems` needs `arg_elems`.
+pub type ParamTupleElems = HashMap<(String, usize), Vec<Tag>>;
+
+/// The functions a parameter can hold, when every caller passes one this pass
+/// can name.
+///
+/// `ParamTags` says a parameter is `Tag::Function`; this says *which* function,
+/// which is what turns `func((i, u))` from a call the fixpoint cannot follow
+/// into one it can. Joined by **union** rather than agreement -- two callers
+/// passing two different functions is not a disagreement, it is a parameter
+/// that holds either -- and dropped entirely when any caller passes something
+/// unnameable, because a partial set is worse than none: contributing some of a
+/// callee's call sites to its parameter tags claims an agreement the missing
+/// site does not share.
+///
+/// Only names in `followable_functions` may be used through this. See the note
+/// there for why the set is not enough on its own.
+pub type ParamCallees = HashMap<(String, usize), BTreeSet<String>>;
 /// What each function returns, by qualified name. Joined over every `Return` in
 /// the function, so a callee that returns a string on one path and a number on
 /// another is `Top` -- the join is the whole point, because the *optimistic*
@@ -301,6 +332,11 @@ pub fn infer_attr_tags(
             global_elems,
             params,
             param_elems,
+            // `infer_attr_tags` runs after the parameter fixpoint and reads
+            // only what a `SetAttr` stores, which neither a tuple shape nor a
+            // devirtualised callee reaches.
+            &ParamTupleElems::new(),
+            &ParamCallees::new(),
             param_mutations,
             returns,
             return_elems,
@@ -358,6 +394,12 @@ pub struct TagInfo {
     /// the *callee's parameter*, which holds what the caller passed on entry --
     /// which is what `ParamElems` is joined from.
     arg_elems: HashMap<ValueId, Tag>,
+    /// The per-position tags of a tuple value whose length is known. Read by a
+    /// subscript at a constant index, and by `infer_param_tags` at a call site.
+    tuples: HashMap<ValueId, Vec<Tag>>,
+    /// The functions a value can be, when it is a function reference or was
+    /// carried from one. Read by `infer_param_tags` to follow a `CallValue`.
+    callees: HashMap<ValueId, BTreeSet<String>>,
 }
 
 impl TagInfo {
@@ -393,6 +435,20 @@ impl TagInfo {
     /// `element_of` is `None` for such a value by construction -- the call
     /// clears it -- so this is the only way to ask what the callee's parameter
     /// receives. See `arg_elems`.
+    /// The tags of `value`'s positions, when it is a tuple the pass could size.
+    ///
+    /// No `_at_call` twin: a tuple cannot be mutated, so what a caller knew
+    /// about one is still true after it is handed on.
+    pub fn tuple_of(&self, value: ValueId) -> Option<&[Tag]> {
+        self.tuples.get(&value).map(Vec::as_slice)
+    }
+
+    /// The functions `value` can be. `None` means the pass cannot name them,
+    /// which is not the same as "none" -- a caller must treat it as unknown.
+    pub fn callees_of(&self, value: ValueId) -> Option<&BTreeSet<String>> {
+        self.callees.get(&value)
+    }
+
     pub fn element_at_call(&self, value: ValueId) -> Option<Tag> {
         self.arg_elems.get(&value).copied()
     }
@@ -714,6 +770,8 @@ pub fn infer_tags_with_globals(
         global_elems,
         &ParamTags::new(),
         &ParamElems::new(),
+        &ParamTupleElems::new(),
+        &ParamCallees::new(),
         &ParamMutations::new(),
         &ReturnTags::new(),
         &ReturnElems::new(),
@@ -737,6 +795,8 @@ pub fn infer_tags_full(
         global_elems,
         params,
         &ParamElems::new(),
+        &ParamTupleElems::new(),
+        &ParamCallees::new(),
         &ParamMutations::new(),
         returns,
         &ReturnElems::new(),
@@ -760,6 +820,10 @@ pub fn infer_tags_full_with_symbols(
     global_elems: &GlobalElems,
     params: &ParamTags,
     param_elems: &ParamElems,
+    // The per-position tags of a tuple parameter, agreed over the call sites.
+    param_tuples: &ParamTupleElems,
+    // The functions a parameter can hold, united over the call sites.
+    param_callees: &ParamCallees,
     param_mutations: &ParamMutations,
     returns: &ReturnTags,
     return_elems: &ReturnElems,
@@ -779,6 +843,14 @@ pub fn infer_tags_full_with_symbols(
     // What each argument held at the call that consumed it, recorded just
     // before the call drops it from `list_elems`. See the field it becomes.
     let mut arg_elems: HashMap<ValueId, Tag> = HashMap::new();
+    // A tuple's tags position by position, for the values whose length the pass
+    // could see. A tuple is immutable, so unlike `list_elems` nothing has to
+    // take this away again -- neither a store into it nor handing it to a
+    // callee can change what is in it.
+    let mut tuple_elems: HashMap<ValueId, Vec<Tag>> = HashMap::new();
+    // Which functions a value can be. A function reference names one; a
+    // parameter seeded from `param_callees` names whatever its callers pass.
+    let mut value_callees: HashMap<ValueId, BTreeSet<String>> = HashMap::new();
     // Entry locals per block. `None` until an edge reaches the block, which is
     // what keeps unreachable code from seeding facts into live code.
     let mut entry_locals: Vec<Option<HashMap<LocalId, Tag>>> = vec![None; func.blocks.len()];
@@ -786,6 +858,14 @@ pub fn infer_tags_full_with_symbols(
     // the same way `entry_locals` is -- a list stored to a local in one block
     // and subscripted in another still reads its element type back.
     let mut entry_local_elems: Vec<Option<HashMap<LocalId, Tag>>> = vec![None; func.blocks.len()];
+    // The same per-block flow for a local that holds a tuple, so `i, u = i_u`
+    // in one block and the arithmetic on `u` in another agree about it.
+    let mut entry_local_tuples: Vec<Option<HashMap<LocalId, Vec<Tag>>>> =
+        vec![None; func.blocks.len()];
+    // And for a local that holds a function, so `func` arriving as a parameter
+    // and `func(...)` several blocks later are the same question.
+    let mut entry_local_callees: Vec<Option<HashMap<LocalId, BTreeSet<String>>>> =
+        vec![None; func.blocks.len()];
     // The same per-block flow for globals this function stores itself. A global
     // any unit may write, so the whole-program join (`globals`) is the fallback
     // -- but a *store on the current path* settles the tag for the loads that
@@ -802,7 +882,13 @@ pub fn infer_tags_full_with_symbols(
     // element type travels through `entry_local_elems`.
     let mut entry_global_elems: Vec<Option<HashMap<String, Tag>>> = vec![None; func.blocks.len()];
     if func.blocks.is_empty() {
-        return TagInfo { values, elems: list_elems, arg_elems };
+        return TagInfo {
+            values,
+            elems: list_elems,
+            arg_elems,
+            tuples: tuple_elems,
+            callees: value_callees,
+        };
     }
 
     // A parameter arrives holding whatever the callers pass -- `Top` unless the
@@ -815,15 +901,29 @@ pub fn infer_tags_full_with_symbols(
     // (see the `Subscript` arm), so an unknown element type costs the same
     // `Bottom` it always did.
     let mut start_elems: HashMap<LocalId, Tag> = HashMap::new();
+    // And the positions of one that is a tuple. Absent means the callers did
+    // not agree on a shape, which reads exactly as it did before this map
+    // existed: the subscript claims nothing and the value stays `Bottom`.
+    let mut start_tuples: HashMap<LocalId, Vec<Tag>> = HashMap::new();
+    // And the functions one can hold.
+    let mut start_callees: HashMap<LocalId, BTreeSet<String>> = HashMap::new();
     for index in 0..func.param_count {
         let tag = params.get(&(func.name.clone(), index)).copied().unwrap_or(Tag::Top);
         start.insert(LocalId(index as u32), tag);
         if let Some(element) = param_elems.get(&(func.name.clone(), index)).copied() {
             start_elems.insert(LocalId(index as u32), element);
         }
+        if let Some(positions) = param_tuples.get(&(func.name.clone(), index)) {
+            start_tuples.insert(LocalId(index as u32), positions.clone());
+        }
+        if let Some(names) = param_callees.get(&(func.name.clone(), index)) {
+            start_callees.insert(LocalId(index as u32), names.clone());
+        }
     }
     entry_locals[0] = Some(start);
     entry_local_elems[0] = Some(start_elems);
+    entry_local_tuples[0] = Some(start_tuples);
+    entry_local_callees[0] = Some(start_callees);
 
     // The local a `LoadLocal` read from, so a `SetSubscript` on the loaded value
     // can invalidate the local's element type too. Static -- the loads do not
@@ -840,6 +940,18 @@ pub fn infer_tags_full_with_symbols(
             }
         }
     }
+    // The integer a value is when it is an integer constant, so a `Subscript`
+    // can say *which* position of a tuple it reads. Static -- a constant does
+    // not change across passes -- and built once for the same reason `local_of`
+    // is.
+    let mut const_ints: HashMap<ValueId, i64> = HashMap::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let Inst::Const { dst, value: Const::Int(number) } = inst {
+                const_ints.insert(*dst, *number);
+            }
+        }
+    }
     let mut local_of: HashMap<ValueId, LocalId> = HashMap::new();
     for block in &func.blocks {
         for inst in &block.insts {
@@ -853,12 +965,18 @@ pub fn infer_tags_full_with_symbols(
         let mut changed = false;
         list_elems.clear();
         arg_elems.clear();
+        tuple_elems.clear();
+        value_callees.clear();
         for (index, block) in func.blocks.iter().enumerate() {
             let Some(mut locals) = entry_locals[index].clone() else {
                 continue;
             };
             let mut local_elems: HashMap<LocalId, Tag> =
                 entry_local_elems[index].clone().unwrap_or_default();
+            let mut local_tuples: HashMap<LocalId, Vec<Tag>> =
+                entry_local_tuples[index].clone().unwrap_or_default();
+            let mut local_callees: HashMap<LocalId, BTreeSet<String>> =
+                entry_local_callees[index].clone().unwrap_or_default();
             let mut globals_flow: HashMap<String, Tag> = entry_globals[index].clone().unwrap_or_default();
             let mut global_elems_flow: HashMap<String, Tag> =
                 entry_global_elems[index].clone().unwrap_or_default();
@@ -962,6 +1080,15 @@ pub fn infer_tags_full_with_symbols(
                         if tag != Tag::Bottom {
                             changed |= widen(&mut values, *dst, tag);
                         }
+                        // The tuple's shape, so `i_u[0]` reads the position the
+                        // caller put an int in even though the load is what the
+                        // subscript actually names.
+                        if let Some(positions) = local_tuples.get(local) {
+                            tuple_elems.insert(*dst, positions.clone());
+                        }
+                        if let Some(names) = local_callees.get(local) {
+                            value_callees.insert(*dst, names.clone());
+                        }
                         // The element type the local's sequence holds, so a
                         // subscript on the loaded value reads it back.
                         if let Some(element) = local_elems.get(local).copied() {
@@ -982,6 +1109,24 @@ pub fn infer_tags_full_with_symbols(
                             }
                             None => {
                                 local_elems.remove(local);
+                            }
+                        }
+                        // And a tuple's shape, replaced rather than joined for
+                        // the same reason the tag above is.
+                        match tuple_elems.get(val) {
+                            Some(positions) => {
+                                local_tuples.insert(*local, positions.clone());
+                            }
+                            None => {
+                                local_tuples.remove(local);
+                            }
+                        }
+                        match value_callees.get(val) {
+                            Some(names) => {
+                                local_callees.insert(*local, names.clone());
+                            }
+                            None => {
+                                local_callees.remove(local);
                             }
                         }
                     }
@@ -1128,6 +1273,22 @@ pub fn infer_tags_full_with_symbols(
                         if let Some(element) = common {
                             list_elems.insert(*dst, element);
                         }
+                        // A tuple also records what is at each *position*, which
+                        // is the fact `common` above throws away: `(i, u)` has
+                        // no one element type and has a perfectly good pair of
+                        // them. A `Bottom` anywhere means the pass has no answer
+                        // for that item yet, so the whole shape waits for the
+                        // round that does -- claiming a half-known shape would
+                        // pin a position at a tag a later round cannot lower.
+                        if *tuple {
+                            let positions: Vec<Tag> = items
+                                .iter()
+                                .map(|item| values.get(item).copied().unwrap_or(Tag::Bottom))
+                                .collect();
+                            if !positions.iter().any(|tag| *tag == Tag::Bottom) {
+                                tuple_elems.insert(*dst, positions);
+                            }
+                        }
                     }
                     Inst::BuildMap { dst, .. } | Inst::BuildConstKeyMap { dst, .. } => {
                         changed |= widen(&mut values, *dst, Tag::Dict)
@@ -1140,7 +1301,7 @@ pub fn infer_tags_full_with_symbols(
                     // elements the `BuildSeq` arm above proved to be one type;
                     // otherwise the element holds whatever was put in it, which
                     // nothing tracks.
-                    Inst::Subscript { dst, container, .. } => {
+                    Inst::Subscript { dst, container, index } => {
                         // Only when the element type is *known*. `widen` joins,
                         // and `Top` joined with anything is `Top` -- so a single
                         // pass that ran before the element type had settled
@@ -1157,6 +1318,21 @@ pub fn infer_tags_full_with_symbols(
                         // exactly what it did before.
                         if let Some(tag) = list_elems.get(container).copied() {
                             changed |= widen(&mut values, *dst, tag)
+                        }
+                        // A tuple at a constant index answers with that
+                        // position rather than with an element type it does not
+                        // have. Negative counts from the end, as Python does;
+                        // an index the pass cannot fold, or one out of range,
+                        // claims nothing and leaves the value where it was.
+                        if let (Some(positions), Some(offset)) =
+                            (tuple_elems.get(container), const_ints.get(index).copied())
+                        {
+                            let length = positions.len() as i64;
+                            let at = if offset < 0 { offset + length } else { offset };
+                            if at >= 0 && at < length {
+                                let tag = positions[at as usize];
+                                changed |= widen(&mut values, *dst, tag)
+                            }
                         }
                     }
                     // A slice of a list is a list and of a tuple a tuple --
@@ -1248,8 +1424,9 @@ pub fn infer_tags_full_with_symbols(
                             }
                         }
                     }
-                    Inst::MakeFunction { dst, .. } => {
-                        changed |= widen(&mut values, *dst, Tag::Function)
+                    Inst::MakeFunction { dst, func: name, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::Function);
+                        value_callees.insert(*dst, BTreeSet::from([name.clone()]));
                     }
                     // What the base's implementation returns is a question
                     // about a unit this pass cannot name -- codegen resolves
@@ -1365,8 +1542,9 @@ pub fn infer_tags_full_with_symbols(
                         changed |= widen(&mut values, *dst, Tag::Class)
                     }
                     // A function held as a value, the same way.
-                    Inst::FunctionRef { dst, .. } => {
-                        changed |= widen(&mut values, *dst, Tag::Function)
+                    Inst::FunctionRef { dst, func: name } => {
+                        changed |= widen(&mut values, *dst, Tag::Function);
+                        value_callees.insert(*dst, BTreeSet::from([name.clone()]));
                     }
                     // A call through a value. What it returns depends on what
                     // the callee is: a class constructs an instance, an
@@ -1552,6 +1730,71 @@ pub fn infer_tags_full_with_symbols(
                         changed = true;
                     }
                 }
+                // A tuple's shape travels with the locals too -- and merges
+                // by *intersection* rather than by join: two paths that
+                // disagree about a position, or about how many there are, leave
+                // the successor with no shape at all. A join would have to
+                // invent a tag for a position one path knows nothing about, and
+                // a wrong position here is a wrong operator, not a missed
+                // optimisation.
+                match &mut entry_local_tuples[successor] {
+                    Some(existing) => {
+                        let mut drop: Vec<LocalId> = Vec::new();
+                        for (local, positions) in existing.iter_mut() {
+                            match local_tuples.get(local) {
+                                Some(incoming) if incoming.len() == positions.len() => {
+                                    for (slot, tag) in positions.iter_mut().zip(incoming) {
+                                        let merged = slot.join(*tag);
+                                        if merged != *slot {
+                                            *slot = merged;
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                _ => drop.push(*local),
+                            }
+                        }
+                        for local in drop {
+                            existing.remove(&local);
+                            changed = true;
+                        }
+                    }
+                    slot @ None => {
+                        *slot = Some(local_tuples.clone());
+                        changed = true;
+                    }
+                }
+                // Which functions a local can hold travels with it, united
+                // rather than intersected: two paths reaching a call with two
+                // different functions means the call can be either, and that is
+                // a fact rather than a disagreement. A local one path knows
+                // nothing about still drops -- an incomplete set is what makes
+                // a devirtualised call wrong.
+                match &mut entry_local_callees[successor] {
+                    Some(existing) => {
+                        let mut drop: Vec<LocalId> = Vec::new();
+                        for (local, names) in existing.iter_mut() {
+                            match local_callees.get(local) {
+                                Some(incoming) => {
+                                    for name in incoming {
+                                        if names.insert(name.clone()) {
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                None => drop.push(*local),
+                            }
+                        }
+                        for local in drop {
+                            existing.remove(&local);
+                            changed = true;
+                        }
+                    }
+                    slot @ None => {
+                        *slot = Some(local_callees.clone());
+                        changed = true;
+                    }
+                }
                 // The flow-sensitive global view travels with the locals: a
                 // global this function stored stays settled for the successor
                 // unless the successor has its own (merged, since different
@@ -1603,7 +1846,13 @@ pub fn infer_tags_full_with_symbols(
         }
     }
 
-    TagInfo { values, elems: list_elems, arg_elems }
+    TagInfo {
+        values,
+        elems: list_elems,
+        arg_elems,
+        tuples: tuple_elems,
+        callees: value_callees,
+    }
 }
 
 /// Infer one tag per module global, joined over every store in every unit.
@@ -1674,6 +1923,8 @@ pub fn infer_global_tags_with_symbols(
                 &elems,
                 &ParamTags::new(),
                 &ParamElems::new(),
+                &ParamTupleElems::new(),
+                &ParamCallees::new(),
                 &ParamMutations::new(),
                 returns,
                 &ReturnElems::new(),

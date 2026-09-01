@@ -123,10 +123,12 @@ fn eligible(
     if func.is_module_body || func.is_generator || func.vararg.is_some() || func.kwarg.is_some() {
         return false;
     }
-    if func.param_count == 0 {
-        // Nothing to pass as an integer, so nothing to gain.
-        return false;
-    }
+    // A function with no parameters is admitted too. The gain is not at the
+    // boundary -- there is nothing to pass -- but inside the body: an `i64`
+    // loop is an add-recurrence LLVM's scalar evolution can rewrite in closed
+    // form, and a `double` one is not, because `fadd` is not associative. The
+    // 50M-iteration accumulation in `tests/.codon/sum.py` folds to a constant
+    // as an `i64` and runs every iteration as a `double`.
 
     let is_int = |value: ir::ValueId| tags.tag(value) == ir::tags::Tag::Int;
     // A bool is an int here in everything but its tag: the subset carries it
@@ -1414,7 +1416,7 @@ fn emit_zero_divisor_trap_i64<'ctx>(
 ///
 /// The same boundary and the same message as `emit_integer_range_check` on the
 /// tagged path -- see the note at the call site for why it does not widen.
-fn emit_range_trap<'ctx>(
+pub(crate) fn emit_range_trap<'ctx>(
     state: &mut CompilerState<'ctx>,
     function: FunctionValue<'ctx>,
     value: IntValue<'ctx>,

@@ -41,6 +41,9 @@ mod exceptions;
 mod heap_strings;
 // Codegen from `crate::ir`. Here rather than under `src/ir/` because the IR
 // must stay free of `inkwell`; this is its consumer.
+// Native-integer *loops* inside a function the i64 subset refuses whole.
+// See int_loops.rs; `int_specialize`'s unit is a function, this one's is a loop.
+mod int_loops;
 mod ir_codegen;
 mod iteration;
 mod lists;

@@ -1,6 +1,6 @@
-# Performance: eight measured gaps, and how each was found
+# Performance: ten measured gaps, and how each was found
 
-Eight places pyib was much slower than it needed to be, each isolated by
+Ten places pyib was much slower than it needed to be, each isolated by
 experiment before it was changed. The first two came from the Codon corpus,
 where pyib was 30x behind; the next two came from asking a different question
 of the *same* corpus tests/ already had — not "where is pyib slower than Codon"
@@ -13,10 +13,14 @@ fourth question, asked of `runtime/` rather than of any corpus: **which
 operation costs more than the code calling it would guess?** — a substring
 search that was a `memcmp` per byte, a dict probe that left the file twice to
 compare two integers, and a safepoint that spilled its roots before asking
-whether it needed them.
+whether it needed them. The ninth came from going back to the benchmark finding
+1 had already been about and asking **why it was still 10x behind after the fix
+worked** — which turned out not to be about the arithmetic's speed at all.
 
-**None of the eight is the tagged-double representation.** That matters, because
-the representation is what gets assumed to be the cost:
+**Only finding 9 is the tagged-double representation** — and even
+there the cost is not the arithmetic but what a `double` stops LLVM from
+proving. That matters, because the representation is what gets assumed to be the
+cost:
 `src/compiler/int_specialize.rs` measured it at **1.72x** on `fib`, which is real
 and is not a 30x gap. These are. Finding 5 puts a number on it from the other
 side: in `benchmark_alloc`, the arithmetic is 0.4 ms of a 7.7 ms program.
@@ -27,7 +31,9 @@ the emitted IR, finding 2 by a profiler after two IR-only attempts got it wrong,
 the tag the emitter had for the value that leaked, 5 by subtracting two control
 programs from the benchmark, 6 by a profiler *after* the obvious fix failed to
 move the number, 7 by a profiler on the one benchmark that is almost entirely
-one data structure, 8 by finding 1 having already named it. **How finding 2 was got wrong is recorded with
+one data structure, 8 by finding 1 having already named it, 9 by writing the
+same loop four ways and finding that a *parameter* was what separated 70 ms
+from 0. **How finding 2 was got wrong is recorded with
 it**, because the mistake generalises: allocation performed by the *runtime*
 never appears in the caller's IR. **Finding 5 records a wrong prediction** for
 the same reason, pointing the other way: a fix to the emitter's allocation
@@ -829,6 +835,257 @@ exception handler.
 
 Each is a separate measurement before it is a change: widen one, re-run
 `codon_compare.py`, keep it if the number moves.
+
+## Finding 9 — a hot loop is refused because the function around it is
+
+**Implemented.** `src/compiler/int_loops.rs`. `sum`, the Codon benchmark this
+file opened with, is down from **245.2 ms** to **33 ms** wall — 3.3 ms of that
+is pyib's process startup, so ~30 ms is the 50M-iteration loop, now vectorised
+`i64` instead of a serial `fadd` chain.
+
+Codon is 15.7 ms on the same benchmark and **~0 ms of it is the loop**: its
+binaries carry a 16.4 ms fixed startup (measured on `print(1)`, against pyib's
+3.3 ms), and the loop is deleted outright. So this finding closes most of the
+gap and does not close it: what still runs is the 2^53 trap, a side exit LLVM
+must keep, and PERF.md's `vs codon` column hides all of this because at the
+adapted sizes several benchmarks are *entirely* Codon's startup.
+
+Finding 1 took the safepoint out of that loop and left this:
+
+```llvm
+%iter_next.i = fadd double %range_step_value3.i, %ir_iter_current.054.i
+%fadd.i      = fadd double %ir_iter_current.054.i, %fadd4953.i
+```
+
+Two `fadd`s and a compare, nothing else — and still 70 ms where Codon is 7.4.
+**The gap is not throughput.** Codon's loop is `i64`, so it is an
+add-recurrence scalar evolution rewrites in closed form and the binary never
+runs it; 7.4 ms is process startup. `fadd` is not associative, so no pass may
+reassociate, fold or vectorise the same recurrence on `double`, and what is left
+is 50M dependent four-cycle adds. Measured on this machine: 1.4 ns an iteration,
+which is `fadd`'s latency and not its cost.
+
+pyib already had the machinery to emit that loop as `i64` —
+`int_specialize.rs` — and two gates in it said no:
+
+```rust
+if func.is_module_body || func.is_generator || ... { return false; }
+if func.param_count == 0 {
+    // Nothing to pass as an integer, so nothing to gain.
+    return false;
+}
+```
+
+Both read the *boundary* and miss the *body*. Isolating them is one edit each:
+
+| the same loop, written four ways | |
+|---|---|
+| `sum.py` as it ships — module level | **70 ms** |
+| in `def go():` — no parameters | **70 ms** |
+| in `def go(n):` — one parameter | **0 ms**, folded to a constant |
+| Codon | 7.4 ms, process startup |
+
+Nothing separates rows two and three but the parameter, so the parameter is the
+whole of it.
+
+### The zero-parameter gate is a one-line fix; the module body is not
+
+Dropping `param_count == 0` makes row two match row three, and costs nothing
+else: `declare` already builds a `fn()` type for it and `emit_int_variant_call`
+already handles an empty argument list. `tests/zero_param_i64.py` pins it.
+
+A module body cannot be admitted the same way, and the IR says why:
+
+```
+bb2(%9, %10):
+    store global k = %10
+    %11 = load global sum                        ; Int
+    %13 = %11 + %12                              ; Int
+    store global sum = %13
+    jump bb1(%9)
+bb3(%8):
+    %16 = builtin print(%14, %15)                ; None
+```
+
+The **loop** is in the subset. The `print` after it is not, and a whole-function
+variant is all-or-nothing. Promoting globals into the subset does not help
+either: the accumulator would be `fptosi(load @g)` and `sitofp` per iteration,
+and `fptosi(sitofp(x))` does not fold above 2^53, so the recurrence stays
+unfoldable.
+
+### So the unit is a loop
+
+`int_loops.rs` emits a *region* — a `for` over a range plus its body — in `i64`
+inside a function that stays tagged. The boundary is the loop's edges instead of
+a call, and everything the region carries lives in an `i64` alloca: the counter,
+each block parameter, and each local or global the body touches. Allocas rather
+than phis because the tagged path's phis are `(double, i32)` pairs; `mem2reg`
+turns them into exactly the phis a hand-written `i64` loop would have, and the
+conversions end up in the pre-header and the exit, where they run once.
+
+The header's IR block becomes the region's **pre-header** and the real header is
+a fresh block, which is what keeps `wire_edge` unchanged — it wires the tagged
+phis of a block it has no idea is a region entry.
+
+Two things had to be got right, and both are the kind that would have passed a
+casual test:
+
+**The exit test.** The obvious lowering of a range is
+`select(step > 0, i < end, i > end)`, which is what `int_specialize` emits and
+what this emitted first. It is not an affine exit condition, so SCEV cannot
+count the loop — and with `sum`'s bounds arriving as *loads* (the range crossed
+a global) nothing folds the direction away either. Measured: **50 ms**, an
+i64 loop that still ran every iteration. Counting the trips in the pre-header
+and exiting on `current != start + trips * step` took it to **20 ms**, because
+now the loop vectorises and the accumulator's exit value is a closed form LLVM
+computes instead of running:
+
+```llvm
+%3 = add i64 %i64_loop_seed_int6.i, 1249999975000000
+```
+
+That constant is the whole loop. What is still executing beside it is the 2^53
+trap, which is a side exit and must stay — pyib traps where a double stops
+representing every integer exactly, and an `i64` loop is an optimisation, not a
+wider integer.
+
+**The write-back.** A promoted slot is read in with `fptosi` and written back
+with `sitofp`, and the first version seeded a write-only slot with zero. That is
+wrong on any path that leaves the region without storing — an empty range, or a
+branch that skips the assignment:
+
+```python
+x = "hello"
+for k in range(0):
+    x = k
+print(x)          # "hello", and the region printed 0
+```
+
+The fix is not a flag but a narrower rule: a promoted slot must hold an int
+**everywhere** — every load and store of a local in this function, and the whole
+program's tag for a global, since another unit may hold the name. Then the seed
+is the value the slot had, a path that skips the store writes that same value
+back, and the two cannot disagree. `tests/int_loop_regions.py` has the shapes,
+including the ones the rule refuses.
+
+### Verify
+
+```bash
+cargo build --release
+python3.12 tests/codon_compare.py
+```
+
+and in the emitted `.ll` for a module-level accumulation, the loop body is
+`add i64` with no `fadd` in it, under labels beginning `i64_loop_`.
+
+## Finding 10 — a tuple's element types stopped at every parameter
+
+**Implemented.** `ParamTupleElems` in `src/ir/tags.rs`, joined in
+`infer_param_tags`. On the shape it is about, **1891 ms → 561 ms**.
+
+Finding 9 left `spectral_norm` as the largest remaining gap: 81.7 ms of compute
+against Codon's 16.2 after each side's process startup is subtracted. `macOS
+sample`, 1636 samples:
+
+```
+875  py_fn___main___eval_A
+761  py_fn___main___eval_times_u
+```
+
+**All of it in emitted code, and none in allocation** — finding 2's churn is
+gone. `eval_A` is five arithmetic operators in Python and **29 basic blocks**
+in the `.ll`, containing calls to `pyib_str_concat` (5), `pyib_list_concat` (2),
+`pyib_new_exception`, and a tuple-repetition trap. Only the `fadd` arm ever runs.
+
+`PYIB_EMIT_IR` says why in one line:
+
+```
+%1 = load i          ; Top
+%3 = %1 + %2         ; Top
+```
+
+and where it comes from, two frames up:
+
+```
+%0 = load i_u        ; Tuple
+%2 = %0[%1]          ; Bottom      <- a tuple parameter carries no positions
+store u = %2
+```
+
+`ParamElems` gives a sequence parameter **one** element type. That is the right
+shape for a list and the wrong one for a tuple, whose entire purpose is that
+position 0 and position 1 hold different things — `(i, u)` is an int and a
+list, and their join is `Top`. So `def part(i_u): i, u = i_u` read both halves
+as `Bottom`, and `Bottom` operands are what expand an operator into a dispatch
+over strings, lists and tuples.
+
+### The wrong fix, recorded because it was measured
+
+The obvious reading of `Top` at the parameter is that the call is *indirect* —
+`eval_times_u(func, u)` calls `func((i, u))` through a function value, so
+`infer_param_tags`, which reads `CallStatic` sites, sees nothing. Devirtualising
+looked like the whole answer. A control program with the function value removed
+and the two callees called directly says otherwise:
+
+| version | `i_u` tag | `eval_A` unknown tags | `eval_A` blocks |
+|---|---|---|---|
+| as shipped | `Top` | 13 | 29 |
+| direct calls | `Tuple` | 13 | **31** |
+| tuple parameter unpacked by hand into two parameters | — | **0** | **2** |
+
+Devirtualising lifts the parameter from `Top` to `Tuple` and buys **nothing**,
+because a `Tuple` with no positions is as useless as a `Top`. Row three is what
+names the real fact.
+
+### The map
+
+`ParamTupleElems` is `ParamElems` with a `Vec<Tag>` instead of a `Tag`, keyed
+and joined the same way. `BuildSeq { tuple: true }` records the positions, a
+`Subscript` at a *constant* index reads one (negatives count from the end; an
+index that does not fold claims nothing), and the shape travels with a local
+through `entry_local_tuples`.
+
+Two places where it is deliberately not a copy of the list version:
+
+* **Edges merge by intersection.** Two paths that disagree about a position, or
+  about how many positions there are, leave the successor with no shape at all.
+  A join would have to invent a tag for a position one path knows nothing about,
+  and a wrong position is a wrong *operator*, not a missed optimisation.
+* **There is no `arg_tuples` shadow map.** `ParamElems` needs `arg_elems`
+  because handing a list to a callee is what clears the caller's view of it.
+  A tuple is immutable, so nothing has to be taken away again.
+
+### The fixpoint hazard, which looked exactly like the fix not working
+
+The first version accumulated the shapes across rounds, the way `elem_seen`
+does. On round one every argument is `Bottom`, so every tuple is shapeless, that
+records as a disagreement — and disagreement is **sticky**, so a shape the later
+rounds work out could never be claimed afterwards. `tup1.py`-sized cases still
+worked (their arguments are literals, settled on round one) and
+`spectral_norm`'s did not, which reads as "the fix does not fire here" rather
+than as a bug.
+
+`tuple_seen` is now rebuilt from scratch each round, from that round's tags —
+what `infer_global_tags` already does, and for the same reason. Within one round
+the rule is the sound one: a call site handing over a tuple that round cannot
+size leaves the callee with no shape.
+
+### Verify
+
+```bash
+cargo build --release
+python3.12 tests/run_compare.py     # tests/tuple_param_elements.py
+```
+
+and in `PYIB_EMIT_IR` output for a function whose parameter is a tuple, the
+constant-index subscripts read the caller's types rather than `Bottom`.
+
+### What it does not reach
+
+`spectral_norm` **as shipped** is unchanged, and the table above says why: its
+call is `func((i, u))` through a function value, so the parameter is `Top`
+before a tuple shape can matter. The two fixes compose and neither is
+sufficient alone — this one is now done, and the devirtualisation is not.
 
 ## What stays out of scope
 

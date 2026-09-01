@@ -60,9 +60,9 @@ fn scratch_unit<'ctx>(
 
 /// A local's `(value, tag)` alloca pair. Always tagged: the IR carries no type
 /// information yet, so nothing here can justify unboxing one.
-struct Slot<'ctx> {
-    value: PointerValue<'ctx>,
-    tag: PointerValue<'ctx>,
+pub(crate) struct Slot<'ctx> {
+    pub(crate) value: PointerValue<'ctx>,
+    pub(crate) tag: PointerValue<'ctx>,
 }
 
 /// The first keyword naming no parameter of `qualname`, if there is one.
@@ -1870,6 +1870,7 @@ pub(crate) fn try_emit_from_ir<'ctx>(
         program.receivers(),
         program.fresh(),
         program.keeps_exceptions(),
+        program.global_tags(),
     )?;
     Ok(None)
 }
@@ -2420,6 +2421,11 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // caught it, which is what decides whether a finished handler may release
     // one -- see `escape::keeps_exceptions`.
     keeps_exceptions: bool,
+    // What the whole program stores into each module global. A native-integer
+    // loop promotes a global into a register for the length of the loop, which
+    // is only exact where every unit agrees the name holds an int -- see
+    // `int_loops`.
+    global_tags: &ir::tags::GlobalTags,
 ) -> Result<(), String> {
     let function = *state
         .functions
@@ -2600,6 +2606,28 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // these the 2^53 trap silently does not fire on the IR path.
     scratch.integer_ops = spec.integer_ops.clone();
 
+    // The loops in this function that can run on `i64` even where the function
+    // as a whole cannot -- `int_loops`, and PERF.md finding 9. Planned before
+    // the blocks exist, because the plan is what decides whose parameters get
+    // tagged phis: a region carries its own in allocas instead.
+    let int_regions = int_loops::plan(func, tags, &for_iter_call, module, global_tags);
+    let int_iterators = int_loops::iterator_values(func);
+    let mut int_slots: HashMap<ir::BlockId, int_loops::IntLoopSlots<'ctx>> = HashMap::new();
+    for (header, region) in &int_regions {
+        int_slots.insert(
+            *header,
+            int_loops::build_slots(state, func, region, &int_iterators)?,
+        );
+    }
+    // Every block a region covers *except* its header, which stays a tagged
+    // block: it becomes the region's pre-header, so it keeps its phis and every
+    // edge from outside still lands on it unchanged.
+    let int_interior: BTreeSet<ir::BlockId> = int_regions
+        .values()
+        .flat_map(|region| region.blocks.iter().copied())
+        .filter(|id| !int_regions.contains_key(id))
+        .collect();
+
     // An iterator's state is three allocas, exactly as the emitter keeps it.
     // Keyed by the IR value naming the iterator, and propagated along edges in
     // `wire_edge` -- that value crosses a block boundary as a *parameter*, so
@@ -2695,7 +2723,11 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     for (index, block) in func.blocks.iter().enumerate() {
         state.builder.position_at_end(blocks[index]);
         let mut block_phis = Vec::with_capacity(block.params.len());
-        for param in &block.params {
+        // A region's interior block has no predecessor outside the region, and
+        // inside it an edge writes a parameter's alloca rather than an incoming
+        // value -- so a phi here would be one with no incomings at all.
+        let carried = !int_interior.contains(&ir::BlockId(index as u32));
+        for param in block.params.iter().filter(|_| carried) {
             let value = state
                 .builder
                 .build_phi(state.f64_type, &format!("ir_p{}_value", param.0))
@@ -2729,6 +2761,34 @@ pub(crate) fn emit_func_from_ir<'ctx>(
         .collect();
 
     for (index, block) in func.blocks.iter().enumerate() {
+        // A native-integer loop is emitted whole, from its header: the header's
+        // block becomes the pre-header that seeds it, and the rest of the region
+        // is filled in there rather than here.
+        let id = ir::BlockId(index as u32);
+        if let Some(region) = int_regions.get(&id) {
+            let region_slots = int_slots
+                .get_mut(&id)
+                .ok_or_else(|| format!("{}: {id} has no i64 loop slots", func.name))?;
+            int_loops::emit(
+                state,
+                &scratch,
+                func,
+                tags,
+                region,
+                region_slots,
+                &blocks,
+                &phis,
+                &slots,
+                &int_iterators,
+                &iters,
+                function,
+                &spec.integer_ops,
+            )?;
+            continue;
+        }
+        if int_interior.contains(&id) {
+            continue;
+        }
         state.builder.position_at_end(blocks[index]);
         // The emitter's raise machinery finds its landing pad through the unit's
         // exception table, so this block's pad is installed as a table of one
@@ -2900,7 +2960,7 @@ fn wire_edge<'ctx>(
 /// Resolved through the alias map, so `from m import LIMIT` reaches *m*'s
 /// storage rather than a same-named one here. `can_emit` has already checked
 /// the key exists, which is what makes the miss unreachable.
-fn global_slot<'ctx>(
+pub(crate) fn global_slot<'ctx>(
     state: &CompilerState<'ctx>,
     scratch: &UnitState<'ctx>,
     name: &str,

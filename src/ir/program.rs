@@ -37,10 +37,11 @@ use super::names::extract_name;
 use super::origin::{self, Origins};
 use super::symbols::Symbols;
 use super::tags::{
-    self, GlobalElems, GlobalTags, ParamElems, ParamMutations, ParamTags, ReturnElems, ReturnTags,
+    self, GlobalElems, GlobalTags, ParamCallees, ParamElems, ParamMutations, ParamTags,
+    ParamTupleElems, ReturnElems, ReturnTags,
     Tag, TagInfo,
 };
-use super::types::{BinOp, Func, Inst, Terminator};
+use super::types::{BinOp, Func, Inst, Terminator, ValueId};
 use super::verify::{verify_func, VerifyError};
 use crate::compiler::CodeUnit;
 
@@ -248,6 +249,8 @@ pub struct Program {
     global_elems: GlobalElems,
     params: ParamTags,
     param_elems: ParamElems,
+    param_tuples: ParamTupleElems,
+    param_callees: ParamCallees,
     param_mutations: ParamMutations,
     returns: ReturnTags,
     return_elems: ReturnElems,
@@ -349,6 +352,8 @@ impl Program {
             global_elems: GlobalElems::new(),
             params: ParamTags::new(),
             param_elems: ParamElems::new(),
+            param_tuples: ParamTupleElems::new(),
+            param_callees: ParamCallees::new(),
             param_mutations: ParamMutations::new(),
             returns: ReturnTags::new(),
             return_elems: ReturnElems::new(),
@@ -405,13 +410,15 @@ impl Program {
                 &program.global_elems,
                 &program.params,
                 &program.param_elems,
+                &program.param_tuples,
+                &program.param_callees,
                 &program.param_mutations,
                 &hidden,
                 &ReturnTags::new(),
                 &ReturnElems::new(),
                 symbols,
             );
-            let (params, param_elems) = infer_param_tags(
+            let (params, param_elems, param_tuples, param_callees) = infer_param_tags(
                 &lowered,
                 &program.globals,
                 &program.global_elems,
@@ -434,6 +441,8 @@ impl Program {
             if returns == program.returns
                 && params == program.params
                 && param_elems == program.param_elems
+                && param_tuples == program.param_tuples
+                && param_callees == program.param_callees
                 && return_elems == program.return_elems
                 && globals == program.globals
                 && global_elems == program.global_elems
@@ -444,6 +453,8 @@ impl Program {
             program.return_elems = return_elems;
             program.params = params;
             program.param_elems = param_elems;
+            program.param_tuples = param_tuples;
+            program.param_callees = param_callees;
             program.globals = globals;
             program.global_elems = global_elems;
         }
@@ -482,6 +493,8 @@ impl Program {
                 &program.global_elems,
                 &program.params,
                 &program.param_elems,
+                &program.param_tuples,
+                &program.param_callees,
                 &program.param_mutations,
                 &program.returns,
                 &program.return_elems,
@@ -940,6 +953,8 @@ fn infer_return_tags(
     global_elems: &GlobalElems,
     params: &ParamTags,
     param_elems: &ParamElems,
+    param_tuples: &ParamTupleElems,
+    param_callees: &ParamCallees,
     param_mutations: &ParamMutations,
     hidden_callees: &HashSet<String>,
     seed: &ReturnTags,
@@ -986,6 +1001,8 @@ fn infer_return_tags(
                 global_elems,
                 params,
                 param_elems,
+                param_tuples,
+                param_callees,
                 param_mutations,
                 &returns,
                 &return_elems,
@@ -1038,6 +1055,131 @@ fn infer_return_tags(
     (returns, return_elems)
 }
 
+/// The function names whose every reference this pass can follow.
+///
+/// Contributing an *indirect* call site to a callee's parameter tags is only
+/// sound when every one of that callee's call sites is visible. `params` joins
+/// over the sites it sees and narrows a parameter to their agreement, so a site
+/// it never visits is not a missed optimisation -- it is a parameter claimed to
+/// hold something it does not.
+///
+/// A reference the pass can follow is one that goes straight into a position
+/// this fixpoint reads: an argument of a `CallStatic`, or the callee of a
+/// `CallValue`. Everything else disqualifies the name -- stored to a global or
+/// a local, put in a list, returned, handed to a builtin, carried across an
+/// edge. A local round trip (`f = work` then `f()`) is deliberately out even
+/// though the tag pass could follow it: the census is a use scan, and adding
+/// dataflow to it to buy that shape can come with a benchmark that wants it.
+///
+/// A function a non-lowering unit can reach is out for the same reason, which
+/// is what `hidden` carries in.
+fn followable_functions(lowered: &[(String, Func)], hidden: &HashSet<String>) -> HashSet<String> {
+    // Every value that names a function, and which function it names. The two
+    // instructions are kept apart because their *binding* store is treated
+    // differently below.
+    let mut named: Vec<HashMap<ValueId, (String, bool)>> = Vec::with_capacity(lowered.len());
+    let mut all: HashSet<String> = HashSet::new();
+    // Every module global anything reads back. A `def` binds its name as a
+    // global, and that binding is not an escape by itself -- but a `LoadGlobal`
+    // of it is a function value arriving somewhere this scan cannot follow, so
+    // the name is out as soon as one exists.
+    let mut loaded: HashSet<(String, String)> = HashSet::new();
+    for (module, func) in lowered {
+        let mut here = HashMap::new();
+        for block in &func.blocks {
+            for inst in &block.insts {
+                match inst {
+                    Inst::FunctionRef { dst, func: name } => {
+                        all.insert(name.clone());
+                        here.insert(*dst, (name.clone(), false));
+                    }
+                    Inst::MakeFunction { dst, func: name, .. } => {
+                        all.insert(name.clone());
+                        here.insert(*dst, (name.clone(), true));
+                    }
+                    Inst::LoadGlobal { name, .. } => {
+                        loaded.insert((module.clone(), name.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        named.push(here);
+    }
+
+    let mut escaped: HashSet<String> = hidden.clone();
+    for ((_, func), here) in lowered.iter().zip(&named) {
+        if here.is_empty() {
+            continue;
+        }
+        for block in &func.blocks {
+            for inst in &block.insts {
+                // The two positions the fixpoint reads, plus the store a `def`
+                // makes of its own name. Everything else an instruction touches
+                // is a use this scan cannot follow.
+                let allowed: &[ValueId] = match inst {
+                    Inst::CallStatic { args, .. } => args,
+                    Inst::CallValue { callee, .. } => std::slice::from_ref(callee),
+                    // `def f` lowers to `MakeFunction` then `store global f`.
+                    // That store is the binding rather than a value going
+                    // somewhere -- and it is only harmless because a
+                    // `LoadGlobal` of the same name takes the name out below.
+                    Inst::StoreGlobal { name, val } => {
+                        match here.get(val) {
+                            Some((qualname, true)) if binding_of(qualname) == name => {
+                                std::slice::from_ref(val)
+                            }
+                            _ => &[],
+                        }
+                    }
+                    _ => &[],
+                };
+                for used in inst.used_values() {
+                    if allowed.contains(&used) {
+                        continue;
+                    }
+                    if let Some((name, _)) = here.get(&used) {
+                        escaped.insert(name.clone());
+                    }
+                }
+            }
+            // A value crossing an edge is parked somewhere this scan does not
+            // follow, and a returned one leaves the unit entirely.
+            let mut leaving: Vec<ValueId> = block.term.used_values();
+            for (_, args) in block.term.edges() {
+                leaving.extend(args.iter().copied());
+            }
+            if let Some(handler) = &block.handler {
+                leaving.extend(handler.args.iter().copied());
+            }
+            for used in leaving {
+                if let Some((name, _)) = here.get(&used) {
+                    escaped.insert(name.clone());
+                }
+            }
+        }
+    }
+    all.into_iter()
+        .filter(|name| {
+            !escaped.contains(name)
+                && !loaded.contains(&(module_of(name).to_owned(), binding_of(name).to_owned()))
+        })
+        .collect()
+}
+
+/// The bare name a qualified one binds -- `__main__:f` is bound as `f`.
+fn binding_of(qualname: &str) -> &str {
+    qualname.rsplit(':').next().unwrap_or(qualname)
+}
+
+/// The module a qualified name lives in.
+fn module_of(qualname: &str) -> &str {
+    match qualname.split_once(':') {
+        Some((module, _)) => module,
+        None => "",
+    }
+}
+
 fn infer_param_tags(
     lowered: &[(String, Func)],
     globals: &GlobalTags,
@@ -1047,7 +1189,7 @@ fn infer_param_tags(
     param_mutations: &ParamMutations,
     hidden_callees: &HashSet<String>,
     symbols: &Symbols,
-) -> (ParamTags, ParamElems) {
+) -> (ParamTags, ParamElems, ParamTupleElems, ParamCallees) {
     // The lattice has finite height; the bound only stops a malformed graph
     // spinning, matching the inner pass's `MAX_PASSES`.
     const MAX_PASSES: usize = 64;
@@ -1066,6 +1208,28 @@ fn infer_param_tags(
     // for is enough to take the parameter back to unknown, because the callee
     // has to be right for every caller.
     let mut elem_seen: HashMap<(String, usize), Option<Tag>> = HashMap::new();
+    // A tuple parameter's shape, agreed rather than joined over the same call
+    // sites -- two callers passing tuples of different lengths, or of different
+    // things at a position, leave the callee with no shape, which is the answer
+    // it had before this map existed. `None` is that disagreement and it is
+    // sticky, exactly as it is for `elem_seen`.
+    // Rebuilt from scratch each round rather than accumulated, which is the
+    // difference between this and `elem_seen` beside it -- and the reason is a
+    // fixpoint hazard the list version does not hit. On the first round every
+    // argument is `Bottom`, so *every* tuple is shapeless; recording that as a
+    // disagreement pins the entry at `None`, and `None` is sticky, so a shape
+    // the later rounds work out could never be claimed. `infer_global_tags`
+    // rebuilds for the same reason it does. Within one round the rule is the
+    // sound one: a call site that hands over a tuple this round cannot size
+    // leaves the callee with no shape.
+    let mut tuple_seen: HashMap<(String, usize), Option<Vec<Tag>>> = HashMap::new();
+    // Which functions a parameter can hold, rebuilt each round for the same
+    // reason `tuple_seen` is. `None` is "a caller passed something this pass
+    // cannot name", and it is what keeps a partial set from being used.
+    let mut callee_seen: HashMap<(String, usize), Option<BTreeSet<String>>> = HashMap::new();
+    // The names whose every reference the pass can follow. Structural, so it is
+    // computed once rather than per round.
+    let followable = followable_functions(lowered, hidden_callees);
     for (_, func) in lowered {
         let seed = if hidden_callees.contains(&func.name) {
             Tag::Top
@@ -1088,6 +1252,21 @@ fn infer_param_tags(
         // rebuilding it per unit is the same answer at a cost that scales with
         // the program.
         let param_elems = elems_of(&elem_seen);
+        let param_tuples = tuples_of(&tuple_seen);
+        let param_callees = callee_sets_of(&callee_seen);
+        // This round's shapes and callee sets, from this round's tags. A
+        // function something invisible calls is handed anything at all, so it
+        // starts with neither and keeps neither.
+        let mut round_tuples: HashMap<(String, usize), Option<Vec<Tag>>> = HashMap::new();
+        let mut round_callees: HashMap<(String, usize), Option<BTreeSet<String>>> = HashMap::new();
+        for (_, func) in lowered {
+            if hidden_callees.contains(&func.name) {
+                for index in 0..func.param_count {
+                    round_tuples.insert((func.name.clone(), index), None);
+                    round_callees.insert((func.name.clone(), index), None);
+                }
+            }
+        }
         for (module, func) in lowered {
             let tags = tags::infer_tags_full_with_symbols(
                 func,
@@ -1096,6 +1275,8 @@ fn infer_param_tags(
                 global_elems,
                 &params,
                 &param_elems,
+                &param_tuples,
+                &param_callees,
                 param_mutations,
                 returns,
                 return_elems,
@@ -1104,13 +1285,32 @@ fn infer_param_tags(
             );
             for block in &func.blocks {
                 for inst in &block.insts {
-                    let Inst::CallStatic { func: callee, args, .. } = inst else {
-                        continue;
+                    // Which functions this instruction calls, and with what.
+                    // A `CallStatic` names one; a `CallValue` names as many as
+                    // the callee value can be, and only when the pass can name
+                    // them *all* and can follow every reference to each -- see
+                    // `followable_functions`.
+                    let (targets, args): (Vec<String>, &Vec<ValueId>) = match inst {
+                        Inst::CallStatic { func: callee, args, .. } => {
+                            let qualname = symbols.resolve(module, callee);
+                            if !symbols.is_static_callee(&qualname) {
+                                continue;
+                            }
+                            (vec![qualname], args)
+                        }
+                        Inst::CallValue { callee, args, kwnames, .. } if kwnames.is_empty() => {
+                            match tags.callees_of(*callee) {
+                                Some(names)
+                                    if names.iter().all(|name| followable.contains(name)) =>
+                                {
+                                    (names.iter().cloned().collect(), args)
+                                }
+                                _ => continue,
+                            }
+                        }
+                        _ => continue,
                     };
-                    let qualname = symbols.resolve(module, callee);
-                    if !symbols.is_static_callee(&qualname) {
-                        continue;
-                    }
+                    for qualname in &targets {
                     for (index, arg) in args.iter().enumerate() {
                         let tag = tags.tag(*arg);
                         // A value with no tag yet claims nothing: joining it in
@@ -1135,7 +1335,7 @@ fn infer_param_tags(
                         // `None` for every argument. What the callee's parameter
                         // holds is the view from *before* that clearing.
                         let element = tags.element_at_call(*arg);
-                        match elem_seen.entry(key) {
+                        match elem_seen.entry(key.clone()) {
                             std::collections::hash_map::Entry::Vacant(slot) => {
                                 slot.insert(element);
                                 changed = true;
@@ -1147,9 +1347,51 @@ fn infer_param_tags(
                                 }
                             }
                         }
+                        // And the shape, when the argument is a tuple this
+                        // caller could size. No `_at_call` twin is needed: a
+                        // tuple is immutable, so handing one on cannot change
+                        // what is in it.
+                        let shape = tags.tuple_of(*arg).map(<[Tag]>::to_vec);
+                        match round_tuples.entry(key.clone()) {
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert(shape);
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                if *slot.get() != shape {
+                                    slot.insert(None);
+                                }
+                            }
+                        }
+                        // And which functions the argument can be, united over
+                        // the call sites rather than agreed: a parameter two
+                        // callers hand two different functions holds either.
+                        let names = tags.callees_of(*arg).cloned();
+                        match round_callees.entry(key) {
+                            std::collections::hash_map::Entry::Vacant(slot) => {
+                                slot.insert(names);
+                            }
+                            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                                match (slot.get_mut(), names) {
+                                    (Some(seen), Some(incoming)) => seen.extend(incoming),
+                                    // One caller the pass cannot name is enough:
+                                    // the set would be missing whatever it
+                                    // passes.
+                                    (slot_names, _) => *slot_names = None,
+                                }
+                            }
+                        }
+                    }
                     }
                 }
             }
+        }
+        if round_tuples != tuple_seen {
+            tuple_seen = round_tuples;
+            changed = true;
+        }
+        if round_callees != callee_seen {
+            callee_seen = round_callees;
+            changed = true;
         }
         if !changed {
             break;
@@ -1163,7 +1405,41 @@ fn infer_param_tags(
     // element type: the two maps have to agree about which parameters are
     // known at all.
     param_elems.retain(|key, _| params.contains_key(key));
-    (params, param_elems)
+    let mut param_tuples = tuples_of(&tuple_seen);
+    param_tuples.retain(|key, _| params.contains_key(key));
+    let mut param_callees = callee_sets_of(&callee_seen);
+    param_callees.retain(|key, _| params.contains_key(key));
+    (params, param_elems, param_tuples, param_callees)
+}
+
+/// The callee sets every caller agreed on, as the map the tag pass reads.
+///
+/// `elems_of`'s and `tuples_of`'s twin. `None` is "a caller passed a function
+/// this pass cannot name" and drops out, because a set missing one entry is
+/// what makes a devirtualised call claim an agreement that does not hold.
+fn callee_sets_of(seen: &HashMap<(String, usize), Option<BTreeSet<String>>>) -> ParamCallees {
+    seen.iter()
+        .filter_map(|(key, names)| match names {
+            Some(names) if !names.is_empty() => Some((key.clone(), names.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The tuple shapes every caller agreed on, as the map the tag pass reads.
+///
+/// `elems_of`'s twin. `None` is a disagreement and drops out; so does a shape
+/// with a `Bottom` in it, which is a position the pass has no answer for yet
+/// rather than a claim about one.
+fn tuples_of(seen: &HashMap<(String, usize), Option<Vec<Tag>>>) -> ParamTupleElems {
+    seen.iter()
+        .filter_map(|(key, shape)| match shape {
+            Some(positions) if !positions.iter().any(|tag| *tag == Tag::Bottom) => {
+                Some((key.clone(), positions.clone()))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The entries every caller agreed on, as the map the tag pass reads.
