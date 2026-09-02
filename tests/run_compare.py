@@ -87,10 +87,9 @@ def describe(label: str, result: RunResult) -> list[str]:
 
 
 def pick_python() -> str:
-    for candidate in ("python3", "python"):
-        if shutil.which(candidate):
-            return candidate
-    raise RuntimeError("No python interpreter found in PATH (tried python3, python)")
+    if shutil.which("python3.12"):
+        return "python3.12"
+    raise RuntimeError("No python interpreter found in PATH (tried python3.12)")
 
 
 def job_count() -> int:

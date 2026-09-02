@@ -1,6 +1,6 @@
-# Performance: ten measured gaps, and how each was found
+# Performance: twelve measured gaps, and how each was found
 
-Ten places pyib was much slower than it needed to be, each isolated by
+Twelve places pyib was much slower than it needed to be, each isolated by
 experiment before it was changed. The first two came from the Codon corpus,
 where pyib was 30x behind; the next two came from asking a different question
 of the *same* corpus tests/ already had — not "where is pyib slower than Codon"
@@ -1086,6 +1086,139 @@ constant-index subscripts read the caller's types rather than `Bottom`.
 call is `func((i, u))` through a function value, so the parameter is `Top`
 before a tuple shape can matter. The two fixes compose and neither is
 sufficient alone — this one is now done, and the devirtualisation is not.
+
+## Finding 11 — a function passed as a value had no call sites the fixpoint could see
+
+**Implemented.** `ParamCallees` in `src/ir/tags.rs`, consumed in
+`infer_param_tags`. `spectral_norm` as shipped: **2454 ms → 571 ms** at 60
+loops, and the benchmark itself from 131.6 ms to 20.2 ms.
+
+Finding 10 fixed the tuple parameter and left the shipped benchmark unmoved,
+which the control table there predicted: its call is
+`eval_times_u(func, u)` calling `func((i, u))`, and `infer_param_tags` reads
+`CallStatic` sites. A callee reached only as a *value* therefore had `Top`
+parameters however good the tuple shapes were.
+
+`ParamCallees` records which functions a parameter can hold — united rather than
+agreed, because two callers passing two different functions is a parameter that
+holds either — so a `CallValue` contributes its arguments to each of them like
+any other call site.
+
+### The census is the whole difficulty
+
+Narrowing a parameter from *some* of a function's call sites claims an agreement
+the missing ones do not share, and emits the wrong operator with no diagnostic.
+So `followable_functions` admits a name only when every reference to it lands
+somewhere the fixpoint reads: an argument of a `CallStatic`, or the callee of a
+`CallValue`. Stored to a global, put in a list, returned, handed to a builtin,
+carried across an edge — all out.
+
+One subtlety made the first version a no-op: `def f` lowers to `MakeFunction`
+followed by `store global f`, so *every* function escaped by that rule and
+nothing was ever followable. The binding store is exempt now — and is only safe
+to exempt because a `LoadGlobal` of the same name takes the name back out, that
+being a function value arriving somewhere the scan cannot follow.
+
+`tests/function_value_callees.py` is built around the refusals rather than the
+wins: `x * 2` doubles an int and repeats a string, so a name wrongly narrowed to
+`Int` changes the output.
+
+---
+
+## Finding 12 — the emitter's value stack erased the tag the comparison needed
+
+**Implemented.** `mandelbrot`'s own work: **15.2 ms → 12.2 ms**.
+
+`macOS sample` on it, 165 samples:
+
+```
+    50  main                     <- the loop, inlined
+    38  pyib_value_cmp
+    27  hypot
+    11  DYLD-STUB$$hypot
+    20  mark_value
+    19  pyib_complex_pow_parts
+```
+
+Two separate costs, both in `while abs(z) <= 2 and iteration < MAX`, and both
+avoidable. (`mark_value` is *not* one of them: that is GC marking of a
+490k-element pixel list at the N=700 this was profiled at. At the benchmark's
+N=64 it is 4096 elements and negligible — recorded so the next reader does not
+chase it.)
+
+### `pyib_value_cmp`, and why the optimised IR was misleading
+
+The emitted `.ll` shows both tag operands as *constants*:
+
+```llvm
+%value_cmp.i = call i32 @pyib_value_cmp(double %complex_abs_parts.i, i32 0,
+                                        double 2.000000e+00, i32 18)
+```
+
+`0` is `TAG_FLOAT` and `18` is `TAG_INT`, both numeric — so the gate in
+`ops.rs` that inlines a comparison of two numbers should have fired. Reading
+that as "the gate ignores constant tags" is wrong, and `PYIB_NO_OPT=1` says why:
+
+```llvm
+%complex_abs_parts = call double @pyib_complex_abs_parts(...)
+store double %complex_abs_parts, ptr %push_slot189      ; the emitter's stack
+...
+%value_cmp = call i32 @pyib_value_cmp(double %pop_val214, i32 %pop_tag216, ...)
+```
+
+**The emitter's value stack goes through memory.** The tag was a constant when
+it was pushed and is a `load` by the time the gate reads it. LLVM forwards the
+store and folds it later — long after the emitter has committed to a runtime
+call that no pass will now remove.
+
+The *lattice* tag survives that round trip, and the `Cmp` arm is holding it. It
+is handed down now instead of re-derived, and `Tag::Number` counts: it is the
+join of `Int` and `Float`, so it says exactly "a number, not known which", which
+is all `fcmp` needs. `abs()` returns `Number`, which is what made this visible.
+
+### `hypot`, for a question that never needed a square root
+
+`abs` on a complex is `hypot`, deliberately: it is written to survive operands
+whose squares would overflow. A comparison against a **non-negative constant**
+asks only which side of a threshold the magnitude falls on, and squaring is
+monotone on non-negatives — so `re*re + im*im` against `c*c` answers the same
+question. It agrees for NaN (both false), for an infinity (both false), and for
+an operand so small its square underflows to zero (both true, the threshold
+being positive). The one shape squaring could get wrong is a magnitude below the
+threshold whose square overflows, which needs a threshold near the top of the
+range and is not what a constant here ever is.
+
+### Deleting the call the rewrite replaced
+
+The rewrite fired and the `hypot` call *stayed* — dead, feeding nothing, still
+running once an iteration. A declaration with no body is assumed to do anything
+at all, so no pass may drop it.
+
+The first attempt was to skip emitting it when only a rewritten comparison reads
+the result. That is a use-scan, and it was wrong twice over: the emitter's
+`values` map is per block, so declining to produce a value that any other block
+reads fails the compile with "%65 is not defined in this block". It was reverted
+rather than patched, because the second attempt is both simpler and more
+general: **declare the runtime function pure.** `PURE` in `runtime_decls.rs`
+carries `memory(none)`, `nounwind`, `willreturn` and `speculatable`, and LLVM
+deletes the dead call itself.
+
+`memory(none)` and not `readnone`: LLVM 16 folded the old spelling into one
+`memory` attribute whose value encodes the effects, and LLVM 22 rejects the old
+name outright — *"Attribute 'readnone' does not apply to functions"*. The bar
+for that list is C's `__attribute__((const))`: reads no memory, writes none,
+cannot trap, returns. Anything touching pyib's tables reads memory and does not
+belong there however pure it looks.
+
+### Verify
+
+```bash
+cargo build --release
+python3.12 tests/run_compare.py     # tests/numeric_compare_paths.py
+```
+
+and in `tests/.codon/mandelbrot_adapted.ll` there is no `pyib_value_cmp` and no
+`pyib_complex_abs_parts` at all.
 
 ## What stays out of scope
 

@@ -1313,6 +1313,29 @@ pub(crate) fn emit_compare_op<'ctx>(
     unit: &mut UnitState<'ctx>,
     symbol: &str,
 ) -> Result<(), String> {
+    emit_compare_op_with(state, unit, symbol, false)
+}
+
+/// `emit_compare_op`, told by the caller that both operands are numbers.
+///
+/// The stack this pops from goes through *memory* -- `push_value` stores the
+/// payload and the tag into a slot and `pop_value_info` loads them back -- so a
+/// tag that was a compile-time constant when it was pushed is a `load` by the
+/// time the gate below reads it. LLVM forwards the store and folds it, but that
+/// happens long after the emitter has already decided, and the decision is a
+/// runtime call that no later pass will remove.
+///
+/// The *lattice* tag does survive the round trip, and the `Cmp` arm in
+/// `ir_codegen` is holding it. `numeric` is that fact carried in: it says the
+/// payloads are numbers, which is all `fcmp` needs. `Tag::Number` is the case
+/// that motivated it -- `abs()` returns Int-or-Float, which names no single
+/// runtime tag and is still perfectly comparable.
+pub(crate) fn emit_compare_op_with<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    symbol: &str,
+    numeric_operands: bool,
+) -> Result<(), String> {
     let rhs_info = pop_value_info(state, unit)?;
     let lhs_info = pop_value_info(state, unit)?;
     let rhs = rhs_info.runtime;
@@ -1357,8 +1380,13 @@ pub(crate) fn emit_compare_op<'ctx>(
     };
     let numeric =
         |tag: u64| matches!(tag, TAG_FLOAT | TAG_INT | TAG_BOOL);
-    let cmp = match (known(lhs_info), known(rhs_info)) {
-        (Some(left), Some(right)) if numeric(left) && numeric(right) => state
+    let both_numeric = numeric_operands
+        || matches!(
+            (known(lhs_info), known(rhs_info)),
+            (Some(left), Some(right)) if numeric(left) && numeric(right)
+        );
+    let cmp = match both_numeric {
+        true => state
             .builder
             .build_float_compare(pred, lhs.payload(), rhs.payload(), "cmp")
             .map_err(builder_error)?,
@@ -1396,6 +1424,16 @@ pub(crate) fn emit_compare_op<'ctx>(
         .build_unsigned_int_to_float(cmp, state.f64_type, "cmp_f64")
         .map_err(builder_error)?;
     push_bool(state, unit, out)
+}
+
+/// Whether a lattice tag says the value's payload is a number.
+///
+/// `Number` is in deliberately: it is the join of `Int` and `Float`, so it says
+/// exactly "a number, not known which" -- and which one it is never mattered to
+/// a payload compare. `Bool` is a 0/1 payload and orders the same way.
+pub(crate) fn lattice_is_numeric(tag: crate::ir::tags::Tag) -> bool {
+    use crate::ir::tags::Tag;
+    matches!(tag, Tag::Int | Tag::Float | Tag::Number | Tag::Bool)
 }
 
 /// `is` / `is not`. Identity here is "same tag and same payload", which is not

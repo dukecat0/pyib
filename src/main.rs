@@ -130,6 +130,27 @@ fn macos_sdk_path() -> Option<String> {
     }
 }
 
+/// The clang that links a compiled program.
+///
+/// Not a bare `clang`, because the emitter writes textual IR at *inkwell's*
+/// LLVM version and an older clang rejects syntax it has never seen -- Apple's
+/// clang could not parse the `icmp samesign` this LLVM emits, and the failure
+/// reads as a broken program rather than as a toolchain mismatch. `build.rs`
+/// already found a clang on that exact LLVM for the runtime bitcode, so this
+/// reuses its answer.
+///
+/// `PYIB_CLANG` overrides, for a cross-compile or a machine whose matching
+/// clang moved after the build. Falling back to `clang` keeps a build that
+/// found none working exactly as it did before: that build also emits no
+/// bitcode, so the archive path and whatever clang is on PATH are what it had
+/// anyway.
+fn link_clang() -> String {
+    if let Ok(explicit) = std::env::var("PYIB_CLANG") {
+        return explicit;
+    }
+    option_env!("PYIB_BUILD_CLANG").unwrap_or("clang").to_owned()
+}
+
 fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Error>> {
     // When the runtime went in as bitcode the IR already contains it, and
     // putting the archive on the command line as well would offer the linker a
@@ -147,7 +168,7 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
     // one. Everything here derives from the IR, so both links agree by
     // construction.
     let clang = |output: &Path| -> Command {
-        let mut command = Command::new("clang");
+        let mut command = Command::new(link_clang());
         // The level clang links at, overridable with `PYIB_CLANG_OPT` so it can be
         // moved independently of the module pipeline in `optimize_module_for_output`
         // and the two measured apart. Codon links at `-O3`. Split on whitespace so

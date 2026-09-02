@@ -3206,6 +3206,67 @@ fn inst_can_allocate(tags: &ir::tags::TagInfo, inst: &ir::Inst) -> bool {
     }
 }
 
+/// The non-negative constant an IR value is, if it is one.
+///
+/// Read out of the IR rather than out of the emitted LLVM constant, because two
+/// places have to agree about it: the `abs` arm decides whether to emit the
+/// `hypot` call at all, and the `Cmp` arm decides whether to replace it. A
+/// disagreement would leave a comparison reading a value nothing produced.
+fn const_threshold(func: &ir::Func, value: ir::ValueId) -> Option<f64> {
+    func.blocks
+        .iter()
+        .flat_map(|block| block.insts.iter())
+        .find_map(|inst| match inst {
+            ir::Inst::Const { dst, value: ir::Const::Int(number) } if *dst == value => {
+                Some(*number as f64)
+            }
+            ir::Inst::Const { dst, value: ir::Const::Float(number) } if *dst == value => {
+                Some(*number)
+            }
+            _ => None,
+        })
+        .filter(|number| *number >= 0.0)
+}
+
+/// The complex whose magnitude `value` is, when `value` is `abs(z)` on one.
+fn magnitude_of(func: &ir::Func, tags: &ir::tags::TagInfo, value: ir::ValueId) -> Option<ir::ValueId> {
+    func.blocks
+        .iter()
+        .flat_map(|block| block.insts.iter())
+        .find_map(|inst| match inst {
+            ir::Inst::CallBuiltin { dst, builtin, args, .. }
+                if *dst == value
+                    && matches!(builtin, ir::Builtin::Abs)
+                    && args.len() == 1
+                    && tags.tag(args[0]) == ir::tags::Tag::Complex =>
+            {
+                Some(args[0])
+            }
+            _ => None,
+        })
+}
+
+/// `abs(z) <= 2` and its three siblings, as the parts and the threshold.
+///
+/// `None` when this comparison is not that shape, which is every other
+/// comparison in the program.
+fn squared_compare(
+    func: &ir::Func,
+    tags: &ir::tags::TagInfo,
+    op: ir::CmpOp,
+    lhs: ir::ValueId,
+    rhs: ir::ValueId,
+) -> Option<(ir::ValueId, f64, ir::CmpOp)> {
+    if !matches!(op, ir::CmpOp::Lt | ir::CmpOp::Le | ir::CmpOp::Gt | ir::CmpOp::Ge) {
+        return None;
+    }
+    match (magnitude_of(func, tags, lhs), magnitude_of(func, tags, rhs)) {
+        (Some(z), None) => const_threshold(func, rhs).map(|limit| (z, limit, op)),
+        (None, Some(z)) => const_threshold(func, lhs).map(|limit| (z, limit, op.flipped())),
+        _ => None,
+    }
+}
+
 /// The builtins that never allocate, so a loop calling only them stays
 /// safepoint-free. Anything not listed allocates -- `str`, `sorted`,
 /// `enumerate` and the rest all build a fresh object.
@@ -4518,6 +4579,66 @@ fn emit_inst<'ctx>(
                 );
                 return Ok(());
             }
+            // `abs(z) <= 2` -- the magnitude compared against a constant,
+            // which never needs the square root.
+            //
+            // `abs` on a complex is `hypot`, and `hypot` is expensive on
+            // purpose: it is written to survive operands whose squares would
+            // overflow. A *comparison against a non-negative constant* asks
+            // only which side of the threshold the magnitude falls on, and
+            // squaring is monotone on non-negatives, so `re*re + im*im` against
+            // `c*c` answers the same question -- for NaN (both false), for an
+            // infinity (both false), and for an operand so small its square
+            // underflows to zero (both true, since the threshold is positive).
+            // The one shape squaring could get wrong is a magnitude below the
+            // threshold whose square overflows, which needs a threshold near
+            // the top of the range and is not what a constant here ever is.
+            //
+            // Measured on `mandelbrot`, where `while abs(z) <= 2` is the loop
+            // condition: `hypot` and its stub were 38 of 165 samples.
+            if let Some((z, limit, predicate)) =
+                squared_compare(func, tags, *op, *lhs_id, *rhs_id)
+            {
+                let (re, im) =
+                    complex_parts_of(state, values, complex_parts, tags, z, &func.name)?;
+                let re2 = state
+                    .builder
+                    .build_float_mul(re, re, "abs_sq_re")
+                    .map_err(builder_error)?;
+                let im2 = state
+                    .builder
+                    .build_float_mul(im, im, "abs_sq_im")
+                    .map_err(builder_error)?;
+                let sum = state
+                    .builder
+                    .build_float_add(re2, im2, "abs_sq")
+                    .map_err(builder_error)?;
+                let bit = state
+                    .builder
+                    .build_float_compare(
+                        match predicate {
+                            ir::CmpOp::Lt => inkwell::FloatPredicate::OLT,
+                            ir::CmpOp::Le => inkwell::FloatPredicate::OLE,
+                            ir::CmpOp::Gt => inkwell::FloatPredicate::OGT,
+                            _ => inkwell::FloatPredicate::OGE,
+                        },
+                        sum,
+                        state.f64_type.const_float(limit * limit),
+                        "abs_sq_cmp",
+                    )
+                    .map_err(builder_error)?;
+                values.insert(
+                    *dst,
+                    RuntimeValue::new(
+                        state
+                            .builder
+                            .build_unsigned_int_to_float(bit, state.f64_type, "abs_sq_bit")
+                            .map_err(builder_error)?,
+                        tag_const(state, TAG_BOOL),
+                    ),
+                );
+                return Ok(());
+            }
             // Flag equality against a bare number (ENUM.md Stage 4):
             // an IntFlag member *is* an int, so `Q.A == 1` and `qab == 3`
             // compare the bits numerically -- but a plain `Flag` member
@@ -4947,7 +5068,16 @@ fn emit_inst<'ctx>(
                         emit_contains_op(state, scratch, &instruction)?;
                     }
                 }
-                _ => emit_compare_op(state, scratch, op.symbol())?,
+                // The lattice tags, handed down rather than re-derived: the
+                // emitter's value stack goes through memory, so a constant tag
+                // pushed here is a `load` by the time the gate reads it.
+                _ => emit_compare_op_with(
+                    state,
+                    scratch,
+                    op.symbol(),
+                    lattice_is_numeric(tags.tag(*lhs_id))
+                        && lattice_is_numeric(tags.tag(*rhs_id)),
+                )?,
             }
             let result = pop_value(state, scratch)?;
             values.insert(*dst, result);

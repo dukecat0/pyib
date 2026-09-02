@@ -35,11 +35,55 @@ pub(crate) fn declare_runtime<'ctx>(
     context: &'ctx Context,
     module: &Module<'ctx>,
 ) -> RuntimeFns<'ctx> {
-    let functions = RUNTIME_API
+    let functions: HashMap<&'static str, FunctionValue<'ctx>> = RUNTIME_API
         .iter()
-        .map(|sig| (sig.name, module.add_function(sig.name, fn_type(context, sig), None)))
+        .map(|sig| {
+            let function = module.add_function(sig.name, fn_type(context, sig), None);
+            if PURE.contains(&sig.name) {
+                mark_pure(context, function);
+            }
+            (sig.name, function)
+        })
         .collect();
     RuntimeFns { functions }
+}
+
+/// Runtime functions whose result depends on their arguments and nothing else.
+///
+/// Declaring it is what lets LLVM *delete* a call whose result goes unused. A
+/// declaration with no body is otherwise assumed to do anything at all, so a
+/// dead call survives every pass -- which is exactly what happened when the
+/// `abs(z) <= c` rewrite replaced the comparison and left the `hypot` behind,
+/// still running once an iteration for a value nothing read.
+///
+/// The bar for this list is the C meaning of `__attribute__((const))`: reads no
+/// memory, writes none, cannot trap, and returns. A function that touches any
+/// of pyib's tables reads memory and does not belong here however pure it
+/// looks.
+const PURE: &[&str] = &["pyib_complex_abs_parts"];
+
+fn mark_pure<'ctx>(context: &'ctx Context, function: FunctionValue<'ctx>) {
+    use inkwell::attributes::AttributeLoc;
+    // `memory(none)`, not `readnone`: LLVM 16 folded the old spelling into one
+    // `memory` attribute whose value encodes the effects, and by LLVM 22 the
+    // old name is rejected outright -- "Attribute 'readnone' does not apply to
+    // functions". Zero is the encoding for "no effects on any location".
+    for (name, value) in [
+        ("memory", 0),
+        ("nounwind", 0),
+        ("willreturn", 0),
+        ("speculatable", 0),
+    ] {
+        let kind = inkwell::attributes::Attribute::get_named_enum_kind_id(name);
+        // A name this LLVM does not know comes back as 0, and adding it would
+        // be an invalid attribute rather than a missed optimisation.
+        if kind != 0 {
+            function.add_attribute(
+                AttributeLoc::Function,
+                context.create_enum_attribute(kind, value),
+            );
+        }
+    }
 }
 
 fn fn_type<'ctx>(context: &'ctx Context, sig: &Sig) -> inkwell::types::FunctionType<'ctx> {

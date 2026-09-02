@@ -87,7 +87,15 @@ BENCHMARKS: dict[str, dict] = {
     "chaos": {"replace": [("DEFAULT_ITERATIONS = 1000000", "DEFAULT_ITERATIONS = 1000"),
                           ("DEFAULT_WIDTH = 2048", "DEFAULT_WIDTH = 32"),
                           ("DEFAULT_HEIGHT = 2048", "DEFAULT_HEIGHT = 32"),
-                          ("sys.argv[1]", "'out.ppm'"),
+                          # The output path. `chaos` is the only benchmark
+                          # whose argv substitution names a *file* rather than a
+                          # size, and the obvious literal -- `'out.ppm'` -- is
+                          # relative, so the image landed in whatever directory
+                          # the harness was started from (the repository root)
+                          # rather than beside the rest of its artifacts. An
+                          # absolute path into `CACHE` puts it with them and
+                          # holds wherever the run is started from.
+                          ("sys.argv[1]", repr(str((CACHE / "chaos.ppm").resolve()))),
                           # `type(x)` is not modelled, and this is the message
                           # of a `ValueError` raised on a branch the benchmark
                           # never takes -- every `__add__` in it adds two

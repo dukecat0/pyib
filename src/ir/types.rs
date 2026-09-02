@@ -166,6 +166,21 @@ impl CmpOp {
         }
     }
 
+    /// The same comparison with its operands the other way round.
+    ///
+    /// `a < b` and `b > a` ask one question, and an emitter that recognises a
+    /// shape on one side needs the other side's spelling of it. Only the four
+    /// orderings flip; the rest answer `None` because nothing needs them to.
+    pub fn flipped(self) -> Self {
+        match self {
+            CmpOp::Lt => CmpOp::Gt,
+            CmpOp::Le => CmpOp::Ge,
+            CmpOp::Gt => CmpOp::Lt,
+            CmpOp::Ge => CmpOp::Le,
+            other => other,
+        }
+    }
+
     pub fn from_symbol(symbol: &str) -> Option<Self> {
         match symbol.trim() {
             "==" => Some(CmpOp::Eq),

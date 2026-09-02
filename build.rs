@@ -22,7 +22,18 @@ use std::process::Command;
 /// The LLVM inkwell links against, from the feature that is enabled. Bitcode
 /// this build emits has to be readable by *that* LLVM, not by whatever clang
 /// happens to be first on PATH.
-const INKWELL_LLVM_MAJOR: &str = "18";
+const INKWELL_LLVM_MAJOR: &str = "22";
+
+/// Where llvm-sys was told to find that LLVM, if it was told.
+///
+/// llvm-sys reads this before it falls back to `llvm-config` on PATH, and the
+/// two disagree on any machine with more than one LLVM installed -- Homebrew
+/// keeps `llvm@22` keg-only, so `llvm-config` on PATH is whatever plain `llvm`
+/// happens to be. Consulting it here is what keeps the clang this build picks
+/// on the same LLVM as the one inkwell is linked against; without it the build
+/// silently drops to the archive path on exactly the machines that took the
+/// trouble to install a matching LLVM.
+const LLVM_SYS_PREFIX_VAR: &str = "LLVM_SYS_221_PREFIX";
 
 /// What `PYIB_SANITIZE=1` adds to every compile of the runtime.
 ///
@@ -171,6 +182,7 @@ fn tcl_available() -> Option<(String, String)> {
 fn main() {
     println!("cargo:rerun-if-changed=runtime");
     println!("cargo:rerun-if-env-changed=PYIB_RT_CLANG");
+    println!("cargo:rerun-if-env-changed={LLVM_SYS_PREFIX_VAR}");
     println!("cargo:rerun-if-env-changed=PYIB_SANITIZE");
     println!("cargo::rustc-check-cfg=cfg(pyib_sanitize)");
     println!("cargo::rustc-check-cfg=cfg(pyib_tk)");
@@ -377,6 +389,14 @@ fn emit_bitcode() {
         ));
         return;
     };
+    // The same clang is handed to `main.rs`, which links every *compiled
+    // program*. It has to be this one and not whatever `clang` resolves to at
+    // run time, for the reason the bitcode has to be this one: the emitter
+    // writes textual IR at inkwell's LLVM version, and an older clang rejects
+    // syntax it has never seen -- `icmp samesign` is the one that bit here.
+    // `PYIB_CLANG` overrides it, the same way `PYIB_RT_CLANG` overrides this
+    // search.
+    println!("cargo:rustc-env=PYIB_BUILD_CLANG={}", clang.display());
 
     let tcl_inc = tcl_available().map(|(inc, _)| inc);
     // The same readline defines `archive()` applies. Without them the guard
@@ -442,6 +462,12 @@ fn matching_clang() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(explicit) = std::env::var_os("PYIB_RT_CLANG") {
         candidates.push(PathBuf::from(explicit));
+    }
+    // The prefix llvm-sys itself was given, before anything on PATH: on a
+    // machine with two LLVMs these name different toolchains, and this is the
+    // one inkwell is actually linked against.
+    if let Some(prefix) = std::env::var_os(LLVM_SYS_PREFIX_VAR) {
+        candidates.push(Path::new(&prefix).join("bin").join("clang"));
     }
     if let Ok(output) = Command::new("llvm-config").arg("--bindir").output() {
         if output.status.success() {

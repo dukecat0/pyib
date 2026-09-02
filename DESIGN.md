@@ -346,10 +346,24 @@ got slightly *bigger*, and the printing benchmark lost a millisecond. The
 growth is `pyib_deep_equal` inlining, which is the case worth paying for.
 
 The version coupling is real and is the price. Bitcode is not readable by an
-older LLVM, so `build.rs` needs a clang matching inkwell's LLVM (18.1 today). It
-version-checks candidates rather than trusting `clang-18` by name, and when it
+older LLVM, so `build.rs` needs a clang matching inkwell's LLVM (22.1 today). It
+version-checks candidates rather than trusting `clang-22` by name, and when it
 finds none it warns, skips the bitcode, and the archive path takes over --
-`PYIB_NO_BITCODE=1` forces that at run time too. **Both paths are kept green by
+`PYIB_NO_BITCODE=1` forces that at run time too.
+
+The same coupling reaches *link* time, and less obviously: the emitter writes
+**textual** IR, and an older clang rejects syntax it has never seen -- `icmp
+samesign` is the one that found this. So `build.rs` hands the clang it picked to
+`main.rs` through `PYIB_BUILD_CLANG`, and `link_clang` uses it rather than
+whatever `clang` resolves to on PATH. `PYIB_CLANG` overrides.
+
+Candidates are tried in the order llvm-sys itself resolves LLVM:
+`$PYIB_RT_CLANG`, then `$LLVM_SYS_221_PREFIX/bin/clang`, then the clang beside
+whatever `llvm-config` is on PATH, then `clang-22`. The prefix comes before
+PATH because on a machine with two LLVMs they name different toolchains --
+Homebrew keeps `llvm@22` keg-only, so `llvm-config` on PATH is plain `llvm`,
+whatever version that is. Without the prefix step the build silently dropped to
+the archive path on exactly the machines that had installed a matching LLVM. **Both paths are kept green by
 the differential suite**, which is what stops the fallback from rotting.
 
 Two things that cost an afternoon and are worth not rediscovering. Bitcode must
@@ -1390,9 +1404,9 @@ This was originally written down as an expedient, with a Rust staticlib as the
 destination. The bitcode link changed the calculus, and the decision is now
 deliberate.
 
-**The version coupling is a smaller obstacle than it first looked.** Linking
-bitcode means the producer's LLVM has to be readable by inkwell's, and today
-`rustc --emit=llvm-bc` (LLVM 22.1.2, rustc 1.95) is rejected by both LLVMs
+**The version coupling turned out to be the smallest of the obstacles, and it
+is now gone.** Linking bitcode means the producer's LLVM has to be readable by
+inkwell's, and `rustc --emit=llvm-bc` used to be rejected by every LLVM
 installed here:
 
 ```
@@ -1400,19 +1414,23 @@ LLVM 18: Unknown attribute kind (102)   Producer: LLVM22.1.2-rust-1.95.0-stable
 LLVM 20: Unknown attribute kind (105)   Producer: LLVM22.1.2-rust-1.95.0-stable
 ```
 
-But inkwell 0.9 — already the dependency — offers `llvm22-1`, which matches
-rustc's LLVM *exactly*, so the versions line up at the current release of both.
-Bitcode is backward-readable, so moving inkwell up to 22 would keep the C path
-working and add the Rust one; it is not a trade. What remains is real but
-smaller than "they cannot line up":
+inkwell is on `llvm22-1` now, against LLVM 22.1.8 — and `rustc -vV` reports
+22.1.8 as well, so producer and reader are the *same* LLVM. The rejection above
+does not reproduce.
 
-- `llvm-22-dev` is not installable here. The configured `apt.llvm.org` source is
-  pinned to `llvm-toolchain-noble-20`.
+The predicted cost did not appear either. "Moving inkwell 18 → 22 is four majors
+of API churn in the emitter" was wrong: inkwell 0.9 spans 12 through 22 behind
+one Rust API, so the bump is a feature flag (`llvm18-1-prefer-dynamic` →
+`llvm22-1-prefer-dynamic`), the major in `build.rs`, and nothing else. llvm-sys
+moved 181.3.0 → 221.0.1 and the emitter compiled unchanged.
+
+What remains, and is real:
+
+- The distribution may not carry it. Ubuntu 24.04 ships 18, so CI adds
+  apt.llvm.org's own 22 repository rather than relying on the image.
 - The reader must be at least the producer, and llvm-sys support lands after an
   LLVM release while rustc adopts quickly, so there are windows where rustc
   cannot be updated. A `rust-toolchain.toml` pin handles it.
-- Moving inkwell 18 → 22 is four majors of API churn in the emitter. That is the
-  largest item, and it has nothing to do with the runtime's language.
 
 **What actually costs, measured.** `equal.c` was ported to `no_std` Rust and
 linked in place of the C on the archive path. Behaviour is identical on

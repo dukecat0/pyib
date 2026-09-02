@@ -120,7 +120,13 @@ If output path is omitted, the executable is placed next to the script (with `.e
 
 - Rust toolchain (`cargo`)
 - Python 3 (`python`, `py`, or `python3` in PATH)
-- LLVM/Clang (`clang` in PATH)
+- LLVM 22 and a matching Clang. `llvm-sys` finds LLVM through `llvm-config` on
+  PATH, or through `LLVM_SYS_221_PREFIX` when the machine has more than one --
+  Homebrew's `llvm@22` is keg-only, so `LLVM_SYS_221_PREFIX=$(brew --prefix
+  llvm@22)` is the reliable spelling there. The build also wants a `clang` on
+  that same LLVM, which it finds by itself (`clang-22`, or the one beside
+  `llvm-config`); without one it warns, drops the runtime bitcode, and links the
+  runtime as an archive instead.
 - Linux, macOS, or WSL. Not native Windows — see *Build* above.
 
 ## Example Script
