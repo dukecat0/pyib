@@ -1,6 +1,6 @@
-# Performance: twelve measured gaps, and how each was found
+# Performance: thirteen measured gaps, and how each was found
 
-Twelve places pyib was much slower than it needed to be, each isolated by
+Thirteen places pyib was much slower than it needed to be, each isolated by
 experiment before it was changed. The first two came from the Codon corpus,
 where pyib was 30x behind; the next two came from asking a different question
 of the *same* corpus tests/ already had — not "where is pyib slower than Codon"
@@ -1219,6 +1219,69 @@ python3.12 tests/run_compare.py     # tests/numeric_compare_paths.py
 
 and in `tests/.codon/mandelbrot_adapted.ll` there is no `pyib_value_cmp` and no
 `pyib_complex_abs_parts` at all.
+
+## Finding 13 — the 2^53 check was a side exit, and side exits pin loops
+
+**Implemented.** `sum`'s own work: **16.1 ms → ~0**. The binary is process
+startup and nothing else, which is what Codon's has been all along.
+
+Finding 9 got this benchmark from 245 ms to an `i64` loop running at about 1.3
+cycles an iteration — near the floor for a dependent add chain, and still 16 ms
+of work Codon does not do, because Codon does not run the loop. LLVM had the
+answer the whole time:
+
+```llvm
+%3 = add i64 %i64_loop_seed_int6.i, 1249999975000000
+```
+
+sitting in the exit block while 50M iterations executed beside it. Two separate
+things kept them.
+
+### The trap was a branch out of the body
+
+`emit_range_trap` branches to a trap block at the check. That is a **side
+exit**, and a loop with one is a loop LLVM may not delete, vectorise or rewrite
+in closed form — whatever it can prove about the values.
+
+So the check became an `or` into a flag and the trap moved to the exit, where
+`leave` reads it (`accumulate_overflow`). **Observationally identical rather
+than merely close**: the region's subset forbids calls, allocation and IO, so
+nothing between the offending iteration and the exit can be seen, and the
+promoted slots are written back *after* the check, on a path the trap does not
+reach. Same message, same exit status.
+
+`tests/unguarded_errors.py` gains the two shapes that say so — a loop that
+overflows, and one that overflows before a `break`, since `break` leaves through
+a different edge.
+
+### And the trip count was symbolic
+
+With the side exit gone the body is three instructions and the loop still ran.
+Scalar evolution *can* close a `sum += k` recurrence over a counted loop; it
+declines when the bounds are unknown, because the closed form is
+`n*(2a + (n-1)d)/2` and `indvars` judges that too expensive to expand against
+symbols. `sum.py` writes `nums = range(50000000)` and then iterates `nums`, so a
+global sits between the `MakeRange` and the `GetIter` and the pre-header was
+reading its three bounds back out of the iterator's slots — as loads.
+
+`constant_bounds` resolves them instead, through `ir::origin` — which exists to
+follow a value through a global, and only for a global the whole program stores
+once. With the constants in the pre-header the trip count folds, the recurrence
+closes, and the loop is deleted outright.
+
+**Both were needed.** The flag alone changed nothing measurable (15.9 ms against
+16.1), because the loop was never branch-bound; the constants alone would have
+left the side exit in place. That the first half moved no number is the useful
+part of the record: it is a change that only pays off through the second.
+
+### Verify
+
+```bash
+cargo build --release
+python3.12 tests/codon_compare.py
+```
+
+and in `tests/.codon/sum_adapted.ll` there is no `i64_loop_yield` block at all.
 
 ## What stays out of scope
 

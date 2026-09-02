@@ -115,6 +115,10 @@ pub(crate) struct IntLoopSlots<'ctx> {
     /// The tagged iterator the pre-header handed in, kept so an exit edge can
     /// pass it on to a parameter that carries it.
     pub(crate) iterator: Option<RuntimeValue<'ctx>>,
+    /// Whether any arithmetic in the region left the exactly-representable
+    /// range. An `i1` accumulated by the body and read once on the way out --
+    /// see `accumulate_overflow`.
+    pub(crate) overflowed: PointerValue<'ctx>,
 }
 
 /// Every loop in `func` the region emitter can take, keyed by header block.
@@ -405,6 +409,84 @@ pub(crate) fn iterator_values(func: &ir::Func) -> BTreeSet<ir::ValueId> {
     carried
 }
 
+/// The range each iterator-carrying value came from, by the `GetIter`'s
+/// iterable. `iterator_values`' twin, propagated the same way.
+fn iterator_sources(func: &ir::Func) -> HashMap<ir::ValueId, ir::ValueId> {
+    let mut source: HashMap<ir::ValueId, ir::ValueId> = func
+        .blocks
+        .iter()
+        .flat_map(|block| block.insts.iter())
+        .filter_map(|inst| match inst {
+            ir::Inst::GetIter { dst, iterable } => Some((*dst, *iterable)),
+            _ => None,
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for block in &func.blocks {
+            for (target, args) in block.term.edges() {
+                for (arg, param) in args.iter().zip(&func.blocks[target.0 as usize].params) {
+                    if let Some(iterable) = source.get(arg).copied() {
+                        changed |= source.insert(*param, iterable).is_none();
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    source
+}
+
+/// `range(a, b, c)` with all three bounds compile-time integers, for the range
+/// `iter` walks.
+///
+/// Why bother, when the pre-header can read the same three numbers out of the
+/// iterator's slots at run time: **the bounds decide whether the loop runs at
+/// all.** Scalar evolution can close a `sum += k` recurrence over a counted
+/// loop and delete it, and it declines to when the trip count is symbolic --
+/// the closed form is `n*(2a + (n-1)d)/2`, which `indvars` judges too expensive
+/// to expand against unknowns. With the constants in hand it folds to one
+/// `add`, and 50M iterations become none. That is the whole of `sum` after the
+/// trap stopped being a side exit.
+///
+/// `origins` is what makes it reach: `nums = range(50000000)` then `for k in
+/// nums` puts a global between the `MakeRange` and the `GetIter`, and resolving
+/// through one is exactly what that pass does -- only for a global the whole
+/// program stores once, which is the rule that makes reading it back safe.
+fn constant_bounds(
+    func: &ir::Func,
+    origins: &ir::origin::Origins,
+    iter: ir::ValueId,
+) -> Option<(i64, i64, i64)> {
+    let iterable = iterator_sources(func).get(&iter).copied()?;
+    let built = origins.of(iterable).unwrap_or(iterable);
+    let (start, end, step) = func
+        .blocks
+        .iter()
+        .flat_map(|block| block.insts.iter())
+        .find_map(|inst| match inst {
+            ir::Inst::MakeRange { dst, start, end, step } if *dst == built => {
+                Some((*start, *end, *step))
+            }
+            _ => None,
+        })?;
+    let integer = |value: ir::ValueId| {
+        let defined = origins.of(value).unwrap_or(value);
+        func.blocks
+            .iter()
+            .flat_map(|block| block.insts.iter())
+            .find_map(|inst| match inst {
+                ir::Inst::Const { dst, value: ir::Const::Int(number) } if *dst == defined => {
+                    Some(*number)
+                }
+                _ => None,
+            })
+    };
+    Some((integer(start)?, integer(end)?, integer(step)?))
+}
+
 /// The allocas one region carries its state in, all in the entry block so
 /// `mem2reg` can promote them.
 pub(crate) fn build_slots<'ctx>(
@@ -448,6 +530,7 @@ pub(crate) fn build_slots<'ctx>(
         step: entry_alloca(state, i64_type, "i64_loop_step")?,
         limit: entry_alloca(state, i64_type, "i64_loop_limit")?,
         iterator: None,
+        overflowed: entry_alloca(state, state.context.bool_type(), "i64_loop_overflowed")?,
     })
 }
 
@@ -472,6 +555,7 @@ pub(crate) fn emit<'ctx>(
     phis: &[Vec<(PhiValue<'ctx>, PhiValue<'ctx>)>],
     locals: &[Slot<'ctx>],
     iterators: &BTreeSet<ir::ValueId>,
+    origins: &ir::origin::Origins,
     iters: &HashMap<ir::ValueId, IteratorSlots<'ctx>>,
     function: FunctionValue<'ctx>,
     integer_ops: &HashSet<usize>,
@@ -528,9 +612,22 @@ pub(crate) fn emit<'ctx>(
             .build_float_to_signed_int(loaded, i64_type, label)
             .map_err(builder_error)
     };
-    let start = bound(iterator_slots.current_ptr, "i64_loop_start")?;
-    let end = bound(iterator_slots.end_ptr, "i64_loop_end")?;
-    let step = bound(iterator_slots.step_ptr, "i64_loop_step_bound")?;
+    // Compile-time bounds where the range has them, and the slots otherwise.
+    // The difference is not three loads: it is whether the trip count is a
+    // constant, which is what decides if the loop survives at all.
+    let constants = constant_bounds(func, origins, *iter);
+    let (start, end, step) = match constants {
+        Some((a, b, c)) => (
+            i64_type.const_int(a as u64, true),
+            i64_type.const_int(b as u64, true),
+            i64_type.const_int(c as u64, true),
+        ),
+        None => (
+            bound(iterator_slots.current_ptr, "i64_loop_start")?,
+            bound(iterator_slots.end_ptr, "i64_loop_end")?,
+            bound(iterator_slots.step_ptr, "i64_loop_step_bound")?,
+        ),
+    };
     state
         .builder
         .build_store(slots.current, start)
@@ -618,6 +715,10 @@ pub(crate) fn emit<'ctx>(
     state
         .builder
         .build_store(slots.limit, limit)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(slots.overflowed, state.context.bool_type().const_zero())
         .map_err(builder_error)?;
 
     // Every slot is seeded from the value the tagged path left in it, including
@@ -739,9 +840,10 @@ pub(crate) fn emit<'ctx>(
                     // The same boundary at the same offsets as the tagged path:
                     // pyib traps where a double stops representing every integer
                     // exactly, and an i64 loop is an optimisation, not a wider
-                    // integer.
+                    // integer. *Where* it traps is what differs -- see
+                    // `accumulate_overflow`.
                     if integer_ops.contains(offset) {
-                        emit_range_trap(state, function, out)?;
+                        accumulate_overflow(state, slots, out)?;
                     }
                     values.insert(*dst, out);
                 }
@@ -779,8 +881,8 @@ pub(crate) fn emit<'ctx>(
                 match region.blocks.contains(target) {
                     true => store_edge(state, func, slots, *target, args, &values, name)?,
                     false => leave(
-                        state, scratch, tags, region, slots, phis, locals, iterators, *target,
-                        args, &values, name,
+                        state, scratch, tags, region, slots, phis, locals, iterators, function,
+                        *target, args, &values, name,
                     )?,
                 }
                 state
@@ -893,8 +995,8 @@ pub(crate) fn emit<'ctx>(
 
                 state.builder.position_at_end(exit_bb);
                 leave(
-                    state, scratch, tags, region, slots, phis, locals, iterators, *exit, exit_args,
-                    &values, name,
+                    state, scratch, tags, region, slots, phis, locals, iterators, function, *exit,
+                    exit_args, &values, name,
                 )?;
                 state
                     .builder
@@ -904,6 +1006,94 @@ pub(crate) fn emit<'ctx>(
             other => return Err(format!("{name}: {other:?} does not end an i64 loop block")),
         }
     }
+    Ok(())
+}
+
+/// Record that `value` left the exactly-representable range, without leaving
+/// the loop to say so.
+///
+/// `int_specialize`'s `emit_range_trap` branches to a trap block at the check,
+/// which is correct and is the wrong shape here: a branch out of the body is a
+/// **side exit**, and a loop with one is a loop LLVM may not delete, vectorise
+/// or rewrite in closed form. `sum` is the cost of that -- scalar evolution
+/// already computes the answer (`add i64 %seed, 1249999975000000` sits in the
+/// exit block) and the loop runs 50M times anyway, purely to keep asking
+/// whether to trap.
+///
+/// So the check becomes an `or` into a flag and the *trap* moves to the way
+/// out, where `leave` reads it. That is observationally identical rather than
+/// merely close: the subset forbids calls, allocation and IO, so nothing
+/// between the offending iteration and the exit can be seen -- and the promoted
+/// slots are written back after the check, on a path the trap does not reach.
+/// The message and the exit status are the ones the tagged path gives.
+///
+/// What it does not do is remove the work. The flag is a second recurrence, and
+/// a predicate over a chrec is not something scalar evolution closes, so the
+/// loop still runs -- branch-free and vectorisable now rather than a dependent
+/// chain of compares. Deleting it outright needs the bound proved at compile
+/// time, which needs the range's constants through the global they cross.
+fn accumulate_overflow<'ctx>(
+    state: &CompilerState<'ctx>,
+    slots: &IntLoopSlots<'ctx>,
+    value: IntValue<'ctx>,
+) -> Result<(), String> {
+    let i64_type = state.context.i64_type();
+    let limit = i64_type.const_int(1 << 53, false);
+    let low = state
+        .builder
+        .build_int_neg(limit, "i64_loop_range_low")
+        .map_err(builder_error)?;
+    let above = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SGT, value, limit, "i64_loop_above")
+        .map_err(builder_error)?;
+    let below = state
+        .builder
+        .build_int_compare(inkwell::IntPredicate::SLT, value, low, "i64_loop_below")
+        .map_err(builder_error)?;
+    let out_of_range = state
+        .builder
+        .build_or(above, below, "i64_loop_out_of_range")
+        .map_err(builder_error)?;
+    let seen = state
+        .builder
+        .build_load(state.context.bool_type(), slots.overflowed, "i64_loop_seen")
+        .map_err(builder_error)?
+        .into_int_value();
+    let merged = state
+        .builder
+        .build_or(seen, out_of_range, "i64_loop_overflow")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(slots.overflowed, merged)
+        .map_err(builder_error)?;
+    Ok(())
+}
+
+/// The trap the body deferred, on the way out of the region.
+fn emit_deferred_trap<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    slots: &IntLoopSlots<'ctx>,
+    function: FunctionValue<'ctx>,
+) -> Result<(), String> {
+    let seen = state
+        .builder
+        .build_load(state.context.bool_type(), slots.overflowed, "i64_loop_seen_exit")
+        .map_err(builder_error)?
+        .into_int_value();
+    let trap_bb = state.context.append_basic_block(function, "i64_loop_range_trap");
+    let ok_bb = state.context.append_basic_block(function, "i64_loop_range_ok");
+    state
+        .builder
+        .build_conditional_branch(seen, trap_bb, ok_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(trap_bb);
+    emit_trap(
+        state,
+        "pyib: integer arithmetic exceeded 2**53, where a float stops representing every integer exactly",
+    )?;
+    state.builder.position_at_end(ok_bb);
     Ok(())
 }
 
@@ -961,8 +1151,8 @@ fn edge_block<'ctx>(
         store_edge(state, func, slots, target, args, values, name)?;
     } else {
         leave(
-            state, scratch, tags, region, slots, phis, locals, iterators, target, args, values,
-            name,
+            state, scratch, tags, region, slots, phis, locals, iterators, function, target, args,
+            values, name,
         )?;
     }
     state
@@ -984,11 +1174,16 @@ fn leave<'ctx>(
     phis: &[Vec<(PhiValue<'ctx>, PhiValue<'ctx>)>],
     locals: &[Slot<'ctx>],
     iterators: &BTreeSet<ir::ValueId>,
+    function: FunctionValue<'ctx>,
     target: ir::BlockId,
     args: &[ir::ValueId],
     values: &HashMap<ir::ValueId, IntValue<'ctx>>,
     name: &str,
 ) -> Result<(), String> {
+    // Before anything is written back: the body deferred every 2^53 check to
+    // here, and a trap must not be preceded by the stores of a program that was
+    // never going to reach them.
+    emit_deferred_trap(state, slots, function)?;
     let i64_type = state.context.i64_type();
     let int_tag = tag_const(state, TAG_INT);
 

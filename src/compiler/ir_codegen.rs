@@ -2822,6 +2822,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 &phis,
                 &slots,
                 &int_iterators,
+                &origins,
                 &iters,
                 function,
                 &spec.integer_ops,

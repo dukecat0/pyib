@@ -12,10 +12,30 @@ plus the aggregate at the bottom.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+
+
+def tk_is_comparable() -> bool:
+    """Whether a Tk test measures the same work on both sides.
+
+    `tests/tk_widgets.py` guards its Tk on `import tkinter` and prints the
+    expected lines from a fallback when the import fails, so the suite stays
+    green on a machine without `_tkinter`. That is right for a differential
+    test and wrong for a *timing* one: pyib links Tcl/Tk in and always takes
+    the real path, so on such a machine the row compares initialising a GUI
+    toolkit against printing eight strings. Measured here: 331 ms of pyib's
+    359 ms is `tk.Tk()` alone, and CPython's 24 ms is 23 ms of interpreter
+    startup.
+
+    Reporting that as "slower than CPython" sends a reader looking for a
+    regression in generated code that is not there, so the row is marked and
+    kept out of the comparisons instead.
+    """
+    return importlib.util.find_spec("_tkinter") is not None
 
 
 @dataclass
@@ -61,6 +81,12 @@ def main() -> int:
     # by name underneath rather than being found by scanning to the bottom.
     rows.sort(key=lambda row: row.speedup, reverse=True)
 
+    # Rows whose two sides ran different code. Kept in the table -- the numbers
+    # are real -- but out of every claim made about them below.
+    comparable = tk_is_comparable()
+    incomparable = {row.name for row in rows if row.name.startswith("tk_")} if not comparable else set()
+    ranked = [row for row in rows if row.name not in incomparable]
+
     # The numeric columns are `9.1f` plus a two-character unit, so the headers
     # are 11 wide to sit over them.
     name_width = max(len("program"), max(len(row.name) for row in rows))
@@ -73,10 +99,11 @@ def main() -> int:
     print(header)
     print(rule)
     for row in rows:
+        note = "  (not comparable: CPython has no _tkinter)" if row.name in incomparable else ""
         print(
             f"{row.name:<{name_width}}  "
             f"{row.cpython * 1000:>9.1f}ms  {row.pyib * 1000:>9.1f}ms  "
-            f"{row.speedup:>8.1f}x"
+            f"{row.speedup:>8.1f}x{note}"
         )
     print(rule)
 
@@ -94,13 +121,18 @@ def main() -> int:
     # against an execve -- and the ratio says little about generated code. The
     # totals are also dominated by whichever test actually computes something.
     # The narrowest margin is the number worth watching for a regression.
-    slowest = rows[-1]
+    slowest = ranked[-1] if ranked else rows[-1]
     print(
         f"{len(rows)} programs. Narrowest margin: {slowest.name} at {slowest.speedup:.1f}x.\n"
         "Most of these are too short to measure anything but startup; the totals\n"
         "follow whichever test does real work."
     )
-    behind = [row for row in rows if row.speedup < 1.0]
+    if incomparable:
+        print(
+            f"Excluded from that: {', '.join(sorted(incomparable))} -- this CPython has no\n"
+            "_tkinter, so its side takes the test's fallback while pyib initialises Tk."
+        )
+    behind = [row for row in ranked if row.speedup < 1.0]
     if behind:
         print("Slower than CPython: " + ", ".join(row.name for row in behind))
     return 0
