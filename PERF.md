@@ -1533,9 +1533,7 @@ python3.12 tests/bench_compare.py
 **Implemented.** `runtime/shortest_float.c` computes the shortest
 round-tripping decimal directly; `pyib_format_number` in `runtime/strings.c`
 now only lays the digits out. Measured on a loop rendering non-integral floats,
-`pyib_format_number` alone: **784 ns → 39 ns a call**, about 20x. (The machine
-is noisy; over five runs the two sides were 784–930 and 39–48, and the pairing
-holds.)
+`pyib_format_number` alone: **752 ns → 27.5 ns a call**, about 27x.
 
 The question that found it was a comparison rather than a profile:
 
@@ -1582,6 +1580,49 @@ to `snprintf("%.0f.0")` to skip the bisection. That `snprintf` is ~150 ns and
 the general path is now ~25, so the special case had become the slow one. What
 it was protecting — that the shortest form pads back out to the exact integer —
 holds anyway, and is argued at the deletion.
+
+### Where the time went afterwards, and why none of it is assembly
+
+Worth recording, because the obvious next question about a pure-integer kernel
+is whether hand-written x86 would buy anything, and the answer is no for a
+reason a profile shows and a reading of the code does not.
+
+Ablating each phase, on `str(i + 0.5)` — the loop the 751 ns above was measured
+on:
+
+```
+the whole conversion                40.5 ns
+    without the digit-removal loop  11.1      <-- the loop is 29.4 of it
+    without writing the digits      38.3      <-- writing them is 2.2
+```
+
+So it is one loop, and the loop was running **11.3 iterations a call** where a
+random double runs 1.2. The reason is a shape rather than a constant. `i + 0.5`
+is exactly representable, so all three of its bounds scale exactly, so it lands
+in the branch that has to track whether each dropped digit was a zero — and
+that branch had no drop-several-at-once step, only a single-digit one. The
+values with exact bounds are not an exotic corner: they are the small multiples
+of a power of two or five — `1.5`, `0.25`, every integer — which is what
+anybody writes down, and they are also the values whose shortest form is
+furthest from the seventeen digits the loop starts at. The ones that needed the
+wide step most were the only ones not getting it.
+
+Both branches now drop four digits at a time while four will go, then at most
+one pair and at most one single — at most, because once four more will not go
+there are three left at the outside, which is what turns the last two rungs
+from loops into `if`s. `str(i + 0.5)` went from 11.3 steps a call to 3.8, the
+conversion from 40.5 ns to 24.5, and `pyib_format_number` from 39 to 27.5.
+
+**What assembly would buy: nothing measurable.** The loop is not doing anything
+clumsy — clang divides by 100 as `shr 2; mul; shr 2`, keeps the whole body at
+20 instructions with three multiplies, and writes digit pairs in 13
+instructions with two. The one piece of slop in the file is a dead `shr` per
+128-bit multiply, where clang materialises the high half of a shift whose low
+half is all that is returned: three instructions a call, against a loop that
+was costing a hundred. And there is nothing vectorisable — no byte loop, no
+elementwise kernel, seventeen bytes of output at the very most. Every gain here
+came from doing less arithmetic, not from expressing the same arithmetic
+better.
 
 ### It was also wrong
 

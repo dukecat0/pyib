@@ -262,12 +262,17 @@ int32_t pyib_shortest_float_digits(double value, char *digits, int32_t *decpt) {
     /* Drop digits off the right for as long as the interval still holds a
      * value ending in the digit dropped, then round what is left.
      *
-     * Two loops for one job, because the bookkeeping the awkward case needs is
-     * most of the cost and almost never applies. A bound only scales exactly
-     * when the value is a small multiple of a power of two or five -- 1.5,
-     * 1e22, an integer -- which is under 1% of the doubles a program holds but
-     * is most of the ones anybody writes down, so neither path can be the only
-     * one. */
+     * Two branches for one job, because the bookkeeping the awkward case needs
+     * is most of the cost and applies to a minority of doubles -- but not a
+     * minority worth skimping on. A bound scales exactly when the value is a
+     * small multiple of a power of two or five: 1.5, 0.25, every integer. That
+     * is under 1% of the doubles a program can hold and most of the ones
+     * anybody writes down, so neither branch can be the only one.
+     *
+     * Each drops four digits at a time while four will go, then at most one
+     * pair and at most one single -- at most, because once four more will not
+     * go there are three left at the outside, which is what lets the last two
+     * rungs be `if`s rather than loops. */
     int32_t removed = 0;
     uint64_t output;
     if (vr_exact || vm_legal) {
@@ -275,25 +280,59 @@ int32_t pyib_shortest_float_digits(double value, char *digits, int32_t *decpt) {
          * dropped half may be a true tie rather than a rounding.
          * `last_removed` is the digit dropped most recently, and `vr_exact`
          * narrows to "every digit dropped before it was a zero", which
-         * together say whether what was dropped is exactly one half. */
+         * together say whether what was dropped is exactly one half.
+         *
+         * The wide rungs matter most here rather than least, which is why
+         * they are not the other branch's alone: the values that land here are
+         * the ones whose shortest form is furthest from the seventeen digits
+         * this starts at. `str(i + 0.5)` ran 11.3 single-digit steps a call
+         * when this branch had only the single-digit rung, against 1.2 for a
+         * random double; with the ladder it runs 3.8. */
         uint32_t last_removed = 0;
         for (;;) {
-            const uint64_t vp_next = vp / 10;
-            const uint64_t vm_next = vm / 10;
-            /* `vp / 10 > vm / 10` says there is a multiple of ten in
+            const uint64_t vp_next = vp / 10000;
+            const uint64_t vm_next = vm / 10000;
+            /* `vp / 10**k > vm / 10**k` says there is a multiple of 10**k in
              * `(vm, vp]`; the second clause adds `vm` itself, which is a
              * candidate only while the interval is closed at that end and `vm`
-             * ends in a zero. */
-            if (vp_next <= vm_next && !(vm_legal && vm % 10 == 0)) {
+             * ends in that many zeros. */
+            if (vp_next <= vm_next && !(vm_legal && vm % 10000 == 0)) {
                 break;
             }
+            const uint64_t vr_next = vr / 10000;
+            const uint32_t dropped = (uint32_t)(vr - vr_next * 10000);
+            vm_exact &= vm % 10000 == 0;
+            vm_legal = accept_bounds && vm_exact;
+            /* The four go in order, units first: what `vr_exact` has to
+             * survive is the three below the top one, and what `last_removed`
+             * ends up holding is the top one. */
+            vr_exact &= last_removed == 0 && dropped % 1000 == 0;
+            last_removed = dropped / 1000;
+            vr = vr_next;
+            vp = vp_next;
+            vm = vm_next;
+            removed += 4;
+        }
+        if (vp / 100 > vm / 100 || (vm_legal && vm % 100 == 0)) {
+            const uint64_t vr_next = vr / 100;
+            const uint32_t dropped = (uint32_t)(vr - vr_next * 100);
+            vm_exact &= vm % 100 == 0;
+            vm_legal = accept_bounds && vm_exact;
+            vr_exact &= last_removed == 0 && dropped % 10 == 0;
+            last_removed = dropped / 10;
+            vr = vr_next;
+            vp /= 100;
+            vm /= 100;
+            removed += 2;
+        }
+        if (vp / 10 > vm / 10 || (vm_legal && vm % 10 == 0)) {
+            const uint64_t vr_next = vr / 10;
             vm_exact &= vm % 10 == 0;
             vm_legal = accept_bounds && vm_exact;
             vr_exact &= last_removed == 0;
-            last_removed = (uint32_t)(vr % 10);
-            vr /= 10;
-            vp = vp_next;
-            vm = vm_next;
+            last_removed = (uint32_t)(vr - vr_next * 10);
+            vr = vr_next;
+            vm /= 10;
             removed++;
         }
         /* Round to nearest, except that an exact half goes to even -- which is
@@ -311,34 +350,37 @@ int32_t pyib_shortest_float_digits(double value, char *digits, int32_t *decpt) {
          * is already below the true upper bound and `vm` already below the
          * lower, which makes `vm` unreachable and leaves nothing to track.
          * Only the most significant digit dropped decides the rounding, since
-         * the rest cannot reach a half on its own.
+         * the rest cannot reach a half on its own -- a remainder of
+         * `d * 10**k + r` with `r < 10**k` is at least half of `10**(k+1)`
+         * exactly when `d` is at least 5.
          *
-         * Two digits at a time first. The shortest form is typically seven or
-         * eight digits shorter than the seventeen this starts with, and each
-         * step costs three divisions whether it drops one digit or two. */
+         * A double whose bounds are all inexact needs most of its seventeen
+         * digits, so this ladder usually stops at the first rung. It is here
+         * for the same reason as the other one rather than for its own. */
         bool round_up = false;
         for (;;) {
-            const uint64_t vp_next = vp / 100;
-            const uint64_t vm_next = vm / 100;
+            const uint64_t vp_next = vp / 10000;
+            const uint64_t vm_next = vm / 10000;
             if (vp_next <= vm_next) {
                 break;
             }
+            round_up = vr % 10000 >= 5000;
+            vr /= 10000;
+            vp = vp_next;
+            vm = vm_next;
+            removed += 4;
+        }
+        if (vp / 100 > vm / 100) {
             round_up = vr % 100 >= 50;
             vr /= 100;
-            vp = vp_next;
-            vm = vm_next;
+            vp /= 100;
+            vm /= 100;
             removed += 2;
         }
-        for (;;) {
-            const uint64_t vp_next = vp / 10;
-            const uint64_t vm_next = vm / 10;
-            if (vp_next <= vm_next) {
-                break;
-            }
+        if (vp / 10 > vm / 10) {
             round_up = vr % 10 >= 5;
             vr /= 10;
-            vp = vp_next;
-            vm = vm_next;
+            vm /= 10;
             removed++;
         }
         output = vr + (vr == vm || round_up);
