@@ -1737,6 +1737,102 @@ Against CPython's `repr` directly: the whole of `fuzz_float_repr.py`'s corpus,
 3M further values, and all 8188 powers of two and their neighbours —
 exhaustive over that class — with no difference.
 
+## Finding 19 — `.sort()` lost to CPython on every shape of input
+
+**Implemented.** `pyib_list_sort` and `pyib_sorted_by` in
+`runtime/containers.c` now merge the runs a list already has, rather than
+doubling up from runs of one. Measured against the real runtime on 100,000
+elements, best of several runs:
+
+| list | before | after | CPython |
+| --- | --- | --- | --- |
+| shuffled ints | 16.9 ms | **9.8** | 13.1 |
+| already sorted | 7.4 | **0.29** | 0.33 |
+| reversed | 9.1 | **0.83** | 0.33 |
+| nearly sorted, 1 in 100 out of place | 8.5 | **2.3** | 0.61 |
+| 32 distinct values | 15.0 | **6.5** | 6.4 |
+| random strings | 64.7 | **30.6** | 16.5 |
+
+and `sorted(key=...)` on the same 100,000: shuffled 24.3 ms → 14.4, sorted
+14.0 → 2.2.
+
+**The question that found it was the yardstick, not a profiler.** An earlier
+profile had named `pyib_list_sort` as half of its driver and left it there, as
+a comparator to specialise. Timing the same call against `list.sort()` says
+something else: pyib was **21x slower than CPython on a sorted list**, 22x on a
+reversed one, 15x on a nearly sorted one, 2.6x on one with many duplicates, and
+level only on shuffled input. It lost every case. A compiler with unboxed
+doubles losing to an interpreter sorting boxed integers through
+`PyObject_RichCompare` is not a constant-factor problem.
+
+**It was doing the same work whatever it was given.** The sort was a bottom-up
+merge from width 1: ceil(log2 n) passes over the whole array, every time,
+because nothing looked at the input. CPython's Timsort finds the ascending runs
+first, so a sorted list is one run and costs a scan. That is the whole of the
+20x — a sorted list of 100,000 was being merged seventeen times to discover it
+was sorted.
+
+Two more things came off it in passing:
+
+  * **The array was copied back after every pass.** The merge wrote into
+    `scratch` and then a loop copied all of `scratch` into `items`, so every
+    pass moved the same bytes twice. The two buffers now swap roles and the sort
+    returns the one holding the answer.
+
+  * **`pyib_value_cmp` was a call out of the file per comparison.** Every tag in
+    a list is a number in nearly every list a program sorts, and that function's
+    answer for two numbers is one `<` and one `>`. Establishing it once, in the
+    pass that was already copying the elements, lets the comparison inline.
+
+`sorted(key=...)` had a second copy of the same merge over a 32-byte element
+holding the value, the key and both their tags. It now shares the one
+implementation, sorting the *keys* with each carrying its element's index --
+sixteen bytes, in the padding the tag was leaving behind — and gathering the
+elements once at the end.
+
+### The reverse flag that cost half the sort
+
+`sorted(reverse=True)` was a flag on the comparison, and threading it into the
+shared comparator alongside the numeric one halved the sort's speed: 100k
+shuffled ints went 9.5 ms → 11.6, random strings 31.6 → 64.5, while a sorted
+list — which barely compares — did not move at all. With one flag clang
+specialises the merge for each answer and the comparison folds to two
+instructions; with two it stops cloning, and every comparison pays for a branch
+whose answer was fixed before the sort began.
+
+`reverse` is now a direction rather than a flag: the keys go in backwards and
+the elements come out backwards, with the same ascending sort in between. That
+is CPython's own trick — it reverses the array, sorts, and reverses again — and
+it is what keeps the result stable, since reversing twice restores the original
+order among equal keys. Neither reversal costs a pass here: both are just the
+direction a loop that had to run anyway walks in.
+
+### What is still behind
+
+Reversed (0.83 ms against 0.33) and nearly sorted (2.3 against 0.61) are
+Timsort's galloping: when one run keeps winning, CPython binary-searches ahead
+instead of comparing one element at a time, which is exactly the nearly sorted
+case. Random strings (30.6 against 16.5) is the per-comparison cost of
+`pyib_string_cmp` reached through `pyib_value_cmp`'s tag dispatch, and is its
+own question. Both are left.
+
+### Verify
+
+```bash
+cargo build --release
+python3.12 tests/run_compare.py     # list_sort_order.py, list_methods_sort.py
+```
+
+The differential work was done at the C level, against the real runtime linked
+into a harness: the implementation being replaced kept beside the new one, and
+every sort compared **element and tag**, since stability is the property at
+risk and only the tags show it — `1`, `True` and `1.0` compare equal and print
+differently. 10,320 `.sort()` calls and 7,560 `sorted(key=..., reverse=...)`
+calls over every length from 0 to 40 plus random lengths to 5,000, across six
+shapes: heavy ties, sorted, reversed, shuffled, ties spread across the `int`,
+`float` and `bool` tags, and strings. No difference in any of them. Clean under
+ASan and UBSan.
+
 ## What stays out of scope
 
 - The six remaining `pyib_deep_equal` calls from the native-integer work: 72 ms
