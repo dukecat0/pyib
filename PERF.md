@@ -1836,6 +1836,10 @@ Read-only operations win by 3x to 25x — `find` is 5.7 ns against 54.7, and
 `startswith` 1.9 against 46.8 — and every allocating one wins too once it is
 measured properly.
 
+The sweep is `tests/bench_runtime.py` now, so the question can be asked again
+without rebuilding the apparatus, and so the four ways of getting the answer
+wrong below are written where the next person measuring will meet them.
+
 *Measured properly* is the finding worth keeping. Three separate times the
 first number said pyib was 2x to 16x slower, and three times it was the
 harness:
