@@ -1991,10 +1991,59 @@ alone and permuting the tags once at the end would halve the traffic on exactly
 the shapes that are bound by it. That is the next thing, and it is not
 galloping.
 
+### Halving the element
+
+The measurement above said the sort was moving bytes, not comparing them, and
+that a move of eight bytes costs 0.53 ns against 1.16 for sixteen. So the
+element got smaller.
+
+A `pyib_element` is a value, a tag and the sort's own field. A list whose tags
+are all the *same* tag does not need any of that: afterwards every tag is the
+tag it already was, so only the values have to move — and they can move where
+they lie, instead of being copied into a working array at the start and back
+out at the end. That is nearly every list anybody sorts: all `int`, or all
+`str`. A list of mixed `int` and `float` is not, and keeps the tagged sort,
+because there a tag has to travel beside its value or `1` and `True` come out
+in the wrong order.
+
+```
+n = 200,000                    tagged     values     CPython
+shuffled ints                  28.1 ms     24.7       40.9
+already sorted                  1.53        0.47       0.68
+reversed                        1.57        0.45       0.88
+nearly sorted, 1 in 100         5.32        2.89       2.52
+32 distinct values             19.5        16.1       19.1
+random strings                 85.6        78.2       53.1
+```
+
+Sorted and reversed gain most — 3.3x and 3.5x — because for them the two passes
+that were copying elements in and out *were* the sort. Nearly sorted, the shape
+this whole thread of work was aimed at, gains 1.84x.
+
+### Where the sort ended up
+
+Against the bottom-up merge this replaced, on the same 200,000 elements, with
+CPython beside it:
+
+```                              before     after     CPython
+shuffled ints                  42.6 ms     25.9       40.9      1.65x
+already sorted                 16.5         0.48       0.68     34.6x
+reversed                       20.6         0.53       0.88     39.0x
+nearly sorted, 1 in 100        19.2         3.15       2.52      6.1x
+32 distinct values             36.5        16.5       19.1       2.2x
+random strings                150.7        80.1       53.1       1.9x
+```
+
+It started behind CPython on every one of those, by as much as 22x. It is now
+ahead on four of six, 1.25x behind on nearly sorted, and 1.51x behind on
+strings — which is `pyib_string_cmp` reached through two table lookups per
+operand, and is the next thing here if there is one.
+
 ### What is still behind
 
-Nearly sorted is now 1.19x better than it was and still about 4x behind, for
-the reason the section above measures: what is left of it is data movement. Random strings (31.2 against 16.5) is what is left after the string arm above:
+Nearly sorted is 1.25x off CPython and random strings 1.51x; everything else is
+ahead. The strings gap is the per-comparison cost of `pyib_string_cmp` through
+`pyib_value_cmp`'s tag dispatch and two table lookups per operand. Random strings (31.2 against 16.5) is what is left after the string arm above:
 the merge itself, moving sixteen bytes an element, and two table lookups per
 operand inside `pyib_string_cmp`. Both are left.
 
