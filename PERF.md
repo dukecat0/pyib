@@ -1904,12 +1904,69 @@ What is left at the instruction level is what the earlier findings already
 found: nothing. Both times the gap turned out to be the work being done, not the
 instructions doing it.
 
+### Galloping, and what it turned out not to be for
+
+Trimming was the thing left on the list: the runs a nearly ordered list is made
+of barely overlap, so the front of the left one is usually all below the right
+one and the back of the right one all above the left. Two searches per merge
+find where those stretches end and each goes across in a `memcpy`, with no
+comparison per element. Measured on 200k elements, eight alternating runs of
+each binary, best of each:
+
+```
+nearly sorted, 1 in 100 out of place    6.15 ms -> 5.15    1.19x
+shuffled ints                          27.70    -> 28.33   0.98x
+32 distinct values                     18.90    -> 19.35   0.98x
+sorted, reversed, random strings                           1.00x
+```
+
+**Timsort's other half was tried first and is not here.** Counting how many
+times in a row each run wins, and galloping once one reaches seven, is what
+CPython does — and it measured **0.74x on shuffled ints**. The failed gallops
+are not the problem: seven wins in a row is a 1-in-128 accident on shuffled
+input. The problem is that the counting lives in the merge loop and is paid per
+element whether it ever fires or not, and two increments and two compares are a
+lot beside a comparison that is two instructions. CPython can afford it because
+its comparison is a `PyObject_RichCompare` call. Moving the search to the top of
+the merge — Timsort's `merge_at` prologue rather than its inner loop — costs
+per merge instead of per element.
+
+**And then it had to be made conditional anyway.** Trimming only pays when the
+runs barely overlap, which is a property of the list rather than of the merge: a
+shuffled list interleaves at every scale and no merge in it is ever worth
+trimming. Unconditional, the two searches cost 8–10% on shuffled ints and on a
+list of 32 distinct values. A sort now spends four failed trims learning that
+its list is not that shape and stops.
+
+### The gap that is left is movement, not comparison
+
+The 1.19x is real and it is not the 4x that separates this from CPython on
+nearly ordered data. Counting what the sort actually does, at 200k:
+
+```
+                 passes   comparisons/elem   element moves/elem
+shuffled             17              17.11                16.76
+nearly sorted        11               3.44                10.99
+sorted                0               1.00                 0.00
+```
+
+Comparisons on the nearly sorted list are already down to 3.44 — the trimming
+works, and there is very little left there to win. What is left is the 10.99:
+eleven passes, each of which moves every element from one buffer to the other,
+sixteen bytes at a time. No amount of not comparing removes that.
+
+Which points at the element rather than the algorithm. A `pyib_element` is a
+double, a tag and the sort's own field — sixteen bytes — and for the list that
+is all one tag, which is nearly every list anybody sorts, fifteen of those bytes
+per element per pass are moving a value that never changes. Sorting the doubles
+alone and permuting the tags once at the end would halve the traffic on exactly
+the shapes that are bound by it. That is the next thing, and it is not
+galloping.
+
 ### What is still behind
 
-Reversed (0.83 ms against 0.33) and nearly sorted (2.3 against 0.61) are
-Timsort's galloping: when one run keeps winning, CPython binary-searches ahead
-instead of comparing one element at a time, which is exactly the nearly sorted
-case. Random strings (31.2 against 16.5) is what is left after the string arm above:
+Nearly sorted is now 1.19x better than it was and still about 4x behind, for
+the reason the section above measures: what is left of it is data movement. Random strings (31.2 against 16.5) is what is left after the string arm above:
 the merge itself, moving sixteen bytes an element, and two table lookups per
 operand inside `pyib_string_cmp`. Both are left.
 

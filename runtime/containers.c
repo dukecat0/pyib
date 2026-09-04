@@ -427,28 +427,136 @@ static inline pyib_sort_kind sort_kind(bool numeric, bool strings) {
     return numeric ? SORT_NUMERIC : strings ? SORT_STRING : SORT_MIXED;
 }
 
+/* How many elements at the front of `run` come before `key`.
+ *
+ * `run` is ascending, so "comes before" holds for a prefix and fails after it,
+ * and this returns that boundary. `inclusive` decides which side an element
+ * that compares *equal* to the key falls on, and it is the whole of what keeps
+ * the merge below stable: an element of the left run that ties with the key
+ * still goes first, one of the right run does not.
+ *
+ * Doubling and then bisecting, rather than stepping. That is the point of it:
+ * when one run is winning steadily the boundary is far off, and reaching it
+ * costs log(distance) comparisons here against one per element crossed in the
+ * merge. */
+static int32_t gallop(const pyib_element *run, int32_t count, const pyib_element *key,
+                      bool inclusive, pyib_sort_kind kind) {
+    /* 64-bit so the doubling cannot overflow on the last step before it
+     * passes `count`; the answer is an index into a list and fits in 32. */
+    int64_t low = 0;
+    int64_t high = 1;
+    while (high < count) {
+        int32_t order = element_cmp(&run[high], key, kind);
+        if (!(inclusive ? order <= 0 : order < 0)) {
+            break;
+        }
+        low = high + 1;
+        high = high * 2 + 1;
+    }
+    if (high > count) {
+        high = count;
+    }
+    while (low < high) {
+        int64_t mid = low + (high - low) / 2;
+        int32_t order = element_cmp(&run[mid], key, kind);
+        if (inclusive ? order <= 0 : order < 0) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return (int32_t)low;
+}
+
+/* How long both runs have to be before a merge bothers trimming them. */
+#define PYIB_MIN_TRIM 16
+
+/* How many trims in a row may fail to pay before a sort stops trying them.
+ *
+ * Trimming only pays when the two runs barely overlap, and whether they do is
+ * a property of the list, not of the merge: a shuffled list interleaves at
+ * every scale and no merge in it will ever be worth trimming, while a nearly
+ * ordered one is worth trimming at every level. So the answer is worth
+ * learning once per sort rather than re-deriving per merge. Four wrong
+ * guesses cost eight searches and buy the rest of the sort. */
+#define PYIB_TRIM_CREDIT 4
+
 /* Merge two adjacent ascending runs of `src` into `dst`.
  *
  * `<= 0` takes from the left run on a tie, which is what keeps equal elements
- * in their original order. */
+ * in their original order.
+ *
+ * TRIMMED FIRST, because the runs a nearly ordered list is made of barely
+ * overlap: the front of the left run is usually all below the right run, and
+ * the back of the right run all above the left. Two searches find where those
+ * two stretches end, and each goes across in one `memcpy` without a comparison
+ * per element. What is left to merge is the overlap, which on ordered-ish data
+ * is a small fraction of the two runs and on shuffled data is all of them.
+ *
+ * The searches are per *merge*, not per element, which is the whole reason
+ * they are affordable. Counting streaks inside the merge loop instead --
+ * Timsort's other half, and the first thing tried here -- pays for the
+ * bookkeeping on every element whether it ever fires or not, and measured 0.74x
+ * on shuffled ints: two increments and two compares are a lot beside a
+ * comparison that is two instructions. */
 static void merge_runs(const pyib_element *src, pyib_element *dst, int32_t start,
-                       int32_t middle, int32_t end, pyib_sort_kind kind) {
+                       int32_t middle, int32_t end, pyib_sort_kind kind, int32_t *trim_credit) {
     int32_t left = start;
     int32_t right = middle;
     int32_t out = start;
-    while (left < middle && right < end) {
+    int32_t right_end = end;
+
+    /* Short runs skip the trimming. The two searches cost about 2*log2 of the
+     * runs whether they find anything or not, and they are paid per merge --
+     * so on shuffled input, where the first passes are merging runs of two and
+     * there are n/4 of them, they would be most of the sort. A list that is
+     * nearly in order arrives with long runs from the first pass, which is the
+     * case the trimming is for. */
+    if (*trim_credit > 0 && middle - start >= PYIB_MIN_TRIM && end - middle >= PYIB_MIN_TRIM) {
+    /* Everything in the left run below the right run's first element is
+     * already in its final place. Inclusive, because a left element that ties
+     * with it still goes first. */
+        int32_t head = gallop(&src[start], middle - start, &src[middle], true, kind);
+        memcpy(&dst[start], &src[start], (size_t)head * sizeof *dst);
+        left = start + head;
+        out = start + head;
+        if (left == middle) {
+            /* The runs did not overlap at all: one copy and it is done. */
+            memcpy(&dst[out], &src[middle], (size_t)(end - middle) * sizeof *dst);
+            *trim_credit = PYIB_TRIM_CREDIT;
+            return;
+        }
+        /* And everything in the right run at or above the left run's last
+         * element belongs after all of it. Exclusive, for the same tie rule
+         * read from the other side: a right element that ties has to wait. */
+        right_end = middle + gallop(&src[middle], end - middle, &src[middle - 1], false, kind);
+        /* What the two searches bought: the elements at either end that go
+         * across without a comparison. Under an eighth of the merge and they
+         * did not cover their own cost. */
+        int32_t skipped = head + (end - right_end);
+        if (skipped * 8 < end - start) {
+            (*trim_credit)--;
+        } else {
+            *trim_credit = PYIB_TRIM_CREDIT;
+        }
+    }
+
+    while (left < middle && right < right_end) {
         if (element_cmp(&src[left], &src[right], kind) <= 0) {
             dst[out++] = src[left++];
         } else {
             dst[out++] = src[right++];
         }
     }
-    while (left < middle) {
-        dst[out++] = src[left++];
+    if (left < middle) {
+        memcpy(&dst[out], &src[left], (size_t)(middle - left) * sizeof *dst);
+        out += middle - left;
+    } else {
+        memcpy(&dst[out], &src[right], (size_t)(right_end - right) * sizeof *dst);
+        out += right_end - right;
     }
-    while (right < end) {
-        dst[out++] = src[right++];
-    }
+    /* The stretch the second search set aside, still in order. */
+    memcpy(&dst[out], &src[right_end], (size_t)(end - right_end) * sizeof *dst);
 }
 
 /* One past the end of the ascending run beginning at `start`, having turned a
@@ -509,6 +617,7 @@ static const pyib_element *merge_sort_elements(pyib_element *items, pyib_element
 
     pyib_element *src = items;
     pyib_element *dst = scratch;
+    int32_t trim_credit = PYIB_TRIM_CREDIT;
     while (count > 1) {
         int32_t merged = 0;
         for (int32_t i = 0; i < count; i += 2) {
@@ -521,7 +630,7 @@ static const pyib_element *merge_sort_elements(pyib_element *items, pyib_element
                 runs[merged++] = start;
                 break;
             }
-            merge_runs(src, dst, start, runs[i + 1], runs[i + 2], kind);
+            merge_runs(src, dst, start, runs[i + 1], runs[i + 2], kind, &trim_credit);
             runs[merged++] = start;
         }
         /* Written back over the boundaries it is reading, which is safe
