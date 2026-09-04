@@ -1863,6 +1863,47 @@ actionable-looking finding. The rule they add up to: a runtime benchmark has to
 match the shape of a program — the same inlining, the same lifetimes, and
 nothing else already resident — or it measures the harness.
 
+### Three attempts at the instruction level, all rejected
+
+The merge is now the sort, and it is a pure-integer loop with an unpredictable
+branch in it, which is the textbook shape for hand-tuning. Three things were
+tried and measured on 100k elements; all three are worse, and they are recorded
+so the next reader does not spend the afternoon again.
+
+**A branchless merge.** The inner step picks the left run or the right one per
+element, and on shuffled input that branch is a coin flip. Written as a ternary,
+clang turns it straight back into a branch — the emitted loop still ends `test
+eax, eax; jle`, with no `cmov` anywhere. Forced branchless with an XOR mask over
+the two pointers, so there is nothing left to turn back:
+
+```
+shuffled ints    10.9 ms -> 14.2      0.77x
+many duplicates   7.7    -> 13.2      0.58x
+random strings   35.2    -> 65.8      0.54x
+```
+
+Worse everywhere, and the reason is the thing that makes the branch affordable:
+a mispredicted branch costs a pipeline, but a `cmov` makes the next iteration's
+loads wait for this iteration's comparison. The loop body is a sixteen-byte copy
+and a comparison, which is enough work for the out-of-order engine to speculate
+through — so guessing and occasionally being wrong beats never guessing. For
+strings the comparison is a call, and the branch is hidden behind it entirely.
+
+**Specialising the whole sort per comparator kind.** clang does not clone the
+merge on `kind`: the emitted loop tests it twice per comparison, on a value that
+is fixed before the sort starts. Forcing three copies with `always_inline` and a
+switch removes those tests and loses more than it gains — 0.52x on strings,
+0.57x on nearly sorted, 0.77x on shuffled ints — because three inlined copies of
+the sort do not fit where one did.
+
+**Specialising only the run scan**, which is small enough not to bloat: 1.37x on
+an already sorted list, and 0.97x on everything else. In milliseconds that is
+0.11 gained against 0.2 to 1.0 lost, so it goes too.
+
+What is left at the instruction level is what the earlier findings already
+found: nothing. Both times the gap turned out to be the work being done, not the
+instructions doing it.
+
 ### What is still behind
 
 Reversed (0.83 ms against 0.33) and nearly sorted (2.3 against 0.61) are
