@@ -262,6 +262,10 @@ def main() -> int:
         "bench_summary.py",
         "bench_compare.py",
         "bench_memory.py",
+        # Times runtime primitives against CPython's and builds its own C
+        # driver to do it; there is no pyib program here to diff. See the
+        # file's header.
+        "bench_runtime.py",
         # Times pyib against its own PYIB_PGO=1 builds; it compiles nothing
         # worth diffing. See the file's header.
         "bench_pgo.py",

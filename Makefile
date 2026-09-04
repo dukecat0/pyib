@@ -1,4 +1,4 @@
-.PHONY: test bench compare compare-all compare-mem compare-mem-all
+.PHONY: test bench compare compare-all compare-mem compare-mem-all bench-runtime
 
 # Where `bench` collects hyperfine's JSON exports for the summary table.
 BENCH_EXPORTS := tests/.bench
@@ -52,3 +52,11 @@ compare-mem:
 
 compare-mem-all:
 	@python3.12 tests/bench_memory.py --all
+
+# One runtime primitive per row against CPython's version of it. `bench` and
+# `compare` time whole programs, where the answer is mostly the interpreter
+# loop; this one is narrow enough that a row pyib does not win is a defect.
+# It builds its own C driver and needs no compiled artifacts, so it runs
+# without `cargo build`. See tests/bench_runtime.py.
+bench-runtime:
+	@python3.12 tests/bench_runtime.py
