@@ -1533,7 +1533,9 @@ python3.12 tests/bench_compare.py
 **Implemented.** `runtime/shortest_float.c` computes the shortest
 round-tripping decimal directly; `pyib_format_number` in `runtime/strings.c`
 now only lays the digits out. Measured on a loop rendering non-integral floats,
-`pyib_format_number` alone: **752 ns → 27.5 ns a call**, about 27x.
+`pyib_format_number` alone: **756 ns → 26 ns a call**, about 29x — which is
+the same 29 the gap between `str` of a float and `str` of an int was, so that
+gap is now gone rather than narrowed.
 
 The question that found it was a comparison rather than a profile:
 
@@ -1613,6 +1615,53 @@ there are three left at the outside, which is what turns the last two rungs
 from loops into `if`s. `str(i + 0.5)` went from 11.3 steps a call to 3.8, the
 conversion from 40.5 ns to 24.5, and `pyib_format_number` from 39 to 27.5.
 
+Re-ablating after that, the pieces that were left:
+
+```
+scaling: the three 128-bit multiplies and the exactness flags   6.7 ns
+decimal_length                                                  1.6
+write_digits                                                    1.6
+the ladder                                                     ~15
+```
+
+Still the ladder. What it was doing turned out not to be a search at all.
+Counting, in the exact-bounds branch, the digits dropped against the trailing
+zeros `vr` already had:
+
+```
+str(i + 0.5)   trailing zeros 11.30   digits dropped 11.30
+str(i * 0.1)   trailing zeros 12.91   digits dropped 12.91
+```
+
+Equal, to two decimal places, because they are the same digits. A value with
+exact bounds is a value whose decimal terminates, and its seventeen-digit form
+is that decimal followed by zeros. The ladder was walking those zeros off one
+group at a time, dividing three numbers and updating four flags per group, to
+discover each time that the interval permitted what could not have been
+refused: when `vr` scaled exactly, `vr` **is** the value, so a candidate that
+differs from it only by dropped zeros is the value too, and reads back as it
+whatever the interval turns out to be. There is nothing to test, and nothing
+to track either — a dropped zero is precisely what leaves `vr_exact` true and
+`last_removed` zero.
+
+So the zeros now go first, in four rungs of 8, 4, 2 and 1, and the test is a
+multiply rather than a division: `10**k` divides `n` when `2**k` does and
+`5**k` divides `n >> k`, and multiplying by `5**k`'s inverse modulo `2**64`
+both answers the second question and performs the division. The interval
+ladder still follows, for the digits that go by rounding rather than by being
+zeros, and for `str(i + 0.5)` it now runs **zero steps a call** — down from the
+11.3 single-digit steps it started at.
+
+```
+str(i + 0.5), 5-digit values     29.2 ns → 22.4      the shape this is for
+str(i + 0.5), i to 65536         24.5    → 21.7
+str(i + 0.5), i to 4M            27.4    → 26.1      8 digits, few zeros to strip
+random bit patterns              26.7    → 26.8      no exact bounds, untouched
+```
+
+The win scales with how much shorter than seventeen digits the value is, which
+is to say with how likely anybody was to type it.
+
 **What assembly would buy: nothing measurable.** The loop is not doing anything
 clumsy — clang divides by 100 as `shr 2; mul; shr 2`, keeps the whole body at
 20 instructions with three multiplies, and writes digit pairs in 13
@@ -1623,6 +1672,18 @@ was costing a hundred. And there is nothing vectorisable — no byte loop, no
 elementwise kernel, seventeen bytes of output at the very most. Every gain here
 came from doing less arithmetic, not from expressing the same arithmetic
 better.
+
+**Where this stops.** The conversion is now 19–27 ns depending on the shape of
+the value, against 26.2 ns for `str` of an int, so it costs about what
+printing an integer costs and the thing it sits inside — allocating the
+string, and eventually writing it — is the larger half. What is left is 6.7 ns
+of scaling that three 128-bit multiplies and a table load will not go below,
+and eight to twelve of removal on the values that need rounding rather than
+zero-stripping. Taking that last part would mean Dragonbox or Schubfach, which
+choose the decimal exponent up front so that almost no digits need removing —
+a different algorithm, a second 10 KB table, and a fresh correctness argument,
+for single-digit nanoseconds on a call that no longer stands out in any
+profile. It is written down here rather than done.
 
 ### It was also wrong
 

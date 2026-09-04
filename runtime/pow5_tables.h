@@ -643,4 +643,21 @@ static const uint64_t PYIB_POW5_INV_SPLIT[291][2] = {
     { UINT64_C(13453306206113055875), UINT64_C(1797693134862315907) },
 };
 
+/* For dropping k trailing decimal zeros at a stroke: 5**k's inverse
+ * modulo 2**64, and the largest value a multiple of 5**k maps to under
+ * it. Named rather than tabulated because the divisor has to stay a
+ * compile-time constant on the other side. */
+#define PYIB_TEN_8 UINT64_C(100000000)
+#define PYIB_INV5_8 UINT64_C(14368461155438497313)
+#define PYIB_MAX5_8 UINT64_C(47223664828696)
+#define PYIB_TEN_4 UINT64_C(10000)
+#define PYIB_INV5_4 UINT64_C(15170602326218735249)
+#define PYIB_MAX5_4 UINT64_C(29514790517935282)
+#define PYIB_TEN_2 UINT64_C(100)
+#define PYIB_INV5_2 UINT64_C(10330176681277348905)
+#define PYIB_MAX5_2 UINT64_C(737869762948382064)
+#define PYIB_TEN_1 UINT64_C(10)
+#define PYIB_INV5_1 UINT64_C(14757395258967641293)
+#define PYIB_MAX5_1 UINT64_C(3689348814741910323)
+
 #endif /* PYIB_POW5_TABLES_H */

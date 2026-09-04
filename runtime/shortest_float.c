@@ -98,16 +98,40 @@ static inline uint64_t mul_shift(uint64_t m, const uint64_t mul[2], int32_t shif
  * test: it maps the multiples of 5 onto 0..2**64/5 and everything else above
  * that, so each step is one multiply and one compare instead of a division. */
 static inline uint32_t pow5_factor(uint64_t value) {
-    const uint64_t inverse_of_5 = UINT64_C(14757395258967641293);
-    const uint64_t largest_multiple = UINT64_C(3689348814741910323); /* 2**64 / 5 */
     uint32_t count = 0;
     for (;;) {
-        value *= inverse_of_5;
-        if (value > largest_multiple) {
+        value *= PYIB_INV5_1;
+        if (value > PYIB_MAX5_1) {
             return count;
         }
         count++;
     }
+}
+
+/* Drop k trailing decimal zeros from `vr`, and the same k digits from the two
+ * bounds, if `vr` has them; say whether it did.
+ *
+ * The three constants for that k come from `pow5_tables.h` and are passed
+ * rather than indexed, so that the two divisions stay divisions by a constant
+ * -- which is a multiply, where a division by a variable would be a division.
+ *
+ * 10**k is even, so having k trailing zeros is two questions: the low k bits
+ * must be clear, and what is left must be a multiple of 5**k. The second is
+ * answered by a multiply, and the same multiply performs the division. */
+static inline bool drop_zeros(uint32_t k, uint64_t power, uint64_t inverse, uint64_t bound,
+                              uint64_t *vr, uint64_t *vp, uint64_t *vm, bool *vm_exact) {
+    if ((*vr & ((UINT64_C(1) << k) - 1)) != 0) {
+        return false;
+    }
+    const uint64_t divided = (*vr >> k) * inverse;
+    if (divided > bound) {
+        return false;
+    }
+    *vr = divided;
+    *vm_exact &= *vm % power == 0;
+    *vm /= power;
+    *vp /= power;
+    return true;
 }
 
 /* Digits of the output, two at a time. One table lookup per pair halves the
@@ -282,13 +306,46 @@ int32_t pyib_shortest_float_digits(double value, char *digits, int32_t *decpt) {
          * narrows to "every digit dropped before it was a zero", which
          * together say whether what was dropped is exactly one half.
          *
-         * The wide rungs matter most here rather than least, which is why
-         * they are not the other branch's alone: the values that land here are
-         * the ones whose shortest form is furthest from the seventeen digits
-         * this starts at. `str(i + 0.5)` ran 11.3 single-digit steps a call
-         * when this branch had only the single-digit rung, against 1.2 for a
-         * random double; with the ladder it runs 3.8. */
+         * The values that land here are the ones whose shortest form is
+         * furthest from the seventeen digits this starts at -- their decimal
+         * terminates, so what stands between the two is a run of zeros -- and
+         * the strip below is why the ladder after it has almost nothing left
+         * to do. `str(i + 0.5)` ran 11.3 single-digit steps a call when this
+         * branch had only the single-digit rung; it now runs none. */
         uint32_t last_removed = 0;
+
+        /* Trailing zeros first, without asking the interval anything.
+         *
+         * `vr` scaled exactly, so `vr` *is* the value: a candidate that
+         * differs from it only by dropped zeros is the value too, and reads
+         * back as it whatever the interval turns out to be. There is nothing
+         * to test, so nothing here tests it -- and nothing here has to track
+         * what was dropped either, because a dropped zero is what leaves
+         * `vr_exact` true and `last_removed` zero.
+         *
+         * This is not a corner: measured over `str(i + 0.5)` and
+         * `str(i * 0.1)`, the digits the ladder dropped and the trailing zeros
+         * `vr` arrived with were the same count to two decimal places, 11.30
+         * and 12.91. Four rungs reach fifteen zeros; a sixteenth is possible
+         * and the ladder below takes it, being one value in a great many. */
+        if (vr_exact) {
+            int32_t zeros = 0;
+            if (drop_zeros(8, PYIB_TEN_8, PYIB_INV5_8, PYIB_MAX5_8, &vr, &vp, &vm, &vm_exact)) {
+                zeros += 8;
+            }
+            if (drop_zeros(4, PYIB_TEN_4, PYIB_INV5_4, PYIB_MAX5_4, &vr, &vp, &vm, &vm_exact)) {
+                zeros += 4;
+            }
+            if (drop_zeros(2, PYIB_TEN_2, PYIB_INV5_2, PYIB_MAX5_2, &vr, &vp, &vm, &vm_exact)) {
+                zeros += 2;
+            }
+            if (drop_zeros(1, PYIB_TEN_1, PYIB_INV5_1, PYIB_MAX5_1, &vr, &vp, &vm, &vm_exact)) {
+                zeros += 1;
+            }
+            removed += zeros;
+            vm_legal = accept_bounds && vm_exact;
+        }
+
         for (;;) {
             const uint64_t vp_next = vp / 10000;
             const uint64_t vm_next = vm / 10000;

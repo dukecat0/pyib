@@ -73,6 +73,29 @@ def reciprocal(i: int) -> int:
     return (1 << (pow5bits(i) - 1 + POW5_INV_BITCOUNT)) // 5**i + 1
 
 
+# The rungs the trailing-zero strip in shortest_float.c descends, largest
+# first. Four of them reach fifteen zeros; a sixteenth is possible and is left
+# to the interval ladder that follows, being one value in a great many.
+DROP_RUNGS = (8, 4, 2, 1)
+
+
+def inverse_of_5(k: int) -> int:
+    """5**k's inverse modulo 2**64.
+
+    What it is for: 10**k divides n iff 2**k does and 5**k divides n >> k, and
+    multiplying by this inverse answers the second question and performs the
+    division at once. It maps the multiples of 5**k onto 0..(2**64-1)//5**k in
+    order and everything else above that, so one multiply and one comparison
+    replace a division and a remainder.
+    """
+    return pow(5**k, -1, 1 << 64)
+
+
+def largest_multiple(k: int) -> int:
+    """Where the multiples of 5**k stop under that map."""
+    return ((1 << 64) - 1) // 5**k
+
+
 def checks() -> None:
     """Re-derive what the C file assumes, from the format rather than from here.
 
@@ -114,6 +137,22 @@ def checks() -> None:
         assert 64 <= shift <= 127, (exponent, shift)
     assert max_i + 1 == POW5_TABLE_SIZE, max_i
     assert max_q + 1 == POW5_INV_TABLE_SIZE, max_q
+
+    # The inverse map is a bijection onto exactly the multiples, which is the
+    # whole of the trailing-zero test. Checked over a sample rather than all
+    # 2**64 values: every multiple of 5**k up to a bound, and every value in a
+    # band around each one, which is where a false positive would have to be.
+    for k in DROP_RUNGS:
+        inverse, bound = inverse_of_5(k), largest_multiple(k)
+        for n in list(range(0, 200000)) + [
+            5**k * m + d for m in range(1, 20000) for d in (-1, 0, 1)
+        ]:
+            if not 0 <= n < 1 << 64:
+                continue
+            mapped = n * inverse % (1 << 64)
+            assert (mapped <= bound) == (n % 5**k == 0), (k, n)
+            if n % 5**k == 0:
+                assert mapped == n // 5**k, (k, n)
 
 
 def emit_table(name: str, size: int, entry, out: list[str]) -> None:
@@ -161,7 +200,17 @@ def main() -> int:
         " * values at or above 1, which are divided by one instead. */",
     ]
     emit_table("PYIB_POW5_INV_SPLIT", POW5_INV_TABLE_SIZE, reciprocal, out)
-    out += ["#endif /* PYIB_POW5_TABLES_H */", ""]
+    out += [
+        "/* For dropping k trailing decimal zeros at a stroke: 5**k's inverse",
+        " * modulo 2**64, and the largest value a multiple of 5**k maps to under",
+        " * it. Named rather than tabulated because the divisor has to stay a",
+        " * compile-time constant on the other side. */",
+    ]
+    for k in DROP_RUNGS:
+        out.append(f"#define PYIB_TEN_{k} UINT64_C({10 ** k})")
+        out.append(f"#define PYIB_INV5_{k} UINT64_C({inverse_of_5(k)})")
+        out.append(f"#define PYIB_MAX5_{k} UINT64_C({largest_multiple(k)})")
+    out += ["", "#endif /* PYIB_POW5_TABLES_H */", ""]
     sys.stdout.write("\n".join(out))
     return 0
 
