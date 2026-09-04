@@ -11,6 +11,8 @@
 
 #include "case_tables.h"
 
+#include "shortest_float.h"
+
 #include "pool.h"
 
 #include <float.h>
@@ -1287,27 +1289,35 @@ static int32_t emit_fixed(char *out, const char *digits, int32_t ndigits, int32_
  * `0.3` rather than `0.30000000000000004`, and a sixteen-digit whole number
  * came out in exponent form with digits dropped.
  *
- * Finding the shortest is done by asking libc, not by carrying a float printer:
- * format at a given number of digits, read it back with `strtod`, and see
- * whether the bits survived. That relies on this platform's `snprintf` and
- * `strtod` being correctly rounded, which C requires and glibc and Apple libc
- * both are. Doing it any other way means reimplementing arbitrary-precision
- * decimal conversion.
+ * Finding the shortest is `pyib_shortest_float_digits` in
+ * `runtime/shortest_float.c`, which computes those digits directly. It used to
+ * be done by asking libc -- format at a given number of digits, read it back
+ * with `strtod`, see whether the bits survived, and bisect on the digit count
+ * -- which cost about five `dtoa` and five `strtod` round trips a number: 751
+ * ns a call against 26 ns for `str` of an int, with ~90% of the program inside
+ * libc's number formatting.
  *
- * The search is a bisection over the digit count rather than a walk up from
- * one, because round-tripping is monotonic in precision: a p-digit decimal is
- * also a (p+1)-digit decimal, so the correctly-rounded (p+1)-digit form is
- * never further from `value` than the p-digit one. If p round-trips, every
- * longer p does too, and the shortest can be bisected for. Seventeen
- * significant digits always round-trip, so the search has an answer to start
- * from and only ever narrows.
+ * It was also not quite right, which is the part worth keeping in mind here.
+ * That search asked libc for the decimal *nearest* the value at each length
+ * and tested whether that one reads back. Those are the same question only
+ * while the rounding interval is symmetric, and a power of two's is not -- the
+ * values below it are spaced half as far as the values above -- so for 92 of
+ * the 4094 powers of two the nearest decimal fell outside the narrow side
+ * while the one past it fell inside the wide side, and pyib printed a digit
+ * more than CPython. PERF.md finding 18 has the worked example. Computing the
+ * digits from the interval rather than searching for them is what fixes it,
+ * and the asymmetry is a term in that computation rather than a special case.
  *
- * THE ONE DIVERGENCE. pyib has a single number type, so this cannot tell `42`
- * from `42.0` and prints both as `42` where CPython's float repr says `42.0`.
- * That belongs to the number representation, not to this function; a distinct
- * integer tag is what fixes it. Everything else -- digits, the fixed/exponent
- * threshold, the exponent's shape -- matches CPython exactly, and
- * `tests/fuzz_float_repr.py` checks that over the whole format. */
+ * What is left here is the layout: which of CPython's two shapes the digits go
+ * into, and where the sign and the point land. `digits` is significant digits
+ * only, `decpt` is where the point falls relative to their start, and
+ * everything -- digits, the fixed/exponent threshold, the exponent's shape --
+ * matches CPython exactly, which `tests/fuzz_float_repr.py` checks over the
+ * whole format.
+ *
+ * THE ONE DIVERGENCE THERE WAS. While pyib had a single number type this could
+ * not tell `42` from `42.0` and printed both as `42`. The `Int`/`Float` split
+ * fixed that; the `.0` below is what it bought. */
 int32_t pyib_format_number(char *out, double value) {
     if (value != value) {
         /* CPython renders every NaN as `nan`, sign and payload included. */
@@ -1323,72 +1333,35 @@ int32_t pyib_format_number(char *out, double value) {
         return 4;
     }
 
-    /* Whole numbers under 1e16 are the overwhelming majority of what pyib
-     * prints, and for them the exact integer *is* the shortest form, so the
-     * bisection can be skipped entirely.
+    /* Whole numbers used to be a fast path here, rendered with
+     * `snprintf("%.0f.0")` to skip the bisection. They are no longer: that
+     * `snprintf` is ~150 ns and the general path below is now ~25, so the
+     * special case had become the slow one. Nothing is lost by dropping it,
+     * because the shortest decimal for such a value pads back out to it --
+     * `emit_fixed` takes its `decpt >= ndigits` arm and writes the zeros --
+     * and the padded result could only differ from the exact integer if two
+     * whole numbers rounded to the same double, which cannot happen: doubles
+     * are spaced under 1 apart below 2^53, and above it they are spaced 2
+     * apart and even, so neither neighbour ends in a zero to be shortened
+     * into.
      *
-     * That the two agree is not an approximation. Such a value has at most
-     * sixteen digits, so `decpt <= 16` and emit_fixed takes its `decpt >=
-     * ndigits` arm, which pads the shortest digits back out with zeros and
-     * reconstructs the integer. The padded result could only differ from the
-     * exact value if two whole numbers rounded to the same double, and doubles
-     * are spaced under 1 apart below 2^53; above it they are spaced 2 apart and
-     * are even, so neither neighbour ends in a zero to be shortened into. The
-     * int64_t cast is exact for the same reason the bound is 1e16 < 2^63. */
-    if (value > -1e16 && value < 1e16 && (double)(int64_t)value == value) {
-        /* `.0` for the same reason `emit_fixed` appends one: this is a *float*,
-         * and CPython writes `42.0`. An int never reaches here. */
-        return (int32_t)snprintf(out, PYIB_NUMBER_BUFFER, "%.0f.0", value);
-    }
+     * `signbit` rather than `value < 0` below because negative zero used to be
+     * one of the values that path took, and took its sign from `snprintf`
+     * along with everything else. With it gone the sign has to come from the
+     * bit: CPython prints `repr(-0.0)` as `-0.0`, and -0.0 is not less than
+     * zero. */
 
-    char scratch[PYIB_NUMBER_BUFFER];
-    char best[PYIB_NUMBER_BUFFER];
-    int32_t lo = 0;
-    int32_t hi = 16;
-    bool found = false;
-    while (lo < hi) {
-        int32_t mid = (lo + hi) / 2;
-        snprintf(scratch, sizeof scratch, "%.*e", (int)mid, value);
-        if (strtod(scratch, NULL) == value) {
-            hi = mid;
-            memcpy(best, scratch, sizeof best);
-            found = true;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    if (!found) {
-        /* Nothing shorter survived, so the seventeen-digit form is the answer
-         * and is the one length never probed above. */
-        snprintf(best, sizeof best, "%.16e", value);
-    }
-
-    /* Take `%e` apart: [-]d[.ddd]e[+-]dd. Minimality means no trailing zero can
-     * appear among the digits -- a form ending in one would still round-trip a
-     * digit shorter -- so they are significant as they stand. */
-    const char *p = best;
-    bool negative = *p == '-';
-    if (negative) {
-        p++;
-    }
-    char digits[18];
-    int32_t ndigits = 0;
-    digits[ndigits++] = *p++;
-    if (*p == '.') {
-        p++;
-        while (*p != 'e') {
-            digits[ndigits++] = *p++;
-        }
-    }
-    int32_t decpt = (int32_t)strtol(p + 1, NULL, 10) + 1;
+    char digits[17];
+    int32_t decpt;
+    int32_t ndigits = pyib_shortest_float_digits(value, digits, &decpt);
 
     /* CPython's threshold for going exponential, and it is in terms of the
      * decimal point's position rather than the digit count: 1e16 is `1e+16`
      * but the sixteen-digit 1234567890123456.0 is written out in full. */
     if (decpt <= -4 || decpt > 16) {
-        return emit_exponential(out, digits, ndigits, decpt, negative);
+        return emit_exponential(out, digits, ndigits, decpt, signbit(value));
     }
-    return emit_fixed(out, digits, ndigits, decpt, negative);
+    return emit_fixed(out, digits, ndigits, decpt, signbit(value));
 }
 
 /* A Python `int`, in decimal.
