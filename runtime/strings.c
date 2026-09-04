@@ -15,6 +15,10 @@
 
 #include "pool.h"
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
@@ -328,21 +332,71 @@ void pyib_str_release(double packed) {
  * offset i and indexing is O(1). That is the case for all ASCII, which is what
  * keeps `for c in s` linear.
  */
+/* How many characters `length` bytes of UTF-8 hold.
+ *
+ * A byte begins a character exactly when it is not a continuation byte, and a
+ * continuation byte is 0x80..0xBF -- which read as *signed* is -128..-65. So
+ * the whole test is "greater than -65", one comparison per byte with no
+ * masking and no branch.
+ *
+ * Which is what makes it worth a vector. `pcmpgtb` answers it for sixteen
+ * bytes at once and leaves -1 in each lane that started a character, so
+ * subtracting the result from an accumulator counts them; `psadbw` adds the
+ * accumulator's bytes up at the end. The lanes are bytes, so the accumulator
+ * is drained every 255 chunks before one can wrap.
+ *
+ * Nothing here is past SSE2, which every x86-64 has, so this needs no build
+ * flag and no runtime check. The alternative that suggests itself --
+ * `pmovmskb` and a popcount -- is half the speed unless the build asks for
+ * SSE4.2, because `__builtin_popcount` without it is a dozen instructions.
+ *
+ * clang does vectorise the plain loop, but into a masked add that measured
+ * 11.6 us over 64 KB against 3.1 for this. Measured over lengths 8 to 65536,
+ * ASCII and two-byte alike: 1.3x at 32 bytes, 2.5x at 128, 3.9x at 1 KB and
+ * above, and a fraction slower under 16, where the tail loop does all of it.
+ *
+ * Everything else keeps the plain loop, which is what this file did before and
+ * what clang's own vectoriser already improves on ARM. The NEON equivalent is
+ * the same three instructions -- `vcgtq_s8`, `vsubq_u8`, `vaddlvq_u8` -- and is
+ * left undone rather than written blind: it could not be run here, and a wrong
+ * one is a wrong string length rather than a slow one. */
+static int32_t count_characters(const char *bytes, int32_t length) {
+    int32_t chars = 0;
+    int32_t at = 0;
+#if defined(__SSE2__)
+    const __m128i continuation_bound = _mm_set1_epi8(-65);
+    const __m128i zero = _mm_setzero_si128();
+    while (at + 16 <= length) {
+        __m128i counts = zero;
+        int32_t chunks = 0;
+        while (chunks < 255 && at + 16 <= length) {
+            __m128i chunk = _mm_loadu_si128((const __m128i *)(bytes + at));
+            /* -1 per lane that starts a character, so subtracting adds one. */
+            counts = _mm_sub_epi8(counts, _mm_cmpgt_epi8(chunk, continuation_bound));
+            at += 16;
+            chunks++;
+        }
+        __m128i halves = _mm_sad_epu8(counts, zero);
+        chars += _mm_cvtsi128_si32(halves)
+                 + _mm_cvtsi128_si32(_mm_shuffle_epi32(halves, 0x4E));
+    }
+#endif
+    for (; at < length; at++) {
+        /* Every byte that is not a continuation byte begins a character. */
+        if (((unsigned char)bytes[at] & 0xC0) != 0x80) {
+            chars++;
+        }
+    }
+    return chars;
+}
+
 int32_t pyib_str_char_count(double id) {
     int32_t index = pyib_str_index(id);
     int32_t cached = pyib_string_char_lengths[index];
     if (cached >= 0) {
         return cached;
     }
-    const char *bytes = pyib_string_ptrs[index];
-    int32_t length = pyib_string_lengths[index];
-    int32_t chars = 0;
-    for (int32_t i = 0; i < length; i++) {
-        /* Every byte that is not a continuation byte begins a character. */
-        if (((unsigned char)bytes[i] & 0xC0) != 0x80) {
-            chars++;
-        }
-    }
+    int32_t chars = count_characters(pyib_string_ptrs[index], pyib_string_lengths[index]);
     pyib_string_char_lengths[index] = chars;
     return chars;
 }
