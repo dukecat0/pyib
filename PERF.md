@@ -1863,7 +1863,7 @@ actionable-looking finding. The rule they add up to: a runtime benchmark has to
 match the shape of a program — the same inlining, the same lifetimes, and
 nothing else already resident — or it measures the harness.
 
-### Three attempts at the instruction level, all rejected
+### Four attempts at the instruction level, all rejected
 
 The merge is now the sort, and it is a pure-integer loop with an unpredictable
 branch in it, which is the textbook shape for hand-tuning. Three things were
@@ -1900,8 +1900,36 @@ the sort do not fit where one did.
 an already sorted list, and 0.97x on everything else. In milliseconds that is
 0.11 gained against 0.2 to 1.0 lost, so it goes too.
 
+**Non-temporal stores**, once the sort's remaining cost turned out to be moving
+bytes rather than comparing them. A store-heavy loop is where `movntdq` earns
+its keep: it writes straight to memory and skips the read-for-ownership that an
+ordinary store pays. On a one-way copy of 16-byte elements it does exactly that
+— 0.87 ns an element against 1.16 — which looks like the answer.
+
+It is not, and the reason is the access pattern rather than the instruction.
+The sort ping-pongs: every pass reads back what the last one wrote. Measured
+over eleven passes, which is what a nearly ordered list needs:
+
+```
+                        200k      1M       4M
+ordinary stores      1.20 ns   1.23    1.32   per element moved
+non-temporal stores  1.85      1.92    1.93
+```
+
+1.5x slower everywhere, because skipping the cache wins the write and loses the
+read. This machine also has a 260 MB L3, so even a 4M-element sort is resident
+and nothing was memory-bound to begin with — there was no read-for-ownership
+traffic to save.
+
+**What the ceiling actually is.** Moving one 16-byte element in that pattern
+costs 1.20 ns at best, and the sort spends 2.34 on nearly ordered data, so it is
+already within a factor of two of a bare `memcpy` — there is no factor of four
+hiding in the instructions. The same measurement at eight bytes an element is
+0.53 ns, 2.2x less and linear in the bytes. The lever is the size of the thing
+being moved, and shrinking it is a C change.
+
 What is left at the instruction level is what the earlier findings already
-found: nothing. Both times the gap turned out to be the work being done, not the
+found: nothing. Each time the gap turned out to be the work being done, not the
 instructions doing it.
 
 ### Galloping, and what it turned out not to be for
