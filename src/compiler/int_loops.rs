@@ -136,6 +136,7 @@ pub(crate) fn plan(
         return BTreeMap::new();
     }
     let iterators = iterator_values(func);
+    let sources = iterator_sources(func);
     let mut planned: BTreeMap<ir::BlockId, IntLoop> = BTreeMap::new();
     let mut covered: BTreeSet<ir::BlockId> = BTreeSet::new();
     for header in ir::escape::loop_headers(func) {
@@ -143,7 +144,7 @@ pub(crate) fn plan(
             continue;
         }
         let Some(region) =
-            eligible(func, tags, &iterators, index_loops, module, global_tags, header)
+            eligible(func, tags, &iterators, &sources, index_loops, module, global_tags, header)
         else {
             continue;
         };
@@ -160,6 +161,7 @@ fn eligible(
     func: &ir::Func,
     tags: &ir::tags::TagInfo,
     iterators: &BTreeSet<ir::ValueId>,
+    sources: &HashMap<ir::ValueId, ir::ValueId>,
     index_loops: &HashMap<ir::ValueId, ir::ValueId>,
     module: &str,
     global_tags: &ir::tags::GlobalTags,
@@ -176,6 +178,21 @@ fn eligible(
         return None;
     };
     if index_loops.contains_key(iter) {
+        return None;
+    }
+
+    // Over a **range**, and nothing else. The whole region reads the
+    // iterator's three slots as `start`/`end`/`step` and counts between them,
+    // which for a list's iterator are its index, its length and one -- so a
+    // `for x in xs` taken here would hand the body the *index* and call it the
+    // element. Nothing checked before, because nothing had to: a list's element
+    // had no tag, so `is_int_or_bool` refused the loop a step later. Giving an
+    // attribute or a parameter a real element type is what made a list's
+    // element `Int` and this loop shape reachable for one, and
+    // `tests/for_loop_ir.py` is the program that says so -- `early([4, 5, 6],
+    // 5)` answered `-1` and `leaks([1, 2, 3])` answered `2`, both of them the
+    // index.
+    if sources.get(iter).map(|source| tags.tag(*source)) != Some(ir::tags::Tag::Range) {
         return None;
     }
 

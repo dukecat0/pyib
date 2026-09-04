@@ -86,6 +86,34 @@ static int32_t pyib_set_free_head = -1;
  * hash is `n mod (2^61 - 1)`, which for anything under 2^53 is `n` -- so pyib's
  * ints and bools land where CPython's do without a separate integer path. */
 static int64_t hash_double_cpython(double v) {
+    /* An integral value -- which every pyib `int` and `bool` is, and which is
+     * what a set in a real program mostly holds -- has a closed form, and the
+     * loop below is a slow way of computing it. CPython's hash of an integer is
+     * `n mod (2^61 - 1)` with the sign carried out, and for an integral double
+     * that is exactly what the loop arrives at.
+     *
+     * `2^61 - 1` is a Mersenne modulus, so the reduction is a fold rather than
+     * a division: `2^61 = 1 (mod M)`, so the top bits can be added to the low
+     * ones. `|n| < 2^63` makes the quotient at most 3, so one fold plus one
+     * conditional subtraction is the whole reduction.
+     *
+     * The range test is a pair of comparisons rather than `fabs`, because that
+     * is also what excludes a NaN and an infinity -- both compare false against
+     * everything -- so the cast is always in range. PERF.md finding 15. */
+    if (v >= -9223372036854775808.0 && v < 9223372036854775808.0) {
+        int64_t n = (int64_t)v;
+        if ((double)n == v) {
+            uint64_t magnitude = n < 0 ? -(uint64_t)n : (uint64_t)n;
+            uint64_t x = (magnitude >> PYIB_HASH_BITS) + (magnitude & PYIB_HASH_MODULUS);
+            if (x >= PYIB_HASH_MODULUS) {
+                x -= PYIB_HASH_MODULUS;
+            }
+            int64_t hash = n < 0 ? -(int64_t)x : (int64_t)x;
+            /* -1 is CPython's error sentinel, so no value may hash to it. */
+            return hash == -1 ? -2 : hash;
+        }
+    }
+
     if (!isfinite(v)) {
         if (isinf(v)) {
             return v > 0 ? PYIB_HASH_INF : -PYIB_HASH_INF;
@@ -136,7 +164,9 @@ static int64_t set_hash(double value, int32_t tag) {
     if (tag == PYIB_TAG_INT || tag == PYIB_TAG_FLOAT || tag == PYIB_TAG_BOOL) {
         return hash_double_cpython(value);
     }
-    return (int64_t)(uint32_t)pyib_hash_value(value, tag);
+    /* `pyib_hash_key`, not `pyib_hash_value`: it is the same answer for every
+     * non-numeric tag and takes a string's cached hash without a call. */
+    return (int64_t)pyib_hash_key(value, tag);
 }
 
 /* ---------------------------------------------------------------- id table */

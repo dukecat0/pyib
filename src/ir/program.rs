@@ -41,7 +41,7 @@ use super::tags::{
     ParamTupleElems, ReturnElems, ReturnTags,
     Tag, TagInfo,
 };
-use super::types::{BinOp, Func, Inst, Terminator, ValueId};
+use super::types::{BinOp, Func, Inst, StarCallee, Terminator, ValueId};
 use super::verify::{verify_func, VerifyError};
 use crate::compiler::CodeUnit;
 
@@ -385,11 +385,27 @@ impl Program {
         program.globals = globals;
         program.global_elems = global_elems;
         let hidden = program.hidden_callees(units, symbols);
+        // Which method names dispatch only to call sites this pass can see, so
+        // a method's parameters can be inferred at all. Structural like
+        // `hidden_callees`, so it is computed once outside the fixpoint.
+        let closed = program.closed_methods(units, &lowered, symbols);
         // Which parameters a callee may change the contents of. Structural --
         // no tag is read to answer it -- so it is computed once here rather
         // than inside the fixpoint below, and every round of that fixpoint
         // reads the same answer.
         program.param_mutations = infer_param_mutations(&lowered, symbols);
+        // Every instance attribute, seeded `Bottom`. The attribute join is in
+        // the fixpoint below rather than after it, because it is one side of a
+        // cycle the parameter pass is the other side of -- see `attr_seed`.
+        //
+        // Kept as the seed for *every* round rather than handing each round the
+        // last one's answer: the attribute pass ascends from `Bottom` on its
+        // own, and what a later round has that an earlier one did not is better
+        // parameters, not a better starting point. Feeding it its own output
+        // would shrink the set of names it may answer for, round on round, and
+        // a name one round gave up on could never come back.
+        let attr_names = tags::attr_seed(&lowered, symbols);
+        program.attrs = attr_names.clone();
         // Returns and parameters are mutually dependent and have to be solved
         // together, not in sequence. `def child_of(p, name): return p / name`
         // returns a path only once `p` is known to be one, and `p` is known only
@@ -414,6 +430,8 @@ impl Program {
                 &program.param_callees,
                 &program.param_mutations,
                 &hidden,
+                &program.attrs,
+                &closed,
                 &ReturnTags::new(),
                 &ReturnElems::new(),
                 symbols,
@@ -426,6 +444,8 @@ impl Program {
                 &return_elems,
                 &program.param_mutations,
                 &hidden,
+                &closed,
+                &program.attrs,
                 symbols,
             );
             // Globals are in the fixpoint for the same reason returns and
@@ -438,6 +458,33 @@ impl Program {
             // `Top` is discarded rather than frozen.
             let (globals, global_elems) =
                 tags::infer_global_tags_with_symbols(&lowered, &returns, symbols);
+            // What each instance attribute holds. In the fixpoint rather than
+            // after it, because it is one side of a cycle the other passes are
+            // the other side of: `square.move(self.color)` gives `move`'s
+            // parameter the tag of the attribute `color`, and `self.color =
+            // color` gives the attribute the tag of the parameter. Run once at
+            // the end, each reads `Top` for the other and the pair settles on
+            // nothing -- which is what every attribute of every class in an
+            // object-shaped program was doing.
+            //
+            // Rebuilt from scratch each round like the globals, and seeded with
+            // the previous round's answer, so a round can only narrow what an
+            // all-`Top` first round claimed. That direction is what keeps it
+            // sound: every round's input over-approximates, so every round's
+            // output does.
+            let attrs = tags::infer_attr_tags(
+                &lowered,
+                &globals,
+                &global_elems,
+                &params,
+                &param_elems,
+                &program.param_mutations,
+                &returns,
+                &return_elems,
+                &attr_names,
+                &closed,
+                symbols,
+            );
             if returns == program.returns
                 && params == program.params
                 && param_elems == program.param_elems
@@ -446,6 +493,7 @@ impl Program {
                 && return_elems == program.return_elems
                 && globals == program.globals
                 && global_elems == program.global_elems
+                && attrs == program.attrs
             {
                 break;
             }
@@ -457,25 +505,15 @@ impl Program {
             program.param_callees = param_callees;
             program.globals = globals;
             program.global_elems = global_elems;
+            program.attrs = attrs;
         }
-
-        // What each instance attribute holds, over the whole program. Last of
-        // the interprocedural facts and outside the fixpoint above: a store's
-        // value is nearly always a constant, a call, a global or a parameter,
-        // and all four are settled by now. An attribute assigned from *another*
-        // attribute reads `Top` on the round that decides it, which is the
-        // precision this ordering costs and the reason it is not more.
-        program.attrs = tags::infer_attr_tags(
-            &lowered,
-            &program.globals,
-            &program.global_elems,
-            &program.params,
-            &program.param_elems,
-            &program.param_mutations,
-            &program.returns,
-            &program.return_elems,
-            symbols,
-        );
+        // An attribute still `Bottom` is one every store to it gave up on, and a
+        // parameter still `Bottom` is one no call site reaches. Both claim
+        // nothing, and dropping them is what makes a reader see `Top`. Done
+        // here rather than inside either pass because `Bottom` is the seed the
+        // fixpoint ascends from -- see `attr_seed`.
+        program.attrs.settle();
+        program.params.retain(|_, tag| *tag != Tag::Bottom);
 
         // The per-unit pass again, this time kept. The parameter fixpoint ran it
         // once per round and discarded the results; the last round's answer is
@@ -499,6 +537,7 @@ impl Program {
                 &program.returns,
                 &program.return_elems,
                 &program.attrs,
+                &closed,
                 symbols,
             );
             if let Lowered::Ok { func, tags, .. } = &mut program.entries[position].lowered {
@@ -599,6 +638,145 @@ impl Program {
             }
         }
         hidden
+    }
+
+    /// Bare method names whose every call site this pass can see, mapped to the
+    /// units that implement them.
+    ///
+    /// A method call names no callee -- that is what dispatch is -- so
+    /// `infer_param_tags` had no rule for one, and every parameter of every
+    /// method in the program stayed `Top`. That is what an object-shaped program
+    /// costs: `self.pos = pos` stores a `Top`, so `AttrTags` reads `Top` for
+    /// `pos`, so `a.pos != b.pos` compares two runtime tags through
+    /// `pyib_deep_equal` and `self.ledges += 1` cannot be an integer add.
+    ///
+    /// The answer is keyed by the *name* rather than by a class, for the reason
+    /// `AttrTags` and `Symbols::generator_methods` already are: `Tag::Object` is
+    /// classless, so a receiver names no class, and the join over every
+    /// implementation of the name is the only sound answer available. It is an
+    /// over-approximation twice over -- a subclass inheriting the method is
+    /// covered because the base's unit is in the list, and `xs.append(x)` on a
+    /// list joins into a user class's `append` if the program has one -- and
+    /// both directions only ever widen a parameter, which is the safe way to be
+    /// wrong.
+    ///
+    /// Soundness is the visibility of the *callers*, and the rest of this
+    /// function is the list of ways a caller hides:
+    ///
+    /// * a unit that did not lower, which can call anything it mentions -- the
+    ///   same rule `hidden_callees` applies to a named function. A unit with no
+    ///   instructions cannot be asked at all (the source frontend keeps none),
+    ///   and one of those closes nothing.
+    /// * a dunder, which the *runtime* calls: `__eq__` from a dict probe,
+    ///   `__repr__` from the printer. Those callers are not in any IR.
+    ///   `__init__` is the exception -- nothing in the runtime constructs -- and
+    ///   it has a call site of its own in `Construct`.
+    /// * a name read as a value rather than called (`GetAttr`), reached through
+    ///   `super()`, or handed a star call: three callers with no argument list.
+    /// * a class carried as a value (`ClassRef`), or an exception built
+    ///   (`MakeExc`), either of which reaches an `__init__` through a path with
+    ///   no argument list here.
+    /// * a generator method, which is built rather than called.
+    fn closed_methods(
+        &self,
+        units: &[CodeUnit],
+        lowered: &[(String, Func)],
+        symbols: &Symbols,
+    ) -> HashMap<String, Vec<String>> {
+        let mut hidden: HashSet<String> = HashSet::new();
+        for unit in units {
+            if matches!(self.get(&unit.name), Some(Lowered::Ok { .. })) {
+                continue;
+            }
+            if unit.instructions.is_empty() {
+                return HashMap::new();
+            }
+            for instruction in &unit.instructions {
+                // The opcodes that *read* a name. A class body stores its own
+                // methods with `STORE_NAME`, so counting a store would refuse
+                // every method in the program -- a class body is exactly the
+                // kind of unit that does not lower.
+                if !matches!(
+                    instruction.opname.as_str(),
+                    "LOAD_GLOBAL"
+                        | "LOAD_NAME"
+                        | "LOAD_DEREF"
+                        | "LOAD_ATTR"
+                        | "LOAD_METHOD"
+                        | "LOAD_SUPER_ATTR"
+                ) {
+                    continue;
+                }
+                if let Some(name) = extract_name(instruction) {
+                    hidden.insert(name);
+                }
+            }
+        }
+
+        // Whether any exception the program raises could run an `__init__` this
+        // pass cannot see the arguments of. `MakeExc`'s class is a value rather
+        // than a name, so which class it builds is not answerable here -- but
+        // if no *exception* class in the program defines an `__init__` at all,
+        // no `MakeExc` can reach one, and raising is not a caller.
+        let exception_init = lowered.iter().any(|(_, func)| {
+            let Some((module, scope)) = func.name.split_once(':') else {
+                return false;
+            };
+            let Some(owner) = scope.strip_suffix(".__init__") else {
+                return false;
+            };
+            symbols.is_exception_class(module, owner)
+        });
+        let mut builds_exception = false;
+        for (_, func) in lowered {
+            for block in &func.blocks {
+                for inst in &block.insts {
+                    match inst {
+                        Inst::GetAttr { name, .. } | Inst::CallSuper { name, .. } => {
+                            hidden.insert(name.clone());
+                        }
+                        Inst::ClassRef { .. } => {
+                            hidden.insert("__init__".to_owned());
+                        }
+                        Inst::MakeExc { .. } => builds_exception = true,
+                        Inst::CallStar { callee: StarCallee::Static(callee), .. } => {
+                            if let Some(method) = method_name_of(callee, symbols) {
+                                hidden.insert(method);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if builds_exception && exception_init {
+            hidden.insert("__init__".to_owned());
+        }
+
+        let mut methods: HashMap<String, Vec<String>> = HashMap::new();
+        for (_, func) in lowered {
+            let Some(method) = method_name_of(&func.name, symbols) else {
+                continue;
+            };
+            if method.starts_with("__") && method.ends_with("__") && method != "__init__" {
+                continue;
+            }
+            if symbols.is_generator_method(&method) {
+                continue;
+            }
+            // `@staticmethod` binds nothing and `@classmethod` binds the
+            // receiver's class, so neither one's parameter 0 is the receiver --
+            // which is the rule the join below applies. `Ticket.build`'s `cls`
+            // read `Object` and the `cls("plain")` inside it stopped being a
+            // construction; `tests/inheritance.py` is the program that says so.
+            if symbols.is_unbound_method(&method) {
+                continue;
+            }
+            methods.entry(method).or_default().push(func.name.clone());
+        }
+        methods.retain(|name, _| !hidden.contains(name));
+        methods
     }
 
     fn get(&self, unit: &str) -> Option<&Lowered> {
@@ -957,6 +1135,8 @@ fn infer_return_tags(
     param_callees: &ParamCallees,
     param_mutations: &ParamMutations,
     hidden_callees: &HashSet<String>,
+    attrs: &tags::AttrTags,
+    methods: &tags::MethodTargets,
     seed: &ReturnTags,
     seed_elems: &ReturnElems,
     symbols: &Symbols,
@@ -1006,7 +1186,8 @@ fn infer_return_tags(
                 param_mutations,
                 &returns,
                 &return_elems,
-                &tags::AttrTags::new(),
+                attrs,
+                methods,
                 symbols,
             );
             for block in &func.blocks {
@@ -1172,6 +1353,16 @@ fn binding_of(qualname: &str) -> &str {
     qualname.rsplit(':').next().unwrap_or(qualname)
 }
 
+/// The bare method name a unit qualname ends in, when the unit is a method.
+///
+/// `__main__:Square.find` is `find`; `__main__:outer.<locals>.inner` is not a
+/// method, and neither is a unit whose owner is not a class.
+fn method_name_of(qualname: &str, symbols: &Symbols) -> Option<String> {
+    let (module, scope) = qualname.split_once(':')?;
+    let (owner, method) = scope.rsplit_once('.')?;
+    symbols.is_class(&format!("{module}:{owner}")).then(|| method.to_owned())
+}
+
 /// The module a qualified name lives in.
 fn module_of(qualname: &str) -> &str {
     match qualname.split_once(':') {
@@ -1188,6 +1379,8 @@ fn infer_param_tags(
     return_elems: &ReturnElems,
     param_mutations: &ParamMutations,
     hidden_callees: &HashSet<String>,
+    methods: &tags::MethodTargets,
+    attrs: &tags::AttrTags,
     symbols: &Symbols,
 ) -> (ParamTags, ParamElems, ParamTupleElems, ParamCallees) {
     // The lattice has finite height; the bound only stops a malformed graph
@@ -1230,6 +1423,10 @@ fn infer_param_tags(
     // The names whose every reference the pass can follow. Structural, so it is
     // computed once rather than per round.
     let followable = followable_functions(lowered, hidden_callees);
+    // How many parameters each callee has, so a call that fills fewer of them
+    // than that can say so. See `join_argument`'s caller.
+    let param_counts: HashMap<&str, usize> =
+        lowered.iter().map(|(_, func)| (func.name.as_str(), func.param_count)).collect();
     for (_, func) in lowered {
         let seed = if hidden_callees.contains(&func.name) {
             Tag::Top
@@ -1280,7 +1477,8 @@ fn infer_param_tags(
                 param_mutations,
                 returns,
                 return_elems,
-                &tags::AttrTags::new(),
+                attrs,
+                methods,
                 symbols,
             );
             for block in &func.blocks {
@@ -1290,29 +1488,105 @@ fn infer_param_tags(
                     // the callee value can be, and only when the pass can name
                     // them *all* and can follow every reference to each -- see
                     // `followable_functions`.
-                    let (targets, args): (Vec<String>, &Vec<ValueId>) = match inst {
-                        Inst::CallStatic { func: callee, args, .. } => {
+                    //
+                    // `keywords` is how many of the trailing `args` a keyword
+                    // names, and `receiver` is the value filling parameter 0
+                    // when the call has one that is not in `args` -- a method's
+                    // `self`, and the instance a `Construct` is building.
+                    let (targets, args, keywords, receiver): (
+                        Vec<String>,
+                        &Vec<ValueId>,
+                        usize,
+                        Option<ValueId>,
+                    ) = match inst {
+                        Inst::CallStatic { func: callee, args, kwnames, .. } => {
                             let qualname = symbols.resolve(module, callee);
                             if !symbols.is_static_callee(&qualname) {
                                 continue;
                             }
-                            (vec![qualname], args)
+                            (vec![qualname], args, kwnames.len(), None)
                         }
                         Inst::CallValue { callee, args, kwnames, .. } if kwnames.is_empty() => {
                             match tags.callees_of(*callee) {
                                 Some(names)
                                     if names.iter().all(|name| followable.contains(name)) =>
                                 {
-                                    (names.iter().cloned().collect(), args)
+                                    (names.iter().cloned().collect(), args, 0, None)
                                 }
                                 _ => continue,
                             }
                         }
+                        // Dispatch, so the targets are every implementation of
+                        // the name -- and only when `closed_methods` could see
+                        // that every caller is one of these.
+                        Inst::CallMethod { obj, name, args, kwnames, .. } => {
+                            // A receiver the lattice settled as a builtin --
+                            // a set, a list, a string -- dispatches to that
+                            // type's method, never to a user class's. Without
+                            // this, `hash_set.add(self.hash)` would hand its
+                            // argument to `EmptySet.add`, because both are
+                            // called `add` and the targets are keyed by name.
+                            if !tags.tag(*obj).could_be_object() {
+                                continue;
+                            }
+                            match methods.get(name) {
+                                Some(targets) => {
+                                    (targets.clone(), args, kwnames.len(), Some(*obj))
+                                }
+                                None => continue,
+                            }
+                        }
+                        // `__init__`, whose receiver is the instance being
+                        // built. The class is named here, so the target is
+                        // exact -- unless the class inherits its `__init__`,
+                        // which this cannot resolve and which falls back to
+                        // every implementation of the name.
+                        Inst::Construct { dst, class, args, kwnames } => {
+                            let Some(every) = methods.get("__init__") else {
+                                continue;
+                            };
+                            let own = format!("{}.__init__", symbols.resolve(module, class));
+                            let targets = if every.contains(&own) {
+                                vec![own]
+                            } else {
+                                every.clone()
+                            };
+                            (targets, args, kwnames.len(), Some(*dst))
+                        }
                         _ => continue,
                     };
+                    // A keyword argument fills a parameter this pass cannot
+                    // name, so only the leading positional ones are placed.
+                    let positional = args.len() - keywords;
+                    let offset = usize::from(receiver.is_some());
                     for qualname in &targets {
-                    for (index, arg) in args.iter().enumerate() {
-                        let tag = tags.tag(*arg);
+                    let count = param_counts
+                        .get(qualname.as_str())
+                        .copied()
+                        .unwrap_or(offset + positional);
+                    // Which value fills which parameter. `None` is a parameter
+                    // this call site fills with something the pass cannot see:
+                    // a keyword argument, whose position it does not work out,
+                    // or one taking its *default*, whose value is not in the IR
+                    // at all -- the emitter fills those in at the call site.
+                    // Both have to widen the parameter to `Top`, or `def f(x=1)`
+                    // called once as `f("a")` and once as `f()` leaves `x`
+                    // reading `Str` for a parameter that also holds `1`.
+                    let mut bound: Vec<(usize, Option<ValueId>)> = Vec::new();
+                    if let Some(obj) = receiver {
+                        bound.push((0, Some(obj)));
+                    }
+                    for (index, arg) in args.iter().take(positional).enumerate() {
+                        bound.push((index + offset, Some(*arg)));
+                    }
+                    for index in (offset + positional)..count {
+                        bound.push((index, None));
+                    }
+                    for (index, arg) in bound {
+                        let tag = match arg {
+                            Some(arg) => tags.tag(arg),
+                            None => Tag::Top,
+                        };
                         // A value with no tag yet claims nothing: joining it in
                         // is a no-op, and it is revisited next round.
                         if tag == Tag::Bottom {
@@ -1334,7 +1608,7 @@ fn infer_param_tags(
                         // caller, so by the end of the pass `element_of` is
                         // `None` for every argument. What the callee's parameter
                         // holds is the view from *before* that clearing.
-                        let element = tags.element_at_call(*arg);
+                        let element = arg.and_then(|arg| tags.element_at_call(arg));
                         match elem_seen.entry(key.clone()) {
                             std::collections::hash_map::Entry::Vacant(slot) => {
                                 slot.insert(element);
@@ -1351,7 +1625,7 @@ fn infer_param_tags(
                         // caller could size. No `_at_call` twin is needed: a
                         // tuple is immutable, so handing one on cannot change
                         // what is in it.
-                        let shape = tags.tuple_of(*arg).map(<[Tag]>::to_vec);
+                        let shape = arg.and_then(|arg| tags.tuple_of(arg).map(<[Tag]>::to_vec));
                         match round_tuples.entry(key.clone()) {
                             std::collections::hash_map::Entry::Vacant(slot) => {
                                 slot.insert(shape);
@@ -1365,7 +1639,7 @@ fn infer_param_tags(
                         // And which functions the argument can be, united over
                         // the call sites rather than agreed: a parameter two
                         // callers hand two different functions holds either.
-                        let names = tags.callees_of(*arg).cloned();
+                        let names = arg.and_then(|arg| tags.callees_of(arg).cloned());
                         match round_callees.entry(key) {
                             std::collections::hash_map::Entry::Vacant(slot) => {
                                 slot.insert(names);
@@ -1397,18 +1671,27 @@ fn infer_param_tags(
             break;
         }
     }
-    // A parameter still `Bottom` is one no static call site reaches. Drop it, so
-    // codegen's `Top` default applies rather than a spurious "unreachable".
-    params.retain(|_, tag| *tag != Tag::Bottom);
+    // A parameter still `Bottom` is one no call site has reached *yet*. It is
+    // kept as `Bottom` rather than dropped, because this pass runs inside the
+    // interprocedural fixpoint and a dropped entry reads `Top` -- which is a
+    // ceiling, and one that pins the attribute join on the other side of the
+    // cycle at `Top` with it. `Program::analyze` drops them once the fixpoint
+    // has settled, so codegen still sees the `Top` default rather than a
+    // spurious "unreachable".
+    let settled: HashSet<(String, usize)> = params
+        .iter()
+        .filter(|(_, tag)| **tag != Tag::Bottom)
+        .map(|(key, _)| key.clone())
+        .collect();
     let mut param_elems = elems_of(&elem_seen);
-    // A parameter no static call reaches has no tag either, so it can claim no
+    // A parameter no call reaches has no tag either, so it can claim no
     // element type: the two maps have to agree about which parameters are
     // known at all.
-    param_elems.retain(|key, _| params.contains_key(key));
+    param_elems.retain(|key, _| settled.contains(key));
     let mut param_tuples = tuples_of(&tuple_seen);
-    param_tuples.retain(|key, _| params.contains_key(key));
+    param_tuples.retain(|key, _| settled.contains(key));
     let mut param_callees = callee_sets_of(&callee_seen);
-    param_callees.retain(|key, _| params.contains_key(key));
+    param_callees.retain(|key, _| settled.contains(key));
     (params, param_elems, param_tuples, param_callees)
 }
 

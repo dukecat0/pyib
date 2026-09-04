@@ -121,7 +121,55 @@ pub type ParamMutations = HashSet<(String, usize)>;
 /// A name is absent -- and so reads `Top` -- when anything other than a store
 /// could produce it: a method, a property, a class constant, or a name some
 /// builtin type reads as an attribute. See `infer_attr_tags`.
-pub type AttrTags = HashMap<String, Tag>;
+/// The units a bare method name can dispatch to, for the names whose every call
+/// site is visible. Built by `Program::closed_methods`.
+pub type MethodTargets = HashMap<String, Vec<String>>;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AttrTags {
+    tags: HashMap<String, Tag>,
+    /// The element type of an attribute that holds a sequence, joined over
+    /// every store and every `append` in the program, and absent when anything
+    /// could put something else in -- `GlobalElems`' rules, applied to a name
+    /// rather than to a module binding.
+    ///
+    /// Read only when the attribute's own tag is a sequence, which is what
+    /// makes joining the stores enough: an attribute two classes disagree about
+    /// is `Top`, and a `Top` attribute never reaches this map's answer.
+    elems: HashMap<String, Tag>,
+}
+
+impl AttrTags {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// What the attribute holds, or `None` where this pass claims nothing.
+    pub fn tag(&self, name: &str) -> Option<Tag> {
+        self.tags.get(name).copied()
+    }
+
+    /// What a sequence attribute holds *elements* of, on the same terms.
+    pub fn element(&self, name: &str) -> Option<Tag> {
+        self.elems.get(name).copied()
+    }
+
+    /// Drop the names the fixpoint never settled, so a reader sees `Top`.
+    ///
+    /// `Bottom` is the seed the fixpoint ascends from -- see `attr_seed` -- so
+    /// it survives every round and means "nothing has claimed this yet". Once
+    /// the rounds stop, nothing ever will.
+    pub fn settle(&mut self) {
+        self.tags.retain(|_, tag| *tag != Tag::Bottom);
+        self.elems.retain(|_, tag| *tag != Tag::Bottom);
+        let named: HashSet<&String> = self.tags.keys().collect();
+        let orphans: Vec<String> =
+            self.elems.keys().filter(|name| !named.contains(name)).cloned().collect();
+        for name in orphans {
+            self.elems.remove(&name);
+        }
+    }
+}
 
 /// What a value is known to be.
 ///
@@ -325,61 +373,299 @@ pub fn infer_attr_tags(
     param_mutations: &ParamMutations,
     returns: &ReturnTags,
     return_elems: &ReturnElems,
+    seed: &AttrTags,
+    methods: &MethodTargets,
     symbols: &Symbols,
 ) -> AttrTags {
-    let mut attrs = AttrTags::new();
+    // The working set is the seed's own names: `attr_seed` decided, before any
+    // tag was read, which names a store can be the only source of, and every
+    // round since has carried that set forward minus the ones it had to give
+    // up. A name outside it is missing from the map, and `GetAttr` reads `Top`
+    // for a missing name -- which is what "this pass claims nothing" means.
+    let mut attrs: AttrTags = seed.clone();
+    // The names whose element type nothing may claim: one place mutating the
+    // sequence behind the join's back is enough, and the read that would be
+    // wrong is usually somewhere else entirely. `GlobalElems` computes exactly
+    // this for a module binding; the rules are that function's, applied to an
+    // attribute name. Structural, so it is settled once rather than per round.
+    let unnamed: HashSet<String> = units
+        .iter()
+        .flat_map(|(_, func)| attrs_with_unnamed_mutations(func))
+        .collect();
+    for name in &unnamed {
+        attrs.elems.remove(name);
+    }
+    // The lattice has height four; the bound only stops a malformed program
+    // spinning, matching every other fixpoint here.
+    const MAX_PASSES: usize = 8;
+    // Recorded per round and applied once the rounds stop, never in the middle
+    // of them: on the first round nothing has a tag yet, so *every* name looks
+    // unsettled, and dropping one there would drop it for good.
+    let mut unsettled: HashSet<String> = HashSet::new();
+    let mut unnamed_stores: HashSet<String> = HashSet::new();
+    for _ in 0..MAX_PASSES {
+        unsettled.clear();
+        unnamed_stores.clear();
+        let mut next = AttrTags {
+            tags: attrs.tags.keys().map(|name| (name.clone(), Tag::Bottom)).collect(),
+            elems: attrs.elems.keys().map(|name| (name.clone(), Tag::Bottom)).collect(),
+        };
+        for (module, func) in units {
+            let tags = infer_tags_full_with_symbols(
+                func,
+                module,
+                globals,
+                global_elems,
+                params,
+                param_elems,
+                // This reads only what a `SetAttr` stores, which neither a
+                // tuple shape nor a devirtualised callee reaches.
+                &ParamTupleElems::new(),
+                &ParamCallees::new(),
+                param_mutations,
+                returns,
+                return_elems,
+                &attrs,
+                methods,
+                symbols,
+            );
+            // What this unit *adds* to a sequence attribute, which no store
+            // names: `self.history = []` is the only store, so a join built
+            // from stores alone would say the list holds nothing however many
+            // positions `self.history.append(pos)` puts in it.
+            for (name, element) in attr_element_joins(func, &tags) {
+                if let Some(entry) = next.elems.get_mut(&name) {
+                    *entry = entry.join(element);
+                }
+            }
+            for block in &func.blocks {
+                for inst in &block.insts {
+                    let Inst::SetAttr { name, val, .. } = inst else {
+                        continue;
+                    };
+                    // The element type, joined the same way as the tag below.
+                    // A store of a sequence whose elements this pass cannot name
+                    // gives the name up: joining only the stores it *can* name
+                    // would answer `Str` for an attribute another store fills
+                    // with ints.
+                    if next.elems.contains_key(name) {
+                        match tags.element_of(*val) {
+                            Some(element) if element != Tag::Bottom => {
+                                let entry = next.elems.get_mut(name).expect("checked above");
+                                *entry = entry.join(element);
+                            }
+                            // An empty literal names no element and adds none:
+                            // `self.neighbours = []` says nothing about what
+                            // the appends later put in it, and the appends are
+                            // joined in above.
+                            Some(_) => {}
+                            None if matches!(tags.tag(*val), Tag::List | Tag::Tuple) => {
+                                unnamed_stores.insert(name.clone());
+                            }
+                            None => {}
+                        }
+                    }
+                    let Some(entry) = next.tags.get_mut(name) else {
+                        continue;
+                    };
+                    let tag = tags.tag(*val);
+                    // A store whose value no rule reached gives the *name* up,
+                    // and gives it up for good -- it is dropped here, so it is
+                    // not in the next round's working set and every reader sees
+                    // `Top` from now on. A class with `self.best = None` in
+                    // `__init__` and `node.best = child` somewhere the pass
+                    // cannot follow must not read `None` for an attribute that
+                    // holds an instance. Codon's `go` is that program, and the
+                    // wrong answer was a compile refusal on `self.bestchild.pos`
+                    // -- loud, but wrong.
+                    if tag == Tag::Bottom {
+                        unsettled.insert(name.clone());
+                        continue;
+                    }
+                    *entry = entry.join(tag);
+                }
+            }
+        }
+        // Only ever widens within the working set, so equality is the fixpoint.
+        if next == attrs {
+            break;
+        }
+        attrs = next;
+    }
+    // A name a store gave up on claims nothing at all; one whose *elements* a
+    // store could not name keeps its tag and loses only the element type.
+    attrs.tags.retain(|name, _| !unsettled.contains(name));
+    attrs.elems.retain(|name, _| !unsettled.contains(name) && !unnamed_stores.contains(name));
+
+    attrs
+}
+
+/// Attribute names this unit could change the elements of without saying what
+/// it put in.
+///
+/// `globals_with_unnamed_mutations`, keyed by attribute name instead of by
+/// module binding, and with the same rules -- a method that is not provably
+/// element-preserving, a subscript store, handing the sequence to a callee,
+/// aliasing it into a local or a global, or returning it. Keying by *name*
+/// rather than by receiver is what makes an alias through another instance
+/// (`self.board.squares.append(x)`) a mutation of `squares` like any other.
+fn attrs_with_unnamed_mutations(func: &Func) -> HashSet<String> {
+    let mut attr_of: HashMap<ValueId, &str> = HashMap::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let Inst::GetAttr { dst, name, .. } = inst {
+                attr_of.insert(*dst, name.as_str());
+            }
+        }
+    }
+    let mut unnamed: HashSet<String> = HashSet::new();
+    if attr_of.is_empty() {
+        return unnamed;
+    }
+    let mut poison = |value: &ValueId, unnamed: &mut HashSet<String>| {
+        if let Some(name) = attr_of.get(value) {
+            unnamed.insert((*name).to_owned());
+        }
+    };
+    for block in &func.blocks {
+        for inst in &block.insts {
+            match inst {
+                Inst::CallMethod { obj, name, .. } => match name.as_str() {
+                    "append" | "extend" | "sort" | "reverse" | "pop" | "remove" | "clear"
+                    | "index" | "count" | "copy" | "keys" | "values" | "items" | "get" => {}
+                    _ => poison(obj, &mut unnamed),
+                },
+                // `xs[i] = v` is *not* here: it names what goes in, so it is a
+                // join below rather than a mutation with no name -- which is
+                // the whole difference between `self.empties[i] = pos` being
+                // readable and not. A slice store puts a whole sequence in and
+                // this scan reads no tags, so it stays a refusal.
+                Inst::SetSlice { container, .. } => poison(container, &mut unnamed),
+                _ => {}
+            }
+            // A builtin is left out: not one of them mutates a sequence it is
+            // given -- `list` and `sorted` copy, `len` and `sum` read -- and
+            // counting `len(square.neighbours)` as an unnamed mutation is what
+            // took the element type off an attribute the program only reads.
+            // A stdlib call is not left out: `random.shuffle(xs)` is one.
+            if !matches!(inst, Inst::CallBuiltin { .. }) {
+                for argument in mutable_arguments(inst) {
+                    poison(argument, &mut unnamed);
+                }
+            }
+            match inst {
+                Inst::StoreGlobal { val, .. } | Inst::StoreLocal { val, .. } => {
+                    poison(val, &mut unnamed)
+                }
+                // Storing one attribute into another aliases the sequence under
+                // a second name, and this pass follows neither name's mutations
+                // to the other.
+                Inst::SetAttr { val, .. } => poison(val, &mut unnamed),
+                _ => {}
+            }
+        }
+        if let Terminator::Return(value) = &block.term {
+            poison(value, &mut unnamed);
+        }
+    }
+    unnamed
+}
+
+/// What each sequence attribute this unit adds to is thereby known to hold.
+///
+/// `global_element_joins` for an attribute name: `append` and `extend` say what
+/// goes in, and joining it is what gives `self.history = []` filled by
+/// `self.history.append(pos)` an element type at all.
+fn attr_element_joins(func: &Func, tags: &TagInfo) -> Vec<(String, Tag)> {
+    let mut attr_of: HashMap<ValueId, &str> = HashMap::new();
+    for block in &func.blocks {
+        for inst in &block.insts {
+            if let Inst::GetAttr { dst, name, .. } = inst {
+                attr_of.insert(*dst, name.as_str());
+            }
+        }
+    }
+    let mut found: Vec<(String, Tag)> = Vec::new();
+    if attr_of.is_empty() {
+        return found;
+    }
+    let mut claim = |value: &ValueId, element: Tag, found: &mut Vec<(String, Tag)>| {
+        // `Bottom` claims nothing, exactly as it does in the store join: the
+        // value has no tag *yet*, and the round after this one will have it.
+        if element == Tag::Bottom {
+            return;
+        }
+        if let Some(name) = attr_of.get(value) {
+            found.push(((*name).to_owned(), element));
+        }
+    };
+    for block in &func.blocks {
+        for inst in &block.insts {
+            match inst {
+                Inst::CallMethod { obj, name, args, .. } if name == "append" => {
+                    if let Some(value) = args.first() {
+                        claim(obj, tags.tag(*value), &mut found);
+                    }
+                }
+                Inst::CallMethod { obj, name, args, .. } if name == "extend" => {
+                    // Only when the source's element type is known; an unknown
+                    // one is what `attrs_with_unnamed_mutations` is for.
+                    if let Some(source) = args.first() {
+                        if let Some(element) = tags.element_of(*source) {
+                            claim(obj, element, &mut found);
+                        }
+                    }
+                }
+                // `self.empties[i] = pos` says what the sequence now holds as
+                // plainly as an append does.
+                Inst::SetSubscript { container, value, .. } => {
+                    claim(container, tags.tag(*value), &mut found)
+                }
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// Every instance attribute the program stores, seeded `Bottom`.
+///
+/// The starting point of the attribute fixpoint, and the reason it can start
+/// anywhere but `Top`. A name is in here unless something other than a store to
+/// an instance could produce it -- see `AttrTags` for that list -- and the
+/// three exclusions are structural, so they are settled once, here, rather than
+/// on every round.
+///
+/// `Bottom` is "no store counted yet", the same seed `infer_param_tags` gives a
+/// parameter, and for the same reason: an attribute and a parameter can each be
+/// the other's only source. `square.move(self.color)` gives `move`'s parameter
+/// the tag of the attribute `color`, and `self.color = color` gives the
+/// attribute the tag of the parameter. Start both at `Top` and the pair is
+/// already a fixpoint, one that answers nothing; start at `Bottom` and the
+/// `EMPTY` also stored there carries the pair to `Int`.
+pub fn attr_seed(units: &[(String, Func)], symbols: &Symbols) -> AttrTags {
     let mut refused: HashSet<String> = HashSet::new();
-    for (module, func) in units {
-        let tags = infer_tags_full_with_symbols(
-            func,
-            module,
-            globals,
-            global_elems,
-            params,
-            param_elems,
-            // `infer_attr_tags` runs after the parameter fixpoint and reads
-            // only what a `SetAttr` stores, which neither a tuple shape nor a
-            // devirtualised callee reaches.
-            &ParamTupleElems::new(),
-            &ParamCallees::new(),
-            param_mutations,
-            returns,
-            return_elems,
-            &AttrTags::new(),
-            symbols,
-        );
+    let mut stored: HashSet<String> = HashSet::new();
+    for (_, func) in units {
         for block in &func.blocks {
             for inst in &block.insts {
-                let Inst::SetAttr { name, val, .. } = inst else {
+                let Inst::SetAttr { name, .. } = inst else {
                     continue;
                 };
                 if symbols.is_class_member(name) || super::builtins::any_type_has_attribute(name) {
                     refused.insert(name.clone());
-                    continue;
+                } else {
+                    stored.insert(name.clone());
                 }
-                let tag = tags.tag(*val);
-                // A store whose value this pass could not settle refuses the
-                // *name*, rather than joining `Bottom` and vanishing.
-                //
-                // `Bottom` means "no rule reached it", and this pass runs once
-                // -- there is no second round to come back and settle it. So a
-                // class with `self.best = None` in `__init__` and
-                // `node.best = child` somewhere the pass could not follow would
-                // read the join of the stores it *did* see, and answer `None`
-                // for an attribute that holds an instance. Codon's `go` is that
-                // program, and the wrong answer was a compile refusal on
-                // `self.bestchild.pos` -- loud, but wrong.
-                if tag == Tag::Bottom {
-                    refused.insert(name.clone());
-                    continue;
-                }
-                let entry = attrs.entry(name.clone()).or_insert(Tag::Bottom);
-                *entry = entry.join(tag);
             }
         }
     }
-    attrs.retain(|name, tag| !refused.contains(name) && *tag != Tag::Bottom);
-    attrs
+    let tags: HashMap<String, Tag> = stored
+        .into_iter()
+        .filter(|name| !refused.contains(name))
+        .map(|name| (name, Tag::Bottom))
+        .collect();
+    AttrTags { elems: tags.clone(), tags }
 }
 
 /// One tag per value, as inferred over a whole function.
@@ -781,6 +1067,7 @@ pub fn infer_tags_with_globals(
         &ReturnTags::new(),
         &ReturnElems::new(),
         &AttrTags::new(),
+        &MethodTargets::new(),
         &Symbols::default(),
     )
 }
@@ -806,6 +1093,7 @@ pub fn infer_tags_full(
         returns,
         &ReturnElems::new(),
         &AttrTags::new(),
+        &MethodTargets::new(),
         &Symbols::default(),
     )
 }
@@ -837,6 +1125,10 @@ pub fn infer_tags_full_with_symbols(
     // this pass is one of their rounds -- and filled for the pass that is kept,
     // which is the one codegen reads.
     attrs: &AttrTags,
+    // Which units each *bare method name* can dispatch to, when the whole
+    // program's call sites for that name are visible. See
+    // `Program::closed_methods`; empty means no method call claims a result.
+    methods: &MethodTargets,
     symbols: &Symbols,
 ) -> TagInfo {
     let mut values: HashMap<ValueId, Tag> = HashMap::new();
@@ -845,6 +1137,15 @@ pub fn infer_tags_full_with_symbols(
     // back as `Str` rather than `Top`. Recomputed each pass from the item tags
     // below, which only widen.
     let mut list_elems: HashMap<ValueId, Tag> = HashMap::new();
+    // The element type a *block parameter* holds, kept across passes the way
+    // `entry_locals` is. `list_elems` is cleared at the top of every pass and
+    // rebuilt from the instructions, and a loop-carried list learns what it
+    // holds on the *back* edge -- which is walked after the block that needs
+    // the answer, so without somewhere to keep it the fact is thrown away at
+    // the end of every pass and the list leaves the loop with no element type.
+    // That is the shape a comprehension has: `[Square(self, pos) for pos in
+    // ...]` appends to a block parameter.
+    let mut param_elems_flow: HashMap<ValueId, Tag> = HashMap::new();
     // What each argument held at the call that consumed it, recorded just
     // before the call drops it from `list_elems`. See the field it becomes.
     let mut arg_elems: HashMap<ValueId, Tag> = HashMap::new();
@@ -976,6 +1277,13 @@ pub fn infer_tags_full_with_symbols(
             let Some(mut locals) = entry_locals[index].clone() else {
                 continue;
             };
+            // What this block's parameters hold, carried over from the edges
+            // that reached them on an earlier pass.
+            for param in &block.params {
+                if let Some(element) = param_elems_flow.get(param).copied() {
+                    list_elems.insert(*param, element);
+                }
+            }
             let mut local_elems: HashMap<LocalId, Tag> =
                 entry_local_elems[index].clone().unwrap_or_default();
             let mut local_tuples: HashMap<LocalId, Vec<Tag>> =
@@ -1204,10 +1512,21 @@ pub fn infer_tags_full_with_symbols(
                             // could have produced it -- no method, no property,
                             // no class constant, and no builtin type's
                             // attribute.
-                            settled if settled.could_be_object() => attrs
-                                .get(name.as_str())
-                                .copied()
-                                .unwrap_or(Tag::Top),
+                            settled if settled.could_be_object() => {
+                                let tag = attrs.tag(name.as_str()).unwrap_or(Tag::Top);
+                                // What the sequence holds, so a subscript or a
+                                // loop over `self.squares` reads it back. Only
+                                // for an attribute the join proved *is* a
+                                // sequence: that is what makes the join over
+                                // stores enough, since an attribute two classes
+                                // disagree about is `Top` and never gets here.
+                                if matches!(tag, Tag::List | Tag::Tuple) {
+                                    if let Some(element) = attrs.element(name.as_str()) {
+                                        list_elems.insert(*dst, element);
+                                    }
+                                }
+                                tag
+                            }
                             settled => super::builtins::attribute_of(settled, name)
                                 .unwrap_or(Tag::Top),
                         };
@@ -1275,7 +1594,13 @@ pub fn infer_tags_full_with_symbols(
                                 }
                             }
                         }
-                        if let Some(element) = common {
+                        // An empty literal holds `Bottom`: nothing is in it, so
+                        // nothing about it is unknown either. That is the
+                        // difference an attribute join turns on -- `self.xs =
+                        // []` filled by appends has to leave the appends to say
+                        // what it holds, rather than refuse the name the way a
+                        // list this pass genuinely cannot read does.
+                        if let Some(element) = common.or(items.is_empty().then_some(Tag::Bottom)) {
                             list_elems.insert(*dst, element);
                         }
                         // A tuple also records what is at each *position*, which
@@ -1502,7 +1827,59 @@ pub fn infer_tags_full_with_symbols(
                                 // it here is reading a constant, not guessing.
                                 match (receiver, name.as_str()) {
                                     (Tag::Path, "open") => open_result_from(func, args.first()),
-                                    _ => method_result(receiver, name),
+                                    _ => {
+                                        let builtin = method_result(receiver, name);
+                                        // A user method's result, when every
+                                        // call site of the name is visible and
+                                        // so every implementation is known:
+                                        // the join over what they return. The
+                                        // receiver names no class -- that is
+                                        // what dispatch is -- so the name is
+                                        // what there is to go on, exactly as
+                                        // it is for `generator_methods`.
+                                        //
+                                        // Only where the builtin tables have no
+                                        // answer: a settled receiver is a
+                                        // builtin type and its methods are
+                                        // fixed.
+                                        match methods.get(name) {
+                                            Some(targets)
+                                                if builtin == Tag::Top
+                                                    && receiver.could_be_object() =>
+                                            {
+                                                // The element type comes with
+                                                // it, and only when every
+                                                // implementation agrees: `for
+                                                // pos in board.useful_moves()`
+                                                // is the shape that needs it.
+                                                let element = targets
+                                                    .iter()
+                                                    .map(|target| {
+                                                        return_elems.get(target).copied()
+                                                    })
+                                                    .reduce(|left, right| {
+                                                        if left == right {
+                                                            left
+                                                        } else {
+                                                            None
+                                                        }
+                                                    })
+                                                    .flatten();
+                                                if let Some(element) = element {
+                                                    list_elems.insert(*dst, element);
+                                                }
+                                                targets.iter().fold(Tag::Bottom, |seen, target| {
+                                                    seen.join(
+                                                        returns
+                                                            .get(target)
+                                                            .copied()
+                                                            .unwrap_or(Tag::Top),
+                                                    )
+                                                })
+                                            }
+                                            _ => builtin,
+                                        }
+                                    }
                                 }
                             }
                         };
@@ -1575,6 +1952,27 @@ pub fn infer_tags_full_with_symbols(
                             Builtin::Open => open_result_from(func, args.get(1)),
                             _ => builtin_tag(*builtin),
                         };
+                        // A copy holds what it copied. `list(range(n))` is the
+                        // ordinary way to build a numbered list, and without
+                        // this it is a list of nothing in particular -- which
+                        // is then what every subscript of it reads.
+                        if matches!(
+                            builtin,
+                            Builtin::List
+                                | Builtin::Tuple
+                                | Builtin::Reversed
+                                | Builtin::Sorted
+                        ) {
+                            if let Some(source) = args.first() {
+                                let element = match values.get(source).copied() {
+                                    Some(Tag::Range) => Some(Tag::Int),
+                                    _ => list_elems.get(source).copied(),
+                                };
+                                if let Some(element) = element {
+                                    list_elems.insert(*dst, element);
+                                }
+                            }
+                        }
                         changed |= widen(&mut values, *dst, tag)
                     }
                     // Both render text, whatever they were handed.
@@ -1697,6 +2095,30 @@ pub fn infer_tags_full_with_symbols(
                     let tag = values.get(arg).copied().unwrap_or(Tag::Bottom);
                     if tag != Tag::Bottom {
                         changed |= widen(&mut values, *param, tag);
+                    }
+                    // The element type crosses the edge with the value. A list
+                    // built by appending *inside* a loop is a block parameter --
+                    // that is what a comprehension lowers to -- so without this
+                    // the list that leaves the loop has no element type however
+                    // plainly every append named one, and `self.squares[pos]`
+                    // reads `Top` for a list of instances.
+                    //
+                    // Joined against what the parameter already holds, and a
+                    // predecessor that knows nothing leaves it alone: the same
+                    // rule the locals merge below applies, for the same reason
+                    // -- the back edge of a loop has not been walked yet on the
+                    // round that decides it.
+                    if let Some(element) = list_elems.get(arg).copied() {
+                        let joined = param_elems_flow
+                            .get(param)
+                            .copied()
+                            .unwrap_or(Tag::Bottom)
+                            .join(element);
+                        if param_elems_flow.get(param).copied() != Some(joined) {
+                            param_elems_flow.insert(*param, joined);
+                            list_elems.insert(*param, joined);
+                            changed = true;
+                        }
                     }
                 }
                 match &mut entry_locals[successor] {
@@ -1934,6 +2356,7 @@ pub fn infer_global_tags_with_symbols(
                 returns,
                 &ReturnElems::new(),
                 &AttrTags::new(),
+                &MethodTargets::new(),
                 symbols,
             );
             // Which globals this unit *mutates* rather than stores, and what

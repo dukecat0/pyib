@@ -76,6 +76,14 @@ pub struct Symbols {
     /// constant -- everything an attribute read could resolve to that is not
     /// an instance attribute. `infer_attr_tags` may not claim one.
     class_members: HashSet<String>,
+    /// Bare names declared `@staticmethod` or `@classmethod`.
+    ///
+    /// What they change is what the call binds first: a static method binds
+    /// nothing and a classmethod binds the receiver's *class*, where an
+    /// ordinary method binds the receiver itself. `Program::closed_methods`
+    /// therefore may not claim one -- its rule is that a method call's receiver
+    /// fills parameter 0, which for these two is not true.
+    unbound_methods: HashSet<String>,
 }
 
 impl Symbols {
@@ -102,6 +110,7 @@ impl Symbols {
             custom_exceptions: HashSet::new(),
             enum_members: HashSet::new(),
             class_members: HashSet::new(),
+            unbound_methods: HashSet::new(),
         }
     }
 
@@ -201,6 +210,16 @@ impl Symbols {
     /// *call*, and the join would answer with the type of some unrelated
     /// `self.name = ...` in another class. A name in here is refused rather
     /// than guessed.
+    pub fn with_unbound_methods(mut self, names: HashSet<String>) -> Self {
+        self.unbound_methods = names;
+        self
+    }
+
+    /// Whether `name` is declared `@staticmethod` or `@classmethod` anywhere.
+    pub fn is_unbound_method(&self, name: &str) -> bool {
+        self.unbound_methods.contains(name)
+    }
+
     pub fn with_class_members(mut self, names: HashSet<String>) -> Self {
         self.class_members = names;
         self

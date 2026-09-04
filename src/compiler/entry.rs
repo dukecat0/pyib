@@ -1137,6 +1137,14 @@ fn compile_units_inner(
                     .cloned()
             })
             .collect(),
+    )
+    // The two decorators that change what a call binds first, by bare name.
+    // See `Symbols::unbound_methods`.
+    .with_unbound_methods(
+        classes
+            .values()
+            .flat_map(|info| info.statics.iter().chain(info.classmethods.iter()).cloned())
+            .collect(),
     );
 
     let mut state = CompilerState {

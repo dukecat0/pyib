@@ -3181,10 +3181,22 @@ fn inst_can_allocate(tags: &ir::tags::TagInfo, inst: &ir::Inst) -> bool {
         // String concatenation and set/array/complex algebra build a fresh
         // container. A result the lattice proves numeric is the one shape that
         // cannot.
+        //
+        // `Number` counts as numeric, and leaving it out was expensive: it is
+        // the join of `Int` and `Float`, so it is what an accumulator settles
+        // to -- `total = 0.0` then `total += 1.0` in a module body reads
+        // `Number`, not `Float`. Without it the loop was "may allocate", kept
+        // its safepoint, and the safepoint's opaque calls pinned the
+        // accumulator in memory: a store and a load per iteration where a
+        // register would do. Finding 1's whole mechanism, still firing on the
+        // most ordinary loop there is. PERF.md finding 14.
         ir::Inst::Bin { dst, lhs, rhs, .. } => {
             !matches!(
                 tags.tag(*dst),
-                ir::tags::Tag::Int | ir::tags::Tag::Float | ir::tags::Tag::Bool
+                ir::tags::Tag::Int
+                    | ir::tags::Tag::Float
+                    | ir::tags::Tag::Number
+                    | ir::tags::Tag::Bool
             ) || matches!(
                 tags.tag(*lhs),
                 ir::tags::Tag::Str

@@ -850,11 +850,24 @@ static inline bool pyib_is_numeric_tag(int32_t tag) {
 }
 
 /* `pyib_hash_value` with the numeric case taken inline and everything else
- * handed on. A string still goes out of line, where it reads the hash its row
- * already cached. */
+ * handed on.
+ *
+ * A string takes its *cached* answer inline too, and only a row that has not
+ * been hashed yet leaves the file. The cache was already what made a
+ * string-keyed dict affordable -- see `hash_at` in runtime/equal.c -- but
+ * reading it still cost a call and the switch inside it, once per probe, on
+ * every lookup of a dict whose keys were hashed long ago. A group-by over 20M
+ * records hashes 64 distinct keys and then reads that column 80M times, so the
+ * call around it is the whole remaining cost. PERF.md finding 16. */
 static inline uint32_t pyib_hash_key(double value, int32_t tag) {
     if (pyib_is_numeric_tag(tag)) {
         return pyib_hash_double(value);
+    }
+    if (tag == PYIB_TAG_STRING) {
+        uint32_t cached = pyib_string_hashes[pyib_str_index(value)];
+        if (cached != 0) {
+            return cached;
+        }
     }
     return (uint32_t)pyib_hash_value(value, tag);
 }

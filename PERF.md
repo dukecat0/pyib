@@ -1,6 +1,6 @@
-# Performance: thirteen measured gaps, and how each was found
+# Performance: measured gaps, and how each was found
 
-Thirteen places pyib was much slower than it needed to be, each isolated by
+Places pyib was much slower than it needed to be, each isolated by
 experiment before it was changed. The first two came from the Codon corpus,
 where pyib was 30x behind; the next two came from asking a different question
 of the *same* corpus tests/ already had — not "where is pyib slower than Codon"
@@ -38,6 +38,15 @@ it**, because the mistake generalises: allocation performed by the *runtime*
 never appears in the caller's IR. **Finding 5 records a wrong prediction** for
 the same reason, pointing the other way: a fix to the emitter's allocation
 cannot reach the runtime's.
+
+Findings 15 to 17 came from a fifth question, asked of the corpus after the
+first fourteen had moved every microbenchmark into process-startup territory:
+**which program in either corpus still takes seconds, and what is it made of?**
+That is `go` — a Monte-Carlo Go player, 450 lines of ordinary classes — and the
+answer was not arithmetic. Two of the three are runtime work a profiler named
+outright; the third is the compiler having no answer at all for a program built
+out of methods, which `tests/benchmark_objects.py` and `benchmark_dataset.py`
+turned out to share.
 
 Reproduce 1 and 2:
 
@@ -1282,6 +1291,235 @@ python3.12 tests/codon_compare.py
 ```
 
 and in `tests/.codon/sum_adapted.ll` there is no `i64_loop_yield` block at all.
+
+## Finding 15 — a set hashed every integer through `frexp` and a shift loop
+
+**Implemented.** `runtime/sets.c`'s `hash_double_cpython` now answers an
+integral value in four instructions instead of walking `_Py_HashDouble`.
+Measured on `tests/.codon/go_adapted.py`, whose `ZobristHash` keeps a set of
+63-bit board hashes: **2.79s → 2.67s**, a 4.5% cut of the whole program.
+
+`sample` on the running binary, sorted by leaf:
+
+```
+py_fn___main___Square_find        712
+py_fn___main___Board_useful       433
+pyib_deep_equal                   197
+set_hash                          169     <-- 7% of the program
+```
+
+and inside `set_hash`, `frexp` from libsystem_m. A set membership test was
+running a transcription of CPython's float hash: `frexp`, then a loop that
+multiplies out 28 bits of mantissa at a time, then a rotate.
+
+That transcription is not decoration — the slot a number lands in *is* its hash
+modulo the table size, so a different function gives a different print order,
+and `tests/set_order.py` compares that order against CPython's. But the function
+the loop computes has a closed form for the values that actually reach it.
+CPython's hash of an integer is `n mod (2^61 - 1)` with the sign carried out,
+and for an integral double that is exactly what the loop arrives at:
+`hash_double_cpython(3.0)` walks the mantissa to `3`.
+
+`2^61 - 1` is a Mersenne modulus, so the reduction is a fold rather than a
+division — `2^61 = 1 (mod M)`, so the top bits add to the low ones — and
+`|n| < 2^63` bounds the quotient at 3, which makes one fold plus one
+conditional subtraction the whole of it.
+
+**The range is the part worth stating.** The obvious bound is 2^53, where a
+double stops representing every integer, and it is the wrong one here: `go`'s
+keys are `random.randrange(9223372036854775807)`, so every one of them is above
+it, and a 2^53 fast path measured no change at all. The bound that matters is
+where the *cast* is defined, not where the doubles are dense — and writing it as
+a pair of comparisons rather than `fabs` is also what excludes a NaN and an
+infinity, both of which compare false against everything.
+
+### Verify
+
+`tests/set_order.py` and `runtime_api::tests::a_set_iterates_in_cpythons_order`
+both compare slot order against CPython's and are unchanged. The fast path was
+also checked against the loop directly, over 4M values — random `int64`s, small
+integers, random bit patterns reinterpreted as doubles, and the boundary cases
+(`0.0`, `-0.0`, `-1`, `2^53`, `2^53+1`, `INT64_MIN`, both infinities, NaN) —
+with no mismatch.
+
+## Finding 16 — a dict probe left the file to read a hash it had already cached
+
+**Implemented.** `pyib_hash_key` in `runtime/pyib_rt.h` now takes a string's
+*cached* hash inline, and only a row that has never been hashed leaves the file.
+Measured on `tests/benchmark_dataset.py`: **993ms → 893ms**, 11%.
+
+Finding 3 is what makes a string-keyed dict affordable: a string's content hash
+is cached in its row, so a group-by over 20M records hashes 64 distinct keys
+once rather than 80M times. This is the call that was still wrapped around
+reading that cache.
+
+`sample`, again by leaf:
+
+```
+pyib_dict_find     291
+hash_at            164     <-- the cache read
+pyib_dict_store    150
+main               124
+```
+
+`hash_at` is `pyib_hash_value`'s body: a depth check, a numeric test, then a
+`switch` on the tag to reach the string arm, which loads one `uint32_t` and
+returns it. Every probe paid the call and the switch to reach a single load.
+`pyib_hash_key` already existed for exactly this reason — it takes the *numeric*
+case inline and hands everything else on — so the fix is one more arm in it, and
+the numbers say the string case belonged there just as much:
+
+```
+pyib_dict_find     222
+pyib_dict_store    128
+main                86
+```
+
+`hash_at` is gone from the profile entirely.
+
+`set_hash` in `runtime/sets.c` now calls `pyib_hash_key` rather than
+`pyib_hash_value` for the same reason: it is the same answer for every
+non-numeric tag, and a string-keyed set gets the inline read too.
+
+### Verify
+
+```bash
+cargo build --release
+python3.12 tests/bench_compare.py --filter dataset
+```
+
+## Finding 17 — a method's parameters had no call sites at all
+
+**Implemented.** `benchmark_objects` **1.11x**, `benchmark_dataset` **1.13x**,
+`go` **1.02x**, and nothing in either corpus slower. Two wrong answers fell out
+of it on the way; both are below.
+
+Finding 15's profile is the entry point. `go` is 450 lines of classes, and its
+inner loop reads
+
+```python
+if reference.pos != self.pos:
+```
+
+which compiled to a `pyib_deep_equal` call — the emitter's answer for a
+comparison whose operand tags are runtime values. `PYIB_EMIT_IR=1` says why:
+
+```
+%3 = %2.pos                                  ; Top
+%5 = %4.pos                                  ; Top
+%6 = %3 != %5                                ; Bool
+```
+
+`AttrTags` exists to answer `%2.pos`, and it is the join of every `SetAttr` that
+writes the name. The only store is `self.pos = pos` in `Square.__init__`, and
+that parameter was `Top` — because `infer_param_tags` had two kinds of call
+site, `CallStatic` and `CallValue`, and **a method call is neither**. Every
+parameter of every method in every program was `Top`, so every attribute
+assigned from one was `Top`, so every operation on one dispatched at runtime.
+
+### Dispatch has no callee, so the name is the callee
+
+`Tag::Object` is deliberately classless — the slot table is indexed by class id
+at runtime — so a receiver names no class and a `CallMethod` names no unit.
+`Program::closed_methods` answers with the name instead: the targets of
+`x.find(...)` are every unit called `<Class>.find`, joined. That is the same
+answer `AttrTags` and `Symbols::generator_methods` already give for the same
+reason, and it over-approximates twice over — a subclass inheriting the method
+is covered because the base's unit is in the list, and `xs.append(x)` on a list
+would join into a user class's `append` if the program had one. Both directions
+only ever *widen* a parameter, which is the safe way to be wrong.
+
+Soundness is not the targets, it is whether every **caller** is visible, and
+most of `closed_methods` is the list of ways one is not: a unit that did not
+lower (the rule `hidden_callees` already applies to a named function), a dunder
+(the runtime calls `__eq__` from a dict probe and `__repr__` from the printer,
+and neither caller is in any IR), a name read as a value rather than called, a
+`super()` call, a star call, a class carried as a value, and
+`@staticmethod`/`@classmethod` — which bind something other than the receiver
+first, and so break the one rule the join depends on.
+
+### Four passes that were each other's missing input
+
+The parameter tag was one link. Making it the answer took the rest of the chain:
+
+* **The attribute join moved into the interprocedural fixpoint.** It ran once,
+  afterwards, and it is one side of a cycle the parameter pass is the other side
+  of: `square.move(self.color)` gives `move`'s parameter the tag of the
+  attribute, and `self.color = color` gives the attribute the tag of the
+  parameter. Run either alone and both read `Top`.
+* **Seeded `Bottom`, not `Top`.** A pair of `Top`s is already a fixpoint — one
+  that answers nothing — and `Top` is a ceiling a join never comes back down
+  from. `attr_seed` starts every stored attribute at `Bottom`, the seed
+  `infer_param_tags` has always given a parameter, and the constant `EMPTY` also
+  stored there carries the pair to `Int`. `infer_param_tags` had to stop
+  dropping its own `Bottom` entries mid-fixpoint for the same reason: a dropped
+  entry reads `Top`, which pinned the attribute on the other side.
+* **Attributes got element types.** `self.squares[pos]` read `Top` however
+  plainly `__init__` filled the list, so every `square.move(...)` after it was a
+  call on an untagged receiver. `AttrTags` now carries `GlobalElems`' answer for
+  a name — joined over stores, appends and subscript stores, and refused
+  outright for a name anything mutates without saying what it put in.
+* **A block parameter carries an element type.** A comprehension lowers to an
+  append inside a loop, so the list *is* a block parameter, and `list_elems` is
+  cleared at the top of every pass of the per-unit fixpoint — the fact was
+  learned on the back edge and thrown away before anything could read it.
+  `param_elems_flow` is where it lives now, kept across passes the way
+  `entry_locals` is.
+* **A method call has a result type.** `board.useful_moves()` was `Top`, so a
+  loop over it was a loop over nothing known. It is the join over the same
+  targets, and the element type comes with it when every implementation agrees.
+
+### Two wrong answers this uncovered
+
+Neither is caused by the change; both were latent, and giving a value a tag is
+what made the emitter take a path that had never been reached with one.
+
+**A parameter taking its default was tagged from the other callers.**
+`infer_param_tags` joined the tags at each call site positionally, and a call
+that passes fewer arguments than the callee has parameters fills the rest from
+the *defaults table*, at emission, with a value the IR does not contain. So
+
+```python
+def f(x=1):
+    return x + x
+
+print(f("a"))   # aa
+print(f())      # 2 in CPython
+```
+
+printed `__main____main__`: `x` read `Str` from the one visible caller, and the
+default `1` was concatenated as a string id. A keyword argument had the same
+shape — it fills a parameter this pass cannot name. Every parameter a call site
+does not fill *positionally* now widens to `Top`.
+
+**An `i64` loop over a list handed the body the index.** `int_loops::eligible`
+took any `ForIter` header whose values were all integers, and the region it
+emits reads the iterator's three slots as `start`/`end`/`step` and counts
+between them — which is a range's state, and for a list's iterator is its index,
+its length and one. Nothing checked, because nothing had to: a list's element
+had no tag, so the loop was refused a step later for a different reason. Giving
+an attribute or a parameter a real element type made a list's element `Int` and
+this shape reachable, and `tests/for_loop_ir.py` said so immediately —
+`early([4, 5, 6], 5)` answered `-1` and `leaks([1, 2, 3])` answered `2`, both of
+them the index rather than the element. The header now requires the iterator's
+source to be a `Range`.
+
+### What it did not fix
+
+`go` is 1.02x, not the 1.3x the mechanism is worth, because its `pos` attribute
+is still `Top`. The cycle it sits in — `Square.pos` to `EmptySet.add`'s
+parameter to the `empties` element type to `useful_moves`' return element to
+`UCTNode.select`'s return and back to `pos` — has `Int` at every entry point and
+settles on `Top` anyway. `benchmark_objects` at 1.11x is the same mechanism on a
+program with no such cycle, and is the number to read for what it does.
+
+### Verify
+
+```bash
+cargo build --release
+python3.12 tests/run_compare.py
+python3.12 tests/bench_compare.py
+```
 
 ## What stays out of scope
 
