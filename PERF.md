@@ -1807,14 +1807,70 @@ it is what keeps the result stable, since reversing twice restores the original
 order among equal keys. Neither reversal costs a pass here: both are just the
 direction a loop that had to run anyway walks in.
 
+### A string list is the other list people sort
+
+The comparator knew about numbers and nothing else, so a list of strings paid a
+call out of the file and a tag dispatch per comparison — while `pyib_string_cmp`
+called directly is 5.8 ns against CPython's 19.0 for the same comparison, three
+times *faster*. The pass that establishes "every tag is a number" now also
+establishes "every tag is a string", and the comparator has an arm for it.
+Sorting 100k random strings: 36.3 ms → 31.2, with shuffled ints picking up 7%
+and nothing losing.
+
+The first attempt lost 10–19% on the cheap shapes, and the cause was not the
+comparator: asking the tags a second question had been written as a second pass
+over them, and on a sorted list — where the sort itself is a scan and a copy —
+an extra pass over 100k tags is a measurable share of the whole. Folded back
+into the pass that was already filling the elements, the losses go away. That
+is the same shape as the `reverse` flag above: on a sort that is already
+adaptive, what used to be rounding error is now the cost.
+
+### The sweep that found nothing, and the harness that lied three times
+
+The question that found this sort — *which runtime primitive is slower than
+CPython's?* — was then asked of everything else the runtime does: dict store
+and lookup on int and string keys, set add and membership, `str` concat, find,
+replace, split, upper, startswith, slice, compare, equality, join and
+construction, list append, `in`, `sum` and `min`. **Nothing else is behind.**
+Read-only operations win by 3x to 25x — `find` is 5.7 ns against 54.7, and
+`startswith` 1.9 against 46.8 — and every allocating one wins too once it is
+measured properly.
+
+*Measured properly* is the finding worth keeping. Three separate times the
+first number said pyib was 2x to 16x slower, and three times it was the
+harness:
+
+  * **Linking the runtime as objects.** A compiled program has the runtime's
+    bitcode merged into its module before optimisation, so calls inline. A
+    harness that links `.o` files does not, and every runtime call is a real
+    call. `dict store` read 142.7 ns that way and 48.8 with `-flto`.
+
+  * **Never freeing.** A loop that builds 400k strings and keeps them measures
+    a string table growing through 400k cold rows, not what it costs to make a
+    string. `str new` read 174.5 ns accumulating and 44.9 releasing each
+    temporary, against CPython's 97.5 — which was releasing, because CPython
+    frees a discarded string immediately. `str.split` read 1309 ns against
+    CPython's 114, and 98.5 once the six parts it produced were released.
+
+  * **Sharing a process.** Benchmarks run after 800k live allocations are not
+    measuring themselves. Building a 400k-entry int dict read 225.7 ns an
+    element in a program that had already built two 400k string collections,
+    and 55.2 in one that had not. `list append` read 78.1 ns after the string
+    benchmarks and 7.6 on its own — against CPython's 16.2.
+
+None of the three is exotic and each produced a plausible, wrong, and
+actionable-looking finding. The rule they add up to: a runtime benchmark has to
+match the shape of a program — the same inlining, the same lifetimes, and
+nothing else already resident — or it measures the harness.
+
 ### What is still behind
 
 Reversed (0.83 ms against 0.33) and nearly sorted (2.3 against 0.61) are
 Timsort's galloping: when one run keeps winning, CPython binary-searches ahead
 instead of comparing one element at a time, which is exactly the nearly sorted
-case. Random strings (30.6 against 16.5) is the per-comparison cost of
-`pyib_string_cmp` reached through `pyib_value_cmp`'s tag dispatch, and is its
-own question. Both are left.
+case. Random strings (31.2 against 16.5) is what is left after the string arm above:
+the merge itself, moving sixteen bytes an element, and two table lookups per
+operand inside `pyib_string_cmp`. Both are left.
 
 ### Verify
 

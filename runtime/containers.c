@@ -396,12 +396,12 @@ typedef struct {
 
 /* Two elements' order.
  *
- * `numeric` says every tag being sorted on is a number, which the callers
- * establish in the pass that fills `items`. It is the overwhelmingly common
- * list, and `pyib_value_cmp`'s answer for it is exactly the comparison below
- * -- so taking that arm here saves a call out of the file per comparison, of
- * which there are n log n. Both flags cost nothing: each is the same way every
- * time for a given sort.
+ * `kind` says what the callers found when they filled `items`: every tag a
+ * number, every tag a string, or neither. Those are the two lists programs
+ * sort, and `pyib_value_cmp`'s answer for each is the one line below it -- so
+ * knowing which saves a call out of the file per comparison, of which there
+ * are n log n. It costs nothing to check: it is the same answer every time for
+ * a given sort.
  *
  * There is deliberately no `reverse` flag here. A second flag was tried and
  * cost half the sort: with one, clang specialises the merge for each answer
@@ -410,11 +410,21 @@ typedef struct {
  * elements, the flag alone took random ints from 9.5 ms to 11.6 and random
  * strings from 31.6 to 64.5. `pyib_sorted_by` gets the same effect for nothing
  * by walking its input and its output backwards -- see there. */
-static inline int32_t element_cmp(const pyib_element *a, const pyib_element *b, bool numeric) {
-    if (numeric) {
+typedef enum { SORT_MIXED, SORT_NUMERIC, SORT_STRING } pyib_sort_kind;
+
+static inline int32_t element_cmp(const pyib_element *a, const pyib_element *b,
+                                  pyib_sort_kind kind) {
+    if (kind == SORT_NUMERIC) {
         return a->value < b->value ? -1 : (a->value > b->value ? 1 : 0);
     }
+    if (kind == SORT_STRING) {
+        return pyib_string_cmp(a->value, b->value);
+    }
     return pyib_value_cmp(a->value, a->tag, b->value, b->tag);
+}
+
+static inline pyib_sort_kind sort_kind(bool numeric, bool strings) {
+    return numeric ? SORT_NUMERIC : strings ? SORT_STRING : SORT_MIXED;
 }
 
 /* Merge two adjacent ascending runs of `src` into `dst`.
@@ -422,12 +432,12 @@ static inline int32_t element_cmp(const pyib_element *a, const pyib_element *b, 
  * `<= 0` takes from the left run on a tie, which is what keeps equal elements
  * in their original order. */
 static void merge_runs(const pyib_element *src, pyib_element *dst, int32_t start,
-                       int32_t middle, int32_t end, bool numeric) {
+                       int32_t middle, int32_t end, pyib_sort_kind kind) {
     int32_t left = start;
     int32_t right = middle;
     int32_t out = start;
     while (left < middle && right < end) {
-        if (element_cmp(&src[left], &src[right], numeric) <= 0) {
+        if (element_cmp(&src[left], &src[right], kind) <= 0) {
             dst[out++] = src[left++];
         } else {
             dst[out++] = src[right++];
@@ -448,13 +458,14 @@ static void merge_runs(const pyib_element *src, pyib_element *dst, int32_t start
  * pair would come back with those two swapped, and swapping equal elements is
  * exactly what stability forbids -- `1` and `True` compare the same and print
  * differently, so it would be visible. */
-static int32_t take_run(pyib_element *items, int32_t start, int32_t length, bool numeric) {
+static int32_t take_run(pyib_element *items, int32_t start, int32_t length,
+                        pyib_sort_kind kind) {
     int32_t end = start + 1;
     if (end >= length) {
         return length;
     }
-    if (element_cmp(&items[end], &items[start], numeric) < 0) {
-        while (end + 1 < length && element_cmp(&items[end + 1], &items[end], numeric) < 0) {
+    if (element_cmp(&items[end], &items[start], kind) < 0) {
+        while (end + 1 < length && element_cmp(&items[end + 1], &items[end], kind) < 0) {
             end++;
         }
         for (int32_t low = start, high = end; low < high; low++, high--) {
@@ -463,7 +474,7 @@ static int32_t take_run(pyib_element *items, int32_t start, int32_t length, bool
             items[high] = swap;
         }
     } else {
-        while (end + 1 < length && element_cmp(&items[end + 1], &items[end], numeric) >= 0) {
+        while (end + 1 < length && element_cmp(&items[end + 1], &items[end], kind) >= 0) {
             end++;
         }
     }
@@ -487,11 +498,12 @@ static int32_t take_run(pyib_element *items, int32_t start, int32_t length, bool
  * the same bytes moved twice. The two buffers swap roles instead, and the one
  * holding the answer is returned rather than assumed. */
 static const pyib_element *merge_sort_elements(pyib_element *items, pyib_element *scratch,
-                                               int32_t length, int32_t *runs, bool numeric) {
+                                               int32_t length, int32_t *runs,
+                                               pyib_sort_kind kind) {
     int32_t count = 0;
     for (int32_t at = 0; at < length;) {
         runs[count++] = at;
-        at = take_run(items, at, length, numeric);
+        at = take_run(items, at, length, kind);
     }
     runs[count] = length;
 
@@ -509,7 +521,7 @@ static const pyib_element *merge_sort_elements(pyib_element *items, pyib_element
                 runs[merged++] = start;
                 break;
             }
-            merge_runs(src, dst, start, runs[i + 1], runs[i + 2], numeric);
+            merge_runs(src, dst, start, runs[i + 1], runs[i + 2], kind);
             runs[merged++] = start;
         }
         /* Written back over the boundaries it is reading, which is safe
@@ -554,13 +566,16 @@ void pyib_list_sort(double id_value) {
     /* One pass to answer the question the comparator would otherwise ask n log
      * n times. */
     bool numeric = true;
+    bool strings = true;
     for (int32_t i = 0; i < length; i++) {
         items[i].value = values[i];
         items[i].tag = tags[i];
         items[i].extra = i;
         numeric &= pyib_is_numeric_tag(tags[i]);
+        strings &= tags[i] == PYIB_TAG_STRING;
     }
-    const pyib_element *sorted = merge_sort_elements(items, scratch, length, runs, numeric);
+    const pyib_element *sorted =
+        merge_sort_elements(items, scratch, length, runs, sort_kind(numeric, strings));
     for (int32_t i = 0; i < length; i++) {
         values[i] = sorted[i].value;
         tags[i] = sorted[i].tag;
@@ -606,14 +621,17 @@ double pyib_sorted_by(double items_id, double keys_id, int32_t reverse) {
     pyib_element *scratch = items + length;
     int32_t *runs = malloc(((size_t)length / 2 + 2) * sizeof *runs);
     bool numeric = true;
+    bool strings = true;
     for (int32_t i = 0; i < length; i++) {
         int32_t from = reverse ? length - 1 - i : i;
         items[i].value = key_values[from];
         items[i].tag = key_tags[from];
         items[i].extra = from;
         numeric &= pyib_is_numeric_tag(key_tags[from]);
+        strings &= key_tags[from] == PYIB_TAG_STRING;
     }
-    const pyib_element *sorted = merge_sort_elements(items, scratch, length, runs, numeric);
+    const pyib_element *sorted =
+        merge_sort_elements(items, scratch, length, runs, sort_kind(numeric, strings));
 
     /* Read from the source and written through the copy's pointers, which
      * `pyib_list_copy` may have made fresh. Both are live: the gather reads
