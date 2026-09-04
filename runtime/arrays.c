@@ -716,6 +716,304 @@ static void broadcast_shape(int32_t left, int32_t right, int32_t *ndim, int64_t 
     *columns = array_shapes[wider][1];
 }
 
+/* ------------------------------------------------- the elementwise loop */
+
+/* Does flat order walk this array's buffer one element at a time?
+ *
+ * Flat order is row-major over the *shape*, so a contiguous array and a
+ * `.reshape` of one both answer yes, while a transpose (strides `{1, columns}`)
+ * and a strided slice answer no. A yes means the buffer can be indexed by the
+ * flat index directly, which is what lets the loop below drop
+ * `array_element_offset` -- and with it the integer division a 2-D index costs.
+ * The offset is still the array's own; only the step is assumed. */
+static bool array_is_dense(int32_t id) {
+    if (array_ndims[id] == 1) {
+        return array_strides[id][0] == 1;
+    }
+    return array_strides[id][1] == 1 && array_strides[id][0] == array_shapes[id][1];
+}
+
+/* Copy `count` elements of `id` into `buffer` in flat order, converting each
+ * with `CONVERT`, which names the source element `v`.
+ *
+ * Only usable inside the two `operand_*` functions below, whose locals it names:
+ * `id`, `count` and `buffer`. What it is for is the operand the fast path
+ * cannot use where it lies -- a transpose, a strided slice, an int64 array
+ * meeting a float64 one -- which used to be gathered through `array_get_at`,
+ * one call carrying a dtype switch and, for a 2-D array, an integer division
+ * and a modulo *per element* to turn the flat index back into a row and a
+ * column.
+ *
+ * None of that is per element. The dtype picks the expansion, so it is settled
+ * before the loop; and the division is not arithmetic to make cheaper but
+ * bookkeeping to delete, because walking rows and columns as two nested loops
+ * is what the flat index was being decoded back into. The strides then reduce
+ * to a pointer step per row and a stride per column.
+ *
+ * Both the 1-D step and the 2-D column step are versioned on being 1, which is
+ * not redundant with `array_is_dense`: a transpose's *rows* are strided while
+ * its columns are contiguous, and a `reshape` of a slice can be the other way
+ * round. The unit-stride arm is the one that vectorises, and this is what puts
+ * each half of a mixed case into it.
+ *
+ * Rows times columns is exactly `count` -- the caller only takes this path when
+ * `count` is the array's own size -- so `k + column` stays inside the buffer. */
+#define ARRAY_GATHER(SRC_TYPE, CONVERT)                                            \
+    do {                                                                           \
+        const SRC_TYPE *source =                                                   \
+            (const SRC_TYPE *)array_data[id] + array_offsets[id];                  \
+        if (array_ndims[id] == 1) {                                                \
+            int64_t step = array_strides[id][0];                                   \
+            if (step == 1) {                                                       \
+                for (int64_t i = 0; i < count; i++) {                               \
+                    SRC_TYPE v = source[i];                                        \
+                    buffer[i] = (CONVERT);                                         \
+                }                                                                  \
+            } else {                                                               \
+                for (int64_t i = 0; i < count; i++) {                               \
+                    SRC_TYPE v = source[i * step];                                 \
+                    buffer[i] = (CONVERT);                                         \
+                }                                                                  \
+            }                                                                      \
+        } else {                                                                   \
+            int64_t rows = array_shapes[id][0];                                    \
+            int64_t columns = array_shapes[id][1];                                 \
+            int64_t row_step = array_strides[id][0];                               \
+            int64_t column_step = array_strides[id][1];                            \
+            int64_t k = 0;                                                         \
+            for (int64_t row = 0; row < rows; row++) {                             \
+                const SRC_TYPE *line = source + row * row_step;                    \
+                if (column_step == 1) {                                            \
+                    for (int64_t column = 0; column < columns; column++) {         \
+                        SRC_TYPE v = line[column];                                 \
+                        buffer[k + column] = (CONVERT);                            \
+                    }                                                              \
+                } else {                                                           \
+                    for (int64_t column = 0; column < columns; column++) {         \
+                        SRC_TYPE v = line[column * column_step];                   \
+                        buffer[k + column] = (CONVERT);                            \
+                    }                                                              \
+                }                                                                  \
+                k += columns;                                                      \
+            }                                                                      \
+        }                                                                          \
+    } while (0)
+
+/* One operand of the loop below, as a unit-stride buffer of the type the
+ * operator computes in.
+ *
+ * The point is what it leaves *out* of the loop: every dtype test and every
+ * stride multiply is settled here, once, before a single element is touched.
+ * An operand already dense and already the right dtype is used where it lies,
+ * so the common `a + b` copies nothing. Anything else is gathered in one pass,
+ * and `*owned` comes back non-NULL for the caller to free.
+ *
+ * `count` is the operand's own element count: `size` for an ordinary operand
+ * and 1 for one that broadcasts. It is the array's own size in every shape
+ * except one -- a size-1 operand against an empty one, where broadcasting gives
+ * a result of size 1 and an operand with nothing in it -- and there the general
+ * accessor is kept, so that case reads exactly what it read before rather than
+ * running off the end of a gather written to trust the shape. */
+static const double *operand_f64(int32_t id, int64_t count, void **owned) {
+    if (array_dtypes[id] == PYIB_DTYPE_F64 && array_is_dense(id)) {
+        return (const double *)array_data[id] + array_offsets[id];
+    }
+    double *buffer = array_alloc((size_t)(count > 0 ? count : 1) * sizeof(double));
+    if (buffer == NULL) {
+        array_fail("array: out of memory");
+    }
+    if (count == array_size_at(id)) {
+        switch (array_dtypes[id]) {
+        case PYIB_DTYPE_F64:
+            ARRAY_GATHER(double, v);
+            break;
+        case PYIB_DTYPE_I64:
+            ARRAY_GATHER(int64_t, (double)v);
+            break;
+        default:
+            ARRAY_GATHER(uint8_t, v ? 1.0 : 0.0);
+            break;
+        }
+    } else {
+        for (int64_t i = 0; i < count; i++) {
+            buffer[i] = array_get_at(id, i);
+        }
+    }
+    *owned = buffer;
+    return buffer;
+}
+
+/* `operand_f64` for an integer operator. Promotion has already ruled out a
+ * float64 operand (`promote` would have made the result float64), so that arm
+ * exists only to keep the truncating cast `array_get_i64_at` would have done. */
+static const int64_t *operand_i64(int32_t id, int64_t count, void **owned) {
+    if (array_dtypes[id] == PYIB_DTYPE_I64 && array_is_dense(id)) {
+        return (const int64_t *)array_data[id] + array_offsets[id];
+    }
+    int64_t *buffer = array_alloc((size_t)(count > 0 ? count : 1) * sizeof(int64_t));
+    if (buffer == NULL) {
+        array_fail("array: out of memory");
+    }
+    if (count == array_size_at(id)) {
+        switch (array_dtypes[id]) {
+        case PYIB_DTYPE_I64:
+            ARRAY_GATHER(int64_t, v);
+            break;
+        case PYIB_DTYPE_F64:
+            ARRAY_GATHER(double, (int64_t)v);
+            break;
+        default:
+            ARRAY_GATHER(uint8_t, v ? 1 : 0);
+            break;
+        }
+    } else {
+        for (int64_t i = 0; i < count; i++) {
+            buffer[i] = array_get_i64_at(id, i);
+        }
+    }
+    *owned = buffer;
+    return buffer;
+}
+
+/* The loop itself, once per operator rather than once per element.
+ *
+ * Only usable inside the three kernels below, whose parameters it names: `out`,
+ * `a`, `b`, `n`, and the two broadcast flags. Broadcasting is a *shape* of loop
+ * rather than a test inside one -- a size-1 operand is lifted into a local
+ * before the loop starts, which is what stops the vectoriser from having to
+ * prove the same load is invariant.
+ *
+ * `EXPR` names the two elements `x` and `y` and is written as a call to the
+ * `apply_*` function above with a literal operator, so those keep their single
+ * definition of what an operator *means*: the switch inside them folds away
+ * once the operator is a constant, which it is at every use here. */
+#define ARRAY_MAP(TYPE, EXPR)                                                      \
+    do {                                                                           \
+        if (!a_scalar && !b_scalar) {                                              \
+            for (int64_t i = 0; i < n; i++) {                                      \
+                TYPE x = a[i];                                                     \
+                TYPE y = b[i];                                                     \
+                out[i] = EXPR;                                                     \
+            }                                                                      \
+        } else if (b_scalar) {                                                     \
+            TYPE y = b[0];                                                         \
+            for (int64_t i = 0; i < n; i++) {                                      \
+                TYPE x = a[i];                                                     \
+                out[i] = EXPR;                                                     \
+            }                                                                      \
+        } else {                                                                   \
+            TYPE x = a[0];                                                         \
+            for (int64_t i = 0; i < n; i++) {                                      \
+                TYPE y = b[i];                                                     \
+                out[i] = EXPR;                                                     \
+            }                                                                      \
+        }                                                                          \
+    } while (0)
+
+/* `out` is `restrict` and the operands are not: the result buffer is always
+ * freshly allocated by `array_new_at`, so it aliases neither operand, while the
+ * operands may well be the same array (`a + a`). That one qualifier is what
+ * tells the vectoriser the stores cannot feed the loads. */
+static void binop_f64(double *restrict out, const double *a, const double *b, int64_t n,
+                      bool a_scalar, bool b_scalar, int32_t op) {
+    switch (op) {
+    case PYIB_OP_ADD:
+        ARRAY_MAP(double, apply_f64(PYIB_OP_ADD, x, y));
+        break;
+    case PYIB_OP_SUB:
+        ARRAY_MAP(double, apply_f64(PYIB_OP_SUB, x, y));
+        break;
+    case PYIB_OP_MUL:
+        ARRAY_MAP(double, apply_f64(PYIB_OP_MUL, x, y));
+        break;
+    case PYIB_OP_TRUEDIV:
+        ARRAY_MAP(double, apply_f64(PYIB_OP_TRUEDIV, x, y));
+        break;
+    case PYIB_OP_FLOORDIV:
+        ARRAY_MAP(double, apply_f64(PYIB_OP_FLOORDIV, x, y));
+        break;
+    case PYIB_OP_POW:
+        ARRAY_MAP(double, apply_f64(PYIB_OP_POW, x, y));
+        break;
+    default:
+        array_fail("array: unknown elementwise operator");
+        break;
+    }
+}
+
+/* True division and the comparisons never arrive here -- both fix the result
+ * dtype at the call site, to float64 and bool. */
+static void binop_i64(int64_t *restrict out, const int64_t *a, const int64_t *b, int64_t n,
+                      bool a_scalar, bool b_scalar, int32_t op) {
+    switch (op) {
+    case PYIB_OP_ADD:
+        ARRAY_MAP(int64_t, apply_i64(PYIB_OP_ADD, x, y));
+        break;
+    case PYIB_OP_SUB:
+        ARRAY_MAP(int64_t, apply_i64(PYIB_OP_SUB, x, y));
+        break;
+    case PYIB_OP_MUL:
+        ARRAY_MAP(int64_t, apply_i64(PYIB_OP_MUL, x, y));
+        break;
+    case PYIB_OP_FLOORDIV:
+        ARRAY_MAP(int64_t, apply_i64(PYIB_OP_FLOORDIV, x, y));
+        break;
+    case PYIB_OP_POW:
+        ARRAY_MAP(int64_t, apply_i64(PYIB_OP_POW, x, y));
+        break;
+    default:
+        array_fail("array: unknown elementwise operator");
+        break;
+    }
+}
+
+/* A comparison reads both operands as float64 whatever their dtypes -- the same
+ * widening `apply_compare` has always been handed -- and writes the one byte per
+ * element a bool array stores. */
+static void binop_bool(uint8_t *restrict out, const double *a, const double *b, int64_t n,
+                       bool a_scalar, bool b_scalar, int32_t op) {
+    switch (op) {
+    case PYIB_OP_EQ:
+        ARRAY_MAP(double, apply_compare(PYIB_OP_EQ, x, y) ? 1 : 0);
+        break;
+    case PYIB_OP_NE:
+        ARRAY_MAP(double, apply_compare(PYIB_OP_NE, x, y) ? 1 : 0);
+        break;
+    case PYIB_OP_LT:
+        ARRAY_MAP(double, apply_compare(PYIB_OP_LT, x, y) ? 1 : 0);
+        break;
+    case PYIB_OP_LE:
+        ARRAY_MAP(double, apply_compare(PYIB_OP_LE, x, y) ? 1 : 0);
+        break;
+    case PYIB_OP_GT:
+        ARRAY_MAP(double, apply_compare(PYIB_OP_GT, x, y) ? 1 : 0);
+        break;
+    case PYIB_OP_GE:
+        ARRAY_MAP(double, apply_compare(PYIB_OP_GE, x, y) ? 1 : 0);
+        break;
+    default:
+        array_fail("array: unknown elementwise operator");
+        break;
+    }
+}
+
+/* `left op right`.
+ *
+ * What this used to be was a loop over the flat index with three tests in it --
+ * the result dtype, then inside `array_get_at` and `array_set_at` the *operand*
+ * dtypes, and inside `array_element_offset` a division per element for a 2-D
+ * array -- around one `apply_*` call whose own switch ran per element too. None
+ * of that varies across the loop, and all of it stopped the loop from being
+ * vectorised: an indexed call through two switches is not a shape any
+ * autovectoriser can take.
+ *
+ * So every one of those decisions is made here instead, before the loop: the
+ * result dtype picks the kernel, each operand is turned into a unit-stride
+ * buffer of the computed type, and the operator is a literal inside the kernel.
+ * What is left is `out[i] = x + y` over three contiguous buffers, which clang
+ * vectorises on its own. The `apply_*` functions are still the only statement
+ * of what an operator means; they are now inlined with a constant operator
+ * rather than called with a variable one. */
 static int32_t array_binop_at(int32_t left, int32_t right, int32_t op) {
     int32_t ndim = 0;
     int64_t rows = 0;
@@ -731,28 +1029,34 @@ static int32_t array_binop_at(int32_t left, int32_t right, int32_t op) {
         dtype = promote(array_dtypes[left], array_dtypes[right]);
     }
 
+    /* Nothing may hold a column pointer across this: a fresh row grows the
+     * table, and `array_data` among the rest is realloc'd out from under it. */
     int32_t out = array_new_at(dtype, ndim, rows, columns);
     int64_t size = array_size_at(out);
-    int64_t left_size = array_size_at(left);
-    int64_t right_size = array_size_at(right);
+    /* Exactly the old `left_size == 1 ? 0 : i`, decided once. */
+    bool a_scalar = array_size_at(left) == 1;
+    bool b_scalar = array_size_at(right) == 1;
 
-    for (int64_t i = 0; i < size; i++) {
-        int64_t a_at = left_size == 1 ? 0 : i;
-        int64_t b_at = right_size == 1 ? 0 : i;
+    void *a_owned = NULL;
+    void *b_owned = NULL;
+    /* `array_new_at` gives a contiguous buffer at offset 0, so the result needs
+     * none of the preparation the operands do. */
+    if (dtype == PYIB_DTYPE_I64) {
+        const int64_t *a = operand_i64(left, a_scalar ? 1 : size, &a_owned);
+        const int64_t *b = operand_i64(right, b_scalar ? 1 : size, &b_owned);
+        binop_i64((int64_t *)array_data[out], a, b, size, a_scalar, b_scalar, op);
+    } else {
+        const double *a = operand_f64(left, a_scalar ? 1 : size, &a_owned);
+        const double *b = operand_f64(right, b_scalar ? 1 : size, &b_owned);
         if (dtype == PYIB_DTYPE_BOOL) {
-            bool value = apply_compare(op, array_get_at(left, a_at),
-                                       array_get_at(right, b_at));
-            array_set_i64_at(out, i, value ? 1 : 0);
-        } else if (dtype == PYIB_DTYPE_I64) {
-            array_set_i64_at(out, i,
-                               apply_i64(op, array_get_i64_at(left, a_at),
-                                         array_get_i64_at(right, b_at)));
+            binop_bool((uint8_t *)array_data[out], a, b, size, a_scalar, b_scalar, op);
         } else {
-            array_set_at(out, i,
-                           apply_f64(op, array_get_at(left, a_at),
-                                     array_get_at(right, b_at)));
+            binop_f64((double *)array_data[out], a, b, size, a_scalar, b_scalar, op);
         }
     }
+    /* NULL unless the operand had to be converted, and free takes that. */
+    array_free(a_owned);
+    array_free(b_owned);
     return out;
 }
 
