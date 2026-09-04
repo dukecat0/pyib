@@ -2,18 +2,30 @@
 """Differential test for number rendering against CPython's `repr`.
 
 CPython prints the shortest decimal that reads back as the same double.
-`pyib_format_number` in `runtime/strings.c` finds that decimal by bisecting on
-the digit count and asking libc to round-trip each candidate, which is a claim
-about two things at once: that the search finds the true shortest form, and
-that the fixed/exponent layout wrapped around it is the one CPython picks. Both
-are cheap to get subtly wrong and invisible until someone prints the wrong
-number, so this sweeps the format rather than a handful of examples.
+`pyib_shortest_float_digits` in `runtime/shortest_float.c` computes that
+decimal directly and `pyib_format_number` lays it out, which is a claim about
+two things at once: that the digits are the true shortest form, and that the
+fixed/exponent layout wrapped around them is the one CPython picks. Both are
+cheap to get subtly wrong and invisible until someone prints the wrong number,
+so this sweeps the format rather than a handful of examples.
 
 The corpus is mostly random bit patterns, which is the only way to reach the
 digit counts and exponents real programs never produce -- subnormals,
 seventeen-digit values, exponents past 300. Hand-picked cases cover the
 thresholds where the rendering changes shape, and where the classic examples
 land.
+
+AND EVERY POWER OF TWO, which random bit patterns do not reach: a zero mantissa
+is one pattern in 2**52. That gap hid a real bug. A power of two has the values
+below it spaced half as far as the values above, so its rounding interval is
+lopsided, and the decimal that reads back as it need not be the one nearest to
+it -- 2**-1018 is `7.120236347223045e-307`, while rounding it to those same
+sixteen digits gives `...044e-307`, which reads back as a different double. The
+bisection this file used to describe asked libc for the nearest decimal at each
+length and so could not see the further one; it printed 92 of the 4094 powers
+of two a digit longer than CPython does, and nothing here caught it. The sweep
+below is exhaustive over that shape rather than sampled, because which
+exponents are affected follows no pattern worth predicting.
 
 NO ALLOWED DIVERGENCE, as of the `Int`/`Float` split. This used to compare
 against a CPython line with its trailing `.0` stripped, because a single number
@@ -51,6 +63,27 @@ def hand_picked() -> list[float]:
         1e22, 1e23, 9.109383632e-31, 6.02214076e23,
         3.141592653589793, 2.718281828459045,
     ]
+
+
+def boundary_shapes() -> list[float]:
+    """Every power of two, both signs, and the neighbours either side.
+
+    Exhaustive rather than sampled: this is the shape where the rounding
+    interval is asymmetric, it is 8k values, and the alternative is trusting
+    that a sample happens to include the affected exponents. The neighbours
+    come along because they are the values whose interval is symmetric but
+    whose digits are otherwise the same length -- the control for the above.
+    """
+    values: list[float] = []
+    for exponent in range(0, 2047):
+        power = struct.unpack("<d", struct.pack("<Q", exponent << 52))[0]
+        values.append(power)
+        values.append(-power)
+        for mantissa in (1, (1 << 52) - 1):
+            values.append(
+                struct.unpack("<d", struct.pack("<Q", (exponent << 52) | mantissa))[0]
+            )
+    return values
 
 
 def random_values(count: int) -> list[float]:
@@ -124,7 +157,7 @@ def main() -> int:
     source = artifacts / "fuzz_float_repr_generated.py"
     binary = artifacts / "fuzz_float_repr_generated"
 
-    values = hand_picked() + random_values(20000)
+    values = hand_picked() + boundary_shapes() + random_values(20000)
     source.write_text(build_program(values), encoding="utf-8")
 
     build = subprocess.run(

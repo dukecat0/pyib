@@ -62,6 +62,7 @@ fn sanitizing() -> bool {
 const RUNTIME_SOURCES: &[&str] = &[
     "runtime/pool.c",
     "runtime/strings.c",
+    "runtime/shortest_float.c",
     "runtime/print.c",
     "runtime/equal.c",
     "runtime/trap.c",
