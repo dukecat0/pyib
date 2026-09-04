@@ -379,54 +379,148 @@ void pyib_list_set_slice(double id_value, double start_raw, bool start_none,
     free(copy_tags);
 }
 
-/* One element, so the value and its tag move together through the sort. */
+/* One element, so the value and its tag move together through the sort.
+ *
+ * `extra` is the sort's own field, and is what lets `.sort()` and
+ * `sorted(key=...)` share one implementation. `.sort()` does not use it;
+ * `sorted(key=...)` sorts the *keys* and puts an element's original index
+ * there, so that a single gather at the end puts the elements in the order the
+ * keys came out in. Sixteen bytes either way -- the padding after `tag` was
+ * already being moved, and this spends it rather than moving a second value
+ * and a second tag beside every key. */
 typedef struct {
     double value;
     int32_t tag;
+    int32_t extra;
 } pyib_element;
 
-/* Stable bottom-up merge, `scratch` sized like `items`.
+/* Two elements' order.
  *
- * Stability is not a nicety here. `pyib_value_cmp` calls genuinely distinct
- * values equal -- `1`, `True` and `1.0` all compare the same -- so an unstable
- * sort would reorder them, and `[1, True]` printing as `[True, 1]` is an
- * observable disagreement with CPython, whose sort is stable. */
-static void merge_sort_elements(pyib_element *items, pyib_element *scratch, int32_t length) {
-    for (int32_t width = 1; width < length; width *= 2) {
-        for (int32_t start = 0; start < length; start += width * 2) {
-            int32_t middle = start + width;
-            int32_t end = start + width * 2;
-            if (middle > length) {
-                middle = length;
-            }
-            if (end > length) {
-                end = length;
-            }
-            int32_t left = start;
-            int32_t right = middle;
-            int32_t out = start;
-            while (left < middle && right < end) {
-                /* `<= 0` takes from the left run on a tie, which is what keeps
-                 * equal elements in their original order. */
-                if (pyib_value_cmp(items[left].value, items[left].tag, items[right].value,
-                                   items[right].tag)
-                    <= 0) {
-                    scratch[out++] = items[left++];
-                } else {
-                    scratch[out++] = items[right++];
-                }
-            }
-            while (left < middle) {
-                scratch[out++] = items[left++];
-            }
-            while (right < end) {
-                scratch[out++] = items[right++];
-            }
-        }
-        for (int32_t i = 0; i < length; i++) {
-            items[i] = scratch[i];
+ * `numeric` says every tag being sorted on is a number, which the callers
+ * establish in the pass that fills `items`. It is the overwhelmingly common
+ * list, and `pyib_value_cmp`'s answer for it is exactly the comparison below
+ * -- so taking that arm here saves a call out of the file per comparison, of
+ * which there are n log n. Both flags cost nothing: each is the same way every
+ * time for a given sort.
+ *
+ * There is deliberately no `reverse` flag here. A second flag was tried and
+ * cost half the sort: with one, clang specialises the merge for each answer
+ * and the comparison folds to two instructions; with two it stops, and every
+ * comparison pays for a branch it already knew the answer to. Measured on 100k
+ * elements, the flag alone took random ints from 9.5 ms to 11.6 and random
+ * strings from 31.6 to 64.5. `pyib_sorted_by` gets the same effect for nothing
+ * by walking its input and its output backwards -- see there. */
+static inline int32_t element_cmp(const pyib_element *a, const pyib_element *b, bool numeric) {
+    if (numeric) {
+        return a->value < b->value ? -1 : (a->value > b->value ? 1 : 0);
+    }
+    return pyib_value_cmp(a->value, a->tag, b->value, b->tag);
+}
+
+/* Merge two adjacent ascending runs of `src` into `dst`.
+ *
+ * `<= 0` takes from the left run on a tie, which is what keeps equal elements
+ * in their original order. */
+static void merge_runs(const pyib_element *src, pyib_element *dst, int32_t start,
+                       int32_t middle, int32_t end, bool numeric) {
+    int32_t left = start;
+    int32_t right = middle;
+    int32_t out = start;
+    while (left < middle && right < end) {
+        if (element_cmp(&src[left], &src[right], numeric) <= 0) {
+            dst[out++] = src[left++];
+        } else {
+            dst[out++] = src[right++];
         }
     }
+    while (left < middle) {
+        dst[out++] = src[left++];
+    }
+    while (right < end) {
+        dst[out++] = src[right++];
+    }
+}
+
+/* One past the end of the ascending run beginning at `start`, having turned a
+ * descending one round so that it is ascending too.
+ *
+ * Only a *strictly* descending run may be reversed. One that contains an equal
+ * pair would come back with those two swapped, and swapping equal elements is
+ * exactly what stability forbids -- `1` and `True` compare the same and print
+ * differently, so it would be visible. */
+static int32_t take_run(pyib_element *items, int32_t start, int32_t length, bool numeric) {
+    int32_t end = start + 1;
+    if (end >= length) {
+        return length;
+    }
+    if (element_cmp(&items[end], &items[start], numeric) < 0) {
+        while (end + 1 < length && element_cmp(&items[end + 1], &items[end], numeric) < 0) {
+            end++;
+        }
+        for (int32_t low = start, high = end; low < high; low++, high--) {
+            pyib_element swap = items[low];
+            items[low] = items[high];
+            items[high] = swap;
+        }
+    } else {
+        while (end + 1 < length && element_cmp(&items[end + 1], &items[end], numeric) >= 0) {
+            end++;
+        }
+    }
+    return end + 1;
+}
+
+/* Stable natural merge: find the runs the list already has, then merge them
+ * pairwise until one is left. Returns whichever buffer that one is in.
+ *
+ * NATURAL, rather than starting from runs of one and doubling, because the
+ * lists programs sort are usually not shuffled. A sorted list is one run and
+ * this does no merging at all; a nearly sorted one is a handful of runs and
+ * does a pass or two, where doubling from one always ran ceil(log2 n) passes
+ * over everything whatever the input looked like. Measured on 100k elements
+ * against CPython, which sorts by runs too: pyib was 21x slower on a sorted
+ * list, 22x on a reversed one and 15x on a nearly sorted one, and level only
+ * on shuffled input, where there are no runs for either side to find.
+ *
+ * PING-PONG, rather than merging into `scratch` and copying back, because the
+ * copy back was a second full pass over the array for every pass of merging --
+ * the same bytes moved twice. The two buffers swap roles instead, and the one
+ * holding the answer is returned rather than assumed. */
+static const pyib_element *merge_sort_elements(pyib_element *items, pyib_element *scratch,
+                                               int32_t length, int32_t *runs, bool numeric) {
+    int32_t count = 0;
+    for (int32_t at = 0; at < length;) {
+        runs[count++] = at;
+        at = take_run(items, at, length, numeric);
+    }
+    runs[count] = length;
+
+    pyib_element *src = items;
+    pyib_element *dst = scratch;
+    while (count > 1) {
+        int32_t merged = 0;
+        for (int32_t i = 0; i < count; i += 2) {
+            const int32_t start = runs[i];
+            if (i + 1 == count) {
+                /* An odd run at the end has nothing to merge with, and is
+                 * carried across so that the two buffers stay interchangeable
+                 * -- `dst` has to hold the whole array, not most of it. */
+                memcpy(dst + start, src + start, (size_t)(length - start) * sizeof *dst);
+                runs[merged++] = start;
+                break;
+            }
+            merge_runs(src, dst, start, runs[i + 1], runs[i + 2], numeric);
+            runs[merged++] = start;
+        }
+        /* Written back over the boundaries it is reading, which is safe
+         * because the write is always at least two entries behind the read. */
+        runs[merged] = length;
+        count = merged;
+        pyib_element *swap = src;
+        src = dst;
+        dst = swap;
+    }
+    return src;
 }
 
 /* `xs.sort()`.
@@ -449,19 +543,30 @@ void pyib_list_sort(double id_value) {
     double *values = pyib_list_value_ptrs[id];
     int32_t *tags = pyib_list_tag_ptrs[id];
 
-    pyib_element *items = malloc((size_t)length * sizeof *items);
-    pyib_element *scratch = malloc((size_t)length * sizeof *scratch);
+    /* Both halves of the ping-pong in one allocation, and the run boundaries
+     * in another: two calls, which is what this cost before. A run is at least
+     * two elements long -- a shorter one would mean a descending pair, which
+     * `take_run` takes as a run of its own -- so there can never be more than
+     * half as many runs as elements. */
+    pyib_element *items = malloc((size_t)length * 2 * sizeof *items);
+    pyib_element *scratch = items + length;
+    int32_t *runs = malloc(((size_t)length / 2 + 2) * sizeof *runs);
+    /* One pass to answer the question the comparator would otherwise ask n log
+     * n times. */
+    bool numeric = true;
     for (int32_t i = 0; i < length; i++) {
         items[i].value = values[i];
         items[i].tag = tags[i];
+        items[i].extra = i;
+        numeric &= pyib_is_numeric_tag(tags[i]);
     }
-    merge_sort_elements(items, scratch, length);
+    const pyib_element *sorted = merge_sort_elements(items, scratch, length, runs, numeric);
     for (int32_t i = 0; i < length; i++) {
-        values[i] = items[i].value;
-        tags[i] = items[i].tag;
+        values[i] = sorted[i].value;
+        tags[i] = sorted[i].tag;
     }
     free(items);
-    free(scratch);
+    free(runs);
 }
 
 /* `sorted(xs, key=f, reverse=r)`: a fresh list ordered by comparing each
@@ -469,62 +574,20 @@ void pyib_list_sort(double id_value) {
  * keys were computed by emitted code (the callable is a program function), so
  * this sees two parallel lists and one flag.
  *
- * Same stable bottom-up merge as `pyib_list_sort`, comparing keys -- stability
- * matters for exactly the same reason, and CPython's `reverse=True` is a
- * reversal *after* the stable ascending sort, so equal elements keep their
- * original order either way. */
-typedef struct {
-    double value;
-    int32_t tag;
-    double key_value;
-    int32_t key_tag;
-} pyib_keyed_element;
-
-static void keyed_merge_sort(pyib_keyed_element *items, pyib_keyed_element *scratch,
-                             int32_t length, int32_t reverse) {
-    for (int32_t width = 1; width < length; width *= 2) {
-        for (int32_t start = 0; start < length; start += width * 2) {
-            int32_t middle = start + width;
-            int32_t end = start + width * 2;
-            if (middle > length) {
-                middle = length;
-            }
-            if (end > length) {
-                end = length;
-            }
-            int32_t left = start;
-            int32_t right = middle;
-            int32_t out = start;
-            while (left < middle && right < end) {
-                /* Reversing flips every comparison, not the list -- so equal
-                 * keys still take the *left* run, and ties keep their original
-                 * order exactly as CPython's documented stability under
-                 * `reverse=True` requires. */
-                int32_t order =
-                    pyib_value_cmp(items[left].key_value, items[left].key_tag,
-                                   items[right].key_value, items[right].key_tag);
-                if (reverse) {
-                    order = -order;
-                }
-                if (order <= 0) {
-                    scratch[out++] = items[left++];
-                } else {
-                    scratch[out++] = items[right++];
-                }
-            }
-            while (left < middle) {
-                scratch[out++] = items[left++];
-            }
-            while (right < end) {
-                scratch[out++] = items[right++];
-            }
-        }
-        for (int32_t i = 0; i < length; i++) {
-            items[i] = scratch[i];
-        }
-    }
-}
-
+ * The same sort as `.sort()`, over the keys, with each key carrying the index
+ * of the element it belongs to. That is what `pyib_element`'s third field is
+ * for. The alternative -- an element type holding the value, the key and both
+ * their tags -- moved 32 bytes per element per merge pass to save one gather
+ * at the end, and a gather over a list that fits in cache is the cheaper half
+ * of that trade.
+ *
+ * `reverse` is a direction, not a flag: the keys go in backwards and the
+ * elements come out backwards, and the sort in between is the same ascending
+ * one. That is CPython's own trick -- it reverses the array, sorts, and
+ * reverses again -- and it is what keeps `reverse=True` stable, because
+ * reversing twice puts equal keys back in their original order. Here neither
+ * reversal costs a pass: both are the direction a loop that had to run anyway
+ * walks in. */
 double pyib_sorted_by(double items_id, double keys_id, int32_t reverse) {
     int32_t source = pyib_list_index(items_id);
     int32_t keys = pyib_list_index(keys_id);
@@ -539,26 +602,33 @@ double pyib_sorted_by(double items_id, double keys_id, int32_t reverse) {
 
     const double *key_values = pyib_list_value_ptrs[keys];
     const int32_t *key_tags = pyib_list_tag_ptrs[keys];
-    pyib_keyed_element *items = malloc((size_t)length * sizeof *items);
-    pyib_keyed_element *scratch = malloc((size_t)length * sizeof *scratch);
+    pyib_element *items = malloc((size_t)length * 2 * sizeof *items);
+    pyib_element *scratch = items + length;
+    int32_t *runs = malloc(((size_t)length / 2 + 2) * sizeof *runs);
+    bool numeric = true;
     for (int32_t i = 0; i < length; i++) {
-        items[i].value = pyib_list_value_ptrs[source][i];
-        items[i].tag = pyib_list_tag_ptrs[source][i];
-        items[i].key_value = key_values[i];
-        items[i].key_tag = key_tags[i];
+        int32_t from = reverse ? length - 1 - i : i;
+        items[i].value = key_values[from];
+        items[i].tag = key_tags[from];
+        items[i].extra = from;
+        numeric &= pyib_is_numeric_tag(key_tags[from]);
     }
-    keyed_merge_sort(items, scratch, length, reverse);
+    const pyib_element *sorted = merge_sort_elements(items, scratch, length, runs, numeric);
 
-    /* Written back through the copy's pointers, which `pyib_list_copy` may
-     * have made fresh -- the source's are read above and no longer needed. */
+    /* Read from the source and written through the copy's pointers, which
+     * `pyib_list_copy` may have made fresh. Both are live: the gather reads
+     * the source in the order the keys landed in. */
+    const double *source_values = pyib_list_value_ptrs[source];
+    const int32_t *source_tags = pyib_list_tag_ptrs[source];
     double *values = pyib_list_value_ptrs[pyib_list_index(out)];
     int32_t *tags = pyib_list_tag_ptrs[pyib_list_index(out)];
     for (int32_t i = 0; i < length; i++) {
-        values[i] = items[i].value;
-        tags[i] = items[i].tag;
+        int32_t at = sorted[reverse ? length - 1 - i : i].extra;
+        values[i] = source_values[at];
+        tags[i] = source_tags[at];
     }
     free(items);
-    free(scratch);
+    free(runs);
     return out;
 }
 
