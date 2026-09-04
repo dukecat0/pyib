@@ -644,6 +644,160 @@ static const pyib_element *merge_sort_elements(pyib_element *items, pyib_element
     return src;
 }
 
+/* ------------------------------------------------ the same sort, over values
+
+ * A list whose tags are all the *same* tag -- every element an `int`, or every
+ * one a `str`, which is very nearly every list anybody sorts -- does not need
+ * its tags to move: afterwards they are all the tag they already were. What is
+ * left to sort is the values, eight bytes rather than sixteen, and they can be
+ * sorted where they lie rather than copied into a working array and back.
+ *
+ * That is why there are two of these, having just been made one. The sort above
+ * is bound by moving elements rather than comparing them -- on a nearly ordered
+ * list it makes 3.4 comparisons an element against 11 moves -- and a move of
+ * eight bytes measured 0.53 ns against 1.16 for sixteen, linear in the bytes.
+ * Halving the element is the only thing left that halves the sort; PERF.md
+ * finding 19 has the measurements that rule out the alternatives. The tagged
+ * version stays for the lists that really are mixed, where a tag has to travel
+ * beside its value or `1` and `True` come out in the wrong order.
+ *
+ * Everything else -- natural runs, the ping-pong, the trimming and its credit
+ * -- is the same algorithm as above, and the two are checked against each
+ * other by the same differential harness. */
+
+static inline int32_t value_cmp(double a, double b, bool numeric) {
+    if (numeric) {
+        return a < b ? -1 : (a > b ? 1 : 0);
+    }
+    return pyib_string_cmp(a, b);
+}
+
+static int32_t gallop_values(const double *run, int32_t count, double key, bool inclusive,
+                             bool numeric) {
+    int64_t low = 0;
+    int64_t high = 1;
+    while (high < count) {
+        int32_t order = value_cmp(run[high], key, numeric);
+        if (!(inclusive ? order <= 0 : order < 0)) {
+            break;
+        }
+        low = high + 1;
+        high = high * 2 + 1;
+    }
+    if (high > count) {
+        high = count;
+    }
+    while (low < high) {
+        int64_t mid = low + (high - low) / 2;
+        int32_t order = value_cmp(run[mid], key, numeric);
+        if (inclusive ? order <= 0 : order < 0) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return (int32_t)low;
+}
+
+static void merge_value_runs(const double *src, double *dst, int32_t start, int32_t middle,
+                             int32_t end, bool numeric, int32_t *trim_credit) {
+    int32_t left = start;
+    int32_t right = middle;
+    int32_t out = start;
+    int32_t right_end = end;
+
+    if (*trim_credit > 0 && middle - start >= PYIB_MIN_TRIM && end - middle >= PYIB_MIN_TRIM) {
+        int32_t head = gallop_values(&src[start], middle - start, src[middle], true, numeric);
+        memcpy(&dst[start], &src[start], (size_t)head * sizeof *dst);
+        left = start + head;
+        out = start + head;
+        if (left == middle) {
+            memcpy(&dst[out], &src[middle], (size_t)(end - middle) * sizeof *dst);
+            *trim_credit = PYIB_TRIM_CREDIT;
+            return;
+        }
+        right_end =
+            middle + gallop_values(&src[middle], end - middle, src[middle - 1], false, numeric);
+        int32_t skipped = head + (end - right_end);
+        if (skipped * 8 < end - start) {
+            (*trim_credit)--;
+        } else {
+            *trim_credit = PYIB_TRIM_CREDIT;
+        }
+    }
+
+    while (left < middle && right < right_end) {
+        if (value_cmp(src[left], src[right], numeric) <= 0) {
+            dst[out++] = src[left++];
+        } else {
+            dst[out++] = src[right++];
+        }
+    }
+    if (left < middle) {
+        memcpy(&dst[out], &src[left], (size_t)(middle - left) * sizeof *dst);
+        out += middle - left;
+    } else {
+        memcpy(&dst[out], &src[right], (size_t)(right_end - right) * sizeof *dst);
+        out += right_end - right;
+    }
+    memcpy(&dst[out], &src[right_end], (size_t)(end - right_end) * sizeof *dst);
+}
+
+static int32_t take_value_run(double *items, int32_t start, int32_t length, bool numeric) {
+    int32_t end = start + 1;
+    if (end >= length) {
+        return length;
+    }
+    if (value_cmp(items[end], items[start], numeric) < 0) {
+        while (end + 1 < length && value_cmp(items[end + 1], items[end], numeric) < 0) {
+            end++;
+        }
+        for (int32_t low = start, high = end; low < high; low++, high--) {
+            double swap = items[low];
+            items[low] = items[high];
+            items[high] = swap;
+        }
+    } else {
+        while (end + 1 < length && value_cmp(items[end + 1], items[end], numeric) >= 0) {
+            end++;
+        }
+    }
+    return end + 1;
+}
+
+static const double *merge_sort_values(double *items, double *scratch, int32_t length,
+                                       int32_t *runs, bool numeric) {
+    int32_t count = 0;
+    for (int32_t at = 0; at < length;) {
+        runs[count++] = at;
+        at = take_value_run(items, at, length, numeric);
+    }
+    runs[count] = length;
+
+    double *src = items;
+    double *dst = scratch;
+    int32_t trim_credit = PYIB_TRIM_CREDIT;
+    while (count > 1) {
+        int32_t merged = 0;
+        for (int32_t i = 0; i < count; i += 2) {
+            const int32_t start = runs[i];
+            if (i + 1 == count) {
+                memcpy(dst + start, src + start, (size_t)(length - start) * sizeof *dst);
+                runs[merged++] = start;
+                break;
+            }
+            merge_value_runs(src, dst, start, runs[i + 1], runs[i + 2], numeric, &trim_credit);
+            runs[merged++] = start;
+        }
+        runs[merged] = length;
+        count = merged;
+        double *swap = src;
+        src = dst;
+        dst = swap;
+    }
+    return src;
+}
+
 /* `xs.sort()`.
  *
  * The emitted version was a bubble sort -- `length` outer passes with no early
@@ -664,24 +818,44 @@ void pyib_list_sort(double id_value) {
     double *values = pyib_list_value_ptrs[id];
     int32_t *tags = pyib_list_tag_ptrs[id];
 
-    /* Both halves of the ping-pong in one allocation, and the run boundaries
-     * in another: two calls, which is what this cost before. A run is at least
-     * two elements long -- a shorter one would mean a descending pair, which
-     * `take_run` takes as a run of its own -- so there can never be more than
-     * half as many runs as elements. */
-    pyib_element *items = malloc((size_t)length * 2 * sizeof *items);
-    pyib_element *scratch = items + length;
-    int32_t *runs = malloc(((size_t)length / 2 + 2) * sizeof *runs);
-    /* One pass to answer the question the comparator would otherwise ask n log
-     * n times. */
+    /* One pass to answer what the comparator would otherwise ask n log n
+     * times, and what decides whether the tags need to travel at all. */
     bool numeric = true;
     bool strings = true;
+    bool uniform = true;
+    for (int32_t i = 0; i < length; i++) {
+        numeric &= pyib_is_numeric_tag(tags[i]);
+        strings &= tags[i] == PYIB_TAG_STRING;
+        uniform &= tags[i] == tags[0];
+    }
+
+    /* A run is at least two elements long -- a shorter one would mean a
+     * descending pair, which the run scan takes as a run of its own -- so
+     * there can never be more than half as many runs as elements. */
+    int32_t *runs = malloc(((size_t)length / 2 + 2) * sizeof *runs);
+
+    if (uniform && (numeric || strings)) {
+        /* Every tag is already the tag it will end up with, so only the values
+         * move, and they move in place: one scratch buffer to ping-pong
+         * against, and no copy in or out unless the answer lands in it. */
+        double *scratch = malloc((size_t)length * sizeof *scratch);
+        const double *sorted = merge_sort_values(values, scratch, length, runs, numeric);
+        if (sorted != values) {
+            memcpy(values, sorted, (size_t)length * sizeof *values);
+        }
+        free(scratch);
+        free(runs);
+        return;
+    }
+
+    /* Mixed tags, so each one travels beside its value. Both halves of the
+     * ping-pong in one allocation. */
+    pyib_element *items = malloc((size_t)length * 2 * sizeof *items);
+    pyib_element *scratch = items + length;
     for (int32_t i = 0; i < length; i++) {
         items[i].value = values[i];
         items[i].tag = tags[i];
         items[i].extra = i;
-        numeric &= pyib_is_numeric_tag(tags[i]);
-        strings &= tags[i] == PYIB_TAG_STRING;
     }
     const pyib_element *sorted =
         merge_sort_elements(items, scratch, length, runs, sort_kind(numeric, strings));
