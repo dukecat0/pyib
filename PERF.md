@@ -1932,9 +1932,10 @@ hiding in the instructions. The same measurement at eight bytes an element is
 0.53 ns, 2.2x less and linear in the bytes. The lever is the size of the thing
 being moved, and shrinking it is a C change.
 
-What is left at the instruction level is what the earlier findings already
-found: nothing. Each time the gap turned out to be the work being done, not the
-instructions doing it.
+What is left at the instruction level *in the sort* is nothing: each time the
+gap turned out to be the work being done, not the instructions doing it. The one
+place in the runtime where the answer came out the other way is finding 20, and
+what separates it from these five is written there.
 
 ### Galloping, and what it turned out not to be for
 
@@ -2067,6 +2068,64 @@ calls over every length from 0 to 40 plus random lengths to 5,000, across six
 shapes: heavy ties, sorted, reversed, shuffled, ties spread across the `int`,
 `float` and `bool` tags, and strings. No difference in any of them. Clean under
 ASan and UBSan.
+
+## Finding 20 — the one thing assembly could do
+
+**Implemented.** `count_characters` in `runtime/strings.c` counts UTF-8
+characters sixteen bytes at a time. In the runtime, timing `len()` of a string
+that has not been measured yet:
+
+```
+64 bytes        39.2 ns -> 20.2     1.94x
+1 KB           214.8    -> 67.1     3.20x
+64 KB           13.3 us ->  4.6     2.86x
+```
+
+and the counting alone, away from the allocation that dilutes the large case:
+1.3x at 32 bytes, 2.5x at 128, and **3.9x at a kilobyte and above**.
+
+**Why this one and not the five before it.** Five instruction-level attempts are
+recorded under finding 19 and every one of them lost. They have a shape in
+common: each tried to change the *control* of a loop whose work was already
+minimal — a branch swapped for a `cmov`, a flag specialised away, a store told
+to skip the cache. There is nothing to win there, because the loop was not
+spending its time on control.
+
+This one is the other thing. Counting characters is one independent test per
+byte with no loop-carried dependency and no branch — the definition of
+vectorisable — and it runs over kilobytes. That is what a vector unit is for,
+and it is the only place in the runtime shaped like it that was not already
+going through libc's own vectorised `memcmp` or `memchr`.
+
+**clang does vectorise it, into the wrong shape.** The plain loop compiles to 28
+SSE instructions doing a masked add, which is 11.6 us over 64 KB. The idiom is
+different: a continuation byte is 0x80..0xBF, which read as *signed* is
+-128..-65, so "begins a character" is one `pcmpgtb` against -65 with no masking
+at all. That leaves -1 in each lane that counted, so subtracting it from an
+accumulator tallies them, and `psadbw` adds the accumulator's bytes at the end.
+Two instructions per sixteen bytes in the inner loop. It is not something a cost
+model finds; it is something you have to know.
+
+Nothing here is past SSE2, so it needs no build flag and no runtime dispatch.
+The obvious alternative — `pmovmskb` and a popcount — is half the speed unless
+the build asks for SSE4.2, because `__builtin_popcount` without it expands to a
+dozen instructions. A portable SWAR version over `uint64_t` was measured too and
+is 1.3x, held back by the same software popcount, so it is not worth a second
+code path.
+
+**Where it is reached from.** `len(s)`, `s[i]`, every slice, `center`, `ljust`,
+`rjust`, `zfill`, and format-spec widths all ask for the character count, and
+the ASCII fast paths in `pyib_str_char_at` and `pyib_str_slice` are gated on it.
+The answer is cached per string, so a program pays it once per string — which
+for something that reads a file and takes its length is one pass over the file.
+
+### Verify
+
+The result has to match the loop it replaces on *invalid* UTF-8 as well, since
+neither validates: 12,040 strings at every length from 0 to 300, over random
+bytes, all-continuation bytes, ASCII, two-byte sequences, and a corpus of the
+boundary bytes 0x7F, 0x80, 0xBF, 0xC0, 0xC1, 0xF4 and NUL. No difference, and
+clean under ASan and UBSan.
 
 ## What stays out of scope
 
