@@ -187,7 +187,20 @@ Items 12, 13, 14, 15 and 16 are all done. What each left behind:
 
 | # | what |
 |---|------|
-| 17 | **`str.title()` and the rest of the string breadth.** `tests/fuzz_programs.py` reports its refusals as a count; `title` is the one it hits. Not a wrong answer — a stub that reports and exits — so it is breadth, and `STDLIB.md` owns the procedure. |
+| 17 | **The rest of the string breadth.** `title`, `capitalize` and `swapcase` have landed — they share one table and one walk, and adding the titlecase table turned up a wrong answer in `.lower()` that had been shipping (below). What is left: the `is*` predicates, `removeprefix`/`removesuffix`, `rfind`/`rindex`, `casefold`, `expandtabs`, `translate`/`maketrans`. None is a wrong answer — each is a stub that reports and exits — so it is breadth, and `STDLIB.md` owns the procedure. |
+
+**A wrong answer found on the way, and fixed.** `"A'\u03a3".lower()` answered
+`a'\u03c3` where CPython answers `a'\u03c2`. Unicode's Case_Ignorable is a
+union of two things — a set of general categories, and `Word_Break` in
+{MidLetter, MidNumLet, Single_Quote} — and `runtime/gen_case_tables.py` had
+only the categories, so an apostrophe between a letter and a sigma read as
+breaking the run of cased characters that makes the sigma final. `unicodedata`
+does not expose `Word_Break`, so the missing half is now asked of CPython with
+two probe strings rather than transcribed from a list that could be a character
+out of date. `tests/fuzz_case.py` grew a multi-character corpus for it, going
+from 3,033 subjects to 9,316: nothing shorter than three characters can show
+the bug, which is why a sweep of every single code point passed for as long as
+it did.
 
 ---
 

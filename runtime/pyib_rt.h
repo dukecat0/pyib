@@ -270,6 +270,9 @@ bool pyib_str_startswith(double subject, double affix);
 bool pyib_str_endswith(double subject, double affix);
 double pyib_str_lower(double subject);
 double pyib_str_upper(double subject);
+double pyib_str_title(double subject);
+double pyib_str_capitalize(double subject);
+double pyib_str_swapcase(double subject);
 /* `left`/`right` select strip / lstrip / rstrip. The `_ws` form trims ASCII
  * whitespace; the `_chars` form trims any byte appearing in `chars`. */
 double pyib_str_strip_ws(double subject, bool left, bool right);

@@ -619,6 +619,27 @@ pub(crate) fn emit_string_method<'ctx>(
             expect(0)?;
             emit_rt_string(state, "pyib_str_upper", &[receiver.payload().into()], TAG_STRING)?
         }
+        // Titlecase, not uppercase, and the runtime has a third table for it:
+        // U+01C4 uppercases to itself and titlecases to U+01C5, so `.title()`
+        // built on `.upper()` would answer a different character rather than
+        // refuse. `.capitalize()` is the same mapping applied once.
+        "title" => {
+            expect(0)?;
+            emit_rt_string(state, "pyib_str_title", &[receiver.payload().into()], TAG_STRING)?
+        }
+        "capitalize" => {
+            expect(0)?;
+            emit_rt_string(
+                state,
+                "pyib_str_capitalize",
+                &[receiver.payload().into()],
+                TAG_STRING,
+            )?
+        }
+        "swapcase" => {
+            expect(0)?;
+            emit_rt_string(state, "pyib_str_swapcase", &[receiver.payload().into()], TAG_STRING)?
+        }
         "strip" | "lstrip" | "rstrip" => {
             if args.len() > 1 {
                 return Err(error_at(

@@ -844,14 +844,29 @@ static int32_t utf8_encode(char *out, uint32_t cp) {
     return 4;
 }
 
+/* Which of the three case tables a mapping reads. `CASE_TITLE` is not
+ * `CASE_UPPER`: U+01C4 uppercases to itself and titlecases to U+01C5, and
+ * `.title()` and `.capitalize()` want the second answer. */
+typedef enum { CASE_LOWER, CASE_UPPER, CASE_TITLE } pyib_case_dir;
+
 /* One code point's replacement. Writes to `out` when it is not NULL and returns
  * the byte count either way, so the sizing and filling passes cannot disagree. */
-static int32_t map_case(char *out, uint32_t cp, bool upper) {
-    const uint32_t *exp_cp = upper ? pyib_upper_exp_cp : pyib_lower_exp_cp;
-    const uint16_t *exp_offset = upper ? pyib_upper_exp_offset : pyib_lower_exp_offset;
-    const uint8_t *exp_len = upper ? pyib_upper_exp_len : pyib_lower_exp_len;
-    const uint8_t *exp_bytes = upper ? pyib_upper_exp_bytes : pyib_lower_exp_bytes;
-    int32_t exp_count = upper ? PYIB_UPPER_EXPANSIONS : PYIB_LOWER_EXPANSIONS;
+static int32_t map_case(char *out, uint32_t cp, pyib_case_dir dir) {
+    const uint32_t *exp_cp = dir == CASE_UPPER   ? pyib_upper_exp_cp
+                             : dir == CASE_TITLE ? pyib_title_exp_cp
+                                                 : pyib_lower_exp_cp;
+    const uint16_t *exp_offset = dir == CASE_UPPER   ? pyib_upper_exp_offset
+                                 : dir == CASE_TITLE ? pyib_title_exp_offset
+                                                     : pyib_lower_exp_offset;
+    const uint8_t *exp_len = dir == CASE_UPPER   ? pyib_upper_exp_len
+                             : dir == CASE_TITLE ? pyib_title_exp_len
+                                                 : pyib_lower_exp_len;
+    const uint8_t *exp_bytes = dir == CASE_UPPER   ? pyib_upper_exp_bytes
+                               : dir == CASE_TITLE ? pyib_title_exp_bytes
+                                                   : pyib_lower_exp_bytes;
+    int32_t exp_count = dir == CASE_UPPER   ? PYIB_UPPER_EXPANSIONS
+                        : dir == CASE_TITLE ? PYIB_TITLE_EXPANSIONS
+                                            : PYIB_LOWER_EXPANSIONS;
 
     /* Expansions first: a code point in this table has no simple mapping. */
     for (int32_t i = 0; i < exp_count; i++) {
@@ -863,11 +878,20 @@ static int32_t map_case(char *out, uint32_t cp, bool upper) {
         }
     }
 
-    const uint32_t *start = upper ? pyib_upper_start : pyib_lower_start;
-    const uint16_t *count = upper ? pyib_upper_count : pyib_lower_count;
-    const int32_t *delta = upper ? pyib_upper_delta : pyib_lower_delta;
+    const uint32_t *start = dir == CASE_UPPER   ? pyib_upper_start
+                            : dir == CASE_TITLE ? pyib_title_start
+                                                : pyib_lower_start;
+    const uint16_t *count = dir == CASE_UPPER   ? pyib_upper_count
+                            : dir == CASE_TITLE ? pyib_title_count
+                                                : pyib_lower_count;
+    const int32_t *delta = dir == CASE_UPPER   ? pyib_upper_delta
+                           : dir == CASE_TITLE ? pyib_title_delta
+                                               : pyib_lower_delta;
     int32_t lo = 0;
-    int32_t hi = (upper ? PYIB_UPPER_RANGES : PYIB_LOWER_RANGES) - 1;
+    int32_t hi = (dir == CASE_UPPER   ? PYIB_UPPER_RANGES
+                  : dir == CASE_TITLE ? PYIB_TITLE_RANGES
+                                      : PYIB_LOWER_RANGES) -
+                 1;
     while (lo <= hi) {
         int32_t mid = lo + (hi - lo) / 2;
         if (cp < start[mid]) {
@@ -985,7 +1009,7 @@ static double map_case_string(double subject, bool upper) {
         if (!upper && cp == 0x3A3 && final_sigma(source, length, i, preceded)) {
             total += utf8_encode(NULL, 0x3C2);
         } else {
-            total += map_case(NULL, cp, upper);
+            total += map_case(NULL, cp, upper ? CASE_UPPER : CASE_LOWER);
         }
         if (!PYIB_IGNORABLE(cp)) {
             preceded = PYIB_CASED(cp);
@@ -1002,7 +1026,7 @@ static double map_case_string(double subject, bool upper) {
         if (!upper && cp == 0x3A3 && final_sigma(source, length, i, preceded)) {
             out += utf8_encode(buffer + out, 0x3C2);
         } else {
-            out += map_case(buffer + out, cp, upper);
+            out += map_case(buffer + out, cp, upper ? CASE_UPPER : CASE_LOWER);
         }
         if (!PYIB_IGNORABLE(cp)) {
             preceded = PYIB_CASED(cp);
@@ -1017,6 +1041,107 @@ double pyib_str_lower(double subject) {
 
 double pyib_str_upper(double subject) {
     return map_case_string(subject, true);
+}
+
+#define PYIB_UPPERCASE(cp) \
+    in_ranges((cp), pyib_uppercase_start, pyib_uppercase_end, PYIB_UPPERCASE_RANGES)
+#define PYIB_LOWERCASE(cp) \
+    in_ranges((cp), pyib_lowercase_start, pyib_lowercase_end, PYIB_LOWERCASE_RANGES)
+
+/* `.title()`, `.capitalize()` and `.swapcase()`, which are one walk apart.
+ *
+ * Each decides per code point which of the three tables to read, and the three
+ * rules are CPython's, in `do_title`, `do_capitalize` and `do_swapcase`:
+ *
+ *   title       titlecase where the previous character was not *cased*,
+ *               lowercase everywhere else
+ *   capitalize  titlecase the first code point, lowercase the rest
+ *   swapcase    uppercase what is lowercase, lowercase what is uppercase,
+ *               and leave everything else -- which is not "cased, flipped":
+ *               U+01C5 is cased and is neither, and swapcase does not touch it
+ *
+ * Titlecase rather than uppercase is the whole reason the third table exists;
+ * `.title()` built on `.upper()` would answer U+01C4 where CPython answers
+ * U+01C5, which is a wrong answer rather than a missing one.
+ *
+ * Lowercasing here goes through the same final-sigma rule `map_case_string`
+ * uses, because CPython's `lower_ucs4` -- which is what all three reach for --
+ * is the sigma-aware one. Two passes, sized then filled, deciding identically
+ * because both recompute rather than remember. */
+typedef enum { WALK_TITLE, WALK_CAPITALIZE, WALK_SWAPCASE } pyib_case_walk;
+
+static double walk_case_string(double subject, pyib_case_walk walk) {
+    int32_t length = str_len(subject);
+    const char *source = str_ptr(subject);
+
+    int32_t total = 0;
+    for (int32_t pass = 0; pass < 2; pass++) {
+        char *buffer = NULL;
+        if (pass == 1) {
+            buffer = pyib_str_alloc(total + 1);
+        }
+        int32_t out = 0;
+        bool preceded = false;      /* the previous code point was cased */
+        bool previous_cased = false; /* what `.title()` branches on */
+        bool first = true;
+        for (int32_t i = 0; i < length;) {
+            uint32_t cp;
+            int32_t width = utf8_decode(source, length, i, &cp);
+            i += width;
+
+            pyib_case_dir dir;
+            bool copy = false;
+            if (walk == WALK_SWAPCASE) {
+                if (PYIB_UPPERCASE(cp)) {
+                    dir = CASE_LOWER;
+                } else if (PYIB_LOWERCASE(cp)) {
+                    dir = CASE_UPPER;
+                } else {
+                    dir = CASE_LOWER;
+                    copy = true;
+                }
+            } else if (walk == WALK_CAPITALIZE) {
+                dir = first ? CASE_TITLE : CASE_LOWER;
+            } else {
+                dir = previous_cased ? CASE_LOWER : CASE_TITLE;
+            }
+
+            int32_t wrote;
+            if (copy) {
+                wrote = utf8_encode(pass == 1 ? buffer + out : NULL, cp);
+            } else if (dir == CASE_LOWER && cp == 0x3A3 &&
+                       final_sigma(source, length, i, preceded)) {
+                wrote = utf8_encode(pass == 1 ? buffer + out : NULL, 0x3C2);
+            } else {
+                wrote = map_case(pass == 1 ? buffer + out : NULL, cp, dir);
+            }
+            out += wrote;
+
+            previous_cased = PYIB_CASED(cp);
+            if (!PYIB_IGNORABLE(cp)) {
+                preceded = PYIB_CASED(cp);
+            }
+            first = false;
+        }
+        if (pass == 0) {
+            total = out;
+        } else {
+            return pyib_str_adopt(buffer, total);
+        }
+    }
+    return subject; /* unreachable */
+}
+
+double pyib_str_title(double subject) {
+    return walk_case_string(subject, WALK_TITLE);
+}
+
+double pyib_str_capitalize(double subject) {
+    return walk_case_string(subject, WALK_CAPITALIZE);
+}
+
+double pyib_str_swapcase(double subject) {
+    return walk_case_string(subject, WALK_SWAPCASE);
 }
 
 /* The ASCII whitespace str.strip() removes with no argument. */

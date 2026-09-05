@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Differential test for `.upper()` and `.lower()` over the whole of Unicode.
+"""Differential test for the five case methods over the whole of Unicode.
+
+`.upper()`, `.lower()`, `.title()`, `.capitalize()` and `.swapcase()`.
 
 The case tables in `runtime/case_tables.h` are generated from CPython's own
 database by `runtime/gen_case_tables.py`, so the two agree by construction --
@@ -12,6 +14,18 @@ in someone's output.
 Covers the 102 expansions too, where one code point becomes several -- `ß`
 uppercases to `SS`, `İ` lowercases to `i` plus a combining dot -- since those
 take a different path through the runtime than the simple ranges.
+
+`.title()` and `.capitalize()` read a *third* table: titlecase is not
+uppercase, and U+01C4 is the difference -- it uppercases to itself and
+titlecases to U+01C5. Built on `.upper()` they would answer a different
+character rather than refuse, which is the failure this project cares about
+most.
+
+The `word_shapes` corpus below is the one that earns its place. A per-character
+sweep of the sigma rule passed while `"A'\u03a3".lower()` was wrong: the
+apostrophe is Case_Ignorable through `Word_Break`, not through a general
+category, and the generator only had the categories. Nothing shorter than three
+characters can show it.
 
 Run directly; `run_compare.py` picks it up as a `fuzz_*` harness and does not
 try to compile it as a test.
@@ -60,13 +74,40 @@ def sigma_contexts() -> list[str]:
     ]
 
 
+def word_shapes() -> list[str]:
+    """Multi-character strings, for the rules a per-character sweep cannot see.
+
+    `.title()` decides per character whether the one before it was *cased*, and
+    `.capitalize()` treats only the first specially, so both need words rather
+    than characters. The pairs and triples below are drawn from the categories
+    those rules turn on -- cased letters, titlecase letters, the case-ignorable
+    marks and punctuation, expansions, and neither -- and the apostrophe and
+    right single quote are in there because leaving them out is how the
+    Case_Ignorable half of the sigma rule stayed missing.
+    """
+    atoms = [
+        "A", "a", " ", "'", "\u2019", "-", "0", "ß", "\u0130", "\u0131",
+        "\u01c4", "\u01c5", "\u01c6", "\u03a3", "\u03c2", "\u03c3",
+        "\u0345", "\u03b1", "\u1f88", "\ufb00", "\ufb03", "\u05d0",
+        "\u0300", "\u02d0", "\u1e9e", "\ua7b3", "\U00010400", "\U00010428",
+    ]
+    shapes = [a + b for a in atoms for b in atoms]
+    shapes += [a + b + c for a in atoms for b in atoms for c in atoms[::4]]
+    shapes += [
+        "hello world", "o'brien the 3rd", "MiXeD cAsE", "  leading",
+        "stra\u00dfe", "\u0130stanbul", "\u03a3o\u03c2", "A'\u03a3",
+        "A\u2019\u03a3", "\u03b1\u03a3", "the quick brown fox",
+    ]
+    return shapes
+
+
 def build_program(chars: list[str]) -> str:
     lines = ["parts = ["]
     lines += [f"    {ch!r}," for ch in chars]
     lines += [
         "]",
         "for p in parts:",
-        "    print(p.upper(), p.lower())",
+        "    print(p.upper(), p.lower(), p.title(), p.capitalize(), p.swapcase())",
     ]
     return "\n".join(lines) + "\n"
 
@@ -84,7 +125,7 @@ def main() -> int:
     source = artifacts / "fuzz_case_generated.py"
     binary = artifacts / "fuzz_case_generated"
 
-    chars = cased_code_points() + sigma_contexts()
+    chars = cased_code_points() + sigma_contexts() + word_shapes()
     source.write_text(build_program(chars), encoding="utf-8")
 
     build = subprocess.run(
