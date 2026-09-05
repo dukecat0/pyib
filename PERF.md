@@ -2186,6 +2186,56 @@ Hand-written vectors are the right answer exactly when the compiler is being
 denied the target, which is the situation this finding describes and would
 change.
 
+## Finding 22 — `PYIB_PGO=1` collects an empty profile
+
+**Not implemented — measured only**, for the same reason as finding 21: the fix
+is a flag in `src/main.rs` and this container cannot build the compiler.
+
+`main.rs` compiles the module twice for `PYIB_PGO=1`, first with
+`-fprofile-instr-generate`, runs it, and links the result with
+`-fprofile-instr-use`. The comment calls this "clang's IR-level PGO", and that
+is the one thing it is not: `-fprofile-instr-*` is the *frontend* instrumenter
+and works off the clang AST. The input here is `-x ir`. There is no AST.
+
+Running the same module both ways and asking `llvm-profdata` what came back:
+
+```
+-fprofile-instr-generate   (what main.rs passes)   Total functions:   0
+-fprofile-generate         (the IR-level one)      Total functions: 492
+```
+
+A 576-byte profile with nothing in it, against 88 KB with real counts. And
+nothing errors: a file *is* written, so `train_profile`'s "no profile was
+written" check passes, `-fprofile-instr-use` is added to the final link, and it
+has nothing to apply. `tests/bench_pgo.py` exists to answer "does PGO pay on
+this corpus", and would have been answering a different question.
+
+What the technique is worth, with the profile it should have had — the same 28
+rows of `tests/bench_runtime.py`, through the same two-stage pipeline, trained
+on the benchmark itself so this is the ceiling and not the promise:
+
+```
+faster on 20 of 28, slower on 2, unchanged on 6
+
+str startswith              1.45x
+set contains miss, int      1.32x
+set contains hit, int       1.21x
+build a list of 400k ints   1.20x
+sort: shuffled ints         1.12x
+```
+
+**Two flags, both passed, both inert, and they do not overlap.** Finding 21 is
+about instruction selection being pinned to a 2003 baseline; this one is about
+branch layout and inlining thresholds coming from static heuristics when a
+profile was asked for and paid for. Between them they are the whole of what
+"platform and profile specialisation" was supposed to be buying, and both are
+short changes at the two points where the compiler talks to clang.
+
+The reason to state them together is that neither is a *tuning* question and
+neither would ever show up in a profiler: the generated code is correct, the
+flags are present, the build succeeds, and the benchmark harnesses report
+honest numbers for a build that is not doing what the code says it does.
+
 ## What stays out of scope
 
 - The six remaining `pyib_deep_equal` calls from the native-integer work: 72 ms
