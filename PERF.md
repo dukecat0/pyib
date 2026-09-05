@@ -2429,6 +2429,97 @@ was real, it was measured correctly, and it was an answer to a question other
 than the one being asked. The new part is that here the harness said so, in
 words, in its output, and it still got past me.
 
+## Finding 24 — a sort of strings resolved every id twice, n log n times
+
+**Implemented** in `runtime/containers.c`.
+
+A list of strings is a list of `double` ids, so `.sort()` took the eight-byte
+path built for numbers and compared with `pyib_string_cmp(id, id)`. That call is
+not a compare. It is two checked accessors -- each a float-to-int convert, a
+watermark test and a generation load -- then four loads across two separate
+tables, and only then a `memcmp`. A sort asks for it n log n times over data it
+could have resolved n times.
+
+Measured on 100k of the strings `tests/bench_runtime.c` sorts, 4M comparisons,
+best of five, and repeated on strings built to share twelve leading bytes so
+that every `memcmp` runs its full length:
+
+```
+                                   k + 9 digits    12 shared bytes
+pyib_string_cmp(id, id)               21.99 ns          23.20
+resolved to a table row               13.31             16.52
+resolved to a pointer and length       9.80             13.02
+an 8-byte packed prefix compare        1.31             26.59   <- rejected
+```
+
+The fix is the third row: one pass resolves each id to its buffer and length,
+and the merge never touches the string table again. `pyib_element` already had
+the shape for it -- eight bytes then two four-byte fields -- so a union and one
+new `pyib_sort_kind` buy it without a third copy of the merge machinery.
+
+### The prefix that looked like a 16x
+
+The fourth row is the reason this document keeps rejected attempts. Packing the
+first eight bytes big-endian and comparing them as an integer orders strings
+exactly as `memcmp` does, resolves almost every pair in one instruction, and is
+**16x** on the strings this benchmark sorts -- which are `"k"` followed by nine
+digits, a shape where the first eight bytes are essentially the whole key.
+
+On strings that share a prefix -- word lists, paths, keys with a common prefix,
+anything a person would actually sort -- it never resolves, pays for the prefix
+load and compare, and then does the full comparison anyway: **26.59 against the
+23.20 it was meant to beat.** Had `bench_runtime.c`'s string row been the only
+measurement, this would have shipped as a 16x and been a 1.15x regression on
+real data. Resolving once wins on both distributions and wins by 1.8x-2.2x; it
+is the smaller number and it is the right one.
+
+### What it cost, and the larger thing that fell out of it
+
+The element grows from eight bytes to sixteen, so each merge pass moves twice
+as much -- 0.53 ns against 1.16 per element per pass. On a hundred thousand
+random strings that is about a millisecond against the twenty it saves, because
+a sort of strings is bound by its comparisons in a way a sort of numbers is not.
+
+The whole-sort rows, 200k elements, ns per element, best of thirteen runs:
+
+```
+                     before    after
+sort: random strings 363.58   270.06    1.35x
+sort: shuffled ints  126.47    95.81    1.32x
+sort: already sorted   1.86     0.97    1.92x
+sort: reversed         1.69     1.40    1.21x
+sort: nearly sorted   14.38    20.26    0.71x
+sort: 32 distinct     79.94    94.41    0.85x
+```
+
+**Only the first row is this change.** The other five move because of something
+that fell out of it: `merge_sort_values` used to be called with `numeric` true
+for numbers and false for strings, and now it is only ever called with true, so
+clang specialises it. A build that does nothing but stop routing strings
+through that path -- no resolve-once code at all -- reproduces every one of
+them: 94.98, 0.96, 1.41, 20.31, 95.03. And in that build the string row gets
+*worse*, 394.88, because strings fall to the sixteen-byte path with the old
+comparator. Against that fair baseline, resolving once is **1.46x** rather than
+1.35x.
+
+So there are two changes here and they should be read apart:
+
+* **Resolving strings once** is a clean 1.46x with no cost to anything else.
+* **Specialising the numeric merge** is a trade: +33% on shuffled, +94% on
+  already sorted, +20% on reversed, and **−29% on nearly sorted, −16% on 32
+  distinct**. Summed over the five numeric shapes it is 11.7 ns an element to
+  the good, but the two losses are large in relative terms and they are not
+  noise -- the noise floor here is 5-10%, and both reproduce across every build
+  that specialises, including one with `merge_value_runs` forced `noinline`,
+  which changes nothing.
+
+The two shapes that lose are the two with *structure* -- long existing runs,
+and many equal elements. Both were living off a well-predicted branch that the
+specialised comparator turns into unconditional work. That is the same shape as
+the branchless merge finding 19 rejected, arriving from the other direction,
+and it is left open rather than papered over: the numeric path is net ahead, the
+two rows are named, and recovering them is a separate piece of work.
+
 ## What stays out of scope
 
 - The six remaining `pyib_deep_equal` calls from the native-integer work: 72 ms
