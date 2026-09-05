@@ -2172,10 +2172,16 @@ being generated for a 2003 CPU.
 
 **Two things follow that are worth stating separately.**
 
-The second clang does not re-run the loop vectorizer on `-x ir` input. Emitting
-the bitcode at `-O1`, or at `-O2 -fno-vectorize`, does not let the final
-`-march=native` vectorize what the first stage left alone — it is *worse*, 281.9
-ns against 182.3. So deferring optimisation is not the fix; the attributes are.
+Deferring optimisation is not the fix; the attributes are. Emitting the bitcode
+at `-O1`, or at `-O2 -fno-vectorize`, does not let the final `-march=native`
+recover what the first stage left alone — it is *worse*, 281.9 ns against 182.3.
+
+(An earlier draft of this finding said the second clang does not re-run the loop
+vectorizer on `-x ir` input at all. That was wrong, and wrong in a way worth
+recording: both arms of the experiment carried the baseline attributes, so what
+looked like "the vectorizer never runs" was the vectorizer running against a
+target with no vector registers. Given correct attributes it vectorizes — see
+finding 23, which measures it.)
 What stripping them buys is instruction selection, and that is the 1.46x above.
 
 And it is why finding 20's hand-written SSE2 is the right tool *here* and would
@@ -2235,6 +2241,50 @@ The reason to state them together is that neither is a *tuning* question and
 neither would ever show up in a profiler: the generated code is correct, the
 flags are present, the build succeeds, and the benchmark harnesses report
 honest numbers for a build that is not doing what the code says it does.
+
+## Finding 23 — the module pass pipeline is `default<O1>`, and what that trade is
+
+**Measured only.** Two levers sit next to finding 21 in the same few lines of
+`src/compiler/entry.rs`, and the three want ranking by what they cost.
+
+`optimize_module_for_output` builds its `TargetMachine` from
+`get_host_cpu_name()` and `get_host_cpu_features()` — the machinery is right,
+and the comment beside it is right about why. What runs on that machine is
+`default<O{PYIB_MODULE_OPT}>`, and the variable defaults to **1**. LLVM's O1
+has no loop vectorizer.
+
+Emulating the whole pipeline on two loops — a multiply-add over doubles and a
+compare-and-count scan, one stage against pyib's two:
+
+```
+                                                    axpy    scan   ns/element
+one stage, clang -O2 -march=native                  0.321   0.089
+two stages, host attributes,     default<O1>        0.321   0.148
+two stages, BASELINE attributes, default<O1>        0.340   0.281   <- the runtime
+two stages, host attributes,     default<O2>        0.257   0.147
+two stages, BASELINE attributes, default<O2>        0.287   0.290
+```
+
+Three separate things, and they should not be confused with each other:
+
+**The attributes are free and worth the most** — 0.281 against 0.148 on the
+scan, 1.9x, and it costs nothing at all because the pass pipeline and the
+`TargetMachine` are already correct. That is finding 21, now measured on a
+numeric kernel as well as a byte one.
+
+**The level is a trade, and the knob already exists.** O1 to O2 is 0.321 to
+0.257 on the arithmetic loop, 1.25x, and buys nothing on the scan. It costs
+pass time: over the whole runtime module, `default<O1>` is 1242 ms,
+`default<O2>` 1600 and `default<O3>` 1794 — **+29%** for the step that matters.
+Compile time is a column `bench_compare.py` reports and an axis pyib is designed
+to win, so this is a project decision rather than a defect, and
+`PYIB_MODULE_OPT=2` is already there to make it.
+
+**The rest is the shape itself.** Even with everything right, the two-stage
+pipeline scans at 0.147 against one stage's 0.089 — 1.65x that neither lever
+reaches. That is the price of the runtime being bitcode a program links rather
+than a library it calls, which is what buys cross-boundary inlining in the first
+place. It is a cost, not a bug, and it is smaller than what it buys.
 
 ## What stays out of scope
 
