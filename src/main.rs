@@ -302,7 +302,8 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
     // nothing to apply. This code passed the frontend flags for exactly that
     // reason: everything it checks succeeded. PERF.md finding 22 has the
     // measurement, both directions: 0 functions against 492 on one module, and
-    // 20 of 28 runtime primitives faster once the profile is not empty.
+    // -- with a profile that is not empty -- a geometric mean of 1.112x over
+    // the benchmark corpus, best 1.713x, at roughly triple the compile time.
     //
     // Filled by the training run when `PYIB_PGO=1`; `Some` adds
     // `-fprofile-use` to the final link.

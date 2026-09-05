@@ -2293,6 +2293,43 @@ build a list of 400k ints   1.20x
 sort: shuffled ints         1.12x
 ```
 
+### What PGO is worth on this corpus, measured for the first time
+
+`tests/bench_pgo.py` exists to answer "does PGO pay here", and until the flag
+was fixed every number it had ever printed was about an empty profile. Its
+first honest run, eleven programs, each trained on itself (so this is the
+ceiling of the technique, not its promise):
+
+```
+benchmark_dict         20.7 ms -> 12.1    1.713x
+benchmark_strings      14.7 -> 11.4       1.295x
+benchmark_dataset    1130   -> 882.4      1.276x
+benchmark_n_queens     21.4 -> 19.8       1.079x
+benchmark_alloc         8.0 -> 7.6        1.048x
+benchmark_objects       9.0 -> 8.6        1.043x
+benchmark_sort         15.8 -> 15.4       1.025x
+benchmark_float        58.3 -> 57.8       1.007x
+benchmark_generators   10.8 -> 10.9       0.990x
+fib                   286.2 -> 338.4      0.846x
+
+geometric mean over 10 compute-bound programs: 1.112x
+```
+
+Every PGO binary matched CPython; the harness drops any that does not and
+reported none.
+
+**`fib` at 0.846x is real and is not noise.** It is the one program here whose
+whole runtime is one recursive integer function, so there is no cold code for
+the profile to move out of the way and nothing for a better inlining threshold
+to buy -- what a profile can still do is change the layout, and on this shape
+it changed it for the worse by 15%. Worth keeping in view: PGO is opt-in, and
+a program shaped like `fib` is a reason for it to stay that way.
+
+The cost is the other half of the trade: an extra link and a training run, and
+over this corpus the PGO builds take **6.32 s more** in total -- `dataset` goes
+from 1.33 s to 4.11 s. For a compiler that means to win on compile time, 1.112x
+is worth having behind `PYIB_PGO=1` and is not worth having by default.
+
 **Two flags, both passed, both inert, and they do not overlap.** Finding 21 is
 about instruction selection being pinned to a 2003 baseline; this one is about
 branch layout and inlining thresholds coming from static heuristics when a
