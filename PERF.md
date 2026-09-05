@@ -2127,6 +2127,65 @@ bytes, all-continuation bytes, ASCII, two-byte sequences, and a corpus of the
 boundary bytes 0x7F, 0x80, 0xBF, 0xC0, 0xC1, 0xF4 and NUL. No difference, and
 clean under ASan and UBSan.
 
+## Finding 21 — `-march=native` is passed and every runtime function ignores it
+
+**Not implemented — measured only.** The fix is in `link_runtime_bitcode`, which
+needs a build, and this container has no LLVM 22.
+
+`src/main.rs` compiles every generated program with `-march=native`, and says
+why: "Codegen for the machine the program will run on, not the baseline ISA.
+Auto-vectorization of string scans and container loops is what this buys."
+For the program's own code that is true. For the runtime's it is not, and the
+reason is one pair of attributes.
+
+`build.rs` emits the runtime bitcode with a plain `-O2`, so every function in it
+carries
+
+```
+"target-cpu"="x86-64"
+"target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87"
+```
+
+— the baseline. **LLVM's per-function target attributes win over the command
+line**, so the `-march=native` that `main.rs` hands the second clang is
+discarded for every one of them. Stripping the two attributes out of the same
+bitcode, on a 1 KB scan:
+
+```
+                      as shipped   attributes stripped
+the plain byte loop      182.3 ns              125.0     1.46x
+the SWAR loop            137.9                  47.5     2.90x
+hand-written SSE2         49.5                  47.3     1.00x
+```
+
+and across all 28 rows of `tests/bench_runtime.py`, built the two ways the
+pipeline actually builds:
+
+```
+one stage, -march=native from the front   faster on 19 of 28, up to 1.36x
+pyib's two stages, as shipped             faster on  5 of 28, up to 1.14x
+```
+
+So the flag is delivering about a quarter of its reach, and the missing part is
+not a tuning question — it is that the runtime half of every compiled program is
+being generated for a 2003 CPU.
+
+**Two things follow that are worth stating separately.**
+
+The second clang does not re-run the loop vectorizer on `-x ir` input. Emitting
+the bitcode at `-O1`, or at `-O2 -fno-vectorize`, does not let the final
+`-march=native` vectorize what the first stage left alone — it is *worse*, 281.9
+ns against 182.3. So deferring optimisation is not the fix; the attributes are.
+What stripping them buys is instruction selection, and that is the 1.46x above.
+
+And it is why finding 20's hand-written SSE2 is the right tool *here* and would
+not be somewhere else. Given one stage and a wide target, clang turns the
+portable SWAR loop into AVX-512 and it beats the intrinsics two to one — 23.7 ns
+against 49.2. Through this pipeline it cannot, and the intrinsics win by 2.8x.
+Hand-written vectors are the right answer exactly when the compiler is being
+denied the target, which is the situation this finding describes and would
+change.
+
 ## What stays out of scope
 
 - The six remaining `pyib_deep_equal` calls from the native-integer work: 72 ms
