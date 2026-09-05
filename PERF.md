@@ -2129,8 +2129,14 @@ clean under ASan and UBSan.
 
 ## Finding 21 — `-march=native` is passed and every runtime function ignores it
 
-**Not implemented — measured only.** The fix is in `link_runtime_bitcode`, which
-needs a build, and this container has no LLVM 22.
+**Implemented** in `link_runtime_bitcode`: the two attributes come off every
+runtime definition at the same point the definitions are made internal.
+
+It was measured before it could be built -- this container has no LLVM 22 --
+and built afterwards by pointing inkwell at `llvm18-1-prefer-dynamic`, setting
+`build.rs`'s `INKWELL_LLVM_MAJOR` to match so the runtime bitcode is emitted at
+all, and passing `PYIB_RT_CLANG=clang-18`. Neither of those edits is part of
+the change; they are how it got checked, and both are reverted here.
 
 `src/main.rs` compiles every generated program with `-march=native`, and says
 why: "Codegen for the machine the program will run on, not the baseline ISA.
@@ -2184,6 +2190,49 @@ target with no vector registers. Given correct attributes it vectorizes — see
 finding 23, which measures it.)
 What stripping them buys is instruction selection, and that is the 1.46x above.
 
+### What it is worth on whole programs
+
+The numbers above are per runtime function. What a *program* gets is those
+multiplied by how much of its time is spent in the runtime, which is the honest
+figure and a much smaller one. Both compilers built from the same tree, the
+same eleven programs, best of nine runs twice over:
+
+```
+benchmark_objects       9.76 ms -> 8.79   1.111x
+benchmark_dataset    1140.21 -> 1066.80   1.069x
+benchmark_strings      14.39 -> 13.84     1.040x
+benchmark_alloc         8.25 -> 7.95      1.038x
+benchmark_dict         14.37 -> 13.85     1.037x
+benchmark_n_queens     20.97 -> 20.86     1.005x
+benchmark_generators   10.27 -> 10.23     1.003x
+benchmark_float        57.34 -> 57.21     1.002x
+benchmark_sort         15.24 -> 15.25     0.999x
+fib                   282.20 -> 283.04    0.997x
+benchmark_knapsack      4.52 -> 4.61      0.979x
+
+geometric mean over 11: 1.0248x
+```
+
+`fib` is the control and it lands where a control should: 0.997x. Its inner
+loop is integer arithmetic in generated code, calls no runtime function, and
+`-march=native` was already reaching it -- so a change that only touches runtime
+attributes must do nothing there, and does. `benchmark_knapsack` at 0.979x is
+the same shape with the loss inside run-to-run spread. The programs that move
+are the ones that spend their time in the runtime: object field access, the
+dataset build, string work, allocation, dict.
+
+2.5% for deleting two strings from an attribute list is a good trade, and the
+reason it is not 46% is that most of these programs are mostly not runtime.
+
+**Verified in the built compiler, not just in a bitcode experiment.** In the
+final module for a small float program, before the change seven attribute
+groups carry `"target-cpu"="x86-64"` and between them cover every one of the
+twelve runtime-derived definitions. After it exactly one such group is left,
+on the `declare` of libc's `fprintf` -- a declaration with no body, which is
+nothing to lose. `tests/fuzz_float_repr.py` passes all 28,227 values,
+`tests/memory_growth.py` holds all 22 allocation shapes inside their ceilings,
+and all eleven programs above print byte-identical output either way.
+
 And it is why finding 20's hand-written SSE2 is the right tool *here* and would
 not be somewhere else. Given one stage and a wide target, clang turns the
 portable SWAR loop into AVX-512 and it beats the intrinsics two to one — 23.7 ns
@@ -2194,8 +2243,10 @@ change.
 
 ## Finding 22 — `PYIB_PGO=1` collects an empty profile
 
-**Not implemented — measured only**, for the same reason as finding 21: the fix
-is a flag in `src/main.rs` and this container cannot build the compiler.
+**Implemented** in `src/main.rs`: `-fprofile-instr-generate` and
+`-fprofile-instr-use` become `-fprofile-generate` and `-fprofile-use`. Four
+characters, and they are the difference between PGO running and PGO appearing
+to run.
 
 `main.rs` compiles the module twice for `PYIB_PGO=1`, first with
 `-fprofile-instr-generate`, runs it, and links the result with
@@ -2210,8 +2261,20 @@ Running the same module both ways and asking `llvm-profdata` what came back:
 -fprofile-generate         (the IR-level one)      Total functions: 492
 ```
 
-A 576-byte profile with nothing in it, against 88 KB with real counts. And
-nothing errors: a file *is* written, so `train_profile`'s "no profile was
+A 576-byte profile with nothing in it, against 88 KB with real counts.
+
+Repeated afterwards through the built compiler's own output, one small program
+instrumented both ways and run once:
+
+```
+-fprofile-instr-generate    144 B of .profraw    Total functions: 0
+-fprofile-generate         2832 B of .profraw    Total functions: 7
+```
+
+Seven is every counter-carrying function in that module. The 144 bytes are a
+header and nothing after it.
+
+And nothing errors: a file *is* written, so `train_profile`'s "no profile was
 written" check passes, `-fprofile-instr-use` is added to the final link, and it
 has nothing to apply. `tests/bench_pgo.py` exists to answer "does PGO pay on
 this corpus", and would have been answering a different question.
@@ -2242,18 +2305,20 @@ neither would ever show up in a profiler: the generated code is correct, the
 flags are present, the build succeeds, and the benchmark harnesses report
 honest numbers for a build that is not doing what the code says it does.
 
-## Finding 23 — the module pass pipeline is `default<O1>`, and what that trade is
+## Finding 23 — raising the module pass pipeline, and why finding 21 ate it
 
-**Measured only.** Two levers sit next to finding 21 in the same few lines of
-`src/compiler/entry.rs`, and the three want ranking by what they cost.
+**Deliberately not changed.** `PYIB_MODULE_OPT` keeps its default of `1`. The
+measurement is here because the conclusion reversed once findings 21 and 22
+were actually built, and a reversal is worth more written down than a result
+that held.
 
 `optimize_module_for_output` builds its `TargetMachine` from
-`get_host_cpu_name()` and `get_host_cpu_features()` — the machinery is right,
+`get_host_cpu_name()` and `get_host_cpu_features()` -- the machinery is right,
 and the comment beside it is right about why. What runs on that machine is
 `default<O{PYIB_MODULE_OPT}>`, and the variable defaults to **1**. LLVM's O1
 has no loop vectorizer.
 
-Emulating the whole pipeline on two loops — a multiply-add over doubles and a
+Emulating the whole pipeline on two loops -- a multiply-add over doubles and a
 compare-and-count scan, one stage against pyib's two:
 
 ```
@@ -2265,26 +2330,67 @@ two stages, host attributes,     default<O2>        0.257   0.147
 two stages, BASELINE attributes, default<O2>        0.287   0.290
 ```
 
-Three separate things, and they should not be confused with each other:
+Read on its own, row four against row two says O1 to O2 is 1.25x on the
+arithmetic loop, and that looks like a default worth changing. It is not, and
+the reason is in the same table: **every row that moves, moves because of the
+attributes, not the level.** With the attributes right the scan is 0.148 at
+either level. The 1.25x on `axpy` is the module pipeline vectorizing a loop
+that clang's own `-O2 -march=native` will vectorize a moment later anyway --
+*once finding 21 lets it*. Before finding 21 the second stage was aiming at a
+target with no vector registers and could not, so the module pass was the only
+chance the loop got, and the level mattered. After finding 21 it is a second
+chance at something already done.
 
-**The attributes are free and worth the most** — 0.281 against 0.148 on the
-scan, 1.9x, and it costs nothing at all because the pass pipeline and the
-`TargetMachine` are already correct. That is finding 21, now measured on a
-numeric kernel as well as a byte one.
+Measured through the built compiler rather than an `opt` emulation, both levers
+in place, the same eleven programs:
 
-**The level is a trade, and the knob already exists.** O1 to O2 is 0.321 to
-0.257 on the arithmetic loop, 1.25x, and buys nothing on the scan. It costs
-pass time: over the whole runtime module, `default<O1>` is 1242 ms,
-`default<O2>` 1600 and `default<O3>` 1794 — **+29%** for the step that matters.
+```
+wall time      geometric mean 1.0065x   best 1.031x, worst 0.982x
+compile time   6.27 s -> 6.59 s         +5.1% over the corpus
+```
+
+Nine of eleven programs move by less than 2%, which is the run-to-run spread.
 Compile time is a column `bench_compare.py` reports and an axis pyib is designed
-to win, so this is a project decision rather than a defect, and
-`PYIB_MODULE_OPT=2` is already there to make it.
+to win. Paying 5% of it for 0.65% of wall time is a bad trade, so the default
+stays at `O1` and `PYIB_MODULE_OPT=2` remains the way to take it anyway.
 
-**The rest is the shape itself.** Even with everything right, the two-stage
-pipeline scans at 0.147 against one stage's 0.089 — 1.65x that neither lever
-reaches. That is the price of the runtime being bitcode a program links rather
-than a library it calls, which is what buys cross-boundary inlining in the first
-place. It is a cost, not a bug, and it is smaller than what it buys.
+Note also that the +29% pass-time figure from the emulation (1242 ms at `O1`
+against 1600 at `O2`, over the whole runtime module) does not survive contact
+with the real compiler: +5.1%. The emulation timed this pass alone; a real
+compile is this pass plus parsing, plus the bitcode link, plus clang's own
+`-O2`, and the share that changes is smaller than the part that does not.
+
+### The rest is the shape itself
+
+Even with everything right, the two-stage pipeline scans at 0.147 against one
+stage's 0.089 -- 1.65x that neither lever reaches. That is the price of the
+runtime being bitcode a program links rather than a library it calls, which is
+what buys cross-boundary inlining in the first place. It is a cost, not a bug,
+and it is smaller than what it buys.
+
+### A fifth false positive, and this one was mine
+
+Before `/usr/bin/time` was installed in this container, running
+`tests/memory_growth.py` with `PYIB_MODULE_OPT=2` reported **20 of 22
+allocation shapes regressed**, and reverting to `O1` cleared it. That looked
+like a decisive argument against the change and it was worth nothing.
+
+`peak_rss_bytes` prefers `/usr/bin/time` and says in its own docstring why:
+without it, `ru_maxrss` is measured on a child forked from the harness, so no
+reading can go below the harness interpreter's own RSS. That floor is 12988K
+here, every pyib binary in the table peaks between 1.6 and 40 MB, and most of
+them sit under it. The harness detected this correctly and printed it --
+"every peak is at or below the 12988K measurement floor, so this shape was not
+measured" -- and counted the unmeasurable shapes as regressions, which is the
+right call for a ratchet. **The bug was in the reading, not the harness**: the
+summary line says "regressed", the body says "not measured", and I acted on
+the summary. With `/usr/bin/time` installed, `O1` and `O2` both hold all 22
+shapes inside their ceilings.
+
+The pattern is the same one this document records four other times: the number
+was real, it was measured correctly, and it was an answer to a question other
+than the one being asked. The new part is that here the harness said so, in
+words, in its output, and it still got past me.
 
 ## What stays out of scope
 

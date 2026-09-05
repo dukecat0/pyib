@@ -278,8 +278,8 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
 
     // Profile-guided optimization, opt-in with `PYIB_PGO=1`. Clang's IR-level
     // PGO fits this pipeline exactly: the same `.ll` is linked twice, first
-    // with `-fprofile-instr-generate`, and the training run's profile feeds the
-    // final link through `-fprofile-instr-use`. Branch-layout decisions and
+    // with `-fprofile-generate`, and the training run's profile feeds the
+    // final link through `-fprofile-use`. Branch-layout decisions and
     // inlining thresholds then come from how the program actually ran rather
     // than from static heuristics -- which is most of what is left on the table
     // now that codegen targets the host CPU.
@@ -291,8 +291,21 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
     // implicitly, anything whose behaviour depends on argv. A failure at any
     // stage degrades to an ordinary build -- usually a missing profile runtime
     // (`libclang-rt-*-dev`) -- rather than failing the compile.
+    //
+    // `-fprofile-generate`, not `-fprofile-instr-generate`. The two names are a
+    // letter apart and only one of them works here: `-fprofile-instr-*` is
+    // clang's *frontend* instrumenter and counts from the AST, and the input on
+    // this command line is `-x ir`. There is no AST. It instruments nothing and
+    // writes a header-only profile with `Total functions: 0` in it -- and
+    // because a file does get written, `train_profile`'s "no profile was
+    // written" check passes, the final link gets a profile flag, and there is
+    // nothing to apply. This code passed the frontend flags for exactly that
+    // reason: everything it checks succeeded. PERF.md finding 22 has the
+    // measurement, both directions: 0 functions against 492 on one module, and
+    // 20 of 28 runtime primitives faster once the profile is not empty.
+    //
     // Filled by the training run when `PYIB_PGO=1`; `Some` adds
-    // `-fprofile-instr-use` to the final link.
+    // `-fprofile-use` to the final link.
     let mut pgo_profile: Option<PathBuf> = None;
     if std::env::var("PYIB_PGO").is_ok_and(|value| value == "1") && !ir_needs_tk(ir_path) {
         match train_profile(&clang, output_path) {
@@ -309,7 +322,7 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
     let mut command = clang(output_path);
     if let Some(profile) = &pgo_profile {
         command.arg(format!(
-            "-fprofile-instr-use={}",
+            "-fprofile-use={}",
             profile.display()
         ));
     }
@@ -377,7 +390,7 @@ fn train_profile(
     let result = (|| {
         // 1. Instrumented link.
         let mut build = clang(&train_binary);
-        build.arg("-fprofile-instr-generate").stderr(Stdio::piped());
+        build.arg("-fprofile-generate").stderr(Stdio::piped());
         let built = build.output().map_err(|err| err.to_string())?;
         if !built.status.success() {
             let stderr = String::from_utf8_lossy(&built.stderr);

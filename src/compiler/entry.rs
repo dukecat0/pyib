@@ -1795,6 +1795,8 @@ fn compile_units_inner(
 /// which case `main.rs` puts the archive on the clang command line instead. The
 /// two paths must stay behaviourally identical -- they are the same C.
 fn link_runtime_bitcode<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Result<(), String> {
+    use inkwell::attributes::AttributeLoc;
+
     if !crate::runtime::uses_bitcode() {
         return Ok(());
     }
@@ -1833,9 +1835,31 @@ fn link_runtime_bitcode<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> 
             .map_err(|msg| format!("failed to link {}: {msg}", path.display()))?;
     }
 
+    // Two things happen to every runtime definition here, and the second is
+    // easy to miss.
+    //
+    // INTERNAL, which is what licenses the dead-stripping: after this link
+    // nothing is outside.
+    //
+    // AND THE TARGET ATTRIBUTES COME OFF. `build.rs` compiles the runtime with
+    // a plain `-O2`, so every function in the bitcode carries
+    // `"target-cpu"="x86-64"` and a `"target-features"` naming the 2003
+    // baseline. LLVM's per-function target attributes *win over* the target
+    // machine, so those two strings quietly overrule both the host
+    // `TargetMachine` that `optimize_module_for_output` builds and the
+    // `-march=native` that `main.rs` puts on the clang link -- for the runtime
+    // half of every compiled program, which is most of the code in it.
+    // Removing them lets each function inherit whatever the compile is actually
+    // targeting, which is never narrower than the baseline they named.
+    //
+    // Measured in PERF.md finding 21: a byte scan 182.3 ns -> 125.0, a
+    // compare-and-count scan over doubles 0.281 ns an element -> 0.148, and 19
+    // of 28 runtime primitives faster instead of 5.
     for name in defined {
         if let Some(function) = module.get_function(&name) {
             function.set_linkage(Linkage::Internal);
+            function.remove_string_attribute(AttributeLoc::Function, "target-cpu");
+            function.remove_string_attribute(AttributeLoc::Function, "target-features");
         } else if let Some(global) = module.get_global(&name) {
             global.set_linkage(Linkage::Internal);
         }
@@ -1862,10 +1886,19 @@ fn link_runtime_bitcode<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> 
 ///
 /// `PYIB_MODULE_OPT` overrides the level -- `0`, `1`, `2` or `3` -- so the two
 /// halves of pyib's optimisation (this pipeline, and the `-O` clang links with)
-/// can be moved independently and measured apart. Codon compiles at `-O3`; the
-/// default here is `O1` because the module already arrives with the runtime
-/// bitcode inlined into it and clang optimises the whole thing again afterwards,
-/// so what this pass buys is mostly cleanup before that second pass.
+/// can be moved independently and measured apart. Codon compiles at `-O3`.
+///
+/// The default is `O1`, and the case for raising it got *weaker* once the
+/// target attributes above came off. **LLVM's `O1` has no loop vectorizer**, so
+/// on its own this pass cannot use the host `TargetMachine` built below -- but
+/// it does not have to, because clang runs `-O2 -march=native` over the same
+/// module afterwards and, with the attributes gone, that second pass now
+/// vectorizes what this one skipped. The two were measured together on the
+/// eleven-program corpus: `O2` here is 1.0065x on wall time for +5.1% on
+/// compile time, one program in fifteen moving more than 2%. Compile time is a
+/// column `bench_compare.py` reports and an axis pyib means to win, so that
+/// trade is not worth taking by default and `PYIB_MODULE_OPT=2` is how to take
+/// it anyway. See PERF.md finding 23.
 fn module_opt_level() -> (String, OptimizationLevel) {
     let level = std::env::var("PYIB_MODULE_OPT").unwrap_or_else(|_| "1".to_owned());
     let machine = match level.as_str() {
