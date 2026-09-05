@@ -2513,12 +2513,53 @@ So there are two changes here and they should be read apart:
   that specialises, including one with `merge_value_runs` forced `noinline`,
   which changes nothing.
 
+### Two attempts at the two regressions, and what they settled
+
 The two shapes that lose are the two with *structure* -- long existing runs,
-and many equal elements. Both were living off a well-predicted branch that the
-specialised comparator turns into unconditional work. That is the same shape as
-the branchless merge finding 19 rejected, arriving from the other direction,
-and it is left open rather than papered over: the numeric path is net ahead, the
-two rows are named, and recovering them is a separate piece of work.
+and many equal elements -- which is what a branch predictor lives on. The
+obvious suspect was the merge picking its source branchlessly: the specialised
+build has eleven more integer `cmov`s in `pyib_list_sort`, of exactly the
+select-an-index shape, and finding 19 had already measured a hand-written
+branchless merge and rejected it.
+
+**Forcing the branch back made everything worse.** With the comparison result
+put through an empty `asm` so clang has to branch on it:
+
+```
+                    HEAD~1   specialised   branch forced
+shuffled ints       129.82         95.60          115.31
+nearly sorted        14.43         20.27           22.63
+32 distinct          78.78         94.44          113.75
+```
+
+Not a partial recovery -- worse on all three, including the two it was meant to
+fix. Whatever the specialisation costs those two shapes, it is not the `cmov`.
+`merge_value_runs` forced `noinline` changes nothing either (20.28 against
+20.19). The cause is not identified, and saying so is better than shipping the
+third guess.
+
+**Defeating the specialisation outright does work, and costs the wins.** The
+same empty `asm` on `numeric` at the call site, so clang cannot see it is
+always true:
+
+```
+                    HEAD~1   specialised   unspecialised
+sort: random strings 365.81        279.88          276.92
+sort: shuffled ints  125.49         92.43          121.68
+sort: already sorted   1.75          0.94            1.73
+sort: reversed         1.68          1.37            1.71
+sort: nearly sorted   14.97         20.41           14.65
+sort: 32 distinct     80.04         95.55           81.09
+```
+
+Every numeric row returns to where it was, the string win is untouched, and
+the three numeric wins are gone. Summed over the five numeric shapes the
+specialised build is 13.2 ns an element ahead, so **it is the one that ships**,
+with the two regressions named here rather than averaged away. The
+unspecialised variant is a two-line change if the balance ever looks wrong for
+a real workload -- but reaching for an `asm` barrier to *stop* a compiler
+optimising is a standing cost, and it should be paid for a reason better than
+tidiness in a table.
 
 ## What stays out of scope
 
