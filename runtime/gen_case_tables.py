@@ -9,7 +9,7 @@ the same source pyib is checked against. `tests/strings_utf8.py` compares
 built from a *different* Unicode version would show up as a test failure rather
 than as a handful of wrong characters.
 
-Two tables per direction (upper, lower, title):
+Two tables per direction (upper, lower, title, casefold):
 
   * ranges of consecutive code points sharing one delta, which is how most of
     Unicode maps (Latin-1 and Greek are +/-32, Cyrillic +/-32 and +/-80), stored
@@ -41,7 +41,12 @@ def mappings(kind):
     expansions = []
     for cp in range(MAX):
         ch = chr(cp)
-        mapped = ch.upper() if kind == "upper" else ch.title() if kind == "title" else ch.lower()
+        mapped = (
+            ch.upper() if kind == "upper"
+            else ch.title() if kind == "title"
+            else ch.casefold() if kind == "casefold"
+            else ch.lower()
+        )
         if mapped == ch:
             continue
         if len(mapped) == 1:
@@ -184,6 +189,11 @@ def main():
     emit_direction("upper", out)
     emit_direction("lower", out)
     emit_direction("title", out)
+    # `casefold` is not `lower`: 297 code points differ, `\u00df` folds to `ss`
+    # where it lowercases to itself, and -- the one that matters for the code
+    # that reads this table -- `\u03c2` folds to `\u03c3` unconditionally,
+    # where lowercasing has the final-sigma rule. Folding has no context.
+    emit_direction("casefold", out)
     # Only U+03A3 lowercases differently depending on its neighbours, but
     # deciding that needs two whole-Unicode properties. See `final_sigma`.
     property_ranges("cased", cased, out)

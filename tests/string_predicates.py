@@ -41,3 +41,21 @@ for x in xs:
 # The case methods land on the same table, so they are checked beside them.
 for x in xs:
     print(repr(x.title()), repr(x.capitalize()), repr(x.swapcase()))
+
+# casefold is not lower. 297 code points differ -- "ß" folds to "ss" where it
+# lowercases to itself -- and the one that shapes the implementation is the
+# final sigma: "ς" folds to "σ" unconditionally, where lowercasing decides by
+# position in the word. Folding is context-free, which is what makes two
+# strings that fold alike caseless-equal.
+for x in ["Straße", "STRASSE", "ß", "ẞ", "ΣΊΣΥΦΟΣ", "ΟΔΥΣΣΕΥΣ", "σ", "ς", "Σ",
+          "ﬁle", "µ", "ϴ", "İ", "ǅ", "Hello", ""]:
+    print(repr(x), repr(x.casefold()), repr(x.lower()), x.casefold() == x.lower())
+print("Straße".casefold() == "STRASSE".casefold())
+print("ΣΊΣΥΦΟΣ".casefold() == "σίσυφος".casefold())
+
+# expandtabs measures the column in characters and from the last line break,
+# not from the start of the string; a tabsize of 0 deletes tabs outright.
+for t in ["a\tb", "\t", "ab\tc", "abcdefgh\tx", "a\tb\tc", "", "no tabs",
+          "one\ttwo\nthree\tfour", "α\tβ", "café\tx", "a\r\tb", "\t\t"]:
+    print(repr(t), repr(t.expandtabs()), repr(t.expandtabs(0)), repr(t.expandtabs(1)),
+          repr(t.expandtabs(4)))

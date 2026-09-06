@@ -60,6 +60,8 @@ static STR: BuiltinType = BuiltinType {
         method("title", Tag::Str),
         method("capitalize", Tag::Str),
         method("swapcase", Tag::Str),
+        method("casefold", Tag::Str),
+        method("expandtabs", Tag::Str),
         method("isalpha", Tag::Bool),
         method("isdecimal", Tag::Bool),
         method("isdigit", Tag::Bool),

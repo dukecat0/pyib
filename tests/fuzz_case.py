@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Differential test for the five case methods over the whole of Unicode.
 
-`.upper()`, `.lower()`, `.title()`, `.capitalize()` and `.swapcase()`.
+`.upper()`, `.lower()`, `.title()`, `.capitalize()`, `.swapcase()` and
+`.casefold()`.
 
 The case tables in `runtime/case_tables.h` are generated from CPython's own
 database by `runtime/gen_case_tables.py`, so the two agree by construction --
@@ -14,6 +15,12 @@ in someone's output.
 Covers the 102 expansions too, where one code point becomes several -- `ß`
 uppercases to `SS`, `İ` lowercases to `i` plus a combining dot -- since those
 take a different path through the runtime than the simple ranges.
+
+`.casefold()` reads a fourth table and is the one that is *not* a variant of
+`.lower()`: 297 code points fold differently, and U+03C2 folds to U+03C3
+unconditionally where lowercasing has the final-sigma rule. Folding is
+context-free by definition -- that is what makes two strings that fold alike
+caseless-equal -- so it cannot borrow the lowercase walk.
 
 `.title()` and `.capitalize()` read a *third* table: titlecase is not
 uppercase, and U+01C4 is the difference -- it uppercases to itself and
@@ -107,7 +114,7 @@ def build_program(chars: list[str]) -> str:
     lines += [
         "]",
         "for p in parts:",
-        "    print(p.upper(), p.lower(), p.title(), p.capitalize(), p.swapcase())",
+        "    print(p.upper(), p.lower(), p.title(), p.capitalize(), p.swapcase(), p.casefold())",
     ]
     return "\n".join(lines) + "\n"
 

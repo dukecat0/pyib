@@ -905,59 +905,63 @@ static int32_t utf8_encode(char *out, uint32_t cp) {
 /* Which of the three case tables a mapping reads. `CASE_TITLE` is not
  * `CASE_UPPER`: U+01C4 uppercases to itself and titlecases to U+01C5, and
  * `.title()` and `.capitalize()` want the second answer. */
-typedef enum { CASE_LOWER, CASE_UPPER, CASE_TITLE } pyib_case_dir;
+typedef enum { CASE_LOWER, CASE_UPPER, CASE_TITLE, CASE_FOLD } pyib_case_dir;
+
+/* The four directions as data rather than as a ternary chain repeated once per
+ * field. Adding `casefold` to the chain would have meant a fourth arm in five
+ * places, each an opportunity to leave one reading the lower tables. */
+typedef struct {
+    const uint32_t *exp_cp;
+    const uint16_t *exp_offset;
+    const uint8_t *exp_len;
+    const uint8_t *exp_bytes;
+    int32_t exp_count;
+    const uint32_t *start;
+    const uint16_t *count;
+    const int32_t *delta;
+    int32_t ranges;
+} pyib_case_table;
+
+#define PYIB_CASE_TABLE(name, upper_name)                                              \
+    {                                                                                  \
+        pyib_##name##_exp_cp, pyib_##name##_exp_offset, pyib_##name##_exp_len,         \
+            pyib_##name##_exp_bytes, PYIB_##upper_name##_EXPANSIONS, pyib_##name##_start, \
+            pyib_##name##_count, pyib_##name##_delta, PYIB_##upper_name##_RANGES          \
+    }
+
+/* Indexed by `pyib_case_dir`, so the order here is that enum's order. */
+static const pyib_case_table pyib_case_tables[] = {
+    PYIB_CASE_TABLE(lower, LOWER),
+    PYIB_CASE_TABLE(upper, UPPER),
+    PYIB_CASE_TABLE(title, TITLE),
+    PYIB_CASE_TABLE(casefold, CASEFOLD),
+};
 
 /* One code point's replacement. Writes to `out` when it is not NULL and returns
  * the byte count either way, so the sizing and filling passes cannot disagree. */
 static int32_t map_case(char *out, uint32_t cp, pyib_case_dir dir) {
-    const uint32_t *exp_cp = dir == CASE_UPPER   ? pyib_upper_exp_cp
-                             : dir == CASE_TITLE ? pyib_title_exp_cp
-                                                 : pyib_lower_exp_cp;
-    const uint16_t *exp_offset = dir == CASE_UPPER   ? pyib_upper_exp_offset
-                                 : dir == CASE_TITLE ? pyib_title_exp_offset
-                                                     : pyib_lower_exp_offset;
-    const uint8_t *exp_len = dir == CASE_UPPER   ? pyib_upper_exp_len
-                             : dir == CASE_TITLE ? pyib_title_exp_len
-                                                 : pyib_lower_exp_len;
-    const uint8_t *exp_bytes = dir == CASE_UPPER   ? pyib_upper_exp_bytes
-                               : dir == CASE_TITLE ? pyib_title_exp_bytes
-                                                   : pyib_lower_exp_bytes;
-    int32_t exp_count = dir == CASE_UPPER   ? PYIB_UPPER_EXPANSIONS
-                        : dir == CASE_TITLE ? PYIB_TITLE_EXPANSIONS
-                                            : PYIB_LOWER_EXPANSIONS;
+    const pyib_case_table *t = &pyib_case_tables[dir];
 
     /* Expansions first: a code point in this table has no simple mapping. */
-    for (int32_t i = 0; i < exp_count; i++) {
-        if (exp_cp[i] == cp) {
+    for (int32_t i = 0; i < t->exp_count; i++) {
+        if (t->exp_cp[i] == cp) {
             if (out) {
-                memcpy(out, exp_bytes + exp_offset[i], exp_len[i]);
+                memcpy(out, t->exp_bytes + t->exp_offset[i], t->exp_len[i]);
             }
-            return exp_len[i];
+            return t->exp_len[i];
         }
     }
 
-    const uint32_t *start = dir == CASE_UPPER   ? pyib_upper_start
-                            : dir == CASE_TITLE ? pyib_title_start
-                                                : pyib_lower_start;
-    const uint16_t *count = dir == CASE_UPPER   ? pyib_upper_count
-                            : dir == CASE_TITLE ? pyib_title_count
-                                                : pyib_lower_count;
-    const int32_t *delta = dir == CASE_UPPER   ? pyib_upper_delta
-                           : dir == CASE_TITLE ? pyib_title_delta
-                                               : pyib_lower_delta;
     int32_t lo = 0;
-    int32_t hi = (dir == CASE_UPPER   ? PYIB_UPPER_RANGES
-                  : dir == CASE_TITLE ? PYIB_TITLE_RANGES
-                                      : PYIB_LOWER_RANGES) -
-                 1;
+    int32_t hi = t->ranges - 1;
     while (lo <= hi) {
         int32_t mid = lo + (hi - lo) / 2;
-        if (cp < start[mid]) {
+        if (cp < t->start[mid]) {
             hi = mid - 1;
-        } else if (cp >= start[mid] + count[mid]) {
+        } else if (cp >= t->start[mid] + t->count[mid]) {
             lo = mid + 1;
         } else {
-            return utf8_encode(out, (uint32_t)((int32_t)cp + delta[mid]));
+            return utf8_encode(out, (uint32_t)((int32_t)cp + t->delta[mid]));
         }
     }
     return utf8_encode(out, cp);
@@ -1200,6 +1204,91 @@ double pyib_str_capitalize(double subject) {
 
 double pyib_str_swapcase(double subject) {
     return walk_case_string(subject, WALK_SWAPCASE);
+}
+
+/* `.casefold()`, which is not `.lower()` and not a walk either.
+ *
+ * 297 code points fold differently from how they lowercase -- U+00DF folds to
+ * `ss` where it lowercases to itself -- and the one that shapes this function
+ * is U+03C2: it folds to U+03C3 *unconditionally*, where lowercasing has the
+ * final-sigma rule. Folding is context-free, which is the whole point of it
+ * (two strings that fold alike are caseless-equal, and that cannot depend on
+ * where in a word a character sits), so this cannot share `map_case_string`'s
+ * walk -- it would carry the sigma rule in with it. Two passes, sized then
+ * filled, and nothing between them to remember. */
+double pyib_str_casefold(double subject) {
+    int32_t length = str_len(subject);
+    const char *source = str_ptr(subject);
+
+    int32_t total = 0;
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        i += utf8_decode(source, length, i, &cp);
+        total += map_case(NULL, cp, CASE_FOLD);
+    }
+
+    char *buffer = pyib_str_alloc(total + 1);
+    int32_t out = 0;
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        i += utf8_decode(source, length, i, &cp);
+        out += map_case(buffer + out, cp, CASE_FOLD);
+    }
+    return pyib_str_adopt(buffer, total);
+}
+
+/* `.expandtabs(tabsize)`: each tab becomes the spaces that reach the next
+ * multiple of `tabsize`, counting from the last line break rather than from
+ * the start of the string -- so a tab on the third line is measured against
+ * that line. A newline or carriage return resets the column and is copied
+ * through; every other character advances it by one.
+ *
+ * The column counts *characters*, not bytes, which is what makes the answer
+ * agree with what the text looks like: a line of accented letters is as wide
+ * as its character count, and counting its bytes would over-indent it.
+ *
+ * `tabsize` of zero or less deletes tabs outright, which is what CPython does
+ * -- there is no next multiple to reach. */
+double pyib_str_expandtabs(double subject, double tabsize_value) {
+    int32_t length = str_len(subject);
+    const char *source = str_ptr(subject);
+    int32_t tabsize = (int32_t)tabsize_value;
+
+    int32_t total = 0;
+    for (int32_t pass = 0; pass < 2; pass++) {
+        char *buffer = NULL;
+        if (pass == 1) {
+            buffer = pyib_str_alloc(total + 1);
+        }
+        int32_t out = 0;
+        int32_t column = 0;
+        for (int32_t i = 0; i < length;) {
+            uint32_t cp;
+            int32_t width = utf8_decode(source, length, i, &cp);
+            const char *at = source + i;
+            i += width;
+            if (cp == '\t') {
+                int32_t spaces = tabsize > 0 ? tabsize - (column % tabsize) : 0;
+                if (pass == 1) {
+                    memset(buffer + out, ' ', (size_t)spaces);
+                }
+                out += spaces;
+                column += spaces;
+            } else {
+                if (pass == 1) {
+                    memcpy(buffer + out, at, (size_t)width);
+                }
+                out += width;
+                column = (cp == '\n' || cp == '\r') ? 0 : column + 1;
+            }
+        }
+        if (pass == 0) {
+            total = out;
+        } else {
+            return pyib_str_adopt(buffer, total);
+        }
+    }
+    return subject; /* unreachable */
 }
 
 #define PYIB_ALPHA(cp) in_ranges((cp), pyib_alpha_start, pyib_alpha_end, PYIB_ALPHA_RANGES)

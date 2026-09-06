@@ -781,6 +781,30 @@ pub(crate) fn emit_string_method<'ctx>(
                 TAG_TUPLE,
             )?
         }
+        "casefold" => {
+            expect(0)?;
+            emit_rt_string(state, "pyib_str_casefold", &[receiver.payload().into()], TAG_STRING)?
+        }
+        // The one optional argument in this file that defaults to something
+        // other than zero: `expandtabs()` with no argument is `expandtabs(8)`.
+        "expandtabs" => {
+            if args.len() > 1 {
+                return Err(error_at(
+                    instruction,
+                    format!("str.expandtabs() takes at most one argument, got {}", args.len()),
+                ));
+            }
+            let tabsize = match args.first() {
+                Some(arg) => arg.runtime.payload(),
+                None => state.f64_type.const_float(8.0),
+            };
+            emit_rt_string(
+                state,
+                "pyib_str_expandtabs",
+                &[receiver.payload().into(), tabsize.into()],
+                TAG_STRING,
+            )?
+        }
         "zfill" => {
             expect(1)?;
             emit_rt_string(

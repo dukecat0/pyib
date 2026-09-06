@@ -289,6 +289,8 @@ bool pyib_code_point_printable(uint32_t cp);
 double pyib_str_rfind(double subject, double needle);
 double pyib_str_removeprefix(double subject, double affix);
 double pyib_str_removesuffix(double subject, double affix);
+double pyib_str_casefold(double subject);
+double pyib_str_expandtabs(double subject, double tabsize);
 /* `left`/`right` select strip / lstrip / rstrip. The `_ws` form trims ASCII
  * whitespace; the `_chars` form trims any byte appearing in `chars`. */
 double pyib_str_strip_ws(double subject, bool left, bool right);
