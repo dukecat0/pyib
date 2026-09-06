@@ -221,6 +221,10 @@ runtime_api! {
     fn pyib_str_rjust(subject: F64, width: I32, has_pad: Bool, pad: F64) -> F64;
     fn pyib_str_zfill(subject: F64, width: I32) -> F64;
     fn pyib_str_expandtabs(subject: F64, tabsize: I32) -> F64;
+    fn pyib_str_translate(subject: F64, table: F64) -> F64;
+    fn pyib_str_maketrans1(source: F64) -> F64;
+    fn pyib_str_maketrans2(from: F64, to: F64) -> F64;
+    fn pyib_str_maketrans3(from: F64, to: F64, drop: F64) -> F64;
     fn pyib_str_count(subject: F64, needle: F64) -> F64;
     fn pyib_str_find(subject: F64, needle: F64) -> F64;
     fn pyib_str_rfind(subject: F64, needle: F64) -> F64;

@@ -885,6 +885,14 @@ pub enum Builtin {
     /// A generator is the one iterator this program can build, so this is a
     /// builtin row against generator machinery that already works.
     Next,
+    /// `str.maketrans(...)`: the translation table `str.translate` reads.
+    ///
+    /// The one builtin here with no entry in `from_name`, and deliberately:
+    /// `maketrans` is not a global. It is reached only as a member of the
+    /// `str` type, which `LOAD_ATTR` turns into this callee -- the same move
+    /// `Callee::ModuleRef` makes for `os.path.join`. A bare `maketrans(...)`
+    /// stays the NameError it is in CPython.
+    StrMaketrans,
 }
 
 impl Builtin {
@@ -919,6 +927,7 @@ impl Builtin {
             Builtin::Repr => "repr",
             Builtin::IsInstance => "isinstance",
             Builtin::Ord => "ord",
+            Builtin::StrMaketrans => "str.maketrans",
             Builtin::Chr => "chr",
             Builtin::Hex => "hex",
             Builtin::Complex => "complex",

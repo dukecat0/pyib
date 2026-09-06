@@ -187,7 +187,18 @@ Items 12, 13, 14, 15 and 16 are all done. What each left behind:
 
 | # | what |
 |---|------|
-| 17 | **The rest of the string breadth.** `title`, `capitalize` and `swapcase` have landed — they share one table and one walk, and adding the titlecase table turned up a wrong answer in `.lower()` that had been shipping (below). The eleven `is*` predicates have landed too, and turned up a second wrong answer on the way (below). `find`, `rfind`, `rindex`, `removeprefix`, `removesuffix` and `expandtabs` have now landed as well, and turned up a **third** (below) — `tests/string_affix_search.py` is the differential test. `casefold` has landed too: a fourth generated case table, since folding is not lowercasing (`ß` lowercases to itself and folds to `ss`), and `tests/fuzz_case.py` sweeps it over the same 9,316 subjects as the other five. What is left: `translate`/`maketrans`, and `isidentifier` — which is deliberately last, being a grammar question over XID_Start and XID_Continue rather than a character class, so an approximation of it would be a wrong answer rather than a missing method. Neither is a wrong answer — each is a stub that reports and exits — so it is breadth, and `STDLIB.md` owns the procedure. |
+| 17 | **The rest of the string breadth.** `title`, `capitalize` and `swapcase` have landed — they share one table and one walk, and adding the titlecase table turned up a wrong answer in `.lower()` that had been shipping (below). The eleven `is*` predicates have landed too, and turned up a second wrong answer on the way (below). `find`, `rfind`, `rindex`, `removeprefix`, `removesuffix` and `expandtabs` have now landed as well, and turned up a **third** (below) — `tests/string_affix_search.py` is the differential test. `casefold` has landed too: a fourth generated case table, since folding is not lowercasing (`ß` lowercases to itself and folds to `ss`), and `tests/fuzz_case.py` sweeps it over the same 9,316 subjects as the other five. `translate` and `str.maketrans` have landed as well — `tests/string_translate.py` is the differential test, and the second of those needed the first member of a builtin *type* pyib resolves at all (see below). What is left: `isidentifier`, which is deliberately last, being a grammar question over XID_Start and XID_Continue rather than a character class, so an approximation of it would be a wrong answer rather than a missing method. It is not a wrong answer today — it is a stub that reports and exits — so it is breadth, and `STDLIB.md` owns the procedure. |
+
+**`str.maketrans` is the first member of a builtin type that resolves**, and the
+mechanism is worth knowing about because the next one is now cheap. `LOAD_GLOBAL
+str` leaves a pending *callee* rather than a value — which is what `str(x)`
+wants — so `str.maketrans` had nothing to pop and refused with "builtin 'str' is
+used as a value". `LOAD_ATTR` now resolves the member into a callee of its own,
+which is the move `Callee::ModuleRef` already made for `os.path.join`. It is
+written as the one pair it is rather than as a table with one row: `dict.fromkeys`,
+`int.bit_length` and the rest are still refused, and still refused by name. A
+bare `maketrans(...)` stays the NameError it is in CPython, because the builtin
+has no entry in `from_name`.
 
 **A wrong answer found on the way, and fixed.** `"A'\u03a3".lower()` answered
 `a'\u03c3` where CPython answers `a'\u03c2`. Unicode's Case_Ignorable is a

@@ -309,6 +309,13 @@ double pyib_str_center(double subject, int32_t width, bool has_pad, double pad);
 double pyib_str_ljust(double subject, int32_t width, bool has_pad, double pad);
 double pyib_str_rjust(double subject, int32_t width, bool has_pad, double pad);
 double pyib_str_zfill(double subject, int32_t width);
+/* Ordinal-keyed replacement. The table is a dict; a value may be a number (an
+ * ordinal), a string (inserted whole) or None (the character is dropped). */
+double pyib_str_translate(double subject, double table);
+/* `str.maketrans` in its three forms, each returning an ordinal-keyed dict. */
+double pyib_str_maketrans1(double source);
+double pyib_str_maketrans2(double from, double to);
+double pyib_str_maketrans3(double from, double to, double drop);
 /* Tabs to spaces, columns counted in characters. `tabsize <= 0` drops tabs. */
 double pyib_str_expandtabs(double subject, int32_t tabsize);
 /* Number of non-overlapping occurrences, as a number payload. */

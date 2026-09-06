@@ -799,6 +799,7 @@ fn builtin_tag(builtin: Builtin) -> Tag {
         Builtin::Repr => Tag::Str,
         Builtin::IsInstance => Tag::Bool,
         Builtin::Ord => Tag::Int,
+        Builtin::StrMaketrans => Tag::Dict,
         Builtin::Chr | Builtin::Hex | Builtin::Input => Tag::Str,
         Builtin::Complex => Tag::Complex,
             Builtin::Next => Tag::Top,

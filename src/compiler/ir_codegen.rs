@@ -1629,6 +1629,17 @@ ir::Inst::GetIter { iterable, .. } => {
                             args.len()
                         ));
                     }
+                    // `str.maketrans` has three forms and the emitter picks a
+                    // runtime function per arity, so the range is checked here
+                    // and the choice made there.
+                    if matches!(builtin, ir::Builtin::StrMaketrans)
+                        && !(1..=3).contains(&args.len())
+                    {
+                        return Err(format!(
+                            "str.maketrans() takes one to three arguments, got {}",
+                            args.len()
+                        ));
+                    }
                     // `min`/`max` take a sequence or two values, and the two
                     // forms emit differently (`emit_pair_min_max` vs
                     // `emit_list_min_max`), so the arity is checked and then
@@ -1664,6 +1675,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             | ir::Builtin::Next
                             // `complex(re, im)`: the two-argument form only.
                             | ir::Builtin::Complex
+                            | ir::Builtin::StrMaketrans
                     ) && args.len() != 1
                     {
                         return Err(format!(
@@ -7100,6 +7112,35 @@ fn emit_inst<'ctx>(
                         .ok_or_else(|| "pyib_str_ord returned void".to_owned())?
                         .into_float_value();
                     RuntimeValue::new(out, tag_const(state, TAG_INT))
+                }
+                // `str.maketrans(...)`: one runtime function per arity, which
+                // is what the three forms are -- the two- and three-argument
+                // ones pair characters, and the one-argument one normalises an
+                // existing dict's keys to ordinals.
+                ir::Builtin::StrMaketrans => {
+                    let (function, name) = match bound.len() {
+                        1 => ("pyib_str_maketrans1", "str_maketrans1"),
+                        2 => ("pyib_str_maketrans2", "str_maketrans2"),
+                        3 => ("pyib_str_maketrans3", "str_maketrans3"),
+                        other => {
+                            return Err(format!(
+                                "str.maketrans() takes one to three arguments, got {other}"
+                            ))
+                        }
+                    };
+                    let args: Vec<_> = bound
+                        .iter()
+                        .map(|value| value.runtime.payload().into())
+                        .collect();
+                    let out = state
+                        .builder
+                        .build_call(state.rt.get(function), &args, name)
+                        .map_err(builder_error)?
+                        .try_as_basic_value()
+                        .basic()
+                        .ok_or_else(|| format!("{function} returned void"))?
+                        .into_float_value();
+                    RuntimeValue::new(out, tag_const(state, TAG_DICT))
                 }
                 ir::Builtin::Chr => {
                     let out = state

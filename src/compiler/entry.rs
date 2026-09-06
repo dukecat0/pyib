@@ -80,6 +80,14 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool, bool) {
                         // `a.shape[0]` refuses with "list subscript on non-list
                         // value" -- which is what it did.
                         "shape" => uses_list = true,
+                        // `str.maketrans(...)` *builds* the dict that
+                        // `.translate()` then reads, so a program whose only
+                        // dict is that one still needs the tables. Without
+                        // this, `s.translate(str.maketrans("ab", "xy"))` --
+                        // the way the pair is almost always written -- is
+                        // refused for lacking dict support unless the program
+                        // happens to contain a dict literal as well.
+                        "maketrans" => uses_dict = true,
                         _ => {}
                     }
                     // `os.environ` and everything reading it need the dict

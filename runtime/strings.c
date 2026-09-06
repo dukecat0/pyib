@@ -1575,6 +1575,165 @@ static int32_t expandtabs_pass(const char *source, int32_t length, int32_t tabsi
     return written;
 }
 
+/* One pass of `s.translate(table)`, sized when `out` is NULL and written when
+ * it is not -- the same shared-pass shape `expandtabs_pass` takes, and for the
+ * same reason: the two passes must agree about every character, and the surest
+ * way to make them agree is for there to be one of them.
+ *
+ * The table is keyed by *ordinal*, so the lookup is the decoded code point and
+ * not its bytes, and a character with no entry is copied through. A value may
+ * be one of three things, which is what makes this more than a byte map:
+ *
+ *   * a number -- the replacement's ordinal, so `{97: 98}` turns `a` into `b`;
+ *   * a string -- inserted whole, which is how one character becomes several
+ *     (`{97: "xy"}`), or none at all (`{97: ""}`);
+ *   * None     -- the character is dropped.
+ *
+ * Two divergences from CPython, both stated rather than papered over. CPython
+ * takes any object with `__getitem__` and reads a LookupError as "leave this
+ * character alone"; this takes a dict, which is what `str.maketrans`, a dict
+ * literal and a dict comprehension all produce. And CPython rejects a *float*
+ * ordinal with TypeError where this accepts an integral one, because pyib does
+ * not separate `98` from `98.0` anywhere else either -- a non-integral or
+ * out-of-range ordinal traps rather than being rounded into a character, which
+ * is the part that would have been a fabricated answer.
+ */
+static int32_t translate_pass(const char *source, int32_t length, double table, char *out) {
+    int32_t written = 0;
+    int32_t dict = pyib_dict_index(table);
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        int32_t used = utf8_decode(source, length, i, &cp);
+        int32_t entry = pyib_dict_find(table, (double)cp, PYIB_TAG_INT);
+        if (entry < 0) {
+            if (out != NULL) {
+                str_copy(out + written, source + i, (size_t)used);
+            }
+            written += used;
+        } else {
+            double value = pyib_dict_values[dict][entry];
+            int32_t tag = pyib_dict_value_tags[dict][entry];
+            if (tag == PYIB_TAG_NONE) {
+                /* Dropped: nothing written, nothing counted. */
+            } else if (pyib_is_numeric_tag(tag)) {
+                if (value != (double)(int64_t)value || value < 0 || value > 0x10FFFF) {
+                    pyib_trap_math("character mapping must be in range(0x110000)");
+                }
+                written += utf8_encode(out == NULL ? NULL : out + written, (uint32_t)value);
+            } else if (tag == PYIB_TAG_STRING) {
+                int32_t n = str_len(value);
+                if (out != NULL) {
+                    str_copy(out + written, str_ptr(value), (size_t)n);
+                }
+                written += n;
+            } else {
+                pyib_trap_math("character mapping must be a string, an integer or None");
+            }
+        }
+        i += used;
+    }
+    return written;
+}
+
+/* `str.maketrans(...)`, in its three forms, each building the ordinal-keyed
+ * dict `pyib_str_translate` reads.
+ *
+ * The two- and three-argument forms pair `x` and `y` *character by character*,
+ * not byte by byte, which is the only reason these decode: `str.maketrans("é",
+ * "e")` is one pair, and a byte-wise reading would see two characters against
+ * one and call it a length mismatch. CPython's ValueError for a genuine
+ * mismatch is a trap here, with the same words.
+ *
+ * `chars_equal_length` walks both at once rather than counting each first,
+ * which is what lets one loop do the check and the pairing.
+ */
+static void maketrans_pair(double table, const char *from, int32_t from_len, const char *to,
+                           int32_t to_len) {
+    int32_t i = 0;
+    int32_t j = 0;
+    while (i < from_len && j < to_len) {
+        uint32_t key;
+        uint32_t value;
+        i += utf8_decode(from, from_len, i, &key);
+        j += utf8_decode(to, to_len, j, &value);
+        pyib_dict_store(table, (double)key, PYIB_TAG_INT, (double)value, PYIB_TAG_INT);
+    }
+    if (i < from_len || j < to_len) {
+        pyib_trap_math("maketrans arguments must have equal length");
+    }
+}
+
+/* The third argument's characters map to None, which `translate` drops.
+ * Applied after the pairing, so a character in both `y` and `z` is deleted --
+ * CPython's order, and it matters: `str.maketrans("a", "b", "a")` deletes `a`
+ * rather than turning it into `b`. */
+static void maketrans_delete(double table, const char *drop, int32_t drop_len) {
+    for (int32_t i = 0; i < drop_len;) {
+        uint32_t cp;
+        i += utf8_decode(drop, drop_len, i, &cp);
+        pyib_dict_store(table, (double)cp, PYIB_TAG_INT, 0.0, PYIB_TAG_NONE);
+    }
+}
+
+double pyib_str_maketrans2(double from, double to) {
+    double table = pyib_dict_new();
+    maketrans_pair(table, str_ptr(from), str_len(from), str_ptr(to), str_len(to));
+    return table;
+}
+
+double pyib_str_maketrans3(double from, double to, double drop) {
+    double table = pyib_dict_new();
+    maketrans_pair(table, str_ptr(from), str_len(from), str_ptr(to), str_len(to));
+    maketrans_delete(table, str_ptr(drop), str_len(drop));
+    return table;
+}
+
+/* The one-argument form: a dict whose keys may be single-character strings,
+ * normalised to the ordinals `translate` looks up. A key that is already a
+ * number passes through, and values are copied untouched -- `maketrans` does
+ * not validate them, and `translate` is where an unusable one is caught.
+ *
+ * Worth being explicit about why this form exists at all when `translate`
+ * already takes a dict: it is the normalisation. `{"a": "b"}` is not a table
+ * `translate` can use and `{97: "b"}` is, and this is what converts one to the
+ * other -- CPython's own reason for the form. */
+double pyib_str_maketrans1(double source) {
+    double table = pyib_dict_new();
+    int32_t id = pyib_dict_index(source);
+    int32_t length = pyib_dict_lengths[id];
+    for (int32_t entry = 0; entry < length; entry++) {
+        /* Re-read the columns each time: `pyib_dict_store` below grows the new
+         * table, and the two share the column arrays that realloc. */
+        double key = pyib_dict_key_values[pyib_dict_index(source)][entry];
+        int32_t key_tag = pyib_dict_key_tags[pyib_dict_index(source)][entry];
+        double value = pyib_dict_values[pyib_dict_index(source)][entry];
+        int32_t value_tag = pyib_dict_value_tags[pyib_dict_index(source)][entry];
+        if (key_tag == PYIB_TAG_STRING) {
+            const char *text = str_ptr(key);
+            int32_t bytes = str_len(key);
+            uint32_t cp;
+            int32_t used = utf8_decode(text, bytes, 0, &cp);
+            if (bytes == 0 || used != bytes) {
+                pyib_trap_math("string keys in translate table must be of length 1");
+            }
+            key = (double)cp;
+        } else if (!pyib_is_numeric_tag(key_tag)) {
+            pyib_trap_math("keys in translate table must be strings or integers");
+        }
+        pyib_dict_store(table, key, PYIB_TAG_INT, value, value_tag);
+    }
+    return table;
+}
+
+double pyib_str_translate(double subject, double table) {
+    const char *source = str_ptr(subject);
+    int32_t length = str_len(subject);
+    int32_t total = translate_pass(source, length, table, NULL);
+    char *buffer = pyib_str_alloc(total + 1);
+    translate_pass(source, length, table, buffer);
+    return pyib_str_adopt(buffer, total);
+}
+
 double pyib_str_expandtabs(double subject, int32_t tabsize) {
     const char *source = str_ptr(subject);
     int32_t length = str_len(subject);

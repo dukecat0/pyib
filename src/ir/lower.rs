@@ -3490,6 +3490,25 @@ fn lower_inst(
                 lowering.callees.pop();
                 return lower_module_member(lowering, instruction, block, &source, &name);
             }
+            // `str.maketrans(...)`: the same move one line up, for a *type*
+            // rather than a module. `LOAD_GLOBAL str` leaves a pending
+            // `Callee::Builtin` rather than a value -- right for `str(x)` --
+            // and the member load then has nothing to pop, which is the
+            // "builtin 'str' is used as a value" refusal. Resolving the member
+            // here replaces the callee instead, so the following `CALL` sees
+            // one builtin taking one to three arguments.
+            //
+            // Narrow on purpose: this is the only member of a builtin type
+            // pyib has, so it is spelled as the pair it is rather than as a
+            // table with one row. `dict.fromkeys` and the rest stay refused,
+            // and they stay refused by name.
+            if matches!(lowering.last_callee(), Some(Callee::Builtin(Builtin::Str)))
+                && name == "maketrans"
+            {
+                lowering.callees.pop();
+                lowering.push_callee(Callee::Builtin(Builtin::StrMaketrans));
+                return Ok(());
+            }
             // A `PUSH_NULL` directly below means this load *is* the callee of
             // the call that follows: CPython emits the marker only where a
             // callable is about to be loaded, and any load that resolved one

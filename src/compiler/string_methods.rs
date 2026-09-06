@@ -571,6 +571,7 @@ pub(crate) fn is_string_method(name: &str) -> bool {
             | "removesuffix"
             | "expandtabs"
             | "casefold"
+            | "translate"
     )
 }
 
@@ -947,6 +948,25 @@ pub(crate) fn emit_string_method<'ctx>(
                     "removeprefix" => "pyib_str_removeprefix",
                     _ => "pyib_str_removesuffix",
                 },
+                &[receiver.payload().into(), args[0].runtime.payload().into()],
+                TAG_STRING,
+            )?
+        }
+        // The table is a dict the program already holds, so this needs dict
+        // support the way `partition` needs list support -- and a program
+        // reaching here without it would be calling into columns the module
+        // never emitted.
+        "translate" => {
+            expect(1)?;
+            if !state.uses_dict {
+                return Err(error_at(
+                    instruction,
+                    "str.translate() needs dict support, which this program does not enable",
+                ));
+            }
+            emit_rt_string(
+                state,
+                "pyib_str_translate",
                 &[receiver.payload().into(), args[0].runtime.payload().into()],
                 TAG_STRING,
             )?
