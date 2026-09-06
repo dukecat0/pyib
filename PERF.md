@@ -2569,3 +2569,8 @@ tidiness in a table.
   `NUMPY.md` has it.
 
 Both wait until the correctness list in `TODO.md` is empty.
+
+Candidates read out of published work and other implementations, rather than
+measured here, are in [RESEARCH.md](RESEARCH.md) — each mapped onto a file in
+this tree and onto the finding above that bounds it. Nothing there is a result;
+this file remains the one that holds numbers.
