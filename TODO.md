@@ -187,7 +187,26 @@ Items 12, 13, 14, 15 and 16 are all done. What each left behind:
 
 | # | what |
 |---|------|
-| 17 | **The rest of the string breadth.** `title`, `capitalize` and `swapcase` have landed — they share one table and one walk, and adding the titlecase table turned up a wrong answer in `.lower()` that had been shipping (below). The eleven `is*` predicates have landed too, and turned up a second wrong answer on the way (below). `find`, `rfind`, `rindex`, `removeprefix` and `removesuffix` have landed too — `find` was not registered at all, though the runtime had the search behind `index` — and they turned up a third wrong answer (below). `casefold` and `expandtabs` have landed as well. What is left: `translate`/`maketrans`, and `isidentifier` — which is deliberately last, being a grammar question over XID_Start and XID_Continue rather than a character class, so an approximation of it would be a wrong answer rather than a missing method. None is a wrong answer — each is a stub that reports and exits — so it is breadth, and `STDLIB.md` owns the procedure. |
+| 17 | **The rest of the string breadth.** `title`, `capitalize` and `swapcase` have landed — they share one table and one walk, and adding the titlecase table turned up a wrong answer in `.lower()` that had been shipping (below). The eleven `is*` predicates have landed too, and turned up a second wrong answer on the way (below). `find`, `rfind`, `rindex`, `removeprefix` and `removesuffix` have landed too — `find` was not registered at all, though the runtime had the search behind `index` — and they turned up a third wrong answer (below). `casefold`, `expandtabs` and `isidentifier` have landed as well.
+
+`isidentifier` was going to be refused on the grounds that it is a grammar
+question over XID_Start and XID_Continue rather than a character class, and an
+approximation would be a wrong answer. That reasoning was half right and the
+conclusion was wrong: it *is* two properties rather than one, but both are
+exactly derivable from CPython — `chr(cp)` alone is an identifier precisely
+when it can start one, and `"a" + chr(cp)` precisely when it can continue one.
+Checked against `str.isidentifier()` over every code point and 200,000 random
+strings before being trusted, so it is a derivation, not an approximation.
+
+**What is left is `translate`/`maketrans`, and it is not a string method
+problem.** `s.translate({97: 98})` is an ordinary method call with a dict
+argument and the dicts already do what it needs — mixed int/str/None values
+included. `str.maketrans(...)` is the blocker: it is a static method reached
+through the *type object*, and `str` used as a value is refused today
+("builtin 'str' is used as a value, which needs an indirect call"). That is a
+compiler feature — attribute access on a builtin type — rather than another
+entry in the string registry, so it wants its own item rather than riding
+along with this one. None is a wrong answer — each is a stub that reports and exits — so it is breadth, and `STDLIB.md` owns the procedure. |
 
 **A wrong answer found on the way, and fixed.** `"A'\u03a3".lower()` answered
 `a'\u03c3` where CPython answers `a'\u03c2`. Unicode's Case_Ignorable is a

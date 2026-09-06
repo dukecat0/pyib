@@ -647,9 +647,9 @@ pub(crate) fn emit_string_method<'ctx>(
         // The `is*` family. Each is one runtime call over the whole string, so
         // the "at least one character" rule and the two that are true for the
         // empty string live there rather than being re-derived per call site.
-        // `isidentifier` is absent on purpose -- it is a grammar question over
-        // XID_Start and XID_Continue, and an approximation of it would be a
-        // wrong answer rather than a missing method.
+        // `isidentifier` reads two properties rather than one -- what can
+        // start an identifier, and what can continue one -- and both are
+        // derived from CPython exactly, so it is here rather than refused.
         "isalpha" => {
             expect(0)?;
             emit_rt_string(state, "pyib_str_isalpha", &[receiver.payload().into()], TAG_BOOL)?
@@ -693,6 +693,15 @@ pub(crate) fn emit_string_method<'ctx>(
         "isprintable" => {
             expect(0)?;
             emit_rt_string(state, "pyib_str_isprintable", &[receiver.payload().into()], TAG_BOOL)?
+        }
+        "isidentifier" => {
+            expect(0)?;
+            emit_rt_string(
+                state,
+                "pyib_str_isidentifier",
+                &[receiver.payload().into()],
+                TAG_BOOL,
+            )?
         }
         "strip" | "lstrip" | "rstrip" => {
             if args.len() > 1 {

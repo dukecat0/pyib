@@ -1322,9 +1322,12 @@ double pyib_str_expandtabs(double subject, double tabsize_value) {
  * violates it" rather than "something here satisfies it" -- and a shared
  * helper that assumed otherwise would answer False for `"".isascii()`.
  *
- * `isidentifier` is deliberately not here: it is a grammar question over
- * XID_Start and XID_Continue rather than a character class, and a version that
- * approximated it would be a wrong answer rather than a missing method. */
+ * `isidentifier` is the odd one and is here rather than left out. It is two
+ * properties rather than one -- the first character must be able to *start* an
+ * identifier, the rest to *continue* one -- so it does not fit `class_holds`
+ * and gets its own arm. Both properties are exact, asked of CPython with a
+ * one-character probe and a two-character one, so this is a derivation rather
+ * than the approximation that would have been worth refusing. */
 typedef enum {
     IS_ALPHA,
     IS_DECIMAL,
@@ -1336,7 +1339,8 @@ typedef enum {
     IS_UPPER,
     IS_TITLE,
     IS_ASCII,
-    IS_PRINTABLE
+    IS_PRINTABLE,
+    IS_IDENTIFIER
 } pyib_str_class;
 
 static bool class_holds(uint32_t cp, pyib_str_class which) {
@@ -1412,6 +1416,26 @@ static double classify_string(double subject, pyib_str_class which) {
         return any_cased ? 1.0 : 0.0;
     }
 
+    if (which == IS_IDENTIFIER) {
+        if (length == 0) {
+            return 0.0;
+        }
+        bool first = true;
+        for (int32_t i = 0; i < length;) {
+            uint32_t cp;
+            i += utf8_decode(source, length, i, &cp);
+            bool ok = first ? in_ranges(cp, pyib_id_start_start, pyib_id_start_end,
+                                        PYIB_ID_START_RANGES)
+                            : in_ranges(cp, pyib_id_continue_start, pyib_id_continue_end,
+                                        PYIB_ID_CONTINUE_RANGES);
+            if (!ok) {
+                return 0.0;
+            }
+            first = false;
+        }
+        return 1.0;
+    }
+
     /* `isascii` and `isprintable` are vacuously true on the empty string; the
      * rest need at least one character. */
     if (length == 0) {
@@ -1438,6 +1462,7 @@ double pyib_str_isupper(double s) { return classify_string(s, IS_UPPER); }
 double pyib_str_istitle(double s) { return classify_string(s, IS_TITLE); }
 double pyib_str_isascii(double s) { return classify_string(s, IS_ASCII); }
 double pyib_str_isprintable(double s) { return classify_string(s, IS_PRINTABLE); }
+double pyib_str_isidentifier(double s) { return classify_string(s, IS_IDENTIFIER); }
 
 /* For `repr()`, which lives in print.c and needs both of these but neither
  * table nor decoder: CPython escapes exactly the code points `isprintable()`

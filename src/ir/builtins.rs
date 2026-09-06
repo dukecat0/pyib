@@ -73,6 +73,7 @@ static STR: BuiltinType = BuiltinType {
         method("istitle", Tag::Bool),
         method("isascii", Tag::Bool),
         method("isprintable", Tag::Bool),
+        method("isidentifier", Tag::Bool),
         method("strip", Tag::Str),
         method("lstrip", Tag::Str),
         method("rstrip", Tag::Str),

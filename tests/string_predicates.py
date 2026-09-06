@@ -13,9 +13,12 @@
 #     false and is the reason they cannot be written as "cased, halved";
 #   * `istitle`, whose rule runs over neighbours.
 #
-# `isidentifier` is deliberately not implemented: it is a grammar question over
-# XID_Start and XID_Continue rather than a character class, and approximating
-# it would be a wrong answer instead of a missing method.
+# `isidentifier` reads two properties rather than one -- what can start an
+# identifier, and what can continue one -- so it is the one predicate whose
+# rule runs over position. Both properties are derived from CPython exactly
+# (a one-character probe and a two-character one), which is what makes it a
+# derivation rather than the approximation that would have been worth
+# refusing.
 
 xs = [
     "", " ", "  \t\n", "\x0b\x0c\r",
@@ -59,3 +62,8 @@ for t in ["a\tb", "\t", "ab\tc", "abcdefgh\tx", "a\tb\tc", "", "no tabs",
           "one\ttwo\nthree\tfour", "α\tβ", "café\tx", "a\r\tb", "\t\t"]:
     print(repr(t), repr(t.expandtabs()), repr(t.expandtabs(0)), repr(t.expandtabs(1)),
           repr(t.expandtabs(4)))
+
+for x in ["x", "_", "_x", "x_", "__init__", "", "1", "1a", "a1", "a b", "a-b",
+          "a.b", "class", "café", "Ünicode", "日本語", "α", "α1", "٦", "a٦",
+          "x²", "²x", " x", "x ", "̀", "à", "𐐨", "a𐐨", "𝟏", "a𝟏"]:
+    print(repr(x), x.isidentifier())

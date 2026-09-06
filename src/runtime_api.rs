@@ -205,6 +205,7 @@ runtime_api! {
     fn pyib_str_istitle(subject: F64) -> F64;
     fn pyib_str_isascii(subject: F64) -> F64;
     fn pyib_str_isprintable(subject: F64) -> F64;
+    fn pyib_str_isidentifier(subject: F64) -> F64;
     fn pyib_str_rfind(subject: F64, needle: F64) -> F64;
     fn pyib_str_removeprefix(subject: F64, affix: F64) -> F64;
     fn pyib_str_removesuffix(subject: F64, affix: F64) -> F64;
