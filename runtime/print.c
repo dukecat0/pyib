@@ -90,29 +90,42 @@ static void print_string_id(pyib_render *r, double id, int32_t repr) {
     char quote = (has_single && !has_double) ? '"' : '\'';
 
     render_bytes(r, &quote, 1);
-    char escape[8];
-    for (int32_t i = 0; i < length; i++) {
-        unsigned char c = (unsigned char)buffer[i];
-        if (c == (unsigned char)quote) {
+    char escape[16];
+    /* By code point, not by byte. CPython escapes exactly what
+     * `str.isprintable()` is false for, and that is a question about
+     * characters: U+2028, U+00A0 and U+200B are all unprintable and all
+     * multi-byte, and a byte-wise loop passed them through raw because their
+     * lead bytes are >= 0x80. The escape CPython picks is by width --
+     * `\xNN` below U+0100, `\uNNNN` below U+10000, `\UNNNNNNNN` above. */
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        int32_t width = pyib_next_code_point(buffer, length, i, &cp);
+        const char *start = buffer + i;
+        i += width;
+        if (cp == (uint32_t)quote) {
             escape[0] = '\\';
             escape[1] = (char)quote;
             render_bytes(r, escape, 2);
-        } else if (c == '\\') {
+        } else if (cp == '\\') {
             render_text(r, "\\\\");
-        } else if (c == '\n') {
+        } else if (cp == '\n') {
             render_text(r, "\\n");
-        } else if (c == '\r') {
+        } else if (cp == '\r') {
             render_text(r, "\\r");
-        } else if (c == '\t') {
+        } else if (cp == '\t') {
             render_text(r, "\\t");
-        } else if (c < 0x20 || c == 0x7f) {
-            /* Any other control byte, as \xNN. Bytes at or above 0x80 are UTF-8
-             * continuation bytes of characters pyib stores whole, and pass
-             * through as CPython passes printable non-ASCII. */
-            int32_t written = snprintf(escape, sizeof escape, "\\x%02x", c);
+        } else if (!pyib_code_point_printable(cp)) {
+            int32_t written;
+            if (cp < 0x100) {
+                written = snprintf(escape, sizeof escape, "\\x%02x", (unsigned)cp);
+            } else if (cp < 0x10000) {
+                written = snprintf(escape, sizeof escape, "\\u%04x", (unsigned)cp);
+            } else {
+                written = snprintf(escape, sizeof escape, "\\U%08x", (unsigned)cp);
+            }
             render_bytes(r, escape, written);
         } else {
-            render_bytes(r, (const char *)&c, 1);
+            render_bytes(r, start, width);
         }
     }
     render_bytes(r, &quote, 1);

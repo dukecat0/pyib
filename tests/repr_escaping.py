@@ -32,3 +32,13 @@ print([[["x\ny"]]])
 
 # A bare print is str(), not repr(): it writes the bytes as they are.
 print("a\nb")
+
+# Unprintable characters that are not ASCII control bytes. CPython escapes
+# exactly what `str.isprintable()` is false for, and the escape it picks is by
+# width: \xNN below U+0100, \uNNNN below U+10000, \UNNNNNNNN above. The loop
+# here used to walk bytes rather than code points, so every one of these came
+# out raw -- their lead bytes are >= 0x80 and looked like ordinary UTF-8.
+for ch in ["\u00a0", "\u00ad", "\u2000", "\u2028", "\u2029", "\u200b",
+           "\ufeff", "\U000e0001", "\U0001d173"]:
+    print(repr(ch), len(ch), ch.isprintable())
+print(repr("a\u2028b"), repr("\u00a0 \u200b"), repr(["x\u2028", "\ufeff"]))

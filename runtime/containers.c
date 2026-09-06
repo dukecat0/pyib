@@ -387,9 +387,20 @@ void pyib_list_set_slice(double id_value, double start_raw, bool start_none,
  * there, so that a single gather at the end puts the elements in the order the
  * keys came out in. Sixteen bytes either way -- the padding after `tag` was
  * already being moved, and this spends it rather than moving a second value
- * and a second tag beside every key. */
+ * and a second tag beside every key.
+ *
+ * The union is a *string key*, and it is the same sixteen bytes read
+ * differently: a resolved buffer pointer where the value sits, that string's
+ * length where the tag sits. A sort of strings fills these once, up front, and
+ * then never touches the string table again -- see `pyib_list_sort`. Nothing
+ * in the merge machinery looks inside an element except `element_cmp`, so one
+ * union and one `kind` buy the whole thing without a third copy of the merge. */
 typedef struct {
-    double value;
+    union {
+        double value;
+        const char *key;
+    };
+    /* The tag, or -- for `SORT_STRKEY` -- the key's length. */
     int32_t tag;
     int32_t extra;
 } pyib_element;
@@ -410,12 +421,17 @@ typedef struct {
  * elements, the flag alone took random ints from 9.5 ms to 11.6 and random
  * strings from 31.6 to 64.5. `pyib_sorted_by` gets the same effect for nothing
  * by walking its input and its output backwards -- see there. */
-typedef enum { SORT_MIXED, SORT_NUMERIC, SORT_STRING } pyib_sort_kind;
+typedef enum { SORT_MIXED, SORT_NUMERIC, SORT_STRING, SORT_STRKEY } pyib_sort_kind;
 
 static inline int32_t element_cmp(const pyib_element *a, const pyib_element *b,
                                   pyib_sort_kind kind) {
     if (kind == SORT_NUMERIC) {
         return a->value < b->value ? -1 : (a->value > b->value ? 1 : 0);
+    }
+    if (kind == SORT_STRKEY) {
+        int32_t min_len = a->tag < b->tag ? a->tag : b->tag;
+        int order = memcmp(a->key, b->key, (size_t)min_len);
+        return order != 0 ? order : a->tag - b->tag;
     }
     if (kind == SORT_STRING) {
         return pyib_string_cmp(a->value, b->value);
@@ -809,6 +825,70 @@ static const double *merge_sort_values(double *items, double *scratch, int32_t l
  * allocations are per call rather than per element, and they buy O(n log n);
  * the rule exists to stop a port quietly adding a malloc per operation, which
  * this is not. */
+/* `.sort()` over a list whose every element is a string.
+ *
+ * Kept out of `pyib_list_sort` deliberately. The sort in this file is unusually
+ * sensitive to whether clang specialises the merge per comparison kind --
+ * PERF.md finding 19 records a second flag costing half the sort for that
+ * reason alone -- and the first version of this lived inline, where the extra
+ * code moved the *numeric* rows by up to 32% in both directions without
+ * changing one instruction they execute. A separate function puts the
+ * inlining decision back where it was.
+ */
+static void sort_uniform_strings(double *values, int32_t length, int32_t *runs) {
+
+    /* Resolve every id to its buffer and length *once*, then sort those.
+     *
+     * The eight-byte path above would be the obvious home for a list of
+     * strings -- an id is a double and only the values move -- and it was,
+     * and it was the wrong home. `pyib_string_cmp(id, id)` is not a
+     * compare; it is two checked accessors, four array loads across two
+     * tables, and then a compare, and a sort asks for it n log n times
+     * over data it could have resolved n times. Measured on 100k of the
+     * strings `tests/bench_runtime.c` sorts, 4M comparisons, best of five:
+     *
+     *     pyib_string_cmp(id, id)          21.99 ns   (what this replaces)
+     *     resolved to a table row          13.31
+     *     resolved to a pointer and length  9.80
+     *
+     * and on strings built to share twelve leading bytes, so that every
+     * memcmp runs its full length: 23.20, 16.52 and 13.02. The win is
+     * 1.8x-2.2x and it does not depend on what the strings look like.
+     *
+     * It costs the element growing from eight bytes to sixteen, which
+     * doubles what each merge pass moves -- 0.53 ns against 1.16 per
+     * element per pass. On a hundred thousand random strings that is about
+     * a millisecond against the twenty this saves, because a sort of
+     * strings is bound by its comparisons in a way a sort of numbers is
+     * not. The numeric path above keeps its eight bytes for exactly that
+     * reason: there the comparison is two instructions and movement is all
+     * there is.
+     *
+     * `extra` carries the element's original index, so the ids come back
+     * with one gather -- the same decorate-sort-undecorate `pyib_sorted_by`
+     * below does, and for the same reason. */
+    pyib_element *items = malloc((size_t)length * 2 * sizeof *items);
+    pyib_element *scratch = items + length;
+    for (int32_t i = 0; i < length; i++) {
+        int32_t row = pyib_str_index(values[i]);
+        items[i].key = pyib_string_ptrs[row];
+        items[i].tag = pyib_string_lengths[row];
+        items[i].extra = i;
+    }
+    const pyib_element *sorted =
+        merge_sort_elements(items, scratch, length, runs, SORT_STRKEY);
+    /* Not over `values`, which the gather is still reading through
+     * `extra` -- and not over whichever half the ping-pong left the answer
+     * in, which it is reading `extra` *from*. The other half is free and
+     * is twice the size this needs. */
+    double *gathered = (double *)(sorted == items ? scratch : items);
+    for (int32_t i = 0; i < length; i++) {
+        gathered[i] = values[sorted[i].extra];
+    }
+    memcpy(values, gathered, (size_t)length * sizeof *values);
+    free(items);
+}
+
 void pyib_list_sort(double id_value) {
     int32_t id = pyib_list_index(id_value);
     int32_t length = pyib_list_lengths[id];
@@ -834,7 +914,7 @@ void pyib_list_sort(double id_value) {
      * there can never be more than half as many runs as elements. */
     int32_t *runs = malloc(((size_t)length / 2 + 2) * sizeof *runs);
 
-    if (uniform && (numeric || strings)) {
+    if (uniform && numeric) {
         /* Every tag is already the tag it will end up with, so only the values
          * move, and they move in place: one scratch buffer to ping-pong
          * against, and no copy in or out unless the answer lands in it. */
@@ -844,6 +924,12 @@ void pyib_list_sort(double id_value) {
             memcpy(values, sorted, (size_t)length * sizeof *values);
         }
         free(scratch);
+        free(runs);
+        return;
+    }
+
+    if (uniform && strings) {
+        sort_uniform_strings(values, length, runs);
         free(runs);
         return;
     }
@@ -913,8 +999,22 @@ double pyib_sorted_by(double items_id, double keys_id, int32_t reverse) {
         numeric &= pyib_is_numeric_tag(key_tags[from]);
         strings &= key_tags[from] == PYIB_TAG_STRING;
     }
-    const pyib_element *sorted =
-        merge_sort_elements(items, scratch, length, runs, sort_kind(numeric, strings));
+    /* Keys that are all strings get the same resolve-once treatment
+     * `pyib_list_sort` explains: one pass over the elements already in hand,
+     * turning each id into the buffer and length the comparator wants, so the
+     * merge never reaches the string table. `extra` is untouched -- it is what
+     * the gather below reads -- and the id itself is not needed again, because
+     * the gather goes back to the *source* list rather than to the keys. */
+    pyib_sort_kind kind = sort_kind(numeric, strings);
+    if (kind == SORT_STRING) {
+        for (int32_t i = 0; i < length; i++) {
+            int32_t row = pyib_str_index(items[i].value);
+            items[i].key = pyib_string_ptrs[row];
+            items[i].tag = pyib_string_lengths[row];
+        }
+        kind = SORT_STRKEY;
+    }
+    const pyib_element *sorted = merge_sort_elements(items, scratch, length, runs, kind);
 
     /* Read from the source and written through the copy's pointers, which
      * `pyib_list_copy` may have made fresh. Both are live: the gather reads

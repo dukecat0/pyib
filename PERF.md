@@ -2127,6 +2127,440 @@ bytes, all-continuation bytes, ASCII, two-byte sequences, and a corpus of the
 boundary bytes 0x7F, 0x80, 0xBF, 0xC0, 0xC1, 0xF4 and NUL. No difference, and
 clean under ASan and UBSan.
 
+## Finding 21 — `-march=native` is passed and every runtime function ignores it
+
+**Implemented** in `link_runtime_bitcode`: the two attributes come off every
+runtime definition at the same point the definitions are made internal.
+
+It was measured before it could be built -- this container has no LLVM 22 --
+and built afterwards by pointing inkwell at `llvm18-1-prefer-dynamic`, setting
+`build.rs`'s `INKWELL_LLVM_MAJOR` to match so the runtime bitcode is emitted at
+all, and passing `PYIB_RT_CLANG=clang-18`. Neither of those edits is part of
+the change; they are how it got checked, and both are reverted here.
+
+`src/main.rs` compiles every generated program with `-march=native`, and says
+why: "Codegen for the machine the program will run on, not the baseline ISA.
+Auto-vectorization of string scans and container loops is what this buys."
+For the program's own code that is true. For the runtime's it is not, and the
+reason is one pair of attributes.
+
+`build.rs` emits the runtime bitcode with a plain `-O2`, so every function in it
+carries
+
+```
+"target-cpu"="x86-64"
+"target-features"="+cmov,+cx8,+fxsr,+mmx,+sse,+sse2,+x87"
+```
+
+— the baseline. **LLVM's per-function target attributes win over the command
+line**, so the `-march=native` that `main.rs` hands the second clang is
+discarded for every one of them. Stripping the two attributes out of the same
+bitcode, on a 1 KB scan:
+
+```
+                      as shipped   attributes stripped
+the plain byte loop      182.3 ns              125.0     1.46x
+the SWAR loop            137.9                  47.5     2.90x
+hand-written SSE2         49.5                  47.3     1.00x
+```
+
+and across all 28 rows of `tests/bench_runtime.py`, built the two ways the
+pipeline actually builds:
+
+```
+one stage, -march=native from the front   faster on 19 of 28, up to 1.36x
+pyib's two stages, as shipped             faster on  5 of 28, up to 1.14x
+```
+
+So the flag is delivering about a quarter of its reach, and the missing part is
+not a tuning question — it is that the runtime half of every compiled program is
+being generated for a 2003 CPU.
+
+**Two things follow that are worth stating separately.**
+
+Deferring optimisation is not the fix; the attributes are. Emitting the bitcode
+at `-O1`, or at `-O2 -fno-vectorize`, does not let the final `-march=native`
+recover what the first stage left alone — it is *worse*, 281.9 ns against 182.3.
+
+(An earlier draft of this finding said the second clang does not re-run the loop
+vectorizer on `-x ir` input at all. That was wrong, and wrong in a way worth
+recording: both arms of the experiment carried the baseline attributes, so what
+looked like "the vectorizer never runs" was the vectorizer running against a
+target with no vector registers. Given correct attributes it vectorizes — see
+finding 23, which measures it.)
+What stripping them buys is instruction selection, and that is the 1.46x above.
+
+### What it is worth on whole programs
+
+The numbers above are per runtime function. What a *program* gets is those
+multiplied by how much of its time is spent in the runtime, which is the honest
+figure and a much smaller one. Both compilers built from the same tree, the
+same eleven programs, best of nine runs twice over:
+
+```
+benchmark_objects       9.76 ms -> 8.79   1.111x
+benchmark_dataset    1140.21 -> 1066.80   1.069x
+benchmark_strings      14.39 -> 13.84     1.040x
+benchmark_alloc         8.25 -> 7.95      1.038x
+benchmark_dict         14.37 -> 13.85     1.037x
+benchmark_n_queens     20.97 -> 20.86     1.005x
+benchmark_generators   10.27 -> 10.23     1.003x
+benchmark_float        57.34 -> 57.21     1.002x
+benchmark_sort         15.24 -> 15.25     0.999x
+fib                   282.20 -> 283.04    0.997x
+benchmark_knapsack      4.52 -> 4.61      0.979x
+
+geometric mean over 11: 1.0248x
+```
+
+`fib` is the control and it lands where a control should: 0.997x. Its inner
+loop is integer arithmetic in generated code, calls no runtime function, and
+`-march=native` was already reaching it -- so a change that only touches runtime
+attributes must do nothing there, and does. `benchmark_knapsack` at 0.979x is
+the same shape with the loss inside run-to-run spread. The programs that move
+are the ones that spend their time in the runtime: object field access, the
+dataset build, string work, allocation, dict.
+
+2.5% for deleting two strings from an attribute list is a good trade, and the
+reason it is not 46% is that most of these programs are mostly not runtime.
+
+**Verified in the built compiler, not just in a bitcode experiment.** In the
+final module for a small float program, before the change seven attribute
+groups carry `"target-cpu"="x86-64"` and between them cover every one of the
+twelve runtime-derived definitions. After it exactly one such group is left,
+on the `declare` of libc's `fprintf` -- a declaration with no body, which is
+nothing to lose. `tests/fuzz_float_repr.py` passes all 28,227 values,
+`tests/memory_growth.py` holds all 22 allocation shapes inside their ceilings,
+and all eleven programs above print byte-identical output either way.
+
+And it is why finding 20's hand-written SSE2 is the right tool *here* and would
+not be somewhere else. Given one stage and a wide target, clang turns the
+portable SWAR loop into AVX-512 and it beats the intrinsics two to one — 23.7 ns
+against 49.2. Through this pipeline it cannot, and the intrinsics win by 2.8x.
+Hand-written vectors are the right answer exactly when the compiler is being
+denied the target, which is the situation this finding describes and would
+change.
+
+## Finding 22 — `PYIB_PGO=1` collects an empty profile
+
+**Implemented** in `src/main.rs`: `-fprofile-instr-generate` and
+`-fprofile-instr-use` become `-fprofile-generate` and `-fprofile-use`. Four
+characters, and they are the difference between PGO running and PGO appearing
+to run.
+
+`main.rs` compiles the module twice for `PYIB_PGO=1`, first with
+`-fprofile-instr-generate`, runs it, and links the result with
+`-fprofile-instr-use`. The comment calls this "clang's IR-level PGO", and that
+is the one thing it is not: `-fprofile-instr-*` is the *frontend* instrumenter
+and works off the clang AST. The input here is `-x ir`. There is no AST.
+
+Running the same module both ways and asking `llvm-profdata` what came back:
+
+```
+-fprofile-instr-generate   (what main.rs passes)   Total functions:   0
+-fprofile-generate         (the IR-level one)      Total functions: 492
+```
+
+A 576-byte profile with nothing in it, against 88 KB with real counts.
+
+Repeated afterwards through the built compiler's own output, one small program
+instrumented both ways and run once:
+
+```
+-fprofile-instr-generate    144 B of .profraw    Total functions: 0
+-fprofile-generate         2832 B of .profraw    Total functions: 7
+```
+
+Seven is every counter-carrying function in that module. The 144 bytes are a
+header and nothing after it.
+
+And nothing errors: a file *is* written, so `train_profile`'s "no profile was
+written" check passes, `-fprofile-instr-use` is added to the final link, and it
+has nothing to apply. `tests/bench_pgo.py` exists to answer "does PGO pay on
+this corpus", and would have been answering a different question.
+
+What the technique is worth, with the profile it should have had — the same 28
+rows of `tests/bench_runtime.py`, through the same two-stage pipeline, trained
+on the benchmark itself so this is the ceiling and not the promise:
+
+```
+faster on 20 of 28, slower on 2, unchanged on 6
+
+str startswith              1.45x
+set contains miss, int      1.32x
+set contains hit, int       1.21x
+build a list of 400k ints   1.20x
+sort: shuffled ints         1.12x
+```
+
+### What PGO is worth on this corpus, measured for the first time
+
+`tests/bench_pgo.py` exists to answer "does PGO pay here", and until the flag
+was fixed every number it had ever printed was about an empty profile. Its
+first honest run, eleven programs, each trained on itself (so this is the
+ceiling of the technique, not its promise):
+
+```
+benchmark_dict         20.7 ms -> 12.1    1.713x
+benchmark_strings      14.7 -> 11.4       1.295x
+benchmark_dataset    1130   -> 882.4      1.276x
+benchmark_n_queens     21.4 -> 19.8       1.079x
+benchmark_alloc         8.0 -> 7.6        1.048x
+benchmark_objects       9.0 -> 8.6        1.043x
+benchmark_sort         15.8 -> 15.4       1.025x
+benchmark_float        58.3 -> 57.8       1.007x
+benchmark_generators   10.8 -> 10.9       0.990x
+fib                   286.2 -> 338.4      0.846x
+
+geometric mean over 10 compute-bound programs: 1.112x
+```
+
+Every PGO binary matched CPython; the harness drops any that does not and
+reported none.
+
+**`fib` at 0.846x is real and is not noise.** It is the one program here whose
+whole runtime is one recursive integer function, so there is no cold code for
+the profile to move out of the way and nothing for a better inlining threshold
+to buy -- what a profile can still do is change the layout, and on this shape
+it changed it for the worse by 15%. Worth keeping in view: PGO is opt-in, and
+a program shaped like `fib` is a reason for it to stay that way.
+
+The cost is the other half of the trade: an extra link and a training run, and
+over this corpus the PGO builds take **6.32 s more** in total -- `dataset` goes
+from 1.33 s to 4.11 s. For a compiler that means to win on compile time, 1.112x
+is worth having behind `PYIB_PGO=1` and is not worth having by default.
+
+**Two flags, both passed, both inert, and they do not overlap.** Finding 21 is
+about instruction selection being pinned to a 2003 baseline; this one is about
+branch layout and inlining thresholds coming from static heuristics when a
+profile was asked for and paid for. Between them they are the whole of what
+"platform and profile specialisation" was supposed to be buying, and both are
+short changes at the two points where the compiler talks to clang.
+
+The reason to state them together is that neither is a *tuning* question and
+neither would ever show up in a profiler: the generated code is correct, the
+flags are present, the build succeeds, and the benchmark harnesses report
+honest numbers for a build that is not doing what the code says it does.
+
+## Finding 23 — raising the module pass pipeline, and why finding 21 ate it
+
+**Deliberately not changed.** `PYIB_MODULE_OPT` keeps its default of `1`. The
+measurement is here because the conclusion reversed once findings 21 and 22
+were actually built, and a reversal is worth more written down than a result
+that held.
+
+`optimize_module_for_output` builds its `TargetMachine` from
+`get_host_cpu_name()` and `get_host_cpu_features()` -- the machinery is right,
+and the comment beside it is right about why. What runs on that machine is
+`default<O{PYIB_MODULE_OPT}>`, and the variable defaults to **1**. LLVM's O1
+has no loop vectorizer.
+
+Emulating the whole pipeline on two loops -- a multiply-add over doubles and a
+compare-and-count scan, one stage against pyib's two:
+
+```
+                                                    axpy    scan   ns/element
+one stage, clang -O2 -march=native                  0.321   0.089
+two stages, host attributes,     default<O1>        0.321   0.148
+two stages, BASELINE attributes, default<O1>        0.340   0.281   <- the runtime
+two stages, host attributes,     default<O2>        0.257   0.147
+two stages, BASELINE attributes, default<O2>        0.287   0.290
+```
+
+Read on its own, row four against row two says O1 to O2 is 1.25x on the
+arithmetic loop, and that looks like a default worth changing. It is not, and
+the reason is in the same table: **every row that moves, moves because of the
+attributes, not the level.** With the attributes right the scan is 0.148 at
+either level. The 1.25x on `axpy` is the module pipeline vectorizing a loop
+that clang's own `-O2 -march=native` will vectorize a moment later anyway --
+*once finding 21 lets it*. Before finding 21 the second stage was aiming at a
+target with no vector registers and could not, so the module pass was the only
+chance the loop got, and the level mattered. After finding 21 it is a second
+chance at something already done.
+
+Measured through the built compiler rather than an `opt` emulation, both levers
+in place, the same eleven programs:
+
+```
+wall time      geometric mean 1.0065x   best 1.031x, worst 0.982x
+compile time   6.27 s -> 6.59 s         +5.1% over the corpus
+```
+
+Nine of eleven programs move by less than 2%, which is the run-to-run spread.
+Compile time is a column `bench_compare.py` reports and an axis pyib is designed
+to win. Paying 5% of it for 0.65% of wall time is a bad trade, so the default
+stays at `O1` and `PYIB_MODULE_OPT=2` remains the way to take it anyway.
+
+Note also that the +29% pass-time figure from the emulation (1242 ms at `O1`
+against 1600 at `O2`, over the whole runtime module) does not survive contact
+with the real compiler: +5.1%. The emulation timed this pass alone; a real
+compile is this pass plus parsing, plus the bitcode link, plus clang's own
+`-O2`, and the share that changes is smaller than the part that does not.
+
+### The rest is the shape itself
+
+Even with everything right, the two-stage pipeline scans at 0.147 against one
+stage's 0.089 -- 1.65x that neither lever reaches. That is the price of the
+runtime being bitcode a program links rather than a library it calls, which is
+what buys cross-boundary inlining in the first place. It is a cost, not a bug,
+and it is smaller than what it buys.
+
+### A fifth false positive, and this one was mine
+
+Before `/usr/bin/time` was installed in this container, running
+`tests/memory_growth.py` with `PYIB_MODULE_OPT=2` reported **20 of 22
+allocation shapes regressed**, and reverting to `O1` cleared it. That looked
+like a decisive argument against the change and it was worth nothing.
+
+`peak_rss_bytes` prefers `/usr/bin/time` and says in its own docstring why:
+without it, `ru_maxrss` is measured on a child forked from the harness, so no
+reading can go below the harness interpreter's own RSS. That floor is 12988K
+here, every pyib binary in the table peaks between 1.6 and 40 MB, and most of
+them sit under it. The harness detected this correctly and printed it --
+"every peak is at or below the 12988K measurement floor, so this shape was not
+measured" -- and counted the unmeasurable shapes as regressions, which is the
+right call for a ratchet. **The bug was in the reading, not the harness**: the
+summary line says "regressed", the body says "not measured", and I acted on
+the summary. With `/usr/bin/time` installed, `O1` and `O2` both hold all 22
+shapes inside their ceilings.
+
+The pattern is the same one this document records four other times: the number
+was real, it was measured correctly, and it was an answer to a question other
+than the one being asked. The new part is that here the harness said so, in
+words, in its output, and it still got past me.
+
+## Finding 24 — a sort of strings resolved every id twice, n log n times
+
+**Implemented** in `runtime/containers.c`.
+
+A list of strings is a list of `double` ids, so `.sort()` took the eight-byte
+path built for numbers and compared with `pyib_string_cmp(id, id)`. That call is
+not a compare. It is two checked accessors -- each a float-to-int convert, a
+watermark test and a generation load -- then four loads across two separate
+tables, and only then a `memcmp`. A sort asks for it n log n times over data it
+could have resolved n times.
+
+Measured on 100k of the strings `tests/bench_runtime.c` sorts, 4M comparisons,
+best of five, and repeated on strings built to share twelve leading bytes so
+that every `memcmp` runs its full length:
+
+```
+                                   k + 9 digits    12 shared bytes
+pyib_string_cmp(id, id)               21.99 ns          23.20
+resolved to a table row               13.31             16.52
+resolved to a pointer and length       9.80             13.02
+an 8-byte packed prefix compare        1.31             26.59   <- rejected
+```
+
+The fix is the third row: one pass resolves each id to its buffer and length,
+and the merge never touches the string table again. `pyib_element` already had
+the shape for it -- eight bytes then two four-byte fields -- so a union and one
+new `pyib_sort_kind` buy it without a third copy of the merge machinery.
+
+### The prefix that looked like a 16x
+
+The fourth row is the reason this document keeps rejected attempts. Packing the
+first eight bytes big-endian and comparing them as an integer orders strings
+exactly as `memcmp` does, resolves almost every pair in one instruction, and is
+**16x** on the strings this benchmark sorts -- which are `"k"` followed by nine
+digits, a shape where the first eight bytes are essentially the whole key.
+
+On strings that share a prefix -- word lists, paths, keys with a common prefix,
+anything a person would actually sort -- it never resolves, pays for the prefix
+load and compare, and then does the full comparison anyway: **26.59 against the
+23.20 it was meant to beat.** Had `bench_runtime.c`'s string row been the only
+measurement, this would have shipped as a 16x and been a 1.15x regression on
+real data. Resolving once wins on both distributions and wins by 1.8x-2.2x; it
+is the smaller number and it is the right one.
+
+### What it cost, and the larger thing that fell out of it
+
+The element grows from eight bytes to sixteen, so each merge pass moves twice
+as much -- 0.53 ns against 1.16 per element per pass. On a hundred thousand
+random strings that is about a millisecond against the twenty it saves, because
+a sort of strings is bound by its comparisons in a way a sort of numbers is not.
+
+The whole-sort rows, 200k elements, ns per element, best of thirteen runs:
+
+```
+                     before    after
+sort: random strings 363.58   270.06    1.35x
+sort: shuffled ints  126.47    95.81    1.32x
+sort: already sorted   1.86     0.97    1.92x
+sort: reversed         1.69     1.40    1.21x
+sort: nearly sorted   14.38    20.26    0.71x
+sort: 32 distinct     79.94    94.41    0.85x
+```
+
+**Only the first row is this change.** The other five move because of something
+that fell out of it: `merge_sort_values` used to be called with `numeric` true
+for numbers and false for strings, and now it is only ever called with true, so
+clang specialises it. A build that does nothing but stop routing strings
+through that path -- no resolve-once code at all -- reproduces every one of
+them: 94.98, 0.96, 1.41, 20.31, 95.03. And in that build the string row gets
+*worse*, 394.88, because strings fall to the sixteen-byte path with the old
+comparator. Against that fair baseline, resolving once is **1.46x** rather than
+1.35x.
+
+So there are two changes here and they should be read apart:
+
+* **Resolving strings once** is a clean 1.46x with no cost to anything else.
+* **Specialising the numeric merge** is a trade: +33% on shuffled, +94% on
+  already sorted, +20% on reversed, and **−29% on nearly sorted, −16% on 32
+  distinct**. Summed over the five numeric shapes it is 11.7 ns an element to
+  the good, but the two losses are large in relative terms and they are not
+  noise -- the noise floor here is 5-10%, and both reproduce across every build
+  that specialises, including one with `merge_value_runs` forced `noinline`,
+  which changes nothing.
+
+### Two attempts at the two regressions, and what they settled
+
+The two shapes that lose are the two with *structure* -- long existing runs,
+and many equal elements -- which is what a branch predictor lives on. The
+obvious suspect was the merge picking its source branchlessly: the specialised
+build has eleven more integer `cmov`s in `pyib_list_sort`, of exactly the
+select-an-index shape, and finding 19 had already measured a hand-written
+branchless merge and rejected it.
+
+**Forcing the branch back made everything worse.** With the comparison result
+put through an empty `asm` so clang has to branch on it:
+
+```
+                    HEAD~1   specialised   branch forced
+shuffled ints       129.82         95.60          115.31
+nearly sorted        14.43         20.27           22.63
+32 distinct          78.78         94.44          113.75
+```
+
+Not a partial recovery -- worse on all three, including the two it was meant to
+fix. Whatever the specialisation costs those two shapes, it is not the `cmov`.
+`merge_value_runs` forced `noinline` changes nothing either (20.28 against
+20.19). The cause is not identified, and saying so is better than shipping the
+third guess.
+
+**Defeating the specialisation outright does work, and costs the wins.** The
+same empty `asm` on `numeric` at the call site, so clang cannot see it is
+always true:
+
+```
+                    HEAD~1   specialised   unspecialised
+sort: random strings 365.81        279.88          276.92
+sort: shuffled ints  125.49         92.43          121.68
+sort: already sorted   1.75          0.94            1.73
+sort: reversed         1.68          1.37            1.71
+sort: nearly sorted   14.97         20.41           14.65
+sort: 32 distinct     80.04         95.55           81.09
+```
+
+Every numeric row returns to where it was, the string win is untouched, and
+the three numeric wins are gone. Summed over the five numeric shapes the
+specialised build is 13.2 ns an element ahead, so **it is the one that ships**,
+with the two regressions named here rather than averaged away. The
+unspecialised variant is a two-line change if the balance ever looks wrong for
+a real workload -- but reaching for an `asm` barrier to *stop* a compiler
+optimising is a standing cost, and it should be paid for a reason better than
+tidiness in a table.
+
 ## What stays out of scope
 
 - The six remaining `pyib_deep_equal` calls from the native-integer work: 72 ms

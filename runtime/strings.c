@@ -844,14 +844,29 @@ static int32_t utf8_encode(char *out, uint32_t cp) {
     return 4;
 }
 
+/* Which of the three case tables a mapping reads. `CASE_TITLE` is not
+ * `CASE_UPPER`: U+01C4 uppercases to itself and titlecases to U+01C5, and
+ * `.title()` and `.capitalize()` want the second answer. */
+typedef enum { CASE_LOWER, CASE_UPPER, CASE_TITLE } pyib_case_dir;
+
 /* One code point's replacement. Writes to `out` when it is not NULL and returns
  * the byte count either way, so the sizing and filling passes cannot disagree. */
-static int32_t map_case(char *out, uint32_t cp, bool upper) {
-    const uint32_t *exp_cp = upper ? pyib_upper_exp_cp : pyib_lower_exp_cp;
-    const uint16_t *exp_offset = upper ? pyib_upper_exp_offset : pyib_lower_exp_offset;
-    const uint8_t *exp_len = upper ? pyib_upper_exp_len : pyib_lower_exp_len;
-    const uint8_t *exp_bytes = upper ? pyib_upper_exp_bytes : pyib_lower_exp_bytes;
-    int32_t exp_count = upper ? PYIB_UPPER_EXPANSIONS : PYIB_LOWER_EXPANSIONS;
+static int32_t map_case(char *out, uint32_t cp, pyib_case_dir dir) {
+    const uint32_t *exp_cp = dir == CASE_UPPER   ? pyib_upper_exp_cp
+                             : dir == CASE_TITLE ? pyib_title_exp_cp
+                                                 : pyib_lower_exp_cp;
+    const uint16_t *exp_offset = dir == CASE_UPPER   ? pyib_upper_exp_offset
+                                 : dir == CASE_TITLE ? pyib_title_exp_offset
+                                                     : pyib_lower_exp_offset;
+    const uint8_t *exp_len = dir == CASE_UPPER   ? pyib_upper_exp_len
+                             : dir == CASE_TITLE ? pyib_title_exp_len
+                                                 : pyib_lower_exp_len;
+    const uint8_t *exp_bytes = dir == CASE_UPPER   ? pyib_upper_exp_bytes
+                               : dir == CASE_TITLE ? pyib_title_exp_bytes
+                                                   : pyib_lower_exp_bytes;
+    int32_t exp_count = dir == CASE_UPPER   ? PYIB_UPPER_EXPANSIONS
+                        : dir == CASE_TITLE ? PYIB_TITLE_EXPANSIONS
+                                            : PYIB_LOWER_EXPANSIONS;
 
     /* Expansions first: a code point in this table has no simple mapping. */
     for (int32_t i = 0; i < exp_count; i++) {
@@ -863,11 +878,20 @@ static int32_t map_case(char *out, uint32_t cp, bool upper) {
         }
     }
 
-    const uint32_t *start = upper ? pyib_upper_start : pyib_lower_start;
-    const uint16_t *count = upper ? pyib_upper_count : pyib_lower_count;
-    const int32_t *delta = upper ? pyib_upper_delta : pyib_lower_delta;
+    const uint32_t *start = dir == CASE_UPPER   ? pyib_upper_start
+                            : dir == CASE_TITLE ? pyib_title_start
+                                                : pyib_lower_start;
+    const uint16_t *count = dir == CASE_UPPER   ? pyib_upper_count
+                            : dir == CASE_TITLE ? pyib_title_count
+                                                : pyib_lower_count;
+    const int32_t *delta = dir == CASE_UPPER   ? pyib_upper_delta
+                           : dir == CASE_TITLE ? pyib_title_delta
+                                               : pyib_lower_delta;
     int32_t lo = 0;
-    int32_t hi = (upper ? PYIB_UPPER_RANGES : PYIB_LOWER_RANGES) - 1;
+    int32_t hi = (dir == CASE_UPPER   ? PYIB_UPPER_RANGES
+                  : dir == CASE_TITLE ? PYIB_TITLE_RANGES
+                                      : PYIB_LOWER_RANGES) -
+                 1;
     while (lo <= hi) {
         int32_t mid = lo + (hi - lo) / 2;
         if (cp < start[mid]) {
@@ -985,7 +1009,7 @@ static double map_case_string(double subject, bool upper) {
         if (!upper && cp == 0x3A3 && final_sigma(source, length, i, preceded)) {
             total += utf8_encode(NULL, 0x3C2);
         } else {
-            total += map_case(NULL, cp, upper);
+            total += map_case(NULL, cp, upper ? CASE_UPPER : CASE_LOWER);
         }
         if (!PYIB_IGNORABLE(cp)) {
             preceded = PYIB_CASED(cp);
@@ -1002,7 +1026,7 @@ static double map_case_string(double subject, bool upper) {
         if (!upper && cp == 0x3A3 && final_sigma(source, length, i, preceded)) {
             out += utf8_encode(buffer + out, 0x3C2);
         } else {
-            out += map_case(buffer + out, cp, upper);
+            out += map_case(buffer + out, cp, upper ? CASE_UPPER : CASE_LOWER);
         }
         if (!PYIB_IGNORABLE(cp)) {
             preceded = PYIB_CASED(cp);
@@ -1017,6 +1041,268 @@ double pyib_str_lower(double subject) {
 
 double pyib_str_upper(double subject) {
     return map_case_string(subject, true);
+}
+
+#define PYIB_UPPERCASE(cp) \
+    in_ranges((cp), pyib_uppercase_start, pyib_uppercase_end, PYIB_UPPERCASE_RANGES)
+#define PYIB_LOWERCASE(cp) \
+    in_ranges((cp), pyib_lowercase_start, pyib_lowercase_end, PYIB_LOWERCASE_RANGES)
+
+/* `.title()`, `.capitalize()` and `.swapcase()`, which are one walk apart.
+ *
+ * Each decides per code point which of the three tables to read, and the three
+ * rules are CPython's, in `do_title`, `do_capitalize` and `do_swapcase`:
+ *
+ *   title       titlecase where the previous character was not *cased*,
+ *               lowercase everywhere else
+ *   capitalize  titlecase the first code point, lowercase the rest
+ *   swapcase    uppercase what is lowercase, lowercase what is uppercase,
+ *               and leave everything else -- which is not "cased, flipped":
+ *               U+01C5 is cased and is neither, and swapcase does not touch it
+ *
+ * Titlecase rather than uppercase is the whole reason the third table exists;
+ * `.title()` built on `.upper()` would answer U+01C4 where CPython answers
+ * U+01C5, which is a wrong answer rather than a missing one.
+ *
+ * Lowercasing here goes through the same final-sigma rule `map_case_string`
+ * uses, because CPython's `lower_ucs4` -- which is what all three reach for --
+ * is the sigma-aware one. Two passes, sized then filled, deciding identically
+ * because both recompute rather than remember. */
+typedef enum { WALK_TITLE, WALK_CAPITALIZE, WALK_SWAPCASE } pyib_case_walk;
+
+static double walk_case_string(double subject, pyib_case_walk walk) {
+    int32_t length = str_len(subject);
+    const char *source = str_ptr(subject);
+
+    int32_t total = 0;
+    for (int32_t pass = 0; pass < 2; pass++) {
+        char *buffer = NULL;
+        if (pass == 1) {
+            buffer = pyib_str_alloc(total + 1);
+        }
+        int32_t out = 0;
+        bool preceded = false;      /* the previous code point was cased */
+        bool previous_cased = false; /* what `.title()` branches on */
+        bool first = true;
+        for (int32_t i = 0; i < length;) {
+            uint32_t cp;
+            int32_t width = utf8_decode(source, length, i, &cp);
+            i += width;
+
+            pyib_case_dir dir;
+            bool copy = false;
+            if (walk == WALK_SWAPCASE) {
+                if (PYIB_UPPERCASE(cp)) {
+                    dir = CASE_LOWER;
+                } else if (PYIB_LOWERCASE(cp)) {
+                    dir = CASE_UPPER;
+                } else {
+                    dir = CASE_LOWER;
+                    copy = true;
+                }
+            } else if (walk == WALK_CAPITALIZE) {
+                dir = first ? CASE_TITLE : CASE_LOWER;
+            } else {
+                dir = previous_cased ? CASE_LOWER : CASE_TITLE;
+            }
+
+            int32_t wrote;
+            if (copy) {
+                wrote = utf8_encode(pass == 1 ? buffer + out : NULL, cp);
+            } else if (dir == CASE_LOWER && cp == 0x3A3 &&
+                       final_sigma(source, length, i, preceded)) {
+                wrote = utf8_encode(pass == 1 ? buffer + out : NULL, 0x3C2);
+            } else {
+                wrote = map_case(pass == 1 ? buffer + out : NULL, cp, dir);
+            }
+            out += wrote;
+
+            previous_cased = PYIB_CASED(cp);
+            if (!PYIB_IGNORABLE(cp)) {
+                preceded = PYIB_CASED(cp);
+            }
+            first = false;
+        }
+        if (pass == 0) {
+            total = out;
+        } else {
+            return pyib_str_adopt(buffer, total);
+        }
+    }
+    return subject; /* unreachable */
+}
+
+double pyib_str_title(double subject) {
+    return walk_case_string(subject, WALK_TITLE);
+}
+
+double pyib_str_capitalize(double subject) {
+    return walk_case_string(subject, WALK_CAPITALIZE);
+}
+
+double pyib_str_swapcase(double subject) {
+    return walk_case_string(subject, WALK_SWAPCASE);
+}
+
+#define PYIB_ALPHA(cp) in_ranges((cp), pyib_alpha_start, pyib_alpha_end, PYIB_ALPHA_RANGES)
+#define PYIB_DECIMAL(cp) \
+    in_ranges((cp), pyib_decimal_start, pyib_decimal_end, PYIB_DECIMAL_RANGES)
+#define PYIB_DIGIT(cp) in_ranges((cp), pyib_digit_start, pyib_digit_end, PYIB_DIGIT_RANGES)
+#define PYIB_NUMERIC(cp) \
+    in_ranges((cp), pyib_numeric_start, pyib_numeric_end, PYIB_NUMERIC_RANGES)
+#define PYIB_SPACE(cp) in_ranges((cp), pyib_space_start, pyib_space_end, PYIB_SPACE_RANGES)
+#define PYIB_PRINTABLE(cp) \
+    in_ranges((cp), pyib_printable_start, pyib_printable_end, PYIB_PRINTABLE_RANGES)
+
+/* The `str.is*()` family. Eleven methods and three rules between them.
+ *
+ * MOST are "every character has the property, and there is at least one" --
+ * `isalpha`, `isdecimal`, `isdigit`, `isnumeric`, `isalnum`, `isspace`. The
+ * empty string is false for all of these, which is the "at least one" half
+ * doing the work and is easy to get wrong by writing the obvious loop.
+ *
+ * TWO are about *cased* characters rather than all of them: `islower` and
+ * `isupper` ask that there be at least one cased character and that none of
+ * them is of the other case. A digit does not make `"a1".islower()` false, and
+ * a titlecase letter -- cased, neither upper nor lower -- makes both false.
+ *
+ * `istitle` is its own rule: every cased character must be uppercase-or-title
+ * where the previous character was not cased, and lowercase where it was, with
+ * at least one cased character somewhere.
+ *
+ * TWO are true for the empty string, and are the only two: `isascii` and
+ * `isprintable`. That is not an oversight in CPython -- both are "nothing here
+ * violates it" rather than "something here satisfies it" -- and a shared
+ * helper that assumed otherwise would answer False for `"".isascii()`.
+ *
+ * `isidentifier` is deliberately not here: it is a grammar question over
+ * XID_Start and XID_Continue rather than a character class, and a version that
+ * approximated it would be a wrong answer rather than a missing method. */
+typedef enum {
+    IS_ALPHA,
+    IS_DECIMAL,
+    IS_DIGIT,
+    IS_NUMERIC,
+    IS_ALNUM,
+    IS_SPACE,
+    IS_LOWER,
+    IS_UPPER,
+    IS_TITLE,
+    IS_ASCII,
+    IS_PRINTABLE
+} pyib_str_class;
+
+static bool class_holds(uint32_t cp, pyib_str_class which) {
+    switch (which) {
+        case IS_ALPHA: return PYIB_ALPHA(cp);
+        case IS_DECIMAL: return PYIB_DECIMAL(cp);
+        case IS_DIGIT: return PYIB_DIGIT(cp);
+        case IS_NUMERIC: return PYIB_NUMERIC(cp);
+        /* CPython's `isalnum` is the union of the four, not a table of its
+         * own: a character counts if any one of alpha, decimal, digit or
+         * numeric does. */
+        case IS_ALNUM:
+            return PYIB_ALPHA(cp) || PYIB_DECIMAL(cp) || PYIB_DIGIT(cp) || PYIB_NUMERIC(cp);
+        case IS_SPACE: return PYIB_SPACE(cp);
+        case IS_ASCII: return cp < 0x80;
+        case IS_PRINTABLE: return PYIB_PRINTABLE(cp);
+        default: return false;
+    }
+}
+
+static double classify_string(double subject, pyib_str_class which) {
+    int32_t length = str_len(subject);
+    const char *source = str_ptr(subject);
+
+    if (which == IS_LOWER || which == IS_UPPER) {
+        bool any_cased = false;
+        for (int32_t i = 0; i < length;) {
+            uint32_t cp;
+            i += utf8_decode(source, length, i, &cp);
+            bool upper = PYIB_UPPERCASE(cp);
+            bool lower = PYIB_LOWERCASE(cp);
+            if (!upper && !lower) {
+                /* Not cased in the sense this asks about -- a digit, a space,
+                 * or a titlecase letter -- so it neither helps nor hurts. */
+                if (PYIB_CASED(cp)) {
+                    return 0.0; /* titlecase: cased, and of neither case */
+                }
+                continue;
+            }
+            if (which == IS_LOWER ? upper : lower) {
+                return 0.0;
+            }
+            any_cased = true;
+        }
+        return any_cased ? 1.0 : 0.0;
+    }
+
+    if (which == IS_TITLE) {
+        bool any_cased = false;
+        bool previous_cased = false;
+        for (int32_t i = 0; i < length;) {
+            uint32_t cp;
+            i += utf8_decode(source, length, i, &cp);
+            bool upper = PYIB_UPPERCASE(cp);
+            bool lower = PYIB_LOWERCASE(cp);
+            bool titlecase = PYIB_CASED(cp) && !upper && !lower;
+            if (upper || titlecase) {
+                if (previous_cased) {
+                    return 0.0;
+                }
+                any_cased = true;
+                previous_cased = true;
+            } else if (lower) {
+                if (!previous_cased) {
+                    return 0.0;
+                }
+                any_cased = true;
+                previous_cased = true;
+            } else {
+                previous_cased = false;
+            }
+        }
+        return any_cased ? 1.0 : 0.0;
+    }
+
+    /* `isascii` and `isprintable` are vacuously true on the empty string; the
+     * rest need at least one character. */
+    if (length == 0) {
+        return (which == IS_ASCII || which == IS_PRINTABLE) ? 1.0 : 0.0;
+    }
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        i += utf8_decode(source, length, i, &cp);
+        if (!class_holds(cp, which)) {
+            return 0.0;
+        }
+    }
+    return 1.0;
+}
+
+double pyib_str_isalpha(double s) { return classify_string(s, IS_ALPHA); }
+double pyib_str_isdecimal(double s) { return classify_string(s, IS_DECIMAL); }
+double pyib_str_isdigit(double s) { return classify_string(s, IS_DIGIT); }
+double pyib_str_isnumeric(double s) { return classify_string(s, IS_NUMERIC); }
+double pyib_str_isalnum(double s) { return classify_string(s, IS_ALNUM); }
+double pyib_str_isspace(double s) { return classify_string(s, IS_SPACE); }
+double pyib_str_islower(double s) { return classify_string(s, IS_LOWER); }
+double pyib_str_isupper(double s) { return classify_string(s, IS_UPPER); }
+double pyib_str_istitle(double s) { return classify_string(s, IS_TITLE); }
+double pyib_str_isascii(double s) { return classify_string(s, IS_ASCII); }
+double pyib_str_isprintable(double s) { return classify_string(s, IS_PRINTABLE); }
+
+/* For `repr()`, which lives in print.c and needs both of these but neither
+ * table nor decoder: CPython escapes exactly the code points `isprintable()`
+ * is false for, so the two have to agree by construction rather than by two
+ * lists that drift. Returns the character's byte width and writes the code
+ * point, so the caller can walk a string without a UTF-8 decoder of its own. */
+int32_t pyib_next_code_point(const char *s, int32_t length, int32_t at, uint32_t *cp) {
+    return utf8_decode(s, length, at, cp);
+}
+
+bool pyib_code_point_printable(uint32_t cp) {
+    return PYIB_PRINTABLE(cp);
 }
 
 /* The ASCII whitespace str.strip() removes with no argument. */

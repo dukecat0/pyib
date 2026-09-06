@@ -270,6 +270,22 @@ bool pyib_str_startswith(double subject, double affix);
 bool pyib_str_endswith(double subject, double affix);
 double pyib_str_lower(double subject);
 double pyib_str_upper(double subject);
+double pyib_str_title(double subject);
+double pyib_str_capitalize(double subject);
+double pyib_str_swapcase(double subject);
+double pyib_str_isalpha(double subject);
+double pyib_str_isdecimal(double subject);
+double pyib_str_isdigit(double subject);
+double pyib_str_isnumeric(double subject);
+double pyib_str_isalnum(double subject);
+double pyib_str_isspace(double subject);
+double pyib_str_islower(double subject);
+double pyib_str_isupper(double subject);
+double pyib_str_istitle(double subject);
+double pyib_str_isascii(double subject);
+double pyib_str_isprintable(double subject);
+int32_t pyib_next_code_point(const char *s, int32_t length, int32_t at, uint32_t *cp);
+bool pyib_code_point_printable(uint32_t cp);
 /* `left`/`right` select strip / lstrip / rstrip. The `_ws` form trims ASCII
  * whitespace; the `_chars` form trims any byte appearing in `chars`. */
 double pyib_str_strip_ws(double subject, bool left, bool right);
