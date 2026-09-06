@@ -914,7 +914,7 @@ void pyib_list_sort(double id_value) {
      * there can never be more than half as many runs as elements. */
     int32_t *runs = malloc(((size_t)length / 2 + 2) * sizeof *runs);
 
-    if (uniform && numeric) {
+    if (uniform && (numeric || strings)) {
         /* Every tag is already the tag it will end up with, so only the values
          * move, and they move in place: one scratch buffer to ping-pong
          * against, and no copy in or out unless the answer lands in it. */
@@ -924,12 +924,6 @@ void pyib_list_sort(double id_value) {
             memcpy(values, sorted, (size_t)length * sizeof *values);
         }
         free(scratch);
-        free(runs);
-        return;
-    }
-
-    if (uniform && strings) {
-        sort_uniform_strings(values, length, runs);
         free(runs);
         return;
     }
