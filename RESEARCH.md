@@ -5,7 +5,9 @@ each read against what `PERF.md` has already measured here, and each written
 down with the experiment that would settle it.
 
 **Nothing in this file is a result.** `PERF.md` is the file for numbers pyib has
-measured; this one is the file for candidates it has not. Every item below is an
+measured; this one is the file for candidates it has not. An item that gets
+measured leaves — item 1 below is kept only because its measurement is
+instructive, and it carries the finding number that replaced it. Every item below is an
 external claim plus a mapping onto a specific file in this tree — the mapping is
 the contribution, not the claim. The rule from `TODO.md` applies unchanged: a
 lever is kept when the harness number moves and dropped when it does not.
@@ -27,7 +29,18 @@ These change `src/main.rs` and `build.rs` and nothing else. They are here first
 because they are cheap and because findings 21 and 22 were both in this tier and
 both paid.
 
-### 1. Post-link layout: BOLT, or Propeller
+### 1. Post-link layout: BOLT, or Propeller — **measured, and rejected**
+
+**Settled by `PERF.md` finding 26.** Not adopted: a geometric mean of 0.9642x
+over seven programs plain, and 0.9479x over five on top of PGO. The reason is
+structural — these binaries are 20 to 130 KB and have no layout problem for a
+post-link optimizer to fix. Propeller is not worth trying after it, because it
+is the same transformation with a cheaper profile.
+
+The prediction below held, which is the only reason to keep the entry: `fib` was
+named here as the program this technique should be expected to hurt, and it was
+hurt worst, at 0.759x. Measuring it also turned up finding 25 — `PYIB_PGO=1` was
+being skipped for every relative invocation — which is the item's actual return.
 
 **The claim.** BOLT reports up to 7.0% on top of profile-guided function
 reordering and LTO for datacenter applications, and LLVM's own

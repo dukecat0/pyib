@@ -2561,6 +2561,136 @@ a real workload -- but reaching for an `asm` barrier to *stop* a compiler
 optimising is a standing cost, and it should be paid for a reason better than
 tidiness in a table.
 
+## Finding 25 — `PYIB_PGO=1` did nothing when pyib was invoked the ordinary way
+
+**Implemented** in `train_profile`: the training binary's path is absolutised
+before it is spawned.
+
+This is finding 22's shape a second time, in the same function, and it was found
+while measuring something else — `RESEARCH.md`'s first item wanted BOLT on top of
+a working PGO, and the PGO column came back at **0.9971x**, which is not what
+finding 22 measured.
+
+`pyib prog.py` gives `train_profile` an `output_path` of `prog`, so
+`sibling_path` returns the bare relative name `prog.pgo_train`. Two separate
+things then go wrong at the spawn:
+
+* a program string with no slash in it is looked up **on PATH**, not in the
+  current directory, and
+* `Path::new("prog.pgo_train").parent()` is `Some("")`, so `current_dir` is
+  handed the empty path.
+
+Either alone fails the spawn with ENOENT. `train_profile` reports every failure
+softly — the compile is meant to degrade to an unprofiled build rather than die
+— so what a user saw was one line of stderr and a working binary:
+
+```
+pyib: PGO skipped (training run: No such file or directory (os error 2))
+```
+
+**The harness numbers were never affected, and that is why it lasted.**
+`bench_pgo.py` and the rest build into a temporary directory and pass absolute
+paths, which take neither branch. So finding 22's corpus table is real, and
+every hand invocation of the feature it documents was getting an ordinary build.
+
+Measured after the fix the way a user compiles — a relative path, from the
+directory the program is in, best of nine runs:
+
+```
+program                 plain      PGO    ratio
+benchmark_dataset     1567.23  1112.56   1.409x
+benchmark_strings       17.40    13.55   1.284x
+benchmark_dict          18.91    15.98   1.183x
+benchmark_sort          21.62    23.13   0.935x
+fib                    311.76   329.14   0.947x
+
+geometric mean over 5: 1.1363x
+```
+
+Against finding 22's 1.112x over ten programs, on a different machine and a
+different LLVM, that is the same result — which is the point of quoting it:
+the fix is confirmed by the numbers agreeing with the ones the feature was
+always supposed to produce. `fib` stays below 1x for the reason finding 22
+gives.
+
+## Finding 26 — BOLT, measured and not adopted
+
+**Deliberately not changed.** No `PYIB_BOLT`, no post-link stage.
+`RESEARCH.md`'s first item proposed one; this is the measurement that settles it,
+and it settles it the other way.
+
+BOLT's published results are 7% over PGO-plus-LTO function reordering for
+datacenter applications and 9-12% on clang. Neither is a claim about a 30 KB
+binary, and that turns out to be the whole story.
+
+Instrumentation mode (`llvm-bolt -instrument`, then the training run, then the
+rewrite), because this container has no `perf`. Trained on each program itself,
+which makes these the ceiling of the technique exactly as finding 22's PGO table
+is. Best of nine runs, output checked identical against the unBOLTed binary
+every time:
+
+```
+                        plain     +BOLT    ratio
+benchmark_dataset     1556.99   1421.95   1.095x
+benchmark_alloc          9.27      9.14   1.015x
+benchmark_objects       11.43     11.36   1.006x
+benchmark_strings       17.60     17.95   0.981x
+benchmark_dict          19.13     19.57   0.978x
+benchmark_sort          21.83     23.27   0.938x
+fib                    308.80    400.56   0.771x
+
+geometric mean over 7: 0.9642x
+```
+
+and on top of a working PGO, which is the configuration the published numbers
+are measured in:
+
+```
+                          PGO  PGO+BOLT    ratio
+benchmark_dict          15.98     15.04   1.063x
+benchmark_dataset     1112.56   1098.23   1.013x
+benchmark_sort          23.13     22.96   1.007x
+benchmark_strings       13.55     14.57   0.930x
+fib                    329.14    433.71   0.759x
+
+geometric mean over 5: 0.9479x
+```
+
+**Both directions are a net loss**, and the losses are not spread evenly: one
+program gains something worth having (`benchmark_dataset`, the only one that
+runs for a second), and `fib` is wrecked by a quarter, twice, reproducibly.
+
+**Why, and it is structural rather than a tuning failure.** These binaries are
+20 to 130 KB with a handful of hot functions. BOLT rearranges code to fix
+instruction-cache and iTLB pressure, and a program whose hot text fits in a few
+pages has none to fix — so what is left is the rearrangement's own cost.
+`fib` is the extreme case and the same one finding 22 named: one recursive
+integer function, no cold code to move out of the way, and a layout that was
+already right. PGO takes it to 0.947x; BOLT, which is layout and nothing else,
+takes it to 0.759x. That is the two techniques agreeing about what they are
+doing to this program, which is the best evidence here that the number is real.
+
+**The trap worth recording for anyone who tries this again.** BOLT's default
+aligns the new text to 2 MB for huge pages, and on a program this small that is
+the entire file:
+
+```
+fib          20,016 bytes  ->  6,298,272     default
+             20,016        ->     31,904     --no-huge-pages --align-text=64
+```
+
+A 314x size regression, on a compiler whose output is otherwise a small
+standalone binary. The flags above fix the size and do not change the verdict —
+both tables above were measured with them, so the timing loss is not the padding.
+
+**Caveat on the toolchain, stated as finding 21 stated its own.** This was run
+against LLVM 18 (`llvm-bolt` 18.1.3, inkwell pointed at
+`llvm18-1-prefer-dynamic`) because the container has no LLVM 22; the edits that
+allowed it are not part of this change. A newer BOLT is not going to turn a 5%
+loss into a win on a 30 KB binary, but the figure to re-check first, if anyone
+does, is `benchmark_dataset` — it is the only program here shaped like the ones
+BOLT was written for.
+
 ## What stays out of scope
 
 - The six remaining `pyib_deep_equal` calls from the native-integer work: 72 ms

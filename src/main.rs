@@ -404,14 +404,35 @@ fn train_profile(
 
         // 2. Run it. No arguments, empty stdin, output discarded: only the
         // counters matter.
-        let mut run = Command::new(&train_binary);
+        //
+        // Absolutised first, and it is not a tidiness point -- it is the whole
+        // difference between PGO running and PGO being skipped on the ordinary
+        // command line. `pyib prog.py` gives an `output_path` of `prog`, so
+        // `sibling_path` returns the bare relative name `prog.pgo_train`, and
+        // two separate things then go wrong: a program string with no slash in
+        // it is looked up on PATH rather than in the directory, and
+        // `Path::new("prog.pgo_train").parent()` is `Some("")`, so
+        // `current_dir` is handed the empty path. Either one alone is enough to
+        // fail the spawn with ENOENT, which `train_profile` reports as a soft
+        // error -- "PGO skipped (training run: No such file or directory)" --
+        // and the compile goes on without a profile.
+        //
+        // So `PYIB_PGO=1` worked only when it was given an absolute path, which
+        // is how the harnesses call it and is why the corpus numbers in finding
+        // 22 are real. Every hand invocation got an unprofiled build and a line
+        // of stderr. This is finding 22's shape a second time: the flag is
+        // read, the code runs, a diagnostic is even printed, and the technique
+        // is not applied.
+        let train_program = std::path::absolute(&train_binary)
+            .unwrap_or_else(|_| train_binary.clone());
+        let mut run = Command::new(&train_program);
         run.env("LLVM_PROFILE_FILE", &profraw)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             // The program may read files relative to where it sits, as the test
             // corpus's own runs do.
-            .current_dir(train_binary.parent().unwrap_or(Path::new(".")));
+            .current_dir(train_program.parent().unwrap_or(Path::new(".")));
         let mut child = run.spawn().map_err(|err| format!("training run: {err}"))?;
         match wait_up_to(&mut child, TRAIN_TIMEOUT) {
             Some(status) if status.success() => {}
