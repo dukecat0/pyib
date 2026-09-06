@@ -712,9 +712,67 @@ double pyib_str_count(double subject, double needle) {
     return (double)hits;
 }
 
+/* `.find()` and `.rfind()` answer in *characters*, which is the unit every
+ * other Python-facing string operation here uses: `len()` counts characters
+ * and subscripting indexes them, so an offset in bytes is not merely a
+ * different convention, it is one a program cannot use. `"caf\u00e9 x".index(" ")`
+ * answered 5 where CPython answers 4, and `s[s.index(" ")]` then read the
+ * wrong character -- the two halves of the same program disagreeing.
+ *
+ * The scan itself stays in bytes, which is what makes it fast; only the
+ * answer is converted, and only when there is one. `count_characters` over the
+ * prefix is O(offset), the same cost subscripting already pays. */
+static double as_character_offset(double subject, int32_t byte_offset) {
+    if (byte_offset < 0) {
+        return -1.0;
+    }
+    return (double)count_characters(str_ptr(subject), byte_offset);
+}
+
 double pyib_str_find(double subject, double needle) {
-    return (double)str_search(str_ptr(subject), str_len(subject), str_ptr(needle),
-                              str_len(needle), 0);
+    return as_character_offset(
+        subject, str_search(str_ptr(subject), str_len(subject), str_ptr(needle),
+                            str_len(needle), 0));
+}
+
+/* `.rfind()`, and `.rindex()` through the same call -- the compiler adds the
+ * raise, exactly as it does for `.index()` over `.find()`.
+ *
+ * `before` is the subject's whole length rather than the last valid start:
+ * `str_rsearch` clamps it, and it is the clamp that gives an empty needle the
+ * answer CPython gives, `len(subject)`. */
+double pyib_str_rfind(double subject, double needle) {
+    return as_character_offset(
+        subject, str_rsearch(str_ptr(subject), str_len(subject), str_ptr(needle),
+                             str_len(needle), str_len(subject)));
+}
+
+/* `.removeprefix()` and `.removesuffix()`: the affix, or nothing at all.
+ *
+ * A fresh string on both paths, including the one where nothing was removed.
+ * CPython can return the receiver itself because its strings are refcounted
+ * objects; here an id is owned by whoever it was handed to, so returning the
+ * receiver's id would hand out a second owner of one row. `strip` copies for
+ * the same reason and says so. An empty affix matches and removes nothing,
+ * which falls out rather than needing a case. */
+double pyib_str_removeprefix(double subject, double affix) {
+    int32_t affix_len = str_len(affix);
+    int32_t length = str_len(subject);
+    const char *source = str_ptr(subject);
+    if (affix_len <= length && matches_at(source, 0, str_ptr(affix), affix_len)) {
+        return pyib_str_new(source + affix_len, length - affix_len);
+    }
+    return pyib_str_new(source, length);
+}
+
+double pyib_str_removesuffix(double subject, double affix) {
+    int32_t affix_len = str_len(affix);
+    int32_t length = str_len(subject);
+    const char *source = str_ptr(subject);
+    if (affix_len <= length && matches_at(source, length - affix_len, str_ptr(affix), affix_len)) {
+        return pyib_str_new(source, length - affix_len);
+    }
+    return pyib_str_new(source, length);
 }
 
 /* ------------------------------------------------------------- rewriting */
@@ -2155,15 +2213,17 @@ double pyib_str_join(double separator, double items) {
 /* `s.partition(sep)` and `s.rpartition(sep)`: the 3-tuple CPython shapes, as a
  * list id the emitter tags `TAG_TUPLE`. An empty separator is the ValueError
  * CPython raises ("empty separator") -- the runtime cannot, so it traps. Both
- * scan with `pyib_str_find`, partition from the left and rpartition from the
- * right (the last hit, found by remembering each match as the cursor walks). */
+ * scan from the left and from the right respectively, in bytes. */
 double pyib_str_partition(double subject, double sep) {
     int32_t length = str_len(subject);
     int32_t sep_len = str_len(sep);
     if (sep_len <= 0) {
         pyib_trap_math("empty separator");
     }
-    int32_t found = (int32_t)pyib_str_find(subject, sep);
+    /* `str_search`, not `pyib_str_find`: this offset is used to slice, so it
+     * has to stay in bytes. `pyib_str_find` is the Python-facing one and
+     * answers in characters. */
+    int32_t found = str_search(str_ptr(subject), length, str_ptr(sep), sep_len, 0);
     int32_t hit = found < 0 ? length : found;
     double list = pyib_list_new();
     pyib_list_append(list, pyib_str_new(str_ptr(subject), hit), PYIB_TAG_STRING);

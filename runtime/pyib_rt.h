@@ -286,6 +286,9 @@ double pyib_str_isascii(double subject);
 double pyib_str_isprintable(double subject);
 int32_t pyib_next_code_point(const char *s, int32_t length, int32_t at, uint32_t *cp);
 bool pyib_code_point_printable(uint32_t cp);
+double pyib_str_rfind(double subject, double needle);
+double pyib_str_removeprefix(double subject, double affix);
+double pyib_str_removesuffix(double subject, double affix);
 /* `left`/`right` select strip / lstrip / rstrip. The `_ws` form trims ASCII
  * whitespace; the `_chars` form trims any byte appearing in `chars`. */
 double pyib_str_strip_ws(double subject, bool left, bool right);

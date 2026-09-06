@@ -187,7 +187,7 @@ Items 12, 13, 14, 15 and 16 are all done. What each left behind:
 
 | # | what |
 |---|------|
-| 17 | **The rest of the string breadth.** `title`, `capitalize` and `swapcase` have landed — they share one table and one walk, and adding the titlecase table turned up a wrong answer in `.lower()` that had been shipping (below). The eleven `is*` predicates have landed too, and turned up a second wrong answer on the way (below). What is left: `removeprefix`/`removesuffix`, `rfind`/`rindex`, `casefold`, `expandtabs`, `translate`/`maketrans`, and `isidentifier` — which is deliberately last, being a grammar question over XID_Start and XID_Continue rather than a character class, so an approximation of it would be a wrong answer rather than a missing method. None is a wrong answer — each is a stub that reports and exits — so it is breadth, and `STDLIB.md` owns the procedure. |
+| 17 | **The rest of the string breadth.** `title`, `capitalize` and `swapcase` have landed — they share one table and one walk, and adding the titlecase table turned up a wrong answer in `.lower()` that had been shipping (below). The eleven `is*` predicates have landed too, and turned up a second wrong answer on the way (below). `find`, `rfind`, `rindex`, `removeprefix` and `removesuffix` have landed too — `find` was not registered at all, though the runtime had the search behind `index` — and they turned up a third wrong answer (below). What is left: `casefold`, `expandtabs`, `translate`/`maketrans`, and `isidentifier` — which is deliberately last, being a grammar question over XID_Start and XID_Continue rather than a character class, so an approximation of it would be a wrong answer rather than a missing method. None is a wrong answer — each is a stub that reports and exits — so it is breadth, and `STDLIB.md` owns the procedure. |
 
 **A wrong answer found on the way, and fixed.** `"A'\u03a3".lower()` answered
 `a'\u03c3` where CPython answers `a'\u03c2`. Unicode's Case_Ignorable is a
@@ -211,6 +211,18 @@ U+200B, U+FEFF and the rest. The loop walks code points now and picks the
 escape by width — `\xNN`, `\uNNNN`, `\UNNNNNNNN` — off the same printable
 table the new `isprintable()` reads, so the two cannot drift. Checked against
 CPython for every code point.
+
+**And a third, the worst of them.** `str.find()` and `str.index()` answered in
+*bytes*. `len()` counts characters and subscripting indexes them, so
+`"café café".index(" ")` gave 5 where CPython gives 4, `"日本語text".index("t")`
+gave 9 where CPython gives 3, and `s[s.index(" ")]` read `'c'` — the two halves
+of one program disagreeing about what an offset means. ASCII is where the two
+units coincide, which is the whole reason it survived. The scan stays in bytes,
+because that is what makes it fast; only the answer is converted, and
+`str.partition()` now calls the internal byte-level search directly since it
+slices with that offset. `tests/string_search.py` pins it, and checks the round
+trip `s[s.find(n)] == n[0]` — a test that only looked at ASCII would pass with
+the bug still in.
 
 ---
 

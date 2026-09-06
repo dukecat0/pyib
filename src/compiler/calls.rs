@@ -1203,7 +1203,7 @@ pub(crate) fn emit_shared_method<'ctx>(
     let string_result = if name == "count" {
         emit_string_count(state, receiver, needle)?
     } else {
-        emit_string_index_of(state, unit, instruction, receiver, needle)?
+        emit_string_index_of(state, unit, instruction, receiver, needle, "pyib_str_find")?
     };
     state
         .builder

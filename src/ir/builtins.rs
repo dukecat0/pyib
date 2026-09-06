@@ -87,6 +87,11 @@ static STR: BuiltinType = BuiltinType {
         method("rsplit", Tag::List),
         method("count", Tag::Number),
         method("index", Tag::Number),
+        method("find", Tag::Number),
+        method("rfind", Tag::Number),
+        method("rindex", Tag::Number),
+        method("removeprefix", Tag::Str),
+        method("removesuffix", Tag::Str),
     ],
     attributes: &[],
 };

@@ -205,6 +205,9 @@ runtime_api! {
     fn pyib_str_istitle(subject: F64) -> F64;
     fn pyib_str_isascii(subject: F64) -> F64;
     fn pyib_str_isprintable(subject: F64) -> F64;
+    fn pyib_str_rfind(subject: F64, needle: F64) -> F64;
+    fn pyib_str_removeprefix(subject: F64, affix: F64) -> F64;
+    fn pyib_str_removesuffix(subject: F64, affix: F64) -> F64;
     fn pyib_str_strip_ws(subject: F64, left: Bool, right: Bool) -> F64;
     fn pyib_str_strip_chars(subject: F64, chars: F64, left: Bool, right: Bool) -> F64;
     fn pyib_str_replace(subject: F64, from: F64, to: F64) -> F64;
@@ -954,10 +957,14 @@ mod tests {
             ",",       // 12
             "a,,b",    // 13
             "a,",      // 14
+            "caf\u{e9} x", // 15 -- the space is character 4 and byte 5
+            " ",       // 16
+            "\u{e9}",  // 17
         ]);
         let (hello, he, lo, upper_hello, empty) = (ids[0], ids[1], ids[2], ids[3], ids[4]);
         let (pad, xyx, x, l, big_l, abcabc) = (ids[5], ids[6], ids[7], ids[8], ids[9], ids[10]);
         let (a_b_c, comma, a_gap_b, a_trail) = (ids[11], ids[12], ids[13], ids[14]);
+        let (cafe, space, e_acute) = (ids[15], ids[16], ids[17]);
 
         // Equality is by content, and ids are not canonical: a runtime copy of
         // "hello" must still compare equal to the constant.
@@ -1000,10 +1007,28 @@ mod tests {
         assert_eq!(unsafe { pyib_str_count(hello, empty) }, 6.0);
         assert_eq!(unsafe { pyib_str_count(hello, xyx) }, 0.0);
 
+        // In characters, not bytes -- the unit `len()` and subscripting use.
+        // Every subject here is ASCII, where the two agree, so the non-ASCII
+        // case below is the one that would catch a regression.
         assert_eq!(unsafe { pyib_str_find(hello, l) }, 2.0);
         assert_eq!(unsafe { pyib_str_find(hello, lo) }, 3.0);
         assert_eq!(unsafe { pyib_str_find(hello, empty) }, 0.0);
         assert_eq!(unsafe { pyib_str_find(hello, xyx) }, -1.0);
+        assert_eq!(unsafe { pyib_str_rfind(hello, l) }, 3.0);
+        assert_eq!(unsafe { pyib_str_rfind(hello, xyx) }, -1.0);
+
+        // "caf\u{e9} x": the space is character 4 and byte 5, and answering 5
+        // is what `s[s.index(" ")]` used to read the wrong character from.
+        assert_eq!(unsafe { pyib_str_find(cafe, space) }, 4.0);
+        assert_eq!(unsafe { pyib_str_rfind(cafe, space) }, 4.0);
+        assert_eq!(unsafe { pyib_str_find(cafe, e_acute) }, 3.0);
+
+        // removeprefix / removesuffix, including the affixes that do not match
+        // and the empty one that matches and removes nothing.
+        assert_eq!(text(unsafe { pyib_str_removeprefix(hello, l) }), "hello");
+        assert_eq!(text(unsafe { pyib_str_removesuffix(hello, lo) }), "hel");
+        assert_eq!(text(unsafe { pyib_str_removeprefix(hello, empty) }), "hello");
+        assert_eq!(text(unsafe { pyib_str_removesuffix(hello, xyx) }), "hello");
 
         // split and join, the two that reach into the list tables. Until those
         // moved to the runtime these could only be exercised by compiling a

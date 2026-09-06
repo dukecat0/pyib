@@ -343,16 +343,20 @@ fn emit_string_strip<'ctx>(
 /// The search is `pyib_str_find`, which reports a miss as -1; raising stays
 /// here because it needs the unit's handler and the instruction's location,
 /// neither of which the runtime has.
+/// `.index()` and `.rindex()`: the matching `find` call, and a raise when it
+/// answers -1. `search` is which of the two, so the two methods differ by a
+/// string rather than by a copy of the block-building below.
 pub(crate) fn emit_string_index_of<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     instruction: &PyInstruction,
     subject: RuntimeValue<'ctx>,
     needle: RuntimeValue<'ctx>,
+    search: &str,
 ) -> Result<RuntimeValue<'ctx>, String> {
     let found = emit_rt_string(
         state,
-        "pyib_str_find",
+        search,
         &[subject.payload().into(), needle.payload().into()],
         TAG_INT,
     )?;
@@ -888,7 +892,59 @@ pub(crate) fn emit_string_method<'ctx>(
         }
         "index" => {
             expect(1)?;
-            emit_string_index_of(state, unit, instruction, receiver, args[0].runtime)?
+            emit_string_index_of(
+                state,
+                unit,
+                instruction,
+                receiver,
+                args[0].runtime,
+                "pyib_str_find",
+            )?
+        }
+        // `find` and `rfind` answer -1 rather than raising, which is the whole
+        // difference between them and `index`/`rindex` above.
+        "find" => {
+            expect(1)?;
+            emit_rt_string(
+                state,
+                "pyib_str_find",
+                &[receiver.payload().into(), args[0].runtime.payload().into()],
+                TAG_INT,
+            )?
+        }
+        "rfind" => {
+            expect(1)?;
+            emit_rt_string(
+                state,
+                "pyib_str_rfind",
+                &[receiver.payload().into(), args[0].runtime.payload().into()],
+                TAG_INT,
+            )?
+        }
+        "rindex" => {
+            expect(1)?;
+            emit_string_index_of(
+                state,
+                unit,
+                instruction,
+                receiver,
+                args[0].runtime,
+                "pyib_str_rfind",
+            )?
+        }
+        "removeprefix" | "removesuffix" => {
+            expect(1)?;
+            let call = if name == "removeprefix" {
+                "pyib_str_removeprefix"
+            } else {
+                "pyib_str_removesuffix"
+            };
+            emit_rt_string(
+                state,
+                call,
+                &[receiver.payload().into(), args[0].runtime.payload().into()],
+                TAG_STRING,
+            )?
         }
         _ => {
             return Err(error_at(
