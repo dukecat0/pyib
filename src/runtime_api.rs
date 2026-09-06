@@ -206,6 +206,7 @@ runtime_api! {
     fn pyib_str_istitle(subject: F64) -> F64;
     fn pyib_str_isascii(subject: F64) -> F64;
     fn pyib_str_isprintable(subject: F64) -> F64;
+    fn pyib_str_isidentifier(subject: F64) -> F64;
     fn pyib_str_strip_ws(subject: F64, left: Bool, right: Bool) -> F64;
     fn pyib_str_strip_chars(subject: F64, chars: F64, left: Bool, right: Bool) -> F64;
     fn pyib_str_replace(subject: F64, from: F64, to: F64) -> F64;

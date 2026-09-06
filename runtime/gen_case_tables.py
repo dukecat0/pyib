@@ -218,6 +218,24 @@ def main():
     property_ranges("numeric", lambda cp: chr(cp).isnumeric(), out)
     property_ranges("space", lambda cp: chr(cp).isspace(), out)
     property_ranges("printable", lambda cp: chr(cp).isprintable(), out)
+
+    # `isidentifier` is a grammar rather than a character class: a first
+    # character from XID_Start (or the underscore) and the rest from
+    # XID_Continue. `unicodedata` exposes neither property, so both are asked
+    # of CPython the way `Word_Break` above is -- and here the probe is exactly
+    # the method being implemented, which is as direct as this gets:
+    #
+    #   * a one-character string is an identifier iff that character can start
+    #     one, which folds the underscore into the table rather than leaving it
+    #     as a special case in the runtime;
+    #   * `a<c>` is an identifier iff `<c>` can continue one, `a` being a start
+    #     character that contributes nothing else.
+    #
+    # Checked while writing: no code point is a start without also being a
+    # continue, so the runtime may test the first character against `xid_start`
+    # alone rather than against both.
+    property_ranges("xid_start", lambda cp: chr(cp).isidentifier(), out)
+    property_ranges("xid_continue", lambda cp: ("a" + chr(cp)).isidentifier(), out)
     out.append("#endif /* PYIB_CASE_TABLES_H */")
     print("\n".join(out))
 

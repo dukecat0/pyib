@@ -286,6 +286,9 @@ double pyib_str_isupper(double subject);
 double pyib_str_istitle(double subject);
 double pyib_str_isascii(double subject);
 double pyib_str_isprintable(double subject);
+/* The identifier grammar: XID_Start then XID_Continue. Positional, unlike the
+ * eleven above, so it is not one of the character-class predicates. */
+double pyib_str_isidentifier(double subject);
 int32_t pyib_next_code_point(const char *s, int32_t length, int32_t at, uint32_t *cp);
 bool pyib_code_point_printable(uint32_t cp);
 /* `left`/`right` select strip / lstrip / rstrip. The `_ws` form trims ASCII

@@ -1275,6 +1275,10 @@ double pyib_str_swapcase(double subject) {
 #define PYIB_SPACE(cp) in_ranges((cp), pyib_space_start, pyib_space_end, PYIB_SPACE_RANGES)
 #define PYIB_PRINTABLE(cp) \
     in_ranges((cp), pyib_printable_start, pyib_printable_end, PYIB_PRINTABLE_RANGES)
+#define PYIB_XID_START(cp) \
+    in_ranges((cp), pyib_xid_start_start, pyib_xid_start_end, PYIB_XID_START_RANGES)
+#define PYIB_XID_CONTINUE(cp) \
+    in_ranges((cp), pyib_xid_continue_start, pyib_xid_continue_end, PYIB_XID_CONTINUE_RANGES)
 
 /* The `str.is*()` family. Eleven methods and three rules between them.
  *
@@ -1297,9 +1301,9 @@ double pyib_str_swapcase(double subject) {
  * violates it" rather than "something here satisfies it" -- and a shared
  * helper that assumed otherwise would answer False for `"".isascii()`.
  *
- * `isidentifier` is deliberately not here: it is a grammar question over
- * XID_Start and XID_Continue rather than a character class, and a version that
- * approximated it would be a wrong answer rather than a missing method. */
+ * `isidentifier` is the twelfth and is NOT one of these three rules, which is
+ * why it has its own function below rather than a case in `class_holds`: its
+ * answer depends on a character's *position*, not only on the character. */
 typedef enum {
     IS_ALPHA,
     IS_DECIMAL,
@@ -1413,6 +1417,47 @@ double pyib_str_isupper(double s) { return classify_string(s, IS_UPPER); }
 double pyib_str_istitle(double s) { return classify_string(s, IS_TITLE); }
 double pyib_str_isascii(double s) { return classify_string(s, IS_ASCII); }
 double pyib_str_isprintable(double s) { return classify_string(s, IS_PRINTABLE); }
+
+/* `s.isidentifier()`: the grammar Python names identifiers by -- a first
+ * character from XID_Start, and every later one from XID_Continue.
+ *
+ * Positional, which is the whole reason it is not a `class_holds` case: `a1` is
+ * an identifier and `1a` is not, out of the same two characters. The empty
+ * string is false, like the other "at least one character" predicates.
+ *
+ * The underscore needs no case of its own. `pyib_xid_start` is generated as
+ * "CPython says this one-character string is an identifier", which is true for
+ * `_`, so it is in the table rather than being a rule here that could disagree
+ * with the table.
+ *
+ * Keywords ARE identifiers by this method -- `"if".isidentifier()` is true in
+ * CPython, because the question is about spelling and not about what the
+ * spelling means. Nothing here has to know that; it falls out of asking only
+ * the two properties.
+ *
+ * Bytes that are not valid UTF-8 decode to a raw byte at or above 0x80, which
+ * is in neither table, so a string carrying one is not an identifier. That is
+ * the same answer CPython gives for text it cannot read as a name, reached
+ * without a validity pass of its own. */
+double pyib_str_isidentifier(double subject) {
+    int32_t length = str_len(subject);
+    const char *source = str_ptr(subject);
+    if (length <= 0) {
+        return 0.0;
+    }
+    uint32_t cp;
+    int32_t i = utf8_decode(source, length, 0, &cp);
+    if (!PYIB_XID_START(cp)) {
+        return 0.0;
+    }
+    while (i < length) {
+        i += utf8_decode(source, length, i, &cp);
+        if (!PYIB_XID_CONTINUE(cp)) {
+            return 0.0;
+        }
+    }
+    return 1.0;
+}
 
 /* For `repr()`, which lives in print.c and needs both of these but neither
  * table nor decoder: CPython escapes exactly the code points `isprintable()`

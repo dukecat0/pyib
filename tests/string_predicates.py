@@ -13,9 +13,13 @@
 #     false and is the reason they cannot be written as "cased, halved";
 #   * `istitle`, whose rule runs over neighbours.
 #
-# `isidentifier` is deliberately not implemented: it is a grammar question over
-# XID_Start and XID_Continue rather than a character class, and approximating
-# it would be a wrong answer instead of a missing method.
+#   * `isidentifier`, the twelfth, which is a grammar rather than a character
+#     class: its answer depends on a character's *position*, so "a1" is an
+#     identifier and "1a" is not out of the same two characters. Swept over
+#     every code point in both positions by `tests/fuzz_identifier.py`; what
+#     the rows below add is the ordering, the underscore, and the keywords --
+#     which are identifiers by this method, since it asks about spelling and
+#     not about meaning.
 
 xs = [
     "", " ", "  \t\n", "\x0b\x0c\r",
@@ -35,7 +39,7 @@ for x in xs:
         repr(x),
         x.isalpha(), x.isdecimal(), x.isdigit(), x.isnumeric(), x.isalnum(),
         x.isspace(), x.islower(), x.isupper(), x.istitle(), x.isascii(),
-        x.isprintable(),
+        x.isprintable(), x.isidentifier(),
     )
 
 # The case methods land on the same table, so they are checked beside them.

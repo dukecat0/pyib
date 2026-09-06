@@ -153,7 +153,8 @@ Three notes worth keeping, all learned the expensive way:
 
 ## P3 — infrastructure
 
-Items 12, 13, 14, 15 and 16 are all done. What each left behind:
+Items 12, 13, 14, 15, 16 and 17 are all done — **P3 is empty too**. What each
+left behind:
 
 * **12, the Windows build.** Documented rather than fixed: `llvm-sys` does not
   configure against MSVC, and the MSVC target needs `link.exe` before even the
@@ -185,9 +186,23 @@ Items 12, 13, 14, 15 and 16 are all done. What each left behind:
   class's `update`. `tests/attribute_types.py` says so where the shape would
   otherwise look tested.
 
-| # | what |
-|---|------|
-| 17 | **The rest of the string breadth.** `title`, `capitalize` and `swapcase` have landed — they share one table and one walk, and adding the titlecase table turned up a wrong answer in `.lower()` that had been shipping (below). The eleven `is*` predicates have landed too, and turned up a second wrong answer on the way (below). `find`, `rfind`, `rindex`, `removeprefix`, `removesuffix` and `expandtabs` have now landed as well, and turned up a **third** (below) — `tests/string_affix_search.py` is the differential test. `casefold` has landed too: a fourth generated case table, since folding is not lowercasing (`ß` lowercases to itself and folds to `ss`), and `tests/fuzz_case.py` sweeps it over the same 9,316 subjects as the other five. `translate` and `str.maketrans` have landed as well — `tests/string_translate.py` is the differential test, and the second of those needed the first member of a builtin *type* pyib resolves at all (see below). What is left: `isidentifier`, which is deliberately last, being a grammar question over XID_Start and XID_Continue rather than a character class, so an approximation of it would be a wrong answer rather than a missing method. It is not a wrong answer today — it is a stub that reports and exits — so it is breadth, and `STDLIB.md` owns the procedure. |
+**Item 17, the string breadth, is done and so is gone from this table** — which
+is now empty. What landed, in the order it landed and with what each one cost:
+`title`/`capitalize`/`swapcase` (one shared titlecase table); the eleven `is*`
+predicates; `find`/`rfind`/`rindex`/`removeprefix`/`removesuffix`/`expandtabs`
+(`tests/string_affix_search.py`); `casefold`, on a fourth generated case table;
+`translate` and `str.maketrans` (`tests/string_translate.py`); and
+`isidentifier`, which was held back longest and for the right reason — it is a
+grammar over XID_Start and XID_Continue rather than a character class, so it
+waited for two generated tables rather than for an approximation.
+`tests/fuzz_identifier.py` sweeps every code point through **both** positions,
+which is the part a per-character sweep cannot do: `a1` is an identifier and
+`1a` is not, out of the same two characters.
+
+**Three of those six batches turned up a wrong answer that was already
+shipping**, and all three are written up below. That is the argument for doing
+breadth work at all when none of it is urgent: the method that finds the
+missing method keeps finding the wrong one next to it.
 
 **`str.maketrans` is the first member of a builtin type that resolves**, and the
 mechanism is worth knowing about because the next one is now cheap. `LOAD_GLOBAL
