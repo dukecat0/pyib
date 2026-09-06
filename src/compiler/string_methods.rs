@@ -640,6 +640,56 @@ pub(crate) fn emit_string_method<'ctx>(
             expect(0)?;
             emit_rt_string(state, "pyib_str_swapcase", &[receiver.payload().into()], TAG_STRING)?
         }
+        // The `is*` family. Each is one runtime call over the whole string, so
+        // the "at least one character" rule and the two that are true for the
+        // empty string live there rather than being re-derived per call site.
+        // `isidentifier` is absent on purpose -- it is a grammar question over
+        // XID_Start and XID_Continue, and an approximation of it would be a
+        // wrong answer rather than a missing method.
+        "isalpha" => {
+            expect(0)?;
+            emit_rt_string(state, "pyib_str_isalpha", &[receiver.payload().into()], TAG_BOOL)?
+        }
+        "isdecimal" => {
+            expect(0)?;
+            emit_rt_string(state, "pyib_str_isdecimal", &[receiver.payload().into()], TAG_BOOL)?
+        }
+        "isdigit" => {
+            expect(0)?;
+            emit_rt_string(state, "pyib_str_isdigit", &[receiver.payload().into()], TAG_BOOL)?
+        }
+        "isnumeric" => {
+            expect(0)?;
+            emit_rt_string(state, "pyib_str_isnumeric", &[receiver.payload().into()], TAG_BOOL)?
+        }
+        "isalnum" => {
+            expect(0)?;
+            emit_rt_string(state, "pyib_str_isalnum", &[receiver.payload().into()], TAG_BOOL)?
+        }
+        "isspace" => {
+            expect(0)?;
+            emit_rt_string(state, "pyib_str_isspace", &[receiver.payload().into()], TAG_BOOL)?
+        }
+        "islower" => {
+            expect(0)?;
+            emit_rt_string(state, "pyib_str_islower", &[receiver.payload().into()], TAG_BOOL)?
+        }
+        "isupper" => {
+            expect(0)?;
+            emit_rt_string(state, "pyib_str_isupper", &[receiver.payload().into()], TAG_BOOL)?
+        }
+        "istitle" => {
+            expect(0)?;
+            emit_rt_string(state, "pyib_str_istitle", &[receiver.payload().into()], TAG_BOOL)?
+        }
+        "isascii" => {
+            expect(0)?;
+            emit_rt_string(state, "pyib_str_isascii", &[receiver.payload().into()], TAG_BOOL)?
+        }
+        "isprintable" => {
+            expect(0)?;
+            emit_rt_string(state, "pyib_str_isprintable", &[receiver.payload().into()], TAG_BOOL)?
+        }
         "strip" | "lstrip" | "rstrip" => {
             if args.len() > 1 {
                 return Err(error_at(

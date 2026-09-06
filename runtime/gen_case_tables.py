@@ -194,6 +194,17 @@ def main():
     # CPython's own `Py_UNICODE_ISUPPER`/`ISLOWER`, asked the same way.
     property_ranges("uppercase", lambda cp: chr(cp).isupper(), out)
     property_ranges("lowercase", lambda cp: chr(cp).islower(), out)
+    # The `str.is*()` predicates. Each is the whole-string rule applied to one
+    # character, so the tables are exactly what CPython answers for a
+    # one-character string -- the same trick the case directions use, and the
+    # same reason: a transcribed list is a list that can fall a character
+    # behind the interpreter the tests compare against.
+    property_ranges("alpha", lambda cp: chr(cp).isalpha(), out)
+    property_ranges("decimal", lambda cp: chr(cp).isdecimal(), out)
+    property_ranges("digit", lambda cp: chr(cp).isdigit(), out)
+    property_ranges("numeric", lambda cp: chr(cp).isnumeric(), out)
+    property_ranges("space", lambda cp: chr(cp).isspace(), out)
+    property_ranges("printable", lambda cp: chr(cp).isprintable(), out)
     out.append("#endif /* PYIB_CASE_TABLES_H */")
     print("\n".join(out))
 

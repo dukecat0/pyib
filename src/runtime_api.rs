@@ -194,6 +194,17 @@ runtime_api! {
     fn pyib_str_title(subject: F64) -> F64;
     fn pyib_str_capitalize(subject: F64) -> F64;
     fn pyib_str_swapcase(subject: F64) -> F64;
+    fn pyib_str_isalpha(subject: F64) -> F64;
+    fn pyib_str_isdecimal(subject: F64) -> F64;
+    fn pyib_str_isdigit(subject: F64) -> F64;
+    fn pyib_str_isnumeric(subject: F64) -> F64;
+    fn pyib_str_isalnum(subject: F64) -> F64;
+    fn pyib_str_isspace(subject: F64) -> F64;
+    fn pyib_str_islower(subject: F64) -> F64;
+    fn pyib_str_isupper(subject: F64) -> F64;
+    fn pyib_str_istitle(subject: F64) -> F64;
+    fn pyib_str_isascii(subject: F64) -> F64;
+    fn pyib_str_isprintable(subject: F64) -> F64;
     fn pyib_str_strip_ws(subject: F64, left: Bool, right: Bool) -> F64;
     fn pyib_str_strip_chars(subject: F64, chars: F64, left: Bool, right: Bool) -> F64;
     fn pyib_str_replace(subject: F64, from: F64, to: F64) -> F64;

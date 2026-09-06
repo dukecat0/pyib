@@ -187,7 +187,7 @@ Items 12, 13, 14, 15 and 16 are all done. What each left behind:
 
 | # | what |
 |---|------|
-| 17 | **The rest of the string breadth.** `title`, `capitalize` and `swapcase` have landed — they share one table and one walk, and adding the titlecase table turned up a wrong answer in `.lower()` that had been shipping (below). What is left: the `is*` predicates, `removeprefix`/`removesuffix`, `rfind`/`rindex`, `casefold`, `expandtabs`, `translate`/`maketrans`. None is a wrong answer — each is a stub that reports and exits — so it is breadth, and `STDLIB.md` owns the procedure. |
+| 17 | **The rest of the string breadth.** `title`, `capitalize` and `swapcase` have landed — they share one table and one walk, and adding the titlecase table turned up a wrong answer in `.lower()` that had been shipping (below). The eleven `is*` predicates have landed too, and turned up a second wrong answer on the way (below). What is left: `removeprefix`/`removesuffix`, `rfind`/`rindex`, `casefold`, `expandtabs`, `translate`/`maketrans`, and `isidentifier` — which is deliberately last, being a grammar question over XID_Start and XID_Continue rather than a character class, so an approximation of it would be a wrong answer rather than a missing method. None is a wrong answer — each is a stub that reports and exits — so it is breadth, and `STDLIB.md` owns the procedure. |
 
 **A wrong answer found on the way, and fixed.** `"A'\u03a3".lower()` answered
 `a'\u03c3` where CPython answers `a'\u03c2`. Unicode's Case_Ignorable is a
@@ -201,6 +201,16 @@ out of date. `tests/fuzz_case.py` grew a multi-character corpus for it, going
 from 3,033 subjects to 9,316: nothing shorter than three characters can show
 the bug, which is why a sweep of every single code point passed for as long as
 it did.
+
+**And a second one, from the same batch.** `repr()` escaped by *byte*, so it
+escaped ASCII control characters and passed everything from 0x80 up through
+raw. CPython escapes exactly the code points `str.isprintable()` is false for,
+which is a question about characters: `repr("\u2028")` is `'\u2028'` in
+CPython and was a literal line separator here, and the same for U+00A0,
+U+200B, U+FEFF and the rest. The loop walks code points now and picks the
+escape by width — `\xNN`, `\uNNNN`, `\UNNNNNNNN` — off the same printable
+table the new `isprintable()` reads, so the two cannot drift. Checked against
+CPython for every code point.
 
 ---
 

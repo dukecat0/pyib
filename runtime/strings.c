@@ -1144,6 +1144,167 @@ double pyib_str_swapcase(double subject) {
     return walk_case_string(subject, WALK_SWAPCASE);
 }
 
+#define PYIB_ALPHA(cp) in_ranges((cp), pyib_alpha_start, pyib_alpha_end, PYIB_ALPHA_RANGES)
+#define PYIB_DECIMAL(cp) \
+    in_ranges((cp), pyib_decimal_start, pyib_decimal_end, PYIB_DECIMAL_RANGES)
+#define PYIB_DIGIT(cp) in_ranges((cp), pyib_digit_start, pyib_digit_end, PYIB_DIGIT_RANGES)
+#define PYIB_NUMERIC(cp) \
+    in_ranges((cp), pyib_numeric_start, pyib_numeric_end, PYIB_NUMERIC_RANGES)
+#define PYIB_SPACE(cp) in_ranges((cp), pyib_space_start, pyib_space_end, PYIB_SPACE_RANGES)
+#define PYIB_PRINTABLE(cp) \
+    in_ranges((cp), pyib_printable_start, pyib_printable_end, PYIB_PRINTABLE_RANGES)
+
+/* The `str.is*()` family. Eleven methods and three rules between them.
+ *
+ * MOST are "every character has the property, and there is at least one" --
+ * `isalpha`, `isdecimal`, `isdigit`, `isnumeric`, `isalnum`, `isspace`. The
+ * empty string is false for all of these, which is the "at least one" half
+ * doing the work and is easy to get wrong by writing the obvious loop.
+ *
+ * TWO are about *cased* characters rather than all of them: `islower` and
+ * `isupper` ask that there be at least one cased character and that none of
+ * them is of the other case. A digit does not make `"a1".islower()` false, and
+ * a titlecase letter -- cased, neither upper nor lower -- makes both false.
+ *
+ * `istitle` is its own rule: every cased character must be uppercase-or-title
+ * where the previous character was not cased, and lowercase where it was, with
+ * at least one cased character somewhere.
+ *
+ * TWO are true for the empty string, and are the only two: `isascii` and
+ * `isprintable`. That is not an oversight in CPython -- both are "nothing here
+ * violates it" rather than "something here satisfies it" -- and a shared
+ * helper that assumed otherwise would answer False for `"".isascii()`.
+ *
+ * `isidentifier` is deliberately not here: it is a grammar question over
+ * XID_Start and XID_Continue rather than a character class, and a version that
+ * approximated it would be a wrong answer rather than a missing method. */
+typedef enum {
+    IS_ALPHA,
+    IS_DECIMAL,
+    IS_DIGIT,
+    IS_NUMERIC,
+    IS_ALNUM,
+    IS_SPACE,
+    IS_LOWER,
+    IS_UPPER,
+    IS_TITLE,
+    IS_ASCII,
+    IS_PRINTABLE
+} pyib_str_class;
+
+static bool class_holds(uint32_t cp, pyib_str_class which) {
+    switch (which) {
+        case IS_ALPHA: return PYIB_ALPHA(cp);
+        case IS_DECIMAL: return PYIB_DECIMAL(cp);
+        case IS_DIGIT: return PYIB_DIGIT(cp);
+        case IS_NUMERIC: return PYIB_NUMERIC(cp);
+        /* CPython's `isalnum` is the union of the four, not a table of its
+         * own: a character counts if any one of alpha, decimal, digit or
+         * numeric does. */
+        case IS_ALNUM:
+            return PYIB_ALPHA(cp) || PYIB_DECIMAL(cp) || PYIB_DIGIT(cp) || PYIB_NUMERIC(cp);
+        case IS_SPACE: return PYIB_SPACE(cp);
+        case IS_ASCII: return cp < 0x80;
+        case IS_PRINTABLE: return PYIB_PRINTABLE(cp);
+        default: return false;
+    }
+}
+
+static double classify_string(double subject, pyib_str_class which) {
+    int32_t length = str_len(subject);
+    const char *source = str_ptr(subject);
+
+    if (which == IS_LOWER || which == IS_UPPER) {
+        bool any_cased = false;
+        for (int32_t i = 0; i < length;) {
+            uint32_t cp;
+            i += utf8_decode(source, length, i, &cp);
+            bool upper = PYIB_UPPERCASE(cp);
+            bool lower = PYIB_LOWERCASE(cp);
+            if (!upper && !lower) {
+                /* Not cased in the sense this asks about -- a digit, a space,
+                 * or a titlecase letter -- so it neither helps nor hurts. */
+                if (PYIB_CASED(cp)) {
+                    return 0.0; /* titlecase: cased, and of neither case */
+                }
+                continue;
+            }
+            if (which == IS_LOWER ? upper : lower) {
+                return 0.0;
+            }
+            any_cased = true;
+        }
+        return any_cased ? 1.0 : 0.0;
+    }
+
+    if (which == IS_TITLE) {
+        bool any_cased = false;
+        bool previous_cased = false;
+        for (int32_t i = 0; i < length;) {
+            uint32_t cp;
+            i += utf8_decode(source, length, i, &cp);
+            bool upper = PYIB_UPPERCASE(cp);
+            bool lower = PYIB_LOWERCASE(cp);
+            bool titlecase = PYIB_CASED(cp) && !upper && !lower;
+            if (upper || titlecase) {
+                if (previous_cased) {
+                    return 0.0;
+                }
+                any_cased = true;
+                previous_cased = true;
+            } else if (lower) {
+                if (!previous_cased) {
+                    return 0.0;
+                }
+                any_cased = true;
+                previous_cased = true;
+            } else {
+                previous_cased = false;
+            }
+        }
+        return any_cased ? 1.0 : 0.0;
+    }
+
+    /* `isascii` and `isprintable` are vacuously true on the empty string; the
+     * rest need at least one character. */
+    if (length == 0) {
+        return (which == IS_ASCII || which == IS_PRINTABLE) ? 1.0 : 0.0;
+    }
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        i += utf8_decode(source, length, i, &cp);
+        if (!class_holds(cp, which)) {
+            return 0.0;
+        }
+    }
+    return 1.0;
+}
+
+double pyib_str_isalpha(double s) { return classify_string(s, IS_ALPHA); }
+double pyib_str_isdecimal(double s) { return classify_string(s, IS_DECIMAL); }
+double pyib_str_isdigit(double s) { return classify_string(s, IS_DIGIT); }
+double pyib_str_isnumeric(double s) { return classify_string(s, IS_NUMERIC); }
+double pyib_str_isalnum(double s) { return classify_string(s, IS_ALNUM); }
+double pyib_str_isspace(double s) { return classify_string(s, IS_SPACE); }
+double pyib_str_islower(double s) { return classify_string(s, IS_LOWER); }
+double pyib_str_isupper(double s) { return classify_string(s, IS_UPPER); }
+double pyib_str_istitle(double s) { return classify_string(s, IS_TITLE); }
+double pyib_str_isascii(double s) { return classify_string(s, IS_ASCII); }
+double pyib_str_isprintable(double s) { return classify_string(s, IS_PRINTABLE); }
+
+/* For `repr()`, which lives in print.c and needs both of these but neither
+ * table nor decoder: CPython escapes exactly the code points `isprintable()`
+ * is false for, so the two have to agree by construction rather than by two
+ * lists that drift. Returns the character's byte width and writes the code
+ * point, so the caller can walk a string without a UTF-8 decoder of its own. */
+int32_t pyib_next_code_point(const char *s, int32_t length, int32_t at, uint32_t *cp) {
+    return utf8_decode(s, length, at, cp);
+}
+
+bool pyib_code_point_printable(uint32_t cp) {
+    return PYIB_PRINTABLE(cp);
+}
+
 /* The ASCII whitespace str.strip() removes with no argument. */
 static bool is_space(unsigned char byte) {
     return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r' || byte == 0x0b ||
