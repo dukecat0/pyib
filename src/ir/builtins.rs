@@ -85,8 +85,16 @@ static STR: BuiltinType = BuiltinType {
         method("rjust", Tag::Str),
         method("splitlines", Tag::List),
         method("rsplit", Tag::List),
+        method("expandtabs", Tag::Str),
+        method("removeprefix", Tag::Str),
+        method("removesuffix", Tag::Str),
         method("count", Tag::Number),
         method("index", Tag::Number),
+        // `find` is the non-raising `index`, and was missing while `index`
+        // worked: the runtime scan both use has been `pyib_str_find` all along.
+        method("find", Tag::Number),
+        method("rfind", Tag::Number),
+        method("rindex", Tag::Number),
     ],
     attributes: &[],
 };

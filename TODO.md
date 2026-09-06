@@ -187,7 +187,7 @@ Items 12, 13, 14, 15 and 16 are all done. What each left behind:
 
 | # | what |
 |---|------|
-| 17 | **The rest of the string breadth.** `title`, `capitalize` and `swapcase` have landed — they share one table and one walk, and adding the titlecase table turned up a wrong answer in `.lower()` that had been shipping (below). The eleven `is*` predicates have landed too, and turned up a second wrong answer on the way (below). What is left: `removeprefix`/`removesuffix`, `rfind`/`rindex`, `casefold`, `expandtabs`, `translate`/`maketrans`, and `isidentifier` — which is deliberately last, being a grammar question over XID_Start and XID_Continue rather than a character class, so an approximation of it would be a wrong answer rather than a missing method. None is a wrong answer — each is a stub that reports and exits — so it is breadth, and `STDLIB.md` owns the procedure. |
+| 17 | **The rest of the string breadth.** `title`, `capitalize` and `swapcase` have landed — they share one table and one walk, and adding the titlecase table turned up a wrong answer in `.lower()` that had been shipping (below). The eleven `is*` predicates have landed too, and turned up a second wrong answer on the way (below). `find`, `rfind`, `rindex`, `removeprefix`, `removesuffix` and `expandtabs` have now landed as well, and turned up a **third** (below) — `tests/string_affix_search.py` is the differential test. What is left: `casefold`, `translate`/`maketrans`, and `isidentifier` — which is deliberately last, being a grammar question over XID_Start and XID_Continue rather than a character class, so an approximation of it would be a wrong answer rather than a missing method. None is a wrong answer — each is a stub that reports and exits — so it is breadth, and `STDLIB.md` owns the procedure. |
 
 **A wrong answer found on the way, and fixed.** `"A'\u03a3".lower()` answered
 `a'\u03c3` where CPython answers `a'\u03c2`. Unicode's Case_Ignorable is a
@@ -211,6 +211,44 @@ U+200B, U+FEFF and the rest. The loop walks code points now and picks the
 escape by width — `\xNN`, `\uNNNN`, `\UNNNNNNNN` — off the same printable
 table the new `isprintable()` reads, so the two cannot drift. Checked against
 CPython for every code point.
+
+**And a third, from the batch that added `find` and `rfind`, and this one had
+been shipping in `index`.** Every search returned a **byte** offset where the
+rest of the string layer counts **characters**. `len(s)`, `s[i]` and every
+slice are character-indexed, so the number `index` handed back was an index
+into a different string than the one the caller then indexed with it:
+
+```
+"éab".index("a")     CPython 1     pyib 2
+s[s.index("a")]      CPython 'a'   pyib 'b'
+```
+
+Not a refusal and not a crash — a plausible integer, wrong only on a subject
+with a non-ASCII character before the hit, which is why an ASCII test suite
+never saw it. `char_offset_of` in `runtime/strings.c` converts at the boundary
+now, and `pyib_str_partition` — the one caller that wanted the byte offset, to
+cut the pieces with — reaches `str_search` directly instead.
+
+**It was found by the sweep, not by the cases.** The hand-written test for the
+new methods passed 45 of 45 before this was noticed; a generated corpus of
+7,956 calls over 221 subjects, with two- and three-byte characters in the
+alphabet, disagreed on the first one. That is the third time this file records
+the same lesson, and the shape that catches it is specific: compare the offset
+against *what indexing with it yields*, not against another offset.
+
+**What correctness costs here, measured.** `tests/bench_runtime.py`, `str find`:
+
+```
+                 byte offsets   characters
+str find, hit        12.65 ns        15.2     1.20x slower
+str find, miss       10.66           11.0     within noise
+```
+
+The miss is free because -1 short-circuits before the conversion; the hit pays
+a cached character count, and an all-single-byte subject — every ASCII program
+— skips the count itself and pays only the test. Both rows remain 7.7x and 11x
+CPython's. An inlined version of the cache read was measured and was not faster,
+so the simpler spelling is the one that ships.
 
 ---
 

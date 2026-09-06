@@ -712,9 +712,79 @@ double pyib_str_count(double subject, double needle) {
     return (double)hits;
 }
 
+/* The character index of a byte offset into `subject`, and -1 left alone.
+ *
+ * Every search here scans bytes, and every *answer* it gives has to be in
+ * characters, because that is what the rest of the string layer counts:
+ * `len(s)`, `s[i]` and every slice are character-indexed, so a byte offset
+ * handed back from `find` is an index into a different string than the one the
+ * caller then indexes with it. `"éab".index("a")` answered 2 where CPython
+ * says 1, and `s[s.index("a")]` therefore answered `'b'` -- a wrong answer
+ * rather than a refusal, and the one this exists to stop.
+ *
+ * An all-single-byte subject skips the count, which is the same test
+ * `pyib_str_char_at` takes for the same reason and covers every ASCII program.
+ * `pyib_str_char_count` is cached per string, so the test costs one load after
+ * the first call and the conversion is O(offset) only where it is needed. */
+static double char_offset_of(double subject, int32_t byte_offset) {
+    if (byte_offset <= 0) {
+        return (double)byte_offset;
+    }
+    if (pyib_str_char_count(subject) == str_len(subject)) {
+        return (double)byte_offset;
+    }
+    return (double)count_characters(str_ptr(subject), byte_offset);
+}
+
 double pyib_str_find(double subject, double needle) {
-    return (double)str_search(str_ptr(subject), str_len(subject), str_ptr(needle),
-                              str_len(needle), 0);
+    return char_offset_of(subject,
+                          str_search(str_ptr(subject), str_len(subject), str_ptr(needle),
+                                     str_len(needle), 0));
+}
+
+/* `s.rfind(sub)` -- `pyib_str_find`'s scan run the other way. `str_rsearch`
+ * has been here since `rsplit` and `rpartition` needed it; this is the method
+ * that names it.
+ *
+ * The `before` handed over is the subject's whole length rather than
+ * `length - needle_len`, and the difference only shows on an empty needle:
+ * `str_rsearch` answers `before` for one, and CPython puts `"abc".rfind("")`
+ * at 3. Clamping to the last possible start is the helper's own job for every
+ * other needle, so passing the unclamped length is both the right answer here
+ * and the reading that stays right if the clamp ever moves. */
+double pyib_str_rfind(double subject, double needle) {
+    int32_t length = str_len(subject);
+    return char_offset_of(subject,
+                          str_rsearch(str_ptr(subject), length, str_ptr(needle),
+                                      str_len(needle), length));
+}
+
+/* `s.removeprefix(p)` and `s.removesuffix(p)`, from 3.9.
+ *
+ * A fresh string either way, including when the affix does not match. CPython
+ * hands back the original object there, which it can because its strings are
+ * refcounted; every method in this file returns an id its caller owns, and one
+ * that sometimes returned its own argument's id instead would be a rule
+ * nothing else here follows -- and a rule the collector would have to learn.
+ *
+ * An empty affix needs no case of its own: `startswith` is true for one and
+ * removing zero bytes is the copy the no-match arm makes anyway. */
+double pyib_str_removeprefix(double subject, double prefix) {
+    int32_t length = str_len(subject);
+    int32_t affix = str_len(prefix);
+    if (pyib_str_startswith(subject, prefix)) {
+        return pyib_str_new(str_ptr(subject) + affix, length - affix);
+    }
+    return pyib_str_new(str_ptr(subject), length);
+}
+
+double pyib_str_removesuffix(double subject, double suffix) {
+    int32_t length = str_len(subject);
+    int32_t affix = str_len(suffix);
+    if (pyib_str_endswith(subject, suffix)) {
+        return pyib_str_new(str_ptr(subject), length - affix);
+    }
+    return pyib_str_new(str_ptr(subject), length);
 }
 
 /* ------------------------------------------------------------- rewriting */
@@ -1404,6 +1474,61 @@ double pyib_str_replace(double subject, double from, double to) {
     /* Whatever follows the last hit, which is the whole string when there was
      * none. */
     str_copy(buffer + out, source + cursor, (size_t)(length - cursor));
+    return pyib_str_adopt(buffer, total);
+}
+
+/* One pass of `s.expandtabs(tabsize)`: returns the byte length it would write,
+ * and writes it when `out` is not NULL. Sizing and filling being *the same
+ * code* is the point -- two loops that have to agree about how wide a tab is
+ * are two chances to disagree, and this one has a column to carry as well as a
+ * cursor.
+ *
+ * The column is counted in **characters, not bytes**, which is the only reason
+ * this decodes at all: a tab after a two-byte character belongs at the tab stop
+ * CPython puts it at, not one byte further along. `\n` and `\r` reset it and
+ * every other character advances it by one -- including each space a tab
+ * expanded to, which is why the fill is added to the column rather than
+ * recomputed.
+ *
+ * A `tabsize` of zero or less drops the tab and writes nothing for it. That is
+ * CPython's behaviour rather than an error, and it falls out of the guard here
+ * rather than being special-cased at the top: a `% 0` would be undefined.
+ *
+ * Bytes that are not valid UTF-8 advance the column by one each, the rule the
+ * case mappings above already take for them. */
+static int32_t expandtabs_pass(const char *source, int32_t length, int32_t tabsize, char *out) {
+    int32_t written = 0;
+    int32_t column = 0;
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        int32_t used = utf8_decode(source, length, i, &cp);
+        if (cp == '\t') {
+            if (tabsize > 0) {
+                int32_t fill = tabsize - (column % tabsize);
+                if (out != NULL) {
+                    memset(out + written, ' ', (size_t)fill);
+                }
+                written += fill;
+                column += fill;
+            }
+        } else {
+            if (out != NULL) {
+                str_copy(out + written, source + i, (size_t)used);
+            }
+            written += used;
+            column = (cp == '\n' || cp == '\r') ? 0 : column + 1;
+        }
+        i += used;
+    }
+    return written;
+}
+
+double pyib_str_expandtabs(double subject, int32_t tabsize) {
+    const char *source = str_ptr(subject);
+    int32_t length = str_len(subject);
+    int32_t total = expandtabs_pass(source, length, tabsize, NULL);
+    char *buffer = pyib_str_alloc(total + 1);
+    expandtabs_pass(source, length, tabsize, buffer);
     return pyib_str_adopt(buffer, total);
 }
 
@@ -2163,7 +2288,10 @@ double pyib_str_partition(double subject, double sep) {
     if (sep_len <= 0) {
         pyib_trap_math("empty separator");
     }
-    int32_t found = (int32_t)pyib_str_find(subject, sep);
+    /* `str_search` rather than `pyib_str_find`, and the difference is the
+     * point: the pieces below are cut with `str_ptr(subject) + hit`, so this
+     * one caller wants the *byte* offset that `find` now converts away. */
+    int32_t found = str_search(str_ptr(subject), length, str_ptr(sep), sep_len, 0);
     int32_t hit = found < 0 ? length : found;
     double list = pyib_list_new();
     pyib_list_append(list, pyib_str_new(str_ptr(subject), hit), PYIB_TAG_STRING);

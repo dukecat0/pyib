@@ -337,22 +337,25 @@ fn emit_string_strip<'ctx>(
     }
 }
 
-/// `s.index(sub)`: the offset of the first occurrence, or `ValueError` when
-/// there is none.
+/// `s.index(sub)` and `s.rindex(sub)`: the offset of an occurrence, or
+/// `ValueError` when there is none.
 ///
-/// The search is `pyib_str_find`, which reports a miss as -1; raising stays
-/// here because it needs the unit's handler and the instruction's location,
-/// neither of which the runtime has.
+/// `search` is the runtime scan to use — `pyib_str_find` for `index`,
+/// `pyib_str_rfind` for `rindex`. Both report a miss the same way, as -1, and
+/// CPython raises the same message for either, so the two methods differ by
+/// nothing but that name. Raising stays here because it needs the unit's
+/// handler and the instruction's location, neither of which the runtime has.
 pub(crate) fn emit_string_index_of<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     instruction: &PyInstruction,
+    search: &str,
     subject: RuntimeValue<'ctx>,
     needle: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     let found = emit_rt_string(
         state,
-        "pyib_str_find",
+        search,
         &[subject.payload().into(), needle.payload().into()],
         TAG_INT,
     )?;
@@ -561,6 +564,12 @@ pub(crate) fn is_string_method(name: &str) -> bool {
             | "rjust"
             | "splitlines"
             | "rsplit"
+            | "find"
+            | "rfind"
+            | "rindex"
+            | "removeprefix"
+            | "removesuffix"
+            | "expandtabs"
     )
 }
 
@@ -888,7 +897,76 @@ pub(crate) fn emit_string_method<'ctx>(
         }
         "index" => {
             expect(1)?;
-            emit_string_index_of(state, unit, instruction, receiver, args[0].runtime)?
+            emit_string_index_of(
+                state,
+                unit,
+                instruction,
+                "pyib_str_find",
+                receiver,
+                args[0].runtime,
+            )?
+        }
+        // `find` and `rfind` report a miss as -1 rather than raising, which is
+        // the whole of what separates them from `index` and `rindex`.
+        "find" | "rfind" => {
+            expect(1)?;
+            emit_rt_string(
+                state,
+                match name {
+                    "find" => "pyib_str_find",
+                    _ => "pyib_str_rfind",
+                },
+                &[receiver.payload().into(), args[0].runtime.payload().into()],
+                TAG_INT,
+            )?
+        }
+        "rindex" => {
+            expect(1)?;
+            emit_string_index_of(
+                state,
+                unit,
+                instruction,
+                "pyib_str_rfind",
+                receiver,
+                args[0].runtime,
+            )?
+        }
+        "removeprefix" | "removesuffix" => {
+            expect(1)?;
+            emit_rt_string(
+                state,
+                match name {
+                    "removeprefix" => "pyib_str_removeprefix",
+                    _ => "pyib_str_removesuffix",
+                },
+                &[receiver.payload().into(), args[0].runtime.payload().into()],
+                TAG_STRING,
+            )?
+        }
+        // `expandtabs()` and `expandtabs(n)`. The default is 8 and it is
+        // spelled here rather than in the runtime, because the runtime takes
+        // the width it is given and a default that lived in two places would
+        // be a default that can disagree with itself.
+        "expandtabs" => {
+            if args.len() > 1 {
+                return Err(error_at(
+                    instruction,
+                    format!("str.expandtabs() takes at most one argument, got {}", args.len()),
+                ));
+            }
+            let tabsize = match args.first() {
+                Some(arg) => state
+                    .builder
+                    .build_float_to_signed_int(arg.runtime.payload(), state.i32_type, "tabsize")
+                    .map_err(builder_error)?,
+                None => state.i32_type.const_int(8, false),
+            };
+            emit_rt_string(
+                state,
+                "pyib_str_expandtabs",
+                &[receiver.payload().into(), tabsize.into()],
+                TAG_STRING,
+            )?
         }
         _ => {
             return Err(error_at(

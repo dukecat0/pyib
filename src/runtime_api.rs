@@ -219,8 +219,12 @@ runtime_api! {
     fn pyib_str_ljust(subject: F64, width: I32, has_pad: Bool, pad: F64) -> F64;
     fn pyib_str_rjust(subject: F64, width: I32, has_pad: Bool, pad: F64) -> F64;
     fn pyib_str_zfill(subject: F64, width: I32) -> F64;
+    fn pyib_str_expandtabs(subject: F64, tabsize: I32) -> F64;
     fn pyib_str_count(subject: F64, needle: F64) -> F64;
     fn pyib_str_find(subject: F64, needle: F64) -> F64;
+    fn pyib_str_rfind(subject: F64, needle: F64) -> F64;
+    fn pyib_str_removeprefix(subject: F64, prefix: F64) -> F64;
+    fn pyib_str_removesuffix(subject: F64, suffix: F64) -> F64;
     fn pyib_str_concat(lhs: F64, rhs: F64) -> F64;
     fn pyib_str_repeat(subject: F64, count: I32) -> F64;
     fn pyib_str_from_number(value: F64) -> F64;

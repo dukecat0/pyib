@@ -307,10 +307,18 @@ double pyib_str_center(double subject, int32_t width, bool has_pad, double pad);
 double pyib_str_ljust(double subject, int32_t width, bool has_pad, double pad);
 double pyib_str_rjust(double subject, int32_t width, bool has_pad, double pad);
 double pyib_str_zfill(double subject, int32_t width);
+/* Tabs to spaces, columns counted in characters. `tabsize <= 0` drops tabs. */
+double pyib_str_expandtabs(double subject, int32_t tabsize);
 /* Number of non-overlapping occurrences, as a number payload. */
 double pyib_str_count(double subject, double needle);
-/* Byte offset of the first occurrence, or -1. The caller raises ValueError. */
+/* Byte offset of the first occurrence, or -1. The caller raises ValueError.
+ * `rfind` is the same scan from the right, and `rindex` its raising form. */
 double pyib_str_find(double subject, double needle);
+double pyib_str_rfind(double subject, double needle);
+/* The affix removed when it is there, a plain copy when it is not. Always a
+ * fresh id -- CPython returns the original object, which refcounting lets it. */
+double pyib_str_removeprefix(double subject, double prefix);
+double pyib_str_removesuffix(double subject, double suffix);
 
 /* Concatenation, and the number rendering `str(n)` and f-strings share. */
 double pyib_str_concat(double lhs, double rhs);
