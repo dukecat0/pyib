@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Differential test for the five case methods over the whole of Unicode.
+"""Differential test for the six case methods over the whole of Unicode.
 
-`.upper()`, `.lower()`, `.title()`, `.capitalize()` and `.swapcase()`.
+`.upper()`, `.lower()`, `.title()`, `.capitalize()`, `.swapcase()` and
+`.casefold()`.
 
 The case tables in `runtime/case_tables.h` are generated from CPython's own
 database by `runtime/gen_case_tables.py`, so the two agree by construction --
@@ -20,6 +21,12 @@ uppercase, and U+01C4 is the difference -- it uppercases to itself and
 titlecases to U+01C5. Built on `.upper()` they would answer a different
 character rather than refuse, which is the failure this project cares about
 most.
+
+`.casefold()` reads a *fourth*, for the same kind of reason: folding is not
+lowercasing. `\u00df` lowercases to *itself* and folds to `ss`, so a fold built
+on `.lower()` would leave it alone -- and the caseless comparison casefold
+exists for would then answer that `"MASSE"` and `"ma\u00dfe"` differ, which is
+the case CPython added the method for.
 
 The `word_shapes` corpus below is the one that earns its place. A per-character
 sweep of the sigma rule passed while `"A'\u03a3".lower()` was wrong: the
@@ -48,7 +55,17 @@ def cased_code_points() -> list[str]:
         chr(cp)
         for cp in range(0x110000)
         if not (0xD800 <= cp <= 0xDFFF)
-        and (chr(cp).upper() != chr(cp) or chr(cp).lower() != chr(cp))
+        and (
+            chr(cp).upper() != chr(cp)
+            or chr(cp).lower() != chr(cp)
+            # Every code point that folds also upper- or lowercases, so this
+            # third test selects nothing the first two missed -- checked, not
+            # assumed. It is here because the set this function claims to
+            # return is "has a case mapping", and folding is one; a Unicode
+            # version where the three stop coinciding should widen the sweep
+            # rather than quietly leave a method untested.
+            or chr(cp).casefold() != chr(cp)
+        )
     ]
 
 
@@ -107,7 +124,7 @@ def build_program(chars: list[str]) -> str:
     lines += [
         "]",
         "for p in parts:",
-        "    print(p.upper(), p.lower(), p.title(), p.capitalize(), p.swapcase())",
+        "    print(p.upper(), p.lower(), p.title(), p.capitalize(), p.swapcase(), p.casefold())",
     ]
     return "\n".join(lines) + "\n"
 

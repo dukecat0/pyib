@@ -273,6 +273,8 @@ double pyib_str_upper(double subject);
 double pyib_str_title(double subject);
 double pyib_str_capitalize(double subject);
 double pyib_str_swapcase(double subject);
+/* Unicode full case folding: `ss` for both `ß` and `ẞ`. Not `lower`. */
+double pyib_str_casefold(double subject);
 double pyib_str_isalpha(double subject);
 double pyib_str_isdecimal(double subject);
 double pyib_str_isdigit(double subject);

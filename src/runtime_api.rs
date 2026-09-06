@@ -194,6 +194,7 @@ runtime_api! {
     fn pyib_str_title(subject: F64) -> F64;
     fn pyib_str_capitalize(subject: F64) -> F64;
     fn pyib_str_swapcase(subject: F64) -> F64;
+    fn pyib_str_casefold(subject: F64) -> F64;
     fn pyib_str_isalpha(subject: F64) -> F64;
     fn pyib_str_isdecimal(subject: F64) -> F64;
     fn pyib_str_isdigit(subject: F64) -> F64;

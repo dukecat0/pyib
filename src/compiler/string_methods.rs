@@ -570,6 +570,7 @@ pub(crate) fn is_string_method(name: &str) -> bool {
             | "removeprefix"
             | "removesuffix"
             | "expandtabs"
+            | "casefold"
     )
 }
 
@@ -648,6 +649,13 @@ pub(crate) fn emit_string_method<'ctx>(
         "swapcase" => {
             expect(0)?;
             emit_rt_string(state, "pyib_str_swapcase", &[receiver.payload().into()], TAG_STRING)?
+        }
+        // Full case folding, and a fourth table again rather than `.lower()`:
+        // `ß` lowercases to itself and folds to `ss`, which is the whole reason
+        // `casefold` exists as a separate method.
+        "casefold" => {
+            expect(0)?;
+            emit_rt_string(state, "pyib_str_casefold", &[receiver.payload().into()], TAG_STRING)?
         }
         // The `is*` family. Each is one runtime call over the whole string, so
         // the "at least one character" rule and the two that are true for the

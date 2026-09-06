@@ -914,54 +914,67 @@ static int32_t utf8_encode(char *out, uint32_t cp) {
     return 4;
 }
 
-/* Which of the three case tables a mapping reads. `CASE_TITLE` is not
+/* Which of the four case tables a mapping reads. `CASE_TITLE` is not
  * `CASE_UPPER`: U+01C4 uppercases to itself and titlecases to U+01C5, and
- * `.title()` and `.capitalize()` want the second answer. */
-typedef enum { CASE_LOWER, CASE_UPPER, CASE_TITLE } pyib_case_dir;
+ * `.title()` and `.capitalize()` want the second answer. `CASE_FOLD` is not
+ * `CASE_LOWER` either: `ß` folds to `ss` where it lowercases to itself. */
+typedef enum { CASE_LOWER, CASE_UPPER, CASE_TITLE, CASE_FOLD } pyib_case_dir;
+
+/* The eight tables one direction reads, gathered so `map_case` indexes rather
+ * than chooses.
+ *
+ * This was six chained ternaries over three directions, and adding a fourth arm
+ * to each of six is where that stops being readable -- and, worse, stops being
+ * *checkable*: the failure it invites is one arm naming a different direction
+ * than its neighbours, which pairs this direction's offsets with that one's
+ * bytes and produces a plausible wrong character rather than a crash. The macro
+ * below builds all eight fields from one prefix, so they cannot disagree. */
+typedef struct {
+    const uint32_t *exp_cp;
+    const uint16_t *exp_offset;
+    const uint8_t *exp_len;
+    const uint8_t *exp_bytes;
+    int32_t exp_count;
+    const uint32_t *start;
+    const uint16_t *count;
+    const int32_t *delta;
+    int32_t ranges;
+} pyib_case_tables;
+
+#define PYIB_CASE_TABLES(kind, KIND)                                           \
+    {                                                                          \
+        pyib_##kind##_exp_cp, pyib_##kind##_exp_offset, pyib_##kind##_exp_len,  \
+        pyib_##kind##_exp_bytes, PYIB_##KIND##_EXPANSIONS, pyib_##kind##_start, \
+        pyib_##kind##_count, pyib_##kind##_delta, PYIB_##KIND##_RANGES          \
+    }
+
+static const pyib_case_tables pyib_case_table[] = {
+    [CASE_LOWER] = PYIB_CASE_TABLES(lower, LOWER),
+    [CASE_UPPER] = PYIB_CASE_TABLES(upper, UPPER),
+    [CASE_TITLE] = PYIB_CASE_TABLES(title, TITLE),
+    [CASE_FOLD] = PYIB_CASE_TABLES(fold, FOLD),
+};
 
 /* One code point's replacement. Writes to `out` when it is not NULL and returns
  * the byte count either way, so the sizing and filling passes cannot disagree. */
 static int32_t map_case(char *out, uint32_t cp, pyib_case_dir dir) {
-    const uint32_t *exp_cp = dir == CASE_UPPER   ? pyib_upper_exp_cp
-                             : dir == CASE_TITLE ? pyib_title_exp_cp
-                                                 : pyib_lower_exp_cp;
-    const uint16_t *exp_offset = dir == CASE_UPPER   ? pyib_upper_exp_offset
-                                 : dir == CASE_TITLE ? pyib_title_exp_offset
-                                                     : pyib_lower_exp_offset;
-    const uint8_t *exp_len = dir == CASE_UPPER   ? pyib_upper_exp_len
-                             : dir == CASE_TITLE ? pyib_title_exp_len
-                                                 : pyib_lower_exp_len;
-    const uint8_t *exp_bytes = dir == CASE_UPPER   ? pyib_upper_exp_bytes
-                               : dir == CASE_TITLE ? pyib_title_exp_bytes
-                                                   : pyib_lower_exp_bytes;
-    int32_t exp_count = dir == CASE_UPPER   ? PYIB_UPPER_EXPANSIONS
-                        : dir == CASE_TITLE ? PYIB_TITLE_EXPANSIONS
-                                            : PYIB_LOWER_EXPANSIONS;
+    const pyib_case_tables *t = &pyib_case_table[dir];
 
     /* Expansions first: a code point in this table has no simple mapping. */
-    for (int32_t i = 0; i < exp_count; i++) {
-        if (exp_cp[i] == cp) {
+    for (int32_t i = 0; i < t->exp_count; i++) {
+        if (t->exp_cp[i] == cp) {
             if (out) {
-                memcpy(out, exp_bytes + exp_offset[i], exp_len[i]);
+                memcpy(out, t->exp_bytes + t->exp_offset[i], t->exp_len[i]);
             }
-            return exp_len[i];
+            return t->exp_len[i];
         }
     }
 
-    const uint32_t *start = dir == CASE_UPPER   ? pyib_upper_start
-                            : dir == CASE_TITLE ? pyib_title_start
-                                                : pyib_lower_start;
-    const uint16_t *count = dir == CASE_UPPER   ? pyib_upper_count
-                            : dir == CASE_TITLE ? pyib_title_count
-                                                : pyib_lower_count;
-    const int32_t *delta = dir == CASE_UPPER   ? pyib_upper_delta
-                           : dir == CASE_TITLE ? pyib_title_delta
-                                               : pyib_lower_delta;
+    const uint32_t *start = t->start;
+    const uint16_t *count = t->count;
+    const int32_t *delta = t->delta;
     int32_t lo = 0;
-    int32_t hi = (dir == CASE_UPPER   ? PYIB_UPPER_RANGES
-                  : dir == CASE_TITLE ? PYIB_TITLE_RANGES
-                                      : PYIB_LOWER_RANGES) -
-                 1;
+    int32_t hi = t->ranges - 1;
     while (lo <= hi) {
         int32_t mid = lo + (hi - lo) / 2;
         if (cp < start[mid]) {
@@ -1111,6 +1124,45 @@ double pyib_str_lower(double subject) {
 
 double pyib_str_upper(double subject) {
     return map_case_string(subject, true);
+}
+
+/* `s.casefold()`: Unicode full case folding, which is what `==` between two
+ * folded strings is for -- `"ß" == "SS"` is false and their folds are equal.
+ *
+ * Not `map_case_string` with a fourth direction, and the reason is the sigma
+ * rule that function exists to carry. Lowercasing U+03A3 depends on its
+ * neighbours; folding it does not -- both Σ and ς fold to σ, unconditionally --
+ * so a fold that went through `map_case_string` would be asking whether a
+ * character is at the end of a word in order to ignore the answer. Two plain
+ * passes are what folding actually is.
+ *
+ * The ASCII fast path is `lower`'s, and shares it rather than copying it:
+ * folding and lowercasing agree on every code point below 0x80, so a subject
+ * that clears `map_case_ascii` has the same answer either way. */
+double pyib_str_casefold(double subject) {
+    int32_t length = str_len(subject);
+    const char *source = str_ptr(subject);
+
+    char *ascii = map_case_ascii(source, length, false);
+    if (ascii != NULL) {
+        return pyib_str_adopt(ascii, length);
+    }
+
+    int32_t total = 0;
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        i += utf8_decode(source, length, i, &cp);
+        total += map_case(NULL, cp, CASE_FOLD);
+    }
+
+    char *buffer = pyib_str_alloc(total + 1);
+    int32_t out = 0;
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        i += utf8_decode(source, length, i, &cp);
+        out += map_case(buffer + out, cp, CASE_FOLD);
+    }
+    return pyib_str_adopt(buffer, total);
 }
 
 #define PYIB_UPPERCASE(cp) \

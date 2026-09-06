@@ -49,6 +49,15 @@ print("ΣΊΣΥΦΟΣ".lower(), "ﬁ".upper())
 print("ЖУРНАЛ".lower(), "журнал".upper())
 print("İ".lower() == "i̇")
 
+# Folding is not lowercasing. `ß` is the case that says so on its own: it
+# lowercases to itself and folds to `ss`, so the two answers differ for a
+# character `.lower()` leaves alone. The last line is what the difference is
+# *for* -- a caseless comparison that lowercasing gets wrong, since
+# `"MASSE".lower()` is `masse` and `"maße".lower()` is `maße`.
+print("ß".casefold(), "ß".lower())
+print("ﬀ".casefold(), "Σ".casefold(), "ς".casefold())
+print("MASSE".casefold() == "maße".casefold(), "MASSE".lower() == "maße".lower())
+
 # Subscripting and iteration count characters, not bytes. "café»" is 5
 # characters and 7 bytes, so a byte-based version disagrees on nearly all of it.
 w = "café»"

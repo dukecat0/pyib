@@ -9,7 +9,7 @@ the same source pyib is checked against. `tests/strings_utf8.py` compares
 built from a *different* Unicode version would show up as a test failure rather
 than as a handful of wrong characters.
 
-Two tables per direction (upper, lower, title):
+Two tables per direction (upper, lower, title, fold):
 
   * ranges of consecutive code points sharing one delta, which is how most of
     Unicode maps (Latin-1 and Greek are +/-32, Cyrillic +/-32 and +/-80), stored
@@ -36,12 +36,24 @@ def mappings(kind):
     `\u01c4` uppercases to itself but titlecases to `\u01c5` -- which is
     exactly the difference `str.title()` and `str.capitalize()` need and
     `str.upper()` would get wrong.
+
+    `fold` is Unicode's *full* case folding, which is what `str.casefold()`
+    performs and which is not `lower()` with a different table: `\u00df` folds to
+    `ss` where it lowercases to itself, and `\u1e9e` folds to `ss` where it
+    lowercases to `\u00df`. Asking CPython for it rather than reading CaseFolding.txt
+    keeps the same guarantee the other three have -- the table and the thing it
+    is checked against come from one source.
     """
     simple = []
     expansions = []
     for cp in range(MAX):
         ch = chr(cp)
-        mapped = ch.upper() if kind == "upper" else ch.title() if kind == "title" else ch.lower()
+        mapped = (
+            ch.upper() if kind == "upper"
+            else ch.title() if kind == "title"
+            else ch.casefold() if kind == "fold"
+            else ch.lower()
+        )
         if mapped == ch:
             continue
         if len(mapped) == 1:
@@ -184,6 +196,7 @@ def main():
     emit_direction("upper", out)
     emit_direction("lower", out)
     emit_direction("title", out)
+    emit_direction("fold", out)
     # Only U+03A3 lowercases differently depending on its neighbours, but
     # deciding that needs two whole-Unicode properties. See `final_sigma`.
     property_ranges("cased", cased, out)
