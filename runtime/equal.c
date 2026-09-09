@@ -235,6 +235,86 @@ int32_t pyib_value_cmp(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag)
 #define mix32 pyib_hash_mix32
 #define hash_double pyib_hash_double
 
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
+
+/* Hashing string *content*, for the lengths keys actually come in.
+ *
+ * What was here was FNV-1a, a byte at a time, and its cost is not the work but
+ * the shape: `hash = (hash ^ byte) * prime` is one dependent multiply per
+ * byte, which nothing can vectorise -- a 30-byte key is a 30-long dependency
+ * chain, ~90 cycles at 3 cycles a multiply, paid on every cold probe.
+ *
+ * On AArch64 the CRC extension (mandatory from ARMv8.1, present on every Apple
+ * silicon part, and enabled by both clangs this runtime is built with) turns
+ * the same scan into one instruction per eight bytes at single-cycle
+ * throughput: a 30-byte key is four CRCs and a tail. CRC alone is a weak
+ * mixer -- it is linear -- so the accumulator finishes through `mix32`, the
+ * splitmix finaliser the numeric hash already trusts, with the length folded
+ * in beside it.
+ *
+ * The portable path processes eight bytes a step into two independent 64-bit
+ * accumulators, giving the out-of-order core two dependency chains to overlap
+ * where FNV gave it one.
+ *
+ * Either way the answer is a function of the content and the seed alone,
+ * which is the whole of the equality obligation stated above: equal strings
+ * are byte-identical, so they hash alike. The seed folds in the tag, exactly
+ * as the FNV offset basis did, so a str and a Path of the same text still
+ * hash apart. */
+static uint32_t hash_bytes(const char *bytes, int32_t length, uint32_t seed) {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    uint32_t crc = seed;
+    int32_t i = 0;
+    for (; i + 8 <= length; i += 8) {
+        uint64_t word;
+        memcpy(&word, bytes + i, sizeof word);
+        crc = __crc32d(crc, word);
+    }
+    if (i + 4 <= length) {
+        uint32_t word;
+        memcpy(&word, bytes + i, sizeof word);
+        crc = __crc32w(crc, word);
+        i += 4;
+    }
+    if (i + 2 <= length) {
+        uint16_t word;
+        memcpy(&word, bytes + i, sizeof word);
+        crc = __crc32h(crc, word);
+        i += 2;
+    }
+    if (i < length) {
+        crc = __crc32b(crc, (uint8_t)bytes[i]);
+    }
+    return mix32(((uint64_t)(uint32_t)length << 32) | (uint64_t)crc);
+#else
+    uint64_t acc_a = (uint64_t)seed ^ 0x9e3779b97f4a7c15ULL;
+    uint64_t acc_b = (uint64_t)(uint32_t)length * 0xbf58476d1ce4e5b9ULL;
+    int32_t i = 0;
+    for (; i + 16 <= length; i += 16) {
+        uint64_t x;
+        uint64_t y;
+        memcpy(&x, bytes + i, sizeof x);
+        memcpy(&y, bytes + i + 8, sizeof y);
+        acc_a = (acc_a ^ x) * 0x9e3779b97f4a7c15ULL;
+        acc_a = (acc_a >> 29) | (acc_a << 35);
+        acc_b = (acc_b ^ y) * 0xbf58476d1ce4e5b9ULL;
+        acc_b = (acc_b >> 29) | (acc_b << 35);
+    }
+    if (i + 8 <= length) {
+        uint64_t x;
+        memcpy(&x, bytes + i, sizeof x);
+        acc_a = (acc_a ^ x) * 0x9e3779b97f4a7c15ULL;
+        i += 8;
+    }
+    for (; i < length; i++) {
+        acc_b = (acc_b ^ (uint8_t)bytes[i]) * 0xbf58476d1ce4e5b9ULL;
+    }
+    return mix32(acc_a ^ acc_b);
+#endif
+}
+
 /* Depth bound for the recursive arms.
  *
  * Python rejects a list or a dict as a key, so neither should arrive here at
@@ -292,10 +372,7 @@ static uint32_t hash_at(double value, int32_t tag, int32_t depth) {
         }
         const char *bytes = pyib_string_ptrs[index];
         int32_t length = pyib_string_lengths[index];
-        uint32_t hash = 2166136261u ^ (uint32_t)tag;
-        for (int32_t i = 0; i < length; i++) {
-            hash = (hash ^ (uint8_t)bytes[i]) * 16777619u;
-        }
+        uint32_t hash = hash_bytes(bytes, length, 2166136261u ^ (uint32_t)tag);
         /* 0 is the column's "not yet hashed" mark, so a string that hashes to
          * it takes 1 instead -- a function of the content like every other
          * answer here, which is all the equality obligation asks. */
@@ -309,11 +386,7 @@ static uint32_t hash_at(double value, int32_t tag, int32_t depth) {
     case PYIB_TAG_PATH: {
         const char *bytes = pyib_str_buffer(value);
         int32_t length = pyib_str_length(value);
-        uint32_t hash = 2166136261u ^ (uint32_t)tag;
-        for (int32_t i = 0; i < length; i++) {
-            hash = (hash ^ (uint8_t)bytes[i]) * 16777619u;
-        }
-        return hash;
+        return hash_bytes(bytes, length, 2166136261u ^ (uint32_t)tag);
     }
 
     case PYIB_TAG_LIST:

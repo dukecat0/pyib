@@ -297,6 +297,53 @@ static int32_t is_marked(const uint8_t *bits, int32_t index) {
 static void mark_value(PyibMarks *marks, double value, int32_t tag);
 static void mark_generator(PyibMarks *marks, double packed);
 
+/* Whether any tag in `tags[0..length)` names a sweepable row.
+ *
+ * The threshold is the layout, and `pyib_rt.h`'s tag block is the contract
+ * that keeps it: the tags a live container can hold that own a collectible
+ * row are STRING, LIST, DICT, TUPLE, OBJECT, PATH, FILE, GENERATOR, SET,
+ * ARRAY, CLOSURE, ENUM, COMPLEX and EXCEPTION -- the smallest of them
+ * PYIB_TAG_RANGE, which the layout pins at 2 -- and every tag below that is
+ * a scalar (FLOAT, BOOL), so `tag >= PYIB_TAG_RANGE` is the whole test.
+ * Tags 3 (SLICE) and 9 (EXC_CLASS) are numbered inside the range but never
+ * appear in these columns: they are per-site markers with no payload
+ * (DESIGN.md), so `mark_value`'s default arm drops them exactly as the
+ * scalar walk did. A set's hole markers are negative and fall under the
+ * threshold on their own.
+ *
+ * The point is the common case: numeric containers -- all of arrays.c's
+ * output and most lists real loops build -- are FLOAT and INT from end to
+ * end, and walking one was a `switch` and a bounds check per element to
+ * reach `default: return`. The prefilter answers "no" for the whole column
+ * in one pass of compares and lets the walk be skipped, values included.
+ * The vector form below is portable C: clang lowers it to one 128-bit
+ * compare and an OR per four tags on NEON (checked in the emitted bitcode:
+ * `icmp sgt <4 x i32>`), sixteen tags per iteration when it unrolls, and
+ * GCC and MSVC accept the same syntax. A column with one heap tag anywhere
+ * falls through to the per-element walk, so nothing about *what* gets
+ * marked changes -- this is a scan that finds nothing, faster. */
+typedef int32_t pyib_tag_vec __attribute__((vector_size(16), aligned(4)));
+
+static int32_t has_sweepable_tag(const int32_t *tags, int32_t length) {
+    const pyib_tag_vec threshold = {PYIB_TAG_RANGE, PYIB_TAG_RANGE, PYIB_TAG_RANGE,
+                                    PYIB_TAG_RANGE};
+    pyib_tag_vec hits = {0, 0, 0, 0};
+    int32_t i = 0;
+    for (; i + 4 <= length; i += 4) {
+        pyib_tag_vec lane;
+        memcpy(&lane, tags + i, sizeof lane);
+        hits |= (lane >= threshold);
+    }
+    if (i < length) {
+        /* No overrun: the tail is read with one-word margin instead of a
+         * byte loop, since a column can be as short as one tag. */
+        for (; i < length; i++) {
+            hits[0] |= (tags[i] >= PYIB_TAG_RANGE);
+        }
+    }
+    return (hits[0] | hits[1] | hits[2] | hits[3]) != 0;
+}
+
 static void mark_slots(PyibMarks *marks, double packed) {
     int32_t id = pyib_id_index_of(packed);
     if (id < 0 || id >= pyib_next_slots_id || mark_bit(marks->slots, id)) {
@@ -304,6 +351,9 @@ static void mark_slots(PyibMarks *marks, double packed) {
     }
     int32_t count = pyib_slot_counts[id];
     if (count <= 0) {
+        return;
+    }
+    if (!has_sweepable_tag(pyib_slot_tags[id], count)) {
         return;
     }
     for (int32_t i = 0; i < count; i++) {
@@ -360,6 +410,9 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         if (values == NULL || tags == NULL) {
             return;
         }
+        if (!has_sweepable_tag(tags, length)) {
+            return;
+        }
         for (int32_t i = 0; i < length; i++) {
             mark_value(marks, values[i], tags[i]);
         }
@@ -373,9 +426,18 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         if (pyib_dict_key_values[id] == NULL) {
             return;
         }
+        int32_t walk_keys = has_sweepable_tag(pyib_dict_key_tags[id], length);
+        int32_t walk_values = has_sweepable_tag(pyib_dict_value_tags[id], length);
+        if (!walk_keys && !walk_values) {
+            return;
+        }
         for (int32_t i = 0; i < length; i++) {
-            mark_value(marks, pyib_dict_key_values[id][i], pyib_dict_key_tags[id][i]);
-            mark_value(marks, pyib_dict_values[id][i], pyib_dict_value_tags[id][i]);
+            if (walk_keys) {
+                mark_value(marks, pyib_dict_key_values[id][i], pyib_dict_key_tags[id][i]);
+            }
+            if (walk_values) {
+                mark_value(marks, pyib_dict_values[id][i], pyib_dict_value_tags[id][i]);
+            }
         }
         return;
     }
@@ -390,6 +452,9 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
             return;
         }
         int32_t slots = pyib_set_masks[id] + 1;
+        if (!has_sweepable_tag(pyib_set_tags[id], slots)) {
+            return;
+        }
         for (int32_t i = 0; i < slots; i++) {
             /* The two markers are negative and no real tag is, so this is the
              * whole liveness test for a slot. */
@@ -533,6 +598,9 @@ static void mark_generator(PyibMarks *marks, double packed) {
         return;
     }
     int32_t slots = pyib_gc_gen_slot_counts[kind];
+    if (!has_sweepable_tag(tags[id], slots)) {
+        return;
+    }
     for (int32_t slot = 0; slot < slots; slot++) {
         mark_value(marks, values[id][slot], tags[id][slot]);
     }

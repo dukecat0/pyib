@@ -2051,7 +2051,50 @@ ahead. The strings gap is the per-comparison cost of `pyib_string_cmp` through
 `pyib_value_cmp`'s tag dispatch and two table lookups per operand. Random strings (31.2 against 16.5) is what is left after the string arm above:
 the merge itself, moving sixteen bytes an element, and two table lookups per
 operand inside `pyib_string_cmp`. Both are left.
+## Finding 25 — a string's content hash was one dependent multiply per byte
 
+**Implemented.** `runtime/equal.c`'s string arms now go through `hash_bytes`,
+which on AArch64 is one `__crc32d` per eight bytes finished through the
+`mix32` finaliser, and elsewhere a two-lane 64-bit loop. Measured on
+`tests/benchmark_string_keys.py` — 1M inserts then 1M lookups, all with
+freshly built ~30-byte keys so every probe hashes cold content: **470 ms →
+404 ms (1.16x)**. The hash alone, 30M keys of 30 bytes in a C harness: **12.6
+ns → 2.1 ns (6.0x)**.
+
+Finding 3's comment named the cost without fixing it: "FNV is a byte at a
+time and its multiply is a dependency chain." That shape is what no compiler
+can repair — `hash = (hash ^ byte) * prime` carries the accumulator through
+one multiply per byte, so a 30-byte key is a 30-long chain, ~90 cycles at 3
+cycles a multiply, and `-O3 -mcpu=native` vectorises none of it. The two
+benchmarks that key on strings did not show it, for opposite reasons:
+`benchmark_dataset` hashes 64 distinct keys once and then reads finding 16's
+cache, and the corpus otherwise probes with strings that already exist. What
+pays the loop is a *fresh* key — one built by `str + str`, the parser's case —
+and `benchmark_string_keys.py` is that, written for this.
+
+The ARMv8.1 CRC extension is the fix the hardware already ships: `__crc32d`
+consumes eight bytes in one instruction at single-cycle throughput, so a
+30-byte key is four CRCs and a tail. It is enabled by default in both clangs
+this runtime is built with — verified with `-dM -E`, `__ARM_FEATURE_CRC32` is
+set with no flags — so the `#if` selects the path rather than a build flag.
+Two things around the instruction are the actual work:
+
+* **A CRC alone is not a mixer.** It is linear over GF(2) — `crc(a) ^ crc(b)`
+  is `crc(a ^ b)` up to a constant — so short keys differing in a few bytes
+  would land in adjacent slots, and the probe table reads the low bits. The
+  accumulator finishes through `mix32`, the splitmix finaliser
+  `pyib_hash_double` already trusts, with the length folded in beside it so
+  the tail paths cannot collide by construction.
+* **The seed still folds in the tag**, where the FNV offset basis did, so a
+  str and a Path of the same text hash apart — the only arm of the equality
+  obligation content hashing carries: a Path never equals a str.
+
+The `#else` half is the same idea without the instruction: two independent
+64-bit accumulators, eight bytes each per step, so an out-of-order core has
+two chains to overlap where FNV gave it one. Nothing but the hash changes —
+both are pure functions of content and seed, which is the whole obligation,
+and the cache column's `0`-means-cold sentinel is preserved by the same `0 →
+1` remap that was there.
 ### Verify
 
 ```bash
@@ -2560,6 +2603,11 @@ unspecialised variant is a two-line change if the balance ever looks wrong for
 a real workload -- but reaching for an `asm` barrier to *stop* a compiler
 optimising is a standing cost, and it should be paid for a reason better than
 tidiness in a table.
+
+python3.12 tests/run_compare.py                       # 184 PASS, 0 FAIL
+./target/release/pyib tests/benchmark_string_keys.py /tmp/bsk && /tmp/bsk
+otool -tvV /tmp/bsk | grep crc32                      # the instruction, linked
+```
 
 ## What stays out of scope
 

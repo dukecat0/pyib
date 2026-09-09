@@ -406,6 +406,21 @@ fn emit_bitcode() {
     // query from the stub while pyib itself, linked against the archive, saw
     // the real module. The two builds of one runtime have to agree.
     let readline = readline_available();
+    // A Homebrew clang is keg-only and knows no SDK: DEVELOPER_DIR pointed at
+    // Command Line Tools that have been deleted makes every system header
+    // unfindable (`'stdlib.h' file not found`), which this loop surfaced as
+    // "pool.c failed" and a silent fall back to the archive -- the bitcode on
+    // disk was weeks stale while the archive was rebuilt from the same source.
+    // `xcrun --show-sdk-path` answers with the SDK xcodebuild would use, and
+    // the flag is inert on a clang that already finds its headers, so it is
+    // passed whenever xcrun answers rather than only on failure.
+    let sdk_path = Command::new("xcrun")
+        .args(["--show-sdk-path"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|path| !path.is_empty() && Path::new(path).is_dir());
     let mut entries = Vec::new();
     for source in RUNTIME_SOURCES {
         let stem = Path::new(source)
@@ -417,6 +432,10 @@ fn emit_bitcode() {
         let mut cmd = Command::new(&clang);
         cmd.args(["-O2", "-emit-llvm", "-c", "-Iruntime", source, "-o"]);
         cmd.arg(&output);
+        if let Some(ref sdk) = sdk_path {
+            cmd.arg("-isysroot");
+            cmd.arg(sdk);
+        }
         if let Some(ref inc) = tcl_inc {
             cmd.arg(format!("-I{inc}"));
             cmd.arg("-DHAVE_TCL=1");
