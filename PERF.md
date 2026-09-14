@@ -2609,6 +2609,53 @@ python3.12 tests/run_compare.py                       # 184 PASS, 0 FAIL
 otool -tvV /tmp/bsk | grep crc32                      # the instruction, linked
 ```
 
+## Finding 26 — ARM64 string scans left byte-wide work scalar or widened it
+
+**Implemented** in `runtime/strings.c`, using AArch64 NEON intrinsics.
+Character counting now accumulates in byte lanes, draining every 255 vectors;
+ASCII case mapping and all eleven string predicates handle sixteen bytes per
+block. Predicates resume the Unicode walker at the first non-ASCII block,
+carrying the cased/word state needed by `islower`, `isupper` and `istitle`.
+Case mapping retains the complete Unicode fallback, including final sigma.
+
+Reverse search filters sixteen candidate starts by two needle bytes before
+comparing candidates in descending order. The second anchor prefers a byte
+different from the first, so `aba` in a run of `a` does not defeat the filter.
+The search for that anchor is bounded, and all loads stay within legal starts.
+
+On an Apple M1 with clang 22, hot 1 KB ASCII buffers, best of five samples in
+a C harness linking the runtime with `-O2 -mcpu=native -flto`:
+
+| operation | before | after | speedup |
+| --- | ---: | ---: | ---: |
+| character count, uncached kernel | 83.6 ns | 12.7 ns | 6.6x |
+| uppercase, including buffer allocation/free | 583 ns | 58.9 ns | 9.9x |
+| reverse search, absent `aba` in repeated `a` | 592 ns | 121 ns | 4.9x |
+| `isascii` | 1369 ns | 30.9 ns | 44x |
+| `isalpha` | 5114 ns | 97.3 ns | 53x |
+
+These are operation timings, not whole-program gains. Repeated `len` on one
+string uses the existing cached count. Character counting keeps the old path
+below 64 bytes, case mapping below 16, and reverse search below 128 candidate
+starts. Non-ASCII work still pays for Unicode decoding and table lookup.
+
+The first reverse-search attempt lost badly on tiny literal needles: making
+the scalar scanner larger stopped clang from specialising its `memcmp`.
+Keeping the long scan in a separate non-inlined helper restored that
+specialisation. A first/last-byte filter also lost on `aba` versus repeated
+`a`; choosing a differing byte removed that failure mode. Short-search timings
+afterwards were close to baseline, with differences below one nanosecond in
+the measured 5- and 12-byte cases.
+
+`tests/string_simd.py` checks vector and accumulator boundaries, every ASCII
+byte, Unicode transitions, title-case state across blocks, embedded NULs,
+overlapping separators, and the reverse-search cutoff against CPython, also
+under GC stress. The Unicode case corpus passes all 9,316 inputs. An additional
+ASan/UBSan C harness checked page-end count/case buffers of lengths 0..8193 and
+both guarded edges for reverse scans of lengths 0..160, needles 0..66, and
+every `before` bound from -2 through length+2. The x86-64 path also passes
+compilation checks; execution measurements above are ARM64 only.
+
 ## What stays out of scope
 
 - The six remaining `pyib_deep_equal` calls from the native-integer work: 72 ms

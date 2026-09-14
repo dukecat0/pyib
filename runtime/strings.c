@@ -17,6 +17,8 @@
 
 #if defined(__SSE2__)
 #include <emmintrin.h>
+#elif defined(__aarch64__)
+#include <arm_neon.h>
 #endif
 
 #include <float.h>
@@ -355,12 +357,36 @@ void pyib_str_release(double packed) {
  * ASCII and two-byte alike: 1.3x at 32 bytes, 2.5x at 128, 3.9x at 1 KB and
  * above, and a fraction slower under 16, where the tail loop does all of it.
  *
- * Everything else keeps the plain loop, which is what this file did before and
- * what clang's own vectoriser already improves on ARM. The NEON equivalent is
- * the same three instructions -- `vcgtq_s8`, `vsubq_u8`, `vaddlvq_u8` -- and is
- * left undone rather than written blind: it could not be run here, and a wrong
- * one is a wrong string length rather than a slow one. */
+ * AArch64 uses the same byte accumulators with CMGT, SUB and UADDLV. Clang's
+ * auto-vectorised scalar loop widens every comparison to 32-bit lanes; keeping
+ * byte lanes until the reduction removes that work. The 255-chunk limit keeps
+ * every lane <=255 even for all-ASCII input. Small strings keep the plain loop
+ * below: the extra loop setup does not pay there. */
+#if defined(__aarch64__)
+static int32_t count_characters_neon(const char *bytes, int32_t length) {
+    int32_t at = 0;
+    int32_t chars = 0;
+    while (length - at >= 16) {
+        uint8x16_t counts = vdupq_n_u8(0);
+        int32_t chunks = (length - at) / 16;
+        if (chunks > 255) chunks = 255;
+        for (int32_t k = 0; k < chunks; k++, at += 16) {
+            int8x16_t chunk = vld1q_s8((const int8_t *)bytes + at);
+            counts = vsubq_u8(counts, vcgtq_s8(chunk, vdupq_n_s8(-65)));
+        }
+        chars += vaddlvq_u8(counts);
+    }
+    for (; at < length; at++) {
+        chars += (((unsigned char)bytes[at] & 0xC0) != 0x80);
+    }
+    return chars;
+}
+#endif
+
 static int32_t count_characters(const char *bytes, int32_t length) {
+#if defined(__aarch64__)
+    if (length >= 64) return count_characters_neon(bytes, length);
+#endif
     int32_t chars = 0;
     int32_t at = 0;
 #if defined(__SSE2__)
@@ -645,13 +671,73 @@ static int32_t str_search(const char *hay, int32_t hay_len, const char *needle,
     return -1;
 }
 
+#if defined(__aarch64__)
+/* Keep this out of the small scanner below: inlining the vector machinery
+ * makes that scanner too big for clang to specialise a short literal needle's
+ * memcmp into loads. The call is amortised over at least 128 candidate starts. */
+__attribute__((noinline))
+static int32_t str_rsearch_neon(const char *hay, const char *needle,
+                               int32_t needle_len, int32_t offset) {
+    const char first = needle[0];
+    /* Probe the rightmost positions directly: a trailing delimiter and short
+     * inputs should not pay vector setup. Every later load covers sixteen
+     * legal starts, so even the load of their last bytes stays inside hay. */
+    for (int32_t tried = 0; tried < 4 && offset >= 0; tried++, offset--) {
+        if (hay[offset] == first
+            && memcmp(hay + offset + 1, needle + 1, (size_t)(needle_len - 1)) == 0) {
+            return offset;
+        }
+    }
+    const uint8x16_t firsts = vdupq_n_u8((unsigned char)first);
+    /* Prefer an anchor different from the first byte. Testing both ends of
+     * "aba" in a run of 'a' rejects nothing. Limit this search so a long needle
+     * does not buy an unbounded preprocessing pass. */
+    int32_t probe = needle_len - 1;
+    if (needle[probe] == first) {
+        for (int32_t j = 1; j < needle_len && j < 16; j++) {
+            if (needle[j] != first) {
+                probe = j;
+                break;
+            }
+        }
+    }
+    const uint8x16_t probes = vdupq_n_u8((unsigned char)needle[probe]);
+    for (; offset >= 15; offset -= 16) {
+        int32_t base = offset - 15;
+        uint8x16_t hits = vceqq_u8(vld1q_u8((const uint8_t *)hay + base), firsts);
+        if (probe != 0) {
+            hits = vandq_u8(hits, vceqq_u8(
+                vld1q_u8((const uint8_t *)hay + base + probe), probes));
+        }
+        if (vmaxvq_u8(hits) == 0) continue;
+        /* Only blocks with a candidate need the scalar walk. Descending order
+         * preserves overlapping matches and avoids endian-specific lane masks. */
+        for (int32_t lane = 15; lane >= 0; lane--) {
+            int32_t candidate = base + lane;
+            if (hay[candidate] == first
+                && hay[candidate + probe] == needle[probe]
+                && memcmp(hay + candidate + 1, needle + 1,
+                          (size_t)(needle_len - 1)) == 0) {
+                return candidate;
+            }
+        }
+    }
+    for (; offset >= 0; offset--) {
+        if (hay[offset] == first
+            && memcmp(hay + offset + 1, needle + 1, (size_t)(needle_len - 1)) == 0) {
+            return offset;
+        }
+    }
+    return -1;
+}
+#endif
+
 /* The last offset at which `needle` starts at or before `before`, or -1 --
  * `str_search` scanning the other way, for `rsplit` and `rpartition`.
  *
- * Anchored on the needle's first byte like the forward scan, but with a plain
- * backward byte loop rather than `memchr`: `memrchr` is a GNU extension this
- * runtime does not otherwise depend on, and a byte compare per position is
- * still a world away from the `memcmp` call per position it replaces. */
+ * AArch64 filters long scans sixteen candidate starts at a time. Short inputs
+ * and other targets keep the backward byte loop: `memrchr` is a GNU extension
+ * this runtime does not otherwise depend on. */
 static int32_t str_rsearch(const char *hay, int32_t hay_len, const char *needle,
                            int32_t needle_len, int32_t before) {
     if (needle_len == 0) {
@@ -661,6 +747,9 @@ static int32_t str_rsearch(const char *hay, int32_t hay_len, const char *needle,
     if (start > hay_len - needle_len) {
         start = hay_len - needle_len;
     }
+#if defined(__aarch64__)
+    if (start >= 127) return str_rsearch_neon(hay, needle, needle_len, start);
+#endif
     const char first = needle[0];
     for (int32_t offset = start; offset >= 0; offset--) {
         if (hay[offset] == first
@@ -965,14 +1054,46 @@ static bool final_sigma(const char *source, int32_t length, int32_t after, bool 
  * mapping, no expansion in either table is reachable from a code point under
  * 0x80, and final sigma needs U+03A3. So the output length equals the input
  * length, the sizing pass has nothing to discover, and the mapping is a byte
- * test -- one pass, one allocation, and a loop the vectoriser can take.
+ * test -- one pass and one allocation. Its non-ASCII early exit prevents
+ * auto-vectorisation, so AArch64 handles full blocks explicitly below.
  *
  * The scan for a non-ASCII byte is folded into the same pass rather than run
  * first: bailing out mid-way costs one `free` on a path that then does the full
  * decode anyway, which is cheaper than reading every string twice to find out
  * that the common case was the common case.
  */
+#if defined(__aarch64__)
+static char *map_case_ascii_neon(const char *source, int32_t length, bool upper) {
+    char *buffer = pyib_str_alloc(length + 1);
+    int32_t i = 0;
+    const uint8x16_t first = vdupq_n_u8(upper ? 'a' : 'A');
+    for (; length - i >= 16; i += 16) {
+        uint8x16_t bytes = vld1q_u8((const uint8_t *)source + i);
+        if (vmaxvq_u8(bytes) >= 0x80) {
+            str_free(buffer);
+            return NULL;
+        }
+        uint8x16_t letters = vcleq_u8(vsubq_u8(bytes, first), vdupq_n_u8(25));
+        vst1q_u8((uint8_t *)buffer + i,
+                 veorq_u8(bytes, vandq_u8(letters, vdupq_n_u8(32))));
+    }
+    for (; i < length; i++) {
+        unsigned char byte = (unsigned char)source[i];
+        if (byte >= 0x80) {
+            str_free(buffer);
+            return NULL;
+        }
+        buffer[i] = upper ? (char)(byte >= 'a' && byte <= 'z' ? byte - 32 : byte)
+                          : (char)(byte >= 'A' && byte <= 'Z' ? byte + 32 : byte);
+    }
+    return buffer;
+}
+#endif
+
 static char *map_case_ascii(const char *source, int32_t length, bool upper) {
+#if defined(__aarch64__)
+    if (length >= 16) return map_case_ascii_neon(source, length, upper);
+#endif
     char *buffer = pyib_str_alloc(length + 1);
     for (int32_t i = 0; i < length; i++) {
         unsigned char byte = (unsigned char)source[i];
@@ -1214,9 +1335,89 @@ static double classify_string(double subject, pyib_str_class which) {
     int32_t length = str_len(subject);
     const char *source = str_ptr(subject);
 
+    /* Unlike the Unicode predicates, ASCII membership is a property of bytes.
+     * No decoder is needed, including for the scalar tail and other targets. */
+    int32_t i = 0;
+    if (which == IS_ASCII) {
+#if defined(__aarch64__)
+        for (; length - i >= 16; i += 16) {
+            if (vmaxvq_u8(vld1q_u8((const uint8_t *)source + i)) >= 0x80) return 0.0;
+        }
+#endif
+        for (; i < length; i++) {
+            if ((unsigned char)source[i] >= 0x80) return 0.0;
+        }
+        return 1.0;
+    }
+    /* Only isprintable remains vacuously true here. */
+    if (length == 0) return which == IS_PRINTABLE ? 1.0 : 0.0;
+
+    bool any_cased = false;
+    bool previous_cased = false;
+#if defined(__aarch64__)
+    /* Consume whole ASCII blocks, then resume the Unicode walk at exactly the
+     * first unconsumed byte. A non-ASCII block is not partially consumed: it
+     * can contain a multibyte code point or a Unicode titlecase letter. */
+    for (; length - i >= 16; i += 16) {
+        uint8x16_t bytes = vld1q_u8((const uint8_t *)source + i);
+        if (vmaxvq_u8(bytes) >= 0x80) break;
+        uint8x16_t valid;
+        switch (which) {
+        case IS_ALPHA:
+            valid = vcleq_u8(vsubq_u8(vorrq_u8(bytes, vdupq_n_u8(32)),
+                                     vdupq_n_u8('a')), vdupq_n_u8(25));
+            break;
+        case IS_DECIMAL:
+        case IS_DIGIT:
+        case IS_NUMERIC:
+            valid = vcleq_u8(vsubq_u8(bytes, vdupq_n_u8('0')), vdupq_n_u8(9));
+            break;
+        case IS_ALNUM:
+            valid = vorrq_u8(
+                vcleq_u8(vsubq_u8(vorrq_u8(bytes, vdupq_n_u8(32)),
+                                  vdupq_n_u8('a')), vdupq_n_u8(25)),
+                vcleq_u8(vsubq_u8(bytes, vdupq_n_u8('0')), vdupq_n_u8(9)));
+            break;
+        case IS_SPACE:
+            /* Python includes ASCII separators 0x1C..0x1F as whitespace. */
+            valid = vorrq_u8(vceqq_u8(bytes, vdupq_n_u8(' ')), vorrq_u8(
+                vcleq_u8(vsubq_u8(bytes, vdupq_n_u8(9)), vdupq_n_u8(4)),
+                vcleq_u8(vsubq_u8(bytes, vdupq_n_u8(28)), vdupq_n_u8(3))));
+            break;
+        case IS_PRINTABLE:
+            valid = vcleq_u8(vsubq_u8(bytes, vdupq_n_u8(32)), vdupq_n_u8(94));
+            break;
+        case IS_LOWER:
+        case IS_UPPER:
+        case IS_TITLE: {
+            uint8x16_t lower = vcleq_u8(vsubq_u8(bytes, vdupq_n_u8('a')), vdupq_n_u8(25));
+            uint8x16_t upper = vcleq_u8(vsubq_u8(bytes, vdupq_n_u8('A')), vdupq_n_u8(25));
+            uint8x16_t cased = vorrq_u8(lower, upper);
+            any_cased |= vmaxvq_u8(cased) != 0;
+            if (which == IS_TITLE) {
+                /* Lane 0 inherits the preceding block's final character;
+                 * every other lane inherits the character immediately left. */
+                uint8x16_t preceding = vextq_u8(
+                    vdupq_n_u8(previous_cased ? 255 : 0), cased, 15);
+                valid = vmvnq_u8(vorrq_u8(vandq_u8(upper, preceding),
+                                          vbicq_u8(lower, preceding)));
+                previous_cased = vgetq_lane_u8(cased, 15) != 0;
+            } else {
+                valid = vmvnq_u8(which == IS_LOWER ? upper : lower);
+            }
+            break;
+        }
+        default:
+            /* IS_ASCII returned above; keep the switch exhaustive. */
+            valid = vdupq_n_u8(255);
+            break;
+        }
+        if (vminvq_u8(valid) == 0) return 0.0;
+    }
+#endif
+
     if (which == IS_LOWER || which == IS_UPPER) {
-        bool any_cased = false;
-        for (int32_t i = 0; i < length;) {
+        for (; i < length;) {
             uint32_t cp;
             i += utf8_decode(source, length, i, &cp);
             bool upper = PYIB_UPPERCASE(cp);
@@ -1238,9 +1439,7 @@ static double classify_string(double subject, pyib_str_class which) {
     }
 
     if (which == IS_TITLE) {
-        bool any_cased = false;
-        bool previous_cased = false;
-        for (int32_t i = 0; i < length;) {
+        for (; i < length;) {
             uint32_t cp;
             i += utf8_decode(source, length, i, &cp);
             bool upper = PYIB_UPPERCASE(cp);
@@ -1265,12 +1464,7 @@ static double classify_string(double subject, pyib_str_class which) {
         return any_cased ? 1.0 : 0.0;
     }
 
-    /* `isascii` and `isprintable` are vacuously true on the empty string; the
-     * rest need at least one character. */
-    if (length == 0) {
-        return (which == IS_ASCII || which == IS_PRINTABLE) ? 1.0 : 0.0;
-    }
-    for (int32_t i = 0; i < length;) {
+    for (; i < length;) {
         uint32_t cp;
         i += utf8_decode(source, length, i, &cp);
         if (!class_holds(cp, which)) {
