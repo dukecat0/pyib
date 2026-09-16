@@ -1440,10 +1440,10 @@ fn compile_units_inner(
     state.int_functions =
         int_specialize::declare(state.context, &state.module, &ir_program, &int_units);
     for name in &int_units {
-        let Some(func) = ir_program.func(name) else {
+        let (Some(func), Some(tags)) = (ir_program.func(name), ir_program.tags(name)) else {
             continue;
         };
-        int_specialize::emit(&mut state, name, func, &integer_ops(name))?;
+        int_specialize::emit(&mut state, name, func, tags, &integer_ops(name))?;
     }
 
     for unit in units {
@@ -2038,4 +2038,3 @@ pub(crate) fn emit_trap<'ctx>(
     state.builder.build_unreachable().map_err(builder_error)?;
     Ok(())
 }
-

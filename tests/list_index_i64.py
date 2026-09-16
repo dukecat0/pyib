@@ -12,9 +12,9 @@
 #   * a float element, which is equal to an int of the same value
 #   * a write, whose stored tag decides what comes back out
 #
-# The list is a parameter in each case, which is the shape that motivated the
-# work: element types do not cross a parameter boundary, so the element arrives
-# tagged and the comparison is a runtime call.
+# The list is a parameter in each case. A parameter used with both integer and
+# mixed-list callers has no element type and keeps the runtime comparison; a
+# parameter with only integer-list callers enters the native i64 path.
 
 
 def count_zeros(xs, n):
@@ -57,6 +57,29 @@ def swap_ends(xs, n):
     return n
 
 
+# These two have only integer-list callers, so ParamElems proves each
+# subscript is an int. The i64 variant should carry that element natively:
+# arithmetic and ordering are the two uses a dynamically tagged element cannot
+# enter without falling back to the ordinary emitter.
+def weighted_sum(xs, n):
+    total = 0
+    i = 0
+    while i < n:
+        total = total + xs[i] * (i + 1)
+        i = i + 1
+    return total
+
+
+def count_below(xs, n, limit):
+    total = 0
+    i = 0
+    while i < n:
+        if xs[i] < limit:
+            total = total + 1
+        i = i + 1
+    return total
+
+
 numbers = [0, 1, 0, 2, 0]
 print(count_zeros(numbers, 5))
 print(last_is(numbers, 0), last_is(numbers, 1))
@@ -85,3 +108,10 @@ while k < 4:
     k = k + 1
 print(last_is(built, 6), built[-1], built[-4])
 print(count_zeros(built, 4))
+
+typed = [3, -1, 4, 2]
+print(weighted_sum(typed, 4))
+print(
+    count_below([3, -1, 4, 2], 4, 3),
+    count_below([3, -1, 4, 2], 4, -1),
+)

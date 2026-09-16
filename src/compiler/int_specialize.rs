@@ -62,12 +62,12 @@ use std::collections::HashMap as StdHashMap;
 //     under a generation, exact well under 2^53, so `fptosi` at the call site
 //     and a mask here recover it without a second signature.
 //
-//     The element does **not**. A list's element type does not survive a
-//     parameter boundary (Task 11's follow-up), so `xs[i]` yields the
-//     `(payload, tag)` pair the tagged path loads, and the only thing the
-//     subset does with one is compare it -- through `pyib_deep_equal`, the same
-//     call the tagged path makes. Arithmetic on an element stays out until an
-//     element type can be proved. `subscript_uses_ok` enforces exactly that.
+//     An element whose type is proved `Int` or `Bool` enters the i64 domain:
+//     the payload column still holds a `double`, so the load converts it once
+//     and arithmetic, ordering and carried values stay native after that. An
+//     element with no proved type remains a `(payload, tag)` pair and may only
+//     take equality through `pyib_deep_equal`. `subscript_uses_ok` enforces the
+//     latter restriction without holding the typed case back.
 //
 //     An out-of-range index *raises* IndexError where the program models
 //     exceptions, which this subset has no state to do, so subscripts are
@@ -149,19 +149,19 @@ fn eligible(
     // be carried and passed, and every arm that computes still asks `is_int`.
     let is_list = |value: ir::ValueId| tags.tag(value) == ir::tags::Tag::List;
     let carried = |value: ir::ValueId| is_int_or_bool(value) || is_list(value);
-    // What a `Subscript` produced. These stay tagged -- a payload and a runtime
-    // tag -- so they have no i64 form, and `subscript_uses_ok` is what keeps
-    // one from reaching anything but an equality test.
-    let subscripts: HashSet<ir::ValueId> = func
+    // A subscript whose element type is known enters the ordinary i64 value
+    // domain. Only the unresolved ones stay tagged and need their uses limited
+    // to equality.
+    let dynamic_subscripts: HashSet<ir::ValueId> = func
         .blocks
         .iter()
         .flat_map(|block| block.insts.iter())
         .filter_map(|inst| match inst {
-            ir::Inst::Subscript { dst, .. } => Some(*dst),
+            ir::Inst::Subscript { dst, .. } if !is_int_or_bool(*dst) => Some(*dst),
             _ => None,
         })
         .collect();
-    if !subscript_uses_ok(func, &subscripts) {
+    if !subscript_uses_ok(func, &dynamic_subscripts) {
         return false;
     }
     let mut return_kind: Option<ir::tags::Tag> = None;
@@ -224,11 +224,13 @@ fn eligible(
                 // one would want the runtime's comparison helper and a second
                 // value domain to feed it, so it stays out.
                 ir::Inst::Cmp { op, lhs, rhs, .. } => {
-                    if subscripts.contains(lhs) || subscripts.contains(rhs) {
+                    if dynamic_subscripts.contains(lhs) || dynamic_subscripts.contains(rhs) {
                         matches!(op, CmpOp::Eq | CmpOp::Ne)
                             && [lhs, rhs]
                                 .iter()
-                                .all(|value| subscripts.contains(value) || is_int_or_bool(**value))
+                                .all(|value| {
+                                    dynamic_subscripts.contains(value) || is_int_or_bool(**value)
+                                })
                     } else {
                         matches!(
                             op,
@@ -334,15 +336,14 @@ fn eligible(
     true
 }
 
-/// Whether every use of a list element is one the subset can emit.
+/// Whether every use of a dynamically typed list element is one the subset can
+/// emit.
 ///
-/// A `Subscript` yields the `(payload, tag)` pair the tagged path loads, not an
-/// i64 -- nothing proves an element is an int, because element types do not
-/// cross a parameter boundary. So such a value may appear in exactly one place:
-/// as an operand of an equality test, which becomes the `pyib_deep_equal` call
-/// the tagged path would have made anyway. Anywhere else -- arithmetic, a
-/// store, an argument, a return, an edge -- it would need an i64 form it does
-/// not have.
+/// A subscript whose inferred tag is `Int` or `Bool` has an i64 form and is not
+/// in `subscripts`. Every value that is in the set remains the `(payload, tag)`
+/// pair the tagged path loads, so it may appear only as an operand of an
+/// equality test, which becomes the same `pyib_deep_equal` call. Anywhere else
+/// it would need an i64 form it does not have.
 ///
 /// A separate walk rather than a clause in each arm of `eligible`, because the
 /// question is about a value's *uses* and the arms are about its definition.
@@ -586,6 +587,7 @@ pub(crate) fn emit<'ctx>(
     state: &mut CompilerState<'ctx>,
     name: &str,
     func: &ir::Func,
+    tags: &ir::tags::TagInfo,
     integer_ops: &HashSet<usize>,
 ) -> Result<(), String> {
     let variant = state
@@ -700,9 +702,9 @@ pub(crate) fn emit<'ctx>(
 
     let mut values: StdHashMap<ir::ValueId, IntValue<'ctx>> = StdHashMap::new();
     let mut conditions: StdHashMap<ir::ValueId, IntValue<'ctx>> = StdHashMap::new();
-    // List elements, which have no i64 form: a payload and the tag the table
-    // held beside it, exactly as the tagged path loads them. `eligible` has
-    // already established the only consumer is an equality test.
+    // Dynamically typed list elements, which have no i64 form: a payload and
+    // the tag the table held beside it, exactly as the tagged path loads them.
+    // Typed integer and bool elements go directly into `values` instead.
     let mut elements: StdHashMap<ir::ValueId, RuntimeValue<'ctx>> = StdHashMap::new();
     for block in &func.blocks {
         for param in &block.params {
@@ -961,19 +963,35 @@ pub(crate) fn emit<'ctx>(
                     )?;
                     let value_ptr =
                         emit_element_ptr(state, state.list_value_ptrs_ptr, table, offset, true)?;
-                    let tag_ptr =
-                        emit_element_ptr(state, state.list_tag_ptrs_ptr, table, offset, false)?;
                     let payload = state
                         .builder
                         .build_load(state.f64_type, value_ptr, "i64_list_value")
                         .map_err(builder_error)?
                         .into_float_value();
-                    let tag = state
-                        .builder
-                        .build_load(state.i32_type, tag_ptr, "i64_list_tag")
-                        .map_err(builder_error)?
-                        .into_int_value();
-                    elements.insert(*dst, RuntimeValue::new(payload, tag));
+                    if matches!(
+                        tags.tag(*dst),
+                        ir::tags::Tag::Int | ir::tags::Tag::Bool
+                    ) {
+                        let value = state
+                            .builder
+                            .build_float_to_signed_int(payload, i64_type, "i64_list_int")
+                            .map_err(builder_error)?;
+                        values.insert(*dst, value);
+                    } else {
+                        let tag_ptr = emit_element_ptr(
+                            state,
+                            state.list_tag_ptrs_ptr,
+                            table,
+                            offset,
+                            false,
+                        )?;
+                        let tag = state
+                            .builder
+                            .build_load(state.i32_type, tag_ptr, "i64_list_tag")
+                            .map_err(builder_error)?
+                            .into_int_value();
+                        elements.insert(*dst, RuntimeValue::new(payload, tag));
+                    }
                 }
                 ir::Inst::SetSubscript { container, index, value } => {
                     let id = lookup_int(&values, *container, name)?;
