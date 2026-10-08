@@ -2827,6 +2827,71 @@ module beyond its original context handle and rejecting JIT arguments/entries
 before transfer. See DESIGN.md's current compiler/backend boundary for the
 ownership diagram.
 
+## Finding 29 — integer GC scans missed the numeric fast path
+
+**Implemented.** `runtime/collect.c` now scans tag columns in 32-element blocks,
+skips INT and None as well as FLOAT/BOOL, and walks only blocks that might
+contain references. Previously the SIMD prefilter accepted every tag at or
+above RANGE (2), which includes INT (18) and None (10). A million-element
+integer list therefore paid for both the prefilter and a million calls into
+the marker. One reference in a float list likewise forced a second walk of
+the entire column.
+
+The collector also reuses one geometrically grown buffer for its eleven mark
+bitmaps instead of eleven allocations and frees per collection. It clears the
+used bytes every pass, preserving reclamation across row reuse and changing
+bitmap offsets. A failed growth skips collection while preserving the old
+buffer and allocation debt. Scalar values are no longer converted to handles;
+set holes and unset attributes are rejected before loading their payloads.
+
+Direct C runtime measurements on WSL x86-64, Clang 21, `-O2 -flto`, LLD:
+median of nine interleaved before/after process pairs, in microseconds per pass.
+Lists have one million elements except the small-heap case (one empty list).
+Sparse references occur every 4,096 elements; dense references all name the
+same retained string. Each process times 200 passes, or 200,000 for small heaps.
+Setup and process startup are excluded.
+
+| workload | before (us) | after (us) | speedup |
+|---|---:|---:|---:|
+| Small heap | 0.085 | 0.007 | ~12x |
+| Float list | 96.671 | 86.601 | 1.12x |
+| Integer list | 1138.324 | 88.461 | 12.87x |
+| Sparse references | 1134.572 | 90.591 | 12.52x |
+| Dense references | 1455.581 | 1369.323 | 1.06x |
+| None list | 1119.002 | 87.678 | 12.76x |
+| Integer list + 4,096 garbage lists per pass | 1155.344 | 119.398 | 9.68x |
+
+The final row includes allocation, marking and sweeping. These are collector
+workloads, not whole-application speedups. The existing
+`tests/benchmark_gc_scan.py` runs its loop inside `main()`, where the compiler
+does not emit GC safepoints; it cannot establish collector performance.
+
+Reproduce with a saved copy of the old collector (substitute the appropriate
+pre-change revision for `<before>`):
+
+```bash
+git show <before>:runtime/collect.c > target/gc-baseline-collect.c
+LDFLAGS=-fuse-ld=lld python3.12 tests/gc/bench.py \
+  --build baseline --collector target/gc-baseline-collect.c
+LDFLAGS=-fuse-ld=lld python3.12 tests/gc/bench.py \
+  --build current --compare baseline --runs 9
+PYIB_SANITIZE=1 LDFLAGS=-fuse-ld=lld python3.12 tests/fuzz_gc.py
+CC=gcc python3.12 tests/fuzz_gc.py
+```
+
+Omit `LDFLAGS` when the default linker supports LTO. Correctness checks passed
+with Clang's ASan/UBSan/float-cast-overflow instrumentation and with GCC, each
+both normally and under GC stress. They cover exact-sized, unaligned tag
+columns of lengths 0 through 65, every reference position, poisoned set holes
+and unset attributes, cycles, array views, generator/exception registrations,
+all eleven swept tables, repeated row reuse, and failed bitmap growth/retry.
+The full compiler build and differential suite could not be run locally:
+this WSL installation lacks the LLVM 22 required by the current Cargo config.
+
+The collector remains recursive, non-moving and limited to compiler-proven
+safepoints. These changes do not add collection inside arbitrary functions or
+remove full-table sweep costs after a large historical heap peak.
+
 ## What stays out of scope
 
 - The six remaining `pyib_deep_equal` calls from the native-integer work: 72 ms

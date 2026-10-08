@@ -297,51 +297,59 @@ static int32_t is_marked(const uint8_t *bits, int32_t index) {
 static void mark_value(PyibMarks *marks, double value, int32_t tag);
 static void mark_generator(PyibMarks *marks, double packed);
 
-/* Whether any tag in `tags[0..length)` names a sweepable row.
- *
- * The threshold is the layout, and `pyib_rt.h`'s tag block is the contract
- * that keeps it: the tags a live container can hold that own a collectible
- * row are STRING, LIST, DICT, TUPLE, OBJECT, PATH, FILE, GENERATOR, SET,
- * ARRAY, CLOSURE, ENUM, COMPLEX and EXCEPTION -- the smallest of them
- * PYIB_TAG_RANGE, which the layout pins at 2 -- and every tag below that is
- * a scalar (FLOAT, BOOL), so `tag >= PYIB_TAG_RANGE` is the whole test.
- * Tags 3 (SLICE) and 9 (EXC_CLASS) are numbered inside the range but never
- * appear in these columns: they are per-site markers with no payload
- * (DESIGN.md), so `mark_value`'s default arm drops them exactly as the
- * scalar walk did. A set's hole markers are negative and fall under the
- * threshold on their own.
- *
- * The point is the common case: numeric containers -- all of arrays.c's
- * output and most lists real loops build -- are FLOAT and INT from end to
- * end, and walking one was a `switch` and a bounds check per element to
- * reach `default: return`. The prefilter answers "no" for the whole column
- * in one pass of compares and lets the walk be skipped, values included.
- * The vector form below is portable C: clang lowers it to one 128-bit
- * compare and an OR per four tags on NEON (checked in the emitted bitcode:
- * `icmp sgt <4 x i32>`), sixteen tags per iteration when it unrolls, and
- * GCC and MSVC accept the same syntax. A column with one heap tag anywhere
- * falls through to the per-element walk, so nothing about *what* gets
- * marked changes -- this is a scan that finds nothing, faster. */
+/* Trace tag columns in small blocks. Scalar-only blocks never read payloads
+ * or call mark_value; a reference in one block does not make us walk the rest
+ * of a large numeric column again. INT (18) and None (10) must be excluded
+ * explicitly: unlike FLOAT and BOOL, they are above RANGE (2).
+ * Other non-heap markers may pass this conservative filter; mark_value's
+ * switch still decides what owns a row. Negative set holes fail the filter. */
 typedef int32_t pyib_tag_vec __attribute__((vector_size(16), aligned(4)));
 
-static int32_t has_sweepable_tag(const int32_t *tags, int32_t length) {
+static int32_t may_trace_tag(int32_t tag) {
+    return tag >= PYIB_TAG_RANGE && tag != PYIB_TAG_INT && tag != PYIB_TAG_NONE;
+}
+
+static pyib_tag_vec trace_lanes(pyib_tag_vec lane) {
     const pyib_tag_vec threshold = {PYIB_TAG_RANGE, PYIB_TAG_RANGE, PYIB_TAG_RANGE,
                                     PYIB_TAG_RANGE};
-    pyib_tag_vec hits = {0, 0, 0, 0};
-    int32_t i = 0;
-    for (; i + 4 <= length; i += 4) {
-        pyib_tag_vec lane;
-        memcpy(&lane, tags + i, sizeof lane);
-        hits |= (lane >= threshold);
+    const pyib_tag_vec ints = {PYIB_TAG_INT, PYIB_TAG_INT, PYIB_TAG_INT, PYIB_TAG_INT};
+    const pyib_tag_vec none = {PYIB_TAG_NONE, PYIB_TAG_NONE, PYIB_TAG_NONE, PYIB_TAG_NONE};
+    return (lane >= threshold) & (lane != ints) & (lane != none);
+}
+
+static void mark_element(PyibMarks *marks, const double *values,
+                         const int32_t *tags, int32_t index) {
+    int32_t tag = tags[index];
+    /* Set holes and unassigned object slots have uninitialized payloads.
+     * Reject them before loading the value, including inside mixed blocks. */
+    if (may_trace_tag(tag) && tag != PYIB_TAG_UNSET) {
+        mark_value(marks, values[index], tag);
     }
-    if (i < length) {
-        /* No overrun: the tail is read with one-word margin instead of a
-         * byte loop, since a column can be as short as one tag. */
-        for (; i < length; i++) {
-            hits[0] |= (tags[i] >= PYIB_TAG_RANGE);
+}
+
+static void mark_values(PyibMarks *marks, const double *values,
+                        const int32_t *tags, int32_t length) {
+    int32_t i = 0;
+    for (; length - i >= 32; i += 32) {
+        pyib_tag_vec hits = {0, 0, 0, 0};
+        for (int32_t j = 0; j < 32; j += 4) {
+            pyib_tag_vec lane;
+            memcpy(&lane, tags + i + j, sizeof lane);
+            hits |= trace_lanes(lane);
+        }
+        if ((hits[0] | hits[1] | hits[2] | hits[3]) == 0) {
+            continue;
+        }
+        for (int32_t j = i; j < i + 32; j += 4) {
+            mark_element(marks, values, tags, j);
+            mark_element(marks, values, tags, j + 1);
+            mark_element(marks, values, tags, j + 2);
+            mark_element(marks, values, tags, j + 3);
         }
     }
-    return (hits[0] | hits[1] | hits[2] | hits[3]) != 0;
+    for (; i < length; i++) {
+        mark_element(marks, values, tags, i);
+    }
 }
 
 static void mark_slots(PyibMarks *marks, double packed) {
@@ -353,12 +361,7 @@ static void mark_slots(PyibMarks *marks, double packed) {
     if (count <= 0) {
         return;
     }
-    if (!has_sweepable_tag(pyib_slot_tags[id], count)) {
-        return;
-    }
-    for (int32_t i = 0; i < count; i++) {
-        mark_value(marks, pyib_slot_values[id][i], pyib_slot_tags[id][i]);
-    }
+    mark_values(marks, pyib_slot_values[id], pyib_slot_tags[id], count);
 }
 
 /* An exception instance: its message, its args tuple, and whatever it was
@@ -391,7 +394,9 @@ static void mark_exception(PyibMarks *marks, int32_t instance) {
 }
 
 static void mark_value(PyibMarks *marks, double value, int32_t tag) {
-    int32_t id = pyib_id_index_of(value);
+    /* Convert only heap payloads. Scalar roots and mixed blocks can contain
+     * NaN, infinity or negative numbers, none of which is an unsigned id. */
+    int32_t id;
     switch (tag) {
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
@@ -401,6 +406,7 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
      * that marked nothing: the row was swept at the first safepoint and the
      * next call through it read a recycled list. */
     case PYIB_TAG_CLOSURE: {
+        id = pyib_id_index_of(value);
         if (id < 0 || id >= pyib_next_list_id || mark_bit(marks->lists, id)) {
             return;
         }
@@ -410,15 +416,11 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         if (values == NULL || tags == NULL) {
             return;
         }
-        if (!has_sweepable_tag(tags, length)) {
-            return;
-        }
-        for (int32_t i = 0; i < length; i++) {
-            mark_value(marks, values[i], tags[i]);
-        }
+        mark_values(marks, values, tags, length);
         return;
     }
     case PYIB_TAG_DICT: {
+        id = pyib_id_index_of(value);
         if (id < 0 || id >= pyib_next_dict_id || mark_bit(marks->dicts, id)) {
             return;
         }
@@ -426,25 +428,15 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         if (pyib_dict_key_values[id] == NULL) {
             return;
         }
-        int32_t walk_keys = has_sweepable_tag(pyib_dict_key_tags[id], length);
-        int32_t walk_values = has_sweepable_tag(pyib_dict_value_tags[id], length);
-        if (!walk_keys && !walk_values) {
-            return;
-        }
-        for (int32_t i = 0; i < length; i++) {
-            if (walk_keys) {
-                mark_value(marks, pyib_dict_key_values[id][i], pyib_dict_key_tags[id][i]);
-            }
-            if (walk_values) {
-                mark_value(marks, pyib_dict_values[id][i], pyib_dict_value_tags[id][i]);
-            }
-        }
+        mark_values(marks, pyib_dict_key_values[id], pyib_dict_key_tags[id], length);
+        mark_values(marks, pyib_dict_values[id], pyib_dict_value_tags[id], length);
         return;
     }
     /* Walked by slot, holes included, because that is where a set's members
      * live -- there is no insertion array beside the table the way a dict has
      * one. See runtime/sets.c. */
     case PYIB_TAG_SET: {
+        id = pyib_id_index_of(value);
         if (id < 0 || id >= pyib_next_set_id || mark_bit(marks->sets, id)) {
             return;
         }
@@ -452,17 +444,7 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
             return;
         }
         int32_t slots = pyib_set_masks[id] + 1;
-        if (!has_sweepable_tag(pyib_set_tags[id], slots)) {
-            return;
-        }
-        for (int32_t i = 0; i < slots; i++) {
-            /* The two markers are negative and no real tag is, so this is the
-             * whole liveness test for a slot. */
-            if (pyib_set_tags[id][i] < 0) {
-                continue;
-            }
-            mark_value(marks, pyib_set_keys[id][i], pyib_set_tags[id][i]);
-        }
+        mark_values(marks, pyib_set_keys[id], pyib_set_tags[id], slots);
         return;
     }
     /* An array holds no pyib values -- its elements are a dense buffer of one C
@@ -472,6 +454,7 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
      * reading freed memory. Marking base-through-view is the whole of what
      * keeps `b = a[1:]` safe after `a` goes out of scope. */
     case PYIB_TAG_ARRAY: {
+        id = pyib_id_index_of(value);
         if (id < 0 || id >= pyib_next_array_id || mark_bit(marks->arrays, id)) {
             return;
         }
@@ -489,6 +472,7 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
     case PYIB_TAG_STRING:
     case PYIB_TAG_PATH:
     case PYIB_TAG_FILE:
+        id = pyib_id_index_of(value);
         /* All three carry a string id: a Path is its text, and an open file is
          * a snapshot of its contents. See TAG_FILE in src/compiler/types.rs. */
         if (id < 0 || id >= pyib_next_string_id) {
@@ -497,6 +481,7 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         mark_bit(marks->strings, id);
         return;
     case PYIB_TAG_OBJECT:
+        id = pyib_id_index_of(value);
         /* Instances are traced and now swept, like the other four tables: the
          * object bitmap records the mark, and a row left unmarked after the
          * trace is released below. Marking the row before its storage is also
@@ -515,6 +500,7 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         mark_slots(marks, pyib_object_attrs[id]);
         return;
     case PYIB_TAG_RANGE:
+        id = pyib_id_index_of(value);
         /* Marked, not walked: a range holds start, end and step and no ids, so
          * there is nothing here to recurse into. */
         if (id >= 0 && id < pyib_next_range_id) {
@@ -522,6 +508,7 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         }
         return;
     case PYIB_TAG_COMPLEX:
+        id = pyib_id_index_of(value);
         /* The same answer as a range's: two numbers and a row, nothing to
          * walk. */
         if (id >= 0 && id < pyib_next_complex_id) {
@@ -529,7 +516,7 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         }
         return;
     case PYIB_TAG_EXCEPTION:
-        mark_exception(marks, id);
+        mark_exception(marks, pyib_id_index_of(value));
         return;
     case PYIB_TAG_GENERATOR:
         /* Takes the whole payload rather than the index: the generation above
@@ -598,12 +585,7 @@ static void mark_generator(PyibMarks *marks, double packed) {
         return;
     }
     int32_t slots = pyib_gc_gen_slot_counts[kind];
-    if (!has_sweepable_tag(tags[id], slots)) {
-        return;
-    }
-    for (int32_t slot = 0; slot < slots; slot++) {
-        mark_value(marks, values[id][slot], tags[id][slot]);
-    }
+    mark_values(marks, values[id], tags[id], slots);
 }
 
 static void mark_roots(PyibMarks *marks) {
@@ -842,61 +824,68 @@ static int32_t sweep(PyibMarks *marks) {
     return live;
 }
 
-static uint8_t *bitmap(int32_t rows) {
+static size_t bitmap_size(int32_t rows) {
     size_t bytes = (size_t)(rows > 0 ? rows : 1);
-    bytes = (bytes + 7) / 8;
-    return (uint8_t *)calloc(bytes, 1);
+    return (bytes + 7) / 8;
 }
+
+/* Scratch storage follows table high-water sizes, just like the tables. Reuse
+ * one allocation instead of allocating and freeing eleven maps per collection.
+ * Marks are cleared over the current extent on every pass, including after a
+ * failed growth attempt, so recycled rows never inherit an old mark. */
+static uint8_t *pyib_gc_bits = NULL;
+static size_t pyib_gc_bits_capacity = 0;
 
 /* Trace and sweep once. Nothing is incremental and nothing moves, so there is
  * no barrier anywhere in the compiled program -- the whole cost is here. */
 static void collect(void) {
-    PyibMarks marks;
-    marks.lists = bitmap(pyib_next_list_id);
-    marks.dicts = bitmap(pyib_next_dict_id);
-    marks.sets = bitmap(pyib_next_set_id);
-    marks.arrays = bitmap(pyib_next_array_id);
-    marks.strings = bitmap(pyib_next_string_id);
-    marks.slots = bitmap(pyib_next_slots_id);
-    marks.objects = bitmap(pyib_next_object_id);
-    marks.ranges = bitmap(pyib_next_range_id);
-    marks.complexes = bitmap(pyib_next_complex_id);
-    marks.exceptions = bitmap(pyib_gc_next_exc_id != NULL ? *pyib_gc_next_exc_id : 0);
-    marks.generators = bitmap(pyib_gc_gen_next_id != NULL ? *pyib_gc_gen_next_id : 0);
-    if (marks.lists == NULL || marks.dicts == NULL || marks.sets == NULL
-        || marks.arrays == NULL || marks.strings == NULL || marks.slots == NULL
-        || marks.objects == NULL || marks.ranges == NULL || marks.complexes == NULL || marks.exceptions == NULL
-        || marks.generators == NULL) {
-        /* No bitmap, no mark, and sweeping without one would free everything.
-         * Skipping the collection leaks; that is the safe direction. */
-        free(marks.lists);
-        free(marks.dicts);
-        free(marks.sets);
-        free(marks.arrays);
-        free(marks.strings);
-        free(marks.slots);
-        free(marks.objects);
-        free(marks.ranges);
-        free(marks.complexes);
-        free(marks.exceptions);
-        free(marks.generators);
-        return;
+    const size_t sizes[] = {
+        bitmap_size(pyib_next_list_id),
+        bitmap_size(pyib_next_dict_id),
+        bitmap_size(pyib_next_set_id),
+        bitmap_size(pyib_next_array_id),
+        bitmap_size(pyib_next_string_id),
+        bitmap_size(pyib_next_slots_id),
+        bitmap_size(pyib_next_object_id),
+        bitmap_size(pyib_next_range_id),
+        bitmap_size(pyib_next_complex_id),
+        bitmap_size(pyib_gc_next_exc_id != NULL ? *pyib_gc_next_exc_id : 0),
+        bitmap_size(pyib_gc_gen_next_id != NULL ? *pyib_gc_gen_next_id : 0),
+    };
+    size_t bytes = 0;
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        bytes += sizes[i];
     }
+    if (bytes > pyib_gc_bits_capacity) {
+        size_t capacity = pyib_gc_bits_capacity ? pyib_gc_bits_capacity : 128;
+        while (capacity < bytes) {
+            capacity = capacity <= SIZE_MAX / 2 ? capacity * 2 : bytes;
+        }
+        uint8_t *grown = (uint8_t *)realloc(pyib_gc_bits, capacity);
+        if (grown == NULL) {
+            /* Keep the old allocation for a later retry. Never sweep after
+             * an incomplete mark, and don't reset the allocation debt. */
+            return;
+        }
+        pyib_gc_bits = grown;
+        pyib_gc_bits_capacity = capacity;
+    }
+    memset(pyib_gc_bits, 0, bytes);
+    uint8_t *maps[sizeof sizes / sizeof sizes[0]];
+    size_t offset = 0;
+    for (size_t i = 0; i < sizeof sizes / sizeof sizes[0]; i++) {
+        maps[i] = pyib_gc_bits + offset;
+        offset += sizes[i];
+    }
+    PyibMarks marks = {
+        .lists = maps[0], .dicts = maps[1], .sets = maps[2],
+        .arrays = maps[3], .strings = maps[4], .slots = maps[5],
+        .objects = maps[6], .ranges = maps[7], .complexes = maps[8],
+        .exceptions = maps[9], .generators = maps[10],
+    };
 
     mark_roots(&marks);
     int32_t live = sweep(&marks);
-
-    free(marks.lists);
-    free(marks.dicts);
-    free(marks.sets);
-    free(marks.arrays);
-    free(marks.strings);
-    free(marks.slots);
-    free(marks.objects);
-    free(marks.ranges);
-    free(marks.complexes);
-    free(marks.exceptions);
-    free(marks.generators);
 
     /* Collect again once allocation has produced as much as survived, with a
      * floor so a small program does not collect on every handful of rows.
@@ -905,7 +894,8 @@ static void collect(void) {
      * safepoint" survives the check being inlined into the caller: the caller
      * can only test `allocated >= threshold`, so stress has to be expressed as
      * a threshold rather than as a flag this file reads on its own. */
-    pyib_gc_threshold = gc_stress() ? 0 : (live > 2048 ? live * 2 : 4096);
+    pyib_gc_threshold = gc_stress() ? 0 :
+        (live > INT32_MAX / 2 ? INT32_MAX : (live > 2048 ? live * 2 : 4096));
     pyib_gc_allocated = 0;
 }
 

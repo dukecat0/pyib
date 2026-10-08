@@ -469,7 +469,7 @@ parameters, exception state, and instance attribute storage.
 ### When it runs
 
 ```c
-pyib_gc_threshold = live > 2048 ? live * 2 : 4096;
+pyib_gc_threshold = min(INT32_MAX, max(4096, 2 * live));
 ```
 
 Work is amortised against allocation, not time. `pyib_gc_allocated` counts rows
@@ -484,10 +484,10 @@ collect is the safe failure; dropping a root would free something live.
 ### Mark
 
 `mark_value(marks, value, tag)` switches on the tag. One bitmap per sweepable
-table, allocated per collection:
+table, carved from a reusable scratch buffer and cleared each collection:
 
 ```
-lists  dicts  sets  arrays  strings  slots  objects  exceptions  generators
+lists  dicts  sets  arrays  strings  slots  objects  ranges  complexes  exceptions  generators
 ```
 
 Two cases are not "walk the elements":
@@ -499,8 +499,25 @@ Two cases are not "walk the elements":
 - **sets** are walked by slot, holes included, because that is where members
   live. A negative tag is the empty/dummy marker.
 
-If any bitmap allocation fails the collection is skipped. Leaking is the safe
-direction.
+The buffer grows geometrically as table high-water sizes grow. It retains at
+most twice the required bitmap bytes (with a 128-byte initial allocation) until
+process exit. Steady-state collection performs no scratch allocation. If growth
+fails, collection is skipped without sweeping or clearing allocation debt; the
+old buffer remains available for a later retry.
+
+Container tag columns are scanned in 32-element SIMD blocks. Blocks containing
+only numbers, booleans, None or set holes skip their payloads; a reference only
+triggers a scalar walk of its own block. INT's tag is 18, so the old test
+`tag >= RANGE` alone did **not** skip integer columns. Mixed-block walks also
+skip unset object slots and set holes before reading their uninitialized
+payloads. Scalar roots bypass integer handle conversion, including NaN and
+infinity. See PERF.md, finding 29, for measurements and reproduction commands.
+
+`tests/fuzz_gc.py` tests scan boundaries, retention, cycles, every swept table,
+row reuse, and failed scratch growth, normally and under GC stress. With
+`PYIB_SANITIZE=1` it also poisons hole/unset payloads and checks ASan, UBSan and
+floating-to-integer conversions. It runs with the differential suite's other
+fuzz harnesses and can run independently of the Rust/LLVM compiler.
 
 ## The pool
 
