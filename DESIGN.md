@@ -20,6 +20,35 @@ Two properties follow, and they are the ones to protect:
 2. If a program compiles, it runs; if it does not, the error names the
    construct and points at the source.
 
+## Current compiler/backend boundary
+
+Both frontends converge on the shared IR and codegen pipeline. Codegen now
+returns a verified LLVM module with its runtime linkage and optional IR report.
+`backend::CompilationContext` owns the shared LLVM context; `backend::Compiled`
+borrows it until the artifact is emitted or transferred. This keeps context and
+module lifetimes together without a second representation of the program.
+
+```
+bytecode / source → ir::Program → LLVM module → verification + optimization
+                                                   │
+                                  backend::Compiled (module, linkage, report)
+                                          ┌────────┴────────┐
+                                          ▼                 ▼
+                                  ORC owns module     print .ll → clang
+                                     JIT runs            executable
+```
+
+The JIT consumes the module directly. ORC retains the shared context and owns
+the generated code through execution; unsubmitted modules and error paths are
+released by RAII. AOT prints directly to the requested `.ll` file and releases
+LLVM before spawning clang. Runtime linkage is selected once and travels with
+the artifact, so downstream backends cannot choose a conflicting runtime.
+
+Embedded runtime bitcode is parsed from its static bytes before optimization.
+The native archive alone needs materialization, because clang and ORC's archive
+loader take a filesystem path. See PERF.md finding 28 for paired measurements.
+The larger pipeline and crate split below remain the staged target design.
+
 ## What is wrong with the current shape
 
 | Problem | Where | Cost |

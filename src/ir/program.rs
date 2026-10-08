@@ -1396,25 +1396,22 @@ fn infer_param_tags(
     // The element type of an argument, joined over the same call sites. Not
     // seeded, and absent rather than `Bottom` when the callers disagree: a
     // missing entry means "unknown", which is what every consumer read before
-    // this map existed. `None` in `elem_seen` is that disagreement, and it is
-    // sticky -- one caller passing a list the pass cannot name an element type
-    // for is enough to take the parameter back to unknown, because the callee
-    // has to be right for every caller.
+    // this map existed. `None` in `elem_seen` is that disagreement. Like tuple
+    // shapes below, observations are rebuilt each round so an incomplete first
+    // round cannot permanently hide an element type learned by the fixpoint.
     let mut elem_seen: HashMap<(String, usize), Option<Tag>> = HashMap::new();
     // A tuple parameter's shape, agreed rather than joined over the same call
     // sites -- two callers passing tuples of different lengths, or of different
     // things at a position, leave the callee with no shape, which is the answer
     // it had before this map existed. `None` is that disagreement and it is
-    // sticky, exactly as it is for `elem_seen`.
-    // Rebuilt from scratch each round rather than accumulated, which is the
-    // difference between this and `elem_seen` beside it -- and the reason is a
-    // fixpoint hazard the list version does not hit. On the first round every
-    // argument is `Bottom`, so *every* tuple is shapeless; recording that as a
-    // disagreement pins the entry at `None`, and `None` is sticky, so a shape
-    // the later rounds work out could never be claimed. `infer_global_tags`
-    // rebuilds for the same reason it does. Within one round the rule is the
-    // sound one: a call site that hands over a tuple this round cannot size
-    // leaves the callee with no shape.
+    // sticky within one round, exactly as it is for `elem_seen`.
+    // Rebuilt from scratch each round rather than accumulated. On the first
+    // round an argument can still be shapeless or have no element type;
+    // recording that forever would pin the entry at `None`, even when later
+    // rounds work out the answer. `infer_global_tags` rebuilds for the same
+    // reason. Within one round the rule is the sound one: a call site that
+    // hands over a sequence this round whose contents cannot be named leaves
+    // the callee with no element type or tuple shape.
     let mut tuple_seen: HashMap<(String, usize), Option<Vec<Tag>>> = HashMap::new();
     // Which functions a parameter can hold, rebuilt each round for the same
     // reason `tuple_seen` is. `None` is "a caller passed something this pass
@@ -1451,14 +1448,17 @@ fn infer_param_tags(
         let param_elems = elems_of(&elem_seen);
         let param_tuples = tuples_of(&tuple_seen);
         let param_callees = callee_sets_of(&callee_seen);
-        // This round's shapes and callee sets, from this round's tags. A
+        // This round's element types, shapes, and callee sets, from this
+        // round's tags. A
         // function something invisible calls is handed anything at all, so it
         // starts with neither and keeps neither.
+        let mut round_elems: HashMap<(String, usize), Option<Tag>> = HashMap::new();
         let mut round_tuples: HashMap<(String, usize), Option<Vec<Tag>>> = HashMap::new();
         let mut round_callees: HashMap<(String, usize), Option<BTreeSet<String>>> = HashMap::new();
         for (_, func) in lowered {
             if hidden_callees.contains(&func.name) {
                 for index in 0..func.param_count {
+                    round_elems.insert((func.name.clone(), index), None);
                     round_tuples.insert((func.name.clone(), index), None);
                     round_callees.insert((func.name.clone(), index), None);
                 }
@@ -1609,15 +1609,13 @@ fn infer_param_tags(
                         // `None` for every argument. What the callee's parameter
                         // holds is the view from *before* that clearing.
                         let element = arg.and_then(|arg| tags.element_at_call(arg));
-                        match elem_seen.entry(key.clone()) {
+                        match round_elems.entry(key.clone()) {
                             std::collections::hash_map::Entry::Vacant(slot) => {
                                 slot.insert(element);
-                                changed = true;
                             }
                             std::collections::hash_map::Entry::Occupied(mut slot) => {
-                                if *slot.get() != element && slot.get().is_some() {
+                                if *slot.get() != element {
                                     slot.insert(None);
-                                    changed = true;
                                 }
                             }
                         }
@@ -1658,6 +1656,10 @@ fn infer_param_tags(
                     }
                 }
             }
+        }
+        if round_elems != elem_seen {
+            elem_seen = round_elems;
+            changed = true;
         }
         if round_tuples != tuple_seen {
             tuple_seen = round_tuples;

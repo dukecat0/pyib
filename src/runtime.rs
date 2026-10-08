@@ -3,10 +3,11 @@
 //! **Bitcode**, when `build.rs` could produce it: the emitter links the modules
 //! together and the runtime is optimized as part of the program, so calls
 //! inline and unused runtime code is dead-stripped in the optimizer rather than
-//! surviving to the linker. This is the preferred path.
+//! surviving to the linker. This is the preferred executable-mode path.
 //!
 //! **Archive**, otherwise: `libpyib_rt.a` goes on the clang command line. Always
-//! available, since it needs no version agreement with anything.
+//! available, since it needs no version agreement with anything. JIT uses
+//! this compiled code by default to avoid optimizing the runtime on each launch.
 //!
 //! Both are embedded in the pyib binary rather than looked up on disk, so a
 //! compiled program does not depend on pyib's build tree still existing at the
@@ -16,6 +17,9 @@
 use std::fs;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_STAGING: AtomicU64 = AtomicU64::new(0);
 
 /// The C runtime, compiled by `build.rs`.
 #[cfg(not(pyib_sanitize))]
@@ -42,27 +46,31 @@ const ARCHIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/libpyib_rt_san.
 /// from it the first time a file was added -- see `emit_bitcode` in build.rs.
 const BITCODE: &[&[u8]] = include!(concat!(env!("OUT_DIR"), "/bitcode_modules.rs"));
 
-/// Whether this build links the runtime into the module rather than beside it.
-/// The emitter and `main.rs` both ask, and they must agree: linking the bitcode
-/// in *and* passing the archive would offer the linker a second copy of every
-/// definition.
-pub(crate) fn uses_bitcode() -> bool {
-    !BITCODE.is_empty() && std::env::var_os("PYIB_NO_BITCODE").is_none()
+/// Selected once and carried by the compiled artifact, so codegen and either
+/// linker cannot disagree or re-read a changed environment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Linkage {
+    Bitcode,
+    Archive,
 }
 
-/// Materialise the runtime bitcode and return the paths, in link order.
-///
-/// Written out rather than parsed from memory because inkwell's
-/// `MemoryBuffer::create_from_memory_range{,_copy}` does not survive the round
-/// trip -- LLVM reports "Invalid bitcode signature" for bytes that are
-/// byte-identical to a file it parses happily. Since the archive path already
-/// materialises, this costs nothing new.
-pub(crate) fn bitcode_paths() -> io::Result<Vec<PathBuf>> {
+impl Linkage {
+    pub(crate) fn for_output(jit: bool) -> Self {
+        let available = !BITCODE.is_empty() && std::env::var_os("PYIB_NO_BITCODE").is_none();
+        // JIT favors launch time. Long programs can opt into runtime inlining.
+        let requested = !jit || std::env::var("PYIB_JIT_BITCODE").is_ok_and(|value| value == "1");
+        if available && requested {
+            Self::Bitcode
+        } else {
+            Self::Archive
+        }
+    }
+}
+
+/// Embedded modules in link order. The backend parses these directly; only
+/// the native archive needs a filesystem path for the external linkers.
+pub(crate) fn bitcode_modules() -> &'static [&'static [u8]] {
     BITCODE
-        .iter()
-        .enumerate()
-        .map(|(index, module)| materialize(module, &format!("bc{index}"), "bc"))
-        .collect()
 }
 
 /// Write the archive somewhere the linker can reach it, and return that path.
@@ -85,8 +93,11 @@ fn materialize(bytes: &[u8], label: &str, extension: &str) -> io::Result<PathBuf
         }
     }
 
-    // Write then rename, so a concurrent pyib never sees a partial file.
-    let staging = path.with_extension(format!("{extension}.{}.tmp", std::process::id()));
+    // Write then rename, so no reader sees a partial file. The sequence also
+    // distinguishes threads in one process: a PID alone lets concurrent JIT
+    // sessions rename each other's staging file.
+    let sequence = NEXT_STAGING.fetch_add(1, Ordering::Relaxed);
+    let staging = path.with_extension(format!("{extension}.{}.{sequence}.tmp", std::process::id()));
     fs::write(&staging, bytes)?;
     fs::rename(&staging, &path)?;
     Ok(path)
@@ -104,3 +115,39 @@ fn fingerprint(bytes: &[u8]) -> u64 {
     hash
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn concurrent_materialization_uses_distinct_staging_files() {
+        let bytes = vec![42; 64 * 1024];
+        let label = format!(
+            "thread-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let barrier = Barrier::new(8);
+        let paths = std::thread::scope(|scope| {
+            let handles = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        materialize(&bytes, &label, "bin").unwrap()
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(paths.iter().all(|path| path == &paths[0]));
+        assert_eq!(fs::read(&paths[0]).unwrap(), bytes);
+        fs::remove_file(&paths[0]).unwrap();
+    }
+}

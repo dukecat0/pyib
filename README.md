@@ -2,7 +2,7 @@
 
 Python script, but in binary
 
-`pyib` translates a subset of Python bytecode into LLVM IR and builds a native executable.
+`pyib` translates a subset of Python into LLVM IR, then builds a native executable or JIT-compiles and runs it in memory.
 
 ## What It Does
 
@@ -17,6 +17,9 @@ Python script, but in binary
 - Lowers supported bytecode ops into LLVM IR via the Inkwell API.
 - Automatically falls back to a runtime Python launcher executable when bytecode or lowering is unsupported.
 - Invokes `clang -O2` to emit an executable.
+- With `--jit`, hands the verified LLVM module directly to ORC LLJIT to execute
+  native code in memory. Runtime bitcode is loaded from embedded bytes. See
+  [DESIGN.md](DESIGN.md#current-compilerbackend-boundary) for module ownership.
 
 ## Supported Features
 
@@ -115,6 +118,40 @@ cargo run --release -- path/to/script.py path/to/output_executable
 ```
 
 If output path is omitted, the executable is placed next to the script (with `.exe` on Windows).
+
+JIT mode:
+
+```bash
+cargo run --release -- --jit path/to/script.py arg1 arg2
+# Or, after building:
+./target/release/pyib --jit path/to/script.py arg1 arg2
+```
+
+JIT mode compiles the whole script before running it, using the same supported
+features and frontends as executable mode. It requires no Clang invocation and
+writes no executable or `.ll` file. `sys.argv` contains the script path followed
+by its arguments; script output and exit status pass through to the caller.
+JIT links the embedded native runtime archive by default to reduce launch time.
+`PYIB_JIT_BITCODE=1` instead optimizes runtime bitcode with the program, trading
+longer compilation for cross-module inlining on long runs. `PYIB_NO_BITCODE=1`
+overrides that choice, and builds without bitcode use the archive in either
+case. `PYIB_EMIT_IR=1` prints its report to stderr in JIT mode.
+JIT is unavailable in `PYIB_SANITIZE=1` builds; use executable mode for sanitizer
+checks. `PYIB_CLANG_OPT` and `PYIB_PGO` apply only to executable mode, while
+`PYIB_MODULE_OPT` and `PYIB_NO_OPT` also apply to JIT compilation.
+
+Run the JIT regression checks after building with
+`python3.12 tests/run_jit.py` (also included in `tests/run_compare.py`).
+
+Benchmark JIT against CPython and executable mode with `make bench-jit`.
+`tests/bench_jit.py` reports launch-inclusive wall time and program execution
+separately, checks output, and saves repeated samples as JSON. For example:
+
+```bash
+python3.12 tests/bench_jit.py --runs 7 --modes cpython,aot,jit,jit-bitcode
+# Interleave a preserved baseline binary with the current JIT:
+python3.12 tests/bench_jit.py --compare-pyib /path/to/previous/pyib --modes jit,jit-bitcode
+```
 
 ## Requirements
 

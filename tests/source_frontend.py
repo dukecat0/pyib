@@ -35,6 +35,8 @@ REFUSAL = re.compile(r"^[^\n]+:\d+:\d+: .+$")
 # compiling them measures nothing. Kept in step with run_compare.py's list.
 HARNESSES = {
     "run_compare.py",
+    "run_jit.py",
+    "bench_jit.py",
     "source_frontend.py",
     "bench_summary.py",
     "bench_compare.py",

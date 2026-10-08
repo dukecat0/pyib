@@ -259,6 +259,8 @@ def main() -> int:
         # Compiles the corpus through the *other* frontend and reports its
         # coverage, so it is a harness over these tests rather than one of them.
         "source_frontend.py",
+        "run_jit.py",
+        "bench_jit.py",
         "bench_summary.py",
         "bench_compare.py",
         "bench_memory.py",
@@ -328,6 +330,7 @@ def main() -> int:
             *sorted(tests_dir.glob("fuzz_*.py")),
             tests_dir / MEMORY_HARNESS,
             tests_dir / "unguarded_errors.py",
+            tests_dir / "run_jit.py",
             # The external-corpus coverage probe: reports the count of Codon's
             # benchmarks that compile, run and match CPython. See its header.
             tests_dir / "codon_compare.py",

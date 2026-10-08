@@ -7157,6 +7157,15 @@ fn emit_inst<'ctx>(
                         .build_load(state.i32_type, ok_slot, "input_ok_load")
                         .map_err(builder_error)?
                         .into_int_value();
+                    let ok = state
+                        .builder
+                        .build_int_compare(
+                            inkwell::IntPredicate::NE,
+                            ok,
+                            state.i32_type.const_zero(),
+                            "input_has_line",
+                        )
+                        .map_err(builder_error)?;
 
                     let function = state
                         .builder

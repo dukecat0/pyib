@@ -15,7 +15,6 @@ use inkwell::values::{
 use inkwell::{AddressSpace, FloatPredicate, OptimizationLevel};
 use serde_json::Value as JsonValue;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
 
 // The submodules form one namespace, not a layered API: each is a slice of the
 // same emitter and calls freely across the others. So every module re-exports
@@ -87,7 +86,7 @@ mod readline_builtins;
 pub(crate) mod testing;
 mod types;
 
-pub use entry::{compile_units_to_llvm_ir, Compiled};
+pub(crate) use entry::compile;
 use entry::*;
 pub use types::CodeUnit;
 

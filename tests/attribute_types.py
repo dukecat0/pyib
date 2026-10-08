@@ -124,3 +124,31 @@ print(sorted(pair.left.intersection([-3, 5])))
 print(sorted(pair.left.difference([-3])))
 print(sorted(pair.left.symmetric_difference([-3, 5])))
 print(pair.left.issubset([-3, -1, 0, 1]), pair.left.issuperset([-3]))
+
+
+# A list parameter whose elements feed an attribute cycle. The first parameter
+# pass knows `path` is a list before it knows what the list holds. That partial
+# observation must be replaced on the next pass; keeping it forever leaves
+# `node.visits` unknown in both this function and `score`, despite the integer
+# initializer and the only caller passing a list of Nodes.
+class Node:
+    def __init__(self):
+        self.visits = 0
+
+    def score(self):
+        return self.visits * 2
+
+    def play(self):
+        child = Node()
+        path = [self]
+        path.append(child)
+        self.update_path(path)
+        return child.score()
+
+    def update_path(self, path):
+        for node in path:
+            node.visits += 1
+
+
+root = Node()
+print(root.play(), root.play(), root.score())

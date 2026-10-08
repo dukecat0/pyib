@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""JIT execution parity, runtime linking, CLI arguments and exit behavior.
+
+Run after cargo build --release. Also run by the differential harness. Every
+program gets its own process: runtime tables and exit() belong to that process.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PYIB = ROOT / "target" / "release" / "pyib"
+FIXTURES = (
+    "function.py",
+    "nested_functions.py",
+    "generators.py",
+    "container_equality.py",
+    "strings_utf8.py",
+    "inheritance.py",
+    "exceptions_custom.py",
+    "exceptions_control.py",
+    "collector_roots.py",
+    "enum_simple.py",
+    "complex_numbers.py",
+    "stdlib_statistics.py",
+    "stdlib_readline.py",
+    "numpy_arrays.py",
+    "re_module.py",
+    "sys_argv_time.py",
+    "test_argparse.py",
+    "imports/main.py",
+    "imports_package/main.py",
+    "exit_function.py",
+)
+
+
+def run(args, cwd=ROOT, env=None, input=None):
+    return subprocess.run(
+        args, cwd=cwd, env=env, input=input, capture_output=True, timeout=60,
+    )
+
+
+def result(proc):
+    return proc.returncode, proc.stdout, proc.stderr
+
+
+class JitTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not PYIB.exists():
+            raise RuntimeError("Run cargo build --release first")
+        cls.env = dict(os.environ)
+        for key in ("PYIB_EMIT_IR", "PYIB_NO_BITCODE", "PYIB_JIT_BITCODE", "PYIB_GC_STRESS"):
+            cls.env.pop(key, None)
+        cls.env.update(PYIB_FRONTEND="bytecode", PYIB_CLANG="/no/such/clang")
+        with tempfile.TemporaryDirectory(prefix="pyib-jit-") as directory:
+            script = Path(directory) / "probe.py"
+            script.write_text("print(42)\n", encoding="utf-8")
+            probe = run([str(PYIB), "--jit", str(script)], env=cls.env)
+        if b"JIT is unavailable in a PYIB_SANITIZE=1 build" in probe.stderr:
+            raise unittest.SkipTest("sanitizer builds use executable mode")
+        if result(probe) != (0, b"42\n", b""):
+            raise AssertionError(f"JIT probe failed: {result(probe)!r}")
+
+    def test_runtime_linking_and_gc(self):
+        for name in FIXTURES:
+            script = ROOT / "tests" / name
+            expected = run([sys.executable, str(script)], cwd=script.parent)
+            # Compilation notes (for example escaping allocations) also appear
+            # on the JIT command's stderr. Compare them against executable mode
+            # so runtime diagnostics still have to match exactly.
+            compile_env = dict(self.env)
+            compile_env.pop("PYIB_CLANG", None)
+            with tempfile.TemporaryDirectory(prefix="pyib-jit-aot-") as directory:
+                binary = Path(directory) / "program"
+                compiled = run([str(PYIB), str(script), str(binary)], env=compile_env)
+                self.assertEqual(compiled.returncode, 0, compiled.stderr)
+                self.assertEqual(result(run([str(binary)])), result(expected))
+            combined = expected.returncode, expected.stdout, compiled.stderr + expected.stderr
+            for archive in (False, True):
+                for stress in (False, True):
+                    with self.subTest(script=name, archive=archive, gc_stress=stress):
+                        env = dict(self.env)
+                        if not archive:
+                            env["PYIB_JIT_BITCODE"] = "1"
+                        if stress:
+                            env["PYIB_GC_STRESS"] = "1"
+                        actual = run([str(PYIB), "--jit", str(script)], env=env)
+                        self.assertEqual(result(actual), combined)
+
+    def test_arguments_frontends_and_no_artifacts(self):
+        programs = {
+            "bytecode": 'import sys\nprint(sys.argv)\n',
+            "source-only": "def add(a, b):\n    return a + b\nprint(add(19, 23))\n",
+        }
+        for frontend, program in programs.items():
+            for archive in (False, True):
+                with self.subTest(frontend=frontend, archive=archive):
+                    with tempfile.TemporaryDirectory(prefix="pyib-jit-") as directory:
+                        script = Path(directory) / "script with spaces.py"
+                        script.write_text(program, encoding="utf-8")
+                        args = [str(script), "hello world", "", "--flag", "台北"]
+                        env = {**self.env, "PYIB_FRONTEND": frontend, "PYIB_EMIT_IR": "1"}
+                        if not archive:
+                            env["PYIB_JIT_BITCODE"] = "1"
+                        expected = run([sys.executable, *args])
+                        actual = run([str(PYIB), "--jit", *args], env=env)
+                        self.assertEqual(actual.returncode, expected.returncode)
+                        self.assertEqual(actual.stdout, expected.stdout)
+                        self.assertIn(b"ir:", actual.stderr)
+                        self.assertEqual(list(Path(directory).iterdir()), [script])
+
+    def test_failures_and_exit_codes(self):
+        cases = (
+            ("exit(7)\n", 7, b""),
+            ('print("before")\nexit(3)\nprint("after")\n', 3, b""),
+            ('xs = []\nprint(xs.pop())\n', 1, b"pyib: pop from empty list"),
+        )
+        for program, status, error in cases:
+            for archive in (False, True):
+                with self.subTest(program=program, archive=archive):
+                    with tempfile.TemporaryDirectory(prefix="pyib-jit-") as directory:
+                        script = Path(directory) / "script.py"
+                        script.write_text(program, encoding="utf-8")
+                        env = dict(self.env)
+                        if not archive:
+                            env["PYIB_JIT_BITCODE"] = "1"
+                        actual = run([str(PYIB), "--jit", str(script)], env=env)
+                        self.assertEqual(actual.returncode, status)
+                        self.assertIn(error, actual.stderr)
+                        if 'print("before")' in program:
+                            self.assertEqual(actual.stdout, b"before\n")
+
+    def test_standard_input(self):
+        with tempfile.TemporaryDirectory(prefix="pyib-jit-") as directory:
+            script = Path(directory) / "input.py"
+            script.write_text(
+                'try:\n    print(input("name: "))\nexcept EOFError:\n    print("EOF")\n',
+                encoding="utf-8",
+            )
+            binary = Path(directory) / "program"
+            compile_env = dict(self.env)
+            compile_env.pop("PYIB_CLANG", None)
+            compiled = run([str(PYIB), str(script), str(binary)], env=compile_env)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            for data in (b"Alice\n", b""):
+                expected = run([sys.executable, str(script)], input=data)
+                self.assertEqual(result(run([str(binary)], input=data)), result(expected))
+                for archive in (False, True):
+                    with self.subTest(archive=archive, input=data):
+                        env = dict(self.env)
+                        if not archive:
+                            env["PYIB_JIT_BITCODE"] = "1"
+                        actual = run([str(PYIB), "--jit", str(script)], env=env, input=data)
+                        self.assertEqual(result(actual), result(expected))
+
+    def test_cli_errors(self):
+        missing = run([str(PYIB), "--jit"], env=self.env)
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn(b"Usage: pyib --jit", missing.stderr)
+        missing_file = run([str(PYIB), "--jit", "/no/such/script.py"], env=self.env)
+        self.assertEqual(missing_file.returncode, 1)
+        self.assertIn(b"Python script not found", missing_file.stderr)
+
+    def test_embedded_bitcode_needs_no_temporary_files(self):
+        with tempfile.TemporaryDirectory(prefix="pyib-jit-bitcode-") as directory:
+            root = Path(directory)
+            script = root / "program.py"
+            script.write_text("print(42)\n", encoding="utf-8")
+            env = {**self.env, "TMPDIR": directory, "PYIB_JIT_BITCODE": "1"}
+            actual = run([str(PYIB), "--jit", str(script)], env=env)
+            self.assertEqual(result(actual), (0, b"42\n", b""))
+            # A build without bitcode falls back to its native archive. No
+            # build needs temporary .bc files or generated program artifacts.
+            remaining = [path for path in root.iterdir() if path != script]
+            self.assertTrue(all(path.name.startswith("pyib-rt-") and path.suffix == ".a"
+                                for path in remaining), remaining)
+
+    def test_archive_override_takes_precedence(self):
+        script = ROOT / "tests/inheritance.py"
+        expected = run([sys.executable, str(script)])
+        env = {**self.env, "PYIB_JIT_BITCODE": "1", "PYIB_NO_BITCODE": "1"}
+        actual = run([str(PYIB), "--jit", str(script)], env=env)
+        self.assertEqual(result(actual), result(expected))
+
+
+if __name__ == "__main__":
+    unittest.main()

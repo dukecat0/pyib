@@ -1,6 +1,8 @@
+mod backend;
 mod compiler;
 mod frontend;
 mod ir;
+mod jit;
 mod python_bridge;
 mod runtime;
 mod runtime_api;
@@ -15,16 +17,37 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 fn main() {
-    if let Err(err) = run() {
-        eprintln!("error: {err}");
-        std::process::exit(1);
+    match run() {
+        Ok(status) => std::process::exit(status),
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(1);
+        }
     }
 }
 
-fn run() -> Result<(), Box<dyn Error>> {
+fn run() -> Result<i32, Box<dyn Error>> {
     let mut args = env::args_os().skip(1);
+    let first = args.next();
+    if first
+        .as_deref()
+        .is_some_and(|arg| arg == "--help" || arg == "-h")
+    {
+        println!("Usage: pyib [script.py [output_executable]]\n       pyib --jit script.py [script_args...]");
+        return Ok(0);
+    }
+    let use_jit = first.as_deref().is_some_and(|arg| arg == "--jit");
 
-    let script_path = match args.next() {
+    let script_path = match if use_jit {
+        Some(args.next().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Usage: pyib --jit script.py [script_args...]",
+            )
+        })?)
+    } else {
+        first
+    } {
         Some(path) => PathBuf::from(path),
         None => PathBuf::from(prompt_line("Enter path to Python script: ")?),
     };
@@ -36,11 +59,6 @@ fn run() -> Result<(), Box<dyn Error>> {
         )
         .into());
     }
-
-    let output_path = match args.next() {
-        Some(path) => PathBuf::from(path),
-        None => default_output_path(&script_path),
-    };
 
     let frontend::Loaded {
         units: code_units,
@@ -57,29 +75,60 @@ fn run() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    let compiler::Compiled { llvm_ir, ir_report } =
-        compiler::compile_units_to_llvm_ir(&code_units, &script_path, source.as_ref()).map_err(|msg| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Bytecode to LLVM IR translation failed: {msg}"),
-            )
-        })?;
+    // Decide once, before codegen: the emitter and the linker must use the
+    // same runtime. JIT favors launch time; executable mode favors inlining.
+    let context = backend::CompilationContext::new();
+    let mut compiled = compiler::compile(
+        &context,
+        &code_units,
+        source.as_ref(),
+        runtime::Linkage::for_output(use_jit),
+    )
+    .map_err(|msg| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Bytecode to LLVM IR translation failed: {msg}"),
+        )
+    })?;
+
+    if use_jit {
+        if let Some(report) = compiled.ir_report.take() {
+            eprint!("{report}");
+        }
+        let argv = std::iter::once(script_path.into_os_string())
+            .chain(args)
+            .collect::<Vec<_>>();
+        return jit::execute(compiled, &argv).map_err(Into::into);
+    }
+
+    let output_path = match args.next() {
+        Some(path) => PathBuf::from(path),
+        None => default_output_path(&script_path),
+    };
 
     // The report is produced by the compile rather than assembled here, because
     // it has to describe the units the compile used: pruned, past the retry
     // loop, and tagged by the same `ir::Program` codegen read. Assembled here it
     // described a different program -- see the note on `ir::Program`.
-    if let Some(report) = ir_report {
+    if let Some(report) = compiled.ir_report.take() {
         fs::write(output_path.with_extension("ir"), report)?;
     }
 
     let ir_path = output_path.with_extension("ll");
-    fs::write(&ir_path, llvm_ir)?;
-    build_executable(&ir_path, &output_path)?;
+    compiled
+        .module()
+        .print_to_file(&ir_path)
+        .map_err(|err| err.to_string())?;
+    let runtime = compiled.runtime();
+    // Release LLVM before spawning clang; the executable backend only needs
+    // the emitted file and the artifact's runtime linkage from this point.
+    drop(compiled);
+    drop(context);
+    build_executable(&ir_path, &output_path, runtime)?;
 
     println!("Generated LLVM IR: {}", ir_path.display());
     println!("Generated executable: {}", output_path.display());
-    Ok(())
+    Ok(0)
 }
 
 fn prompt_line(prompt: &str) -> io::Result<String> {
@@ -151,7 +200,11 @@ fn link_clang() -> String {
     option_env!("PYIB_BUILD_CLANG").unwrap_or("clang").to_owned()
 }
 
-fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Error>> {
+fn build_executable(
+    ir_path: &Path,
+    output_path: &Path,
+    runtime: runtime::Linkage,
+) -> Result<(), Box<dyn Error>> {
     // When the runtime went in as bitcode the IR already contains it, and
     // putting the archive on the command line as well would offer the linker a
     // second, external copy of every definition the module now holds.
@@ -159,9 +212,9 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
     // Otherwise the generated module declares the runtime's functions and string
     // table as externals, and this archive is where they resolve. It comes after
     // the IR because static archives are searched in order.
-    let runtime_archive = match runtime::uses_bitcode() {
-        true => None,
-        false => Some(runtime::archive_path()?),
+    let runtime_archive = match runtime {
+        runtime::Linkage::Bitcode => None,
+        runtime::Linkage::Archive => Some(runtime::archive_path()?),
     };
     // One builder for the whole clang invocation, because `PYIB_PGO=1` needs it
     // twice: once to link the instrumented *training* binary, once for the real
@@ -246,8 +299,8 @@ fn build_executable(ir_path: &Path, output_path: &Path) -> Result<(), Box<dyn Er
             }
         }
         // Readline: same shape as the Tcl block above. `ir_needs_readline` greps
-        // for a symbol only a readline-configuring program calls, so nothing else
-        // pays the link -- and on a machine without the library the stub runtime
+        // for readline configuration or input, so only those programs pay the
+        // link -- and on a machine without the library the stub runtime
         // references no readline symbols, so every other program still links.
         if ir_needs_readline(ir_path) {
             if let Some(args) = readline_link_args() {
@@ -603,14 +656,13 @@ fn tcl_link_args() -> Option<Vec<String>> {
     Some(args)
 }
 
-/// `pyib_input` is emitted for every program that reads a line, but only a
-/// readline-configured one calls into `pyib_rl_*` -- so this greps for the
-/// module's own symbols, not input's.
+/// Both readline configuration and `input()` need the library when available.
+/// Runtime bitcode can inline `pyib_input`, leaving a direct `readline` call.
 fn ir_needs_readline(ir_path: &Path) -> bool {
     let Ok(text) = fs::read_to_string(ir_path) else {
         return false;
     };
-    text.contains("pyib_rl_")
+    text.contains("pyib_rl_") || text.contains("pyib_input") || text.contains("@readline(")
 }
 
 /// The `-L`/`-l` pair for readline, mirroring what `build.rs` probed -- the

@@ -148,14 +148,9 @@ fn column_ptr_type<'ctx>(context: &'ctx Context, name: &str) -> PointerType<'ctx
     }
 }
 
-/// What a successful compile produced.
-pub struct Compiled {
-    pub llvm_ir: String,
-    /// The `PYIB_EMIT_IR` report, when it was asked for. Produced here rather
-    /// than by the caller because it must describe the units the compile
-    /// actually used -- pruned, and past the retry loop -- and be printed from
-    /// the same `Program` codegen read.
-    pub ir_report: Option<String>,
+struct Emitted<'ctx> {
+    module: Module<'ctx>,
+    ir_report: Option<String>,
 }
 
 /// Why a compile attempt stopped.
@@ -166,13 +161,14 @@ enum CompileFailure {
     Fatal(String),
 }
 
-pub fn compile_units_to_llvm_ir(
+pub(crate) fn compile<'ctx>(
+    context: &'ctx crate::backend::CompilationContext,
     units: &[CodeUnit],
-    script_path: &Path,
     // What the source frontend derived, when it was the frontend. `None` on the
     // bytecode path, where every one of these facts is a scan over opcodes.
     source: Option<&crate::frontend::SourceProgram>,
-) -> Result<Compiled, String> {
+    runtime: crate::runtime::Linkage,
+) -> Result<crate::backend::Compiled<'ctx>, String> {
     // A module body that will not lower is not necessarily fatal: the module
     // may only be imported from a branch the program never takes.
     // `platformdirs/android.py` is the case in point -- it decorates with
@@ -184,8 +180,15 @@ pub fn compile_units_to_llvm_ir(
     // Each retry removes at least one module, so this terminates.
     let mut failed: HashSet<String> = HashSet::new();
     loop {
-        match compile_once(units, script_path, source, &failed) {
-            Ok(compiled) => return Ok(compiled),
+        match compile_once(context.llvm(), units, source, &failed, runtime) {
+            Ok(emitted) => {
+                return Ok(crate::backend::Compiled::new(
+                    context,
+                    emitted.module,
+                    runtime,
+                    emitted.ir_report,
+                ));
+            }
             Err(CompileFailure::Fatal(message)) => return Err(message),
             Err(CompileFailure::ModuleBody(module, reason)) => {
                 eprintln!("note: module '{module}' cannot be built ({reason}); importing it will exit(1)");
@@ -195,15 +198,23 @@ pub fn compile_units_to_llvm_ir(
     }
 }
 
-fn compile_once(
+fn compile_once<'ctx>(
+    context: &'ctx Context,
     units: &[CodeUnit],
-    _script_path: &Path,
     source: Option<&crate::frontend::SourceProgram>,
     already_failed: &HashSet<String>,
-) -> Result<Compiled, CompileFailure> {
+    runtime: crate::runtime::Linkage,
+) -> Result<Emitted<'ctx>, CompileFailure> {
     // Reported out of band so the body below can keep using `?` throughout.
     let mut module_failure = None;
-    match compile_units_inner(units, source, already_failed, &mut module_failure) {
+    match compile_units_inner(
+        context,
+        units,
+        source,
+        already_failed,
+        &mut module_failure,
+        runtime,
+    ) {
         Ok(compiled) => Ok(compiled),
         Err(message) => Err(match module_failure {
             Some((module, reason)) => CompileFailure::ModuleBody(module, reason),
@@ -212,12 +223,14 @@ fn compile_once(
     }
 }
 
-fn compile_units_inner(
+fn compile_units_inner<'ctx>(
+    context: &'ctx Context,
     units: &[CodeUnit],
     source: Option<&crate::frontend::SourceProgram>,
     already_failed: &HashSet<String>,
     module_failure: &mut Option<(String, String)>,
-) -> Result<Compiled, String> {
+    runtime: crate::runtime::Linkage,
+) -> Result<Emitted<'ctx>, String> {
     // Compiled modules plus the natively provided ones, so both kinds resolve
     // through the same import machinery.
     let mut known_modules: HashSet<String> =
@@ -340,7 +353,6 @@ fn compile_units_inner(
         uses_list = true;
     }
 
-    let context = Context::create();
     let module = context.create_module("pyib");
     let builder = context.create_builder();
     let f64_type = context.f64_type();
@@ -1753,14 +1765,14 @@ fn compile_units_inner(
         .map_err(|msg| format!("LLVM verification failed: {msg}"))?;
     // Before the optimiser, so the runtime is optimized as part of the program
     // rather than beside it.
-    link_runtime_bitcode(&context, &state.module)?;
+    link_runtime_bitcode(context, &state.module, runtime)?;
     optimize_module_for_output(&state.module)?;
     state
         .module
         .verify()
         .map_err(|msg| format!("LLVM verification failed after optimization: {msg}"))?;
-    Ok(Compiled {
-        llvm_ir: state.module.print_to_string().to_string(),
+    Ok(Emitted {
+        module: state.module,
         // Printed from the `Program` the compile itself used, so the report and
         // codegen cannot describe different programs.
         ir_report: emit_ir_report.then(|| {
@@ -1791,29 +1803,42 @@ fn compile_units_inner(
 /// the dead-stripping: an external definition has to survive in case something
 /// outside calls it, and after this link nothing is outside.
 ///
-/// Returns `Ok(())` having done nothing when `build.rs` produced no bitcode, in
-/// which case `main.rs` puts the archive on the clang command line instead. The
+/// Returns `Ok(())` having done nothing when the caller selected the archive,
+/// which the executable or JIT linker then loads instead. The
 /// two paths must stay behaviourally identical -- they are the same C.
-fn link_runtime_bitcode<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Result<(), String> {
+fn link_runtime_bitcode<'ctx>(
+    context: &'ctx Context,
+    module: &Module<'ctx>,
+    linkage: crate::runtime::Linkage,
+) -> Result<(), String> {
     use inkwell::attributes::AttributeLoc;
 
-    if !crate::runtime::uses_bitcode() {
+    if linkage == crate::runtime::Linkage::Archive {
         return Ok(());
     }
-    let paths = crate::runtime::bitcode_paths()
-        .map_err(|err| format!("could not write out the runtime bitcode: {err}"))?;
-
     // Every runtime module goes in *before* anything is internalized. The two
     // steps cannot interleave: `print.c` calls `pyib_string_eq` and reads
     // `pyib_string_ptrs`, both defined in `strings.c`, and an internal symbol is
     // invisible to a later link -- so internalizing as we went left print.bc's
     // declarations permanently unresolved.
     let mut defined: Vec<String> = Vec::new();
-    for path in paths {
-        let buffer = MemoryBuffer::create_from_file(&path)
-            .map_err(|msg| format!("failed to read {}: {msg}", path.display()))?;
+    for (index, bytes) in crate::runtime::bitcode_modules().iter().enumerate() {
+        // SAFETY: these bytes are embedded for the process lifetime. Bitcode
+        // does not require a NUL terminator; preserve its exact byte length.
+        // Inkwell's slice helpers require a terminator and subtract one byte,
+        // which previously made an in-memory load look like invalid bitcode.
+        let buffer = unsafe {
+            MemoryBuffer::new(
+                inkwell::llvm_sys::core::LLVMCreateMemoryBufferWithMemoryRange(
+                    bytes.as_ptr().cast(),
+                    bytes.len(),
+                    c"pyib-runtime".as_ptr(),
+                    0,
+                ),
+            )
+        };
         let runtime = Module::parse_bitcode_from_buffer(&buffer, context)
-            .map_err(|msg| format!("failed to parse {}: {msg}", path.display()))?;
+            .map_err(|msg| format!("failed to parse embedded runtime module {index}: {msg}"))?;
 
         // Collected before the link, because afterwards there is no telling
         // which definitions came from where.
@@ -1832,7 +1857,7 @@ fn link_runtime_bitcode<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> 
 
         module
             .link_in_module(runtime)
-            .map_err(|msg| format!("failed to link {}: {msg}", path.display()))?;
+            .map_err(|msg| format!("failed to link embedded runtime module {index}: {msg}"))?;
     }
 
     // Two things happen to every runtime definition here, and the second is

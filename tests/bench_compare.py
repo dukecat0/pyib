@@ -57,6 +57,8 @@ DEFAULT_GLOBS = ("benchmark_*.py", "fib.py")
 # Never candidates: they compile their own programs or report themselves.
 HARNESSES = {
     "run_compare.py",
+    "run_jit.py",
+    "bench_jit.py",
     "bench_summary.py",
     "bench_compare.py",
     "bench_pgo.py",

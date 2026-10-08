@@ -1513,12 +1513,20 @@ source to be a `Range`.
 
 ### What it did not fix
 
-`go` is 1.02x, not the 1.3x the mechanism is worth, because its `pos` attribute
-is still `Top`. The cycle it sits in — `Square.pos` to `EmptySet.add`'s
-parameter to the `empties` element type to `useful_moves`' return element to
-`UCTNode.select`'s return and back to `pos` — has `Int` at every entry point and
-settles on `Top` anyway. `benchmark_objects` at 1.11x is the same mechanism on a
-program with no such cycle, and is the number to read for what it does.
+One follow-up removed another false fixpoint. Parameter list-element
+observations used to accumulate across the inner analysis rounds. If an early
+round knew an argument was a list but could not yet name its element, it stored
+`None`; later rounds could not replace that answer. Rebuilding the observations
+each round, as tuple shapes and callable sets already do, lets `go` infer
+`UCTNode.wins` and `UCTNode.losses` as `Int` through its `path` list. That change
+made `go` another **1.05x** faster over five runs (2.901 s to 2.770 s).
+
+Its `pos` attribute is still `Top`. The cycle it sits in — `Square.pos` to
+`EmptySet.add`'s parameter to the `empties` element type to `useful_moves`'
+return element to `UCTNode.select`'s return and back to `pos` — has `Int` at
+every entry point and settles on `Top` anyway. `benchmark_objects` at 1.11x is
+the same mechanism on a program with no such cycle, and is the number to read
+for what it does.
 
 ### Verify
 
@@ -2655,6 +2663,169 @@ ASan/UBSan C harness checked page-end count/case buffers of lengths 0..8193 and
 both guarded edges for reverse scans of lengths 0..160, needles 0..66, and
 every `before` bound from -2 through length+2. The x86-64 path also passes
 compilation checks; execution measurements above are ARM64 only.
+
+## Finding 27 — JIT recompiles the C runtime on every launch
+
+**Implemented**, measured on 2026-10-08 on macOS 26.1 ARM64, LLVM 22.1.8,
+Python 3.12.8, an unsanitized release build. JIT now links the embedded native
+runtime archive by default. `PYIB_JIT_BITCODE=1` retains runtime bitcode linking
+and cross-module inlining; `PYIB_NO_BITCODE=1` overrides it. Executable mode
+continues to prefer bitcode. The runtime choice is made once in `main` and
+passed through compilation to the JIT or executable linker.
+
+The original JIT linked every runtime bitcode module into the program, ran
+LLVM's optimizer over the combined module, serialized it as textual IR and
+then compiled it through ORC. That repeated runtime work cost 197–620 ms of
+launch/compile/shutdown overhead in this corpus. Loading compiled archive
+members on demand removes the runtime IR linking and optimization work.
+
+`tests/bench_jit.py` wraps each unchanged benchmark with `time.time()` calls.
+The timed region includes definitions and program execution; process wall time
+also includes loading, frontend work, compilation and shutdown. Each sample
+is a fresh process. Runtime materialization caches are warmed, generated code
+is never cached. One warmup and seven measured samples per mode, with command
+order shuffled within each repetition. Output is checked against CPython for
+every sample. Builds and correctness tests ran outside the timed batches.
+
+Median launch-inclusive wall times in milliseconds:
+
+| workload | before JIT | new default JIT | speedup | CPython | executable run |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| startup / six-argument function | 197.2 | 60.3 | 3.27x | 20.5 | 2.7 |
+| floating point | 268.4 | 110.9 | 2.42x | 1000.9 | 49.6 |
+| dict lookups | 367.0 | 83.7 | 4.38x | 59.4 | 12.7 |
+| list allocation | 250.6 | 72.3 | 3.47x | 70.5 | 8.5 |
+| string construction | 390.8 | 77.6 | 5.04x | 54.1 | 11.7 |
+| object methods | 273.6 | 76.9 | 3.56x | 110.9 | 9.8 |
+| generators | 317.9 | 84.3 | 3.77x | 231.5 | 13.8 |
+| 20M-record dataset | 1503.4 | 1106.4 | 1.36x | 4127.8 | 854.8 |
+
+The geometric mean of the eight before/after speedups is **3.20x**.
+As a control for host variation between batches, the optimized binary's
+`PYIB_JIT_BITCODE=1` mode was interleaved with its new default in the second
+batch: that comparison gives **3.04x**. CPython and executable columns
+come from the second batch. The executable-run timings exclude its compilation;
+JIT timings include compilation, so those columns answer different lifecycle
+questions.
+
+### The cost of removing cross-module inlining
+
+Program execution alone, comparing modes within the same optimized-binary batch:
+
+| workload | bitcode execution ms | archive execution ms | change |
+| --- | ---: | ---: | ---: |
+| floating point | 46.67 | 47.70 | +2.2% |
+| dict lookups | 9.73 | 10.30 | +5.9% |
+| list allocation | 6.05 | 6.55 | +8.1% |
+| string construction | 9.11 | 10.98 | +20.5% |
+| object methods | 7.18 | 8.44 | +17.6% |
+| generators | 11.27 | 12.52 | +11.1% |
+| 20M-record dataset | 852.45 | 972.43 | +14.1% |
+
+The short function is omitted from this table because its execution is below
+0.02 ms. Inlining still helps runtime-heavy execution. On the dataset, bitcode
+executes in 852 ms and the archive in 972 ms, but total wall time falls from
+1,444 ms to 1,106 ms because overhead falls from 598 ms to 134 ms. Long-running
+programs may recover the extra compile cost; use the bitcode opt-in when that
+trade favors the actual workload. Tiny scripts still run faster under CPython:
+the new JIT's approximately 60 ms floor exceeds CPython's approximately 21 ms.
+
+An O2 trial on the original bitcode JIT increased total medians on seven of eight
+workloads, without a consistent execution benefit. The default module pipeline
+remains O1; `PYIB_MODULE_OPT` still allows explicit experiments.
+
+Raw repeated samples are in `tests/.bench_artifacts/jit/baseline.json` and
+`optimized.json`. Reproduce the baseline with a preserved original binary, then
+run the current modes:
+
+```bash
+python3.12 tests/bench_jit.py --pyib tests/.bench_artifacts/jit/pyib-baseline \
+  --runs 7 --modes cpython,aot,jit,jit-archive,jit-o2 \
+  --output tests/.bench_artifacts/jit/baseline.json
+python3.12 tests/bench_jit.py --runs 7 --modes cpython,aot,jit,jit-bitcode \
+  --output tests/.bench_artifacts/jit/optimized.json
+# Default comparison, rebuilding first:
+make bench-jit
+```
+
+Native-archive unit tests also exposed a materialization race: threads in one
+process shared a staging filename based only on PID and could rename each
+other's file. Staging names now include an atomic sequence. A barrier-based
+concurrent-write regression verifies that all writers succeed and the complete
+runtime bytes remain available. Validation: 202 unit tests, JIT regression
+checks for both linking modes and GC stress, and all benchmark samples matched
+CPython output.
+
+## Finding 28 — serialized files at an in-memory backend boundary
+
+The compiler used to return LLVM text. JIT printed the optimized module, copied
+the text into Rust, destroyed the original module/context, copied the text into
+an LLVM buffer, and parsed a second module. Runtime bitcode took another detour:
+embedded bytes were hashed, materialized as 24 temporary files on this build,
+then reopened for parsing on every bitcode compile.
+
+**Implemented.** `backend::Compiled` carries the verified module, its runtime
+linkage, and its optional IR report. `CompilationContext` owns a shared LLVM
+context; Inkwell borrows it during compilation and ORC retains it when the
+module is transferred. RAII releases unsubmitted modules and failed JITs.
+Runtime linkage is selected once and travels with the artifact. AOT prints
+directly to its requested `.ll` file and releases LLVM before spawning clang.
+
+Runtime bitcode now uses borrowed buffers over the embedded bytes, preserving
+the complete byte length and requiring no NUL terminator. The previous
+in-memory attempt had used Inkwell's slice helpers, which require a terminator
+and subtract it from the length. Those helpers explain the apparent invalid
+bitcode that originally motivated the file workaround. The native archive
+continues to use the file cache required by clang and ORC's archive loader.
+
+**Measured, with limits.** On the same ARM64 macOS/LLVM 22 host as finding 27,
+the preserved pre-refactor release and the new release were interleaved across
+eight workloads in both runtime modes: one warmup and 21 measured fresh
+processes per mode/workload. Output was checked against CPython for every
+sample. Builds and correctness tests ran outside the timed batches. Median
+launch-inclusive wall times, in milliseconds:
+
+| workload | archive before | archive after | bitcode before | bitcode after |
+| --- | ---: | ---: | ---: | ---: |
+| function | 59.5 | 59.8 | 205.5 | 209.2 |
+| floating point | 109.8 | 110.1 | 271.6 | 264.5 |
+| dict lookups | 85.3 | 84.2 | 340.4 | 334.0 |
+| list allocation | 76.5 | 72.9 | 269.0 | 263.9 |
+| string construction | 87.8 | 92.5 | 442.5 | 436.3 |
+| object methods | 78.6 | 78.4 | 248.2 | 243.4 |
+| generators | 85.9 | 84.4 | 267.0 | 245.9 |
+| 20M-record dataset | 1123.7 | 1127.7 | 1476.8 | 1446.3 |
+
+Geometric mean speedups were **1.002x** for the default archive JIT and
+**1.023x** for bitcode JIT. These are small compared with host variation. An
+initial seven-run batch showed a 3% archive slowdown; its allocation slowdown
+reversed in a separate 21-run repeat. A paired bootstrap of the final batch
+(2,000 resamples, retaining before/after repetition pairs) gives approximate
+95% speedup intervals of 0.978–1.034x and 0.995–1.057x respectively. Both include
+1.0, so this experiment establishes no reliable overall wall-time gain. The
+architectural improvement removes redundant copying and runtime-bitcode file
+I/O and gives both backends an explicit module ownership boundary.
+
+Raw samples and binary SHA-256 identities are in
+`tests/.bench_artifacts/jit/architecture-confirm.json`; the initial batch and
+allocation repeat are `architecture.json` and `architecture-alloc-confirm.json`.
+Reproduce the comparison after preserving a release binary before the change:
+
+```bash
+python3.12 tests/bench_jit.py \
+  --compare-pyib tests/.bench_artifacts/jit/pyib-architecture-before \
+  --runs 21 --modes jit,jit-bitcode \
+  --output tests/.bench_artifacts/jit/architecture-confirm.json
+```
+
+Validation: 204 unit tests, seven JIT regression groups (both runtime modes,
+GC stress, arguments, standard input, exit codes and frontends), and the source
+frontend differential suite (26 supported programs matched; 149 had placed
+refusals). The temporary-bitcode regression fails on the preserved old binary
+and passes on the new one. Ownership tests cover retaining a transferred
+module beyond its original context handle and rejecting JIT arguments/entries
+before transfer. See DESIGN.md's current compiler/backend boundary for the
+ownership diagram.
 
 ## What stays out of scope
 

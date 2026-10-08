@@ -1,4 +1,4 @@
-.PHONY: test bench compare compare-all compare-mem compare-mem-all bench-runtime
+.PHONY: test bench bench-jit compare compare-all compare-mem compare-mem-all bench-runtime
 
 # Where `bench` collects hyperfine's JSON exports for the summary table.
 BENCH_EXPORTS := tests/.bench
@@ -16,7 +16,7 @@ bench: test
 	@for test in tests/*.py; do \
 		name="$$(basename "$$test" .py)"; \
 		case "$$name" in \
-			run_compare|bench_summary) continue;; \
+			run_compare|run_jit|bench_jit|bench_summary) continue;; \
 			fuzz_*) continue;; \
 		esac; \
 		binary="tests/.pyib_artifacts/$$name"; \
@@ -60,3 +60,7 @@ compare-mem-all:
 # without `cargo build`. See tests/bench_runtime.py.
 bench-runtime:
 	@python3.12 tests/bench_runtime.py
+
+bench-jit:
+	cargo build --release
+	python3.12 tests/bench_jit.py
