@@ -20,8 +20,8 @@
  * on its own stops being evidence of anything once a row can be handed out
  * twice. MEMORY.md Layer 1, and the id layout is in pyib_rt.h.
  *
- * The growth policies below are the ones the emitter used, preserved exactly --
- * they differ between the three cases and the differences are deliberate.
+ * The tables have separate growth policies. Bulk list builders reserve their
+ * known lengths directly rather than growing once per appended element.
  */
 
 #include "pyib_rt.h"
@@ -199,7 +199,10 @@ void pyib_list_reserve(double id_value, int32_t index) {
     if ((uint32_t)index < (uint32_t)capacity) {
         return;
     }
-    int32_t doubled = capacity * 2;
+    if (index == INT32_MAX) {
+        pyib_trap_math("list is too large");
+    }
+    int32_t doubled = capacity > INT32_MAX / 2 ? INT32_MAX : capacity * 2;
     int32_t required = index + 1;
     int32_t next = doubled >= required ? doubled : required;
     /* The whole old block is carried over rather than just the first `length`
@@ -1145,41 +1148,79 @@ double pyib_pair_min_max(double a, int32_t a_tag, double b, int32_t b_tag,
 double pyib_list_copy(double id_value, bool reverse) {
     int32_t source = pyib_list_index(id_value);
     int32_t length = pyib_list_lengths[source];
-    double out = pyib_list_new();
-    /* Re-read after `pyib_list_new`: allocating grew the outer table, so the
-     * pointer taken before it would be stale. */
+    double out = pyib_list_new_reserved(length);
+    int32_t target = pyib_list_index(out);
+    /* Read columns after allocation, which may grow the outer table. Reserve
+     * the known length once and publish it only after both columns are filled. */
     const double *values = pyib_list_value_ptrs[source];
     const int32_t *tags = pyib_list_tag_ptrs[source];
-    for (int32_t i = 0; i < length; i++) {
-        int32_t at = reverse ? length - 1 - i : i;
-        pyib_list_append(out, values[at], tags[at]);
+    double *out_values = pyib_list_value_ptrs[target];
+    int32_t *out_tags = pyib_list_tag_ptrs[target];
+    if (reverse) {
+        for (int32_t i = 0; i < length; i++) {
+            out_values[i] = values[length - 1 - i];
+            out_tags[i] = tags[length - 1 - i];
+        }
+    } else {
+        memcpy(out_values, values, (size_t)length * sizeof(double));
+        memcpy(out_tags, tags, (size_t)length * sizeof(int32_t));
     }
+    pyib_list_lengths[target] = length;
     return out;
 }
 
+static int32_t list_combined_length(int32_t left, int32_t right) {
+    if (right > INT32_MAX - left) {
+        pyib_trap_math("list is too large");
+    }
+    return left + right;
+}
+
 /* `xs.extend(ys)`, and the same walk behind `list(...)` with a starred
- * argument. Appending to `list` cannot move `source`'s buffer unless they are
- * the same list, so the length is taken once up front -- which also makes
- * `xs.extend(xs)` terminate, copying the original contents once. */
+ * argument. Reserve once before reading buffers: self-extension may move them.
+ * Its source and destination spans are adjacent, so memcpy still applies. */
 void pyib_list_extend(double list, double source) {
     int32_t from = pyib_list_index(source);
     int32_t length = pyib_list_lengths[from];
-    for (int32_t i = 0; i < length; i++) {
-        /* Re-read each time: appending to `list` can realloc `from`'s buffer
-         * when the two are the same id. */
-        pyib_list_append((double)list, pyib_list_value_ptrs[from][i],
-                         pyib_list_tag_ptrs[from][i]);
+    if (length == 0) {
+        return;
     }
+    int32_t target = pyib_list_index(list);
+    int32_t offset = pyib_list_lengths[target];
+    int32_t total = list_combined_length(offset, length);
+    pyib_list_reserve(list, total - 1);
+    memcpy(pyib_list_value_ptrs[target] + offset, pyib_list_value_ptrs[from],
+           (size_t)length * sizeof(double));
+    memcpy(pyib_list_tag_ptrs[target] + offset, pyib_list_tag_ptrs[from],
+           (size_t)length * sizeof(int32_t));
+    pyib_list_lengths[target] = total;
 }
 
 /* `xs + ys`: a fresh list with `xs`' members then `ys`' members. The caller
  * tags the result -- list or tuple follows the left operand, which is what
  * makes `[1] + (2,)`-shaped mistakes the emitter's business rather than ours.
- * Extending onto a fresh row means neither input's buffer is touched. */
+ * One reservation covers both inputs; neither input's buffer is touched. */
 double pyib_list_concat(double a, double b) {
-    double out = pyib_list_new();
-    pyib_list_extend(out, a);
-    pyib_list_extend(out, b);
+    int32_t left = pyib_list_index(a);
+    int32_t right = pyib_list_index(b);
+    int32_t left_length = pyib_list_lengths[left];
+    int32_t right_length = pyib_list_lengths[right];
+    int32_t total = list_combined_length(left_length, right_length);
+    if (total == 0) {
+        return pyib_list_new();
+    }
+    double out = pyib_list_new_reserved(total);
+    int32_t target = pyib_list_index(out);
+    double *values = pyib_list_value_ptrs[target];
+    int32_t *tags = pyib_list_tag_ptrs[target];
+    /* Re-read the inputs after allocation, which may grow the outer table. */
+    memcpy(values, pyib_list_value_ptrs[left], (size_t)left_length * sizeof(double));
+    memcpy(tags, pyib_list_tag_ptrs[left], (size_t)left_length * sizeof(int32_t));
+    memcpy(values + left_length, pyib_list_value_ptrs[right],
+           (size_t)right_length * sizeof(double));
+    memcpy(tags + left_length, pyib_list_tag_ptrs[right],
+           (size_t)right_length * sizeof(int32_t));
+    pyib_list_lengths[target] = total;
     return out;
 }
 

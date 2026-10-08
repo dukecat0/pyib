@@ -2892,6 +2892,65 @@ The collector remains recursive, non-moving and limited to compiler-proven
 safepoints. These changes do not add collection inside arbitrary functions or
 remove full-table sweep costs after a large historical heap peak.
 
+## Finding 30 — known-length list operations grew and checked per element
+
+**Implemented.** `runtime/containers.c` now reserves the complete output length
+once for list copying, extension and concatenation. Forward copying and
+concatenation copy the value and tag columns with `memcpy`; reverse copying
+writes both columns directly. Extension reserves before reading buffer pointers,
+so self-extension remains valid when the backing storage moves. Output allocation
+can grow the outer list table, so copies read source columns after allocation.
+
+These operations preserve shallow references, independent output buffers, tags
+and floating-point bits. The destination length is published after both columns
+are filled. Combined lengths and capacity growth also reject signed overflow.
+
+Direct C runtime measurements on WSL x86-64, Clang 21, `-O2 -flto`, LLD:
+one warmup and five measured fresh processes per case, shuffled before/after
+order. Values are median microseconds per operation for 100,000 input elements;
+concatenation produces 200,000 elements. Setup, compilation and process startup
+are excluded. Each process runs 200 iterations and releases temporary outputs.
+Self-extension starts with spare capacity and resets the length between calls.
+
+| operation | before (us) | after (us) | speedup |
+|---|---:|---:|---:|
+| Copy | 381.223 | 18.029 | 21.15x |
+| Reverse copy | 381.387 | 19.835 | 19.23x |
+| Extend | 374.831 | 18.199 | 20.60x |
+| Concatenate | 781.149 | 36.485 | 21.41x |
+| Self-extend with spare capacity | 221.659 | 17.297 | 12.81x |
+
+The same comparison without LTO measured 20.24–21.02x for the first four
+operations and 12.28x for self-extension. This measures runtime calls without
+cross-module inlining, not the compiler's archive JIT or whole applications.
+Cases also include lengths 0, 1, 8 and 32. Tiny inputs do not improve uniformly:
+empty copy was about 1.4 ns slower with LTO, while empty concatenation improved.
+Raw samples, compiler flags and source hashes are in
+`tests/.bench_artifacts/list_bulk/lto.json` and `archive.json`.
+
+Reproduce against the pre-change source:
+
+```bash
+mkdir -p target/list-bulk
+git show bab8bffed6bd52cd789ba7f41bc9ac86235f661c:runtime/containers.c > target/list-bulk/containers-before.c
+LDFLAGS=-fuse-ld=lld python3 tests/list_bulk/bench.py \
+  --baseline target/list-bulk/containers-before.c
+python3 tests/list_bulk/bench.py \
+  --baseline target/list-bulk/containers-before.c --no-lto
+PYIB_SANITIZE=1 python3 tests/fuzz_list_bulk.py
+CC=gcc python3 tests/fuzz_list_bulk.py
+```
+
+Omit `LDFLAGS` when the default linker supports LTO. Correctness checks passed
+with Clang's ASan/UBSan/float-cast-overflow instrumentation and with GCC, each
+normally and under GC stress. They cover empty lists, capacity boundaries,
+mixed tags and exact value bits, shallow references surviving collection,
+independent output storage, self-extension with and without growth, outer-table
+growth, stale handles and length/capacity overflow traps. The existing direct GC
+regressions also passed with sanitizers, normally and under GC stress.
+The full compiler build and differential suite could not be run locally because
+this WSL installation lacks the LLVM 22 required by the current Cargo config.
+
 ## What stays out of scope
 
 - The six remaining `pyib_deep_equal` calls from the native-integer work: 72 ms
