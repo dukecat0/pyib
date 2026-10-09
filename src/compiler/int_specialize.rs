@@ -588,7 +588,6 @@ pub(crate) fn emit<'ctx>(
     name: &str,
     func: &ir::Func,
     tags: &ir::tags::TagInfo,
-    integer_ops: &HashSet<usize>,
 ) -> Result<(), String> {
     let variant = state
         .int_functions
@@ -768,13 +767,16 @@ pub(crate) fn emit<'ctx>(
                         .build_store(current, start)
                         .map_err(builder_error)?;
                 }
-                ir::Inst::Bin { dst, op, lhs, rhs, offset } => {
+                ir::Inst::Bin { dst, op, lhs, rhs, .. } => {
                     let left = lookup_int(&values, *lhs, name)?;
                     let right = lookup_int(&values, *rhs, name)?;
+                    let mut overflow = state.context.bool_type().const_zero();
                     let out = match op {
-                        BinOp::Add => state.builder.build_int_add(left, right, "i64_add"),
-                        BinOp::Sub => state.builder.build_int_sub(left, right, "i64_sub"),
-                        BinOp::Mul => state.builder.build_int_mul(left, right, "i64_mul"),
+                        BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                            let (out, flag) = emit_i64_arithmetic(state, *op, left, right)?;
+                            overflow = flag;
+                            Ok(out)
+                        }
                         // Python's floor division and modulo. `sdiv`/`srem`
                         // truncate toward zero; Python floors, so when the
                         // operands' signs differ and the remainder is nonzero,
@@ -783,6 +785,10 @@ pub(crate) fn emit<'ctx>(
                         // answer, because a variant containing division is only
                         // built when the program has no exceptions.
                         BinOp::FloorDiv | BinOp::Mod => {
+                            // Refuse unsupported large operands before sdiv/srem:
+                            // i64::MIN / -1 would otherwise be LLVM poison.
+                            emit_range_trap(state, function, left, overflow)?;
+                            emit_range_trap(state, function, right, overflow)?;
                             emit_zero_divisor_trap_i64(state, function, right, *op)?;
                             let truncated = match op {
                                 BinOp::FloorDiv => state
@@ -875,9 +881,7 @@ pub(crate) fn emit<'ctx>(
                     // `tests/fuzz_int_overflow.py` pins that behaviour; letting
                     // an i64 variant run further would be a behaviour change
                     // disguised as an optimisation.
-                    if integer_ops.contains(offset) {
-                        emit_range_trap(state, function, out)?;
-                    }
+                    emit_range_trap(state, function, out, overflow)?;
                     values.insert(*dst, out);
                 }
                 // An element on either side makes this the tagged comparison --
@@ -1434,10 +1438,58 @@ fn emit_zero_divisor_trap_i64<'ctx>(
 ///
 /// The same boundary and the same message as `emit_integer_range_check` on the
 /// tagged path -- see the note at the call site for why it does not widen.
+/// Overflow intrinsics preserve a flag even when the wrapped result is small.
+/// Both native functions and loop regions must check that flag before reboxing.
+pub(crate) fn emit_i64_arithmetic<'ctx>(
+    state: &CompilerState<'ctx>,
+    op: BinOp,
+    left: IntValue<'ctx>,
+    right: IntValue<'ctx>,
+) -> Result<(IntValue<'ctx>, IntValue<'ctx>), String> {
+    let name = match op {
+        BinOp::Add => "llvm.sadd.with.overflow.i64",
+        BinOp::Sub => "llvm.ssub.with.overflow.i64",
+        BinOp::Mul => "llvm.smul.with.overflow.i64",
+        _ => return Err("non-arithmetic operation in checked i64 emission".to_owned()),
+    };
+    let i64_type = state.context.i64_type();
+    let result_type = state
+        .context
+        .struct_type(&[i64_type.into(), state.context.bool_type().into()], false);
+    let intrinsic = state.module.get_function(name).unwrap_or_else(|| {
+        state.module.add_function(
+            name,
+            result_type.fn_type(&[i64_type.into(), i64_type.into()], false),
+            None,
+        )
+    });
+    let result = state
+        .builder
+        .build_call(intrinsic, &[left.into(), right.into()], "checked_i64")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "checked i64 intrinsic returned void".to_owned())?
+        .into_struct_value();
+    Ok((
+        state
+            .builder
+            .build_extract_value(result, 0, "checked_i64_value")
+            .map_err(builder_error)?
+            .into_int_value(),
+        state
+            .builder
+            .build_extract_value(result, 1, "checked_i64_overflow")
+            .map_err(builder_error)?
+            .into_int_value(),
+    ))
+}
+
 pub(crate) fn emit_range_trap<'ctx>(
     state: &mut CompilerState<'ctx>,
     function: FunctionValue<'ctx>,
     value: IntValue<'ctx>,
+    overflow: IntValue<'ctx>,
 ) -> Result<(), String> {
     let i64_type = state.context.i64_type();
     let limit = i64_type.const_int(1 << 53, false);
@@ -1447,15 +1499,24 @@ pub(crate) fn emit_range_trap<'ctx>(
         .map_err(builder_error)?;
     let above = state
         .builder
-        .build_int_compare(inkwell::IntPredicate::SGT, value, limit, "i64_above")
+        .build_int_compare(inkwell::IntPredicate::SGE, value, limit, "i64_above")
         .map_err(builder_error)?;
     let below = state
         .builder
-        .build_int_compare(inkwell::IntPredicate::SLT, value, negative_limit, "i64_below")
+        .build_int_compare(
+            inkwell::IntPredicate::SLE,
+            value,
+            negative_limit,
+            "i64_below",
+        )
         .map_err(builder_error)?;
     let out_of_range = state
         .builder
         .build_or(above, below, "i64_out_of_range")
+        .map_err(builder_error)?;
+    let out_of_range = state
+        .builder
+        .build_or(out_of_range, overflow, "i64_unsafe")
         .map_err(builder_error)?;
     let trap_bb = state.context.append_basic_block(function, "i64_range_trap");
     let ok_bb = state.context.append_basic_block(function, "i64_range_ok");

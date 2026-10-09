@@ -476,7 +476,12 @@ impl<'a> Resolver<'a> {
         match expr {
             ast::Expr::NumberLiteral(literal) => match &literal.value {
                 ast::Number::Int(value) => match value.as_i64() {
-                    Some(value) => Ok(Expr::Const(Const::Int(value), span)),
+                    Some(value) => {
+                        if let Err(message) = crate::numeric::integer_payload(value) {
+                            return self.refuse(span, message);
+                        }
+                        Ok(Expr::Const(Const::Int(value), span))
+                    }
                     // Past 64 bits there is no exact value to carry, and pyib's
                     // numbers stop being exact at 2^53 anyway -- so this is a
                     // refusal rather than a silent widening to a float.

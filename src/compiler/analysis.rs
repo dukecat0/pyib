@@ -17,9 +17,14 @@ pub(crate) fn const_json_runtime_value<'ctx>(
             // is by `const_tag`.
             let tag = if number.is_f64() { TAG_FLOAT } else { TAG_INT };
             Ok(RuntimeValue::new(
-                state.f64_type.const_float(number.as_f64().ok_or_else(|| {
-                error_at(instruction, "numeric list constant is not supported")
-                })?),
+                state.f64_type.const_float(if tag == TAG_INT {
+                    crate::numeric::json_integer_payload(number)
+                        .map_err(|message| error_at(instruction, message))?
+                } else {
+                    number.as_f64().ok_or_else(|| {
+                        error_at(instruction, "numeric list constant is not supported")
+                    })?
+                }),
                 tag_const(state, tag),
             ))
         }
@@ -29,8 +34,8 @@ pub(crate) fn const_json_runtime_value<'ctx>(
         )),
         JsonValue::Null => Ok(RuntimeValue::new(
             state.f64_type.const_float(0.0),
-            tag_const(state, TAG_NONE)),
-        ),
+            tag_const(state, TAG_NONE),
+        )),
         JsonValue::String(text) => {
             let id = *state.string_ids.get(text).ok_or_else(|| {
                 error_at(
@@ -40,8 +45,8 @@ pub(crate) fn const_json_runtime_value<'ctx>(
             })?;
             Ok(RuntimeValue::new(
                 state.f64_type.const_float(id as f64),
-                tag_const(state, TAG_STRING)),
-            )
+                tag_const(state, TAG_STRING),
+            ))
         }
         JsonValue::Array(_) | JsonValue::Object(_) => {
             Err(error_at(instruction, "constant type is not supported"))

@@ -575,7 +575,6 @@ pub(crate) fn emit<'ctx>(
     origins: &ir::origin::Origins,
     iters: &HashMap<ir::ValueId, IteratorSlots<'ctx>>,
     function: FunctionValue<'ctx>,
-    integer_ops: &HashSet<usize>,
 ) -> Result<(), String> {
     let i64_type = state.context.i64_type();
     let name = &func.name;
@@ -842,26 +841,16 @@ pub(crate) fn emit<'ctx>(
                         .build_store(slots.globals[global], value)
                         .map_err(builder_error)?;
                 }
-                ir::Inst::Bin { dst, op, lhs, rhs, offset } => {
+                ir::Inst::Bin { dst, op, lhs, rhs, .. } => {
                     let left = lookup_loop_int(&values, *lhs, name)?;
                     let right = lookup_loop_int(&values, *rhs, name)?;
-                    let out = match op {
-                        BinOp::Add => state.builder.build_int_add(left, right, "i64_loop_add"),
-                        BinOp::Sub => state.builder.build_int_sub(left, right, "i64_loop_sub"),
-                        BinOp::Mul => state.builder.build_int_mul(left, right, "i64_loop_mul"),
-                        other => {
-                            return Err(format!("{name}: {other:?} is not in the i64 loop subset"))
-                        }
-                    }
-                    .map_err(builder_error)?;
-                    // The same boundary at the same offsets as the tagged path:
+                    let (out, overflow) = emit_i64_arithmetic(state, *op, left, right)?;
+                    // The same boundary as the tagged path:
                     // pyib traps where a double stops representing every integer
                     // exactly, and an i64 loop is an optimisation, not a wider
                     // integer. *Where* it traps is what differs -- see
                     // `accumulate_overflow`.
-                    if integer_ops.contains(offset) {
-                        accumulate_overflow(state, slots, out)?;
-                    }
+                    accumulate_overflow(state, slots, out, overflow)?;
                     values.insert(*dst, out);
                 }
                 ir::Inst::Cmp { dst, op, lhs, rhs } => {
@@ -1053,6 +1042,7 @@ fn accumulate_overflow<'ctx>(
     state: &CompilerState<'ctx>,
     slots: &IntLoopSlots<'ctx>,
     value: IntValue<'ctx>,
+    overflow: IntValue<'ctx>,
 ) -> Result<(), String> {
     let i64_type = state.context.i64_type();
     let limit = i64_type.const_int(1 << 53, false);
@@ -1062,15 +1052,19 @@ fn accumulate_overflow<'ctx>(
         .map_err(builder_error)?;
     let above = state
         .builder
-        .build_int_compare(inkwell::IntPredicate::SGT, value, limit, "i64_loop_above")
+        .build_int_compare(inkwell::IntPredicate::SGE, value, limit, "i64_loop_above")
         .map_err(builder_error)?;
     let below = state
         .builder
-        .build_int_compare(inkwell::IntPredicate::SLT, value, low, "i64_loop_below")
+        .build_int_compare(inkwell::IntPredicate::SLE, value, low, "i64_loop_below")
         .map_err(builder_error)?;
     let out_of_range = state
         .builder
         .build_or(above, below, "i64_loop_out_of_range")
+        .map_err(builder_error)?;
+    let out_of_range = state
+        .builder
+        .build_or(out_of_range, overflow, "i64_loop_unsafe")
         .map_err(builder_error)?;
     let seen = state
         .builder
@@ -1096,11 +1090,19 @@ fn emit_deferred_trap<'ctx>(
 ) -> Result<(), String> {
     let seen = state
         .builder
-        .build_load(state.context.bool_type(), slots.overflowed, "i64_loop_seen_exit")
+        .build_load(
+            state.context.bool_type(),
+            slots.overflowed,
+            "i64_loop_seen_exit",
+        )
         .map_err(builder_error)?
         .into_int_value();
-    let trap_bb = state.context.append_basic_block(function, "i64_loop_range_trap");
-    let ok_bb = state.context.append_basic_block(function, "i64_loop_range_ok");
+    let trap_bb = state
+        .context
+        .append_basic_block(function, "i64_loop_range_trap");
+    let ok_bb = state
+        .context
+        .append_basic_block(function, "i64_loop_range_ok");
     state
         .builder
         .build_conditional_branch(seen, trap_bb, ok_bb)
@@ -1132,7 +1134,10 @@ fn store_edge<'ctx>(
             continue;
         };
         let value = lookup_loop_int(values, *arg, name)?;
-        state.builder.build_store(shadow, value).map_err(builder_error)?;
+        state
+            .builder
+            .build_store(shadow, value)
+            .map_err(builder_error)?;
     }
     Ok(())
 }

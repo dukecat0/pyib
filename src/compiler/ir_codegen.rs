@@ -2644,8 +2644,8 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // entry block already had its terminator left the block malformed --
     // "does not have terminator", because the last instruction was an alloca.
     let mut scratch = scratch_unit(state, &func.name)?;
-    // The offsets the specializer proved carry integer arithmetic. Without
-    // these the 2^53 trap silently does not fire on the IR path.
+    // Preserve analysis facts for the scratch unit. Checked arithmetic now
+    // uses the result tag (or native integer proof), independently of offsets.
     scratch.integer_ops = spec.integer_ops.clone();
 
     // The loops in this function that can run on `i64` even where the function
@@ -2825,7 +2825,6 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 &origins,
                 &iters,
                 function,
-                &spec.integer_ops,
             )?;
             continue;
         }
@@ -8078,12 +8077,8 @@ fn emit_const<'ctx>(
             state.f64_type.const_float(f64::from(u8::from(*flag))),
             tag_const(state, TAG_BOOL),
         ),
-        // One runtime number type, so both land on the same tag. The IR keeps
-        // them apart for the analyses; nothing survives to here.
-        // The IR kept these apart for the analyses all along; the distinction
-        // survives to the emitted value now too.
         ir::Const::Int(number) => RuntimeValue::new(
-            state.f64_type.const_float(*number as f64),
+            state.f64_type.const_float(crate::numeric::integer_payload(*number)?),
             tag_const(state, TAG_INT),
         ),
         ir::Const::Float(number) => RuntimeValue::new(

@@ -460,19 +460,28 @@ NaN box was built, measured and reverted for unrelated reasons (see *Staging*,
 stage 4), and the split was rebuilt on the pair, where the payload stays a
 `double`. So the range is still 2^53 and the check is still a compare.
 
-That gate is an `Integer` type under `Number` in the specializer's lattice —
-`Num → Int | Float`, the split this document already wanted. Int-ness is seeded
-where it is provable (an integer literal, `LOAD_SMALL_INT`, `len`, `int`, a
-`range` loop variable) and propagated through the existing fixpoint, so an
-accumulator keeps it across the back edge while a float reaching it anywhere
-disarms the check. Nothing unprovable is marked; a parameter is `Top` and its
-arithmetic goes unchecked, which is the old silent behaviour and not a
-regression. `//`, `%` and the bitwise operators cannot grow a magnitude, and `/`
-is float division, so only `+`, `-` and `*` are checked. (`<<` would qualify;
-the emitter rejects shifts outright, so none reaches a check — the README's
-operator list is wrong about that.)
+**Current checked emission (2026-10-09).** Generic arithmetic gates the range
+check on the emitted result's `TAG_INT`, including operands read from parameters,
+containers and attributes. Native integer functions and loop regions check every
+arithmetic result, with LLVM signed-overflow flags so a product wrapping back to
+zero cannot escape the guard. Loop regions still defer the trap until their exit.
+The offset-specific integer facts remain analysis metadata; they no longer decide
+whether arithmetic is safe. All paths conservatively refuse results at or beyond
+`+/-2^53`. Native division also checks unsupported large operands before `sdiv`
+or `srem` can overflow.
 
-Two costs worth knowing:
+`src/numeric.rs` validates original i64 constants before conversion, including
+nested bytecode tuples and defaults. Some wider exact constants, such as powers
+of two, remain accepted. String integers reject libc overflow and inexact casts.
+`int(float)` uses a guarded i64 cast for finite values within `[-2^53, 2^53]`,
+truncating toward zero and normalizing signed zero. Existing ints/bools are
+identities. Nonnumeric handles and unsupported conversion hooks receive named
+refusals; unsupported floating conversions trap explicitly. Floating-point
+arithmetic keeps its existing domain. This is a bounded numeric contract, not
+arbitrary-precision integer support. Regression matrices are in `tests/run_jit.py`
+and cover both frontends where supported, AOT, archive JIT and bitcode JIT.
+
+Two historical costs of the original guard (before this checkpoint):
 
 * The limit is inclusive, and that is load-bearing rather than an off-by-one:
   the check sees the *rounded* result, and `2**53 + 1` rounds down to exactly

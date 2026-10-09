@@ -118,6 +118,96 @@ class JitTests(unittest.TestCase):
             self.assertEqual(llvm.count("call void @pyib_dict_store("), 1)
             self.assertEqual(llvm.count("call i32 @pyib_dict_find("), 1)
 
+    def numeric_modes(self, source, frontends=("bytecode", "source-only")):
+        """Exercise the numeric contract before and after LLVM optimization/linking."""
+        with tempfile.TemporaryDirectory(prefix="pyib-numeric-") as directory:
+            script = Path(directory) / "numeric.py"
+            script.write_text(source)
+            for frontend in frontends:
+                env = {**self.env, "PYIB_FRONTEND": frontend}
+                for mode in ("aot", "archive", "bitcode"):
+                    if mode == "aot":
+                        env.pop("PYIB_CLANG", None)
+                        binary = Path(directory) / "program"
+                        compiled = run([str(PYIB), str(script), str(binary)], env=env)
+                        actual = compiled if compiled.returncode else run([str(binary)])
+                    else:
+                        env["PYIB_CLANG"] = "/no/such/clang"
+                        if mode == "bitcode":
+                            env["PYIB_JIT_BITCODE"] = "1"
+                        actual = run([str(PYIB), "--jit", str(script)], env=env)
+                    yield (frontend, mode), actual
+
+    def test_checked_numeric_conversions(self):
+        sources = [("""
+def convert(x):
+    return int(x)
+x = 4294967295.75
+print(int(2147483648.0), int(x), convert(-2147483648.75))
+print(convert([4294967295.75][0]), convert((True,)[0]))
+print(int(9007199254740992.0), int(-9007199254740992.0))
+print(int(-0.0), int(-0.75), int(0.75))
+print(int("9007199254740992"), int("-9007199254740992"))
+print(float(True) == 1.0, float("inf") > 1e300)
+print(1e300 * 2.0, 9007199254740992 / 3)
+print(1152921504606846976)
+print(int(1152921504606846976), convert(1152921504606846976))
+""", ("bytecode", "source-only")), ("""
+class Box:
+    def __init__(self):
+        self.x = 4294967295.75
+b = Box()
+d = {"x": 2147483648.75, "large": 1e300}
+print(int(b.x), int(d["x"]), d["large"] * 2.0)
+def f(x=9007199254740992):
+    print(x)
+f()
+""", ("bytecode",))]
+        for source, frontends in sources:
+            with tempfile.TemporaryDirectory() as directory:
+                script = Path(directory) / "expected.py"
+                script.write_text(source)
+                expected = run([sys.executable, str(script)])
+            self.assertEqual(expected.returncode, 0, expected.stderr)
+            for (frontend, mode), actual in self.numeric_modes(source, frontends):
+                with self.subTest(source=source, frontend=frontend, mode=mode):
+                    self.assertEqual(actual.returncode, 0, actual.stderr)
+                    self.assertEqual(actual.stdout, expected.stdout)
+
+    def test_checked_numeric_refusals(self):
+        cases = (
+            ("print(9007199254740993)\n", b"integer", ("bytecode", "source-only")),
+            ("print((1, (9007199254740993,)))\n", b"integer", ("bytecode", "source-only")),
+            ("def f(x=9007199254740993):\n    print(x)\nf()\n", b"integer", ("bytecode",)),
+            ("def f(a,b):\n    return a+b\nprint(f(9007199254740991,2))\n", b"2**53", ("bytecode", "source-only")),
+            ("def f(a,b):\n    return a*b\nprint(f(4294967296,4294967296))\n", b"2**53", ("bytecode", "source-only")),
+            ("def f(a,b):\n    return a+b\nprint(f(9223372036854774784,9223372036854774784))\n", b"2**53", ("bytecode", "source-only")),
+            ("def f(a,b):\n    return a+b\nprint(f(4503599627370496,4503599627370496))\n", b"2**53", ("bytecode", "source-only")),
+            ("x=4294967296\nfor i in range(2):\n    x=x*x\nprint(x)\n", b"2**53", ("bytecode", "source-only")),
+            ("def f(a,b):\n    return a//b\nprint(f(-9223372036854775808,-1))\n", b"2**53", ("bytecode",)),
+            ("print(int([]))\n", b"unsupported operand type", ("bytecode", "source-only")),
+            ("def f(x):\n    return int(x)\nprint(f([]))\n", b"unsupported operand type", ("bytecode", "source-only")),
+            ("print(float([[]][0]))\n", b"unsupported operand type", ("bytecode", "source-only")),
+            ("print(int(None))\n", b"unsupported operand type", ("bytecode", "source-only")),
+            ("class Box:\n    def __int__(self):\n        return 42\nprint(int(Box()))\n", b"unsupported operand type", ("bytecode",)),
+            ("print(int(float('nan')))\n", b"int()", ("bytecode", "source-only")),
+            ("print(int(float('inf')))\n", b"int()", ("bytecode", "source-only")),
+            ("print(int(float('-inf')))\n", b"int()", ("bytecode", "source-only")),
+            ("print(int(1e300))\n", b"2**53", ("bytecode", "source-only")),
+            ("print(int('9007199254740993'))\n", b"integer", ("bytecode", "source-only")),
+            ("print(int('999999999999999999999999999999'))\n", b"integer", ("bytecode", "source-only")),
+            ('d={"x":9007199254740991}\nd["x"]=d["x"]+2\nprint(d["x"])\n', b"2**53", ("bytecode",)),
+            ("xs=[9007199254740991]\nprint(xs[0]+2)\n", b"2**53", ("bytecode", "source-only")),
+            ("class Box:\n    def __init__(self):\n        self.x=9007199254740991\nb=Box()\nprint(b.x+2)\n", b"2**53", ("bytecode",)),
+            ("class Box:\n    def __init__(self):\n        self.x=[]\nb=Box()\nprint(int(b.x))\n", b"unsupported operand type", ("bytecode",)),
+        )
+        for source, diagnostic, frontends in cases:
+            for (frontend, mode), actual in self.numeric_modes(source, frontends):
+                with self.subTest(source=source, frontend=frontend, mode=mode):
+                    self.assertNotEqual(actual.returncode, 0, actual.stdout)
+                    self.assertIn(diagnostic, actual.stderr)
+                    self.assertEqual(actual.stdout, b"")
+
     def test_arguments_frontends_and_no_artifacts(self):
         programs = {
             "bytecode": 'import sys\nprint(sys.argv)\n',

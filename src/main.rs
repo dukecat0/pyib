@@ -3,6 +3,7 @@ mod compiler;
 mod frontend;
 mod ir;
 mod jit;
+mod numeric;
 mod python_bridge;
 mod runtime;
 mod runtime_api;

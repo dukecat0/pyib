@@ -1061,9 +1061,8 @@ pub(crate) fn emit_list_method<'ctx>(
 
 /// `int(x)` / `float(x)`.
 ///
-/// A string has to be parsed; anything else is already a number and only needs
-/// truncating, for `int`. The two used to share the truncating path, which read
-/// a string's table id as its value.
+/// Validate tags before interpreting a payload as a number. Conversion hooks
+/// are unsupported; heap handles must never reach the numeric cast.
 pub(crate) fn emit_numeric_conversion<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -1078,9 +1077,53 @@ pub(crate) fn emit_numeric_conversion<'ctx>(
         if !want_int {
             return Ok(value);
         }
+        let function = state
+            .builder
+            .get_insert_block()
+            .and_then(|b| b.get_parent())
+            .ok_or_else(|| error_at(instruction, "no current function for int()"))?;
+        let limit = crate::numeric::INTEGER_LIMIT;
+        // Ordered comparisons reject NaN and infinities as well as values
+        // outside the supported conversion domain, before fptosi can poison IR.
+        let above = state
+            .builder
+            .build_float_compare(
+                FloatPredicate::OGE,
+                value,
+                state.f64_type.const_float(-limit),
+                "int_convert_min",
+            )
+            .map_err(builder_error)?;
+        let below = state
+            .builder
+            .build_float_compare(
+                FloatPredicate::OLE,
+                value,
+                state.f64_type.const_float(limit),
+                "int_convert_max",
+            )
+            .map_err(builder_error)?;
+        let valid = state
+            .builder
+            .build_and(above, below, "int_convert_valid")
+            .map_err(builder_error)?;
+        let bad = state
+            .context
+            .append_basic_block(function, "int_convert_bad");
+        let ok = state.context.append_basic_block(function, "int_convert_ok");
+        state
+            .builder
+            .build_conditional_branch(valid, ok, bad)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(bad);
+        emit_trap(
+            state,
+            "pyib: int() requires a finite value within +/-2**53; larger integers are unsupported",
+        )?;
+        state.builder.position_at_end(ok);
         let whole = state
             .builder
-            .build_float_to_signed_int(value, state.i32_type, "int_cast")
+            .build_float_to_signed_int(value, state.context.i64_type(), "int_cast")
             .map_err(builder_error)?;
         state
             .builder
@@ -1093,7 +1136,15 @@ pub(crate) fn emit_numeric_conversion<'ctx>(
         .or_else(|| arg.runtime.tag().get_zero_extended_constant())
     {
         Some(TAG_STRING) => emit_string_to_number(state, unit, instruction, arg.runtime, want_int),
-        Some(_) => truncate(state, arg.runtime.payload()),
+        Some(TAG_INT | TAG_BOOL) if want_int => Ok(arg.runtime.payload()),
+        Some(tag) if is_numeric_tag(tag) => truncate(state, arg.runtime.payload()),
+        Some(_) => Err(error_at(
+            instruction,
+            format!(
+                "{}(): unsupported operand type or conversion hook",
+                if want_int { "int" } else { "float" }
+            ),
+        )),
         None => {
             // The tag is only known at runtime -- a parameter, or a value out of
             // a container. Branch on it rather than assuming a number.
@@ -1132,6 +1183,74 @@ pub(crate) fn emit_numeric_conversion<'ctx>(
                 .map_err(builder_error)?;
 
             state.builder.position_at_end(number_bb);
+            let mut numeric = state.context.bool_type().const_zero();
+            for tag in [TAG_FLOAT, TAG_INT, TAG_BOOL] {
+                let matches = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        arg.runtime.tag(),
+                        tag_const(state, tag),
+                        "convert_tag",
+                    )
+                    .map_err(builder_error)?;
+                numeric = state
+                    .builder
+                    .build_or(numeric, matches, "convert_numeric")
+                    .map_err(builder_error)?;
+            }
+            let bad = state
+                .context
+                .append_basic_block(function, "convert_type_bad");
+            let ok = state
+                .context
+                .append_basic_block(function, "convert_type_ok");
+            state
+                .builder
+                .build_conditional_branch(numeric, ok, bad)
+                .map_err(builder_error)?;
+            state.builder.position_at_end(bad);
+            emit_trap(
+                state,
+                &format!(
+                    "pyib: {}(): unsupported operand type or conversion hook",
+                    if want_int { "int" } else { "float" }
+                ),
+            )?;
+            state.builder.position_at_end(ok);
+            if want_int {
+                // int(existing_int) is an identity, including exact wider i64
+                // constants. Only float operands need truncation/range checks.
+                let float_bb = state
+                    .context
+                    .append_basic_block(function, "convert_float_to_int");
+                let integral_bb = state
+                    .context
+                    .append_basic_block(function, "convert_integral");
+                let is_float = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        arg.runtime.tag(),
+                        tag_const(state, TAG_FLOAT),
+                        "convert_is_float",
+                    )
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_conditional_branch(is_float, float_bb, integral_bb)
+                    .map_err(builder_error)?;
+                state.builder.position_at_end(integral_bb);
+                state
+                    .builder
+                    .build_store(result_ptr, arg.runtime.payload())
+                    .map_err(builder_error)?;
+                state
+                    .builder
+                    .build_unconditional_branch(after_bb)
+                    .map_err(builder_error)?;
+                state.builder.position_at_end(float_bb);
+            }
             let truncated = truncate(state, arg.runtime.payload())?;
             state
                 .builder
@@ -1759,4 +1878,3 @@ pub(crate) fn emit_map_call<'ctx>(
     state.builder.position_at_end(loop_after);
     Ok(out_rv)
 }
-

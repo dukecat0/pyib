@@ -22,6 +22,7 @@
 #endif
 
 #include <float.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2602,7 +2603,20 @@ bool pyib_str_parse_number(double subject, bool want_int, double *out) {
     const char *text = str_ptr(subject);
     char *end = NULL;
 
-    *out = want_int ? (double)strtol(text, &end, 10) : strtod(text, &end);
+    if (want_int) {
+        errno = 0;
+        long long integer = strtoll(text, &end, 10);
+        *out = (double)integer;
+        /* Check the original integer before rounding. Guard the cast back at
+         * 2^63, where LLONG_MAX rounds up and converting back would be UB. */
+        if (errno == ERANGE || *out >= 9223372036854775808.0
+            || (long long)*out != integer) {
+            fprintf(stderr, "pyib: int() string integer cannot be represented exactly\n");
+            exit(1);
+        }
+    } else {
+        *out = strtod(text, &end);
+    }
 
     /* `end == text` means nothing converted: an empty string, or one starting
      * with something that is not a number. */

@@ -1172,36 +1172,16 @@ pub(crate) fn emit_binary_op_checked<'ctx>(
 
 /// Trap when integer arithmetic leaves the range a double represents exactly.
 ///
-/// pyib has one number type, so a Python `int` is an `f64` and stops being exact
-/// past 2^53: `2**53 + 1` evaluates to 9007199254740992 rather than
-/// ...993, with nothing said. That is the only place in the compiler where a
-/// program produces a wrong answer quietly rather than failing, and it
-/// contradicts the property the project sells -- if it compiles, it runs.
-///
-/// The real fix is a distinct integer tag with its own payload, which is
-/// scheduled with the NaN-boxed representation (see DESIGN.md, *Values*). This
-/// buys the *property* in the meantime, and deliberately errs toward saying
-/// nothing: the check is emitted only where `integer_ops` proves both operands
-/// are Python ints, because a float operand means the double already is the
-/// answer CPython would give and a trap would kill a correct program.
-///
-/// The limit is looser than the eventual design's, which traps at 46 bits, so
-/// nothing accepted here becomes unacceptable later.
-///
-/// One deliberate imprecision: a few results at or past the limit are still
-/// exact -- `2**52 + 2**52` is a power of two and lands cleanly -- and they trap
-/// too. Reporting only genuine precision loss means an exact-error computation
-/// (2Sum, or an FMA for products) on every integer operation in every loop; a
-/// single compare is the trade, and a program sitting on that boundary is one
-/// the coming 46-bit limit rejects anyway.
+/// Tagged integers still use an f64 payload. Integer results at +/-2^53 trap
+/// inclusively, since an inexact successor may have rounded back to that exact
+/// boundary. This intentionally refuses some exact boundary results too.
+/// The emitted result tag, rather than offset-specific analysis, also guards
+/// integers read from containers/attributes. Floating-point results bypass it.
 pub(crate) fn emit_integer_range_check<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
 ) -> Result<(), String> {
-    if !unit.integer_ops.contains(&instruction.offset) {
-        return Ok(());
-    }
     let function = state
         .builder
         .get_insert_block()
@@ -1216,8 +1196,8 @@ pub(crate) fn emit_integer_range_check<'ctx>(
     let result = pop_value_info(state, unit)?;
     push_value_info(state, unit, result)?;
     let result = result.runtime;
-    let limit = state.f64_type.const_float(9007199254740992.0);
-    let negative_limit = state.f64_type.const_float(-9007199254740992.0);
+    let limit = state.f64_type.const_float(crate::numeric::INTEGER_LIMIT);
+    let negative_limit = state.f64_type.const_float(-crate::numeric::INTEGER_LIMIT);
     // Inclusive, and that is the whole point rather than an off-by-one. The
     // check sees the *rounded* result, and `2**53 + 1` rounds down to exactly
     // 2**53 -- so a strict `>` would miss the smallest wrong answer there is.
@@ -1225,7 +1205,12 @@ pub(crate) fn emit_integer_range_check<'ctx>(
     // makes "strictly below it" the range where integer arithmetic is sound.
     let above = state
         .builder
-        .build_float_compare(FloatPredicate::OGE, result.payload(), limit, "int_above_range")
+        .build_float_compare(
+            FloatPredicate::OGE,
+            result.payload(),
+            limit,
+            "int_above_range",
+        )
         .map_err(builder_error)?;
     let below = state
         .builder
@@ -1240,10 +1225,23 @@ pub(crate) fn emit_integer_range_check<'ctx>(
         .builder
         .build_or(above, below, "int_out_of_range")
         .map_err(builder_error)?;
+    // Result tags encode the runtime operand decision, including values from
+    // containers/attributes. Offset-specific type facts cannot prove their range.
+    let is_int = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            result.tag(),
+            tag_const(state, TAG_INT),
+            "range_result_is_int",
+        )
+        .map_err(builder_error)?;
+    let out_of_range = state
+        .builder
+        .build_and(is_int, out_of_range, "integer_out_of_range")
+        .map_err(builder_error)?;
 
-    let trap_bb = state
-        .context
-        .append_basic_block(function, "int_range_trap");
+    let trap_bb = state.context.append_basic_block(function, "int_range_trap");
     let ok_bb = state.context.append_basic_block(function, "int_range_ok");
     state
         .builder

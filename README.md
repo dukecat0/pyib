@@ -51,6 +51,14 @@ Unsupported constructs are rejected with an error naming them, or lowered to a
 stub that writes a line to stderr and exits if called (`PYIB_STRICT=1` makes
 them fail the compile instead). See DESIGN.md for details on each area.
 
+Integers use an f64 payload. Integer arithmetic requires results strictly
+between `-2**53` and `2**53`, with overflow checked in native specializations
+too. Literals and integer strings are accepted only when the original i64 is
+exactly representable, including some wider powers of two. `int(float)`
+truncates finite values within `[-2**53, 2**53]`; NaN, infinity and larger values
+receive an explicit unsupported-domain diagnostic. Conversion hooks such as
+`__int__` are unsupported, and nonnumeric handles cannot be converted to numbers.
+
 ## Build
 
 ```bash

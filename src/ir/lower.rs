@@ -2124,6 +2124,8 @@ fn lower_const(
     instruction: &PyInstruction,
     block: super::types::BlockId,
 ) -> Result<ValueId, LowerError> {
+    crate::numeric::validate_json_constants(&instruction.argval)
+        .map_err(|message| lowering.refuse(Some(instruction), message))?;
     let Some(value) = const_from(instruction) else {
         // Named rather than lumped together: a code object is a nested `def`,
         // which is the single most common thing standing between a module body

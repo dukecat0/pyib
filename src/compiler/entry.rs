@@ -1418,23 +1418,9 @@ fn compile_units_inner<'ctx>(
         }
     }
 
-    // Where the 2^53 check goes, per unit.
-    //
-    // A bytecode unit keeps the set `analyze_units` recovered from its opcodes.
-    // A source unit has no opcodes, so its set comes from the tag lattice --
-    // `Program::integer_ops` applies the same rule to the same question.
-    //
-    // Deliberately *not* the lattice for both, which was tried and measured.
-    // The lattice is the more precise of the two about types, which makes it
-    // the more conservative about checks: it proves `n` is an `Int` in
-    // `fib_recursive(n-1)` where the bytecode analysis leaves the parameter
-    // unknown, so it marks the subtraction as well as the addition. That is one
-    // extra check in the hot recursive path and it costs **30%** on
-    // `tests/fib.py` (326ms -> 425ms, 30 runs). The check it adds is sound but
-    // theoretical -- `n - 1` can only leave the range with `n` near -2^53 --
-    // and this project reverts on a measured regression rather than paying for
-    // one. Whether the bytecode path should take the lattice's answer anyway is
-    // a separate question with its own measurement to make.
+    // Retain the frontends' integer-offset facts for analysis consumers.
+    // Checked emission no longer gates numeric safety on these facts: generic
+    // code uses runtime tags, and native variants/regions guard all arithmetic.
     let source_units = source.map(|source| &source.funcs);
     let integer_ops = |name: &str| match source_units.is_some_and(|funcs| funcs.contains_key(name)) {
         true => ir_program.integer_ops(name),
@@ -1455,7 +1441,7 @@ fn compile_units_inner<'ctx>(
         let (Some(func), Some(tags)) = (ir_program.func(name), ir_program.tags(name)) else {
             continue;
         };
-        int_specialize::emit(&mut state, name, func, tags, &integer_ops(name))?;
+        int_specialize::emit(&mut state, name, func, tags)?;
     }
 
     for unit in units {
