@@ -97,6 +97,18 @@ pub(crate) fn emit_dict_load_key<'ctx>(
     key: RuntimeValue<'ctx>,
     missing: Option<&PyInstruction>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    emit_dict_load_key_index(state, unit, dict, key, missing).map(|(value, _)| value)
+}
+
+/// The normal checked read, also returning its successful entry for a store
+/// whose block-local mutation proof is supplied by `ir::dict_updates`.
+pub(crate) fn emit_dict_load_key_index<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    dict: RuntimeValue<'ctx>,
+    key: RuntimeValue<'ctx>,
+    missing: Option<&PyInstruction>,
+) -> Result<(RuntimeValue<'ctx>, IntValue<'ctx>), String> {
     // dict table id
     let id = emit_id_index(state, dict.payload(), "dict_load_id")?;
     let index = emit_dict_find_index(state, unit, dict.payload(), key)?;
@@ -115,7 +127,31 @@ pub(crate) fn emit_dict_load_key<'ctx>(
         .build_load(state.i32_type, tag_ptr, "dict_value_tag")
         .map_err(builder_error)?
         .into_int_value();
-    Ok(RuntimeValue::new(value, tag))
+    Ok((RuntimeValue::new(value, tag), index))
+}
+
+/// Replace an existing entry after a checked read and a proof that nothing
+/// moved it. Reload the column bases: a builtin allocation may have run since
+/// the read. This never inserts a key or changes the hash index.
+pub(crate) fn emit_dict_store_index<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    dict: RuntimeValue<'ctx>,
+    index: IntValue<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let id = emit_id_index(state, dict.payload(), "dict_update_id")?;
+    let value_ptr = emit_dict_value_ptr(state, unit, id, index)?;
+    let tag_ptr = emit_dict_value_tag_ptr(state, unit, id, index)?;
+    state
+        .builder
+        .build_store(value_ptr, value.payload())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(tag_ptr, value.tag())
+        .map_err(builder_error)?;
+    Ok(())
 }
 
 /// `d[k] = v`. `pyib_dict_store` in runtime/containers.c.

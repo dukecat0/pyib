@@ -2891,6 +2891,12 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             emit_safepoint(state, &values, &block.params, &extra)?;
         }
 
+        let dict_updates = ir::dict_updates::plan(
+            &block.insts,
+            |value| tags.tag(value) == ir::tags::Tag::Dict,
+            state.uses_objects(),
+        );
+        let mut dict_indices = HashMap::new();
         for (at, inst) in block.insts.iter().enumerate() {
             emit_inst(
                 state,
@@ -2901,6 +2907,8 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 &region,
                 &slots,
                 &mut values,
+                &dict_updates,
+                &mut dict_indices,
                 &mut iters,
                 &mut ranges,
                 &mut argparsers,
@@ -3804,6 +3812,8 @@ fn emit_inst<'ctx>(
     region: &FrameRegion<'ctx>,
     slots: &[Slot<'ctx>],
     values: &mut HashMap<ir::ValueId, RuntimeValue<'ctx>>,
+    dict_updates: &HashMap<usize, ir::ValueId>,
+    dict_indices: &mut HashMap<ir::ValueId, IntValue<'ctx>>,
     iters: &mut HashMap<ir::ValueId, IteratorSlots<'ctx>>,
     ranges: &mut HashMap<ir::ValueId, (FloatValue<'ctx>, FloatValue<'ctx>, FloatValue<'ctx>)>,
     // The parser ids minted while emitting, keyed by the value that built each
@@ -5311,6 +5321,20 @@ fn emit_inst<'ctx>(
                     return Ok(());
                 }
             }
+            if container_tag == ir::tags::Tag::Dict
+                && dict_updates.values().any(|read| read == dst)
+            {
+                let (result, entry) = emit_dict_load_key_index(
+                    state,
+                    scratch,
+                    container_value,
+                    index_value,
+                    Some(&placeholder_instruction("BINARY_SUBSCR", 0)),
+                )?;
+                dict_indices.insert(*dst, entry);
+                values.insert(*dst, result);
+                return Ok(());
+            }
             push_value_info(state, scratch, tagged_by(container_value, tags, *container))?;
             push_value_info(state, scratch, tagged_by(index_value, tags, *index))?;
             emit_binary_subscr(state, scratch, &placeholder_instruction("BINARY_SUBSCR", 0))?;
@@ -5321,6 +5345,12 @@ fn emit_inst<'ctx>(
             let value_v = lookup(values, *value, &func.name)?;
             let container_value = lookup(values, *container, &func.name)?;
             let index_value = lookup(values, *index, &func.name)?;
+            if let Some(entry) = dict_updates
+                .get(&inst_index)
+                .and_then(|read| dict_indices.get(read))
+            {
+                return emit_dict_store_index(state, scratch, container_value, *entry, value_v);
+            }
             // Value, container, index -- the order `emit_store_subscr` pops.
             push_value(state, scratch, value_v)?;
             push_value_info(state, scratch, tagged_by(container_value, tags, *container))?;

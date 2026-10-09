@@ -2,6 +2,8 @@
 
 This comparison measures the binary before the subsequent startup optimization. See [PERF.md, finding 29](PERF.md#finding-29--jit-needlessly-starts-a-python-frontend-for-source-supported-scripts) for the new automatic frontend policy and before/after measurements.
 
+The next dictionary optimization reduced dataset execution by 29% and its aggregation phase by 40%. A fresh comparison puts dataset execution at 1.29× Codon, down from 1.82× on the preserved startup-optimized baseline. See [PERF.md, finding 31](PERF.md#finding-31--dictionary-updates-repeated-a-successful-lookup) for the measurements and scope; the tables below retain the original comparison.
+
 The default JIT executes the 20M-record dataset in **1,534.6 ms**, versus **828.6 ms** for Codon (1.85× slower). Launch-inclusive time is **1,723.0 ms versus 849.4 ms**. Objects, list sorting, integer-key dicts and generators show larger execution gaps. Floating-point arithmetic is essentially equal; Fibonacci and fresh string-key dictionaries favor the JIT.
 
 Codon compilation is excluded from its run column. Its measured builds took 1.97–3.15 s, so compile-and-run favors the JIT throughout this corpus. Each build was measured once; execution numbers are medians of seven samples. The execution gap and the lifecycle advantage are different results.

@@ -20,6 +20,8 @@ FIXTURES = (
     "nested_functions.py",
     "generators.py",
     "container_equality.py",
+    "dict_updates.py",
+    "dict_updates_objects.py",
     "strings_utf8.py",
     "inheritance.py",
     "exceptions_custom.py",
@@ -92,6 +94,29 @@ class JitTests(unittest.TestCase):
                             env["PYIB_GC_STRESS"] = "1"
                         actual = run([str(PYIB), "--jit", str(script)], env=env)
                         self.assertEqual(result(actual), combined)
+
+    def test_dictionary_update_reuses_the_checked_lookup(self):
+        with tempfile.TemporaryDirectory(prefix="pyib-dict-update-") as directory:
+            script = Path(directory) / "update.py"
+            script.write_text(
+                "def update():\n"
+                "    d = {1: 10}\n"
+                "    key = 1\n"
+                "    d[key] = d[key] + 1\n"
+                "    print(d)\n"
+                "update()\n", encoding="utf-8",
+            )
+            binary = Path(directory) / "program"
+            env = {**self.env, "PYIB_NO_BITCODE": "1", "PYIB_NO_OPT": "1"}
+            env.pop("PYIB_CLANG", None)
+            compiled = run([str(PYIB), str(script), str(binary)], env=env)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+            self.assertEqual(result(run([str(binary)])), result(run([sys.executable, str(script)])))
+            llvm = binary.with_suffix(".ll").read_text()
+            # The initializer inserts once; the update writes the entry found
+            # by its read directly. A second store would rehash and probe it.
+            self.assertEqual(llvm.count("call void @pyib_dict_store("), 1)
+            self.assertEqual(llvm.count("call i32 @pyib_dict_find("), 1)
 
     def test_arguments_frontends_and_no_artifacts(self):
         programs = {

@@ -3015,3 +3015,88 @@ Reproduce the uninstrumented comparison using the locally saved driver after a r
 cargo build --release
 python3.12 tests/.bench_artifacts/startup/bench_startup.py
 ```
+
+## Finding 31 — dictionary updates repeated a successful lookup
+
+**Implemented.** An update such as `counts[key] = counts[key] + 1` previously
+hashed and probed the same key for both the read and the store. The IR compiler
+now retains the read's checked entry index and writes the new value and tag
+directly when the dictionary and key are unchanged within the same block.
+Insertions still use the runtime's normal store, preserving the hash index and
+insertion order. Column pointers are reloaded at the store.
+
+The proof follows local bindings and ends at calls, container mutations,
+unrecognized instructions and block boundaries. Programs with classes retain
+the existing path because arithmetic and key equality can invoke user code.
+Missing-key errors and arithmetic checks still run normally. This is lookup
+reuse, without dictionary value-type specialization or a runtime lookup cache.
+
+Measured on 2026-10-09, macOS ARM64, LLVM 22.1.8, Python 3.12.8 and Codon
+0.19.6. The baseline is the preserved release binary at `3611198`, after the
+startup optimization. All fourteen workloads were rerun with default JIT,
+baseline JIT and Codon release executables: one warmup and seven measured fresh
+processes per mode, shuffled within each repetition. Every output matched
+CPython. Builds and correctness gates did not compete with timed processes.
+The timer wrapper imports `time`, so both JIT binaries use the bytecode frontend.
+Codon's executable timing excludes compilation.
+
+| Execution, milliseconds | Before JIT | After JIT | Codon | JIT speedup |
+|---|---:|---:|---:|---:|
+| Dataset, 20M records | 1553.224 | 1104.060 | 854.100 | 1.407× |
+| Integer-key dict | 16.626 | 14.621 | 2.061 | 1.137× |
+
+Dataset execution falls **28.9%**, and its JIT/Codon ratio improves from
+**1.82× to 1.29×**. Complete dataset launch falls from 1759.439 to 1320.111 ms
+(25.0%). The dict microbenchmark falls 12.1% in execution but only 2.3% in
+complete launch, because its fixed frontend/compilation overhead dominates.
+All seven post-change execution samples were faster than every corresponding
+baseline sample for these two workloads.
+
+A separate seven-sample interleaved run times `aggregate()` and `parse_records()`
+individually, using the same source and checksums. These are phase measurements,
+so they should not be substituted for the complete-program table above.
+
+| Mode | Aggregate before ms | Aggregate after ms | Parse before ms | Parse after ms |
+|---|---:|---:|---:|---:|
+| Default JIT | 1113.576 | 667.037 | 422.746 | 420.117 |
+| Bitcode JIT | 1015.908 | 613.737 | 379.628 | 379.399 |
+| Codon release executable | — | 520.586 | — | 303.600 |
+
+Aggregation falls **40.1%** with default JIT and **39.6%** with bitcode JIT.
+Parsing remains essentially unchanged. The default aggregation gap to Codon
+shrinks from 593 to 146 ms. Remaining costs include dynamic value tags and
+arithmetic dispatch, along with the probes that are still required.
+
+Unchanged controls showed substantial timing variability: the initial GC-scan
+run had a 562 ms JIT outlier, and fresh-string-key samples varied by hundreds
+of milliseconds. An eleven-sample GC repeat measured 170.907 versus 176.972 ms.
+No speedup is claimed for controls that this change does not optimize.
+The optimized LLVM function bodies for both GC scan and fresh string-key
+controls are identical between the preserved and final binaries.
+
+Reproduce the whole-program comparison after preserving the baseline binary:
+
+```bash
+python3.12 tests/bench_jit.py --all-benchmarks --modes jit,codon \
+  --compare-pyib tests/.bench_artifacts/dict/pyib-before \
+  --runs 7 --warmup 1 --output tests/.bench_artifacts/dict/results.json
+```
+
+Raw samples, binary/source hashes, Codon version, build times and checksums are
+in `tests/.bench_artifacts/dict/results.json`; phase measurements and their
+driver are `phases.json` and `bench_phases.py` in the same directory.
+After the final formatting/rebuild, a three-sample check of the rebuilt binary
+measured dataset execution at 1557.463 → 1125.432 ms and dict execution at
+17.155 → 15.030 ms, confirming the improvement. Its final binary hash and
+samples are recorded in `final-check.json`; `pyib-after-measured` preserves the
+binary used for the primary seven-sample measurements above.
+
+Validation passed: 207 Rust tests, all 11 JIT regression groups (archive and
+bitcode linking, normally and under GC stress), and all 26 accepted source
+frontend programs out of 177. The 151 unsupported source programs retain placed
+refusals. New regressions cover int/float/bool key equality, changed value tags,
+string concatenation, missing keys, local rebinding, and deletion during calls
+or user-defined arithmetic. An emitted-IR regression fails on the baseline
+with two runtime stores and passes after the change with only the initializer's
+store and one checked lookup. Python syntax checks, the new Rust module's
+formatting check and `git diff --check` also passed.
