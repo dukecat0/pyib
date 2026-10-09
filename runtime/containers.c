@@ -244,6 +244,7 @@ double pyib_list_count(double id_value, double needle, int32_t needle_tag) {
         if (pyib_deep_equal(values[i], tags[i], needle, needle_tag)) {
             hits++;
         }
+        if (pyib_exception_pending()) return 0;
     }
     return (double)hits;
 }
@@ -261,6 +262,7 @@ double pyib_list_find(double id_value, double needle, int32_t needle_tag) {
         if (pyib_deep_equal(values[i], tags[i], needle, needle_tag)) {
             return (double)i;
         }
+        if (pyib_exception_pending()) return -1;
     }
     return -1.0;
 }
@@ -1200,6 +1202,15 @@ void pyib_list_extend(double list, double source) {
  * tags the result -- list or tuple follows the left operand, which is what
  * makes `[1] + (2,)`-shaped mistakes the emitter's business rather than ours.
  * One reservation covers both inputs; neither input's buffer is touched. */
+double pyib_list_iadd(double a, double b, int32_t tag) {
+    if (tag != PYIB_TAG_LIST && tag != PYIB_TAG_TUPLE) {
+        fprintf(stderr, "pyib: list += iterable: this iterable type is not supported\n");
+        exit(1);
+    }
+    pyib_list_extend(a, b);
+    return a;
+}
+
 double pyib_list_concat(double a, double b) {
     int32_t left = pyib_list_index(a);
     int32_t right = pyib_list_index(b);
@@ -1429,6 +1440,7 @@ static int32_t dict_find_hashed(int32_t id, double key, int32_t key_tag, uint32_
                 || pyib_deep_equal(keys[entry], key_tags[entry], key, key_tag))) {
             return entry;
         }
+        if (pyib_exception_pending()) return -1;
         probe = (probe + 1) & mask;
     }
 }
@@ -1494,6 +1506,7 @@ void pyib_dict_store(double id_value, double key, int32_t key_tag, double value,
     uint32_t hash = pyib_hash_key(key, key_tag);
 
     int32_t found = dict_find_hashed(id, key, key_tag, hash);
+    if (pyib_exception_pending()) return;
     if (found >= 0) {
         pyib_dict_values[id][found] = value;
         pyib_dict_value_tags[id][found] = value_tag;
@@ -1527,6 +1540,7 @@ void pyib_dict_update(double dst_value, double src_value) {
         pyib_dict_store(dst_value,
                         pyib_dict_key_values[src][i], pyib_dict_key_tags[src][i],
                         pyib_dict_values[src][i], pyib_dict_value_tags[src][i]);
+        if (pyib_exception_pending()) return;
     }
 }
 
@@ -1540,6 +1554,7 @@ double pyib_dict_setdefault(double id_value, double key, int32_t key_tag,
     int32_t id = pyib_dict_index(id_value);
     uint32_t hash = pyib_hash_key(key, key_tag);
     int32_t found = dict_find_hashed(id, key, key_tag, hash);
+    if (pyib_exception_pending()) { *out_tag = PYIB_TAG_NONE; return 0; }
     if (found >= 0) {
         *out_tag = pyib_dict_value_tags[id][found];
         return pyib_dict_values[id][found];

@@ -2,25 +2,26 @@
 
 Reference for the memory system. Facts, file pointers, invariants, procedures.
 
-For *why* the design is this shape, see `DESIGN.md` — *Memory: regions, not a
-collector*. This file is what it does now and how to change it safely.
+For the design history, see `DESIGN.md`. This file describes the current
+combination of regions, row recycling and tracing, and how to change it safely.
 
 ## Status
 
 - Three layers built, all on the IR path. There is no other path; the emitter
   was removed.
-- Every table recycles its rows, the exception table included: it was the last
-  one that did not, and its rows are swept now.
-- **No known unbounded leak remains.** The three that were here are fixed: a
+- Shared runtime tables recycle their rows. Regex private rows now also trace
+  retained subjects/pattern strings, sweep their buffers and reject stale handles
+  after generation-checked reuse. A generation exhausted by reuse is retired.
+- Three historical leaks were fixed: a
   container of values the runtime allocated (*Deep ownership* under Layer 0), an
   exception raised in a loop inside a function (*The handler's end*), and a
   widget created and destroyed in a loop (*Tk's own commands*). Each has a
   ratchet shape now, which is what the note under them asked for.
-- Goal, met for every shape the ratchet covers:
+- Memory target for the covered compiler-managed shapes:
   `peak memory = peak live data + garbage in the current region chain`.
   A program that retains data still grows. That is correct.
 
-Measured now by `tests/memory_growth.py`, bytes per iteration for a loop that
+Historical measurements from `tests/memory_growth.py`, bytes per iteration for a loop that
 allocates and drops one value, at 50k through 1.6M iterations:
 
 | shape | B/iter | ceiling |
@@ -60,7 +61,41 @@ probed rather than trusted; every one of them grew without bound at the time.
 What the five have in common is in *Untracked intermediates* below; `exception`
 was the last table that could not hand a row back at all.
 
-## The leaks that were open
+## 2026-10-09 retained-reference audit
+
+`re.compile` retains its pattern string. A match traces its subject and compiled
+pattern, which in turn traces its source string. The collector's begin/trace/sweep
+hooks visit private rows once, release programs (instructions, classes, group
+names) and matches (capture slots), and recycle rows with generation checks.
+Ownership analysis carries these edges through returns, containers and pattern
+methods. There is no persistent regex cache; any future cache must register roots
+and have an explicit bound.
+
+The new discarded/retained regex ratchets measured approximately flat RSS at
+50k through 1.6M iterations (about 4.5–4.7 MiB). Direct ASan/UBSan checks cover
+retained strings, recycling, stale handles, cycles and allocation failure.
+
+The audit also inspected array base edges and readline/Tcl private callback
+storage. Array base edges already participate in tracing. Readline callbacks
+store tagged values without registered roots; Tcl closure callbacks keep a
+function index without their environment. Those are follow-up lifecycle gaps,
+recorded in TODO.md rather than silently expanding the regex implementation.
+Copied Tcl widget/variable/image names are library resources, not tagged roots.
+This inspection does not establish a lifecycle proof for every stdlib module.
+
+A WSLg real-window widget run measured 75.6 B/iteration and failed the 30 B
+headless ceiling. The ratchet now explicitly clears DISPLAY for that shape, as
+the existing Tk section requires. The real-display result remains evidence to
+investigate with a matching library/CPython control; it is not a headless result.
+
+The final full suite passes all 26 ratchet shapes, including the new
+function-scoped frozen-set rebinding shape. Frozen-set in-place algebra creates
+a fresh row; mutable set algebra borrows its receiver. Region tracking admits
+only the fresh result at eligible sites, preventing double release of mutable
+aliases. Direct sanitizer checks exercise all four operations for both kinds.
+Final regex slopes were 0.1 B/iteration; headless Tk measured 12.4 B/widget.
+
+## The historical leaks that were open
 
 All three are closed, and each is written up where the mechanism lives rather
 than here: *Deep ownership* and *The handler's end* under Layer 0, and *Tk's own

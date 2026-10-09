@@ -345,6 +345,11 @@ impl<'a> Resolver<'a> {
             },
             ast::Stmt::AugAssign(assign) => {
                 let op = self.bin_op(assign.op, span)?;
+                let op = BinOp::InPlace(match op {
+                    BinOp::Add => "+=", BinOp::Sub => "-=", BinOp::Mul => "*=",
+                    BinOp::TrueDiv => "/=", BinOp::FloorDiv => "//=", BinOp::Mod => "%=",
+                    BinOp::Pow => "**=", BinOp::InPlace(_) => unreachable!(),
+                });
                 let target = self.target(&assign.target)?;
                 let lhs = Expr::Load(target.clone(), span_of(assign.target.as_ref()));
                 let rhs = self.expr(&assign.value)?;
@@ -594,7 +599,15 @@ impl<'a> Resolver<'a> {
             ast::Expr::ListComp(_) | ast::Expr::SetComp(_) | ast::Expr::DictComp(_) => {
                 self.refuse(span, "a comprehension is not supported yet")
             }
-            ast::Expr::Dict(_) => self.refuse(span, "a dict literal is not supported yet"),
+            ast::Expr::Dict(dict) => {
+                self.uses_dict = true;
+                let mut pairs = Vec::new();
+                for item in &dict.items {
+                    let Some(key) = &item.key else { return self.refuse(span, "dictionary unpacking is not supported yet"); };
+                    pairs.push((self.expr(key)?, self.expr(&item.value)?));
+                }
+                Ok(Expr::Dict { pairs, span })
+            },
             ast::Expr::Set(set) => {
                 // A set holds its members in the list tables only while they are
                 // on their way in -- `pyib_set_from_list` takes a list -- so the

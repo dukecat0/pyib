@@ -278,7 +278,7 @@ fn eligible(
                 // their zero divisor traps, and whether that is right here
                 // depends on the handler an enclosing block may carry.
                 ir::Inst::Bin { dst, op, lhs, rhs, .. } => {
-                    matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+                    matches!(op.base(), BinOp::Add | BinOp::Sub | BinOp::Mul)
                         && is_int(*dst)
                         && is_int(*lhs)
                         && is_int(*rhs)
@@ -844,7 +844,7 @@ pub(crate) fn emit<'ctx>(
                 ir::Inst::Bin { dst, op, lhs, rhs, .. } => {
                     let left = lookup_loop_int(&values, *lhs, name)?;
                     let right = lookup_loop_int(&values, *rhs, name)?;
-                    let (out, overflow) = emit_i64_arithmetic(state, *op, left, right)?;
+                    let (out, overflow) = emit_i64_arithmetic(state, op.base(), left, right)?;
                     // The same boundary as the tagged path:
                     // pyib traps where a double stops representing every integer
                     // exactly, and an i64 loop is an optimisation, not a wider

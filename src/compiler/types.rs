@@ -483,6 +483,7 @@ pub struct CodeUnit {
 }
 
 pub(crate) struct CompilerState<'ctx> {
+    pub(crate) new_optimizations: bool,
     pub(crate) context: &'ctx Context,
     pub(crate) module: Module<'ctx>,
     pub(crate) builder: Builder<'ctx>,

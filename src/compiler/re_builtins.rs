@@ -5,11 +5,9 @@
 //! calls. What the emitters add is the three things the runtime cannot do for
 //! itself.
 //!
-//! **A pattern is compiled once.** `re.search(p, s)` in a loop would otherwise
-//! parse `p` on every iteration. A literal pattern is compiled at module entry
-//! and the row id held in a global, so the loop is the match and nothing else --
-//! `pattern_row` below. A pattern that is not a literal falls back to compiling
-//! at the call.
+//! **Compiled patterns pass through.** String patterns are compiled at the call;
+//! there is no persistent literal-pattern cache. Pattern and Match rows are
+//! traced and recycled by the runtime collector, including retained strings.
 //!
 //! **`None` is not a row.** The engine answers `-1` for no match, because its
 //! return is one `double`. `match_or_none` turns that into the `(payload, tag)`

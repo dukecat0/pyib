@@ -643,6 +643,7 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         // `*` it can now mean **list repetition** -- `[None] * n` builds a
         // fresh list this frame owns, and classifying it as a string would
         // free the list's buffers with the string releaser.
+        Inst::Bin { dst, op, .. } if op.is_inplace() && tags.tag(*dst) == Tag::List => None,
         Inst::Bin { dst, .. } => match tags.tag(*dst) {
             Tag::List => Some("list"),
             // `a | b`, `a & b`, `a - b`, `a ^ b` between sets each build a
@@ -823,6 +824,7 @@ pub(crate) struct Aliases {
 
 impl Aliases {
     pub(crate) fn of(func: &Func) -> Aliases {
+        let _timer = crate::telemetry::Span::new("aliases");
         fn find(parent: &mut HashMap<ValueId, ValueId>, value: ValueId) -> ValueId {
             let mut root = value;
             while let Some(next) = parent.get(&root).copied() {
@@ -851,6 +853,11 @@ impl Aliases {
 
         let mut parent: HashMap<ValueId, ValueId> = HashMap::new();
         for block in &func.blocks {
+            for inst in &block.insts {
+                if let Inst::Bin { dst, lhs, op, .. } = inst {
+                    if op.is_inplace() { union(&mut parent, *dst, *lhs); }
+                }
+            }
             for (target, args) in block.term.edges() {
                 let params = &func.blocks[target.0 as usize].params;
                 for (arg, param) in args.iter().zip(params) {
@@ -875,9 +882,9 @@ impl Aliases {
         }
         for (local, stored) in &stored_to_local {
             let loads = loaded_from_local.get(local).cloned().unwrap_or_default();
-            for value in stored {
-                for load in &loads {
-                    union(&mut parent, *value, *load);
+            if let (Some(first), Some(_)) = (stored.first(), loads.first()) {
+                for value in stored.iter().chain(&loads) {
+                    union(&mut parent, *first, *value);
                 }
             }
         }
@@ -1215,6 +1222,10 @@ fn escaping_values_seeded(
                     escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                 }
                 Inst::CallMethod { dst, obj, name, args, generator, .. } => {
+                    if tags.tag(*obj) == Tag::Pattern && matches!(name.as_str(), "search" | "match" | "fullmatch") {
+                        stored_into.push((*obj, *dst));
+                        if let Some(subject) = args.first() { stored_into.push((*subject, *dst)); }
+                    }
                     // An argument escapes by being passed unless the receiver
                     // is an *immutable* builtin, which is the one case where
                     // the callee provably has nowhere to put it: a method on a
@@ -1291,11 +1302,7 @@ fn escaping_values_seeded(
                     escape(&mut escaping, *sequence, Reason::PassedTo(name));
                     escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                 }
-                // Builtins and stdlib functions read their arguments and return
-                // a fresh value -- `len`, `str`, `os.path.join`. None of them
-                // retains, which is why the `retains` column MEMORY.md wants on
-                // `Sig` is not needed until the analysis crosses into the
-                // runtime's own data structures. The *result* is still treated
+                // Builtin results are treated
                 // as owned elsewhere, since `min(xs)` may hand back an element
                 // of `xs` -- except the builtins that provably build a fresh
                 // value here (`str(n)` of a number, `list`/`tuple`/`reversed`),
@@ -1305,8 +1312,31 @@ fn escaping_values_seeded(
                         escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                     }
                 }
-                Inst::CallStdlib { dst, .. } => {
+                Inst::Bin { dst, lhs, rhs, op, .. } if op.is_inplace() => {
+                    views.push((*lhs, *dst));
+                    // Sequence extension copies references into its receiver.
+                    // Keep their source's contents if the result escapes.
+                    if matches!(tags.tag(*lhs), Tag::List | Tag::Set | Tag::Top | Tag::Bottom) {
+                        stored_into.push((*rhs, *dst));
+                    }
+                }
+                Inst::CallStdlib { dst, member: name, args, .. } => {
                     escape(&mut escaping, *dst, Reason::OwnedElsewhere);
+                    let contract = super::effects::stdlib(name);
+                    if contract.external {
+                        for arg in args { escape(&mut escaping, *arg, Reason::PassedTo(name.clone())); }
+                    }
+                    match contract.result {
+                        super::effects::ResultOwnership::Retains(indices) => {
+                            for index in indices {
+                                if let Some(arg) = args.get(index) { stored_into.push((*arg, *dst)); }
+                            }
+                        }
+                        super::effects::ResultOwnership::Aliases(index) => {
+                            if let Some(arg) = args.get(index) { views.push((*arg, *dst)); }
+                        }
+                        _ => {}
+                    }
                 }
                 _ => {}
             }

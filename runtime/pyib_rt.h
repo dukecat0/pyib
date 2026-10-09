@@ -142,6 +142,21 @@ void pyib_region_exit(int32_t mark);
 void pyib_list_release(double packed);
 void pyib_dict_release(double packed);
 void pyib_str_release(double packed);
+void pyib_register_exception_state(const int32_t *state);
+bool pyib_exception_pending(void);
+double pyib_list_iadd(double a, double b, int32_t tag);
+double pyib_set_inplace(double lhs, double rhs, int32_t rhs_tag, int32_t op);
+/* Private regex table lifecycle. Trace callbacks visit retained tagged values. */
+void pyib_re_gc_begin(void);
+double pyib_re_compile(double pattern, int32_t flags);
+double pyib_re_search(double pattern, double subject);
+double pyib_re_start(double match, double which, int32_t is_name);
+double pyib_re_pattern_source(double pattern);
+double pyib_re_group(double match, double which, int32_t is_name);
+double pyib_re_group_count(double pattern);
+void pyib_re_gc_trace(double value, int32_t tag,
+                       void (*visit)(void *, double, int32_t), void *context);
+int32_t pyib_re_gc_sweep(void);
 
 /* ------------------------------------------------------------------- ids */
 

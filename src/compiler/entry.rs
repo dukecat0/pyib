@@ -169,6 +169,7 @@ pub(crate) fn compile<'ctx>(
     source: Option<&crate::frontend::SourceProgram>,
     runtime: crate::runtime::Linkage,
 ) -> Result<crate::backend::Compiled<'ctx>, String> {
+    let options = CompilerOptions::from_env();
     // A module body that will not lower is not necessarily fatal: the module
     // may only be imported from a branch the program never takes.
     // `platformdirs/android.py` is the case in point -- it decorates with
@@ -180,7 +181,7 @@ pub(crate) fn compile<'ctx>(
     // Each retry removes at least one module, so this terminates.
     let mut failed: HashSet<String> = HashSet::new();
     loop {
-        match compile_once(context.llvm(), units, source, &failed, runtime) {
+        match compile_once(context.llvm(), units, source, &failed, runtime, &options) {
             Ok(emitted) => {
                 return Ok(crate::backend::Compiled::new(
                     context,
@@ -204,6 +205,7 @@ fn compile_once<'ctx>(
     source: Option<&crate::frontend::SourceProgram>,
     already_failed: &HashSet<String>,
     runtime: crate::runtime::Linkage,
+    options: &CompilerOptions,
 ) -> Result<Emitted<'ctx>, CompileFailure> {
     // Reported out of band so the body below can keep using `?` throughout.
     let mut module_failure = None;
@@ -214,6 +216,7 @@ fn compile_once<'ctx>(
         already_failed,
         &mut module_failure,
         runtime,
+        options,
     ) {
         Ok(compiled) => Ok(compiled),
         Err(message) => Err(match module_failure {
@@ -230,6 +233,7 @@ fn compile_units_inner<'ctx>(
     already_failed: &HashSet<String>,
     module_failure: &mut Option<(String, String)>,
     runtime: crate::runtime::Linkage,
+    options: &CompilerOptions,
 ) -> Result<Emitted<'ctx>, String> {
     // Compiled modules plus the natively provided ones, so both kinds resolve
     // through the same import machinery.
@@ -287,7 +291,8 @@ fn compile_units_inner<'ctx>(
         .chain(module_refs.keys())
         .cloned()
         .collect();
-    let mut classes = collect_classes(units);
+    let declarations = super::declarations::Declarations::from_frontend(units, source, &imported_names);
+    let mut classes = declarations.classes.clone();
     resolve_class_bases(&mut classes, &aliases);
     // After the bases resolve, so a subclass's layout can inherit the
     // attributes its base's `__init__` sets.
@@ -334,11 +339,9 @@ fn compile_units_inner<'ctx>(
     }) || import_names.values().any(|name| name.contains("readline"))
         || module_refs.values().any(|name| name.contains("readline"))
         || aliases.values().any(|name| name.contains("readline"));
-    let (mut uses_list, mut uses_dict, uses_set) = scan_list_dict_usage(units);
+    let (mut uses_list, uses_dict, uses_set) = declarations.capabilities;
     // A source unit has no opcodes for the scan above to read, so the frontend
     // answers the same question from the HIR it walked.
-    uses_list |= source.is_some_and(|source| source.uses_list);
-    uses_dict |= source.is_some_and(|source| source.uses_dict);
     // Attribute storage has its own tables, so a class no longer implies a dict.
     // This used to force `uses_dict` on, because an instance kept its attributes
     // in one; a program that defines a class and never writes a dict literal now
@@ -785,14 +788,11 @@ fn compile_units_inner<'ctx>(
     let string_ptrs_ptr = extern_global(&module, ptr_type, "pyib_string_ptrs");
     let string_lengths_ptr = extern_global(&module, ptr_type, "pyib_string_lengths");
 
-    let (mut string_ids, mut string_values) = collect_string_constants(units);
+    let (mut string_ids, mut string_values) = (declarations.string_ids.clone(), declarations.strings.clone());
     // Same reason as `uses_list` above: `collect_string_constants` reads
     // `LOAD_CONST`, and a source unit's constants are in its IR instead. They
     // are interned first so a program compiled either way lays the table out in
     // source order.
-    for text in source.iter().flat_map(|source| source.strings.iter()) {
-        intern_string(&mut string_ids, &mut string_values, text);
-    }
     // Module names, for the `__name__` loads the lowerer turns into constants:
     // a bytecode unit's `LOAD_GLOBAL __name__` never appears as a `LOAD_CONST`,
     // so nothing above would have interned the text the constant carries.
@@ -888,11 +888,7 @@ fn compile_units_inner<'ctx>(
     }
     let num_string_constants = string_values.len();
 
-    let function_names: HashSet<String> = units
-        .iter()
-        .filter(|unit| !unit.is_module_body)
-        .map(|unit| unit.name.clone())
-        .collect();
+    let function_names = declarations.function_names.clone();
 
     // User functions return `{payload, tag}`. A bare double forced the caller to
     // guess the tag from static inference, which collapses to a single tag and
@@ -919,13 +915,14 @@ fn compile_units_inner<'ctx>(
         // stored into the frame when the generator was built, and each call
         // resumes rather than starts.
         let mut params: Vec<inkwell::types::BasicMetadataTypeEnum> = Vec::new();
+        let signature = declarations.signatures.iter().find(|s| s.name == unit.name);
         if generators.contains_key(&unit.name) {
             params.push(i32_type.into());
         } else {
             // One `(value, tag)` pair per positional parameter, plus one more
             // for the `*args` tuple and one for the `**kwargs` dict when the
             // function takes them.
-            let pair_count = unit.arg_count
+            let pair_count = signature.map_or(unit.arg_count, |s| s.parameters.len())
                 + usize::from(unit.vararg_name.is_some())
                 + usize::from(unit.kwarg_name.is_some());
             for _ in 0..pair_count {
@@ -1000,7 +997,7 @@ fn compile_units_inner<'ctx>(
                 .map(|name| (unit.name.clone(), name))
         })
         .collect();
-    let function_defaults = collect_function_defaults(units);
+    let function_defaults = declarations.defaults.clone();
 
     // The function-defaults table, one payload slot per plain function. A slot
     // is written by the `def` that carries defaults and read by any call that
@@ -1016,12 +1013,10 @@ fn compile_units_inner<'ctx>(
     // Module-level variables live in globals so functions can read them; see
     // `collect_module_globals`.
     let module_globals: HashMap<String, (PointerValue, PointerValue)> =
-        collect_module_globals(units, &function_names, &classes, &imported_names)
-            .into_iter()
+        declarations.globals.iter().cloned()
             // `collect_module_globals` reads `STORE_NAME` and `STORE_GLOBAL`,
             // which a source unit does not carry; the frontend collected the
             // same set of qualified names while resolving scopes.
-            .chain(source.iter().flat_map(|source| source.globals.iter().cloned()))
             .map(|name| {
                 let ident = sanitize_ident(&name);
                 let value = internal_global!(&module, f64_type, &format!("pyib_g_{ident}"));
@@ -1160,6 +1155,7 @@ fn compile_units_inner<'ctx>(
     );
 
     let mut state = CompilerState {
+        new_optimizations: options.new_optimizations,
         int_functions: HashMap::new(),
         context: &context,
         module,
@@ -1329,16 +1325,26 @@ fn compile_units_inner<'ctx>(
     let strict_units = std::env::var_os("PYIB_STRICT").is_some();
     let mut stubbed: Vec<(String, String)> = Vec::new();
 
-    let emit_ir_report = std::env::var_os("PYIB_EMIT_IR").is_some();
+    let emit_ir_report = options.emit_ir;
 
     // The whole-program lowering and its two interprocedural fixpoints, in one
     // place -- see `ir::Program`. Built once, from the same units the compile
     // uses, and read by every unit's emission below as well as by the report.
-    let ir_program = crate::ir::Program::lower_with(
+    let ir_timer = crate::telemetry::Span::new("ir_and_analyses");
+    let ir_program = crate::ir::Program::lower_with_optimizations(
         &units,
         &state.symbols,
         source.map(|source| &source.funcs),
+        options.new_optimizations,
     );
+    drop(ir_timer);
+    crate::telemetry::metadata(serde_json::json!({"analysis_rounds":ir_program.analysis.rounds,
+        "converged":ir_program.analysis.converged, "runtime":format!("{runtime:?}"),
+        "optimization":options.level, "no_optimization":options.no_opt, "new_optimizations":options.new_optimizations,
+        "unit_passes":ir_program.analysis.unit_passes, "unit_caps":ir_program.analysis.unit_caps,
+        "functions":declarations.signatures.len(), "target":TargetMachine::get_default_triple().as_str().to_string_lossy(),
+        "cpu":TargetMachine::get_host_cpu_name().to_string_lossy()}));
+    let emission_timer = crate::telemetry::Span::new("llvm_emission");
 
     // A global the whole program only ever stores a `complex` into gets a
     // second payload slot, and stops holding a row id at all: the value slot
@@ -1597,6 +1603,10 @@ fn compile_units_inner<'ctx>(
         .build_store(extern_global(&state.module, argv_ptr_type, "pyib_argv"), argv)
         .map_err(builder_error)?;
     emit_string_table_init(&mut state)?;
+    if state.uses_exceptions {
+        state.builder.build_call(state.rt.get("pyib_register_exception_state"),
+            &[state.exc_type_ptr.into()], "").map_err(builder_error)?;
+    }
     // How an instance renders, handed to the printer before anything can print
     // one. Emitted as a function rather than decided at each `print`, because
     // `print([a, b])` renders its elements inside runtime/print.c -- see
@@ -1751,8 +1761,11 @@ fn compile_units_inner<'ctx>(
         .map_err(|msg| format!("LLVM verification failed: {msg}"))?;
     // Before the optimiser, so the runtime is optimized as part of the program
     // rather than beside it.
-    link_runtime_bitcode(context, &state.module, runtime)?;
-    optimize_module_for_output(&state.module)?;
+    drop(emission_timer);
+    { let _timer = crate::telemetry::Span::new("runtime_bitcode_link");
+      link_runtime_bitcode(context, &state.module, runtime)?; }
+    { let _timer = crate::telemetry::Span::new("llvm_optimization");
+      optimize_module_with_options(&state.module, options)?; }
     state
         .module
         .verify()
@@ -1910,9 +1923,17 @@ fn link_runtime_bitcode<'ctx>(
 /// column `bench_compare.py` reports and an axis pyib means to win, so that
 /// trade is not worth taking by default and `PYIB_MODULE_OPT=2` is how to take
 /// it anyway. See PERF.md finding 23.
-fn module_opt_level() -> (String, OptimizationLevel) {
-    let level = std::env::var("PYIB_MODULE_OPT").unwrap_or_else(|_| "1".to_owned());
-    let machine = match level.as_str() {
+struct CompilerOptions { level: String, no_opt: bool, emit_ir: bool, new_optimizations: bool }
+impl CompilerOptions {
+    fn from_env() -> Self {
+        Self { level: std::env::var("PYIB_MODULE_OPT").unwrap_or_else(|_| "1".into()),
+            no_opt: std::env::var_os("PYIB_NO_OPT").is_some(),
+            emit_ir: std::env::var_os("PYIB_EMIT_IR").is_some(),
+            new_optimizations: std::env::var_os("PYIB_DISABLE_NEW_OPTIMIZATIONS").is_none() }
+    }
+}
+fn module_opt_level(level: &str) -> (String, OptimizationLevel) {
+    let machine = match level {
         "0" => OptimizationLevel::None,
         "2" => OptimizationLevel::Default,
         "3" => OptimizationLevel::Aggressive,
@@ -1922,12 +1943,15 @@ fn module_opt_level() -> (String, OptimizationLevel) {
 }
 
 pub(crate) fn optimize_module_for_output(module: &Module<'_>) -> Result<(), String> {
-    if std::env::var_os("PYIB_NO_OPT").is_some() {
+    optimize_module_with_options(module, &CompilerOptions::from_env())
+}
+fn optimize_module_with_options(module: &Module<'_>, options: &CompilerOptions) -> Result<(), String> {
+    if options.no_opt {
         return Ok(());
     }
     Target::initialize_all(&InitializationConfig::default());
 
-    let (pipeline, machine_level) = module_opt_level();
+    let (pipeline, machine_level) = module_opt_level(&options.level);
 
     // The host CPU and its feature set, not "generic": every runtime function
     // linked in as bitcode is inlined into this module before the pipeline

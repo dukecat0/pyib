@@ -4,9 +4,9 @@
 which between them had grown to 2,000 lines of which most was a changelog of
 finished work.
 
-Every item below was **verified against the current build** by compiling it, not
-carried over from a previous list. Anything that turned out to already work has
-been deleted rather than ticked — a todo list should contain todos.
+The architecture handoff records the latest implementation and verification.
+Older entries below retain their original context; verify them against the
+current build before treating them as a new failure.
 
 Where the finished work is recorded, so nothing is lost by its absence here:
 
@@ -36,7 +36,8 @@ a workaround; a wrong answer costs them a day and they may never find out.
 cargo build --release
 cargo test -- --test-threads=1     # single-threaded: the tests share the runtime's tables
 python3.12 tests/run_compare.py    # the differential suite
-python3.12 tests/memory_growth.py  # the allocation ratchet, twenty-two shapes
+python3.12 tests/memory_growth.py  # the allocation ratchet, twenty-six shapes
+python3.12 tests/architecture_checks.py # semantic and emitted-IR contracts
 python3.12 tests/fuzz_programs.py  # generated programs, diffed against CPython
 python3.12 tests/codon_compare.py  # the external corpus, currently 13 of 13
 make compare-mem                   # CPython vs pyib vs Codon, peak RSS
@@ -53,10 +54,23 @@ it once rather than leaving it to be rediscovered.
 
 ## P0 — wrong answers and unbounded growth
 
-The [architecture review](ARCHITECTURE_IMPLEMENTATION_PLAN.md) found new P0s:
-regex matches lose retained subjects across collection, raising `__eq__` emits
-an invalid return type, and aliased list `+=` loses its mutation semantics.
-Its numeric checkpoint is implemented in the working tree and under validation.
+The [architecture review](ARCHITECTURE_IMPLEMENTATION_PLAN.md) reproductions are
+fixed: checked numeric boundaries, regex retention/recycling, ABI-correct raising
+equality, and aliased in-place mutation. Their regressions exercise AOT and both
+JIT modes, including GC stress.
+
+The private-table audit found follow-ups outside the regex patch's scope:
+
+* Readline's completer/startup/pre-input callback values need registered roots
+  and replacement/unregistration lifetime tests, especially captured closures.
+* Tcl callback registration reduces closures to a function index; captured
+  environments need an explicit retained callback representation and lifecycle.
+* A real-display WSLg Tk memory run measured 75.6 B/widget above the headless
+  ratchet's 30 B ceiling. The ratchet now explicitly clears DISPLAY for its
+  documented headless shape. Keep the real-window measurement separate and
+  establish a matching CPython/library baseline before attributing its growth.
+
+Do not restore "P0 empty" or "no leaks known" claims from historical sections.
 
 Historically, six landed in the round that closed P2, and every one of them was an
 *unsettled operand* reaching a path that assumed a settled one:

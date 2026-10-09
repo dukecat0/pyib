@@ -112,6 +112,7 @@ pub(crate) fn emit_dict_load_key_index<'ctx>(
     // dict table id
     let id = emit_id_index(state, dict.payload(), "dict_load_id")?;
     let index = emit_dict_find_index(state, unit, dict.payload(), key)?;
+    emit_propagation_check(state, unit, missing.unwrap_or(&placeholder_instruction("BINARY_SUBSCR", 0)))?;
     if let Some(instruction) = missing {
         emit_missing_key_check(state, unit, instruction, index, key)?;
     }
@@ -195,11 +196,11 @@ pub(crate) fn emit_dict_store_key<'ctx>(
 /// generation check sees the id the dict was issued under.
 pub(crate) fn emit_dict_find_index<'ctx>(
     state: &mut CompilerState<'ctx>,
-    _unit: &UnitState<'ctx>,
+    unit: &UnitState<'ctx>,
     dict_payload: FloatValue<'ctx>,
     key: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
-    Ok(state
+    let result = state
         .builder
         .build_call(
             state.rt.get("pyib_dict_find"),
@@ -210,7 +211,11 @@ pub(crate) fn emit_dict_find_index<'ctx>(
         .try_as_basic_value()
         .basic()
         .ok_or_else(|| "pyib_dict_find returned void".to_owned())?
-        .into_int_value())
+        .into_int_value();
+    // IR emission installs the active handler on the scratch unit. Check the
+    // callback sentinel before any caller interprets it as an absent key.
+    emit_propagation_check(state, unit, &placeholder_instruction("BINARY_SUBSCR", 0))?;
+    Ok(result)
 }
 
 /// Builds a fresh list from a dict's key or value column, in insertion order

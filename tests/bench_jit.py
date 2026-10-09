@@ -39,12 +39,26 @@ MODES = {
     "aot": {},
     "codon": {},
     "jit": {},
+    "jit-generic": {"PYIB_DISABLE_NEW_OPTIMIZATIONS": "1"},
     "jit-archive": {"PYIB_NO_BITCODE": "1"},
     "jit-bitcode": {"PYIB_JIT_BITCODE": "1"},
     "jit-o2": {"PYIB_MODULE_OPT": "2"},
     "jit-bitcode-o2": {"PYIB_JIT_BITCODE": "1", "PYIB_MODULE_OPT": "2"},
 }
 MARKER = b"_PYIB_BENCH_SECONDS_ "
+
+
+def compiler_source_hash():
+    """Include unstaged and new source files, since HEAD alone is insufficient."""
+    digest = hashlib.sha256()
+    paths = [ROOT / name for name in ("Cargo.toml", "Cargo.lock", "build.rs")]
+    paths += [p for folder in ("src", "runtime") for p in (ROOT / folder).rglob("*") if p.is_file()]
+    for path in sorted(paths):
+        digest.update(str(path.relative_to(ROOT)).replace("\\", "/").encode())
+        digest.update(b"\0")
+        digest.update(path.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
 
 
 def command(args, env):
@@ -62,7 +76,11 @@ def sample(args, env, expected):
     if not separator or (expected is not None and output != expected):
         raise RuntimeError(f"incorrect output from {args!r}: {result.stdout!r}")
     execution = float(seconds.strip())
-    return output, {"wall": wall, "execution": execution, "overhead": wall - execution}
+    measured = {"wall": wall, "execution": execution, "overhead": wall - execution}
+    records = [json.loads(line.removeprefix(b"pyib-timing ")) for line in result.stderr.splitlines() if line.startswith(b"pyib-timing ")]
+    if records:
+        measured["compiler_records"] = records
+    return output, measured
 
 
 def main():
@@ -73,6 +91,8 @@ def main():
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--filter", default="")
     parser.add_argument("--all-benchmarks", action="store_true", help="include every benchmark_*.py and fib")
+    parser.add_argument("--unmodified", action="store_true", help="measure complete launch of unchanged sources; no execution timer wrapper")
+    parser.add_argument("--compiler-timings", action="store_true", help="save opt-in compiler phase records from stderr alongside each sample")
     parser.add_argument("--modes", default="cpython,aot,jit")
     parser.add_argument("--output", type=Path, default=ROOT / "tests/.bench_artifacts/jit/results.json")
     options = parser.parse_args()
@@ -98,9 +118,12 @@ def main():
     for name in (
         "PYIB_NO_BITCODE", "PYIB_JIT_BITCODE", "PYIB_MODULE_OPT", "PYIB_NO_OPT",
         "PYIB_PGO", "PYIB_GC_STRESS", "PYIB_EMIT_IR", "PYIB_FRONTEND", "PYIB_CLANG_OPT",
+        "PYIB_DISABLE_NEW_OPTIMIZATIONS", "PYIB_TIMINGS",
     ):
         env.pop(name, None)
     rng = random.Random(0)
+    if options.compiler_timings:
+        env["PYIB_TIMINGS"] = "1"
     mode_envs = {mode: MODES[mode] for mode in modes}
     if baseline is not None:
         for mode in modes.copy():
@@ -112,7 +135,9 @@ def main():
         "python": sys.version, "pyib": str(pyib), "runs": options.runs,
         "warmup": options.warmup, "programs": {},
         "pyib_sha256": hashlib.sha256(pyib.read_bytes()).hexdigest(),
+        "compiler_source_sha256": compiler_source_hash(),
         "modes": modes, "environment_overrides": mode_envs,
+        "compiler_environment": {k: env.get(k) for k in ("LLVM_SYS_221_PREFIX", "PYIB_RT_CLANG", "PYIB_MODULE_OPT", "PYIB_CLANG_OPT", "PYIB_NO_OPT", "PYIB_TIMINGS")},
         "git_commit": command(["git", "rev-parse", "HEAD"], env)[0].stdout.decode().strip(),
         "measured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
@@ -126,6 +151,10 @@ def main():
     workloads = WORKLOADS if not options.all_benchmarks else (
         "function", "fib", *(p.stem for p in sorted((ROOT / "tests").glob("benchmark_*.py")))
     )
+    workloads = [name for name in workloads if options.filter in name]
+    if not workloads:
+        parser.error("filter selected zero workloads")
+    results["unmodified_source"] = options.unmodified
     for name in workloads:
         if options.filter not in name:
             continue
@@ -138,13 +167,27 @@ def main():
         integer_checksum = codon is not None and name == "benchmark_float"
         if integer_checksum:
             original = original.replace("print(total)", "print(int(-total // 1000000000), int(-total % 1000000000), int((-total % 1) * 128))")
-        script = directory / f"{name}_timed.py"
-        script.write_text(
-            "import time as _pyib_bench_clock\n_pyib_bench_started = _pyib_bench_clock.time()\n"
-            + original + '\nprint("_PYIB_BENCH_SECONDS_", _pyib_bench_clock.time() - _pyib_bench_started)\n',
-            encoding="utf-8",
-        )
-        expected, _ = sample([sys.executable, str(script)], env, None)
+        script = ROOT / "tests" / f"{name}.py" if options.unmodified else directory / f"{name}_timed.py"
+        if options.unmodified and integer_checksum:
+            parser.error("unmodified sources cannot use the Codon float checksum rewrite")
+        if not options.unmodified:
+            script.write_text(
+                "import time as _pyib_bench_clock\n_pyib_bench_started = _pyib_bench_clock.time()\n"
+                + original + '\nprint("_PYIB_BENCH_SECONDS_", _pyib_bench_clock.time() - _pyib_bench_started)\n',
+                encoding="utf-8",
+            )
+        def measure(args, mode_env, expected):
+            if not options.unmodified:
+                return sample(args, mode_env, expected)
+            result, wall = command(args, mode_env)
+            if expected is not None and result.stdout != expected:
+                raise RuntimeError(f"incorrect output from {args!r}: {result.stdout!r}")
+            measured = {"wall": wall}
+            records = [json.loads(line.removeprefix(b"pyib-timing ")) for line in result.stderr.splitlines() if line.startswith(b"pyib-timing ")]
+            if records:
+                measured["compiler_records"] = records
+            return result.stdout, measured
+        expected, _ = measure([sys.executable, str(script)], env, None)
         binary = directory / f"{name}_aot"
         builds = {}
         if "aot" in modes:
@@ -164,14 +207,18 @@ def main():
             order = modes.copy()
             rng.shuffle(order)
             for mode in order:
-                _, measured = sample(commands[mode], {**env, **mode_envs[mode]}, expected)
+                _, measured = measure(commands[mode], {**env, **mode_envs[mode]}, expected)
                 if repetition >= options.warmup:
                     samples[mode].append(measured)
         summary = {}
         for mode in modes:
-            medians = {key: statistics.median(s[key] for s in samples[mode]) for key in samples[mode][0]}
+            medians = {key: statistics.median(s[key] for s in samples[mode])
+                       for key, value in samples[mode][0].items() if isinstance(value, (int, float))}
             summary[mode] = {"median": medians, "samples": samples[mode]}
-            print(f"{name + ' / ' + mode:<31} {medians['wall'] * 1000:9.3f} {medians['execution'] * 1000:16.3f} {medians['overhead'] * 1000:14.3f}", flush=True)
+            if options.unmodified:
+                print(f"{name + ' / ' + mode:<31} {medians['wall'] * 1000:9.3f}              n/a            n/a", flush=True)
+            else:
+                print(f"{name + ' / ' + mode:<31} {medians['wall'] * 1000:9.3f} {medians['execution'] * 1000:16.3f} {medians['overhead'] * 1000:14.3f}", flush=True)
         results["programs"][name] = summary
         results.setdefault("workloads", {})[name] = {
             "source_sha256": source_sha256, "integer_checksum": integer_checksum,

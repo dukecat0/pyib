@@ -2432,8 +2432,8 @@ pub(crate) fn emit_method_call<'ctx>(
         .all(|(_, qualname)| state.generators.contains_key(qualname));
     let known_tag = all_generators.then_some(TAG_GENERATOR);
 
-    // Exactly one implementation: no dispatch needed.
-    if candidates.len() == 1 {
+    // A sole implementation does not establish the receiver's class.
+    if candidates.len() == 1 && (receiver_class.is_some() || state.classes.len() == 1) {
         let result = emit_direct_call(
             state,
             unit,

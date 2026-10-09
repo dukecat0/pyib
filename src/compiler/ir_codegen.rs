@@ -4382,6 +4382,23 @@ fn emit_inst<'ctx>(
         } => {
             let lhs_id = *lhs;
             let rhs_id = *rhs;
+            if state.new_optimizations && matches!(op.base(), ir::types::BinOp::Add | ir::types::BinOp::Sub | ir::types::BinOp::Mul)
+                && matches!(tags.tag(lhs_id), ir::tags::Tag::Int | ir::tags::Tag::Float | ir::tags::Tag::Bool)
+                && matches!(tags.tag(rhs_id), ir::tags::Tag::Int | ir::tags::Tag::Float | ir::tags::Tag::Bool)
+            {
+                let l = lookup(values, lhs_id, &func.name)?;
+                let r = lookup(values, rhs_id, &func.name)?;
+                let payload = match op.base() {
+                    ir::types::BinOp::Add => state.builder.build_float_add(l.payload(), r.payload(), "scalar_add"),
+                    ir::types::BinOp::Sub => state.builder.build_float_sub(l.payload(), r.payload(), "scalar_sub"),
+                    _ => state.builder.build_float_mul(l.payload(), r.payload(), "scalar_mul"),
+                }.map_err(builder_error)?;
+                let kind = if tags.tag(lhs_id) == ir::tags::Tag::Float || tags.tag(rhs_id) == ir::tags::Tag::Float { TAG_FLOAT } else { TAG_INT };
+                let result = RuntimeValue::new(payload, tag_const(state, kind));
+                emit_checked_integer_result(state, result, &placeholder_instruction("BINARY_OP", *offset))?;
+                values.insert(*dst, result);
+                return Ok(());
+            }
             // Complex arithmetic in registers, before anything is looked up:
             // an unboxed operand is two SSA doubles and has no entry in
             // `values` to find. Either operand being a complex decides the
@@ -4425,8 +4442,9 @@ fn emit_inst<'ctx>(
             // difference rather than a subtraction, and `|`/`&`/`^` have no
             // arithmetic meaning in pyib at all -- an `int` is a double, so
             // there are no bits to operate on.
-            if tags.tag(lhs_id) == ir::tags::Tag::Set && tags.tag(rhs_id) == ir::tags::Tag::Set {
+            if !op.is_inplace() && tags.tag(lhs_id) == ir::tags::Tag::Set && tags.tag(rhs_id) == ir::tags::Tag::Set {
                 if let Some(result) = emit_set_binary(state, op.symbol(), lhs, rhs)? {
+                    emit_propagation_check(state, scratch, &placeholder_instruction("BINARY_OP", *offset))?;
                     region.track(state, *dst, result)?;
                     values.insert(*dst, result);
                     return Ok(());
@@ -4441,6 +4459,7 @@ fn emit_inst<'ctx>(
             if tags.tag(lhs_id) == ir::tags::Tag::Array
                 || tags.tag(rhs_id) == ir::tags::Tag::Array
             {
+                if op.is_inplace() { return Err(format!("array {} is not supported", op.symbol())); }
                 if let Some(result) = emit_array_binary(
                     state,
                     op.symbol(),
@@ -4518,9 +4537,23 @@ fn emit_inst<'ctx>(
             let instruction = placeholder_instruction("BINARY_OP", *offset);
             emit_binary_op_checked(state, scratch, &instruction, op.symbol().to_owned())?;
             let result = pop_value(state, scratch)?;
-            // Only a string result is an allocation; `escape::analyse` decides
-            // that from the tag, and a numeric `+` is simply not in the set.
-            region.track(state, *dst, result)?;
+            // A set in-place operation can either borrow a mutable receiver
+            // or allocate a fresh frozenset. Track only the latter at sites
+            // whose escape proof permits reclamation.
+            if op.is_inplace() && tags.tag(*dst) == ir::tags::Tag::Set {
+                let function = state.builder.get_insert_block().and_then(|b| b.get_parent()).ok_or("set tracking outside function")?;
+                let fresh = state.builder.build_float_compare(inkwell::FloatPredicate::ONE,
+                    lhs.payload(), result.payload(), "inplace_set_fresh").map_err(builder_error)?;
+                let track = state.context.append_basic_block(function, "track_frozen_result");
+                let done = state.context.append_basic_block(function, "after_set_track");
+                state.builder.build_conditional_branch(fresh, track, done).map_err(builder_error)?;
+                state.builder.position_at_end(track);
+                region.track(state, *dst, result)?;
+                state.builder.build_unconditional_branch(done).map_err(builder_error)?;
+                state.builder.position_at_end(done);
+            } else {
+                region.track(state, *dst, result)?;
+            }
             values.insert(*dst, result);
         }
         ir::Inst::Cmp { dst, op, lhs: lhs_id, rhs: rhs_id } => {
@@ -5101,6 +5134,7 @@ fn emit_inst<'ctx>(
                         && lattice_is_numeric(tags.tag(*rhs_id)),
                 )?,
             }
+            emit_propagation_check(state, scratch, &placeholder_instruction("COMPARE_OP", 0))?;
             let result = pop_value(state, scratch)?;
             values.insert(*dst, result);
         }
@@ -5320,9 +5354,7 @@ fn emit_inst<'ctx>(
                     return Ok(());
                 }
             }
-            if container_tag == ir::tags::Tag::Dict
-                && dict_updates.values().any(|read| read == dst)
-            {
+            if container_tag == ir::tags::Tag::Dict && (state.new_optimizations || dict_updates.values().any(|read| read == dst)) {
                 let (result, entry) = emit_dict_load_key_index(
                     state,
                     scratch,
@@ -5331,6 +5363,10 @@ fn emit_inst<'ctx>(
                     Some(&placeholder_instruction("BINARY_SUBSCR", 0)),
                 )?;
                 dict_indices.insert(*dst, entry);
+                let result = match known_tag_of(tags.tag(*dst)) {
+                    Some(tag) => RuntimeValue::new(result.payload(), tag_const(state, tag)),
+                    None => result,
+                };
                 values.insert(*dst, result);
                 return Ok(());
             }
@@ -5743,6 +5779,29 @@ fn emit_inst<'ctx>(
                     lookup(values, *arg, &func.name).map(|value| tagged_by(value, tags, *arg))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            // A single reaching constructor proves the receiver's exact class.
+            if state.new_optimizations && tags.tag(*obj) == ir::tags::Tag::Object {
+                let definition = origins.of(*obj).unwrap_or(*obj);
+                let class = func.blocks.iter().flat_map(|b| &b.insts).find_map(|i| {
+                    if let ir::Inst::Construct { dst, class, .. } = i {
+                        (*dst == definition).then_some(class)
+                    } else { None }
+                });
+                if let Some(class) = class {
+                    let class = resolve_ir_name(state, &scratch.module, class);
+                    if state.member_binding(name)? == MemberBinding::Instance {
+                        if let Some(callee) = state.resolve_member(&class, name, false) {
+                            let mut call_args = vec![tagged(receiver)]; call_args.extend_from_slice(&bound);
+                            let instruction = placeholder_instruction("CALL", 0);
+                            let result = emit_direct_call(state, scratch, &instruction, &callee, &call_args, keywords(kwnames))?;
+                            emit_propagation_check(state, scratch, &instruction)?;
+                            region.track(state, *dst, result)?;
+                            values.insert(*dst, result);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
             // All four emitters pop the receiver off the stack and push their
             // result, so the shape is the same whichever one this is.
             push_value(state, scratch, receiver)?;

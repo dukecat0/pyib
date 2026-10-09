@@ -204,11 +204,78 @@ static void scratch_growth(void) {
     }
 }
 
-int main(void) {
+static void regex_lifecycle(void) {
+    double source = pyib_str_new("(?P<x>a+)", 9);
+    double pattern = pyib_re_compile(source, 0);
+    double subject = pyib_str_new("aaa1", 4);
+    double match = pyib_re_search(pattern, subject);
+    pyib_gc_root_push(match, PYIB_TAG_MATCH);
+    force_gc();
+    assert(pyib_re_start(match, 0, 0) == 0);
+    assert(pyib_str_length(pyib_re_pattern_source(pattern)) == 9);
+    double dead = pyib_re_compile(pyib_str_new("b+", 2), 0);
+    pyib_gc_root_push(match, PYIB_TAG_MATCH);
+    force_gc();
+    double reused = pyib_re_compile(pyib_str_new("c+", 2), 0);
+    assert(pyib_id_index_of(dead) == pyib_id_index_of(reused));
+    assert(dead != reused);
+    for (int i = 0; i < 100; i++) {
+        pyib_re_search(reused, pyib_str_new("ccc", 3));
+        pyib_gc_root_push(match, PYIB_TAG_MATCH);
+        pyib_gc_root_push(reused, PYIB_TAG_PATTERN);
+        force_gc();
+    }
+    double name = pyib_str_new("x", 1);
+    assert(pyib_str_length(pyib_re_group(match, name, 1)) == 3);
+    force_gc();
+    assert(pyib_string_ptrs[pyib_id_index_of(subject)] == NULL);
+    assert(pyib_string_ptrs[pyib_id_index_of(source)] == NULL);
+}
+
+static void inplace_sets(void) {
+    const int lengths[] = {3, 1, 1, 2};
+    for (int frozen = 0; frozen < 2; frozen++) {
+        for (int op = 0; op < 4; op++) {
+            double a = pyib_set_new(), b = pyib_set_new();
+            pyib_set_add(a, 1, PYIB_TAG_INT);
+            pyib_set_add(a, 2, PYIB_TAG_INT);
+            pyib_set_add(b, 2, PYIB_TAG_INT);
+            pyib_set_add(b, 3, PYIB_TAG_INT);
+            if (frozen) {
+                double elements = pyib_set_to_list(a);
+                double immutable = pyib_frozenset_from_list(elements);
+                pyib_list_release(elements);
+                pyib_set_release(a);
+                a = immutable;
+            }
+            double result = pyib_set_inplace(a, b, PYIB_TAG_SET, op);
+            assert((result == a) == !frozen);
+            assert(pyib_set_is_frozen(result) == (bool)frozen);
+            assert(pyib_set_length(result) == lengths[op]);
+            if (frozen) assert(pyib_set_length(a) == 2);
+            pyib_gc_root_push(a, PYIB_TAG_SET);
+            pyib_gc_root_push(result, PYIB_TAG_SET);
+            force_gc();
+            assert(pyib_set_length(result) == lengths[op]);
+            force_gc();
+        }
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2) {
+        double old = pyib_re_compile(pyib_str_new("a", 1), 0);
+        force_gc();
+        pyib_re_compile(pyib_str_new("b", 1), 0);
+        pyib_re_group_count(old); /* must reject the stale generation */
+        return 99;
+    }
     scratch_growth();
     scan_boundaries();
     retained_graph();
     registered_frames();
+    regex_lifecycle();
+    inplace_sets();
     puts("GC: scan boundaries, cycles, all tables, reuse and allocation failure passed");
     return 0;
 }

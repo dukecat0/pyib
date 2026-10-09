@@ -263,6 +263,100 @@ pub(crate) fn emit_binary_op<'ctx>(
     let rhs = pop_value_info(state, unit)?;
     let lhs = pop_value_info(state, unit)?;
 
+    if symbol.ends_with('=') {
+        // Mutable list addition has its own branch even with unsettled tags.
+        // Other mutable in-place operations are refused until modelled.
+        let function = state.builder.get_insert_block().and_then(|b| b.get_parent()).ok_or("in-place operator outside function")?;
+        let is_list = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            lhs.runtime.tag(), tag_const(state, TAG_LIST), "inplace_list").map_err(builder_error)?;
+        let list_bb = state.context.append_basic_block(function, "inplace_list");
+        let other_bb = state.context.append_basic_block(function, "inplace_other");
+        let done_bb = state.context.append_basic_block(function, "inplace_done");
+        let payload = entry_alloca(state, state.f64_type, "inplace_payload")?;
+        let tag = entry_alloca(state, state.i32_type, "inplace_tag")?;
+        state.builder.build_conditional_branch(is_list, list_bb, other_bb).map_err(builder_error)?;
+        state.builder.position_at_end(list_bb);
+        if symbol == "+=" {
+            let out = state.builder.build_call(state.rt.get("pyib_list_iadd"),
+                &[lhs.runtime.payload().into(), rhs.runtime.payload().into(), rhs.runtime.tag().into()], "list_iadd")
+                .map_err(builder_error)?.try_as_basic_value().basic().ok_or("list_iadd returned void")?.into_float_value();
+            state.builder.build_store(payload, out).map_err(builder_error)?;
+            state.builder.build_store(tag, tag_const(state, TAG_LIST)).map_err(builder_error)?;
+            state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+        } else {
+            emit_trap(state, &format!("pyib: list {symbol} is not supported"))?;
+        }
+        state.builder.position_at_end(other_bb);
+        let is_set = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            lhs.runtime.tag(), tag_const(state, TAG_SET), "inplace_set").map_err(builder_error)?;
+        let set_bb = state.context.append_basic_block(function, "inplace_set_refusal");
+        let scalar_bb = state.context.append_basic_block(function, "inplace_scalar");
+        state.builder.build_conditional_branch(is_set, set_bb, scalar_bb).map_err(builder_error)?;
+        state.builder.position_at_end(set_bb);
+        if let Some(op) = match symbol { "|=" => Some(0), "&=" => Some(1), "-=" => Some(2), "^=" => Some(3), _ => None } {
+            let out = state.builder.build_call(state.rt.get("pyib_set_inplace"),
+                &[lhs.runtime.payload().into(), rhs.runtime.payload().into(), rhs.runtime.tag().into(), state.i32_type.const_int(op, false).into()], "set_inplace")
+                .map_err(builder_error)?.try_as_basic_value().basic().ok_or("set_inplace returned void")?.into_float_value();
+            emit_propagation_check(state, unit, instruction)?;
+            state.builder.build_store(payload, out).map_err(builder_error)?;
+            state.builder.build_store(tag, tag_const(state, TAG_SET)).map_err(builder_error)?;
+            state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+        } else { emit_trap(state, &format!("pyib: set {symbol} is not supported"))?; }
+        state.builder.position_at_end(scalar_bb);
+        let is_array = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            lhs.runtime.tag(), tag_const(state, TAG_ARRAY), "inplace_array").map_err(builder_error)?;
+        let array_bb = state.context.append_basic_block(function, "inplace_array_refusal");
+        let fallback_scalar = state.context.append_basic_block(function, "inplace_nonarray");
+        state.builder.build_conditional_branch(is_array, array_bb, fallback_scalar).map_err(builder_error)?;
+        state.builder.position_at_end(array_bb);
+        emit_trap(state, &format!("pyib: array {symbol} is not supported"))?;
+        state.builder.position_at_end(fallback_scalar);
+        // Prefer __iadd__ etc; ordinary forward/reflected dispatch is fallback.
+        let inplace_name = match symbol {
+            "+=" => "__iadd__", "-=" => "__isub__", "*=" => "__imul__", "/=" => "__itruediv__",
+            "//=" => "__ifloordiv__", "%=" => "__imod__", "**=" => "__ipow__",
+            "|=" => "__ior__", "&=" => "__iand__", "^=" => "__ixor__", "<<=" => "__ilshift__", ">>=" => "__irshift__",
+            _ => return Err(format!("unsupported in-place operation {symbol}")),
+        };
+        let implementations = state.member_implementations(inplace_name, false);
+        if !implementations.is_empty() && known_tag_of(lhs).is_none_or(|t| t == TAG_OBJECT) {
+            let object_bb = state.context.append_basic_block(function, "inplace_object");
+            let fallback_bb = state.context.append_basic_block(function, "inplace_fallback");
+            let is_object = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+                lhs.runtime.tag(), tag_const(state, TAG_OBJECT), "inplace_is_object").map_err(builder_error)?;
+            state.builder.build_conditional_branch(is_object, object_bb, fallback_bb).map_err(builder_error)?;
+            state.builder.position_at_end(object_bb);
+            let class_id = emit_object_class(state, unit, lhs.runtime)?;
+            for (class, callee) in implementations {
+                let hit = state.context.append_basic_block(function, "inplace_method");
+                let next = state.context.append_basic_block(function, "inplace_next");
+                let yes = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+                    class_id, state.i32_type.const_int(class, false), "inplace_class").map_err(builder_error)?;
+                state.builder.build_conditional_branch(yes, hit, next).map_err(builder_error)?;
+                state.builder.position_at_end(hit);
+                let result = emit_direct_call(state, unit, instruction, &callee, &[lhs, rhs], None)?;
+                emit_propagation_check(state, unit, instruction)?;
+                state.builder.build_store(payload, result.payload()).map_err(builder_error)?;
+                state.builder.build_store(tag, result.tag()).map_err(builder_error)?;
+                state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+                state.builder.position_at_end(next);
+            }
+            state.builder.build_unconditional_branch(fallback_bb).map_err(builder_error)?;
+            state.builder.position_at_end(fallback_bb);
+        }
+        push_value_info(state, unit, lhs)?;
+        push_value_info(state, unit, rhs)?;
+        emit_binary_op(state, unit, instruction, symbol.trim_end_matches('='))?;
+        let value = pop_value(state, unit)?;
+        state.builder.build_store(payload, value.payload()).map_err(builder_error)?;
+        state.builder.build_store(tag, value.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(done_bb).map_err(builder_error)?;
+        state.builder.position_at_end(done_bb);
+        let value = state.builder.build_load(state.f64_type, payload, "inplace_result").map_err(builder_error)?.into_float_value();
+        let kind = state.builder.build_load(state.i32_type, tag, "inplace_result_tag").map_err(builder_error)?.into_int_value();
+        return push_value(state, unit, RuntimeValue::new(value, kind));
+    }
+
     // Which arms this operator could need, and whether the operands could reach
     // them. A side the lattice settled as something other than an instance can
     // never take the object arm, and settling both is what keeps this out of

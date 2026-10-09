@@ -423,6 +423,7 @@ impl Lowerer {
                 let dst = self.value();
                 let op = match op {
                     hir::BinOp::Add => BinOp::Add,
+                    hir::BinOp::InPlace(s) => BinOp::from_symbol(s).unwrap(),
                     hir::BinOp::Sub => BinOp::Sub,
                     hir::BinOp::Mul => BinOp::Mul,
                     hir::BinOp::TrueDiv => BinOp::TrueDiv,
@@ -518,6 +519,16 @@ impl Lowerer {
                 let items = self.operands(items);
                 let dst = self.value();
                 self.push(Inst::BuildSet { dst, items });
+                dst
+            }
+            hir::Expr::Dict { pairs, .. } => {
+                // Evaluate every key and value in source order, spilling operands
+                // that must survive a short-circuit expression to local slots.
+                let expressions: Vec<_> = pairs.iter().flat_map(|(k, v)| [k.clone(), v.clone()]).collect();
+                let values = self.operands(&expressions);
+                let pairs = values.chunks_exact(2).map(|p| (p[0], p[1])).collect();
+                let dst = self.value();
+                self.push(Inst::BuildMap { dst, pairs });
                 dst
             }
             hir::Expr::Seq { items, tuple, .. } => {
@@ -728,6 +739,7 @@ fn branches(expr: &hir::Expr) -> bool {
             start, end, step, ..
         } => branches(start) || branches(end) || branches(step),
         hir::Expr::Set { items, .. } | hir::Expr::Seq { items, .. } => items.iter().any(branches),
+        hir::Expr::Dict { pairs, .. } => pairs.iter().any(|(k, v)| branches(k) || branches(v)),
         hir::Expr::Subscript {
             container, index, ..
         } => branches(container) || branches(index),

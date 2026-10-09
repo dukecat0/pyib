@@ -1916,8 +1916,8 @@ fn the_printer_shows_the_handler_on_the_block_header() {
 
 #[test]
 fn only_the_operations_pyib_raises_from_carry_a_handler() {
-    // pyib's set, not CPython's: a name load has no NameError here, and `+`
-    // cannot raise while `//` can. Getting this wrong in the widening direction
+    // A name load has no NameError here, but all operators may invoke a dunder.
+    // Getting this wrong in the widening direction
     // costs blocks; in the narrowing direction it loses an exception.
     let raises = |inst: Inst| inst.can_raise();
     assert!(raises(Inst::Bin {
@@ -1927,7 +1927,7 @@ fn only_the_operations_pyib_raises_from_carry_a_handler() {
         rhs: ValueId(2),
         offset: 0,
     }));
-    assert!(!raises(Inst::Bin {
+    assert!(raises(Inst::Bin {
         dst: ValueId(0),
         op: BinOp::Add,
         lhs: ValueId(1),
@@ -2825,6 +2825,10 @@ fn a_block_parameter_both_edges_agree_on_resolves() {
     let built = func.new_value();
     let cond = func.new_value();
     let param = func.new_value();
+    let left = func.new_value();
+    let right = func.new_value();
+    func.block_mut(then_block).params.push(left);
+    func.block_mut(else_block).params.push(right);
 
     func.block_mut(entry).insts.push(Inst::Const {
         dst: built,
@@ -2837,12 +2841,12 @@ fn a_block_parameter_both_edges_agree_on_resolves() {
     func.block_mut(entry).term = Terminator::Branch {
         cond,
         then_block,
-        then_args: Vec::new(),
+        then_args: vec![built],
         else_block,
-        else_args: Vec::new(),
+        else_args: vec![built],
     };
-    func.block_mut(then_block).term = Terminator::Jump { target: merge, args: vec![built] };
-    func.block_mut(else_block).term = Terminator::Jump { target: merge, args: vec![built] };
+    func.block_mut(then_block).term = Terminator::Jump { target: merge, args: vec![left] };
+    func.block_mut(else_block).term = Terminator::Jump { target: merge, args: vec![right] };
     func.block_mut(merge).params.push(param);
     func.block_mut(merge).term = Terminator::Return(param);
 
@@ -2881,6 +2885,35 @@ fn sites(func: &Func) -> Vec<super::escape::Site> {
 
 fn sites_tagged(func: &Func, tags: &super::tags::TagInfo) -> Vec<super::escape::Site> {
     super::escape::analyse(func, tags, &super::escape::Receivers::Unknown)
+}
+
+#[test]
+fn local_alias_union_preserves_cartesian_classes_and_empty_sides() {
+    for stores in 0..5 {
+        for loads in 0..5 {
+            let mut f = Func::new("aliases");
+            let b = f.new_block(0);
+            let local = f.local("x");
+            let mut values = Vec::new();
+            for i in 0..stores {
+                let dst = f.new_value();
+                values.push(dst);
+                f.block_mut(b).insts.push(Inst::Const { dst, value: Const::Int(i) });
+                f.block_mut(b).insts.push(Inst::StoreLocal { local, val: dst });
+            }
+            for _ in 0..loads {
+                let dst = f.new_value();
+                values.push(dst);
+                f.block_mut(b).insts.push(Inst::LoadLocal { dst, local });
+            }
+            let aliases = super::escape::Aliases::of(&f);
+            for a in &values {
+                for c in &values {
+                    assert_eq!(aliases.same(*a, *c), a == c || (stores > 0 && loads > 0));
+                }
+            }
+        }
+    }
 }
 
 /// `container[:]` returned, with the container's tag seeded.

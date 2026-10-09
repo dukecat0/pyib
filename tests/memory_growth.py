@@ -447,6 +447,17 @@ WIDGETS_IN_LOOP = (
 )
 
 SHAPES_WHOLE_PROGRAM: dict[str, str] = {
+    "regex_discarded": (
+        "import re\ntotal = 0\nfor i in range({count}):\n"
+        "    m = re.search('a' + str(i), 'a' + str(i))\n"
+        "    total = total + len(m.group())\nprint(total)\n"
+    ),
+    "regex_retained": (
+        "import re\nlive = re.search('(?P<x>a+)', 'a' + str(1))\n"
+        "total = 0\nfor i in range({count}):\n"
+        "    m = re.search('b' + str(i), 'b' + str(i))\n"
+        "    total = total + len(m.group())\nprint(total)\nprint(live.group('x'))\n"
+    ),
     "generator_in_loop": GENERATOR_SCOPED,
     "abandoned_generators": ABANDONED_GENERATOR,
     "list_in_fn": FUNCTION_SCOPED,
@@ -464,6 +475,11 @@ SHAPES_WHOLE_PROGRAM: dict[str, str] = {
         "print(total)\n"
     ),
     "set_in_fn": SET_IN_FN,
+    "frozenset_in_fn": (
+        "def work(n):\n    total = 0\n    for i in range(n):\n"
+        "        f = frozenset([i])\n        f |= {i + 1}\n"
+        "        total = total + len(f)\n    return total\nprint(work({count}))\n"
+    ),
     "fstring_in_fn": FSTRING_IN_FN,
     "slice_in_fn": SLICE_IN_FN,
     "range_in_fn": RANGE_IN_FN,
@@ -494,6 +510,8 @@ SHAPES_WHOLE_PROGRAM: dict[str, str] = {
 # three points, 0.8 settled). Each ceiling is the settled figure rounded up to a
 # round number, at least 5.0; the noise on a flat shape is ~0.02 B/iter.
 CEILINGS_WITH_REGIONS: dict[str, float] = {
+    "regex_discarded": 5.0,
+    "regex_retained": 5.0,
     # The three module-level shapes are the ones the collector reaches: `xs =
     # [...]` in a module body stores into a *global*, which no region rolls
     # back, and a safepoint at the top of that loop is the only place a
@@ -561,6 +579,7 @@ CEILINGS_WITH_REGIONS: dict[str, float] = {
     # carry: nothing here should cost anything at all, and a change that
     # stopped reclaiming one would clear it by more than an order of magnitude.
     "set_in_fn": 5.0,
+    "frozenset_in_fn": 5.0,
     "fstring_in_fn": 5.0,
     "slice_in_fn": 5.0,
     "range_in_fn": 5.0,
@@ -622,7 +641,7 @@ def program(body: str, count: int) -> str:
 GNU_TIME = "/usr/bin/time"
 
 
-def peak_rss_bytes(args: list[str], cwd: Path) -> int:
+def peak_rss_bytes(args: list[str], cwd: Path, env: dict[str, str] | None = None) -> int:
     """Peak RSS of one child process.
 
     Measured through `/usr/bin/time` rather than by reaping the child here, and
@@ -653,6 +672,7 @@ def peak_rss_bytes(args: list[str], cwd: Path) -> int:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
+                env=env,
             )
             if result.returncode != 0:
                 raise RuntimeError(f"{args[0]} exited with status {result.returncode}")
@@ -668,13 +688,14 @@ def peak_rss_bytes(args: list[str], cwd: Path) -> int:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
+            env=env,
         )
         if result.returncode != 0:
             raise RuntimeError(f"{args[0]} exited with status {result.returncode}")
         return int(result.stderr.strip().splitlines()[-1]) * 1024
 
     proc = subprocess.Popen(
-        args, cwd=str(cwd), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
+        args, cwd=str(cwd), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env
     )
     _, status, usage = os.wait4(proc.pid, 0)
     proc.stderr.close()
@@ -809,7 +830,14 @@ def main() -> int:
             if compiled.returncode != 0:
                 failures.append(f"  {name}: pyib failed to compile it: {compiled.stderr.strip()}")
                 break
-            points.append((count, peak_rss_bytes([str(binary)], project_root)))
+            # This ratchet measures pyib's widget bookkeeping, as MEMORY.md
+            # specifies. WSLg supplies DISPLAY even in unattended runs; clear it
+            # for this shape so real Tk/X allocations do not change the test.
+            measured_env = None
+            if name == "widgets_in_loop":
+                measured_env = dict(os.environ)
+                measured_env.pop("DISPLAY", None)
+            points.append((count, peak_rss_bytes([str(binary)], project_root, measured_env)))
         if len(points) != len(COUNTS):
             continue
 

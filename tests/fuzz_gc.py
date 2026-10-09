@@ -34,6 +34,8 @@ def main():
     env.setdefault("ASAN_OPTIONS", "detect_leaks=0")
     subprocess.run([str(binary)], env=env, check=True)
     subprocess.run([str(binary)], env={**env, "PYIB_GC_STRESS": "1"}, check=True)
+    stale = subprocess.run([str(binary), "stale-regex"], env=env, capture_output=True)
+    assert stale.returncode == 1 and b"not a compiled pattern" in stale.stderr, stale
 
 
 if __name__ == "__main__":

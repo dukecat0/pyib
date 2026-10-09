@@ -261,6 +261,8 @@ def main() -> int:
         "source_frontend.py",
         "run_jit.py",
         "bench_jit.py",
+        "bench_frontend.py",
+        "architecture_checks.py",
         "bench_summary.py",
         "bench_compare.py",
         "bench_memory.py",
@@ -341,6 +343,7 @@ def main() -> int:
             # block is a per-iteration stack allocation, which is a crash on a
             # big enough input and invisible on everything smaller.
             tests_dir / "ir_entry_allocas.py",
+            tests_dir / "architecture_checks.py",
         ]
         for backend in BACKENDS
     ]

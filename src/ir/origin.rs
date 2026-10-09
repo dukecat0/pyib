@@ -101,6 +101,7 @@ impl Origins {
 /// that runs later certainly could. The census is the caller's because it is a
 /// whole-program fact and this is a per-function pass.
 pub fn origins(func: &Func, resolvable_globals: &HashSet<String>) -> Origins {
+    let mut progress = crate::telemetry::Analysis::new("origins");
     let predecessors = predecessors(func);
     // A value a *terminator* defines -- `FOR_ITER`'s element, and what an
     // exhausted `SEND` hands back. Both are also the successor block's last
@@ -119,6 +120,7 @@ pub fn origins(func: &Func, resolvable_globals: &HashSet<String>) -> Origins {
     let rounds = func.blocks.len() * 2 + 8;
     let mut converged = false;
     for _ in 0..rounds {
+        progress.step();
         let previous_outs = outs.clone();
         let previous_values = values.clone();
         values = HashMap::new();
@@ -181,6 +183,7 @@ pub fn origins(func: &Func, resolvable_globals: &HashSet<String>) -> Origins {
         }
 
         if outs == previous_outs && values == previous_values {
+            progress.settled();
             converged = true;
             break;
         }

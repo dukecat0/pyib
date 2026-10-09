@@ -27,6 +27,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 // the change is that a fragment cannot hold a `cfg(test)` module, so the pure
 // analysis passes had nowhere to put unit tests.
 mod analysis;
+mod declarations;
 mod argparse_builtins;
 mod csv_builtins;
 mod dunder;

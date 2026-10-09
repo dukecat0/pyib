@@ -12,6 +12,9 @@
 #include "pyib_rt.h"
 
 #include <string.h>
+static const int32_t *exception_state;
+void pyib_register_exception_state(const int32_t *state) { exception_state = state; }
+bool pyib_exception_pending(void) { return exception_state && *exception_state != 0; }
 
 /* Floats, ints and bools compare across tags, so `True == 1` and `1 == 1.0`
  * as in Python. All three keep their value in the payload as a double, so the
@@ -88,6 +91,7 @@ void pyib_register_object_eq(bool (*fn)(double, double)) {
 }
 
 bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
+    if (pyib_exception_pending()) return false;
     if (is_numeric_tag(lhs_tag) && is_numeric_tag(rhs_tag)) {
         return lhs == rhs;
     }

@@ -92,13 +92,15 @@ typedef struct {
     int32_t *slots; /* 2 * (ngroups + 1) offsets, -1 for a group that did not take part */
 } ReMatch;
 
-static ReProg **re_progs;
+typedef struct { void *value; uint32_t generation; int32_t next; uint8_t marked; } ReRow;
+static ReRow *re_progs;
 static int32_t re_prog_count;
 static int32_t re_prog_cap;
 
-static ReMatch **re_matches;
+static ReRow *re_matches;
 static int32_t re_match_count;
 static int32_t re_match_cap;
+static int32_t re_prog_free = -1, re_match_free = -1;
 
 static void re_fail(const char *what, const char *detail) {
     if (detail) {
@@ -1055,19 +1057,45 @@ static int re_run(ReProg *prog, const char *s, int32_t len, int32_t from, int an
 /* --------------------------------------------------------------- the API */
 
 static ReProg *prog_at(double id, const char *what) {
-    int32_t index = (int32_t)id;
-    if (index < 0 || index >= re_prog_count) {
+    if (!(id >= 0 && id <= 9007199254740991.0) || (double)(uint64_t)id != id)
+        re_fail(what, "not a compiled pattern");
+    int32_t index = pyib_id_index_of(id);
+    if (id < 0 || id > 9007199254740991.0 || index < 0 || index >= re_prog_count
+        || re_progs[index].value == NULL || re_progs[index].generation != pyib_id_gen_of(id)) {
         re_fail(what, "not a compiled pattern");
     }
-    return re_progs[index];
+    return re_progs[index].value;
 }
 
 static ReMatch *match_at(double id) {
-    int32_t index = (int32_t)id;
-    if (index < 0 || index >= re_match_count) {
+    if (!(id >= 0 && id <= 9007199254740991.0) || (double)(uint64_t)id != id)
+        re_fail("match object", "not a match");
+    int32_t index = pyib_id_index_of(id);
+    if (id < 0 || id > 9007199254740991.0 || index < 0 || index >= re_match_count
+        || re_matches[index].value == NULL || re_matches[index].generation != pyib_id_gen_of(id)) {
         re_fail("match object", "not a match");
     }
-    return re_matches[index];
+    return re_matches[index].value;
+}
+
+static double re_row_new(ReRow **rows, int32_t *count, int32_t *cap, int32_t *head, void *value) {
+    int32_t index;
+    if (*head >= 0) {
+        index = *head;
+        *head = (*rows)[index].next;
+    } else {
+        if (*count == INT32_MAX) re_fail("table exhausted", NULL);
+        if (*count == *cap) {
+            int32_t old = *cap;
+            *cap = old ? (old > INT32_MAX / 2 ? INT32_MAX : old * 2) : 8;
+            *rows = re_grow(*rows, (size_t)*cap * sizeof(ReRow));
+            memset(*rows + old, 0, (size_t)(*cap - old) * sizeof(ReRow));
+        }
+        index = (*count)++;
+    }
+    (*rows)[index].value = value;
+    pyib_gc_allocated++;
+    return pyib_id_pack(index, (*rows)[index].generation);
 }
 
 /* `re.compile(pattern, flags)`. Returns the row index a `PYIB_TAG_PATTERN`
@@ -1093,12 +1121,7 @@ double pyib_re_compile(double pattern_id, int32_t flags) {
     emit(prog, OP_MATCH, 0, 0);
     arena_free(&p.arena);
 
-    if (re_prog_count == re_prog_cap) {
-        re_prog_cap = re_prog_cap ? re_prog_cap * 2 : 8;
-        re_progs = re_grow(re_progs, (size_t)re_prog_cap * sizeof(ReProg *));
-    }
-    re_progs[re_prog_count] = prog;
-    return (double)re_prog_count++;
+    return re_row_new(&re_progs, &re_prog_count, &re_prog_cap, &re_prog_free, prog);
 }
 
 double pyib_re_pattern_source(double pattern) { return prog_at(pattern, "pattern")->source; }
@@ -1116,12 +1139,64 @@ static double match_new(ReProg *prog, double pattern, double subject, const int3
     int32_t nslots = 2 * (prog->ngroups + 1);
     m->slots = re_alloc((size_t)nslots * sizeof(int32_t));
     memcpy(m->slots, slots, (size_t)nslots * sizeof(int32_t));
-    if (re_match_count == re_match_cap) {
-        re_match_cap = re_match_cap ? re_match_cap * 2 : 8;
-        re_matches = re_grow(re_matches, (size_t)re_match_cap * sizeof(ReMatch *));
+    return re_row_new(&re_matches, &re_match_count, &re_match_cap, &re_match_free, m);
+}
+
+/* Lifecycle stays with the private tables; the collector supplies its visitor. */
+void pyib_re_gc_begin(void) {
+    for (int32_t i = 0; i < re_prog_count; i++) re_progs[i].marked = 0;
+    for (int32_t i = 0; i < re_match_count; i++) re_matches[i].marked = 0;
+}
+
+void pyib_re_gc_trace(double value, int32_t tag,
+                       void (*visit)(void *, double, int32_t), void *context) {
+    int32_t index = pyib_id_index_of(value);
+    if (tag == PYIB_TAG_MATCH) {
+        ReMatch *match = match_at(value);
+        if (re_matches[index].marked) return;
+        re_matches[index].marked = 1;
+        visit(context, match->subject, PYIB_TAG_STRING);
+        visit(context, match->pattern, PYIB_TAG_PATTERN);
+    } else {
+        ReProg *prog = prog_at(value, "pattern");
+        if (re_progs[index].marked) return;
+        re_progs[index].marked = 1;
+        visit(context, prog->source, PYIB_TAG_STRING);
     }
-    re_matches[re_match_count] = m;
-    return (double)re_match_count++;
+}
+
+static void re_row_release(ReRow *row, int32_t index, int32_t *head) {
+    row->value = NULL;
+    /* Retire the row on generation exhaustion, so a stale handle never revives. */
+    if (row->generation == PYIB_ID_GEN_MASK) return;
+    row->generation++;
+    row->next = *head;
+    *head = index;
+}
+
+int32_t pyib_re_gc_sweep(void) {
+    int32_t live = 0;
+    for (int32_t i = 0; i < re_match_count; i++) {
+        ReMatch *match = re_matches[i].value;
+        if (!match) continue;
+        if (re_matches[i].marked) { live++; continue; }
+        free(match->slots);
+        free(match);
+        re_row_release(&re_matches[i], i, &re_match_free);
+    }
+    for (int32_t i = 0; i < re_prog_count; i++) {
+        ReProg *prog = re_progs[i].value;
+        if (!prog) continue;
+        if (re_progs[i].marked) { live++; continue; }
+        free(prog->prog);
+        free(prog->classes);
+        for (int32_t n = 0; n < prog->nnames; n++) free(prog->names[n]);
+        free(prog->names);
+        free(prog->name_group);
+        free(prog);
+        re_row_release(&re_progs[i], i, &re_prog_free);
+    }
+    return live;
 }
 
 /* The three entry points differ only in where the match may start and whether

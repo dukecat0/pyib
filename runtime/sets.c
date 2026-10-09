@@ -349,6 +349,7 @@ static int64_t set_lookup(int32_t id, double key, int32_t tag, int64_t hash, int
                 }
                 return (int64_t)slot;
             }
+            if (pyib_exception_pending()) return -1;
         }
         perturb >>= PYIB_SET_PERTURB_SHIFT;
         i = (i * 5 + 1 + perturb) & mask;
@@ -364,7 +365,8 @@ static uint64_t set_missed_slot(int64_t result) { return (uint64_t)(-result - 2)
 bool pyib_set_contains(double id_value, double key, int32_t tag) {
     int32_t id = pyib_set_index(id_value);
     int64_t hash = set_hash(key, tag);
-    return !set_missed(set_lookup(id, key, tag, hash, NULL));
+    int64_t found = set_lookup(id, key, tag, hash, NULL);
+    return !pyib_exception_pending() && !set_missed(found);
 }
 
 /* `set_add_entry`. Returns whether the value was new, which is what `.add()`
@@ -374,6 +376,7 @@ bool pyib_set_add(double id_value, double key, int32_t tag) {
     int64_t hash = set_hash(key, tag);
     int64_t freeslot = -1;
     int64_t found = set_lookup(id, key, tag, hash, &freeslot);
+    if (pyib_exception_pending()) return false;
     if (!set_missed(found)) {
         return false;
     }
@@ -412,6 +415,7 @@ bool pyib_set_discard(double id_value, double key, int32_t tag) {
     int32_t id = pyib_set_index(id_value);
     int64_t hash = set_hash(key, tag);
     int64_t found = set_lookup(id, key, tag, hash, NULL);
+    if (pyib_exception_pending()) return false;
     if (set_missed(found)) {
         return false;
     }
@@ -529,10 +533,35 @@ static void set_add_all_from_set(double dst_value, double src_value) {
             continue;
         }
         pyib_set_add(dst_value, pyib_set_keys[src][i], tag);
+        if (pyib_exception_pending()) return;
     }
 }
 
 void pyib_set_update(double dst, double src) { set_add_all_from_set(dst, src); }
+
+/* Keep the original handle and aliases. A failed callback must not clear it. */
+double pyib_set_inplace(double dst, double src, int32_t tag, int32_t op) {
+    if (tag != PYIB_TAG_SET) {
+        fprintf(stderr, "pyib: unsupported set in-place operands\n"); exit(1);
+    }
+    // Immutable receivers use ordinary algebra and rebind; mutable aliases
+    // retain the original row. Frozensets share the set tag and table.
+    if (pyib_set_is_frozen(dst)) {
+        return op == 0 ? pyib_set_union(dst, src)
+            : op == 1 ? pyib_set_intersection(dst, src)
+            : op == 2 ? pyib_set_difference(dst, src)
+            : pyib_set_symmetric_difference(dst, src);
+    }
+    if (op == 0) { pyib_set_update(dst, src); return dst; }
+    double result = op == 1 ? pyib_set_intersection(dst, src)
+        : op == 2 ? pyib_set_difference(dst, src) : pyib_set_symmetric_difference(dst, src);
+    if (!pyib_exception_pending()) {
+        pyib_set_clear(dst);
+        pyib_set_update(dst, result);
+    }
+    pyib_set_release(result);
+    return dst;
+}
 
 /* The same, from a list or tuple.
  *
@@ -547,6 +576,7 @@ void pyib_set_update_from_list(double dst, double list_value) {
     const int32_t *tags = pyib_list_tag_ptrs[list];
     for (int32_t i = 0; i < length; i++) {
         pyib_set_add(dst, values[i], tags[i]);
+        if (pyib_exception_pending()) return;
     }
 }
 
@@ -561,6 +591,7 @@ double pyib_set_from_list(double list_value) {
     const int32_t *tags = pyib_list_tag_ptrs[list];
     for (int32_t i = 0; i < length; i++) {
         pyib_set_add(result, values[i], tags[i]);
+        if (pyib_exception_pending()) return result;
     }
     return result;
 }
@@ -573,6 +604,7 @@ double pyib_set_union(double a, double b) {
      * way. */
     pyib_set_frozen[pyib_set_index(result)] = pyib_set_is_frozen(a);
     set_add_all_from_set(result, a);
+    if (pyib_exception_pending()) return result;
     set_add_all_from_set(result, b);
     return result;
 }
@@ -616,6 +648,7 @@ double pyib_set_intersection(double a_value, double b_value) {
         if (pyib_set_contains(probed, pyib_set_keys[src][i], tag)) {
             pyib_set_add(result, pyib_set_keys[src][i], tag);
         }
+        if (pyib_exception_pending()) return result;
     }
     return result;
 }
@@ -636,6 +669,7 @@ double pyib_set_difference(double a_value, double b_value) {
                 continue;
             }
             pyib_set_discard(result, pyib_set_keys[b][i], tag);
+            if (pyib_exception_pending()) return result;
         }
         return result;
     }
@@ -649,8 +683,10 @@ double pyib_set_difference(double a_value, double b_value) {
             continue;
         }
         if (!pyib_set_contains(b_value, pyib_set_keys[a][i], tag)) {
+            if (pyib_exception_pending()) return result;
             pyib_set_add(result, pyib_set_keys[a][i], tag);
         }
+        if (pyib_exception_pending()) return result;
     }
     return result;
 }
@@ -662,6 +698,7 @@ double pyib_set_symmetric_difference(double a, double b) {
      * differences unioned -- which is the same set -- laid it out differently,
      * because the members go in in a different order. */
     double result = set_copy(b);
+    if (pyib_exception_pending()) return result;
     pyib_set_frozen[pyib_set_index(result)] = pyib_set_is_frozen(a);
     int32_t left = pyib_set_index(a);
     int32_t slots = pyib_set_masks[left] + 1;
@@ -672,8 +709,10 @@ double pyib_set_symmetric_difference(double a, double b) {
         }
         double key = pyib_set_keys[left][i];
         if (!pyib_set_discard(result, key, tag)) {
+            if (pyib_exception_pending()) return result;
             pyib_set_add(result, key, tag);
         }
+        if (pyib_exception_pending()) return result;
     }
     return result;
 }

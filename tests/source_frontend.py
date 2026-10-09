@@ -37,6 +37,8 @@ HARNESSES = {
     "run_compare.py",
     "run_jit.py",
     "bench_jit.py",
+    "bench_frontend.py",
+    "architecture_checks.py",
     "source_frontend.py",
     "bench_summary.py",
     "bench_compare.py",

@@ -243,6 +243,7 @@ fn lower_one(mut func: Func, blockers: BTreeSet<String>) -> Lowered {
 
 /// Every unit of a program, lowered and tagged together.
 pub struct Program {
+    pub analysis: AnalysisStatus,
     entries: Vec<Entry>,
     index: HashMap<String, usize>,
     globals: GlobalTags,
@@ -263,6 +264,15 @@ pub struct Program {
     receivers: escape::Receivers,
     fresh: escape::Fresh,
     keeps_exceptions: bool,
+}
+
+#[derive(Default, Debug)]
+pub struct AnalysisStatus {
+    pub rounds: usize,
+    pub converged: bool,
+    pub unit_passes: usize,
+    pub unit_caps: usize,
+    pub per_unit: HashMap<String, (usize, bool)>,
 }
 
 impl Program {
@@ -290,6 +300,12 @@ impl Program {
         symbols: &Symbols,
         prelowered: Option<&HashMap<String, Func>>,
     ) -> Program {
+        Self::lower_with_optimizations(units, symbols, prelowered, true)
+    }
+    pub fn lower_with_optimizations(
+        units: &[CodeUnit], symbols: &Symbols, prelowered: Option<&HashMap<String, Func>>, optimizations: bool,
+    ) -> Program {
+        let construction_timer = crate::telemetry::Span::new("ir_construction");
         // Calls resolve against the bare name the bytecode carries at the call
         // site, which is what these two sets are keyed on -- not the qualified
         // names `Symbols` holds.
@@ -339,6 +355,14 @@ impl Program {
             });
         }
 
+        for entry in &mut entries {
+            if let Lowered::Ok { func, .. } = &mut entry.lowered {
+                if optimizations { super::scalarize::run(func); }
+                if let Err(error) = super::verify::verify_func(func) {
+                    entry.lowered = Lowered::Refused { reason: Refusal::Invalid(error), blockers: BTreeSet::new() };
+                }
+            }
+        }
         let index = entries
             .iter()
             .enumerate()
@@ -346,6 +370,7 @@ impl Program {
             .collect();
 
         let mut program = Program {
+            analysis: AnalysisStatus::default(),
             entries,
             index,
             globals: GlobalTags::new(),
@@ -369,6 +394,7 @@ impl Program {
             keeps_exceptions: true,
         };
 
+        drop(construction_timer);
         // A global's type is whatever any unit writes to it, and a parameter's
         // is whatever any caller passes -- both interprocedural, so both are
         // established over the whole lowered program before any unit's own tags
@@ -413,7 +439,8 @@ impl Program {
         // other's answer as `Top`, which is a ceiling neither comes back down
         // from. Alternating until neither moves costs two extra rounds on the
         // whole corpus and is what makes `child_of(root, "a").exists()` resolve.
-        for _ in 0..8 {
+        for _ in 0..(lowered.len().saturating_mul(4) + 16).min(4096) {
+            program.analysis.rounds += 1;
             // Recomputed from scratch each round rather than joined onto the
             // last one. On the first round no parameter is known yet, so a
             // function returning `p / name` reads `Top` -- and `Top` is a
@@ -495,6 +522,7 @@ impl Program {
                 && global_elems == program.global_elems
                 && attrs == program.attrs
             {
+                program.analysis.converged = true;
                 break;
             }
             program.returns = returns;
@@ -506,6 +534,13 @@ impl Program {
             program.globals = globals;
             program.global_elems = global_elems;
             program.attrs = attrs;
+        }
+        if !program.analysis.converged {
+            // Unfinished interprocedural facts never license specialization.
+            program.returns.clear(); program.return_elems.clear();
+            program.params.clear(); program.param_elems.clear(); program.param_tuples.clear();
+            program.param_callees.clear(); program.globals.clear(); program.global_elems.clear();
+            program.attrs = tags::AttrTags::default();
         }
         // An attribute still `Bottom` is one every store to it gave up on, and a
         // parameter still `Bottom` is one no call site reaches. Both claim
@@ -524,7 +559,7 @@ impl Program {
             let Lowered::Ok { func, .. } = &program.entries[position].lowered else {
                 continue;
             };
-            let inferred = tags::infer_tags_full_with_symbols(
+            let mut inferred = tags::infer_tags_full_with_symbols(
                 func,
                 &module,
                 &program.globals,
@@ -540,6 +575,14 @@ impl Program {
                 &closed,
                 symbols,
             );
+            program.analysis.unit_passes += inferred.iterations;
+            program.analysis.unit_caps += usize::from(!inferred.converged);
+            program.analysis.per_unit.insert(func.name.clone(), (inferred.iterations, inferred.converged));
+            inferred.finalize(func);
+            if optimizations && program.analysis.converged && inferred.converged {
+                let facts = super::dictionary::infer(func, &inferred);
+                inferred.refine(facts);
+            }
             if let Lowered::Ok { func, tags, .. } = &mut program.entries[position].lowered {
                 // Which loops drive a generator is a fact about the iterable, so
                 // it is only answerable now -- the lowerer sees one `FOR_ITER`
@@ -547,6 +590,11 @@ impl Program {
                 // tags just computed still describe the function afterwards.
                 degen::drive(func, &inferred);
                 *tags = inferred;
+            }
+            if let Lowered::Ok { func, .. } = &program.entries[position].lowered {
+                if let Err(error) = super::verify::verify_func(func) {
+                    program.entries[position].lowered = Lowered::Refused { reason: Refusal::Invalid(error), blockers: BTreeSet::new() };
+                }
             }
         }
 
@@ -842,6 +890,11 @@ impl Program {
         }
     }
 
+    /// Operation contracts over the same finalized body codegen consumes.
+    pub fn effects(&self, unit: &str) -> Option<Vec<Vec<super::effects::Effects>>> {
+        self.func(unit).map(|f| f.blocks.iter().map(|b| b.insts.iter().map(super::effects::of).collect()).collect())
+    }
+
     /// Every module-level binding's tag, joined over every store in the whole
     /// program -- keyed `(module, bare name)`, exactly as `infer_global_tags`
     /// built it.
@@ -1052,9 +1105,11 @@ fn sole_global_writers(units: &[CodeUnit]) -> HashSet<String> {
 /// only sound because a round that discovers a mutation adds every caller that
 /// passes a parameter into it.
 fn infer_param_mutations(lowered: &[(String, Func)], symbols: &Symbols) -> ParamMutations {
+    let mut progress = crate::telemetry::Analysis::new("parameter_mutations");
     const MAX_PASSES: usize = 64;
     let mut mutating = ParamMutations::new();
-    for _ in 0..MAX_PASSES {
+    for _ in 0..MAX_PASSES.max(lowered.len().saturating_mul(4)) {
+        progress.step();
         let mut changed = false;
         for (module, func) in lowered {
             if func.param_count == 0 {
@@ -1119,10 +1174,12 @@ fn infer_param_mutations(lowered: &[(String, Func)], symbols: &Symbols) -> Param
             }
         }
         if !changed {
+            progress.settled();
             return mutating;
         }
     }
-    mutating
+    // Missing mutations must never be read as a proof of purity.
+    lowered.iter().flat_map(|(_, f)| (0..f.param_count).map(|i| (f.name.clone(), i))).collect()
 }
 
 fn infer_return_tags(
@@ -1168,7 +1225,9 @@ fn infer_return_tags(
         };
         returns.insert(func.name.clone(), start);
     }
-    for _ in 0..MAX_PASSES {
+    let mut progress = crate::telemetry::Analysis::new("return_tags");
+    for _ in 0..MAX_PASSES.max(lowered.len().saturating_mul(4)) {
+        progress.step();
         let mut changed = false;
         for (module, func) in lowered {
             if func.is_generator {
@@ -1216,9 +1275,11 @@ fn infer_return_tags(
             }
         }
         if !changed {
+            progress.settled();
             break;
         }
     }
+    if !progress.converged() { return (ReturnTags::new(), ReturnElems::new()); }
     // A function still `Bottom` returns from nowhere the pass could see -- every
     // path propagates, or the returns were all unreachable. `Top` is what a
     // missing entry means, and it is what such a function has to be.
@@ -1439,7 +1500,9 @@ fn infer_param_tags(
             }
         }
     }
-    for _ in 0..MAX_PASSES {
+    let mut progress = crate::telemetry::Analysis::new("parameter_tags");
+    for _ in 0..MAX_PASSES.max(lowered.len().saturating_mul(4)) {
+        progress.step();
         let mut changed = false;
         // Built once a round rather than once a unit: the round after this one
         // picks up whatever it learns, which is what a fixpoint is for, and
@@ -1670,8 +1733,12 @@ fn infer_param_tags(
             changed = true;
         }
         if !changed {
+            progress.settled();
             break;
         }
+    }
+    if !progress.converged() {
+        return (ParamTags::new(), ParamElems::new(), ParamTupleElems::new(), ParamCallees::new());
     }
     // A parameter still `Bottom` is one no call site has reached *yet*. It is
     // kept as `Bottom` rather than dropped, because this pass runs inside the

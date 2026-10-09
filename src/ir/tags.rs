@@ -403,7 +403,9 @@ pub fn infer_attr_tags(
     // unsettled, and dropping one there would drop it for good.
     let mut unsettled: HashSet<String> = HashSet::new();
     let mut unnamed_stores: HashSet<String> = HashSet::new();
-    for _ in 0..MAX_PASSES {
+    let mut progress = crate::telemetry::Analysis::new("attribute_tags");
+    for _ in 0..MAX_PASSES.max(units.len().saturating_mul(4)) {
+        progress.step();
         unsettled.clear();
         unnamed_stores.clear();
         let mut next = AttrTags {
@@ -488,12 +490,14 @@ pub fn infer_attr_tags(
         }
         // Only ever widens within the working set, so equality is the fixpoint.
         if next == attrs {
+            progress.settled();
             break;
         }
         attrs = next;
     }
     // A name a store gave up on claims nothing at all; one whose *elements* a
     // store could not name keeps its tag and loses only the element type.
+    if !progress.converged() { return AttrTags::default(); }
     attrs.tags.retain(|name, _| !unsettled.contains(name));
     attrs.elems.retain(|name, _| !unsettled.contains(name) && !unnamed_stores.contains(name));
 
@@ -671,6 +675,8 @@ pub fn attr_seed(units: &[(String, Func)], symbols: &Symbols) -> AttrTags {
 /// One tag per value, as inferred over a whole function.
 #[derive(Clone, Debug, Default)]
 pub struct TagInfo {
+    pub iterations: usize,
+    pub converged: bool,
     values: HashMap<ValueId, Tag>,
     /// The element type of a sequence value, when every element agrees. Not part
     /// of `tag()` because a list's tag is `List`; this is what a `Subscript` on
@@ -694,12 +700,27 @@ pub struct TagInfo {
 }
 
 impl TagInfo {
+    pub fn refine(&mut self, facts: HashMap<ValueId, Tag>) { self.values.extend(facts); }
+    pub fn finalize(&mut self, func: &Func) {
+        let mut pending = vec![super::types::BlockId(0)];
+        let mut reachable = HashSet::new();
+        while let Some(id) = pending.pop() {
+            if !reachable.insert(id) { continue; }
+            let Some(block) = func.blocks.get(id.0 as usize) else { continue; };
+            pending.extend(block.term.successors());
+            pending.extend(block.handler.iter().map(|h| h.block));
+            for value in block.params.iter().copied().chain(block.insts.iter().filter_map(Inst::defined_value)) {
+                let tag = self.values.entry(value).or_insert(Tag::Top);
+                if *tag == Tag::Bottom { *tag = Tag::Top; }
+            }
+        }
+    }
     /// What `value` is known to be.
     ///
-    /// `Bottom` for a value in unreachable code, and for one the pass has no
-    /// rule for. Consumers should test for the specific tag they want rather
-    /// than for the absence of one, so both cases simply mean "no
-    /// specialisation" instead of being mistaken for a fact.
+    /// Internal inference may use `Bottom` for unsettled values. Program's
+    /// finalized result uses `Top` for unknown reachable values and `Bottom`
+    /// for unreachable code. Consumers require a specific proven tag before
+    /// specializing, rather than interpreting absence as a proof.
     pub fn tag(&self, value: ValueId) -> Tag {
         self.values.get(&value).copied().unwrap_or(Tag::Bottom)
     }
@@ -877,7 +898,7 @@ fn qualify(module: &str, name: &str) -> String {
     }
 }
 
-fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
+pub(crate) fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
     // An operand with no tag *yet* is not an operand that could be anything.
     // Answering `Top` here would be a ceiling the join never comes back down
     // from, and the interprocedural fixpoints below run exactly this pass on a
@@ -885,7 +906,7 @@ fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
     if lhs == Tag::Bottom || rhs == Tag::Bottom {
         return Tag::Bottom;
     }
-    match op {
+    match op.base() {
         // `+` is the only operator that is not arithmetic: two strings
         // concatenate. Mixed is a TypeError in Python, which pyib does not
         // raise, so nothing is claimed about it.
@@ -972,6 +993,7 @@ const MAX_PASSES: usize = 64;
 /// *reads* its operands.
 fn mutable_arguments(inst: &Inst) -> &[ValueId] {
     match inst {
+        Inst::Bin { op, lhs, .. } if op.is_inplace() => std::slice::from_ref(lhs),
         Inst::CallStatic { args, .. }
         | Inst::CallMethod { args, .. }
         | Inst::CallValue { args, .. }
@@ -1131,6 +1153,7 @@ pub fn infer_tags_full_with_symbols(
     methods: &MethodTargets,
     symbols: &Symbols,
 ) -> TagInfo {
+    let _timer = crate::telemetry::Span::new("unit_tags");
     let mut values: HashMap<ValueId, Tag> = HashMap::new();
     // A sequence's element type, when every element agrees -- a list built from
     // five string constants is a list of strings, and a subscript reads one
@@ -1189,6 +1212,7 @@ pub fn infer_tags_full_with_symbols(
     let mut entry_global_elems: Vec<Option<HashMap<String, Tag>>> = vec![None; func.blocks.len()];
     if func.blocks.is_empty() {
         return TagInfo {
+            iterations: 0, converged: true,
             values,
             elems: list_elems,
             arg_elems,
@@ -1267,7 +1291,10 @@ pub fn infer_tags_full_with_symbols(
         }
     }
 
-    for _ in 0..MAX_PASSES {
+    let mut iterations = 0;
+    let mut converged = false;
+    for _ in 0..MAX_PASSES.max(func.blocks.len().saturating_mul(2)) {
+        iterations += 1;
         let mut changed = false;
         list_elems.clear();
         arg_elems.clear();
@@ -2046,6 +2073,15 @@ pub fn infer_tags_full_with_symbols(
                     }
                 }
                 for argument in changed_arguments(inst, module, param_mutations, symbols) {
+                    if matches!(inst, Inst::Bin { op, .. } if op.is_inplace()) {
+                        // Globals lack allocation identities in this flow view.
+                        // Forget all element assumptions after mutable operators.
+                        list_elems.clear(); local_elems.clear();
+                        for name in global_elems.keys().filter(|(m, _)| m == module).map(|(_, n)| n)
+                            .chain(global_elems_flow.keys()).cloned().collect::<Vec<_>>() {
+                            global_elems_flow.insert(name, Tag::Top);
+                        }
+                    }
                     let argument = &argument;
                     list_elems.remove(argument);
                     if let Some(local) = local_of.get(argument).copied() {
@@ -2269,11 +2305,17 @@ pub fn infer_tags_full_with_symbols(
             debug_assert!(!matches!(block.term, Terminator::Unset));
         }
         if !changed {
+            converged = true;
             break;
         }
     }
 
+    if !converged {
+        for tag in values.values_mut() { *tag = Tag::Top; }
+        list_elems.clear(); arg_elems.clear(); tuple_elems.clear(); value_callees.clear();
+    }
     TagInfo {
+        iterations, converged,
         values,
         elems: list_elems,
         arg_elems,
@@ -2340,7 +2382,9 @@ pub fn infer_global_tags_with_symbols(
         })
         .collect();
     elems.retain(|key, _| !unnamed.contains(key));
-    for _ in 0..MAX_PASSES {
+    let mut progress = crate::telemetry::Analysis::new("global_tags");
+    for _ in 0..MAX_PASSES.max(units.len().saturating_mul(4)) {
+        progress.step();
         let mut changed = false;
         for (module, func) in units {
             let tags = infer_tags_full_with_symbols(
@@ -2420,9 +2464,11 @@ pub fn infer_global_tags_with_symbols(
             }
         }
         if !changed {
+            progress.settled();
             break;
         }
     }
+    if !progress.converged() { return (GlobalTags::new(), GlobalElems::new()); }
     (globals, elems)
 }
 

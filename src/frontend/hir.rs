@@ -123,6 +123,7 @@ pub enum Const {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BinOp {
+    InPlace(&'static str),
     Add,
     Sub,
     Mul,
@@ -154,6 +155,7 @@ pub enum CmpOp {
 
 #[derive(Clone, Debug)]
 pub enum Expr {
+    Dict { pairs: Vec<(Expr, Expr)>, span: Span },
     Const(Const, Span),
     Load(Place, Span),
     Bin {
@@ -253,6 +255,7 @@ impl Expr {
             | Expr::CallBuiltin { span, .. }
             | Expr::Range { span, .. }
             | Expr::Set { span, .. }
+            | Expr::Dict { span, .. }
             | Expr::Seq { span, .. }
             | Expr::Subscript { span, .. } => *span,
         }

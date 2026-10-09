@@ -65,6 +65,7 @@ pub(crate) fn execute(
     pointers.push(ptr::null());
 
     // Prepare fallible Rust inputs before allocating JIT resources.
+    let runtime_timer = crate::telemetry::Span::new("orc_runtime_link");
     let archive = if compiled.runtime() == crate::runtime::Linkage::Bitcode {
         None
     } else {
@@ -131,9 +132,13 @@ pub(crate) fn execute(
             owned_module.into_raw(),
         ))
         .map_err(|err| format!("could not add JIT module: {err}"))?;
+        drop(runtime_timer);
+        let materialization_timer = crate::telemetry::Span::new("orc_materialization");
         let mut address = 0;
         check(LLVMOrcLLJITLookup(jit.0, &mut address, c"main".as_ptr()))
             .map_err(|err| format!("could not compile JIT entry point: {err}"))?;
+        drop(materialization_timer);
+        crate::telemetry::report();
         let main: unsafe extern "C" fn(i32, *const *const c_char) -> i32 =
             std::mem::transmute(address as usize);
         Ok(main(argc, pointers.as_ptr()))

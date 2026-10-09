@@ -1,18 +1,20 @@
 # pyib architecture
 
-A target design and a staged path to it. Written against the current tree
-(~26k lines, one crate, 30 files).
+A design record and staged roadmap. The current implementation is summarized
+below; the target crate split and older measurements remain historical context.
+See `ARCHITECTURE_IMPLEMENTATION_PLAN.md` for the 2026-10-09 implementation results.
 
 ## The thesis
 
 pyib's defensible product is **restricted Python compiled to a small,
-freestanding native binary**: no interpreter, no GC, no runtime object model,
-instant startup, and unsupported constructs rejected by name at compile time.
+standalone native binary** with a C runtime, generation-checked handles,
+regions and a tracing collector. It has a restricted object model and no embedded
+Python interpreter. Unsupported constructs are rejected by name; startup is
+measured, rather than assumed to be instantaneous.
 
 Everything here optimizes for that. Notably it is *not* a design for running
-arbitrary Python — that road ends at a full object model, inline caches, and a
-tracing collector, at which point the project is a worse version of something
-that already exists.
+arbitrary Python. The supported subset and its observable semantics determine
+which runtime services and optimizations are needed.
 
 Two properties follow, and they are the ones to protect:
 
@@ -49,7 +51,33 @@ The native archive alone needs materialization, because clang and ORC's archive
 loader take a filesystem path. See PERF.md finding 28 for paired measurements.
 The larger pipeline and crate split below remain the staged target design.
 
-## What is wrong with the current shape
+## Current contracts and remaining boundaries
+
+Both frontends normalize declarations once and lower to block-parameter IR.
+`Program` publishes finalized tag/origin/ownership facts and convergence status;
+iteration exhaustion widens or discards proofs. The verifier enforces block-local
+definition-before-use, including handler transfers, and runs after transformations.
+Language effects live in `ir/effects.rs`; C signatures and private lifecycle hooks
+live in `runtime_api.rs`. These are related contracts, not LLVM purity attributes.
+
+Integer values use an f64 payload with checked exactness and the documented
+2**53 operation boundary. In-place intent remains explicit in IR. Callback
+exception returns follow their actual LLVM ABI. Regex patterns/matches participate
+in tracing and recycling, including their retained strings.
+
+The first allocation elimination accepts only small block-local sequences with
+constant valid indices and unobserved identity. Dictionary value specialization
+requires visible writes and no escapes or unknown mutators. Known constructor
+origins permit direct method calls. The scratch stack and several older analysis
+rules remain; their migration is incremental. Source dictionary literals work,
+while unsupported source syntax still triggers whole-program bytecode fallback.
+
+## Historical diagnosis
+
+This table records the earlier architecture that motivated the staged work.
+Its "no IR" and "nothing reclaimed" rows were subsequently resolved by the
+shared IR and memory system described above. Other rows describe remaining
+implementation costs, rather than an instruction to rewrite the compiler.
 
 | Problem | Where | Cost |
 |---|---|---|

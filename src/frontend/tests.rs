@@ -200,7 +200,7 @@ fn an_unsupported_construct_is_named_and_placed() {
         refusal("def f():\n    class C:\n        pass\n"),
         "2:5: `class` is not supported yet"
     );
-    assert_eq!(refusal("x = {1: 2}\n"), "1:5: a dict literal is not supported yet");
+    assert_eq!(refusal("x = {**{1: 2}}\n"), "1:5: dictionary unpacking is not supported yet");
     assert_eq!(refusal("x = y\n"), "1:5: `y` is not defined");
     assert_eq!(
         refusal("def f():\n    pass\n\ng = f\n"),

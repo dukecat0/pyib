@@ -32,6 +32,21 @@ pub(crate) struct Sig {
     pub(crate) ret: Ty,
 }
 
+/// Private-table lifecycle contracts complement emitted call signatures.
+/// These hooks are called by the C collector, not by LLVM declarations.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Lifecycle {
+    pub tag: i32,
+    pub begin: &'static str,
+    pub trace: &'static str,
+    pub sweep: &'static str,
+    pub retained_tags: &'static [i32],
+}
+pub(crate) const PRIVATE_LIFECYCLES: &[Lifecycle] = &[
+    Lifecycle { tag: 31, begin: "pyib_re_gc_begin", trace: "pyib_re_gc_trace", sweep: "pyib_re_gc_sweep", retained_tags: &[4] },
+    Lifecycle { tag: 32, begin: "pyib_re_gc_begin", trace: "pyib_re_gc_trace", sweep: "pyib_re_gc_sweep", retained_tags: &[4, 31] },
+];
+
 /// The element type of a module-owned column -- the width that matters.
 ///
 /// A column is a global the generated module allocates and reallocs, declared
@@ -399,6 +414,7 @@ runtime_api! {
     // because an element's tag is not known while emitting.
     fn pyib_print_value(value: F64, tag: I32, repr: I32) -> Void;
     fn pyib_deep_equal(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32) -> Bool;
+    fn pyib_register_exception_state(state: Ptr) -> Void;
 
     // Container lifecycle. The tables themselves live in the runtime now, so
     // these are the only way a program gets an id.
@@ -529,6 +545,8 @@ runtime_api! {
     fn pyib_list_repeat(id: F64, count: I32) -> F64;
     // `xs + ys`: a fresh list, xs' members then ys'.
     fn pyib_list_concat(a: F64, b: F64) -> F64;
+    fn pyib_list_iadd(a: F64, b: F64, tag: I32) -> F64;
+    fn pyib_set_inplace(lhs: F64, rhs: F64, rhs_tag: I32, op: I32) -> F64;
     fn pyib_list_extend(list: F64, source: F64) -> Void;
     fn pyib_dict_keys_or_values(id: F64, want_keys: Bool) -> F64;
     fn pyib_dict_items(id: F64) -> F64;
@@ -878,6 +896,20 @@ mod tests {
     /// run in a hundred, which is why it sat here green for so long -- and why
     /// it is worth a lock rather than a retry.
     static TABLES: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn private_lifecycle_hooks_match_the_runtime() {
+        let header = include_str!("../runtime/pyib_rt.h");
+        let collector = include_str!("../runtime/collect.c");
+        for contract in PRIVATE_LIFECYCLES {
+            assert!(matches!(contract.tag, 31 | 32));
+            for hook in [contract.begin, contract.trace, contract.sweep] {
+                assert!(header.contains(hook), "{hook} is absent from the C ABI");
+                assert!(collector.contains(hook), "{hook} is not connected to collection");
+            }
+            assert!(contract.retained_tags.contains(&4));
+        }
+    }
 
     /// Take the table lock, ignoring poisoning. A test that fails leaves the
     /// tables in whatever state it reached, and every test here is already

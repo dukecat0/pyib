@@ -102,16 +102,14 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
         }
     }
 
-    // Defined *anywhere*, not per block. A stricter rule -- a use must be
-    // dominated by its definition -- is the one that actually licenses codegen,
-    // but it needs a dominator tree; this catches the shape of mistake a
-    // lowering bug makes (a value never defined at all, or used after being
-    // renumbered) and is cheap enough to run between every pass.
+    // Global uniqueness and existence, followed by the emitter's stricter
+    // block-local availability rule. Edges transfer values via parameters.
     let mut defined: HashSet<ValueId> = HashSet::new();
     for block in &func.blocks {
         // A block parameter is a definition, exactly like an instruction's
         // result -- it is where an incoming edge's argument lands.
         for param in &block.params {
+            if param.0 >= value_count { return Err(error(func, format!("out-of-range parameter {param}"))); }
             if !defined.insert(*param) {
                 return Err(error(
                     func,
@@ -144,6 +142,7 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
             return Err(error(func, format!("{where_} has no terminator")));
         }
 
+        let mut available: HashSet<ValueId> = block.params.iter().copied().collect();
         for inst in &block.insts {
             for used in inst.used_values() {
                 if used.0 >= value_count {
@@ -152,11 +151,15 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
                 if !defined.contains(&used) {
                     return Err(error(func, format!("{where_} uses undefined {used}")));
                 }
+                if !available.contains(&used) {
+                    return Err(error(func, format!("{where_} uses {used} before its block-local definition")));
+                }
             }
             if let Some(dst) = inst.defined_value() {
                 if dst.0 >= value_count {
                     return Err(error(func, format!("{where_} defines out-of-range {dst}")));
                 }
+                available.insert(dst);
             }
             let local = match inst {
                 super::types::Inst::LoadLocal { local, .. }
@@ -179,6 +182,9 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
                     func,
                     format!("{where_}'s terminator uses undefined {used}"),
                 ));
+            }
+            if !available.contains(&used) {
+                return Err(error(func, format!("{where_}'s terminator uses unavailable {used}")));
             }
         }
         for (successor, args) in block.term.edges() {
@@ -295,6 +301,8 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
             // the hazard this edge introduces. A value from another block is as
             // weakly checked as any ordinary use is, pending a dominator tree.
             let cut = block.first_raising().unwrap_or(block.insts.len());
+            let handler_available: HashSet<ValueId> = block.params.iter().copied()
+                .chain(block.insts[..cut].iter().filter_map(|i| i.defined_value())).collect();
             let too_late: HashSet<ValueId> = block.insts[cut..]
                 .iter()
                 .filter_map(|inst| inst.defined_value())
@@ -311,6 +319,9 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
                 }
                 if !defined.contains(arg) {
                     return Err(error(func, format!("{where_} hands over undefined {arg}")));
+                }
+                if !handler_available.contains(arg) {
+                    return Err(error(func, format!("{where_} hands unavailable {arg} to its handler")));
                 }
             }
         }
@@ -374,4 +385,27 @@ pub fn verify_func(func: &Func) -> Result<(), VerifyError> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use crate::ir::types::{Const, Inst, UnOp};
+    #[test]
+    fn forward_and_cross_block_uses_are_rejected() {
+        let mut func = Func::new("bad");
+        let entry = func.new_block(0);
+        let next = func.new_block(1);
+        let x = func.new_value();
+        let y = func.new_value();
+        func.block_mut(entry).insts = vec![
+            Inst::Un { dst: y, op: UnOp::Neg, val: x },
+            Inst::Const { dst: x, value: Const::Int(1) },
+        ];
+        func.block_mut(entry).term = Terminator::Jump { target: next, args: vec![] };
+        func.block_mut(next).term = Terminator::Return(x);
+        assert!(verify_func(&func).unwrap_err().message.contains("before"));
+        func.block_mut(entry).insts.reverse();
+        assert!(verify_func(&func).unwrap_err().message.contains("unavailable"));
+    }
 }

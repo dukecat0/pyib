@@ -7,6 +7,7 @@ mod numeric;
 mod python_bridge;
 mod runtime;
 mod runtime_api;
+mod telemetry;
 
 use std::env;
 use std::error::Error;
@@ -21,6 +22,7 @@ fn main() {
     match run() {
         Ok(status) => std::process::exit(status),
         Err(err) => {
+            telemetry::report();
             eprintln!("error: {err}");
             std::process::exit(1);
         }
@@ -61,10 +63,16 @@ fn run() -> Result<i32, Box<dyn Error>> {
         .into());
     }
 
+    let frontend_timer = telemetry::Span::new("frontend");
+    let frontend_choice = frontend::Choice::from_env(use_jit)?;
     let frontend::Loaded {
         units: code_units,
         source,
-    } = frontend::load(&script_path, frontend::Choice::from_env(use_jit)?)?;
+        fallback,
+    } = frontend::load(&script_path, frontend_choice)?;
+    drop(frontend_timer);
+    telemetry::metadata(serde_json::json!({"frontend": if source.is_some() {"source"} else {"bytecode"},
+        "requested_frontend": format!("{frontend_choice:?}"), "fallback_reason":fallback, "units":code_units.len()}));
     // A source unit carries no instructions by design -- its body is the IR the
     // frontend handed over -- so the emptiness check only means anything for
     // the bytecode path.
@@ -126,6 +134,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
     drop(compiled);
     drop(context);
     build_executable(&ir_path, &output_path, runtime)?;
+    telemetry::report();
 
     println!("Generated LLVM IR: {}", ir_path.display());
     println!("Generated executable: {}", output_path.display());
@@ -206,6 +215,7 @@ fn build_executable(
     output_path: &Path,
     runtime: runtime::Linkage,
 ) -> Result<(), Box<dyn Error>> {
+    let _timer = telemetry::Span::new("aot_link");
     // When the runtime went in as bitcode the IR already contains it, and
     // putting the archive on the command line as well would offer the linker a
     // second, external copy of every definition the module now holds.

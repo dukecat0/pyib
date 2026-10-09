@@ -1163,7 +1163,7 @@ pub(crate) fn emit_binary_op_checked<'ctx>(
     symbol: String,
 ) -> Result<(), String> {
     emit_binary_op(state, unit, instruction, &symbol)?;
-    if state.uses_exceptions && is_division_symbol(&symbol) {
+    if state.uses_exceptions {
         emit_propagation_check(state, unit, instruction)?;
     }
     emit_integer_range_check(state, unit, instruction)?;
@@ -1182,12 +1182,6 @@ pub(crate) fn emit_integer_range_check<'ctx>(
     unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
 ) -> Result<(), String> {
-    let function = state
-        .builder
-        .get_insert_block()
-        .and_then(|block| block.get_parent())
-        .ok_or_else(|| error_at(instruction, "missing function while checking integer range"))?;
-
     // Taken off and put straight back, the way `emit_swap` does. The round trip
     // is lossless here specifically: an arithmetic result was pushed through
     // `push_value_info`, which seeds the none and slice stacks with exactly the
@@ -1196,6 +1190,13 @@ pub(crate) fn emit_integer_range_check<'ctx>(
     let result = pop_value_info(state, unit)?;
     push_value_info(state, unit, result)?;
     let result = result.runtime;
+    emit_checked_integer_result(state, result, instruction)
+}
+
+pub(crate) fn emit_checked_integer_result<'ctx>(state: &mut CompilerState<'ctx>,
+    result: RuntimeValue<'ctx>, instruction: &PyInstruction) -> Result<(), String> {
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or_else(|| error_at(instruction, "missing function while checking integer range"))?;
     let limit = state.f64_type.const_float(crate::numeric::INTEGER_LIMIT);
     let negative_limit = state.f64_type.const_float(-crate::numeric::INTEGER_LIMIT);
     // Inclusive, and that is the whole point rather than an off-by-one. The
@@ -1367,7 +1368,42 @@ pub(crate) fn zero_division_message(symbol: &str) -> &'static str {
 /// Return from the current function with the exception still in flight so the
 /// caller (or `main`) can observe it. No runtime cleanup runs: any lists/dicts
 /// must stay alive for a caller that catches the exception.
+#[derive(Clone, Copy, Debug)]
+enum ExceptionReturn { Tagged, BooleanCallback, EntryStatus, NumericCallback, Void }
+
 pub(crate) fn emit_exc_return<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(), String> {
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or("exception return outside a function")?;
+    let ty = function.get_type().get_return_type();
+    // C callbacks and entry functions carry the exception in shared state;
+    // their sentinel must still obey their declared LLVM return convention.
+    let convention = match ty {
+        None => ExceptionReturn::Void,
+        Some(BasicTypeEnum::IntType(t)) if t.get_bit_width() == 1 => ExceptionReturn::BooleanCallback,
+        Some(BasicTypeEnum::IntType(t)) if t.get_bit_width() == 32 => ExceptionReturn::EntryStatus,
+        Some(BasicTypeEnum::FloatType(t)) if t == state.f64_type => ExceptionReturn::NumericCallback,
+        Some(BasicTypeEnum::StructType(t)) if t == state.tagged_type => ExceptionReturn::Tagged,
+        _ => return Err("unsupported exception return convention".into()),
+    };
+    match convention {
+        ExceptionReturn::Void => {
+            state.builder.build_return(None).map_err(builder_error)?;
+            return Ok(());
+        }
+        ExceptionReturn::BooleanCallback => {
+            state.builder.build_return(Some(&state.context.bool_type().const_zero())).map_err(builder_error)?;
+            return Ok(());
+        }
+        ExceptionReturn::EntryStatus => {
+            state.builder.build_return(Some(&state.i32_type.const_int(1, false))).map_err(builder_error)?;
+            return Ok(());
+        }
+        ExceptionReturn::NumericCallback => {
+            state.builder.build_return(Some(&state.f64_type.const_zero())).map_err(builder_error)?;
+            return Ok(());
+        }
+        ExceptionReturn::Tagged => {}
+    }
     // The value is never read -- the caller checks `pyib_exc_type` first -- but
     // it still has to match the function's `{payload, tag}` return type.
     let packed = emit_pack_tagged(
@@ -1387,7 +1423,7 @@ pub(crate) fn emit_exc_return<'ctx>(state: &mut CompilerState<'ctx>) -> Result<(
 /// fresh block for the non-raising path.
 pub(crate) fn emit_propagation_check<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
+    unit: &UnitState<'ctx>,
     instruction: &PyInstruction,
 ) -> Result<(), String> {
     if !state.uses_exceptions {

@@ -24,6 +24,8 @@
 
 pub mod degen;
 pub mod dict_updates;
+pub mod dictionary;
+pub mod scalarize;
 pub mod builtins;
 pub mod escape;
 pub mod lower;
@@ -51,3 +53,4 @@ pub use symbols::{MemberShape, Symbols};
 pub use types::{
     BlockId, Builtin, CmpOp, Const, Func, Inst, StarCallee, Terminator, UnOp, ValueId,
 };
+pub mod effects;

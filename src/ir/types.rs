@@ -65,6 +65,8 @@ pub enum Const {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BinOp {
+    /// Augmented assignment retains mutation intent through both frontends.
+    InPlace(&'static str),
     Add,
     Sub,
     Mul,
@@ -87,6 +89,7 @@ impl BinOp {
     /// The Python spelling, which is also what `BINARY_OP`'s `argrepr` carries.
     pub fn symbol(self) -> &'static str {
         match self {
+            BinOp::InPlace(symbol) => symbol,
             BinOp::Add => "+",
             BinOp::Sub => "-",
             BinOp::Mul => "*",
@@ -103,10 +106,21 @@ impl BinOp {
     }
 
     /// Parse `BINARY_OP`'s operator spelling, accepting the in-place forms --
-    /// `x += 1` compiles to `BINARY_OP` with `+=`, and pyib has no separate
-    /// in-place semantics to model.
+    /// `x += 1` carries mutation intent through both frontend paths.
     pub fn from_symbol(symbol: &str) -> Option<Self> {
-        match symbol.trim().trim_end_matches('=') {
+        match symbol.trim() {
+            "+=" => Some(BinOp::InPlace("+=")),
+            "-=" => Some(BinOp::InPlace("-=")),
+            "*=" => Some(BinOp::InPlace("*=")),
+            "/=" => Some(BinOp::InPlace("/=")),
+            "//=" => Some(BinOp::InPlace("//=")),
+            "%=" => Some(BinOp::InPlace("%=")),
+            "**=" => Some(BinOp::InPlace("**=")),
+            "|=" => Some(BinOp::InPlace("|=")),
+            "&=" => Some(BinOp::InPlace("&=")),
+            "^=" => Some(BinOp::InPlace("^=")),
+            "<<=" => Some(BinOp::InPlace("<<=")),
+            ">>=" => Some(BinOp::InPlace(">>=")),
             "+" => Some(BinOp::Add),
             "-" => Some(BinOp::Sub),
             "*" => Some(BinOp::Mul),
@@ -121,6 +135,10 @@ impl BinOp {
             ">>" => Some(BinOp::Shr),
             _ => None,
         }
+    }
+    pub fn is_inplace(self) -> bool { matches!(self, Self::InPlace(_)) }
+    pub fn base(self) -> Self {
+        match self { Self::InPlace(s) => Self::from_symbol(s.trim_end_matches('=')).unwrap(), _ => self }
     }
 }
 
@@ -1061,22 +1079,7 @@ impl Inst {
     /// tests `uses_exceptions` and the operator, and a handler edge that is
     /// never taken costs a block, while a missing one loses an exception.
     pub fn can_raise(&self) -> bool {
-        match self {
-            Inst::CallStatic { .. }
-            | Inst::CallMethod { .. }
-            | Inst::CallSuper { .. }
-            | Inst::CallValue { .. }
-            | Inst::CallBuiltin { .. }
-            | Inst::CallStdlib { .. }
-            | Inst::Construct { .. }
-            | Inst::GetAttr { .. }
-            | Inst::Subscript { .. }
-            | Inst::SetSubscript { .. } => true,
-            Inst::Bin { op, .. } => {
-                matches!(op, BinOp::TrueDiv | BinOp::FloorDiv | BinOp::Mod)
-            }
-            _ => false,
-        }
+        super::effects::of(self).may_raise
     }
 
     /// Every value this instruction reads, in operand order.

@@ -295,6 +295,9 @@ static int32_t is_marked(const uint8_t *bits, int32_t index) {
 }
 
 static void mark_value(PyibMarks *marks, double value, int32_t tag);
+static void mark_retained(void *context, double value, int32_t tag) {
+    mark_value((PyibMarks *)context, value, tag);
+}
 static void mark_generator(PyibMarks *marks, double packed);
 
 /* Trace tag columns in small blocks. Scalar-only blocks never read payloads
@@ -398,6 +401,10 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
      * NaN, infinity or negative numbers, none of which is an unsigned id. */
     int32_t id;
     switch (tag) {
+    case PYIB_TAG_MATCH:
+    case PYIB_TAG_PATTERN:
+        pyib_re_gc_trace(value, tag, mark_retained, marks);
+        return;
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
     /* A closure's payload is a list id -- `[function index, cell, ...]` -- so
@@ -884,8 +891,9 @@ static void collect(void) {
         .exceptions = maps[9], .generators = maps[10],
     };
 
+    pyib_re_gc_begin();
     mark_roots(&marks);
-    int32_t live = sweep(&marks);
+    int32_t live = sweep(&marks) + pyib_re_gc_sweep();
 
     /* Collect again once allocation has produced as much as survived, with a
      * floor so a small program does not collect on every handful of rows.

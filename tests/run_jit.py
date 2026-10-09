@@ -16,6 +16,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PYIB = ROOT / "target" / "release" / "pyib"
 FIXTURES = (
+    "architecture_contracts.py",
+    "architecture_analysis.py",
+    "source_dict_literals.py",
     "function.py",
     "nested_functions.py",
     "generators.py",

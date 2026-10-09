@@ -34,7 +34,8 @@ pub fn plan(
             Inst::StoreLocal { local, val } => {
                 locals.insert(*local, identity(*val));
             }
-            Inst::Const { .. } | Inst::LoadGlobal { .. } | Inst::Bin { .. } => {}
+            Inst::Const { .. } | Inst::LoadGlobal { .. } => {}
+            Inst::Bin { .. } if super::effects::of(inst).mutate.is_empty() => {}
             Inst::Subscript {
                 dst,
                 container,

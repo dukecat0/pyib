@@ -186,6 +186,7 @@ fn eligible(
                 ir::Inst::LoadLocal { dst, .. } => carried(*dst),
                 ir::Inst::StoreLocal { val, .. } => carried(*val),
                 ir::Inst::Bin { dst, op, lhs, rhs, .. } => {
+                    let op = op.base();
                     // `//` and `%` divide, and a zero divisor raises in the
                     // tagged path when the program uses exceptions -- a raise
                     // an i64 variant has no state to reproduce, so division is
@@ -768,6 +769,7 @@ pub(crate) fn emit<'ctx>(
                         .map_err(builder_error)?;
                 }
                 ir::Inst::Bin { dst, op, lhs, rhs, .. } => {
+                    let op = &op.base();
                     let left = lookup_int(&values, *lhs, name)?;
                     let right = lookup_int(&values, *rhs, name)?;
                     let mut overflow = state.context.bool_type().const_zero();

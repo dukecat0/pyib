@@ -3100,3 +3100,27 @@ or user-defined arithmetic. An emitted-IR regression fails on the baseline
 with two runtime stores and passes after the change with only the initializer's
 store and one checked lookup. Python syntax checks, the new Rust module's
 formatting check and `git diff --check` also passed.
+
+## Architecture contract experiments — 2026-10-09
+
+The remaining staged implementation and measurements are recorded in
+`ARCHITECTURE_IMPLEMENTATION_PLAN.md`. The control uses
+`PYIB_DISABLE_NEW_OPTIMIZATIONS=1` on the same correctness-fixed binary;
+it preserves the numeric, retention, exception and in-place semantics fixes.
+`PYIB_TIMINGS=1` records compiler phases separately from execution and launch.
+
+Seven interleaved fresh-process samples cut the accepted sequence-elimination
+case from 5.246 to 0.254 ms execution. The safe dictionary scope does not
+specialize the dataset's returned maps or the integer benchmark's iterated map.
+Unchanged dataset launch measured 1088.811 versus 1095.480 ms; fresh-key and
+sorting controls did not improve. No broader dictionary escape relaxation or
+selective-bitcode prototype followed these results. The allocation result is
+an elimination measurement, not allocator throughput; Codon's loop also
+eliminates its allocation work.
+
+The new unchanged-source frontend benchmark compares the dictionary-literal
+slice against forced bytecode on the same binary. See
+`tests/bench_frontend.py` and the handoff's current medians. Raw samples,
+source/binary hashes, flags, compiler phase records and Codon build times are
+preserved in `tests/.bench_artifacts/architecture-review/`. Historical ratios
+above retain their original platform/build context.
