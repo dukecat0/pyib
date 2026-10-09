@@ -2959,3 +2959,59 @@ this WSL installation lacks the LLVM 22 required by the current Cargo config.
   `NUMPY.md` has it.
 
 Both wait until the correctness list in `TODO.md` is empty.
+
+
+## Finding 29 — JIT needlessly starts a Python frontend for source-supported scripts
+
+**Implemented**, measured on 2026-10-09 on macOS 26.1 ARM64, LLVM 22.1.8 and Python 3.12.8. JIT now tries the existing native source frontend by default, silently falling back to bytecode for constructs outside its subset. `PYIB_FRONTEND=bytecode`, `source` and `source-only` retain their explicit meanings; executable mode still defaults to bytecode.
+
+The bytecode helper also drops `pathlib` in favor of `os.path`, and starts Python with `-S`. It only parses source, reads local import files and extracts stdlib bytecode metadata; it does not import user dependencies. Running site initialization is therefore unnecessary. Local module/package lookup and physical script-path resolution are preserved.
+
+### Isolation
+
+The helper alone was measured over 15 interleaved samples after a warmup, checking serialized extraction output after normalizing code-object addresses:
+
+| Helper | Median wall ms |
+|---|---:|
+| Original | 48.565 |
+| Without site initialization | 46.351 |
+| Without pathlib | 42.988 |
+| Both | 41.130 |
+
+This explains the 7–8 ms saving for scripts that still need bytecode. Source-supported scripts avoid the helper altogether; the previous startup investigation measured approximately 49 ms for that subprocess.
+
+### Complete JIT launch
+
+The original workload sources run unchanged, without timer imports. This matters: the `bench_jit.py` timer wrapper imports `time`, which the native source frontend currently refuses and would force every wrapped workload onto bytecode. Each command gets one warmup and seven measured samples in fresh processes, with before/after/forced-bytecode commands shuffled within each repetition. Every stdout is checked against CPython. No correctness gates or builds compete with these timed runs.
+
+| Workload | Selected frontend | Before ms | After ms | Speedup | After forced bytecode ms |
+|---|---|---:|---:|---:|---:|
+| function | source | 90.485 | 41.356 | 2.188× | 82.774 |
+| float | source | 172.486 | 123.800 | 1.393× | 163.919 |
+| dict | bytecode | 130.291 | 123.289 | 1.057× | 123.484 |
+| alloc | source | 110.343 | 62.232 | 1.773× | 102.300 |
+| strings | bytecode | 120.412 | 112.948 | 1.066× | 113.637 |
+| objects | bytecode | 119.253 | 111.639 | 1.068× | 110.640 |
+| generators | bytecode | 131.705 | 123.754 | 1.064× | 124.489 |
+| dataset | bytecode | 1719.205 | 1711.560 | 1.004× | 1713.097 |
+
+The geometric mean of the eight complete-launch speedups is **1.274×**. The tiny function drops **54.3%**, floating point **28.2%**, and list allocation **43.6%**. The dataset drops only 0.4% because its execution dominates the fixed frontend cost. One after-change float sample was a 221 ms outlier; the other six were 122–124 ms.
+
+### Validation
+
+- 204 Rust unit tests passed (`cargo test --release`).
+- All 10 JIT regression groups passed, including both runtime link modes, GC stress, arguments, stdin, exit status and no generated artifacts.
+- Two new regression cases failed on the preserved binary and passed after the change: native default launch without a usable Python ast helper, and bytecode extraction without executing site startup hooks. Another new case checks silent fallback for classes, generators, package imports and time/sys imports.
+- Source frontend differential coverage: all 26 accepted programs matched CPython; 149 unsupported programs retained placed refusal diagnostics (175 total).
+- All 168 measured launch samples and 24 warmups matched CPython. Python syntax checks, targeted Rust formatting checks and `git diff --check` passed.
+
+No cache or persistent process was introduced. Explicit frontend selection remains available; unsupported native syntax falls back before compilation. Remaining startup cost includes LLVM loading, IR construction/optimization and ORC code generation, which this change does not individually profile.
+
+Raw data and binary hashes: `tests/.bench_artifacts/startup/results.json`. The exact measured binaries are preserved as `pyib-before` and `pyib-after-measured` in that directory. Helper-isolation samples are in `helper-probes.json`. The original comparison from `JIT_CODON_BENCHMARK.md` predates this default change.
+
+Reproduce the uninstrumented comparison using the locally saved driver after a release build:
+
+```bash
+cargo build --release
+python3.12 tests/.bench_artifacts/startup/bench_startup.py
+```

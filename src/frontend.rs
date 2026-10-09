@@ -16,7 +16,8 @@
 //!
 //! Selection is `PYIB_FRONTEND`:
 //!
-//! * unset or `bytecode` -- `dis` over a 3.12 subprocess, as before;
+//! * unset -- native source with silent fallback for JIT, bytecode for AOT;
+//! * `bytecode` -- `dis` over a 3.12 subprocess;
 //! * `source` -- parse in Rust, and fall back to bytecode for a program the
 //!   subset does not cover, reporting why;
 //! * `source-only` -- parse in Rust and fail rather than fall back, which is
@@ -41,15 +42,17 @@ use parse::{Diagnostic, Source};
 /// Which frontend to run, from `PYIB_FRONTEND`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Choice {
+    Auto,
     Bytecode,
     Source,
     SourceOnly,
 }
 
 impl Choice {
-    pub fn from_env() -> Result<Self, Box<dyn Error>> {
+    pub fn from_env(jit: bool) -> Result<Self, Box<dyn Error>> {
         match std::env::var("PYIB_FRONTEND").ok().as_deref() {
-            None | Some("") | Some("bytecode") => Ok(Choice::Bytecode),
+            None | Some("") => Ok(if jit { Choice::Auto } else { Choice::Bytecode }),
+            Some("bytecode") => Ok(Choice::Bytecode),
             Some("source") => Ok(Choice::Source),
             Some("source-only") => Ok(Choice::SourceOnly),
             Some(other) => Err(format!(
@@ -108,8 +111,12 @@ pub fn load(script_path: &Path, choice: Choice) -> Result<Loaded, Box<dyn Error>
 
     match load_source(script_path) {
         Ok(loaded) => Ok(loaded),
-        Err(diagnostic) if choice == Choice::Source => {
-            eprintln!("note: the source frontend refused this program ({diagnostic}); using bytecode");
+        Err(diagnostic) if matches!(choice, Choice::Auto | Choice::Source) => {
+            if choice == Choice::Source {
+                eprintln!(
+                    "note: the source frontend refused this program ({diagnostic}); using bytecode"
+                );
+            }
             Ok(Loaded {
                 units: crate::python_bridge::extract_code_units(script_path)?,
                 source: None,

@@ -6,6 +6,11 @@ execution; wall time also includes loading, compilation and shutdown. Runtime
 bitcode/archive caches are warmed, but no generated program code is cached.
 Commands are shuffled within each repetition and their output is checked
 against CPython before a timing is accepted.
+
+The optional codon mode times a release executable, excluding its build time
+just as aot does. Build times are saved separately. With Codon selected, the
+floating-point workload prints exact integer chunks of its final value to
+avoid comparing different default float formatting conventions.
 """
 from __future__ import annotations
 
@@ -21,6 +26,8 @@ import sys
 import time
 from pathlib import Path
 
+from bench_compare import find_codon, link_codon_runtime
+
 ROOT = Path(__file__).resolve().parent.parent
 WORKLOADS = (
     "function", "benchmark_float", "benchmark_dict", "benchmark_alloc",
@@ -30,10 +37,12 @@ WORKLOADS = (
 MODES = {
     "cpython": {},
     "aot": {},
+    "codon": {},
     "jit": {},
     "jit-archive": {"PYIB_NO_BITCODE": "1"},
     "jit-bitcode": {"PYIB_JIT_BITCODE": "1"},
     "jit-o2": {"PYIB_MODULE_OPT": "2"},
+    "jit-bitcode-o2": {"PYIB_JIT_BITCODE": "1", "PYIB_MODULE_OPT": "2"},
 }
 MARKER = b"_PYIB_BENCH_SECONDS_ "
 
@@ -63,6 +72,7 @@ def main():
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--filter", default="")
+    parser.add_argument("--all-benchmarks", action="store_true", help="include every benchmark_*.py and fib")
     parser.add_argument("--modes", default="cpython,aot,jit")
     parser.add_argument("--output", type=Path, default=ROOT / "tests/.bench_artifacts/jit/results.json")
     options = parser.parse_args()
@@ -77,12 +87,17 @@ def main():
         parser.error("baseline binary does not exist")
     if os.environ.get("PYIB_SANITIZE") == "1":
         parser.error("benchmark an unsanitized release build")
+    codon = find_codon() if "codon" in modes else None
+    if "codon" in modes and codon is None:
+        parser.error("Codon not found ($CODON, ~/.codon/bin/codon, PATH)")
     directory = ROOT / "tests/.bench_artifacts/jit"
     directory.mkdir(parents=True, exist_ok=True)
+    if codon is not None:
+        link_codon_runtime(codon, directory)
     env = dict(os.environ)
     for name in (
         "PYIB_NO_BITCODE", "PYIB_JIT_BITCODE", "PYIB_MODULE_OPT", "PYIB_NO_OPT",
-        "PYIB_PGO", "PYIB_GC_STRESS", "PYIB_EMIT_IR", "PYIB_FRONTEND",
+        "PYIB_PGO", "PYIB_GC_STRESS", "PYIB_EMIT_IR", "PYIB_FRONTEND", "PYIB_CLANG_OPT",
     ):
         env.pop(name, None)
     rng = random.Random(0)
@@ -97,15 +112,32 @@ def main():
         "python": sys.version, "pyib": str(pyib), "runs": options.runs,
         "warmup": options.warmup, "programs": {},
         "pyib_sha256": hashlib.sha256(pyib.read_bytes()).hexdigest(),
+        "modes": modes, "environment_overrides": mode_envs,
+        "git_commit": command(["git", "rev-parse", "HEAD"], env)[0].stdout.decode().strip(),
+        "measured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    if codon is not None:
+        results["codon"] = str(codon)
+        results["codon_version"] = command([str(codon), "--version"], env)[0].stdout.decode().strip()
     if baseline is not None:
         results["compare_pyib"] = str(baseline)
         results["compare_pyib_sha256"] = hashlib.sha256(baseline.read_bytes()).hexdigest()
     print("program / mode                  wall ms     execution ms    overhead ms", flush=True)
-    for name in WORKLOADS:
+    workloads = WORKLOADS if not options.all_benchmarks else (
+        "function", "fib", *(p.stem for p in sorted((ROOT / "tests").glob("benchmark_*.py")))
+    )
+    for name in workloads:
         if options.filter not in name:
             continue
         original = (ROOT / "tests" / f"{name}.py").read_text(encoding="utf-8")
+        source_sha256 = hashlib.sha256(original.encode()).hexdigest()
+        # Codon's default float repr has fewer digits. Keep the numerical loop
+        # identical and check integer chunks, each within pyib's int() range.
+        # At this result's magnitude double precision resolves 1/64, so the
+        # fractional chunk scaled by 128 preserves every significant bit.
+        integer_checksum = codon is not None and name == "benchmark_float"
+        if integer_checksum:
+            original = original.replace("print(total)", "print(int(-total // 1000000000), int(-total % 1000000000), int((-total % 1) * 128))")
         script = directory / f"{name}_timed.py"
         script.write_text(
             "import time as _pyib_bench_clock\n_pyib_bench_started = _pyib_bench_clock.time()\n"
@@ -114,11 +146,16 @@ def main():
         )
         expected, _ = sample([sys.executable, str(script)], env, None)
         binary = directory / f"{name}_aot"
+        builds = {}
         if "aot" in modes:
-            command([str(pyib), str(script), str(binary)], env)
+            _, builds["aot"] = command([str(pyib), str(script), str(binary)], env)
+        codon_binary = directory / f"{name}_codon"
+        if codon is not None:
+            _, builds["codon"] = command([str(codon), "build", "-release", "-o", str(codon_binary), str(script)], env)
         commands = {
             mode: ([sys.executable, str(script)] if mode == "cpython" else
                    [str(binary)] if mode == "aot" else
+                   [str(codon_binary)] if mode == "codon" else
                    [str(baseline if mode.startswith("before-") else pyib), "--jit", str(script)])
             for mode in modes
         }
@@ -136,6 +173,10 @@ def main():
             summary[mode] = {"median": medians, "samples": samples[mode]}
             print(f"{name + ' / ' + mode:<31} {medians['wall'] * 1000:9.3f} {medians['execution'] * 1000:16.3f} {medians['overhead'] * 1000:14.3f}", flush=True)
         results["programs"][name] = summary
+        results.setdefault("workloads", {})[name] = {
+            "source_sha256": source_sha256, "integer_checksum": integer_checksum,
+            "expected_stdout": expected.decode(), "build_seconds": builds,
+        }
         options.output.parent.mkdir(parents=True, exist_ok=True)
         options.output.write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     print(f"Saved {options.output}")

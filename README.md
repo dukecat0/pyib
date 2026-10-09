@@ -7,11 +7,11 @@ Python script, but in binary
 ## What It Does
 
 - Prompts for a Python script path when no CLI argument is provided.
-- Uses Python's `dis` module to extract bytecode instructions. There is a
-  second frontend that parses the source in Rust instead, covering a smaller
-  subset and giving diagnostics that point at a line and column: set
-  `PYIB_FRONTEND=source` to use it where it applies and fall back to bytecode
-  where it does not, or `source-only` to fail instead of falling back. Both
+- JIT first parses source in Rust for its supported subset, silently falling
+  back to Python's `dis` module where needed. Executable mode defaults to
+  bytecode. Set `PYIB_FRONTEND=bytecode` to force bytecode,
+  `PYIB_FRONTEND=source` to try source with a diagnostic on fallback,
+  or `source-only` to fail instead of falling back. Both
   frontends produce the same IR, and everything downstream is shared. See
   DESIGN.md, *Frontend: source, not bytecode*.
 - Lowers supported bytecode ops into LLVM IR via the Inkwell API.
@@ -128,7 +128,9 @@ cargo run --release -- --jit path/to/script.py arg1 arg2
 ```
 
 JIT mode compiles the whole script before running it, using the same supported
-features and frontends as executable mode. It requires no Clang invocation and
+features and frontends as executable mode. Its automatic source frontend avoids
+starting a Python helper for supported scripts. The bytecode helper skips site
+initialization and uses only Python's standard library. JIT requires no Clang invocation and
 writes no executable or `.ll` file. `sys.argv` contains the script path followed
 by its arguments; script output and exit status pass through to the caller.
 JIT links the embedded native runtime archive by default to reduce launch time.
@@ -149,6 +151,8 @@ separately, checks output, and saves repeated samples as JSON. For example:
 
 ```bash
 python3.12 tests/bench_jit.py --runs 7 --modes cpython,aot,jit,jit-bitcode
+# Compare with Codon, including recursion, sorting, GC and fresh string keys:
+python3.12 tests/bench_jit.py --all-benchmarks --runs 7 --modes jit,jit-o2,jit-bitcode,jit-bitcode-o2,aot,codon
 # Interleave a preserved baseline binary with the current JIT:
 python3.12 tests/bench_jit.py --compare-pyib /path/to/previous/pyib --modes jit,jit-bitcode
 ```

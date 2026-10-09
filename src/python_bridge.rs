@@ -56,7 +56,7 @@ const EXTRACT_SCRIPT: &str = r#"
 import ast
 import dis
 import json
-import pathlib
+import os
 import sys
 
 
@@ -316,8 +316,8 @@ def import_targets(tree, module, is_package):
     return names
 
 
-path = pathlib.Path(sys.argv[1]).resolve()
-root = path.parent
+path = os.path.realpath(sys.argv[1])
+root = os.path.dirname(path)
 main_module = "__main__"
 
 # Walk the import graph depth-first, emitting a module's units only after
@@ -329,11 +329,11 @@ done = set()
 def find_module(name):
     """`(path, is_package)` for a module sitting next to the script."""
     relative = name.replace(".", "/")
-    candidate = root / (relative + ".py")
-    if candidate.is_file():
+    candidate = os.path.join(root, relative + ".py")
+    if os.path.isfile(candidate):
         return candidate, False
-    candidate = root / relative / "__init__.py"
-    if candidate.is_file():
+    candidate = os.path.join(root, relative, "__init__.py")
+    if os.path.isfile(candidate):
         return candidate, True
     return None
 
@@ -342,7 +342,8 @@ def load(module, file_path, is_package):
     if module in done:
         return
     done.add(module)
-    source = file_path.read_text(encoding="utf-8")
+    with open(file_path, encoding="utf-8") as stream:
+        source = stream.read()
     tree = ast.parse(source, str(file_path))
     for name in import_targets(tree, module, is_package):
         # Importing `a.b.c` runs `a` and `a.b` first, so the ancestors are
@@ -382,6 +383,10 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
         }
 
         let output = match command
+            // This helper only reads source and stdlib bytecode metadata. It
+            // never imports the user's dependencies, so site initialization
+            // and its arbitrary startup hooks have no work to do here.
+            .arg("-S")
             .arg("-c")
             .arg(EXTRACT_SCRIPT)
             .arg(script_path)

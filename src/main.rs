@@ -63,7 +63,7 @@ fn run() -> Result<i32, Box<dyn Error>> {
     let frontend::Loaded {
         units: code_units,
         source,
-    } = frontend::load(&script_path, frontend::Choice::from_env()?)?;
+    } = frontend::load(&script_path, frontend::Choice::from_env(use_jit)?)?;
     // A source unit carries no instructions by design -- its body is the IR the
     // frontend handed over -- so the emptiness check only means anything for
     // the bytecode path.

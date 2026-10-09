@@ -136,6 +136,38 @@ class JitTests(unittest.TestCase):
                         if 'print("before")' in program:
                             self.assertEqual(actual.stdout, b"before\n")
 
+    def test_default_frontend_uses_source_without_a_python_helper(self):
+        with tempfile.TemporaryDirectory(prefix="pyib-jit-source-") as directory:
+            root = Path(directory)
+            # If the default launch falls back to Python, its ast import fails.
+            # A source-supported script must run without that subprocess.
+            (root / "ast.py").write_text('raise RuntimeError("unexpected bytecode extraction")\n')
+            script = root / "program.py"
+            script.write_text("def add(a, b):\n    return a + b\nprint(add(19, 23))\n")
+            env = {**self.env, "PYTHONPATH": directory}
+            env.pop("PYIB_FRONTEND", None)
+            actual = run([str(PYIB), "--jit", str(script)], env=env)
+            self.assertEqual(result(actual), (0, b"42\n", b""))
+
+    def test_default_frontend_falls_back_silently(self):
+        env = dict(self.env)
+        env.pop("PYIB_FRONTEND", None)
+        for name in ("inheritance.py", "generators.py", "imports_package/main.py", "sys_argv_time.py"):
+            with self.subTest(script=name):
+                script = ROOT / "tests" / name
+                expected = run([str(PYIB), "--jit", str(script)], env=self.env)
+                actual = run([str(PYIB), "--jit", str(script)], env=env)
+                self.assertEqual(result(actual), result(expected))
+
+    def test_bytecode_helper_skips_site_startup_hooks(self):
+        with tempfile.TemporaryDirectory(prefix="pyib-jit-site-") as directory:
+            root = Path(directory)
+            (root / "sitecustomize.py").write_text('raise SystemExit("unexpected site initialization")\n')
+            script = root / "program.py"
+            script.write_text('print(42)\n')
+            actual = run([str(PYIB), "--jit", str(script)], env={**self.env, "PYTHONPATH": directory})
+            self.assertEqual(result(actual), (0, b"42\n", b""))
+
     def test_standard_input(self):
         with tempfile.TemporaryDirectory(prefix="pyib-jit-") as directory:
             script = Path(directory) / "input.py"
