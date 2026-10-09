@@ -53,7 +53,12 @@ it once rather than leaving it to be rediscovered.
 
 ## P0 — wrong answers and unbounded growth
 
-**Empty.** Six landed in the round that closed P2, and every one of them was an
+The [architecture review](ARCHITECTURE_IMPLEMENTATION_PLAN.md) found new P0s:
+regex matches lose retained subjects across collection, raising `__eq__` emits
+an invalid return type, and aliased list `+=` loses its mutation semantics.
+Its numeric checkpoint is implemented in the working tree and under validation.
+
+Historically, six landed in the round that closed P2, and every one of them was an
 *unsettled operand* reaching a path that assumed a settled one:
 
 * `s * 2` where `s` is an instance attribute multiplied the string's **row id**
