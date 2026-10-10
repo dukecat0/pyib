@@ -1368,6 +1368,12 @@ typedef struct {
 } Buf;
 
 static void buf_add(Buf *b, const char *data, int32_t len) {
+    /* Empty prefixes and replacements are normal. Before the first nonempty
+     * append, b->data is still NULL: neither pointer arithmetic on it nor passing
+     * it to memcpy is valid, even when the copy length is zero. */
+    if (len == 0) {
+        return;
+    }
     if (b->len + len > b->cap) {
         while (b->cap < b->len + len) {
             b->cap = b->cap ? b->cap * 2 : 64;

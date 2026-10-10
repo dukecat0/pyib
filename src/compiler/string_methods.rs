@@ -545,6 +545,8 @@ pub(crate) fn is_string_method(name: &str) -> bool {
         name,
         "startswith"
             | "endswith"
+            | "removeprefix"
+            | "removesuffix"
             | "lower"
             | "upper"
             | "strip"
@@ -609,6 +611,57 @@ pub(crate) fn emit_string_method<'ctx>(
                 state,
                 "pyib_str_endswith",
                 &[receiver.payload().into(), args[0].runtime.payload().into()],
+            )?
+        }
+        "removeprefix" | "removesuffix" => {
+            expect(1)?;
+            // An unsettled value's payload might index another runtime table.
+            // Check both tags before passing their payloads to the string API.
+            for (value, code, message) in [
+                (
+                    receiver,
+                    EXC_CODE_ATTRIBUTE,
+                    format!("str.{name}() requires a string receiver"),
+                ),
+                (
+                    args[0].runtime,
+                    EXC_CODE_TYPE,
+                    format!("str.{name}() argument must be str"),
+                ),
+            ] {
+                let valid = state
+                    .builder
+                    .build_int_compare(
+                        inkwell::IntPredicate::EQ,
+                        value.tag(),
+                        tag_const(state, TAG_STRING),
+                        "affix_is_string",
+                    )
+                    .map_err(builder_error)?;
+                let function = state
+                    .builder
+                    .get_insert_block()
+                    .and_then(|block| block.get_parent())
+                    .ok_or_else(|| error_at(instruction, "no current function for affix removal"))?;
+                let bad = state.context.append_basic_block(function, "affix_bad_type");
+                let ok = state.context.append_basic_block(function, "affix_type_ok");
+                state
+                    .builder
+                    .build_conditional_branch(valid, ok, bad)
+                    .map_err(builder_error)?;
+                state.builder.position_at_end(bad);
+                if state.uses_exceptions {
+                    emit_raise_builtin(state, unit, instruction, code, &message)?;
+                } else {
+                    emit_trap(state, &format!("pyib: {message}"))?;
+                }
+                state.builder.position_at_end(ok);
+            }
+            emit_rt_string(
+                state,
+                &format!("pyib_str_{name}"),
+                &[receiver.payload().into(), args[0].runtime.payload().into()],
+                TAG_STRING,
             )?
         }
         "lower" => {

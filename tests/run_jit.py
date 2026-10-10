@@ -26,6 +26,7 @@ FIXTURES = (
     "dict_updates.py",
     "dict_updates_objects.py",
     "strings_utf8.py",
+    "string_affixes.py",
     "inheritance.py",
     "exceptions_custom.py",
     "exceptions_control.py",
@@ -140,6 +141,62 @@ class JitTests(unittest.TestCase):
                             env["PYIB_JIT_BITCODE"] = "1"
                         actual = run([str(PYIB), "--jit", str(script)], env=env)
                     yield (frontend, mode), actual
+
+    def test_string_affixes_and_argument_checks(self):
+        source = '''
+def clean(text, prefix, suffix):
+    return text.removeprefix(prefix).removesuffix(suffix)
+for text in ["", "aaa", "台北🙂台北", "a\\0b\\0a"]:
+    for affix in ["", "a", "aa", "台北", "🙂", "a\\0", "\\0a", "longer"]:
+        print(repr(text.removeprefix(affix)), repr(text.removesuffix(affix)))
+print(clean("pre-body-end", "pre-", "-end").upper())
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "expected.py"
+            script.write_text(source, encoding="utf-8")
+            expected = run([sys.executable, str(script)])
+        self.assertEqual(expected.returncode, 0, expected.stderr)
+        # Method calls currently use the bytecode frontend. The default JIT
+        # frontend tries source and falls back to bytecode for these calls.
+        for (frontend, mode), actual in self.numeric_modes(source, ("bytecode", "source")):
+            with self.subTest(frontend=frontend, mode=mode):
+                self.assertEqual(actual.returncode, expected.returncode, actual.stderr)
+                self.assertEqual(actual.stdout, expected.stdout)
+                if frontend == "bytecode":
+                    self.assertEqual(actual.stderr, expected.stderr)
+
+        cases = (
+            ('print("abc".removeprefix(42))\n', b"argument must be str"),
+            ('print("abc".removesuffix(None))\n', b"argument must be str"),
+            ('def strip(text):\n    return text.removeprefix("a")\nprint(strip(42))\n',
+             b"removeprefix"),
+            ('def strip(text):\n    return text.removesuffix("a")\nprint(strip(None))\n',
+             b"removesuffix"),
+            ('print("abc".removeprefix())\n', b"expects 1 argument"),
+            ('print("abc".removesuffix("a", "b"))\n', b"expects 1 argument"),
+            ('print("abc".removeprefix(prefix="a"))\n', b"keyword"),
+            ('print("abc".removesuffix(suffix="c"))\n', b"keyword"),
+        )
+        for source, diagnostic in cases:
+            for (frontend, mode), actual in self.numeric_modes(source, ("bytecode",)):
+                with self.subTest(source=source, frontend=frontend, mode=mode):
+                    self.assertNotEqual(actual.returncode, 0, actual.stdout)
+                    self.assertIn(diagnostic, actual.stderr)
+                    self.assertEqual(actual.stdout, b"")
+
+    def test_embedded_nul_literals(self):
+        source = '''
+for text in ["\\0", "a\\0b", "a\\0b\\0a", "台\\0🙂", ""]:
+    print(repr(text), len(text), repr(text + "!"))
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "expected.py"
+            script.write_text(source, encoding="utf-8")
+            expected = run([sys.executable, str(script)])
+        self.assertEqual(expected.returncode, 0, expected.stderr)
+        for (frontend, mode), actual in self.numeric_modes(source):
+            with self.subTest(frontend=frontend, mode=mode):
+                self.assertEqual(result(actual), result(expected))
 
     def test_checked_numeric_conversions(self):
         sources = [("""

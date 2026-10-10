@@ -283,6 +283,9 @@ int32_t pyib_string_cmp(double lhs, double rhs);
 
 bool pyib_str_startswith(double subject, double affix);
 bool pyib_str_endswith(double subject, double affix);
+/* Exact UTF-8 affix removal. Returns a fresh string even on a miss. */
+double pyib_str_removeprefix(double subject, double affix);
+double pyib_str_removesuffix(double subject, double affix);
 double pyib_str_lower(double subject);
 double pyib_str_upper(double subject);
 double pyib_str_title(double subject);

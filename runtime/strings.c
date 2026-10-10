@@ -778,6 +778,22 @@ bool pyib_str_endswith(double subject, double affix) {
     return matches_at(str_ptr(subject), subject_len - affix_len, str_ptr(affix), affix_len);
 }
 
+/* Remove one exact affix, not a set of characters as strip does. UTF-8 can
+ * be matched by bytes here: a complete affix ends on a character boundary.
+ * Always copy, including misses and empty affixes, so the result has its own
+ * lifetime when the compiler tracks it as a fresh allocation. */
+double pyib_str_removeprefix(double subject, double affix) {
+    int32_t length = str_len(subject);
+    int32_t removed = pyib_str_startswith(subject, affix) ? str_len(affix) : 0;
+    return pyib_str_new(str_ptr(subject) + removed, length - removed);
+}
+
+double pyib_str_removesuffix(double subject, double affix) {
+    int32_t length = str_len(subject);
+    int32_t removed = pyib_str_endswith(subject, affix) ? str_len(affix) : 0;
+    return pyib_str_new(str_ptr(subject), length - removed);
+}
+
 double pyib_str_count(double subject, double needle) {
     const char *source = str_ptr(subject);
     const char *pattern = str_ptr(needle);

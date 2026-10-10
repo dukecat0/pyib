@@ -82,6 +82,13 @@ print(re.findall(r"(\w)(\d)", "a1 b2"))
 print(re.findall("(x)?y", "y"))
 
 # ---- sub, subn and the replacement template
+# Empty appends before the output buffer has been allocated must be harmless.
+print(re.sub("a", "", "a"))
+print(re.subn("a", "", "a"))
+print(re.sub("", "", ""))
+print(re.subn("", "", ""))
+print(re.sub("(a)?b", r"\1", "b"))
+print(re.sub("a", "", "ab"))
 print(re.sub(r"\d+", "#", "a1b22c"))
 print(re.sub("(a)(b)", r"\2\1", "xabx"))
 print(re.sub(r"(?P<who>\w+)!", r"\g<who>?", "hi there!"))

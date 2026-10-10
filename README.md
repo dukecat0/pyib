@@ -26,7 +26,8 @@ Python script, but in binary
 - **Values**: integers, floats (CPython-matching repr), strings, lists, dicts,
   sets, tuples, `None`, booleans; structural equality for containers.
 - **Strings**: f-strings, `str()`, concatenation, comparison, common methods
-  (`lower`, `upper`, `strip`, `split`, `join`, `replace`, ...) — ASCII-only.
+  (`lower`, `upper`, `strip`, `split`, `join`, `replace`, ...), Unicode case
+  mapping, and exact `removeprefix`/`removesuffix` for Unicode strings.
 - **Control flow**: `if`/`elif`/`else`, `while`, `for` over lists/dicts/sets/
   strings, comprehensions, unpacking (`a, *rest, b = seq`).
 - **Functions**: nested defs, closures with `nonlocal`, functions as values,

@@ -55,6 +55,8 @@ static STR: BuiltinType = BuiltinType {
     methods: &[
         method("startswith", Tag::Bool),
         method("endswith", Tag::Bool),
+        method("removeprefix", Tag::Str),
+        method("removesuffix", Tag::Str),
         method("lower", Tag::Str),
         method("upper", Tag::Str),
         method("title", Tag::Str),

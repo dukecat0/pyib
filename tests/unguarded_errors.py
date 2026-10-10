@@ -29,6 +29,16 @@ from pathlib import Path
 # raised, which is what lets a user map a trap to the failure it stands for.
 SHAPES = [
     (
+        "removeprefix_non_string",
+        'print("abc".removeprefix(42))\n',
+        "pyib: str.removeprefix() argument must be str",
+    ),
+    (
+        "removesuffix_non_string",
+        'print("abc".removesuffix(None))\n',
+        "pyib: str.removesuffix() argument must be str",
+    ),
+    (
         "pop_empty_list",
         "xs = []\nprint(xs.pop())\n",
         "pyib: pop from empty list",

@@ -23,33 +23,65 @@ def body(ir, name):
     assert found, f"missing emitted function {name}"
     return found.group(1)
 
+def jit_supported(env):
+    # Probe the binary rather than the environment: PYIB_SANITIZE controls the
+    # build, so its current value need not describe the compiler being tested.
+    script = ARTIFACTS / "jit_probe.py"
+    script.write_text("print(42)\n")
+    probe = run([str(PYIB), "--jit", str(script)], {**env, "PYIB_FRONTEND": "bytecode"})
+    if probe.returncode == 1 and b"JIT is unavailable in a PYIB_SANITIZE=1 build" in probe.stderr:
+        return False
+    assert (probe.returncode, probe.stdout) == (0, b"42\n"), probe.stderr
+    return True
+
+def run_aot(script, env, name):
+    binary = ARTIFACTS / name
+    built = run([str(PYIB), str(script), str(binary)], env)
+    assert built.returncode == 0, built.stderr
+    actual = run([str(binary)], env)
+    # Timing/fixpoint records are emitted by the compiler, whereas sanitizer
+    # reports come from the executable. Keep both for the contract assertions.
+    actual.stderr = built.stderr + actual.stderr
+    return actual
+
+def execute(script, env, name, jit):
+    if jit:
+        return run([str(PYIB), "--jit", str(script)], env)
+    return run_aot(script, env, name)
+
 def main():
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
     for key in ("PYIB_NO_OPT", "PYIB_EMIT_IR", "PYIB_TIMINGS", "PYIB_JIT_BITCODE", "PYIB_NO_BITCODE", "PYIB_DISABLE_NEW_OPTIMIZATIONS"):
         env.pop(key, None)
+    jit = jit_supported(env)
+    # Sanitizer builds have only the instrumented archive. Keep their AOT,
+    # generic/specialized, source-frontend and emitted-IR checks active.
+    bitcode_modes = (False, True) if jit else (False,)
+    if not jit:
+        print("note: sanitizer build -- using AOT; JIT and runtime bitcode unavailable")
     checks = 0
     for fixture in ("architecture_contracts.py", "architecture_analysis.py", "source_dict_literals.py"):
         script = ROOT / "tests" / fixture
         expected = run([sys.executable, str(script)], env)
         assert expected.returncode == 0, expected.stderr
-        for bitcode in (False, True):
+        for bitcode in bitcode_modes:
             selected = {**env, "PYIB_FRONTEND": "bytecode", "PYIB_GC_STRESS": "1"}
             selected["PYIB_JIT_BITCODE" if bitcode else "PYIB_NO_BITCODE"] = "1"
             for generic in (False, True):
                 settings = {**selected, **({"PYIB_DISABLE_NEW_OPTIMIZATIONS": "1"} if generic else {})}
-                actual = run([str(PYIB), "--jit", str(script)], settings)
+                mode = "bitcode" if bitcode else "archive"
+                name = script.stem + "_" + mode + ("_generic" if generic else "_specialized")
+                actual = execute(script, settings, name, jit)
                 assert (actual.returncode, actual.stdout) == (0, expected.stdout), (fixture, actual.stderr, actual.stdout, expected.stdout)
                 checks += 1
-            binary = ARTIFACTS / (script.stem + ("_bitcode" if bitcode else "_archive"))
-            built = run([str(PYIB), str(script), str(binary)], selected)
-            assert built.returncode == 0, built.stderr
-            actual = run([str(binary)], selected)
-            assert (actual.returncode, actual.stdout) == (0, expected.stdout), (fixture, actual.stderr, actual.stdout)
-            checks += 1
+                if jit:
+                    actual = run_aot(script, settings, name)
+                    assert (actual.returncode, actual.stdout) == (0, expected.stdout), (fixture, actual.stderr, actual.stdout)
+                    checks += 1
     script = ROOT / "tests/source_dict_literals.py"
     expected = run([sys.executable, str(script)], env)
-    actual = run([str(PYIB), "--jit", str(script)], {**env, "PYIB_FRONTEND": "source-only"})
+    actual = execute(script, {**env, "PYIB_FRONTEND": "source-only"}, "source_dict_literals_source", jit)
     assert (actual.returncode, actual.stdout) == (0, expected.stdout), actual.stderr
     checks += 1
     # Narrow IR assertions use unoptimized archive IR, before LLVM can hide
@@ -77,12 +109,13 @@ print(scalar(2), counts(2), mono())
     for generic in (False, True):
         settings = {**env, "PYIB_FRONTEND": "bytecode", "PYIB_NO_OPT": "1", "PYIB_NO_BITCODE": "1"}
         if generic: settings["PYIB_DISABLE_NEW_OPTIMIZATIONS"] = "1"
-        actual = run([str(PYIB), "--jit", str(shapes)], settings)
+        name = "shapes_generic" if generic else "shapes_specialized"
+        if jit:
+            actual = execute(shapes, settings, name, jit)
+            assert (actual.returncode, actual.stdout) == (0, b"7 3 3\n"), (actual.stderr, actual.stdout)
+        actual = run_aot(shapes, settings, name)
         assert (actual.returncode, actual.stdout) == (0, b"7 3 3\n"), (actual.stderr, actual.stdout)
-        # JIT serialization is only performed when explicitly requested.
-        binary = ARTIFACTS / ("shapes_generic" if generic else "shapes_specialized")
-        built = run([str(PYIB), str(shapes), str(binary)], settings)
-        assert built.returncode == 0, built.stderr
+        binary = ARTIFACTS / name
         ir[generic] = binary.with_suffix(".ll").read_text()
     assert "call double @pyib_list_new" not in body(ir[False], "scalar")
     assert "call double @pyib_list_new" in body(ir[True], "scalar")
@@ -95,7 +128,7 @@ print(scalar(2), counts(2), mono())
     chain = ARTIFACTS / "long_chain.py"
     chain.write_text("def f0(n):\n    return n + 1\n" + "".join(
         f"def f{i}(n):\n    return f{i-1}(n)\n" for i in range(1, 100)) + "print(f99(2))\n")
-    actual = run([str(PYIB), "--jit", str(chain)], {**env, "PYIB_FRONTEND": "source-only", "PYIB_TIMINGS": "1"})
+    actual = execute(chain, {**env, "PYIB_FRONTEND": "source-only", "PYIB_TIMINGS": "1"}, "long_chain", jit)
     assert (actual.returncode, actual.stdout) == (0, b"3\n"), actual.stderr
     records = [json.loads(line.removeprefix(b"pyib-timing ")) for line in actual.stderr.splitlines() if line.startswith(b"pyib-timing ")]
     assert any(r.get("converged") and r.get("unit_caps") == 0 for r in records), records
@@ -113,16 +146,16 @@ print(scalar(2), counts(2), mono())
         print("note: 4 array-refusal checks skipped -- numpy unavailable")
     for name, text, message in error_cases:
         path = ARTIFACTS / (name + ".py"); path.write_text(text)
-        for bitcode in (False, True):
+        for bitcode in bitcode_modes:
             settings = {**env, "PYIB_FRONTEND": "bytecode", ("PYIB_JIT_BITCODE" if bitcode else "PYIB_NO_BITCODE"): "1"}
-            actual = run([str(PYIB), "--jit", str(path)], settings)
-            assert actual.returncode == 1 and message in actual.stderr and b"after" not in actual.stdout, (name, actual.stderr, actual.stdout)
-            binary = ARTIFACTS / (name + str(bitcode))
-            built = run([str(PYIB), str(path), str(binary)], settings)
-            assert built.returncode == 0, built.stderr
-            actual = run([str(binary)], settings)
+            if jit:
+                actual = execute(path, settings, name + str(bitcode), jit)
+                assert actual.returncode == 1 and message in actual.stderr and b"after" not in actual.stdout, (name, actual.stderr, actual.stdout)
+                checks += 1
+            actual = run_aot(path, settings, name + str(bitcode))
             assert actual.returncode == 1 and message in actual.stderr, (name, actual.stderr)
-            checks += 2
+            assert b"after" not in actual.stdout, (name, actual.stdout)
+            checks += 1
     print(f"{checks} architecture contract and emitted-IR checks passed")
     return 0
 

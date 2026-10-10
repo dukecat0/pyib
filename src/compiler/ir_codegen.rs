@@ -389,6 +389,11 @@ fn dispatchable_builtin(
     if matches!(name, "add" | "discard") && argc == 1 && !tk_types_reachable(state) {
         return Some(BuiltinMethod::Set);
     }
+    // A class can define these names too. For an unsettled receiver, retain
+    // both the class and string arms instead of calling the class on a string.
+    if matches!(name, "removeprefix" | "removesuffix") && argc == 1 {
+        return Some(BuiltinMethod::Str);
+    }
     let _ = state;
     None
 }

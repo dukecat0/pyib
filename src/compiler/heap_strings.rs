@@ -33,13 +33,15 @@ pub(crate) fn emit_string_table_init<'ctx>(state: &mut CompilerState<'ctx>) -> R
     let mut buffers = Vec::with_capacity(count);
     let mut lengths = Vec::with_capacity(count);
     for (index, text) in string_values.iter().enumerate() {
-        buffers.push(
-            state
-                .builder
-                .build_global_string_ptr(text, &format!("str_data_{index}"))
-                .map_err(builder_error)?
-                .as_pointer_value(),
-        );
+        // LLVMBuildGlobalStringPtr takes a C string and truncates at the first
+        // embedded NUL. Keep the explicit byte length, or the runtime reads
+        // beyond that truncated global using the full Python string length.
+        let bytes = state.context.const_string(text.as_bytes(), true);
+        let buffer = state.module.add_global(bytes.get_type(), None, &format!("str_data_{index}"));
+        buffer.set_initializer(&bytes);
+        buffer.set_constant(true);
+        buffer.set_linkage(Linkage::Internal);
+        buffers.push(buffer.as_pointer_value());
         // Bytes, matching what `pyib_str_adopt` records for a runtime string.
         //
         // This was the character count, on the reasoning that the two agree for

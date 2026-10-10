@@ -204,6 +204,8 @@ runtime_api! {
     // Methods.
     fn pyib_str_startswith(subject: F64, affix: F64) -> Bool;
     fn pyib_str_endswith(subject: F64, affix: F64) -> Bool;
+    fn pyib_str_removeprefix(subject: F64, affix: F64) -> F64;
+    fn pyib_str_removesuffix(subject: F64, affix: F64) -> F64;
     fn pyib_str_lower(subject: F64) -> F64;
     fn pyib_str_upper(subject: F64) -> F64;
     fn pyib_str_title(subject: F64) -> F64;
@@ -1009,6 +1011,24 @@ mod tests {
         assert!(unsafe { pyib_str_endswith(hello, lo) });
         assert!(!unsafe { pyib_str_endswith(hello, he) });
         assert!(unsafe { pyib_str_startswith(hello, empty) }, "empty affix always matches");
+
+        assert_eq!(text(unsafe { pyib_str_removeprefix(hello, he) }), "llo");
+        assert_eq!(text(unsafe { pyib_str_removesuffix(hello, lo) }), "hel");
+        assert_eq!(text(unsafe { pyib_str_removeprefix(hello, hello) }), "");
+        assert_eq!(text(unsafe { pyib_str_removesuffix(hello, hello) }), "");
+        assert_eq!(text(unsafe { pyib_str_removeprefix(he, hello) }), "he");
+        assert_eq!(text(unsafe { pyib_str_removesuffix(he, hello) }), "he");
+        for copy in [
+            unsafe { pyib_str_removeprefix(hello, empty) },
+            unsafe { pyib_str_removesuffix(hello, empty) },
+            unsafe { pyib_str_removeprefix(hello, lo) },
+            unsafe { pyib_str_removesuffix(hello, he) },
+        ] {
+            assert_ne!(copy, hello, "even unchanged results are fresh allocations");
+            assert_eq!(text(copy), "hello");
+            unsafe { pyib_str_release(copy) };
+            assert_eq!(text(hello), "hello", "releasing the result preserves its input");
+        }
 
         assert_eq!(text(unsafe { pyib_str_upper(hello) }), "HELLO");
         assert_eq!(text(unsafe { pyib_str_lower(upper_hello) }), "hello");

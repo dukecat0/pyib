@@ -27,6 +27,7 @@ use super::*;
 pub(crate) const EXC_CODE_EXCEPTION: u64 = 1;
 pub(crate) const EXC_CODE_ZERO_DIVISION: u64 = 2;
 pub(crate) const EXC_CODE_VALUE: u64 = 3;
+pub(crate) const EXC_CODE_TYPE: u64 = 4;
 pub(crate) const EXC_CODE_INDEX: u64 = 5;
 pub(crate) const EXC_CODE_KEY: u64 = 6;
 pub(crate) const EXC_CODE_ARITHMETIC: u64 = 12;
@@ -101,6 +102,10 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "'frozenset' object has no attribute 'clear'",
         "'frozenset' object has no attribute 'update'",
         "substring not found",
+        "str.removeprefix() requires a string receiver",
+        "str.removesuffix() requires a string receiver",
+        "str.removeprefix() argument must be str",
+        "str.removesuffix() argument must be str",
         "string index out of range",
         crate::compiler::numpy_builtins::ARRAY_INDEX_MESSAGE,
         crate::compiler::numpy_builtins::ARRAY_AMBIGUOUS_MESSAGE,

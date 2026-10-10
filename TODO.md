@@ -206,7 +206,12 @@ Items 12, 13, 14, 15 and 16 are all done. What each left behind:
 
 | # | what |
 |---|------|
-| 17 | **The rest of the string breadth.** `title`, `capitalize` and `swapcase` have landed — they share one table and one walk, and adding the titlecase table turned up a wrong answer in `.lower()` that had been shipping (below). The eleven `is*` predicates have landed too, and turned up a second wrong answer on the way (below). What is left: `removeprefix`/`removesuffix`, `rfind`/`rindex`, `casefold`, `expandtabs`, `translate`/`maketrans`, and `isidentifier` — which is deliberately last, being a grammar question over XID_Start and XID_Continue rather than a character class, so an approximation of it would be a wrong answer rather than a missing method. None is a wrong answer — each is a stub that reports and exits — so it is breadth, and `STDLIB.md` owns the procedure. |
+| 17 | **The rest of the string breadth.** `title`, `capitalize` and `swapcase` have landed — they share one table and one walk, and adding the titlecase table turned up a wrong answer in `.lower()` that had been shipping (below). The eleven `is*` predicates have landed too, and turned up a second wrong answer on the way (below). `removeprefix`/`removesuffix` now remove one exact affix, including Unicode and embedded NULs; `tests/string_affixes.py` checks results and catchable argument type errors, and `tests/run_jit.py` checks bytecode, source fallback, and runtime linking. What is left: `rfind`/`rindex`, `casefold`, `expandtabs`, `translate`/`maketrans`, and `isidentifier` — which is deliberately last, being a grammar question over XID_Start and XID_Continue rather than a character class, so an approximation of it would be a wrong answer rather than a missing method. None is a wrong answer — each is a stub that reports and exits — so it is breadth, and `STDLIB.md` owns the procedure. |
+
+**An embedded-NUL literal bug found while adding affix removal.** LLVM's
+C-string builder truncated literals at the first NUL, while the runtime still
+used their full byte lengths. Literal globals now use explicit-length byte
+arrays. `tests/run_jit.py` pins this in both frontends, AOT, and both JIT modes.
 
 **A wrong answer found on the way, and fixed.** `"A'\u03a3".lower()` answered
 `a'\u03c3` where CPython answers `a'\u03c2`. Unicode's Case_Ignorable is a
