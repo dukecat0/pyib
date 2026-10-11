@@ -3377,3 +3377,69 @@ fn a_method_name_does_not_shadow_a_module_variable() {
          not a callable global"
     );
 }
+
+#[test]
+fn list_length_and_same_kind_stores_preserve_element_facts() {
+    for (stored, expected) in [
+        (Const::Int(7), Tag::Int),
+        (Const::Bool(true), Tag::Bottom),
+        (Const::Float(1.5), Tag::Bottom),
+        (Const::Str("mixed".into()), Tag::Bottom),
+    ] {
+        let mut func = Func::new("f");
+        let entry = func.new_block(0);
+        let local = func.local("values");
+        let initial = func.new_value();
+        let list = func.new_value();
+        let loaded = func.new_value();
+        let length = func.new_value();
+        let index = func.new_value();
+        let value = func.new_value();
+        let after = func.new_value();
+        let read = func.new_value();
+        func.block_mut(entry).insts = vec![
+            Inst::Const {
+                dst: initial,
+                value: Const::Int(3),
+            },
+            Inst::BuildSeq {
+                dst: list,
+                items: vec![initial],
+                tuple: false,
+            },
+            Inst::StoreLocal { local, val: list },
+            Inst::LoadLocal { dst: loaded, local },
+            Inst::CallBuiltin {
+                dst: length,
+                builtin: Builtin::Len,
+                args: vec![loaded],
+                key: None,
+                reverse: None,
+                sep: None,
+                end: None,
+            },
+            Inst::Const {
+                dst: index,
+                value: Const::Int(0),
+            },
+            Inst::Const {
+                dst: value,
+                value: stored,
+            },
+            Inst::SetSubscript {
+                container: loaded,
+                index,
+                value,
+            },
+            Inst::LoadLocal { dst: after, local },
+            Inst::Subscript {
+                dst: read,
+                container: after,
+                index,
+            },
+        ];
+        func.block_mut(entry).term = Terminator::Return(read);
+        verify_func(&func).expect("valid sequence mutation");
+        assert_eq!(infer_tags(&func).tag(read), expected);
+    }
+}

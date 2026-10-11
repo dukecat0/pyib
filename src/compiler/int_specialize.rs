@@ -3,8 +3,8 @@ use crate::ir;
 use crate::ir::types::{BinOp, CmpOp};
 use std::collections::HashMap as StdHashMap;
 
-// A native-integer variant of a function whose every value is provably a
-// Python `int`.
+// A native-integer variant of a function whose computed values are provably
+// integers, bools or list handles.
 //
 // Why this exists, in one measurement. `fib(40)`:
 //
@@ -73,6 +73,9 @@ use std::collections::HashMap as StdHashMap;
 //     exceptions, which this subset has no state to do, so subscripts are
 //     admitted only where the tagged path would trap -- the same gate `//` and
 //     `%` take.
+//   * `len(xs)` on a proved list and list returns -- admitted with new
+//     optimizations enabled. Length reads the current table; list returns
+//     retain their id and are tagged as lists at the ordinary call boundary.
 //   * anything else that allocates, calls a builtin, or touches a global -- all
 //     of it reaches the runtime, whose ABI is `double` throughout.
 //   * any block with an exception handler.
@@ -85,6 +88,8 @@ pub(crate) struct IntVariant<'ctx> {
     /// The function's return is `Bool` -- a comparison -- so the variant
     /// returns `i1` rather than `i64`, and a call site tags the result `bool`.
     pub(crate) returns_bool: bool,
+    /// Tag restored at the tagged call boundary; list results carry an id.
+    pub(crate) return_tag: u64,
 }
 
 /// A callee name as the unit table keys it.
@@ -115,6 +120,7 @@ fn eligible(
     tags: &ir::tags::TagInfo,
     callable: &BTreeSet<String>,
     uses_exceptions: bool,
+    new_optimizations: bool,
 ) -> bool {
     // The same exclusions `specialize.rs`'s `refinable` draws, and for the same
     // reasons: a module body is the program, a method is reached by runtime
@@ -266,8 +272,26 @@ fn eligible(
                 ir::Inst::CallStatic { dst, func: callee, args, kwnames } => {
                     kwnames.is_empty()
                         && callable.contains(&qualify(unit, callee))
-                        && is_int_or_bool(*dst)
+                        && (is_int_or_bool(*dst) || (new_optimizations && is_list(*dst)))
                         && args.iter().all(|arg| carried(*arg))
+                }
+                ir::Inst::CallBuiltin {
+                    dst,
+                    builtin: ir::Builtin::Len,
+                    args,
+                    key,
+                    reverse,
+                    sep,
+                    end,
+                } => {
+                    new_optimizations
+                        && is_int(*dst)
+                        && args.len() == 1
+                        && is_list(args[0])
+                        && key.is_none()
+                        && reverse.is_none()
+                        && sep.is_none()
+                        && end.is_none()
                 }
                 _ => false,
             };
@@ -277,11 +301,11 @@ fn eligible(
         }
         match &block.term {
             ir::Terminator::Return(value) => {
-                if !is_int_or_bool(*value) {
+                if !is_int_or_bool(*value) && !(new_optimizations && is_list(*value)) {
                     return false;
                 }
                 // A variant's return type is one answer, so a function may not
-                // mix int and bool returns -- its signature cannot be both.
+                // mix int, bool and list returns -- the boundary needs one tag.
                 let kind = tags.tag(*value);
                 match return_kind {
                     Some(previous) if previous != kind => return false,
@@ -516,7 +540,11 @@ fn carries_range(
 /// if the call it makes to itself is to an eligible function. Starting with
 /// every candidate and removing the ones that fail converges, where starting
 /// empty and adding would never admit a recursive function at all.
-pub(crate) fn plan(program: &ir::Program, uses_exceptions: bool) -> BTreeSet<String> {
+pub(crate) fn plan(
+    program: &ir::Program,
+    uses_exceptions: bool,
+    new_optimizations: bool,
+) -> BTreeSet<String> {
     let mut callable: BTreeSet<String> = program
         .units()
         .filter_map(|(name, lowered)| match lowered {
@@ -533,7 +561,14 @@ pub(crate) fn plan(program: &ir::Program, uses_exceptions: bool) -> BTreeSet<Str
                 removed = true;
                 continue;
             };
-            if !eligible(&name, func, tags, &callable, uses_exceptions) {
+            if !eligible(
+                &name,
+                func,
+                tags,
+                &callable,
+                uses_exceptions,
+                new_optimizations,
+            ) {
                 callable.remove(&name);
                 removed = true;
             }
@@ -561,9 +596,14 @@ pub(crate) fn declare<'ctx>(
         let params: Vec<inkwell::types::BasicMetadataTypeEnum> =
             (0..func.param_count).map(|_| i64_type.into()).collect();
         // A function whose returns join to `Bool` returns `i1`; `plan` has
-        // already kept every variant's returns to one of the two, so `Top` and
-        // `Number` cannot reach here.
+        // already kept every variant's returns to Int, Bool or List, so `Top`
+        // and `Number` cannot reach here. A list id returns as an i64.
         let returns_bool = program.returns(name) == Some(ir::tags::Tag::Bool);
+        let return_tag = match program.returns(name) {
+            Some(ir::tags::Tag::Bool) => TAG_BOOL,
+            Some(ir::tags::Tag::List) => TAG_LIST,
+            _ => TAG_INT,
+        };
         let return_int = if returns_bool {
             context.bool_type()
         } else {
@@ -577,7 +617,12 @@ pub(crate) fn declare<'ctx>(
         function.set_linkage(Linkage::Internal);
         declared.insert(
             name.clone(),
-            IntVariant { function, params: func.param_count, returns_bool },
+            IntVariant {
+                function,
+                params: func.param_count,
+                returns_bool,
+                return_tag,
+            },
         );
     }
     declared
@@ -1047,7 +1092,26 @@ pub(crate) fn emit<'ctx>(
                         .build_store(tag_ptr, tag_const(state, TAG_INT))
                         .map_err(builder_error)?;
                 }
-                ir::Inst::CallStatic { dst, func: callee, args, .. } => {
+                ir::Inst::CallBuiltin {
+                    dst,
+                    builtin: ir::Builtin::Len,
+                    args,
+                    ..
+                } => {
+                    let id = lookup_int(&values, args[0], name)?;
+                    let (_, length) = emit_list_length(state, id)?;
+                    let length = state
+                        .builder
+                        .build_int_z_extend(length, i64_type, "i64_len")
+                        .map_err(builder_error)?;
+                    values.insert(*dst, length);
+                }
+                ir::Inst::CallStatic {
+                    dst,
+                    func: callee,
+                    args,
+                    ..
+                } => {
                     let callee_variant = state
                         .int_functions
                         .get(&qualify(name, callee))
@@ -1300,23 +1364,11 @@ fn lookup_int<'ctx>(
 /// exceptions (`emit_zero_division_trap`): the same check and the same message,
 /// because a variant containing division is only built when the program has no
 /// exceptions -- see `eligible`.
-/// A list access's two coordinates: the table row the id names, and the offset
-/// within it, with Python's negative-index convention applied and the bounds
-/// checked.
-///
-/// The i64 mirror of `emit_normalize_list_index` plus `emit_index_bounds_check`
-/// on the tagged path, and it must stay a mirror: same negative adjustment,
-/// same message, same trap. It is written here rather than reused because those
-/// take a `UnitState` -- a frame this variant does not have -- and because the
-/// bounds failure raises IndexError there, which is exactly the case `eligible`
-/// has already excluded (a variant is only built for a program with no
-/// exceptions).
-fn emit_list_offset<'ctx>(
+/// The list table row and its current length. Never cache either across calls:
+/// another function can observe the same list through an alias.
+fn emit_list_length<'ctx>(
     state: &mut CompilerState<'ctx>,
-    function: FunctionValue<'ctx>,
     id: IntValue<'ctx>,
-    index: IntValue<'ctx>,
-    message: &str,
 ) -> Result<(IntValue<'ctx>, IntValue<'ctx>), String> {
     let i64_type = state.context.i64_type();
     // The row the id names. `ops.rs`'s `emit_id_index` does this from the
@@ -1340,16 +1392,32 @@ fn emit_list_offset<'ctx>(
         .map_err(builder_error)?
         .into_int_value();
 
-    let raw = state
+    Ok((table, length))
+}
+
+/// Adjust negative indices and check bounds in i64 before narrowing to a table
+/// offset. Eligibility excludes programs requiring IndexError propagation.
+fn emit_list_offset<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    function: FunctionValue<'ctx>,
+    id: IntValue<'ctx>,
+    index: IntValue<'ctx>,
+    message: &str,
+) -> Result<(IntValue<'ctx>, IntValue<'ctx>), String> {
+    let (table, length) = emit_list_length(state, id)?;
+    let i64_type = state.context.i64_type();
+    // Check the original index before narrowing: 2^32 must not become zero.
+    let length = state
         .builder
-        .build_int_truncate(index, state.i32_type, "i64_list_index_raw")
+        .build_int_z_extend(length, i64_type, "i64_list_length")
         .map_err(builder_error)?;
+    let raw = index;
     let is_negative = state
         .builder
         .build_int_compare(
             inkwell::IntPredicate::SLT,
             raw,
-            state.i32_type.const_zero(),
+            i64_type.const_zero(),
             "i64_list_index_neg",
         )
         .map_err(builder_error)?;
@@ -1368,7 +1436,7 @@ fn emit_list_offset<'ctx>(
         .build_int_compare(
             inkwell::IntPredicate::SGE,
             offset,
-            state.i32_type.const_zero(),
+            i64_type.const_zero(),
             "i64_list_index_ok_low",
         )
         .map_err(builder_error)?;
@@ -1394,6 +1462,10 @@ fn emit_list_offset<'ctx>(
     state.builder.position_at_end(bad_bb);
     emit_trap(state, message)?;
     state.builder.position_at_end(ok_bb);
+    let offset = state
+        .builder
+        .build_int_truncate(offset, state.i32_type, "i64_list_offset")
+        .map_err(builder_error)?;
     Ok((table, offset))
 }
 

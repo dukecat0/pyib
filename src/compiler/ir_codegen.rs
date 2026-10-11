@@ -908,7 +908,7 @@ fn tagged_by<'ctx>(
 }
 
 /// Call the native-integer variant of `qualname`, when one exists and this site
-/// can prove every argument is an integer.
+/// can prove every argument is an integer or a list handle.
 ///
 /// `None` means "no variant applies here", and the caller falls through to the
 /// ordinary tagged call. The conversions are the price of the boundary: the
@@ -978,7 +978,7 @@ fn emit_int_variant_call<'ctx>(
     // Nothing in the subset raises -- no handlers, no allocation, no calls out
     // of it -- so there is no propagation check to emit here.
 
-    let tag = if variant.returns_bool { TAG_BOOL } else { TAG_INT };
+    let tag = variant.return_tag;
     Ok(Some(RuntimeValue::new(payload, tag_const(state, tag))))
 }
 

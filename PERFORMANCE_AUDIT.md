@@ -4,9 +4,9 @@ The strongest opportunities are function-local garbage reclamation and native
 numeric operations inside container-heavy code. Raising LLVM optimization
 levels did not produce a general improvement in this audit.
 
-The initial investigation below used the unmodified compiler. Item 1 has since
-been implemented; its results and remaining limits are recorded in the
-implementation section. The other findings combine fresh generated LLVM with
+The initial investigation below used the unmodified compiler. Items 1 and 2
+now have implementations; their results and remaining limits are recorded in
+the implementation sections. The other findings combine fresh generated LLVM with
 diagnostic timing experiments, rather than sampled CPU profiles.
 
 ## Measurement context
@@ -246,5 +246,98 @@ These samples establish the GC improvement, not a broad speedup. Small changes
 in other workloads include increases as well as decreases; fresh-process timing
 contains startup and teardown, especially for the shortest rows. The additional
 frame/eligibility checks deserve monitoring in allocation-heavy programs with
-nested calls. Items 2–5 remain open; mixed native/tagged list-loop lowering is
-the next performance task.
+nested calls. The item 2 implementation below addresses the sorting workload;
+items 3–5 remain open.
+
+## Item 2 implementation and validation
+
+Insertion sort now qualifies for the existing native integer emitter. The
+emitter accepts `len()` on a proved list, list returns, and calls returning
+lists when new optimizations are enabled. List handles remain exact integer
+ids and recover the List tag at the tagged call boundary, preserving identity
+and mutation through aliases. Integer loop counters and typed integer elements
+use i64 arithmetic; element buffers retain the runtime's double representation.
+
+Two conservative type-fact improvements make this possible: `len(list)` no
+longer invalidates its element type, and a subscript store of the same proved
+element type preserves homogeneity across loop edges. Stores with a different
+or unresolved type and potentially mutating callees still invalidate facts.
+The native function extension is disabled by
+`PYIB_DISABLE_NEW_OPTIMIZATIONS=1`; these analysis improvements remain active.
+
+Bounds checks, negative-index adjustment and checked integer arithmetic remain.
+Native bounds checks now use the original i64 index before narrowing to the
+runtime's i32 table offset; indices such as 2**32 previously wrapped to zero.
+Length and buffer loads are emitted at each access, leaving LLVM to move them
+only where its effect analysis permits. No manual buffer hoisting or bounds
+removal was added. Programs requiring exception propagation, mixed element
+kinds and unsupported operations keep the ordinary tagged implementation.
+
+This is an extension of whole-function specialization, not general mixed SSA
+lowering. Functions with allocating or unsupported surrounding instructions
+still need a separate loop-local specialization effort.
+
+Validation passed:
+
+- 216 Rust unit tests and 184 differential programs normally and under GC
+  stress, plus the complete fuzz, architecture and memory-growth suites.
+- AOT, native-archive JIT and bitcode JIT parity for integer sorting, list
+  identity and aliases, empty/singleton lists, duplicates, negative indices,
+  large integer elements, mixed numbers, strings, type-changing stores and
+  length-changing calls. Supported source lowering is also checked; item
+  assignment and exception syntax use source-to-bytecode fallback.
+- An emitted-IR test requires the native sort variant only with new
+  optimizations enabled, i64 bounds checks, checked arithmetic, and no floating
+  arithmetic for loop updates. Tests also pin invalid large native indices
+  and catchable ordinary index errors on the tagged path.
+
+Measurements use the preserved item 1 compiler from checkout `a920067` and
+fresh binaries from the updated compiler, on the same machine and default
+optimization levels as above. Compilation is outside timing. Original
+benchmark bodies are unchanged and all output matches CPython. Raw compiler
+and source hashes, seven interleaved wall-time samples and three RSS samples
+per executable are in [results.json](tests/.bench_artifacts/audit-item2/results.json);
+driver: [measure.py](tests/.bench_artifacts/audit-item2/measure.py).
+
+The additional execution diagnostic wraps the unchanged sorting script with
+`time.time()` and takes 21 shuffled samples. It includes data construction and
+printing while excluding process startup and final teardown. Codon compiles
+the same wrapped script in release mode. Raw samples:
+[execution.json](tests/.bench_artifacts/audit-item2/execution.json), driver:
+[execution.py](tests/.bench_artifacts/audit-item2/execution.py).
+
+| Sorting configuration | Median execution diagnostic | Median unchanged-script wall time |
+|---|---:|---:|
+| Item 1 compiler | 7.54 ms | 12.13 ms |
+| Updated compiler | 2.12 ms | 7.07 ms |
+| Updated compiler, new optimizations disabled | 3.23 ms | 8.35 ms |
+| Codon release | 0.90 ms | Not measured in this unchanged-script run |
+
+The combined change is **3.55x faster in the execution diagnostic** and
+**1.71x faster in unchanged-script wall time**. All print `0 4505 9993`.
+The disabled control retains the better element facts, so it also improves;
+it is not an exact reconstruction of the old compiler. Native specialization
+reduces execution further from 3.23 to 2.12 ms. The timed wrapper's own wall
+samples are recorded separately and are not mixed into the table above.
+Codon remains about 2.37x faster in execution. Checked accesses and double
+element storage remain candidates for a later, separately proved improvement.
+
+| Other unchanged benchmark | Before (ms) | After (ms) |
+|---|---:|---:|
+| Allocation | 4.00 | 3.96 |
+| Dataset | 467.54 | 473.16 |
+| Dictionary | 13.21 | 10.85 |
+| Float | 31.71 | 31.73 |
+| GC scan | 59.76 | 59.45 |
+| Generators | 12.40 | 11.99 |
+| Knapsack | 5.66 | 5.95 |
+| N queens | 14.61 | 13.92 |
+| Objects | 8.90 | 8.68 |
+| String keys | 421.63 | 416.31 |
+| Strings | 11.83 | 12.14 |
+| Fibonacci | 311.23 | 316.76 |
+
+Small increases and decreases in these fresh-process samples should not be
+treated as established regressions or general speedups. The GC improvement
+from item 1 is retained: median peak RSS is 3,120 KiB before and 3,116 KiB
+after. Sort's median peak RSS is 1,992 KiB before and 1,984 KiB after.

@@ -33,6 +33,7 @@ FIXTURES = (
     "collector_roots.py",
     "function_gc.py",
     "function_gc_native.py",
+    "native_list_loops.py",
     "enum_simple.py",
     "complex_numbers.py",
     "stdlib_statistics.py",
@@ -121,6 +122,58 @@ class JitTests(unittest.TestCase):
                 if enabled:
                     self.assertIn("call void @pyib_gc_roots_preserve(", llvm)
                     self.assertIn("call i1 @pyib_gc_can_collect(i1 false)", llvm)
+
+    def test_native_list_sort_is_emitted(self):
+        with tempfile.TemporaryDirectory(prefix="pyib-native-sort-") as directory:
+            for enabled in (False, True):
+                binary = Path(directory) / ("native" if enabled else "control")
+                env = {**self.env, "PYIB_NO_BITCODE": "1", "PYIB_NO_OPT": "1"}
+                env.pop("PYIB_CLANG", None)
+                if enabled:
+                    env.pop("PYIB_DISABLE_NEW_OPTIMIZATIONS", None)
+                else:
+                    env["PYIB_DISABLE_NEW_OPTIMIZATIONS"] = "1"
+                compiled = run([str(PYIB), str(ROOT / "tests/benchmark_sort.py"), str(binary)], env=env)
+                self.assertEqual(compiled.returncode, 0, compiled.stderr)
+                llvm = binary.with_suffix(".ll").read_text()
+                signature = "define internal i64 @py_fn___main___insertion_sort_i64("
+                self.assertEqual(signature in llvm, enabled)
+                if enabled:
+                    body = llvm.split(signature, 1)[1].split("\n}", 1)[0]
+                    self.assertIn("i64_list_index_ok_high = icmp slt i64", body)
+                    self.assertIn("llvm.sadd.with.overflow.i64", body)
+                    self.assertNotIn(" fadd ", body)
+                    self.assertNotIn(" fsub ", body)
+                actual = run([str(binary)])
+                self.assertEqual(result(actual), (0, b"0 4505 9993\n", b""))
+
+    def test_native_list_indices_do_not_wrap(self):
+        for operation in ("return values[index]", "values[index] = 7\n    return values"):
+            for index in (4294967296, -4294967296, 2147483648, -2147483649):
+                source = f"def access(values, index):\n    {operation}\nprint(access([1], {index}))\n"
+                frontends = ("bytecode", "source-only") if operation.startswith("return") else ("bytecode", "source")
+                for (frontend, mode), actual in self.numeric_modes(source, frontends):
+                    with self.subTest(operation=operation, index=index, frontend=frontend, mode=mode):
+                        self.assertNotEqual(actual.returncode, 0, actual.stdout)
+                        self.assertIn(b"list", actual.stderr)
+                        self.assertIn(b"index", actual.stderr)
+                        self.assertEqual(actual.stdout, b"")
+
+    def test_list_loop_exceptions_remain_catchable(self):
+        source = '''
+def access(values, index):
+    values[index] = 7
+    return values[index]
+for index in [-1, 1, -2]:
+    try:
+        print(access([1], index))
+    except IndexError:
+        print("bad index")
+'''
+        for (frontend, mode), actual in self.numeric_modes(source, ("bytecode", "source")):
+            with self.subTest(frontend=frontend, mode=mode):
+                self.assertEqual(actual.returncode, 0, actual.stderr)
+                self.assertEqual(actual.stdout, b"7\nbad index\nbad index\n")
 
     def test_dictionary_update_reuses_the_checked_lookup(self):
         with tempfile.TemporaryDirectory(prefix="pyib-dict-update-") as directory:

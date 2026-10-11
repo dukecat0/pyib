@@ -1715,6 +1715,15 @@ pub fn infer_tags_full_with_symbols(
                         };
                         changed |= widen(&mut values, *dst, tag)
                     }
+                    // Replacing an element with the same proved type keeps
+                    // the sequence homogeneous, including across a loop edge.
+                    Inst::SetSubscript {
+                        container, value, ..
+                    } if list_elems.get(container).is_some_and(|element| {
+                        *element != Tag::Bottom
+                            && *element != Tag::Top
+                            && values.get(value) == Some(element)
+                    }) => {}
                     Inst::SetSubscript { container, .. } | Inst::SetSlice { container, .. } => {
                         // A store into the sequence breaks "every element is
                         // one type", so the element type goes away -- from the
@@ -2073,6 +2082,18 @@ pub fn infer_tags_full_with_symbols(
                     }
                 }
                 for argument in changed_arguments(inst, module, param_mutations, symbols) {
+                    // A list's length reads its table directly and cannot
+                    // invoke user code or change its elements.
+                    if matches!(
+                        inst,
+                        Inst::CallBuiltin {
+                            builtin: Builtin::Len,
+                            ..
+                        }
+                    ) && values.get(&argument) == Some(&Tag::List)
+                    {
+                        continue;
+                    }
                     if matches!(inst, Inst::Bin { op, .. } if op.is_inplace()) {
                         // Globals lack allocation identities in this flow view.
                         // Forget all element assumptions after mutable operators.
