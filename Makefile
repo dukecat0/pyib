@@ -1,4 +1,4 @@
-.PHONY: test bench bench-jit compare compare-all compare-mem compare-mem-all bench-runtime
+.PHONY: test bench bench-jit compare compare-all compare-mem compare-mem-all bench-runtime cpython-audit
 
 # Where `bench` collects hyperfine's JSON exports for the summary table.
 BENCH_EXPORTS := tests/.bench
@@ -9,6 +9,14 @@ COMPARE_EXPORTS := tests/.bench_compare
 
 test:
 	python3.12 tests/run_compare.py
+
+# Downloads a checksummed CPython 3.12.3 corpus and reports native coverage.
+# Gaps are expected; add --fail-on-gaps to use the audit as a parity gate.
+cpython-audit:
+	cargo build --release
+	python3.12 -m unittest discover -s tests/cpython_audit
+	python3.12 tests/cpython_compat.py
+	python3.12 tests/cpython_audit/reproduce.py
 
 bench: test
 	@rm -rf $(BENCH_EXPORTS)

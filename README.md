@@ -24,7 +24,8 @@ Python script, but in binary
 ## Supported Features
 
 - **Values**: integers, floats (CPython-matching repr), strings, lists, dicts,
-  sets, tuples, `None`, booleans; structural equality for containers.
+  sets, tuples, ranges, `None`, booleans; structural equality for containers,
+  and `repr()`/`str()` with recursion markers for cyclic lists, tuples and dicts.
 - **Strings**: f-strings, `str()`, concatenation, comparison, common methods
   (`lower`, `upper`, `strip`, `split`, `join`, `replace`, ...), Unicode case
   mapping, and exact `removeprefix`/`removesuffix` for Unicode strings.
@@ -36,7 +37,8 @@ Python script, but in binary
 - **Classes**: `__init__`, attributes, methods with `self`, single/multiple
   inheritance, `@property`, `super()`, `@staticmethod`/`@classmethod`.
 - **Exceptions**: full `try`/`except`/`else`/`finally`, typed and bare clauses,
-  user subclasses of `Exception`, `raise X from Y`, `assert`.
+  user subclasses of `Exception`, `raise X from Y`, `assert`, and bare re-raise
+  with nested handler state restored on exit.
 - **Imports**: local modules and packages compiled into one binary, with
   aliases and transitive imports.
 - **Standard library** ([STDLIB.md](STDLIB.md)): selected `os`/`os.path`/
@@ -153,6 +155,12 @@ checks. `PYIB_CLANG_OPT` and `PYIB_PGO` apply only to executable mode, while
 
 Run the JIT regression checks after building with
 `python3.12 tests/run_jit.py` (also included in `tests/run_compare.py`).
+
+Audit native compatibility against the complete pinned CPython 3.12.3 test
+corpus with `make cpython-audit`. The runner separates suite import blockers,
+isolated native passes, unsupported behavior and correctness defects. See
+[CPYTHON_COMPATIBILITY.md](CPYTHON_COMPATIBILITY.md) for the measured scope,
+results and remaining work.
 
 Benchmark JIT against CPython and executable mode with `make bench-jit`.
 `tests/bench_jit.py` reports launch-inclusive wall time and program execution

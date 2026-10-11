@@ -1557,10 +1557,9 @@ fn lower_raise(
         lowering.callees.pop();
     }
     let argc = match instruction.opname.as_str() {
-        // RERAISE's operand is how far down the stack the exception sits, which
-        // matters only to CPython: pyib re-raises the one it recorded as being
-        // handled, so the operand is not read.
-        "RERAISE" => 0,
+        // RERAISE consumes the exception on top of the stack. Its operand
+        // selects the saved instruction offset, which pyib does not use.
+        "RERAISE" => 1,
         _ => instruction.arg.unwrap_or(0),
     };
     match argc {
@@ -2668,26 +2667,21 @@ fn lower_inst(
         "POP_TOP" => {
             lowering.pop(instruction)?;
         }
-        // `[.., exc]` becomes `[.., prev, exc]`. What CPython saves in the new
-        // slot is the exception that was being handled before this one; pyib
-        // keeps that in a global pair, so the value is dead and a constant
-        // stands in for it. The *slot* is not dead: it is what a `depth 1`
-        // cleanup entry inherits, and so what that handler's parameter is.
+        // `[.., exc]` becomes `[.., prev, exc]`, preserving outer handlers.
         "PUSH_EXC_INFO" => {
             let exc = lowering.pop(instruction)?;
             let previous = lowering.func.new_value();
-            lowering.func.block_mut(block).insts.push(Inst::Const {
+            lowering.func.block_mut(block).insts.push(Inst::ExcPush {
                 dst: previous,
-                value: Const::None,
+                exc,
             });
             lowering.push(previous);
             lowering.push(exc);
         }
-        // The saved slot goes away with the handler that owned it, and nothing
-        // is in flight any more.
+        // Restore the saved handler state before continuing or reraising.
         "POP_EXCEPT" => {
-            lowering.pop(instruction)?;
-            lowering.func.block_mut(block).insts.push(Inst::ExcHandled);
+            let previous = lowering.pop(instruction)?;
+            lowering.func.block_mut(block).insts.push(Inst::ExcHandled { previous });
         }
         // `[.., exc, cls]` becomes `[.., exc, matched]`: the exception stays,
         // because the clause that matches binds it and the one that does not

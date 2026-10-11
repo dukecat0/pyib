@@ -1034,7 +1034,7 @@ fn escaping_values_seeded(
                 // asks the other question, whether it is still reachable when
                 // the handler ends, and needs the seeding left off exactly as
                 // `deep_owned` does for an element read.
-                Inst::Catch { dst } => {
+                Inst::Catch { dst } | Inst::ExcPush { dst, .. } => {
                     if !ours.catches {
                         escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                     }
@@ -1868,7 +1868,7 @@ pub fn handled_exceptions(
         .enumerate()
         .flat_map(|(index, block)| {
             block.insts.iter().enumerate().filter_map(move |(at, inst)| {
-                matches!(inst, Inst::ExcHandled).then_some((BlockId(index as u32), at))
+                matches!(inst, Inst::ExcHandled { .. }).then_some((BlockId(index as u32), at))
             })
         })
         .collect();
@@ -1930,7 +1930,7 @@ fn exception_carriers(func: &Func) -> (BTreeSet<ValueId>, BTreeSet<LocalId>) {
         .iter()
         .flat_map(|block| block.insts.iter())
         .filter_map(|inst| match inst {
-            Inst::Catch { dst } => Some(*dst),
+            Inst::Catch { dst } | Inst::ExcPush { dst, .. } => Some(*dst),
             _ => None,
         })
         .collect();

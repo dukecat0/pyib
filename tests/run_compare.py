@@ -305,6 +305,9 @@ def main() -> int:
         # test: it fetches, adapts and compiles its own programs and reports
         # the count that run. See the file's header.
         "codon_compare.py",
+        # Pinned upstream coverage audit; explicitly opt in to its download and
+        # broad compatibility scan with `make cpython-audit`.
+        "cpython_compat.py",
         # Reads the emitted `.ll` rather than running anything: asserts every
         # alloca is in an entry block. See the file's header.
         "ir_entry_allocas.py",

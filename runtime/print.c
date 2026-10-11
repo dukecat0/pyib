@@ -30,9 +30,16 @@
 /* Where a renderer puts its output. `write` gets the exact bytes and their
  * length; the context is whatever the sink needs, and only the sink's own
  * wrapper functions touch it. */
+typedef struct pyib_render_frame {
+    double value;
+    int32_t tag;
+    struct pyib_render_frame *previous;
+} pyib_render_frame;
+
 typedef struct {
     void (*write)(const char *data, int32_t len, void *ctx);
     void *ctx;
+    pyib_render_frame *active;
 } pyib_render;
 
 static void render_text(pyib_render *r, const char *text) {
@@ -58,7 +65,7 @@ static void stdout_write(const char *data, int32_t len, void *ctx) {
     fwrite(data, 1, (size_t)len, stdout);
 }
 
-static pyib_render stdout_render = {stdout_write, NULL};
+static pyib_render stdout_render = {stdout_write, NULL, NULL};
 
 /* One string. A bare print writes the bytes as they are; a repr() wraps them in
  * the quote CPython would pick and escapes what CPython escapes, so a list of
@@ -533,7 +540,7 @@ double pyib_object_text_of(double object, int32_t repr) {
     return pyib_str_new("<object>", 8);
 }
 
-static void render_value(pyib_render *r, double value, int32_t tag, int32_t repr) {
+static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_t repr) {
     switch (tag) {
     /* An instance. The callback returns the id of an already-rendered string --
      * `__str__` produced the text, so it is printed as-is rather than quoted
@@ -586,6 +593,24 @@ static void render_value(pyib_render *r, double value, int32_t tag, int32_t repr
         print_dict(r, value);
         return;
 
+    case PYIB_TAG_RANGE: {
+        int32_t id = pyib_range_index(value);
+        char buffer[PYIB_NUMBER_BUFFER];
+        render_text(r, "range(");
+        pyib_format_int(buffer, pyib_range_starts[id]);
+        render_text(r, buffer);
+        render_text(r, ", ");
+        pyib_format_int(buffer, pyib_range_ends[id]);
+        render_text(r, buffer);
+        if (pyib_range_steps[id] != 1.0) {
+            render_text(r, ", ");
+            pyib_format_int(buffer, pyib_range_steps[id]);
+            render_text(r, buffer);
+        }
+        render_text(r, ")");
+        return;
+    }
+
     case PYIB_TAG_SET:
         print_set(r, value);
         return;
@@ -616,7 +641,7 @@ static void render_value(pyib_render *r, double value, int32_t tag, int32_t repr
         print_string_id(r, value, repr);
         return;
 
-    /* Objects, generators, ranges, files, classes: no rendering of their own,
+    /* Generators, files, classes: no rendering of their own,
      * so they fall through to the number format on their payload. Inherited
      * from the emitted printer, which had no arm for them either. */
     default: {
@@ -626,6 +651,32 @@ static void render_value(pyib_render *r, double value, int32_t tag, int32_t repr
         return;
     }
     }
+}
+
+/* Only ancestors represent recursion: a shared child appearing twice in a
+ * container must still render twice. Frames live for one call, so releasing a
+ * renderer never leaves stale ids in a global visited set. */
+static void render_value(pyib_render *r, double value, int32_t tag, int32_t repr) {
+    const char *recursive = NULL;
+    switch (tag) {
+    case PYIB_TAG_LIST: recursive = "[...]"; break;
+    case PYIB_TAG_TUPLE: recursive = "(...)"; break;
+    case PYIB_TAG_DICT: recursive = "{...}"; break;
+    case PYIB_TAG_SET: recursive = "{...}"; break;
+    default:
+        render_value_inner(r, value, tag, repr);
+        return;
+    }
+    for (pyib_render_frame *frame = r->active; frame != NULL; frame = frame->previous) {
+        if (frame->tag == tag && frame->value == value) {
+            render_text(r, recursive);
+            return;
+        }
+    }
+    pyib_render_frame frame = {value, tag, r->active};
+    r->active = &frame;
+    render_value_inner(r, value, tag, repr);
+    r->active = frame.previous;
 }
 
 void pyib_print_value(double value, int32_t tag, int32_t repr) {
@@ -668,7 +719,7 @@ static void repr_write(const char *data, int32_t len, void *ctx) {
  * cannot drift. */
 double pyib_repr_of(double value, int32_t tag) {
     repr_buffer buffer = {NULL, 0, 0};
-    pyib_render render = {repr_write, &buffer};
+    pyib_render render = {repr_write, &buffer, NULL};
     render_value(&render, value, tag, 1);
     static const char empty = '\0';
     double id = pyib_str_new(buffer.len > 0 ? buffer.data : &empty, buffer.len);
@@ -679,7 +730,7 @@ double pyib_repr_of(double value, int32_t tag) {
 /* `str(member)` / f"{member}" on a member whose payload reached runtime. */
 double pyib_enum_text_of(double value, int32_t repr) {
     repr_buffer buffer = {NULL, 0, 0};
-    pyib_render render = {repr_write, &buffer};
+    pyib_render render = {repr_write, &buffer, NULL};
     pyib_render_enum(&render, value, repr);
     static const char empty = '\0';
     double id = pyib_str_new(buffer.len > 0 ? buffer.data : &empty, buffer.len);

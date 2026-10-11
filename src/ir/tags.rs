@@ -2035,6 +2035,9 @@ pub fn infer_tags_full_with_symbols(
                     Inst::Catch { dst } | Inst::MakeExc { dst, .. } => {
                         changed |= widen(&mut values, *dst, Tag::Exception)
                     }
+                    Inst::ExcPush { dst, .. } => {
+                        changed |= widen(&mut values, *dst, Tag::Top);
+                    }
                     Inst::ExcClass { dst, .. } => {
                         changed |= widen(&mut values, *dst, Tag::ExcClass)
                     }
@@ -2047,7 +2050,7 @@ pub fn infer_tags_full_with_symbols(
                     Inst::SetCause { .. }
                     | Inst::Raise { .. }
                     | Inst::Reraise
-                    | Inst::ExcHandled => {}
+                    | Inst::ExcHandled { .. } => {}
                 }
 
                 // A callee can mutate a sequence it was handed, and nothing at

@@ -870,7 +870,8 @@ fn can_stringify(state: &CompilerState<'_>, tag: ir::tags::Tag) -> bool {
                 || !state.member_implementations("__repr__", false).is_empty()
         }
         Some(TAG_STRING) | Some(TAG_PATH) | Some(TAG_BOOL) | Some(TAG_FLOAT) | Some(TAG_INT)
-        | Some(TAG_NONE) | Some(TAG_EXCEPTION) | Some(TAG_ENUM) => true,
+        | Some(TAG_NONE) | Some(TAG_EXCEPTION) | Some(TAG_ENUM) | Some(TAG_LIST)
+        | Some(TAG_TUPLE) | Some(TAG_DICT) | Some(TAG_SET) | Some(TAG_RANGE) => true,
         Some(_) => false,
         None => true,
     }
@@ -1532,11 +1533,8 @@ ir::Inst::GetIter { iterable, .. } => {
                         return Err(format!("'{source}' is not a module pyib can build"));
                     }
                 }
-                // Both render with `str()`, which has no answer for a container
-                // -- printing one needs the recursive runtime printer, and the
-                // emitter's own `str()` refuses it too. A refusal has to be
-                // caught here or it becomes a hard compile error where the
-                // emitter would have fallen back to a stub.
+                // Check formatting before emission so unsupported conversions
+                // and specs can still make an imported module unavailable.
                 ir::Inst::FormatValue { val, spec, conversion, .. } => {
                     if *conversion > 2 {
                         return Err("f-string !a conversion is not supported".to_owned());
@@ -1695,8 +1693,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             args.len()
                         ));
                     }
-                    // `str(xs)` refuses a container for the same reason the
-                    // f-string arms above do.
+                    // Keep str()'s supported tags in sync with runtime dispatch.
                     if matches!(builtin, ir::Builtin::Str) && !can_stringify(state, tags.tag(args[0]))
                     {
                         return Err(format!("str() of a {:?}", tags.tag(args[0])));
@@ -7776,6 +7773,10 @@ fn emit_inst<'ctx>(
         ir::Inst::Catch { dst } => {
             values.insert(*dst, emit_catch_current(state)?);
         }
+        ir::Inst::ExcPush { dst, exc } => {
+            let exception = lookup(values, *exc, &func.name)?;
+            values.insert(*dst, emit_push_exception(state, exception)?);
+        }
         // A class is a compile-time code, and keeping it a *constant* matters
         // downstream: the message rendering asks whether the code is KeyError,
         // which only a constant can answer.
@@ -7811,7 +7812,7 @@ fn emit_inst<'ctx>(
             let raised = tagged_by(lookup(values, *exc, &func.name)?, tags, *exc);
             emit_raise_value(state, scratch, raised)?;
         }
-        ir::Inst::Reraise => emit_reraise_current(state)?,
+        ir::Inst::Reraise => emit_reraise_current(state, scratch)?,
         ir::Inst::ExcMatches { dst, exc, cls } => {
             let exception = tagged_by(lookup(values, *exc, &func.name)?, tags, *exc);
             let class = tagged_by(lookup(values, *cls, &func.name)?, tags, *cls);
@@ -7825,7 +7826,8 @@ fn emit_inst<'ctx>(
                 RuntimeValue::new(as_float, tag_const(state, TAG_BOOL)),
             );
         }
-        ir::Inst::ExcHandled => {
+        ir::Inst::ExcHandled { previous } => {
+            let previous = lookup(values, *previous, &func.name)?;
             store_exc_type(state, state.i32_type.const_zero())?;
             // The handler finished, and at the sites `handled_exceptions`
             // accepted that is where the instance dies -- MEMORY.md's first
@@ -7834,8 +7836,9 @@ fn emit_inst<'ctx>(
             // currently-handled slot; the proof that nothing else names it is
             // in `escape.rs`.
             if released_exceptions.contains(&(block_id, inst_index)) {
-                emit_release_handled_exception(state)?;
+                emit_release_handled_exception(state, previous)?;
             }
+            emit_restore_exception(state, previous)?;
         }
     }
     Ok(())

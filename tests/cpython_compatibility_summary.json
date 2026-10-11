@@ -1,0 +1,3822 @@
+{
+  "blocked_imports": {
+    "_compat_pickle": 1,
+    "_compression": 1,
+    "_imp": 1,
+    "_locale": 1,
+    "array": 4,
+    "ast": 5,
+    "asyncio": 3,
+    "atexit": 1,
+    "base64": 4,
+    "bdb": 1,
+    "binascii": 1,
+    "bisect": 1,
+    "builtins": 7,
+    "calendar": 2,
+    "cmd": 1,
+    "collections": 12,
+    "collections.abc": 4,
+    "compileall": 1,
+    "concurrent.futures": 1,
+    "contextlib": 19,
+    "copy": 16,
+    "copyreg": 1,
+    "dataclasses": 1,
+    "datetime": 1,
+    "decimal": 1,
+    "difflib": 1,
+    "dis": 6,
+    "doctest": 11,
+    "errno": 11,
+    "faulthandler": 1,
+    "filecmp": 1,
+    "ftplib": 1,
+    "functools": 6,
+    "gc": 5,
+    "getpass": 1,
+    "glob": 2,
+    "graphlib": 1,
+    "hashlib": 1,
+    "html": 1,
+    "html.parser": 1,
+    "importlib": 1,
+    "importlib.machinery": 3,
+    "inspect": 3,
+    "io": 13,
+    "itertools": 2,
+    "json": 1,
+    "keyword": 1,
+    "linecache": 1,
+    "locale": 3,
+    "logging": 1,
+    "marshal": 1,
+    "multiprocessing": 1,
+    "netrc": 1,
+    "operator": 2,
+    "pickle": 5,
+    "platform": 1,
+    "poplib": 1,
+    "pstats": 1,
+    "queue": 1,
+    "secrets": 1,
+    "select": 2,
+    "shutil": 3,
+    "signal": 1,
+    "socket": 2,
+    "stat": 3,
+    "subprocess": 4,
+    "symtable": 1,
+    "sysconfig": 1,
+    "tempfile": 3,
+    "test": 33,
+    "test.support": 22,
+    "test.support.bytecode_helper": 1,
+    "test.support.import_helper": 1,
+    "test.support.os_helper": 3,
+    "textwrap": 4,
+    "timeit": 1,
+    "tomllib": 1,
+    "types": 1,
+    "unicodedata": 1,
+    "unittest": 125,
+    "urllib.request": 1,
+    "warnings": 1,
+    "webbrowser": 1,
+    "xml.sax": 1,
+    "xmlrpc.server": 1
+  },
+  "by_file": {
+    "Lib/idlelib/idle_test/test_autocomplete.py": {
+      "adapter_blocked": 14
+    },
+    "Lib/idlelib/idle_test/test_autocomplete_w.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/idlelib/idle_test/test_autoexpand.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/idlelib/idle_test/test_browser.py": {
+      "adapter_blocked": 21
+    },
+    "Lib/idlelib/idle_test/test_calltip.py": {
+      "adapter_blocked": 22
+    },
+    "Lib/idlelib/idle_test/test_calltip_w.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/idlelib/idle_test/test_codecontext.py": {
+      "adapter_blocked": 13
+    },
+    "Lib/idlelib/idle_test/test_colorizer.py": {
+      "adapter_blocked": 22
+    },
+    "Lib/idlelib/idle_test/test_config.py": {
+      "adapter_blocked": 50
+    },
+    "Lib/idlelib/idle_test/test_config_key.py": {
+      "adapter_blocked": 17
+    },
+    "Lib/idlelib/idle_test/test_configdialog.py": {
+      "adapter_blocked": 68
+    },
+    "Lib/idlelib/idle_test/test_debugger.py": {
+      "adapter_blocked": 21
+    },
+    "Lib/idlelib/idle_test/test_debugger_r.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/idlelib/idle_test/test_debugobj.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/idlelib/idle_test/test_debugobj_r.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/idlelib/idle_test/test_delegator.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/idlelib/idle_test/test_editmenu.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/idlelib/idle_test/test_editor.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/idlelib/idle_test/test_filelist.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/idlelib/idle_test/test_format.py": {
+      "adapter_blocked": 25
+    },
+    "Lib/idlelib/idle_test/test_grep.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/idlelib/idle_test/test_help.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/idlelib/idle_test/test_help_about.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/idlelib/idle_test/test_history.py": {
+      "adapter_blocked": 13
+    },
+    "Lib/idlelib/idle_test/test_hyperparser.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/idlelib/idle_test/test_iomenu.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/idlelib/idle_test/test_macosx.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/idlelib/idle_test/test_mainmenu.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/idlelib/idle_test/test_multicall.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/idlelib/idle_test/test_outwin.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/idlelib/idle_test/test_parenmatch.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/idlelib/idle_test/test_pathbrowser.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/idlelib/idle_test/test_percolator.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/idlelib/idle_test/test_pyparse.py": {
+      "adapter_blocked": 16
+    },
+    "Lib/idlelib/idle_test/test_pyshell.py": {
+      "adapter_blocked": 10
+    },
+    "Lib/idlelib/idle_test/test_query.py": {
+      "adapter_blocked": 34
+    },
+    "Lib/idlelib/idle_test/test_redirector.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/idlelib/idle_test/test_replace.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/idlelib/idle_test/test_rpc.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/idlelib/idle_test/test_run.py": {
+      "adapter_blocked": 21
+    },
+    "Lib/idlelib/idle_test/test_runscript.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/idlelib/idle_test/test_scrolledlist.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/idlelib/idle_test/test_search.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/idlelib/idle_test/test_searchbase.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/idlelib/idle_test/test_searchengine.py": {
+      "adapter_blocked": 12
+    },
+    "Lib/idlelib/idle_test/test_sidebar.py": {
+      "adapter_blocked": 25
+    },
+    "Lib/idlelib/idle_test/test_squeezer.py": {
+      "adapter_blocked": 24
+    },
+    "Lib/idlelib/idle_test/test_stackviewer.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/idlelib/idle_test/test_statusbar.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/idlelib/idle_test/test_text.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/idlelib/idle_test/test_textview.py": {
+      "adapter_blocked": 14
+    },
+    "Lib/idlelib/idle_test/test_tooltip.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/idlelib/idle_test/test_tree.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/idlelib/idle_test/test_undo.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/idlelib/idle_test/test_util.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/idlelib/idle_test/test_warning.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/idlelib/idle_test/test_window.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/idlelib/idle_test/test_zoomheight.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/idlelib/idle_test/test_zzdummy.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/_test_atexit.py": {
+      "adapter_blocked": 10
+    },
+    "Lib/test/_test_eintr.py": {
+      "adapter_blocked": 24
+    },
+    "Lib/test/_test_embed_set_config.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/_test_embed_structseq.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/_test_multiprocessing.py": {
+      "adapter_blocked": 222
+    },
+    "Lib/test/archiver_tests.py": {
+      "adapter_blocked": 12
+    },
+    "Lib/test/audiotests.py": {
+      "adapter_blocked": 20
+    },
+    "Lib/test/datetimetester.py": {
+      "adapter_blocked": 273
+    },
+    "Lib/test/fork_wait.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/list_tests.py": {
+      "adapter_blocked": 27
+    },
+    "Lib/test/lock_tests.py": {
+      "adapter_blocked": 61
+    },
+    "Lib/test/mapping_tests.py": {
+      "adapter_blocked": 38
+    },
+    "Lib/test/multibytecodec_support.py": {
+      "adapter_blocked": 21
+    },
+    "Lib/test/pickletester.py": {
+      "adapter_blocked": 186,
+      "compile_rejected": 1
+    },
+    "Lib/test/regrtestdata/import_from_tests/test_regrtest_a.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/regrtestdata/import_from_tests/test_regrtest_b/__init__.py": {
+      "reference_blocked": 1
+    },
+    "Lib/test/regrtestdata/import_from_tests/test_regrtest_c.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/seq_tests.py": {
+      "adapter_blocked": 20
+    },
+    "Lib/test/signalinterproctester.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/string_tests.py": {
+      "adapter_blocked": 60
+    },
+    "Lib/test/test___all__.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test__locale.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test__opcode.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test__osx_support.py": {
+      "adapter_blocked": 16
+    },
+    "Lib/test/test__xxinterpchannels.py": {
+      "adapter_blocked": 61
+    },
+    "Lib/test/test__xxsubinterpreters.py": {
+      "adapter_blocked": 69
+    },
+    "Lib/test/test_abstract_numbers.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_aifc.py": {
+      "adapter_blocked": 26
+    },
+    "Lib/test/test_argparse.py": {
+      "adapter_blocked": 187
+    },
+    "Lib/test/test_array.py": {
+      "adapter_blocked": 88,
+      "compile_rejected": 3
+    },
+    "Lib/test/test_asdl_parser.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_ast.py": {
+      "adapter_blocked": 162
+    },
+    "Lib/test/test_asyncgen.py": {
+      "adapter_blocked": 67
+    },
+    "Lib/test/test_asyncio/test_base_events.py": {
+      "adapter_blocked": 110
+    },
+    "Lib/test/test_asyncio/test_buffered_proto.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_asyncio/test_context.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_asyncio/test_eager_task_factory.py": {
+      "adapter_blocked": 14
+    },
+    "Lib/test/test_asyncio/test_events.py": {
+      "adapter_blocked": 105
+    },
+    "Lib/test/test_asyncio/test_futures.py": {
+      "adapter_blocked": 54
+    },
+    "Lib/test/test_asyncio/test_locks.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_asyncio/test_pep492.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_asyncio/test_proactor_events.py": {
+      "adapter_blocked": 80
+    },
+    "Lib/test/test_asyncio/test_protocols.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_asyncio/test_queues.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_asyncio/test_runners.py": {
+      "adapter_blocked": 28
+    },
+    "Lib/test/test_asyncio/test_selector_events.py": {
+      "adapter_blocked": 121
+    },
+    "Lib/test/test_asyncio/test_sendfile.py": {
+      "adapter_blocked": 20
+    },
+    "Lib/test/test_asyncio/test_server.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_asyncio/test_sock_lowlevel.py": {
+      "adapter_blocked": 13
+    },
+    "Lib/test/test_asyncio/test_ssl.py": {
+      "adapter_blocked": 22
+    },
+    "Lib/test/test_asyncio/test_sslproto.py": {
+      "adapter_blocked": 22
+    },
+    "Lib/test/test_asyncio/test_streams.py": {
+      "adapter_blocked": 68
+    },
+    "Lib/test/test_asyncio/test_subprocess.py": {
+      "adapter_blocked": 36
+    },
+    "Lib/test/test_asyncio/test_tasks.py": {
+      "adapter_blocked": 155
+    },
+    "Lib/test/test_asyncio/test_transports.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_asyncio/test_unix_events.py": {
+      "adapter_blocked": 109
+    },
+    "Lib/test/test_asyncio/test_windows_events.py": {
+      "adapter_blocked": 14
+    },
+    "Lib/test/test_asyncio/test_windows_utils.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_atexit.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_audioop.py": {
+      "adapter_blocked": 31
+    },
+    "Lib/test/test_audit.py": {
+      "adapter_blocked": 23
+    },
+    "Lib/test/test_augassign.py": {
+      "adapter_blocked": 2,
+      "compile_rejected": 1,
+      "native_pass": 3,
+      "runtime_unsupported": 1
+    },
+    "Lib/test/test_base64.py": {
+      "adapter_blocked": 35
+    },
+    "Lib/test/test_baseexception.py": {
+      "adapter_blocked": 10,
+      "compile_rejected": 1
+    },
+    "Lib/test/test_bdb.py": {
+      "adapter_blocked": 34
+    },
+    "Lib/test/test_bigaddrspace.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_bigmem.py": {
+      "adapter_blocked": 96
+    },
+    "Lib/test/test_binascii.py": {
+      "adapter_blocked": 19
+    },
+    "Lib/test/test_binop.py": {
+      "adapter_blocked": 12
+    },
+    "Lib/test/test_bisect.py": {
+      "adapter_blocked": 23
+    },
+    "Lib/test/test_bool.py": {
+      "adapter_blocked": 6,
+      "compile_rejected": 20,
+      "native_pass": 5
+    },
+    "Lib/test/test_buffer.py": {
+      "adapter_blocked": 80,
+      "compile_rejected": 9
+    },
+    "Lib/test/test_bufio.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_builtin.py": {
+      "adapter_blocked": 78,
+      "compile_rejected": 34,
+      "native_pass": 2
+    },
+    "Lib/test/test_bytes.py": {
+      "adapter_blocked": 98,
+      "compile_rejected": 32
+    },
+    "Lib/test/test_bz2.py": {
+      "adapter_blocked": 101
+    },
+    "Lib/test/test_c_locale_coercion.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_calendar.py": {
+      "adapter_blocked": 73
+    },
+    "Lib/test/test_call.py": {
+      "adapter_blocked": 88,
+      "compile_rejected": 1
+    },
+    "Lib/test/test_capi/test_abstract.py": {
+      "adapter_blocked": 40
+    },
+    "Lib/test/test_capi/test_bytearray.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_capi/test_bytes.py": {
+      "adapter_blocked": 12
+    },
+    "Lib/test/test_capi/test_codecs.py": {
+      "adapter_blocked": 22
+    },
+    "Lib/test/test_capi/test_complex.py": {
+      "adapter_blocked": 14
+    },
+    "Lib/test/test_capi/test_dict.py": {
+      "adapter_blocked": 22
+    },
+    "Lib/test/test_capi/test_eval_code_ex.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_capi/test_exceptions.py": {
+      "adapter_blocked": 16
+    },
+    "Lib/test/test_capi/test_float.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_capi/test_getargs.py": {
+      "adapter_blocked": 75
+    },
+    "Lib/test/test_capi/test_immortal.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_capi/test_list.py": {
+      "adapter_blocked": 16
+    },
+    "Lib/test/test_capi/test_long.py": {
+      "adapter_blocked": 21
+    },
+    "Lib/test/test_capi/test_mem.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_capi/test_misc.py": {
+      "adapter_blocked": 102
+    },
+    "Lib/test/test_capi/test_set.py": {
+      "adapter_blocked": 15
+    },
+    "Lib/test/test_capi/test_structmembers.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_capi/test_sys.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_capi/test_unicode.py": {
+      "adapter_blocked": 47
+    },
+    "Lib/test/test_capi/test_watchers.py": {
+      "adapter_blocked": 51
+    },
+    "Lib/test/test_cgi.py": {
+      "adapter_blocked": 23
+    },
+    "Lib/test/test_cgitb.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_charmapcodec.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_class.py": {
+      "adapter_blocked": 19
+    },
+    "Lib/test/test_clinic.py": {
+      "adapter_blocked": 157
+    },
+    "Lib/test/test_cmath.py": {
+      "adapter_blocked": 22
+    },
+    "Lib/test/test_cmd.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_cmd_line.py": {
+      "adapter_blocked": 55
+    },
+    "Lib/test/test_cmd_line_script.py": {
+      "adapter_blocked": 47
+    },
+    "Lib/test/test_code.py": {
+      "adapter_blocked": 22,
+      "compile_rejected": 6
+    },
+    "Lib/test/test_code_module.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_codeccallbacks.py": {
+      "adapter_blocked": 35,
+      "compile_rejected": 4
+    },
+    "Lib/test/test_codecencodings_iso2022.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_codecs.py": {
+      "adapter_blocked": 182,
+      "compile_rejected": 12
+    },
+    "Lib/test/test_codeop.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_collections.py": {
+      "adapter_blocked": 58,
+      "compile_rejected": 41
+    },
+    "Lib/test/test_colorsys.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_compare.py": {
+      "adapter_blocked": 16
+    },
+    "Lib/test/test_compile.py": {
+      "adapter_blocked": 126,
+      "compile_rejected": 17,
+      "native_pass": 5
+    },
+    "Lib/test/test_compileall.py": {
+      "adapter_blocked": 69
+    },
+    "Lib/test/test_compiler_assemble.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_compiler_codegen.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_complex.py": {
+      "adapter_blocked": 20,
+      "compile_rejected": 13,
+      "native_pass": 1
+    },
+    "Lib/test/test_concurrent_futures/executor.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_concurrent_futures/test_as_completed.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_concurrent_futures/test_deadlock.py": {
+      "adapter_blocked": 16
+    },
+    "Lib/test/test_concurrent_futures/test_future.py": {
+      "adapter_blocked": 20
+    },
+    "Lib/test/test_concurrent_futures/test_init.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_concurrent_futures/test_process_pool.py": {
+      "adapter_blocked": 12
+    },
+    "Lib/test/test_concurrent_futures/test_shutdown.py": {
+      "adapter_blocked": 18
+    },
+    "Lib/test/test_concurrent_futures/test_thread_pool.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_concurrent_futures/test_wait.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_configparser.py": {
+      "adapter_blocked": 82
+    },
+    "Lib/test/test_contains.py": {
+      "adapter_blocked": 3,
+      "compile_rejected": 1
+    },
+    "Lib/test/test_context.py": {
+      "adapter_blocked": 43
+    },
+    "Lib/test/test_contextlib.py": {
+      "adapter_blocked": 83,
+      "compile_rejected": 1
+    },
+    "Lib/test/test_contextlib_async.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_copy.py": {
+      "adapter_blocked": 41,
+      "compile_rejected": 35
+    },
+    "Lib/test/test_copyreg.py": {
+      "adapter_blocked": 5,
+      "compile_rejected": 1
+    },
+    "Lib/test/test_coroutines.py": {
+      "adapter_blocked": 89,
+      "compile_rejected": 8
+    },
+    "Lib/test/test_cppext/__init__.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_cprofile.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_crashers.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_crypt.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_csv.py": {
+      "adapter_blocked": 119,
+      "compile_rejected": 7
+    },
+    "Lib/test/test_ctypes/test_anon.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_ctypes/test_array_in_pointer.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_ctypes/test_arrays.py": {
+      "adapter_blocked": 15
+    },
+    "Lib/test/test_ctypes/test_as_parameter.py": {
+      "adapter_blocked": 10
+    },
+    "Lib/test/test_ctypes/test_bitfields.py": {
+      "adapter_blocked": 19
+    },
+    "Lib/test/test_ctypes/test_buffers.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_ctypes/test_bytes.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_ctypes/test_byteswap.py": {
+      "adapter_blocked": 15
+    },
+    "Lib/test/test_ctypes/test_callbacks.py": {
+      "adapter_blocked": 28
+    },
+    "Lib/test/test_ctypes/test_cast.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_ctypes/test_cfuncs.py": {
+      "adapter_blocked": 28
+    },
+    "Lib/test/test_ctypes/test_checkretval.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_ctypes/test_delattr.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_ctypes/test_errno.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_ctypes/test_find.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_ctypes/test_frombuffer.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_ctypes/test_funcptr.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_ctypes/test_functions.py": {
+      "adapter_blocked": 23
+    },
+    "Lib/test/test_ctypes/test_incomplete.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_ctypes/test_init.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_ctypes/test_internals.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_ctypes/test_keeprefs.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_ctypes/test_libc.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_ctypes/test_loading.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_ctypes/test_macholib.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_ctypes/test_memfunctions.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_ctypes/test_numbers.py": {
+      "adapter_blocked": 16
+    },
+    "Lib/test/test_ctypes/test_objects.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_ctypes/test_parameters.py": {
+      "adapter_blocked": 15
+    },
+    "Lib/test/test_ctypes/test_pep3118.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_ctypes/test_pickling.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_ctypes/test_pointers.py": {
+      "adapter_blocked": 15
+    },
+    "Lib/test/test_ctypes/test_prototypes.py": {
+      "adapter_blocked": 10
+    },
+    "Lib/test/test_ctypes/test_python_api.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_ctypes/test_random_things.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_ctypes/test_refcounts.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_ctypes/test_repr.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_ctypes/test_returnfuncptrs.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_ctypes/test_simplesubclasses.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_ctypes/test_sizes.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_ctypes/test_slicing.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_ctypes/test_stringptr.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_ctypes/test_strings.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_ctypes/test_struct_fields.py": {
+      "adapter_blocked": 10
+    },
+    "Lib/test/test_ctypes/test_structures.py": {
+      "adapter_blocked": 36
+    },
+    "Lib/test/test_ctypes/test_unaligned_structures.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_ctypes/test_unicode.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_ctypes/test_values.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_ctypes/test_varsize_struct.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_ctypes/test_win32.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_ctypes/test_wintypes.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_curses.py": {
+      "adapter_blocked": 79
+    },
+    "Lib/test/test_dataclasses/__init__.py": {
+      "adapter_blocked": 234
+    },
+    "Lib/test/test_dbm.py": {
+      "adapter_blocked": 15
+    },
+    "Lib/test/test_dbm_dumb.py": {
+      "adapter_blocked": 24
+    },
+    "Lib/test/test_dbm_gnu.py": {
+      "adapter_blocked": 17
+    },
+    "Lib/test/test_dbm_ndbm.py": {
+      "adapter_blocked": 15
+    },
+    "Lib/test/test_decimal.py": {
+      "adapter_blocked": 200
+    },
+    "Lib/test/test_decorators.py": {
+      "adapter_blocked": 11,
+      "compile_rejected": 7
+    },
+    "Lib/test/test_defaultdict.py": {
+      "adapter_blocked": 4,
+      "compile_rejected": 7
+    },
+    "Lib/test/test_deque.py": {
+      "adapter_blocked": 28,
+      "compile_rejected": 34
+    },
+    "Lib/test/test_descr.py": {
+      "adapter_blocked": 124,
+      "compile_rejected": 30
+    },
+    "Lib/test/test_devpoll.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_dict.py": {
+      "adapter_blocked": 43,
+      "behavior_mismatch": 4,
+      "compile_rejected": 31,
+      "internal_error": 1,
+      "native_pass": 4
+    },
+    "Lib/test/test_dict_version.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_dictcomps.py": {
+      "adapter_blocked": 3,
+      "compile_rejected": 1,
+      "native_pass": 5
+    },
+    "Lib/test/test_dictviews.py": {
+      "adapter_blocked": 1,
+      "behavior_mismatch": 1,
+      "compile_rejected": 12,
+      "native_pass": 2
+    },
+    "Lib/test/test_difflib.py": {
+      "adapter_blocked": 31
+    },
+    "Lib/test/test_dis.py": {
+      "adapter_blocked": 74
+    },
+    "Lib/test/test_doctest/test_doctest.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_doctest/test_doctest2.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_docxmlrpc.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_dtrace.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_dynamic.py": {
+      "adapter_blocked": 10,
+      "compile_rejected": 1
+    },
+    "Lib/test/test_dynamicclassattribute.py": {
+      "adapter_blocked": 11,
+      "compile_rejected": 1
+    },
+    "Lib/test/test_eintr.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_email/test__encoded_words.py": {
+      "adapter_blocked": 39
+    },
+    "Lib/test/test_email/test__header_value_parser.py": {
+      "adapter_blocked": 326
+    },
+    "Lib/test/test_email/test_asian_codecs.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_email/test_contentmanager.py": {
+      "adapter_blocked": 53
+    },
+    "Lib/test/test_email/test_defect_handling.py": {
+      "adapter_blocked": 13
+    },
+    "Lib/test/test_email/test_email.py": {
+      "adapter_blocked": 484
+    },
+    "Lib/test/test_email/test_generator.py": {
+      "adapter_blocked": 10
+    },
+    "Lib/test/test_email/test_headerregistry.py": {
+      "adapter_blocked": 80
+    },
+    "Lib/test/test_email/test_message.py": {
+      "adapter_blocked": 28
+    },
+    "Lib/test/test_email/test_parser.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_email/test_policy.py": {
+      "adapter_blocked": 32
+    },
+    "Lib/test/test_email/test_utils.py": {
+      "adapter_blocked": 22
+    },
+    "Lib/test/test_email/torture_test.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_embed.py": {
+      "adapter_blocked": 72
+    },
+    "Lib/test/test_ensurepip.py": {
+      "adapter_blocked": 30
+    },
+    "Lib/test/test_enum.py": {
+      "adapter_blocked": 240,
+      "compile_rejected": 19
+    },
+    "Lib/test/test_enumerate.py": {
+      "adapter_blocked": 18,
+      "compile_rejected": 3
+    },
+    "Lib/test/test_eof.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_epoll.py": {
+      "adapter_blocked": 10
+    },
+    "Lib/test/test_errno.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_except_star.py": {
+      "adapter_blocked": 53,
+      "compile_rejected": 6
+    },
+    "Lib/test/test_exception_group.py": {
+      "adapter_blocked": 37,
+      "compile_rejected": 13
+    },
+    "Lib/test/test_exception_hierarchy.py": {
+      "adapter_blocked": 14,
+      "compile_rejected": 2
+    },
+    "Lib/test/test_exception_variations.py": {
+      "compile_rejected": 9,
+      "native_pass": 21
+    },
+    "Lib/test/test_exceptions.py": {
+      "adapter_blocked": 62,
+      "behavior_mismatch": 2,
+      "compile_rejected": 32
+    },
+    "Lib/test/test_faulthandler.py": {
+      "adapter_blocked": 45
+    },
+    "Lib/test/test_fcntl.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_file.py": {
+      "adapter_blocked": 17
+    },
+    "Lib/test/test_file_eintr.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_filecmp.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_fileinput.py": {
+      "adapter_blocked": 57
+    },
+    "Lib/test/test_fileio.py": {
+      "adapter_blocked": 48
+    },
+    "Lib/test/test_fileutils.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_finalization.py": {
+      "adapter_blocked": 19
+    },
+    "Lib/test/test_float.py": {
+      "adapter_blocked": 34,
+      "compile_rejected": 16
+    },
+    "Lib/test/test_flufl.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_fnmatch.py": {
+      "adapter_blocked": 15,
+      "reference_blocked": 2
+    },
+    "Lib/test/test_fork1.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_format.py": {
+      "adapter_blocked": 16,
+      "compile_rejected": 2
+    },
+    "Lib/test/test_fractions.py": {
+      "adapter_blocked": 40
+    },
+    "Lib/test/test_frame.py": {
+      "adapter_blocked": 17,
+      "compile_rejected": 3
+    },
+    "Lib/test/test_frozen.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_fstring.py": {
+      "adapter_blocked": 51,
+      "behavior_mismatch": 1,
+      "compile_rejected": 13,
+      "native_pass": 18
+    },
+    "Lib/test/test_ftplib.py": {
+      "adapter_blocked": 56
+    },
+    "Lib/test/test_funcattrs.py": {
+      "adapter_blocked": 32,
+      "compile_rejected": 1
+    },
+    "Lib/test/test_functools.py": {
+      "adapter_blocked": 124,
+      "compile_rejected": 15
+    },
+    "Lib/test/test_future_stmt/test_future.py": {
+      "adapter_blocked": 22,
+      "compile_rejected": 2
+    },
+    "Lib/test/test_future_stmt/test_future_flags.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_future_stmt/test_future_multiple_features.py": {
+      "adapter_blocked": 1,
+      "compile_rejected": 1
+    },
+    "Lib/test/test_future_stmt/test_future_multiple_imports.py": {
+      "compile_rejected": 1
+    },
+    "Lib/test/test_future_stmt/test_future_single_import.py": {
+      "adapter_blocked": 2,
+      "native_pass": 1
+    },
+    "Lib/test/test_gc.py": {
+      "adapter_blocked": 47
+    },
+    "Lib/test/test_gdb/test_backtrace.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_gdb/test_cfunction.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_gdb/test_misc.py": {
+      "adapter_blocked": 13
+    },
+    "Lib/test/test_gdb/test_pretty_print.py": {
+      "adapter_blocked": 27
+    },
+    "Lib/test/test_generator_stop.py": {
+      "adapter_blocked": 1,
+      "compile_rejected": 1
+    },
+    "Lib/test/test_generators.py": {
+      "adapter_blocked": 19,
+      "compile_rejected": 12,
+      "reference_blocked": 1
+    },
+    "Lib/test/test_genericalias.py": {
+      "adapter_blocked": 14,
+      "compile_rejected": 16,
+      "reference_blocked": 1
+    },
+    "Lib/test/test_genericclass.py": {
+      "adapter_blocked": 4,
+      "compile_rejected": 18
+    },
+    "Lib/test/test_genericpath.py": {
+      "adapter_blocked": 37
+    },
+    "Lib/test/test_getopt.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_getpass.py": {
+      "adapter_blocked": 14
+    },
+    "Lib/test/test_getpath.py": {
+      "adapter_blocked": 24
+    },
+    "Lib/test/test_gettext.py": {
+      "adapter_blocked": 57
+    },
+    "Lib/test/test_glob.py": {
+      "adapter_blocked": 18
+    },
+    "Lib/test/test_global.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_grammar.py": {
+      "adapter_blocked": 59,
+      "compile_rejected": 10,
+      "native_pass": 9
+    },
+    "Lib/test/test_graphlib.py": {
+      "adapter_blocked": 15
+    },
+    "Lib/test/test_grp.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_gzip.py": {
+      "adapter_blocked": 70
+    },
+    "Lib/test/test_hash.py": {
+      "adapter_blocked": 18,
+      "compile_rejected": 1
+    },
+    "Lib/test/test_hashlib.py": {
+      "adapter_blocked": 78
+    },
+    "Lib/test/test_heapq.py": {
+      "adapter_blocked": 26
+    },
+    "Lib/test/test_hmac.py": {
+      "adapter_blocked": 28
+    },
+    "Lib/test/test_html.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_htmlparser.py": {
+      "adapter_blocked": 47
+    },
+    "Lib/test/test_http_cookiejar.py": {
+      "adapter_blocked": 77
+    },
+    "Lib/test/test_http_cookies.py": {
+      "adapter_blocked": 26
+    },
+    "Lib/test/test_httplib.py": {
+      "adapter_blocked": 124
+    },
+    "Lib/test/test_httpservers.py": {
+      "adapter_blocked": 76
+    },
+    "Lib/test/test_imaplib.py": {
+      "adapter_blocked": 56
+    },
+    "Lib/test/test_imghdr.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_import/__init__.py": {
+      "adapter_blocked": 101
+    },
+    "Lib/test/test_importlib/abc.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_importlib/builtin/test_finder.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_importlib/builtin/test_loader.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_importlib/extension/test_case_sensitivity.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_importlib/extension/test_finder.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_importlib/extension/test_loader.py": {
+      "adapter_blocked": 24
+    },
+    "Lib/test/test_importlib/extension/test_path_hook.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_importlib/frozen/test_finder.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_importlib/frozen/test_loader.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_importlib/import_/test___loader__.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_importlib/import_/test___package__.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_importlib/import_/test_api.py": {
+      "adapter_blocked": 12
+    },
+    "Lib/test/test_importlib/import_/test_caching.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_importlib/import_/test_fromlist.py": {
+      "adapter_blocked": 15
+    },
+    "Lib/test/test_importlib/import_/test_helpers.py": {
+      "adapter_blocked": 14
+    },
+    "Lib/test/test_importlib/import_/test_meta_path.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_importlib/import_/test_packages.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_importlib/import_/test_path.py": {
+      "adapter_blocked": 14
+    },
+    "Lib/test/test_importlib/import_/test_relative_imports.py": {
+      "adapter_blocked": 14
+    },
+    "Lib/test/test_importlib/resources/test_compatibilty_files.py": {
+      "adapter_blocked": 16
+    },
+    "Lib/test/test_importlib/resources/test_contents.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_importlib/resources/test_custom.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_importlib/resources/test_files.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_importlib/resources/test_open.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_importlib/resources/test_path.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_importlib/resources/test_read.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_importlib/resources/test_reader.py": {
+      "adapter_blocked": 15
+    },
+    "Lib/test/test_importlib/resources/test_resource.py": {
+      "adapter_blocked": 25
+    },
+    "Lib/test/test_importlib/resources/util.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_importlib/source/test_case_sensitivity.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_importlib/source/test_file_loader.py": {
+      "adapter_blocked": 40
+    },
+    "Lib/test/test_importlib/source/test_finder.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_importlib/source/test_path_hook.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_importlib/source/test_source_encoding.py": {
+      "adapter_blocked": 10
+    },
+    "Lib/test/test_importlib/test_abc.py": {
+      "adapter_blocked": 47
+    },
+    "Lib/test/test_importlib/test_api.py": {
+      "adapter_blocked": 26
+    },
+    "Lib/test/test_importlib/test_lazy.py": {
+      "adapter_blocked": 14
+    },
+    "Lib/test/test_importlib/test_locks.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_importlib/test_main.py": {
+      "adapter_blocked": 34
+    },
+    "Lib/test/test_importlib/test_metadata_api.py": {
+      "adapter_blocked": 35
+    },
+    "Lib/test/test_importlib/test_namespace_pkgs.py": {
+      "adapter_blocked": 29
+    },
+    "Lib/test/test_importlib/test_pkg_import.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_importlib/test_spec.py": {
+      "adapter_blocked": 54
+    },
+    "Lib/test/test_importlib/test_threaded_import.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_importlib/test_util.py": {
+      "adapter_blocked": 64
+    },
+    "Lib/test/test_importlib/test_windows.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_importlib/test_zip.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_index.py": {
+      "adapter_blocked": 20
+    },
+    "Lib/test/test_inspect/test_inspect.py": {
+      "adapter_blocked": 267
+    },
+    "Lib/test/test_int.py": {
+      "adapter_blocked": 24,
+      "compile_rejected": 9,
+      "native_pass": 1
+    },
+    "Lib/test/test_int_literal.py": {
+      "compile_rejected": 6
+    },
+    "Lib/test/test_interpreters.py": {
+      "adapter_blocked": 79
+    },
+    "Lib/test/test_io.py": {
+      "adapter_blocked": 277
+    },
+    "Lib/test/test_ioctl.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_ipaddress.py": {
+      "adapter_blocked": 147
+    },
+    "Lib/test/test_isinstance.py": {
+      "adapter_blocked": 14,
+      "compile_rejected": 9
+    },
+    "Lib/test/test_iter.py": {
+      "adapter_blocked": 44,
+      "behavior_mismatch": 2,
+      "compile_rejected": 10
+    },
+    "Lib/test/test_iterlen.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_itertools.py": {
+      "adapter_blocked": 136,
+      "compile_rejected": 2,
+      "native_pass": 1
+    },
+    "Lib/test/test_json/__init__.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_json/test_decode.py": {
+      "adapter_blocked": 12
+    },
+    "Lib/test/test_json/test_default.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_json/test_dump.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_json/test_encode_basestring_ascii.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_json/test_enum.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_json/test_fail.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_json/test_float.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_json/test_indent.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_json/test_pass1.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_json/test_pass2.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_json/test_pass3.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_json/test_recursion.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_json/test_scanstring.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_json/test_separators.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_json/test_speedups.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_json/test_tool.py": {
+      "adapter_blocked": 15
+    },
+    "Lib/test/test_json/test_unicode.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_keyword.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_keywordonlyarg.py": {
+      "adapter_blocked": 9,
+      "compile_rejected": 2
+    },
+    "Lib/test/test_kqueue.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_largefile.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_launcher.py": {
+      "adapter_blocked": 42
+    },
+    "Lib/test/test_lib2to3/data/py3_test_grammar.py": {
+      "adapter_blocked": 43,
+      "compile_rejected": 1,
+      "native_pass": 1
+    },
+    "Lib/test/test_lib2to3/test_all_fixers.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_lib2to3/test_fixers.py": {
+      "adapter_blocked": 452
+    },
+    "Lib/test/test_lib2to3/test_main.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_lib2to3/test_parser.py": {
+      "adapter_blocked": 106
+    },
+    "Lib/test/test_lib2to3/test_pytree.py": {
+      "adapter_blocked": 36
+    },
+    "Lib/test/test_lib2to3/test_refactor.py": {
+      "adapter_blocked": 20
+    },
+    "Lib/test/test_lib2to3/test_util.py": {
+      "adapter_blocked": 40
+    },
+    "Lib/test/test_linecache.py": {
+      "adapter_blocked": 19
+    },
+    "Lib/test/test_list.py": {
+      "adapter_blocked": 16
+    },
+    "Lib/test/test_listcomps.py": {
+      "adapter_blocked": 49,
+      "compile_rejected": 3
+    },
+    "Lib/test/test_lltrace.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_locale.py": {
+      "adapter_blocked": 53
+    },
+    "Lib/test/test_logging.py": {
+      "adapter_blocked": 227
+    },
+    "Lib/test/test_long.py": {
+      "adapter_blocked": 26,
+      "behavior_mismatch": 5,
+      "compile_rejected": 8,
+      "crash": 2,
+      "native_pass": 3
+    },
+    "Lib/test/test_longexp.py": {
+      "compile_rejected": 1
+    },
+    "Lib/test/test_lzma.py": {
+      "adapter_blocked": 121
+    },
+    "Lib/test/test_mailbox.py": {
+      "adapter_blocked": 145
+    },
+    "Lib/test/test_mailcap.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_marshal.py": {
+      "adapter_blocked": 64
+    },
+    "Lib/test/test_math.py": {
+      "adapter_blocked": 70,
+      "compile_rejected": 8
+    },
+    "Lib/test/test_math_property.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_memoryio.py": {
+      "adapter_blocked": 55
+    },
+    "Lib/test/test_memoryview.py": {
+      "adapter_blocked": 28,
+      "compile_rejected": 5
+    },
+    "Lib/test/test_mimetypes.py": {
+      "adapter_blocked": 23
+    },
+    "Lib/test/test_minidom.py": {
+      "adapter_blocked": 129
+    },
+    "Lib/test/test_mmap.py": {
+      "adapter_blocked": 46
+    },
+    "Lib/test/test_module/__init__.py": {
+      "adapter_blocked": 38,
+      "compile_rejected": 1
+    },
+    "Lib/test/test_modulefinder.py": {
+      "adapter_blocked": 17
+    },
+    "Lib/test/test_monitoring.py": {
+      "adapter_blocked": 66
+    },
+    "Lib/test/test_msilib.py": {
+      "adapter_blocked": 12
+    },
+    "Lib/test/test_multibytecodec.py": {
+      "adapter_blocked": 31,
+      "compile_rejected": 2
+    },
+    "Lib/test/test_multiprocessing_main_handling.py": {
+      "adapter_blocked": 13
+    },
+    "Lib/test/test_named_expressions.py": {
+      "adapter_blocked": 35,
+      "compile_rejected": 16,
+      "internal_error": 2,
+      "native_pass": 21
+    },
+    "Lib/test/test_netrc.py": {
+      "adapter_blocked": 22
+    },
+    "Lib/test/test_nis.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_nntplib.py": {
+      "adapter_blocked": 61
+    },
+    "Lib/test/test_ntpath.py": {
+      "adapter_blocked": 54
+    },
+    "Lib/test/test_numeric_tower.py": {
+      "adapter_blocked": 6,
+      "compile_rejected": 3
+    },
+    "Lib/test/test_opcache.py": {
+      "adapter_blocked": 4,
+      "compile_rejected": 23
+    },
+    "Lib/test/test_opcodes.py": {
+      "adapter_blocked": 3,
+      "compile_rejected": 5
+    },
+    "Lib/test/test_openpty.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_operator.py": {
+      "adapter_blocked": 47
+    },
+    "Lib/test/test_optparse.py": {
+      "adapter_blocked": 152
+    },
+    "Lib/test/test_ordered_dict.py": {
+      "adapter_blocked": 61
+    },
+    "Lib/test/test_os.py": {
+      "adapter_blocked": 266
+    },
+    "Lib/test/test_ossaudiodev.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_osx_env.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_pathlib.py": {
+      "adapter_blocked": 178
+    },
+    "Lib/test/test_patma.py": {
+      "adapter_blocked": 62,
+      "compile_rejected": 208,
+      "native_pass": 38,
+      "reference_blocked": 3
+    },
+    "Lib/test/test_pdb.py": {
+      "adapter_blocked": 44
+    },
+    "Lib/test/test_peepholer.py": {
+      "adapter_blocked": 58,
+      "behavior_mismatch": 1
+    },
+    "Lib/test/test_peg_generator/test_c_parser.py": {
+      "adapter_blocked": 25
+    },
+    "Lib/test/test_peg_generator/test_first_sets.py": {
+      "adapter_blocked": 21
+    },
+    "Lib/test/test_peg_generator/test_grammar_validator.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_peg_generator/test_pegen.py": {
+      "adapter_blocked": 48
+    },
+    "Lib/test/test_perf_profiler.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_perfmaps.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_pickle.py": {
+      "adapter_blocked": 10
+    },
+    "Lib/test/test_picklebuffer.py": {
+      "adapter_blocked": 7,
+      "compile_rejected": 2
+    },
+    "Lib/test/test_pickletools.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_pipes.py": {
+      "adapter_blocked": 14
+    },
+    "Lib/test/test_pkg.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_pkgutil.py": {
+      "adapter_blocked": 24
+    },
+    "Lib/test/test_platform.py": {
+      "adapter_blocked": 32
+    },
+    "Lib/test/test_plistlib.py": {
+      "adapter_blocked": 57
+    },
+    "Lib/test/test_poll.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_popen.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_poplib.py": {
+      "adapter_blocked": 31
+    },
+    "Lib/test/test_positional_only_arg.py": {
+      "adapter_blocked": 21,
+      "compile_rejected": 7
+    },
+    "Lib/test/test_posix.py": {
+      "adapter_blocked": 145
+    },
+    "Lib/test/test_posixpath.py": {
+      "adapter_blocked": 52
+    },
+    "Lib/test/test_pow.py": {
+      "adapter_blocked": 5,
+      "compile_rejected": 2
+    },
+    "Lib/test/test_pprint.py": {
+      "adapter_blocked": 44
+    },
+    "Lib/test/test_print.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_profile.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_property.py": {
+      "adapter_blocked": 25,
+      "compile_rejected": 2
+    },
+    "Lib/test/test_pstats.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_pty.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_pulldom.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_pwd.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_py_compile.py": {
+      "adapter_blocked": 19
+    },
+    "Lib/test/test_pyclbr.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_pydoc/test_pydoc.py": {
+      "adapter_blocked": 90
+    },
+    "Lib/test/test_pyexpat.py": {
+      "adapter_blocked": 42
+    },
+    "Lib/test/test_queue.py": {
+      "adapter_blocked": 16
+    },
+    "Lib/test/test_quopri.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_raise.py": {
+      "adapter_blocked": 13,
+      "behavior_mismatch": 4,
+      "compile_rejected": 15,
+      "native_pass": 4
+    },
+    "Lib/test/test_random.py": {
+      "adapter_blocked": 78,
+      "compile_rejected": 3
+    },
+    "Lib/test/test_range.py": {
+      "adapter_blocked": 11,
+      "behavior_mismatch": 1,
+      "compile_rejected": 15,
+      "native_pass": 1
+    },
+    "Lib/test/test_re.py": {
+      "adapter_blocked": 73,
+      "behavior_mismatch": 6,
+      "compile_rejected": 39,
+      "internal_error": 1,
+      "native_pass": 23,
+      "runtime_unsupported": 17
+    },
+    "Lib/test/test_readline.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_regrtest.py": {
+      "adapter_blocked": 112
+    },
+    "Lib/test/test_repl.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_reprlib.py": {
+      "adapter_blocked": 27
+    },
+    "Lib/test/test_resource.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_richcmp.py": {
+      "adapter_blocked": 8,
+      "compile_rejected": 2,
+      "native_pass": 1
+    },
+    "Lib/test/test_rlcompleter.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_robotparser.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_runpy.py": {
+      "adapter_blocked": 38
+    },
+    "Lib/test/test_sax.py": {
+      "adapter_blocked": 90
+    },
+    "Lib/test/test_sched.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_scope.py": {
+      "adapter_blocked": 14,
+      "behavior_mismatch": 3,
+      "compile_rejected": 16,
+      "native_pass": 7
+    },
+    "Lib/test/test_script_helper.py": {
+      "adapter_blocked": 10
+    },
+    "Lib/test/test_secrets.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_select.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_selectors.py": {
+      "adapter_blocked": 23
+    },
+    "Lib/test/test_set.py": {
+      "adapter_blocked": 201,
+      "compile_rejected": 2
+    },
+    "Lib/test/test_shelve.py": {
+      "adapter_blocked": 14
+    },
+    "Lib/test/test_shlex.py": {
+      "adapter_blocked": 18
+    },
+    "Lib/test/test_shutil.py": {
+      "adapter_blocked": 162
+    },
+    "Lib/test/test_signal.py": {
+      "adapter_blocked": 57
+    },
+    "Lib/test/test_site.py": {
+      "adapter_blocked": 35
+    },
+    "Lib/test/test_slice.py": {
+      "adapter_blocked": 2,
+      "compile_rejected": 9
+    },
+    "Lib/test/test_smtplib.py": {
+      "adapter_blocked": 72
+    },
+    "Lib/test/test_smtpnet.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_sndhdr.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_socket.py": {
+      "adapter_blocked": 328
+    },
+    "Lib/test/test_socketserver.py": {
+      "adapter_blocked": 27
+    },
+    "Lib/test/test_sort.py": {
+      "adapter_blocked": 14,
+      "compile_rejected": 5,
+      "native_pass": 1
+    },
+    "Lib/test/test_source_encoding.py": {
+      "adapter_blocked": 24,
+      "compile_rejected": 6
+    },
+    "Lib/test/test_spwd.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_sqlite3/test_backup.py": {
+      "adapter_blocked": 15
+    },
+    "Lib/test/test_sqlite3/test_cli.py": {
+      "adapter_blocked": 14
+    },
+    "Lib/test/test_sqlite3/test_dbapi.py": {
+      "adapter_blocked": 185
+    },
+    "Lib/test/test_sqlite3/test_dump.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_sqlite3/test_factory.py": {
+      "adapter_blocked": 24
+    },
+    "Lib/test/test_sqlite3/test_hooks.py": {
+      "adapter_blocked": 21
+    },
+    "Lib/test/test_sqlite3/test_regression.py": {
+      "adapter_blocked": 38
+    },
+    "Lib/test/test_sqlite3/test_transactions.py": {
+      "adapter_blocked": 47
+    },
+    "Lib/test/test_sqlite3/test_types.py": {
+      "adapter_blocked": 48
+    },
+    "Lib/test/test_sqlite3/test_userfunctions.py": {
+      "adapter_blocked": 62
+    },
+    "Lib/test/test_ssl.py": {
+      "adapter_blocked": 183
+    },
+    "Lib/test/test_stable_abi_ctypes.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_startfile.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_stat.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_statistics.py": {
+      "adapter_blocked": 189,
+      "compile_rejected": 38
+    },
+    "Lib/test/test_strftime.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_string.py": {
+      "adapter_blocked": 18,
+      "compile_rejected": 20
+    },
+    "Lib/test/test_string_literals.py": {
+      "adapter_blocked": 19
+    },
+    "Lib/test/test_stringprep.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_strptime.py": {
+      "adapter_blocked": 51
+    },
+    "Lib/test/test_strtod.py": {
+      "adapter_blocked": 8,
+      "native_pass": 1
+    },
+    "Lib/test/test_struct.py": {
+      "adapter_blocked": 19,
+      "compile_rejected": 19
+    },
+    "Lib/test/test_structseq.py": {
+      "adapter_blocked": 17
+    },
+    "Lib/test/test_subclassinit.py": {
+      "adapter_blocked": 9,
+      "compile_rejected": 8
+    },
+    "Lib/test/test_subprocess.py": {
+      "adapter_blocked": 236
+    },
+    "Lib/test/test_sunau.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_sundry.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_super.py": {
+      "adapter_blocked": 34
+    },
+    "Lib/test/test_support.py": {
+      "adapter_blocked": 49
+    },
+    "Lib/test/test_symtable.py": {
+      "adapter_blocked": 27
+    },
+    "Lib/test/test_syntax.py": {
+      "adapter_blocked": 34,
+      "compile_rejected": 1
+    },
+    "Lib/test/test_sys.py": {
+      "adapter_blocked": 65,
+      "compile_rejected": 7
+    },
+    "Lib/test/test_sys_setprofile.py": {
+      "adapter_blocked": 28
+    },
+    "Lib/test/test_sys_settrace.py": {
+      "adapter_blocked": 160
+    },
+    "Lib/test/test_sysconfig.py": {
+      "adapter_blocked": 24
+    },
+    "Lib/test/test_syslog.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_tabnanny.py": {
+      "adapter_blocked": 20
+    },
+    "Lib/test/test_tarfile.py": {
+      "adapter_blocked": 241
+    },
+    "Lib/test/test_tcl.py": {
+      "adapter_blocked": 42
+    },
+    "Lib/test/test_telnetlib.py": {
+      "adapter_blocked": 19
+    },
+    "Lib/test/test_tempfile.py": {
+      "adapter_blocked": 105
+    },
+    "Lib/test/test_termios.py": {
+      "adapter_blocked": 18
+    },
+    "Lib/test/test_textwrap.py": {
+      "adapter_blocked": 66
+    },
+    "Lib/test/test_thread.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_threadedtempfile.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_threading.py": {
+      "adapter_blocked": 85
+    },
+    "Lib/test/test_threading_local.py": {
+      "adapter_blocked": 10
+    },
+    "Lib/test/test_threadsignals.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_time.py": {
+      "adapter_blocked": 59
+    },
+    "Lib/test/test_timeit.py": {
+      "adapter_blocked": 41
+    },
+    "Lib/test/test_timeout.py": {
+      "adapter_blocked": 14
+    },
+    "Lib/test/test_tix.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_tkinter/test_colorchooser.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_tkinter/test_font.py": {
+      "adapter_blocked": 14
+    },
+    "Lib/test/test_tkinter/test_geometry_managers.py": {
+      "adapter_blocked": 56
+    },
+    "Lib/test/test_tkinter/test_images.py": {
+      "adapter_blocked": 36
+    },
+    "Lib/test/test_tkinter/test_loadtk.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_tkinter/test_messagebox.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_tkinter/test_misc.py": {
+      "adapter_blocked": 39
+    },
+    "Lib/test/test_tkinter/test_simpledialog.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_tkinter/test_text.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_tkinter/test_variables.py": {
+      "adapter_blocked": 25
+    },
+    "Lib/test/test_tkinter/test_widgets.py": {
+      "adapter_blocked": 144
+    },
+    "Lib/test/test_tkinter/widget_tests.py": {
+      "adapter_blocked": 57
+    },
+    "Lib/test/test_tokenize.py": {
+      "adapter_blocked": 84
+    },
+    "Lib/test/test_tomllib/test_data.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_tomllib/test_error.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_tomllib/test_misc.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_tools/test_freeze.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_tools/test_i18n.py": {
+      "adapter_blocked": 31
+    },
+    "Lib/test/test_tools/test_makefile.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_tools/test_reindent.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_tools/test_sundry.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_trace.py": {
+      "adapter_blocked": 26
+    },
+    "Lib/test/test_traceback.py": {
+      "adapter_blocked": 163
+    },
+    "Lib/test/test_tracemalloc.py": {
+      "adapter_blocked": 48
+    },
+    "Lib/test/test_ttk/test_extensions.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_ttk/test_style.py": {
+      "adapter_blocked": 15
+    },
+    "Lib/test/test_ttk/test_widgets.py": {
+      "adapter_blocked": 93
+    },
+    "Lib/test/test_ttk_textonly.py": {
+      "adapter_blocked": 13
+    },
+    "Lib/test/test_tty.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_tuple.py": {
+      "adapter_blocked": 21
+    },
+    "Lib/test/test_turtle.py": {
+      "adapter_blocked": 34
+    },
+    "Lib/test/test_type_aliases.py": {
+      "adapter_blocked": 23,
+      "compile_rejected": 2
+    },
+    "Lib/test/test_type_annotations.py": {
+      "adapter_blocked": 6,
+      "compile_rejected": 4
+    },
+    "Lib/test/test_type_cache.py": {
+      "adapter_blocked": 7
+    },
+    "Lib/test/test_type_comments.py": {
+      "adapter_blocked": 16
+    },
+    "Lib/test/test_type_params.py": {
+      "adapter_blocked": 67,
+      "compile_rejected": 13
+    },
+    "Lib/test/test_typechecks.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_types.py": {
+      "adapter_blocked": 64,
+      "compile_rejected": 50,
+      "native_pass": 1
+    },
+    "Lib/test/test_typing.py": {
+      "adapter_blocked": 579,
+      "compile_rejected": 2
+    },
+    "Lib/test/test_ucn.py": {
+      "adapter_blocked": 13,
+      "compile_rejected": 1
+    },
+    "Lib/test/test_unary.py": {
+      "compile_rejected": 2,
+      "native_pass": 4
+    },
+    "Lib/test/test_unicode.py": {
+      "adapter_blocked": 99
+    },
+    "Lib/test/test_unicode_file.py": {
+      "adapter_blocked": 2
+    },
+    "Lib/test/test_unicode_file_functions.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_unicode_identifiers.py": {
+      "adapter_blocked": 1,
+      "compile_rejected": 2
+    },
+    "Lib/test/test_unicodedata.py": {
+      "adapter_blocked": 28,
+      "native_pass": 1
+    },
+    "Lib/test/test_unittest/_test_warnings.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_unittest/support.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_unittest/test_assertions.py": {
+      "adapter_blocked": 34
+    },
+    "Lib/test/test_unittest/test_async_case.py": {
+      "adapter_blocked": 13
+    },
+    "Lib/test/test_unittest/test_break.py": {
+      "adapter_blocked": 12
+    },
+    "Lib/test/test_unittest/test_case.py": {
+      "adapter_blocked": 103
+    },
+    "Lib/test/test_unittest/test_discovery.py": {
+      "adapter_blocked": 23
+    },
+    "Lib/test/test_unittest/test_functiontestcase.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_unittest/test_loader.py": {
+      "adapter_blocked": 84
+    },
+    "Lib/test/test_unittest/test_program.py": {
+      "adapter_blocked": 24
+    },
+    "Lib/test/test_unittest/test_result.py": {
+      "adapter_blocked": 57
+    },
+    "Lib/test/test_unittest/test_runner.py": {
+      "adapter_blocked": 50
+    },
+    "Lib/test/test_unittest/test_setups.py": {
+      "adapter_blocked": 17
+    },
+    "Lib/test/test_unittest/test_skipping.py": {
+      "adapter_blocked": 25
+    },
+    "Lib/test/test_unittest/test_suite.py": {
+      "adapter_blocked": 26
+    },
+    "Lib/test/test_unittest/testmock/testasync.py": {
+      "adapter_blocked": 73
+    },
+    "Lib/test/test_unittest/testmock/testcallable.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_unittest/testmock/testhelpers.py": {
+      "adapter_blocked": 78
+    },
+    "Lib/test/test_unittest/testmock/testmagicmethods.py": {
+      "adapter_blocked": 34
+    },
+    "Lib/test/test_unittest/testmock/testmock.py": {
+      "adapter_blocked": 140
+    },
+    "Lib/test/test_unittest/testmock/testpatch.py": {
+      "adapter_blocked": 110
+    },
+    "Lib/test/test_unittest/testmock/testsealable.py": {
+      "adapter_blocked": 19
+    },
+    "Lib/test/test_unittest/testmock/testsentinel.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_unittest/testmock/testwith.py": {
+      "adapter_blocked": 27
+    },
+    "Lib/test/test_univnewlines.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_unpack.py": {
+      "compile_rejected": 1
+    },
+    "Lib/test/test_unparse.py": {
+      "adapter_blocked": 69
+    },
+    "Lib/test/test_urllib.py": {
+      "adapter_blocked": 108
+    },
+    "Lib/test/test_urllib2.py": {
+      "adapter_blocked": 75
+    },
+    "Lib/test/test_urllib2_localnet.py": {
+      "adapter_blocked": 23
+    },
+    "Lib/test/test_urllib2net.py": {
+      "adapter_blocked": 15
+    },
+    "Lib/test/test_urllib_response.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_urllibnet.py": {
+      "adapter_blocked": 12
+    },
+    "Lib/test/test_urlparse.py": {
+      "adapter_blocked": 75
+    },
+    "Lib/test/test_userdict.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_userlist.py": {
+      "adapter_blocked": 9
+    },
+    "Lib/test/test_userstring.py": {
+      "adapter_blocked": 3
+    },
+    "Lib/test/test_utf8_mode.py": {
+      "adapter_blocked": 12
+    },
+    "Lib/test/test_utf8source.py": {
+      "adapter_blocked": 1,
+      "compile_rejected": 2
+    },
+    "Lib/test/test_uu.py": {
+      "adapter_blocked": 14
+    },
+    "Lib/test/test_uuid.py": {
+      "adapter_blocked": 37
+    },
+    "Lib/test/test_venv.py": {
+      "adapter_blocked": 27
+    },
+    "Lib/test/test_wait3.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_warnings/__init__.py": {
+      "adapter_blocked": 74
+    },
+    "Lib/test/test_wave.py": {
+      "adapter_blocked": 10
+    },
+    "Lib/test/test_weakref.py": {
+      "adapter_blocked": 104
+    },
+    "Lib/test/test_weakset.py": {
+      "adapter_blocked": 46
+    },
+    "Lib/test/test_webbrowser.py": {
+      "adapter_blocked": 34
+    },
+    "Lib/test/test_winconsoleio.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_winreg.py": {
+      "adapter_blocked": 24
+    },
+    "Lib/test/test_winsound.py": {
+      "adapter_blocked": 21
+    },
+    "Lib/test/test_with.py": {
+      "adapter_blocked": 48,
+      "compile_rejected": 2
+    },
+    "Lib/test/test_wmi.py": {
+      "adapter_blocked": 8
+    },
+    "Lib/test/test_wsgiref.py": {
+      "adapter_blocked": 35
+    },
+    "Lib/test/test_xdrlib.py": {
+      "adapter_blocked": 6
+    },
+    "Lib/test/test_xml_dom_minicompat.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_xml_etree.py": {
+      "adapter_blocked": 195
+    },
+    "Lib/test/test_xml_etree_c.py": {
+      "adapter_blocked": 19
+    },
+    "Lib/test/test_xmlrpc.py": {
+      "adapter_blocked": 93
+    },
+    "Lib/test/test_xmlrpc_net.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_xxlimited.py": {
+      "adapter_blocked": 11
+    },
+    "Lib/test/test_xxtestfuzz.py": {
+      "adapter_blocked": 1
+    },
+    "Lib/test/test_yield_from.py": {
+      "adapter_blocked": 14,
+      "behavior_mismatch": 1,
+      "compile_rejected": 25
+    },
+    "Lib/test/test_zipapp.py": {
+      "adapter_blocked": 32
+    },
+    "Lib/test/test_zipfile/_path/test_complexity.py": {
+      "adapter_blocked": 5
+    },
+    "Lib/test/test_zipfile/_path/test_path.py": {
+      "adapter_blocked": 47
+    },
+    "Lib/test/test_zipfile/test_core.py": {
+      "adapter_blocked": 169
+    },
+    "Lib/test/test_zipfile64.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_zipimport.py": {
+      "adapter_blocked": 40
+    },
+    "Lib/test/test_zipimport_support.py": {
+      "adapter_blocked": 4
+    },
+    "Lib/test/test_zlib.py": {
+      "adapter_blocked": 76
+    },
+    "Lib/test/test_zoneinfo/test_zoneinfo.py": {
+      "adapter_blocked": 57
+    },
+    "Lib/test/test_zoneinfo/test_zoneinfo_property.py": {
+      "adapter_blocked": 14
+    }
+  },
+  "common_module_blockers": [
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'unittest': only modules compiled alongside this script and pyib's builtin modules are supported",
+      58
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 10 (IMPORT_NAME): cannot import 'unittest': only modules compiled alongside this script and pyib's builtin modules are supported",
+      26
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'test': only modules compiled alongside this script and pyib's builtin modules are supported",
+      24
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 14 (IMPORT_NAME): cannot import 'unittest': only modules compiled alongside this script and pyib's builtin modules are supported",
+      23
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'test.support': only modules compiled alongside this script and pyib's builtin modules are supported",
+      14
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'contextlib': only modules compiled alongside this script and pyib's builtin modules are supported",
+      13
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'copy': only modules compiled alongside this script and pyib's builtin modules are supported",
+      11
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'collections': only modules compiled alongside this script and pyib's builtin modules are supported",
+      8
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 22 (IMPORT_NAME): cannot import 'unittest': only modules compiled alongside this script and pyib's builtin modules are supported",
+      8
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'io': only modules compiled alongside this script and pyib's builtin modules are supported",
+      8
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'doctest': only modules compiled alongside this script and pyib's builtin modules are supported",
+      8
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 18 (IMPORT_NAME): cannot import 'unittest': only modules compiled alongside this script and pyib's builtin modules are supported",
+      7
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 14 (IMPORT_NAME): cannot import 'test.support': only modules compiled alongside this script and pyib's builtin modules are supported",
+      6
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 10 (IMPORT_NAME): cannot import 'contextlib': only modules compiled alongside this script and pyib's builtin modules are supported",
+      6
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'builtins': only modules compiled alongside this script and pyib's builtin modules are supported",
+      6
+    ]
+  ],
+  "common_probe_blockers": [
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'collections': only modules compiled alongside this script and pyib's builtin modules are supported",
+      91
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'types': only modules compiled alongside this script and pyib's builtin modules are supported",
+      50
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'copy': only modules compiled alongside this script and pyib's builtin modules are supported",
+      45
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: 'MATCH_SEQUENCE' is not lowered to IR yet (offset 4)",
+      26
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: it did not lower",
+      22
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'pickle': only modules compiled alongside this script and pyib's builtin modules are supported",
+      20
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: 'bytearray' has no module-global storage",
+      20
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'decimal': only modules compiled alongside this script and pyib's builtin modules are supported",
+      19
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: 'SyntaxError' has no module-global storage",
+      18
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: 'LOAD_FAST_CHECK' is not lowered to IR yet (offset 58)",
+      17
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: 'type' has no module-global storage",
+      14
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'struct': only modules compiled alongside this script and pyib's builtin modules are supported",
+      12
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: 'memoryview' has no module-global storage",
+      11
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: 'iter' has no module-global storage",
+      11
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'functools': only modules compiled alongside this script and pyib's builtin modules are supported",
+      11
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'array': only modules compiled alongside this script and pyib's builtin modules are supported",
+      10
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: 'eval' has no module-global storage",
+      10
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: keyword arguments are only supported on user functions, classes and methods (offset 48)",
+      10
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: 'encode' is not a method of any class here",
+      9
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: 'send' is not a method of any class here",
+      9
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: 'MATCH_CLASS' is not lowered to IR yet (offset 20)",
+      9
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: 'MATCH_SEQUENCE' is not lowered to IR yet (offset 26)",
+      9
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: 'compile' has no module-global storage",
+      8
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: 'MATCH_MAPPING' is not lowered to IR yet (offset 14)",
+      8
+    ],
+    [
+      "error: Bytecode to LLVM IR translation failed: '__main__:_audit_test.<locals>.g1' is a closure with no function index",
+      8
+    ]
+  ],
+  "controls": {
+    "negative": {
+      "returncode": 1,
+      "seconds": 0.304,
+      "stderr": "error: Bytecode to LLVM IR translation failed: offset 6 (IMPORT_NAME): cannot import 'unittest': only modules compiled alongside this script and pyib's builtin modules are supported\n",
+      "stdout": ""
+    },
+    "positive": {
+      "returncode": 0,
+      "seconds": 0.293,
+      "stderr": "",
+      "stdout": "NATIVE_CONTROL\n"
+    }
+  },
+  "git_revision": "952039d4e90ea40e579f65a22673c18da552e9b0",
+  "inventory": {
+    "parse_error_fixtures": 9,
+    "python_test_files": 1090,
+    "syntactic_test_definitions": 27633
+  },
+  "limitations": [
+    "Inventory counts source definitions, not dynamically generated or inherited unittest cases.",
+    "Whole modules are checked for strict lowering only; lowering is not a test pass.",
+    "Probes adapt eligible complete method bodies, not fixtures or whole upstream suites.",
+    "CPython-only APIs, unavailable resources and adapter exclusions are not native passes."
+  ],
+  "mismatches": [
+    {
+      "id": "Lib.test.test_dict.DictTest.test_dictview_mixed_set_operations",
+      "line": 731,
+      "reason": "AssertionError: upstream assertion failed",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_dict.DictTest.test_dictview_set_operations_on_items",
+      "line": 706,
+      "reason": "AssertionError: upstream assertion failed",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_dict.DictTest.test_dictview_set_operations_on_keys",
+      "line": 691,
+      "reason": "AssertionError: upstream assertion failed",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_dict.DictTest.test_mutating_iteration",
+      "line": 518,
+      "reason": "AssertionError: expected exception was not raised",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_dict.DictTest.test_reverse_iterator_for_empty_dict",
+      "line": 1405,
+      "reason": "this is a bug in pyib, not in the program it compiled",
+      "status": "internal_error"
+    },
+    {
+      "id": "Lib.test.test_dictviews.DictSetTest.test_set_operations_with_noniterable",
+      "line": 249,
+      "reason": "AssertionError: expected exception was not raised",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_exceptions.ExceptionTests.test_raise_in_generator",
+      "line": 1728,
+      "reason": "pyib: value is not a callable function",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_exceptions.TestInvalidExceptionMatcher.test_except_star_invalid_exception_type",
+      "line": 2139,
+      "reason": "ValueError",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_fstring.TestCase.test_yield",
+      "line": 1096,
+      "reason": "pyib: value is not a callable function",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_iter.TestCase.test_extending_list_with_iterator_does_not_segfault",
+      "line": 1103,
+      "reason": "pyib: value is not a callable function",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_iter.TestCase.test_sinkstate_yield",
+      "line": 1067,
+      "reason": "pyib: value is not a callable function",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_long.LongTest.test_big_lshift",
+      "line": 1015,
+      "reason": "pyib: math domain error: integer arithmetic exceeded 2**53, where a float stops representing every integer exactly",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_long.LongTest.test_big_rshift",
+      "line": 993,
+      "reason": "pyib: math domain error: integer arithmetic exceeded 2**53, where a float stops representing every integer exactly",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_long.LongTest.test_huge_rshift",
+      "line": 949,
+      "reason": "BaseException",
+      "status": "crash"
+    },
+    {
+      "id": "Lib.test.test_long.LongTest.test_lshift_of_zero",
+      "line": 927,
+      "reason": "0",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_long.LongTest.test_negative_shift_count",
+      "line": 917,
+      "reason": "-11",
+      "status": "crash"
+    },
+    {
+      "id": "Lib.test.test_long.LongTest.test_small_lshift",
+      "line": 1001,
+      "reason": "pyib: math domain error: integer arithmetic exceeded 2**53, where a float stops representing every integer exactly",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_long.LongTest.test_small_rshift",
+      "line": 965,
+      "reason": "pyib: math domain error: integer arithmetic exceeded 2**53, where a float stops representing every integer exactly",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_11",
+      "line": 433,
+      "reason": "this is a bug in pyib, not in the program it compiled",
+      "status": "internal_error"
+    },
+    {
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_12",
+      "line": 441,
+      "reason": "this is a bug in pyib, not in the program it compiled",
+      "status": "internal_error"
+    },
+    {
+      "id": "Lib.test.test_peepholer.TestBuglets.test_bug_11510",
+      "line": 657,
+      "reason": "IndexError: list index out of range",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_raise.TestCause.test_instance_cause",
+      "line": 188,
+      "reason": "AssertionError: upstream assertion failed",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_raise.TestCause.test_invalid_cause",
+      "line": 172,
+      "reason": "IndexError",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_raise.TestRaise.test_assert_with_tuple_arg",
+      "line": 143,
+      "reason": "AssertionError: upstream assertion failed",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_raise.TestRaise.test_yield_reraise",
+      "line": 110,
+      "reason": "pyib: value is not a callable function",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_range.RangeTest.test_odd_bug",
+      "line": 473,
+      "reason": "AssertionError: expected exception was not raised",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_re.PatternReprTests.test_long_pattern",
+      "line": 2592,
+      "reason": "AssertionError: upstream assertion failed",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_re.ReTests.test_big_codesize",
+      "line": 855,
+      "reason": "this is a bug in pyib, not in the program it compiled",
+      "status": "internal_error"
+    },
+    {
+      "id": "Lib.test.test_re.ReTests.test_bug_2537",
+      "line": 1891,
+      "reason": "AssertionError: upstream assertion failed",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_re.ReTests.test_bug_6509",
+      "line": 1727,
+      "reason": "AssertionError: upstream assertion failed",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_re.ReTests.test_bug_6561",
+      "line": 1477,
+      "reason": "AssertionError: upstream assertion failed",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_re.ReTests.test_ignore_case_set",
+      "line": 961,
+      "reason": "AssertionError: upstream assertion failed",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_re.ReTests.test_string_boundaries",
+      "line": 823,
+      "reason": "AssertionError: upstream assertion failed",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_scope.ScopeTests.testExtraNesting",
+      "line": 23,
+      "reason": "AssertionError: upstream assertion failed",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_scope.ScopeTests.testLambdas",
+      "line": 281,
+      "reason": "AssertionError: upstream assertion failed",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_scope.ScopeTests.testMixedFreevarsAndCellvars",
+      "line": 112,
+      "reason": "AssertionError: upstream assertion failed",
+      "status": "behavior_mismatch"
+    },
+    {
+      "id": "Lib.test.test_yield_from.TestPEP380Operation.test_delegation_of_next_to_non_generator",
+      "line": 427,
+      "reason": "pyib: value is not a callable function",
+      "status": "behavior_mismatch"
+    }
+  ],
+  "module_lowering": {
+    "compile_rejected": 435
+  },
+  "passed": [
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_augassign.AugAssignTest.testBasic",
+      "line": 7
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_augassign.AugAssignTest.testInDict",
+      "line": 38
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_augassign.AugAssignTest.testInList",
+      "line": 24
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_bool.BoolTest.test_contains",
+      "line": 212
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_bool.BoolTest.test_float",
+      "line": 37
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_bool.BoolTest.test_int",
+      "line": 31
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_bool.BoolTest.test_str",
+      "line": 27
+    },
+    {
+      "assertions": 24,
+      "id": "Lib.test.test_bool.BoolTest.test_string",
+      "line": 216
+    },
+    {
+      "assertions": 7,
+      "id": "Lib.test.test_builtin.BuiltinTest.test_repr",
+      "line": 1531
+    },
+    {
+      "assertions": 6,
+      "id": "Lib.test.test_builtin.TestSorted.test_basic",
+      "line": 2354
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_compile.TestSpecifics.test_apply_static_swaps",
+      "line": 1230
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_compile.TestSpecifics.test_apply_static_swaps_2",
+      "line": 1236
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_compile.TestSpecifics.test_apply_static_swaps_3",
+      "line": 1242
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_compile.TestSpecifics.test_dict_evaluation_order",
+      "line": 528
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_compile.TestSpecifics.test_sequence_unpacking_error",
+      "line": 248
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_complex.ComplexTest.test_neg",
+      "line": 652
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_dict.DictTest.test_bool",
+      "line": 73
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_dict.DictTest.test_constructor",
+      "line": 25
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_dict.DictTest.test_empty_presized_dict_in_freelist",
+      "line": 859
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_dict.DictTest.test_len",
+      "line": 141
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_dictcomps.DictComprehensionTest.test_assignment_idiom_in_comprehensions",
+      "line": 114
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_dictcomps.DictComprehensionTest.test_basics",
+      "line": 9
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_dictcomps.DictComprehensionTest.test_evaluation_order",
+      "line": 84
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_dictcomps.DictComprehensionTest.test_local_visibility",
+      "line": 64
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_dictcomps.DictComprehensionTest.test_star_expression",
+      "line": 125
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_dictviews.DictSetTest.test_dict_mixed_keys_items",
+      "line": 64
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_dictviews.DictSetTest.test_dict_values",
+      "line": 70
+    },
+    {
+      "assertions": 5,
+      "id": "Lib.test.test_exception_variations.ExceptStarTestCases.test_nested_else_mixed1",
+      "line": 515
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_exception_variations.ExceptStarTestCases.test_try_except_else_finally_no_exception",
+      "line": 316
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_exception_variations.ExceptStarTestCases.test_try_except_else_no_exception",
+      "line": 396
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_exception_variations.ExceptStarTestCases.test_try_except_finally_no_exception",
+      "line": 348
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_exception_variations.ExceptStarTestCases.test_try_except_no_exception",
+      "line": 372
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_exception_variations.ExceptStarTestCases.test_try_finally_no_exception",
+      "line": 410
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_exception_variations.ExceptTestCases.test_nested",
+      "line": 127
+    },
+    {
+      "assertions": 5,
+      "id": "Lib.test.test_exception_variations.ExceptTestCases.test_nested_else",
+      "line": 146
+    },
+    {
+      "assertions": 5,
+      "id": "Lib.test.test_exception_variations.ExceptTestCases.test_nested_exception_in_else",
+      "line": 203
+    },
+    {
+      "assertions": 5,
+      "id": "Lib.test.test_exception_variations.ExceptTestCases.test_nested_exception_in_except",
+      "line": 175
+    },
+    {
+      "assertions": 6,
+      "id": "Lib.test.test_exception_variations.ExceptTestCases.test_nested_exception_in_finally_no_exception",
+      "line": 231
+    },
+    {
+      "assertions": 6,
+      "id": "Lib.test.test_exception_variations.ExceptTestCases.test_nested_exception_in_finally_with_exception",
+      "line": 263
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_exception_variations.ExceptTestCases.test_try_except",
+      "line": 69
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_exception_variations.ExceptTestCases.test_try_except_else",
+      "line": 89
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_exception_variations.ExceptTestCases.test_try_except_else_finally",
+      "line": 5
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_exception_variations.ExceptTestCases.test_try_except_else_finally_no_exception",
+      "line": 23
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_exception_variations.ExceptTestCases.test_try_except_else_no_exception",
+      "line": 103
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_exception_variations.ExceptTestCases.test_try_except_finally",
+      "line": 41
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_exception_variations.ExceptTestCases.test_try_except_finally_no_exception",
+      "line": 55
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_exception_variations.ExceptTestCases.test_try_except_no_exception",
+      "line": 79
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_exception_variations.ExceptTestCases.test_try_finally_no_exception",
+      "line": 117
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_fstring.TestCase.test_call",
+      "line": 1210
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_fstring.TestCase.test_closure",
+      "line": 1143
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_fstring.TestCase.test_dict",
+      "line": 1469
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_fstring.TestCase.test_equal_equal",
+      "line": 1269
+    },
+    {
+      "assertions": 8,
+      "id": "Lib.test.test_fstring.TestCase.test_expressions_with_triple_quoted_strings",
+      "line": 1116
+    },
+    {
+      "assertions": 12,
+      "id": "Lib.test.test_fstring.TestCase.test_fstring_backslash_prefix_raw",
+      "line": 1078
+    },
+    {
+      "assertions": 6,
+      "id": "Lib.test.test_fstring.TestCase.test_if_conditional",
+      "line": 1388
+    },
+    {
+      "assertions": 6,
+      "id": "Lib.test.test_fstring.TestCase.test_leading_trailing_spaces",
+      "line": 1248
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_fstring.TestCase.test_literal",
+      "line": 546
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_fstring.TestCase.test_locals",
+      "line": 1161
+    },
+    {
+      "assertions": 1000,
+      "id": "Lib.test.test_fstring.TestCase.test_loop",
+      "line": 1465
+    },
+    {
+      "assertions": 8,
+      "id": "Lib.test.test_fstring.TestCase.test_multiple_vars",
+      "line": 1128
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_fstring.TestCase.test_nested_fstrings",
+      "line": 1216
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_fstring.TestCase.test_newlines_in_expressions",
+      "line": 1006
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_fstring.TestCase.test_no_escapes_for_braces",
+      "line": 996
+    },
+    {
+      "assertions": 7,
+      "id": "Lib.test.test_fstring.TestCase.test_roundtrip_raw_quotes",
+      "line": 1044
+    },
+    {
+      "assertions": 5,
+      "id": "Lib.test.test_fstring.TestCase.test_shadowed_global",
+      "line": 1197
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_fstring.TestCase.test_valid_prefixes",
+      "line": 1039
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_future_stmt.test_future_single_import.TestFuture.test_floor_div_operator",
+      "line": 16
+    },
+    {
+      "assertions": 9,
+      "id": "Lib.test.test_grammar.GrammarTests.test_break_in_finally",
+      "line": 977
+    },
+    {
+      "assertions": 6,
+      "id": "Lib.test.test_grammar.GrammarTests.test_continue_in_finally",
+      "line": 1029
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_grammar.GrammarTests.test_dictcomps",
+      "line": 1719
+    },
+    {
+      "assertions": 17,
+      "id": "Lib.test.test_grammar.GrammarTests.test_if_else_expr",
+      "line": 1911
+    },
+    {
+      "assertions": 6,
+      "id": "Lib.test.test_grammar.GrammarTests.test_paren_evaluation",
+      "line": 1938
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_grammar.GrammarTests.test_return_in_finally",
+      "line": 1082
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_grammar.GrammarTests.test_var_annot_basics",
+      "line": 339
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_grammar.GrammarTests.test_while",
+      "line": 1341
+    },
+    {
+      "assertions": 9,
+      "id": "Lib.test.test_grammar.TokenTests.test_string_literals",
+      "line": 255
+    },
+    {
+      "assertions": 5,
+      "id": "Lib.test.test_int.IntTestCases.test_invalid_signs",
+      "line": 226
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_itertools.TestExamples.test_zip",
+      "line": 1934
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_lib2to3.data.py3_test_grammar.GrammarTests.testDictcomps",
+      "line": 783
+    },
+    {
+      "assertions": 13,
+      "id": "Lib.test.test_long.LongTest.test_floordiv",
+      "line": 776
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_long.LongTest.test_medium_lshift",
+      "line": 1009
+    },
+    {
+      "assertions": 9,
+      "id": "Lib.test.test_long.LongTest.test_mod_division",
+      "line": 728
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_01",
+      "line": 380
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_02",
+      "line": 385
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_03",
+      "line": 391
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_04",
+      "line": 396
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_05",
+      "line": 401
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_06",
+      "line": 406
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_07",
+      "line": 413
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_08",
+      "line": 418
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_09",
+      "line": 423
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_10",
+      "line": 428
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_13",
+      "line": 448
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_14",
+      "line": 454
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_15",
+      "line": 470
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_16",
+      "line": 476
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_named_expressions.NamedExpressionAssignmentTest.test_named_expression_assignment_17",
+      "line": 481
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_named_expressions.NamedExpressionScopeTest.test_named_expression_scope_02",
+      "line": 513
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_named_expressions.NamedExpressionScopeTest.test_named_expression_scope_07",
+      "line": 548
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_named_expressions.NamedExpressionScopeTest.test_named_expression_scope_17",
+      "line": 591
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_named_expressions.NamedExpressionScopeTest.test_named_expression_scope_18",
+      "line": 598
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_named_expressions.NamedExpressionScopeTest.test_named_expression_scope_19",
+      "line": 607
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_named_expressions.NamedExpressionScopeTest.test_named_expression_scope_24",
+      "line": 652
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_003",
+      "line": 155
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_004",
+      "line": 162
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_005",
+      "line": 169
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_006",
+      "line": 176
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_007",
+      "line": 183
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_039",
+      "line": 468
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_043",
+      "line": 505
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_059",
+      "line": 649
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_060",
+      "line": 658
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_061",
+      "line": 667
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_063",
+      "line": 686
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_069",
+      "line": 747
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_072",
+      "line": 778
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_073",
+      "line": 789
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_074",
+      "line": 800
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_084",
+      "line": 912
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_090",
+      "line": 966
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_094",
+      "line": 999
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_116",
+      "line": 1205
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_117",
+      "line": 1214
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_154",
+      "line": 1553
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_156",
+      "line": 1571
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_157",
+      "line": 1580
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_161",
+      "line": 1621
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_163",
+      "line": 1641
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_165",
+      "line": 1663
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_168",
+      "line": 1695
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_171",
+      "line": 1727
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_173",
+      "line": 1750
+    },
+    {
+      "assertions": 8,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_174",
+      "line": 1760
+    },
+    {
+      "assertions": 8,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_175",
+      "line": 1784
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_222",
+      "line": 2352
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_223",
+      "line": 2362
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_224",
+      "line": 2372
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_225",
+      "line": 2384
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_226",
+      "line": 2396
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_227",
+      "line": 2410
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_patma.TestPatma.test_patma_229",
+      "line": 2430
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_raise.TestRaise.test_except_reraise",
+      "line": 47
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_raise.TestRaise.test_finally_reraise",
+      "line": 59
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_raise.TestRaise.test_invalid_reraise",
+      "line": 27
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_raise.TestRaise.test_nested_reraise",
+      "line": 70
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_range.RangeTest.test_repr",
+      "line": 361
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_re.ReTests.test_MARK_PUSH_macro_bug",
+      "line": 2145
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_re.ReTests.test_MIN_UNTIL_mark_bug",
+      "line": 2153
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_re.ReTests.test_anyall",
+      "line": 861
+    },
+    {
+      "assertions": 9,
+      "id": "Lib.test.test_re.ReTests.test_branching",
+      "line": 96
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_re.ReTests.test_bug_113254",
+      "line": 1302
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_re.ReTests.test_bug_114660",
+      "line": 241
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_re.ReTests.test_bug_117612",
+      "line": 440
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_re.ReTests.test_bug_20998",
+      "line": 1919
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_re.ReTests.test_bug_418626",
+      "line": 1315
+    },
+    {
+      "assertions": 6,
+      "id": "Lib.test.test_re.ReTests.test_bug_448951",
+      "line": 1387
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_re.ReTests.test_bug_449000",
+      "line": 165
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_re.ReTests.test_bug_612074",
+      "line": 1327
+    },
+    {
+      "assertions": 8,
+      "id": "Lib.test.test_re.ReTests.test_bug_725106",
+      "line": 1396
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_re.ReTests.test_bug_926075",
+      "line": 1453
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_re.ReTests.test_bug_931848",
+      "line": 1457
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_re.ReTests.test_category",
+      "line": 1046
+    },
+    {
+      "assertions": 6,
+      "id": "Lib.test.test_re.ReTests.test_dollar_matches_twice",
+      "line": 1567
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_re.ReTests.test_not_literal",
+      "line": 1049
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_re.ReTests.test_search_coverage",
+      "line": 1098
+    },
+    {
+      "assertions": 5,
+      "id": "Lib.test.test_re.ReTests.test_search_dot_unicode",
+      "line": 1745
+    },
+    {
+      "assertions": 10,
+      "id": "Lib.test.test_re.ReTests.test_search_star_plus",
+      "line": 84
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_re.ReTests.test_stack_overflow",
+      "line": 1331
+    },
+    {
+      "assertions": 6,
+      "id": "Lib.test.test_re.ReTests.test_unlimited_zero_width_repeat",
+      "line": 1358
+    },
+    {
+      "assertions": 12,
+      "id": "Lib.test.test_richcmp.ListTest.test_coverage",
+      "line": 309
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_scope.ScopeTests.testNearestEnclosingScope",
+      "line": 99
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_scope.ScopeTests.testNestedNonLocal",
+      "line": 747
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_scope.ScopeTests.testNestingGlobalNoFree",
+      "line": 52
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_scope.ScopeTests.testNonLocalFunction",
+      "line": 658
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_scope.ScopeTests.testRecursion",
+      "line": 231
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_scope.ScopeTests.testSimpleAndRebinding",
+      "line": 38
+    },
+    {
+      "assertions": 2,
+      "id": "Lib.test.test_scope.ScopeTests.testSimpleNesting",
+      "line": 10
+    },
+    {
+      "assertions": 1,
+      "id": "Lib.test.test_sort.TestOptimizedCompares.test_none_in_tuples",
+      "line": 382
+    },
+    {
+      "assertions": 6,
+      "id": "Lib.test.test_strtod.StrtodTests.test_large_exponents",
+      "line": 264
+    },
+    {
+      "assertions": 9,
+      "id": "Lib.test.test_types.TypesTests.test_strings",
+      "line": 197
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_unary.UnaryOpTestCase.test_invert",
+      "line": 21
+    },
+    {
+      "assertions": 4,
+      "id": "Lib.test.test_unary.UnaryOpTestCase.test_negation_of_exponentiation",
+      "line": 32
+    },
+    {
+      "assertions": 5,
+      "id": "Lib.test.test_unary.UnaryOpTestCase.test_negative",
+      "line": 7
+    },
+    {
+      "assertions": 5,
+      "id": "Lib.test.test_unary.UnaryOpTestCase.test_positive",
+      "line": 14
+    },
+    {
+      "assertions": 3,
+      "id": "Lib.test.test_unicodedata.UnicodeMiscTest.test_bug_4971",
+      "line": 328
+    }
+  ],
+  "probes": {
+    "adapter_blocked": 25053,
+    "behavior_mismatch": 31,
+    "compile_rejected": 1214,
+    "crash": 2,
+    "internal_error": 4,
+    "native_pass": 185,
+    "reference_blocked": 8,
+    "runtime_unsupported": 18
+  },
+  "pyib_sha256": "7d0f438b4f3919590a4dd693fe2059f26fdab5125f41c0937434209b1fa2148d",
+  "python": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+  "settings": {
+    "frontend": "bytecode",
+    "jobs": 4,
+    "memory_limit_bytes": 2147483648,
+    "mode": "jit",
+    "probe_modules": "all",
+    "strict": true,
+    "timeout": 15
+  },
+  "upstream": {
+    "sha256": "56bfef1fdfc1221ce6720e43a661e3eb41785dd914ce99698d8c7896af4bdaa1",
+    "url": "https://www.python.org/ftp/python/3.12.3/Python-3.12.3.tar.xz",
+    "version": "3.12.3"
+  }
+}

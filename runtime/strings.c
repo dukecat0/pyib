@@ -2597,6 +2597,14 @@ double pyib_str_of(double value, int32_t tag) {
     case PYIB_TAG_ENUM:
         return pyib_enum_text_of(value, 0);
 
+    /* These types share str() and repr(); children always use repr(). */
+    case PYIB_TAG_LIST:
+    case PYIB_TAG_TUPLE:
+    case PYIB_TAG_DICT:
+    case PYIB_TAG_SET:
+    case PYIB_TAG_RANGE:
+        return pyib_repr_of(value, tag);
+
     /* Numbers, and anything without a rendering of its own. */
     default:
         return pyib_str_from_number(value);

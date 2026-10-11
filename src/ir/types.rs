@@ -772,11 +772,14 @@ pub enum Inst {
     Raise {
         exc: ValueId,
     },
-    /// `RERAISE`, and the bare `raise` inside a handler: put the exception
-    /// *currently being handled* back in flight. It takes no operand because
-    /// pyib keeps that exception in a global pair rather than on the stack --
-    /// see DESIGN.md on what this deliberately does not fix.
+    /// Bare `raise`: put the exception currently being handled back in flight.
+    /// Unlike bytecode RERAISE, this reads the active handler state.
     Reraise,
+    /// `PUSH_EXC_INFO`: save the previous handler state and install `exc`.
+    ExcPush {
+        dst: ValueId,
+        exc: ValueId,
+    },
     /// `CHECK_EXC_MATCH`: whether `exc` is caught by a handler for `cls`, which
     /// walks the class's parent chain at runtime. `cls` may be a tuple, which is
     /// how `except (A, B)` is written.
@@ -785,10 +788,10 @@ pub enum Inst {
         exc: ValueId,
         cls: ValueId,
     },
-    /// `POP_EXCEPT`: the handler finished normally, so nothing is in flight any
-    /// more. The saved-exception slot it pops is stack shape, and in SSA that is
-    /// nothing at all -- this is only the state change.
-    ExcHandled,
+    /// `POP_EXCEPT`: restore the state saved by PUSH_EXC_INFO.
+    ExcHandled {
+        previous: ValueId,
+    },
     /// `BUILD_STRING`: the parts of an f-string, concatenated left to right.
     ///
     /// A part is either a literal chunk or a `FormatValue` result, so they are
@@ -1038,6 +1041,7 @@ impl Inst {
             | Inst::ImportFrom { dst, .. }
             | Inst::ModuleMember { dst, .. }
             | Inst::Catch { dst, .. }
+            | Inst::ExcPush { dst, .. }
             | Inst::ExcClass { dst, .. }
             | Inst::MakeExc { dst, .. }
             | Inst::ExcMatches { dst, .. }
@@ -1055,7 +1059,7 @@ impl Inst {
             | Inst::SetCause { .. }
             | Inst::Raise { .. }
             | Inst::Reraise
-            | Inst::ExcHandled => None,
+            | Inst::ExcHandled { .. } => None,
         }
     }
 
@@ -1122,9 +1126,9 @@ impl Inst {
             | Inst::ExcClass { .. }
             | Inst::ClassRef { .. }
             | Inst::FunctionRef { .. }
-            | Inst::Reraise
-            | Inst::ExcHandled => Vec::new(),
-            Inst::Raise { exc } => vec![exc],
+            | Inst::Reraise => Vec::new(),
+            Inst::Raise { exc } | Inst::ExcPush { exc, .. } => vec![exc],
+            Inst::ExcHandled { previous } => vec![previous],
             Inst::SetCause { exc, cause } => vec![exc, cause],
             Inst::ExcMatches { exc, cls, .. } => vec![exc, cls],
             Inst::MakeExc { cls, args, .. } => {

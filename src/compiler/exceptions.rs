@@ -14,7 +14,7 @@ use super::*;
 //   * `pyib_exc_type`          - class code of the exception propagating, or 0.
 //   * `pyib_exc_value`         - instance id to go with it.
 //   * `pyib_exc_current`       - class code of the exception being handled,
-//                                used by RERAISE (and bare `raise`).
+//                                used by bare `raise`.
 //   * `pyib_exc_current_value` - instance id to go with that.
 //
 // A raising instruction (division by zero, an out-of-range index, a missing dict
@@ -102,6 +102,7 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "'frozenset' object has no attribute 'clear'",
         "'frozenset' object has no attribute 'update'",
         "substring not found",
+        "No active exception to reraise",
         "str.removeprefix() requires a string receiver",
         "str.removesuffix() requires a string receiver",
         "str.removeprefix() argument must be str",
@@ -1530,7 +1531,10 @@ pub(crate) fn emit_set_cause<'ctx>(
 }
 
 /// Put the exception *being handled* back in flight, without transferring.
-pub(crate) fn emit_reraise_current<'ctx>(state: &CompilerState<'ctx>) -> Result<(), String> {
+pub(crate) fn emit_reraise_current<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+) -> Result<(), String> {
     let code = state
         .builder
         .build_load(state.i32_type, state.exc_current_ptr, "reraise_code")
@@ -1541,41 +1545,227 @@ pub(crate) fn emit_reraise_current<'ctx>(state: &CompilerState<'ctx>) -> Result<
         .build_load(state.i32_type, state.exc_current_value_ptr, "reraise_value")
         .map_err(builder_error)?
         .into_int_value();
-    store_raised(state, code, instance)
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while reraising an exception".to_owned())?;
+    let missing = state
+        .context
+        .append_basic_block(function, "reraise_missing");
+    let active = state.context.append_basic_block(function, "reraise_active");
+    let ready = state.context.append_basic_block(function, "reraise_ready");
+    let is_missing = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            code,
+            state.i32_type.const_zero(),
+            "reraise_no_exception",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(is_missing, missing, active)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(missing);
+    let runtime_code = state.i32_type.const_int(
+        state
+            .exc_classes
+            .builtin_code("RuntimeError")
+            .expect("builtin RuntimeError"),
+        false,
+    );
+    let message = runtime_string_value(state, string_id(state, "No active exception to reraise")?)?;
+    let raised = emit_construct_exception(
+        state,
+        unit,
+        runtime_code,
+        &[StackValueInfo {
+            runtime: message,
+            known_tag: Some(TAG_STRING),
+            known_string_id: None,
+            known_argparser_id: None,
+            known_global_name: None,
+        }],
+    )?;
+    let id = emit_id_index(state, raised.payload(), "reraise_missing_instance")?;
+    store_raised(state, runtime_code, id)?;
+    state
+        .builder
+        .build_unconditional_branch(ready)
+        .map_err(builder_error)?;
+
+    state.builder.position_at_end(active);
+    store_raised(state, code, instance)?;
+    state
+        .builder
+        .build_unconditional_branch(ready)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(ready);
+    Ok(())
 }
 
-/// The landing pad's body without the stack: record the exception in flight as
-/// the one being handled, clear the flag, and hand back the instance.
+/// Clear the in-flight flag and hand the landing pad its exception instance.
+/// PUSH_EXC_INFO installs handler state; cleanup pads must not overwrite it.
 ///
 /// This is `emit_landing_pads` minus the two things SSA removes -- the `sp`
 /// rewind and the pushes -- and it is what `Inst::Catch` emits.
 pub(crate) fn emit_catch_current<'ctx>(
     state: &CompilerState<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let code = state
-        .builder
-        .build_load(state.i32_type, state.exc_type_ptr, "catch_code")
-        .map_err(builder_error)?
-        .into_int_value();
     let instance = state
         .builder
         .build_load(state.i32_type, state.exc_value_ptr, "catch_value")
         .map_err(builder_error)?
         .into_int_value();
-    state
-        .builder
-        .build_store(state.exc_current_ptr, code)
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(state.exc_current_value_ptr, instance)
-        .map_err(builder_error)?;
     store_exc_type(state, state.i32_type.const_zero())?;
     let generation = emit_exc_generation(state, instance)?;
     Ok(RuntimeValue::new(
         emit_pack_id(state, instance, generation, "catch_value_f64")?,
         tag_const(state, TAG_EXCEPTION),
     ))
+}
+
+/// Preserve the outer handler as an ordinary rooted exception value (or None).
+pub(crate) fn emit_push_exception<'ctx>(
+    state: &CompilerState<'ctx>,
+    exception: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let code = state
+        .builder
+        .build_load(state.i32_type, state.exc_current_ptr, "previous_code")
+        .map_err(builder_error)?
+        .into_int_value();
+    let id = state
+        .builder
+        .build_load(state.i32_type, state.exc_current_value_ptr, "previous_id")
+        .map_err(builder_error)?
+        .into_int_value();
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while saving exception state".to_owned())?;
+    let empty = state.builder.get_insert_block().unwrap();
+    let active = state
+        .context
+        .append_basic_block(function, "previous_exception");
+    let ready = state
+        .context
+        .append_basic_block(function, "exception_saved");
+    let present = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::NE,
+            code,
+            state.i32_type.const_zero(),
+            "previous_present",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(present, active, ready)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(active);
+    let generation = emit_exc_generation(state, id)?;
+    let packed = emit_pack_id(state, id, generation, "previous_packed")?;
+    state
+        .builder
+        .build_unconditional_branch(ready)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(ready);
+    let value_phi = state
+        .builder
+        .build_phi(state.f64_type, "previous_value")
+        .map_err(builder_error)?;
+    value_phi.add_incoming(&[(&state.f64_type.const_zero(), empty), (&packed, active)]);
+    let tag_phi = state
+        .builder
+        .build_phi(state.i32_type, "previous_tag")
+        .map_err(builder_error)?;
+    tag_phi.add_incoming(&[
+        (&tag_const(state, TAG_NONE), empty),
+        (&tag_const(state, TAG_EXCEPTION), active),
+    ]);
+    let incoming_id = emit_id_index(state, exception.payload(), "handler_id")?;
+    let incoming_code = emit_exc_field(state, state.exc_codes_ptr, incoming_id, "handler_code")?;
+    state
+        .builder
+        .build_store(state.exc_current_ptr, incoming_code)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(state.exc_current_value_ptr, incoming_id)
+        .map_err(builder_error)?;
+    Ok(RuntimeValue::new(
+        value_phi.as_basic_value().into_float_value(),
+        tag_phi.as_basic_value().into_int_value(),
+    ))
+}
+
+pub(crate) fn emit_restore_exception<'ctx>(
+    state: &CompilerState<'ctx>,
+    previous: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while restoring exception state".to_owned())?;
+    let empty = state
+        .context
+        .append_basic_block(function, "restore_no_exception");
+    let active = state
+        .context
+        .append_basic_block(function, "restore_exception");
+    let ready = state
+        .context
+        .append_basic_block(function, "exception_restored");
+    let present = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            previous.tag(),
+            tag_const(state, TAG_EXCEPTION),
+            "restore_present",
+        )
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_conditional_branch(present, active, empty)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(empty);
+    state
+        .builder
+        .build_store(state.exc_current_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(state.exc_current_value_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(ready)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(active);
+    let id = emit_id_index(state, previous.payload(), "restore_id")?;
+    let code = emit_exc_field(state, state.exc_codes_ptr, id, "restore_code")?;
+    state
+        .builder
+        .build_store(state.exc_current_ptr, code)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(state.exc_current_value_ptr, id)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(ready)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(ready);
+    Ok(())
 }
 
 /// Hand the row of the exception a handler just finished with back to its free
@@ -1603,6 +1793,7 @@ pub(crate) fn emit_catch_current<'ctx>(
 /// program put *in* the tuple is untouched.
 pub(crate) fn emit_release_handled_exception<'ctx>(
     state: &mut CompilerState<'ctx>,
+    previous: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
     let function = state
         .builder
@@ -1628,6 +1819,39 @@ pub(crate) fn emit_release_handled_exception<'ctx>(
             state.i32_type.const_zero(),
             "handled_row_live",
         )
+        .map_err(builder_error)?;
+    // A nested handler can catch the very same instance as its outer handler.
+    // POP_EXCEPT must keep that row alive for the state it restores.
+    let previous_id = emit_id_index(state, previous.payload(), "handled_previous_id")?;
+    let same_id = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            id,
+            previous_id,
+            "handled_same_previous_id",
+        )
+        .map_err(builder_error)?;
+    let previous_is_exception = state
+        .builder
+        .build_int_compare(
+            inkwell::IntPredicate::EQ,
+            previous.tag(),
+            tag_const(state, TAG_EXCEPTION),
+            "handled_previous_exception",
+        )
+        .map_err(builder_error)?;
+    let retained = state
+        .builder
+        .build_and(same_id, previous_is_exception, "handled_retained")
+        .map_err(builder_error)?;
+    let disposable = state
+        .builder
+        .build_not(retained, "handled_disposable")
+        .map_err(builder_error)?;
+    let live = state
+        .builder
+        .build_and(live, disposable, "handled_releasable")
         .map_err(builder_error)?;
     let release_bb = state.context.append_basic_block(function, "exc_release");
     let after_bb = state.context.append_basic_block(function, "exc_released");

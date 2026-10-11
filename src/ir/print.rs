@@ -207,8 +207,9 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
         Inst::SetCause { exc, cause } => format!("{exc}.__cause__ = {cause}"),
         Inst::Raise { exc } => format!("raise {exc}"),
         Inst::Reraise => "reraise".to_owned(),
+        Inst::ExcPush { dst, exc } => format!("{dst} = push_exc {exc}"),
         Inst::ExcMatches { dst, exc, cls } => format!("{dst} = {exc} matches {cls}"),
-        Inst::ExcHandled => "handled".to_owned(),
+        Inst::ExcHandled { previous } => format!("handled {previous}"),
     }
 }
 

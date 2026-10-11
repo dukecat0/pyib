@@ -1,0 +1,173 @@
+{
+  "cases": [
+    {
+      "aot": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "[[...]]\n"
+      },
+      "compiled": true,
+      "jit": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "[[...]]\n"
+      },
+      "matches": {
+        "aot": true,
+        "jit": true
+      },
+      "name": "recursive_repr",
+      "reference": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "[[...]]\n"
+      },
+      "source": "a = []\na.append(a)\nprint(repr(a))\n"
+    },
+    {
+      "aot": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "range(0, 1)\n"
+      },
+      "compiled": true,
+      "jit": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "range(0, 1)\n"
+      },
+      "matches": {
+        "aot": true,
+        "jit": true
+      },
+      "name": "range_repr",
+      "reference": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "range(0, 1)\n"
+      },
+      "source": "print(repr(range(1)))\n"
+    },
+    {
+      "aot": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "No active exception to reraise\n"
+      },
+      "compiled": true,
+      "jit": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "No active exception to reraise\n"
+      },
+      "matches": {
+        "aot": true,
+        "jit": true
+      },
+      "name": "reraise_without_handler",
+      "reference": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "No active exception to reraise\n"
+      },
+      "source": "try:\n    raise\nexcept RuntimeError as error:\n    print(str(error))\n"
+    },
+    {
+      "aot": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "inf\n"
+      },
+      "compiled": true,
+      "jit": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "inf\n"
+      },
+      "matches": {
+        "aot": false,
+        "jit": false
+      },
+      "name": "round_overflow",
+      "reference": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "OverflowError\n"
+      },
+      "source": "try:\n    print(round(1.6e308, -308))\nexcept OverflowError:\n    print('OverflowError')\n"
+    },
+    {
+      "aot": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "NO_ERROR\n"
+      },
+      "compiled": true,
+      "jit": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "NO_ERROR\n"
+      },
+      "matches": {
+        "aot": false,
+        "jit": false
+      },
+      "name": "dict_mutation",
+      "reference": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "RuntimeError\n"
+      },
+      "source": "d = {1: 1}\ntry:\n    for i in d:\n        d[i + 1] = 1\n    print('NO_ERROR')\nexcept RuntimeError:\n    print('RuntimeError')\n"
+    },
+    {
+      "aot": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "0.0\n"
+      },
+      "compiled": true,
+      "jit": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "0.0\n"
+      },
+      "matches": {
+        "aot": false,
+        "jit": false
+      },
+      "name": "bytes_str_regex",
+      "reference": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "TypeError\n"
+      },
+      "source": "import re\ntry:\n    print(re.match(b'a', 'a'))\nexcept TypeError:\n    print('TypeError')\n"
+    },
+    {
+      "aot": {
+        "returncode": 1,
+        "stderr": "ValueError\n",
+        "stdout": ""
+      },
+      "compiled": true,
+      "jit": {
+        "returncode": 1,
+        "stderr": "ValueError\n",
+        "stdout": ""
+      },
+      "matches": {
+        "aot": false,
+        "jit": false
+      },
+      "name": "invalid_exception_matcher",
+      "reference": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "TypeError\n"
+      },
+      "source": "try:\n    try:\n        raise ValueError\n    except 42:\n        pass\nexcept TypeError:\n    print('TypeError')\n"
+    }
+  ],
+  "pyib_sha256": "7d0f438b4f3919590a4dd693fe2059f26fdab5125f41c0937434209b1fa2148d"
+}

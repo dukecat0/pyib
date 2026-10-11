@@ -29,6 +29,11 @@ from pathlib import Path
 # raised, which is what lets a user map a trap to the failure it stands for.
 SHAPES = [
     (
+        "reraise_without_handler",
+        "raise\n",
+        "RuntimeError: No active exception to reraise",
+    ),
+    (
         "removeprefix_non_string",
         'print("abc".removeprefix(42))\n',
         "pyib: str.removeprefix() argument must be str",
