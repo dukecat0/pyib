@@ -612,6 +612,21 @@ pub(crate) fn emit<'ctx>(
         })
         .collect();
     state.builder.position_at_end(entry);
+    // Dynamic list equality can invoke user code even in an i64 variant.
+    // Count this suspended frame too, so a callback cannot collect through it.
+    let gc_depth = if state.function_gc {
+        Some(
+            state
+                .builder
+                .build_call(state.rt.get("pyib_gc_function_enter"), &[], "gc_i64_depth")
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .unwrap_basic()
+                .into_int_value(),
+        )
+    } else {
+        None
+    };
 
     // Locals are allocas, as on the tagged path, so mem2reg can promote them.
     let slots: Vec<PointerValue<'ctx>> = (0..func.locals.len())
@@ -1223,6 +1238,19 @@ pub(crate) fn emit<'ctx>(
         };
         for (target, args) in edges {
             wire_i64_edge(&phis, &values, &flow, func, target, args, blocks[index], name)?;
+        }
+    }
+    if let Some(depth) = gc_depth {
+        for block in function.get_basic_blocks() {
+            if let Some(end) = block.get_terminator() {
+                if end.get_opcode() == inkwell::values::InstructionOpcode::Return {
+                    state.builder.position_before(&end);
+                    state
+                        .builder
+                        .build_call(state.rt.get("pyib_gc_function_leave"), &[depth.into()], "")
+                        .map_err(builder_error)?;
+                }
+            }
         }
     }
     Ok(())

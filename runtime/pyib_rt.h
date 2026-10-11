@@ -644,11 +644,10 @@ void pyib_dict_reserve(double id, int32_t index);
 /* Append one tagged value, growing the buffers if needed. */
 void pyib_list_append(double id, double value, int32_t tag);
 
-/* Layer 2, in collect.c: a mark-sweep over the four tables that recycle rows,
- * run only at a *safepoint* -- the header of a loop in a module body, where no
- * user function frame is on the stack and the live set is therefore
- * enumerable. See the note at the top of collect.c for why it cannot run
- * anywhere else, which is not what MEMORY.md originally assumed.
+/* Layer 2, in collect.c: a mark-sweep over tables that recycle rows, run only
+ * at supported loop headers with a complete root set. A module body can
+ * collect with no active function frame; a rooted direct module callee can
+ * collect after spilling its locals. Deeper calls remain excluded.
  *
  * The compiler registers what it owns and the runtime cannot see for itself:
  * the module globals, and the object and exception tables, both of which the
@@ -699,12 +698,18 @@ void pyib_gc_register_generators(double ***values, int32_t ***tags, int32_t **ki
                                  int32_t **generations, int32_t **links,
                                  int32_t *free_head);
 void pyib_gc_root_push(double value, int32_t tag);
+int32_t pyib_gc_roots_mark(void);
+void pyib_gc_roots_preserve(void);
+void pyib_gc_roots_restore(int32_t mark);
+int32_t pyib_gc_function_enter(void);
+void pyib_gc_function_leave(int32_t depth);
+bool pyib_gc_can_collect(bool module);
 void pyib_gc_roots_reset(void);
 void pyib_gc_safepoint(void);
 
-/* Rows handed out since the last collection: the trigger. Bumped by each
- * table's fresh-row path, which is why it is shared rather than private to
- * collect.c. */
+/* Allocation trigger since the last collection. List constructors count both
+ * fresh and recycled rows, since both allocate element buffers. Other tables
+ * currently count their fresh-row paths. Shared with generated loop guards. */
 extern int32_t pyib_gc_allocated;
 /* The count at which the next collection is due.
  *

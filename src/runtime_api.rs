@@ -410,6 +410,12 @@ runtime_api! {
         free_head: Ptr,
     ) -> Void;
     fn pyib_gc_root_push(value: F64, tag: I32) -> Void;
+    fn pyib_gc_roots_mark() -> I32;
+    fn pyib_gc_roots_preserve() -> Void;
+    fn pyib_gc_roots_restore(mark: I32) -> Void;
+    fn pyib_gc_function_enter() -> I32;
+    fn pyib_gc_function_leave(depth: I32) -> Void;
+    fn pyib_gc_can_collect(module: Bool) -> Bool;
     fn pyib_gc_safepoint() -> Void;
 
     // Printing and equality. Both recurse into container elements at runtime,

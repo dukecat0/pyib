@@ -478,6 +478,9 @@ void pyib_gc_init(const double *const *global_values,
 void pyib_gc_register_environ(const int32_t *env_dict_index);
 void pyib_gc_root_push(double value, int32_t tag);   /* the loop header's live values */
 void pyib_gc_roots_reset(void);
+int32_t pyib_gc_roots_mark(void);
+void pyib_gc_roots_preserve(void);
+void pyib_gc_roots_restore(int32_t mark);
 ```
 
 Plus registrations for the exception columns and generator frames. `os.environ`
@@ -486,20 +489,32 @@ is not in the module globals table.
 
 ### Where a safepoint goes
 
-`safepoint_blocks` in `src/compiler/ir_codegen.rs`. **One structural condition:**
+`safepoint_blocks` in `src/compiler/ir_codegen.rs` admits allocating loops whose
+header's live-across SSA set contains only its block parameters (checked by
+`live_across_is_only_parameters`, including exception-handler arguments).
+Generator steps are excluded.
 
-- the function must be a **module body**, and
-- the loop header's live-across set must be exactly its block parameters
-  (checked, not assumed — `live_across_is_only_parameters`).
+A module loop collects with no active user function frame. A function loop can
+also collect when it is the sole active function frame and a direct static call
+from its module has preserved the suspended caller's roots. The compiler pushes
+live SSA expression operands, including successor edge arguments, and local
+slots before that call. A scalar marker authorizes even
+calls whose caller has no heap operands. At a collection the function spills
+its local slots and header parameters, alongside the existing global and runtime
+roots. `pyib_gc_roots_reset` drops transient roots but retains the caller snapshot.
+Returns and exception landing pads restore the previous root scope; every
+generated return also restores function depth. Native i64 variants count toward
+that depth because dynamic list equality can invoke user callbacks.
 
-A loop inside a function gets no safepoint and never collects. That is
-deliberate: layer 0 already reclaims that shape.
-
-The reason it must be a module body: regions do not *promote*. An allocation the
-analysis cannot prove frame-local is not tracked at all, so it sits in a register
-nothing can enumerate. At a module-body loop header no user frame is on the
-stack, so the live set is enumerable: module globals, the header's block
-parameters, exception state, and instance attribute storage.
+Functions and module callers using optimized `enumerate`/`zip` index loops are
+excluded from this new path because their extra source lists need a separate
+rooting proof. Existing module-loop collection retains its iterator roots.
+Deeper calls and callbacks without a rooted direct caller defer collection:
+their suspended frames still contain unenumerated registers. Regions continue
+to reclaim proven frame-local allocations. The new collector path covers
+conditional retention that defeats region ownership, as measured by
+`retained_lists_in_fn` in the memory-growth ratchet. Setting
+`PYIB_DISABLE_NEW_OPTIMIZATIONS=1` retains the module-only collector behavior.
 
 ### When it runs
 
@@ -508,7 +523,11 @@ pyib_gc_threshold = min(INT32_MAX, max(4096, 2 * live));
 ```
 
 Work is amortised against allocation, not time. `pyib_gc_allocated` counts rows
-handed out since the last collection — see invariant 3.
+since the last collection — see invariant 3. List constructors count recycled
+rows as well as fresh rows: reusing an id still allocates element buffers.
+Counting only fresh list rows makes the watermark grow between collections
+even when the live list set is bounded. Other tables retain their existing
+fresh-row counters; broadening that policy remains separate work.
 
 `PYIB_GC_STRESS=1` collects at every safepoint. The suite runs under it so small
 programs still exercise mark and sweep.
@@ -624,10 +643,11 @@ only with a measurement, and record the counts you measured at.
 Four of these are leaks that grow without bound. They are in *The open leaks*
 above, with the measurement, because nothing else here does.
 
-- **A loop inside a function never collects.** By design; layer 0 covers it —
-  which is exactly why it is the sharp instrument for finding what layer 0
-  misses. Five of the fifteen ratchet shapes are that loop for that reason, and
-  where layer 0 does not cover it, see *The open leaks*.
+- **Nested function loops defer collection.** Function collection currently
+  requires one active frame and a rooted direct module caller. Dynamic calls,
+  generator steps, optimized `enumerate`/`zip` frames, and headers with hidden
+  live SSA values remain excluded.
+  Layer 0 still reclaims allocations whose region ownership can be proved.
 - **A frame left by an exception leaks its region.** Deliberate: the alternative
   unbalances every other frame's mark.
 - **`dict` is the most expensive shape at 14.5 B/iter** — nine table columns and

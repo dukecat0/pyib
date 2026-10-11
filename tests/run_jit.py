@@ -31,6 +31,8 @@ FIXTURES = (
     "exceptions_custom.py",
     "exceptions_control.py",
     "collector_roots.py",
+    "function_gc.py",
+    "function_gc_native.py",
     "enum_simple.py",
     "complex_numbers.py",
     "stdlib_statistics.py",
@@ -98,6 +100,27 @@ class JitTests(unittest.TestCase):
                             env["PYIB_GC_STRESS"] = "1"
                         actual = run([str(PYIB), "--jit", str(script)], env=env)
                         self.assertEqual(result(actual), combined)
+
+    def test_function_loop_collection_is_emitted(self):
+        with tempfile.TemporaryDirectory(prefix="pyib-function-gc-") as directory:
+            for enabled in (False, True):
+                binary = Path(directory) / ("rooted" if enabled else "control")
+                env = {**self.env, "PYIB_NO_BITCODE": "1", "PYIB_NO_OPT": "1"}
+                env.pop("PYIB_CLANG", None)
+                if enabled:
+                    env.pop("PYIB_DISABLE_NEW_OPTIMIZATIONS", None)
+                else:
+                    env["PYIB_DISABLE_NEW_OPTIMIZATIONS"] = "1"
+                compiled = run([str(PYIB), str(ROOT / "tests/benchmark_gc_scan.py"), str(binary)], env=env)
+                self.assertEqual(compiled.returncode, 0, compiled.stderr)
+                llvm = binary.with_suffix(".ll").read_text()
+                # This fixture has no module loop: a collector call therefore
+                # proves function collection was emitted, rather than merely
+                # that running with a stress environment happened to pass.
+                self.assertEqual("call void @pyib_gc_safepoint(" in llvm, enabled)
+                if enabled:
+                    self.assertIn("call void @pyib_gc_roots_preserve(", llvm)
+                    self.assertIn("call i1 @pyib_gc_can_collect(i1 false)", llvm)
 
     def test_dictionary_update_reuses_the_checked_lookup(self):
         with tempfile.TemporaryDirectory(prefix="pyib-dict-update-") as directory:

@@ -1271,6 +1271,7 @@ fn compile_units_inner<'ctx>(
         gen_free_head_ptr,
         gc_allocated_ptr,
         gc_threshold_ptr,
+        function_gc: false,
         current_closure_ptr,
         gen_done_ptr,
         gen_sent_value_ptr,
@@ -1338,7 +1339,14 @@ fn compile_units_inner<'ctx>(
         options.new_optimizations,
     );
     drop(ir_timer);
-    crate::telemetry::metadata(serde_json::json!({"analysis_rounds":ir_program.analysis.rounds,
+    state.function_gc = options.new_optimizations
+        && ir_program.units().any(|(_, lowered)| {
+            matches!(lowered, crate::ir::program::Lowered::Ok { func, tags, .. }
+            if !func.is_module_body && !func.is_generator
+                && crate::compiler::ir_codegen::has_function_safepoints(func, tags))
+        });
+    crate::telemetry::metadata(
+        serde_json::json!({"analysis_rounds":ir_program.analysis.rounds,
         "converged":ir_program.analysis.converged, "runtime":format!("{runtime:?}"),
         "optimization":options.level, "no_optimization":options.no_opt, "new_optimizations":options.new_optimizations,
         "unit_passes":ir_program.analysis.unit_passes, "unit_caps":ir_program.analysis.unit_caps,
@@ -1543,7 +1551,7 @@ fn compile_units_inner<'ctx>(
                 .unwrap_or(0);
             eprintln!(
                 "note: {} allocated in {name} (offset {offset}) escapes the enclosing loop\n      \
-                 memory will grow with the iteration count",
+                 requires a collection safepoint to avoid memory growth",
                 site.what
             );
         }

@@ -2481,6 +2481,38 @@ pub(crate) fn emit_func_from_ir<'ctx>(
 
     let entry = state.context.append_basic_block(function, "ir_entry");
     state.builder.position_at_end(entry);
+    // Every generated return (including propagation from a helper) restores
+    // these marks below. A direct module caller supplies the persistent roots.
+    let gc_mark = if state.function_gc {
+        Some(
+            state
+                .builder
+                .build_call(state.rt.get("pyib_gc_roots_mark"), &[], "gc_frame_mark")
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .unwrap_basic()
+                .into_int_value(),
+        )
+    } else {
+        None
+    };
+    let gc_depth = if state.function_gc && !func.is_module_body {
+        Some(
+            state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_gc_function_enter"),
+                    &[],
+                    "gc_frame_depth",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .unwrap_basic()
+                .into_int_value(),
+        )
+    } else {
+        None
+    };
 
     // A generator's frame outlives the call, so it is heap memory reached
     // through the id this step was called with -- the only parameter it has.
@@ -2639,10 +2671,13 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     for call in call_loops.keys() {
         region.temporaries.remove(call);
     }
-    // Where the collector may run in this unit. Empty for everything but a
-    // module body, and empty there too unless the program's roots are all
-    // reachable -- `safepoint_blocks` decides both.
-    let safepoints = safepoint_blocks(func, tags);
+    // Function safepoints additionally require a rooted direct module caller
+    // at runtime. Keep the previous module-only behavior in the control mode.
+    let safepoints = if func.is_module_body || state.function_gc {
+        safepoint_blocks(func, tags)
+    } else {
+        BTreeSet::new()
+    };
 
     // Before the branch below, not after: `helper_unit_state` builds its
     // allocas at the builder's current position, and appending them once the
@@ -2878,8 +2913,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
         // the previous iteration allocated and the mark covers everything this
         // one is about to.
         region.begin_iteration(state, ir::BlockId(index as u32))?;
-        // And the collector's turn, at the top of a module body's loop header
-        // and nowhere else -- see `emit_safepoint`. An index loop's sources ride
+        // The collector's turn at a supported loop header. Index-loop sources ride
         // beside the params: only the first is the iterator the params name,
         // and the rest are read by the body alone (see the GC-stress find in
         // `enumerate_index_loops`).
@@ -2892,7 +2926,14 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                     }
                 }
             }
-            emit_safepoint(state, &values, &block.params, &extra)?;
+            emit_safepoint(
+                state,
+                &values,
+                &block.params,
+                &extra,
+                &slots,
+                func.is_module_body,
+            )?;
         }
 
         let dict_updates = ir::dict_updates::plan(
@@ -2902,6 +2943,46 @@ pub(crate) fn emit_func_from_ir<'ctx>(
         );
         let mut dict_indices = HashMap::new();
         for (at, inst) in block.insts.iter().enumerate() {
+            // Only direct module calls grant collection in the callee. Other
+            // call paths may have unenumerated function or C runtime frames.
+            let root_call = state.function_gc
+                && func.is_module_body
+                && call_loops.is_empty()
+                && matches!(inst, ir::Inst::CallStatic { .. });
+            if root_call {
+                // A scalar marker distinguishes an authorized call with no
+                // heap roots from a callback with no registered caller.
+                state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_gc_root_push"),
+                        &[
+                            state.f64_type.const_zero().into(),
+                            state.i32_type.const_int(TAG_NONE, false).into(),
+                        ],
+                        "",
+                    )
+                    .map_err(builder_error)?;
+                // IR values are block-local: successor uses arrive through
+                // edge arguments, which the terminator includes in its uses.
+                let mut live = BTreeSet::new();
+                live.extend(block.term.used_values());
+                live.extend(block.handler.iter().flat_map(|h| h.args.iter().copied()));
+                for later in block.insts[at..].iter().rev() {
+                    if let Some(dst) = later.defined_value() {
+                        live.remove(&dst);
+                    }
+                    live.extend(later.used_values());
+                }
+                for id in live {
+                    push_gc_root(state, lookup(&values, id, &func.name)?)?;
+                }
+                push_gc_slots(state, &slots)?;
+                state
+                    .builder
+                    .build_call(state.rt.get("pyib_gc_roots_preserve"), &[], "")
+                    .map_err(builder_error)?;
+            }
             emit_inst(
                 state,
                 &mut scratch,
@@ -2927,6 +3008,16 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 tags,
                 degen,
             )?;
+            if root_call {
+                state
+                    .builder
+                    .build_call(
+                        state.rt.get("pyib_gc_roots_restore"),
+                        &[gc_mark.unwrap().into()],
+                        "",
+                    )
+                    .map_err(builder_error)?;
+            }
         }
         emit_terminator(
             state,
@@ -2953,6 +3044,12 @@ pub(crate) fn emit_func_from_ir<'ctx>(
         // values map is only complete now.
         if let (Some(handler), Some(pad)) = (block.handler.as_ref(), pads[index]) {
             state.builder.position_at_end(pad);
+            if let Some(mark) = gc_mark {
+                state
+                    .builder
+                    .build_call(state.rt.get("pyib_gc_roots_restore"), &[mark.into()], "")
+                    .map_err(builder_error)?;
+            }
             wire_edge(
                 state,
                 func,
@@ -2967,6 +3064,28 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 .builder
                 .build_unconditional_branch(blocks[handler.block.0 as usize])
                 .map_err(builder_error)?;
+        }
+    }
+
+    // Helpers can emit early returns for pending exceptions. Inspect the
+    // completed LLVM function so none can leave a root scope or depth behind.
+    if let Some(mark) = gc_mark {
+        for block in function.get_basic_blocks() {
+            if let Some(end) = block.get_terminator() {
+                if end.get_opcode() == inkwell::values::InstructionOpcode::Return {
+                    state.builder.position_before(&end);
+                    state
+                        .builder
+                        .build_call(state.rt.get("pyib_gc_roots_restore"), &[mark.into()], "")
+                        .map_err(builder_error)?;
+                    if let Some(depth) = gc_depth {
+                        state
+                            .builder
+                            .build_call(state.rt.get("pyib_gc_function_leave"), &[depth.into()], "")
+                            .map_err(builder_error)?;
+                    }
+                }
+            }
         }
     }
 
@@ -3055,33 +3174,15 @@ fn lookup<'ctx>(
         .ok_or_else(|| format!("{func_name}: {id} is not defined in this block"))
 }
 
-/// The blocks where the collector may run: loop headers in a module body.
-///
-/// MEMORY.md Layer 2, and the restriction is the whole correctness argument.
-/// A mark-sweep needs to enumerate every live id, and pyib has no root map --
-/// that is the point of ids rather than pointers, and it is why DESIGN.md
-/// refuses statepoints. What MEMORY.md assumed instead was that regions
-/// *promote*, so that every id in the global region sits in some region's
-/// buffer. The regions that were built do not promote: an allocation the
-/// analysis cannot prove frame-local is simply not tracked, so `xs = build()`
-/// leaves the list in a register that nothing can enumerate.
-///
-/// A module body's loop header is the one place where that does not matter,
-/// because no user function frame is on the stack there. What is live is the
-/// module's globals -- registered once from `main` -- and the header's own
-/// block parameters, which the emitted code pushes. A loop inside a *function*
-/// gets no safepoint and never collects; that is the shape regions already
-/// reclaim, and 85% of what a real corpus allocates is module-level anyway.
-///
-/// Three features used to take the whole program out, because each kept ids
-/// somewhere the collector could not read, and `collector_safe` was the flag
-/// that said so. All three are registered roots now: an **environ** dict by
-/// pointer to the internal global holding its index, an **argparser**'s strings
-/// as interned constants that live below the sweep's watermark, and a
-/// **generator**'s frame through `pyib_gc_register_generators`. So the flag is
-/// gone and this is back to the one structural condition -- a module body.
+/// Candidate loop headers with no hidden live SSA values. At runtime module
+/// headers require no active function frame; function headers require exactly
+/// one active frame and a rooted direct module caller. The active function's
+/// local slots and header parameters are spilled only when collection is due.
+/// Deeper calls, callbacks without a registered caller, generator steps, and
+/// optimized enumerate/zip frames retain region-only reclamation until their
+/// suspended values can be rooted.
 fn safepoint_blocks(func: &ir::Func, tags: &ir::tags::TagInfo) -> BTreeSet<ir::BlockId> {
-    if !func.is_module_body {
+    if func.is_generator || (!func.is_module_body && !enumerate_index_loops(func).0.is_empty()) {
         return BTreeSet::new();
     }
     ir::escape::loop_headers(func)
@@ -3090,6 +3191,10 @@ fn safepoint_blocks(func: &ir::Func, tags: &ir::tags::TagInfo) -> BTreeSet<ir::B
             live_across_is_only_parameters(func, *header) && loop_can_allocate(func, tags, *header)
         })
         .collect()
+}
+
+pub(crate) fn has_function_safepoints(func: &ir::Func, tags: &ir::tags::TagInfo) -> bool {
+    !safepoint_blocks(func, tags).is_empty()
 }
 
 /// The blocks a loop can run between visits to its header: the header itself,
@@ -3343,7 +3448,8 @@ fn live_across_is_only_parameters(func: &ir::Func, header: ir::BlockId) -> bool 
             .insts
             .iter()
             .flat_map(|inst| inst.used_values())
-            .chain(block.term.used_values());
+            .chain(block.term.used_values())
+            .chain(block.handler.iter().flat_map(|h| h.args.iter().copied()));
         for value in used {
             if defined_before.contains(&value) && !parameters.contains(&value) {
                 return false;
@@ -3386,6 +3492,8 @@ fn emit_safepoint<'ctx>(
     values: &HashMap<ir::ValueId, RuntimeValue<'ctx>>,
     params: &[ir::ValueId],
     extra: &[RuntimeValue<'ctx>],
+    slots: &[Slot<'ctx>],
+    module: bool,
 ) -> Result<(), String> {
     let function = state
         .builder
@@ -3416,6 +3524,34 @@ fn emit_safepoint<'ctx>(
         .build_conditional_branch(due, take, after)
         .map_err(builder_error)?;
     state.builder.position_at_end(take);
+    if state.function_gc {
+        let allowed = state
+            .builder
+            .build_call(
+                state.rt.get("pyib_gc_can_collect"),
+                &[state
+                    .context
+                    .bool_type()
+                    .const_int(u64::from(module), false)
+                    .into()],
+                "gc_allowed",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .unwrap_basic()
+            .into_int_value();
+        let rooted = state
+            .context
+            .append_basic_block(function, "safepoint_rooted");
+        state
+            .builder
+            .build_conditional_branch(allowed, rooted, after)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(rooted);
+    }
+    if !module {
+        push_gc_slots(state, slots)?;
+    }
 
     for param in params {
         let Some(value) = values.get(param) else {
@@ -3456,6 +3592,45 @@ fn emit_safepoint<'ctx>(
     // The caller goes on emitting the loop body here, so the builder has to
     // leave on the join rather than inside the branch it just filled.
     state.builder.position_at_end(after);
+    Ok(())
+}
+
+fn push_gc_root<'ctx>(
+    state: &CompilerState<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    if value
+        .tag()
+        .get_zero_extended_constant()
+        .is_some_and(|tag| matches!(tag, TAG_FLOAT | TAG_INT | TAG_BOOL | TAG_NONE))
+    {
+        return Ok(());
+    }
+    state
+        .builder
+        .build_call(
+            state.rt.get("pyib_gc_root_push"),
+            &[value.payload().into(), value.tag().into()],
+            "",
+        )
+        .map_err(builder_error)?;
+    Ok(())
+}
+
+fn push_gc_slots<'ctx>(state: &CompilerState<'ctx>, slots: &[Slot<'ctx>]) -> Result<(), String> {
+    for slot in slots {
+        let value = state
+            .builder
+            .build_load(state.f64_type, slot.value, "gc_local_value")
+            .map_err(builder_error)?
+            .into_float_value();
+        let tag = state
+            .builder
+            .build_load(state.i32_type, slot.tag, "gc_local_tag")
+            .map_err(builder_error)?
+            .into_int_value();
+        push_gc_root(state, RuntimeValue::new(value, tag))?;
+    }
     Ok(())
 }
 

@@ -262,6 +262,48 @@ static void inplace_sets(void) {
     }
 }
 
+static void rooted_calls(void) {
+    assert(pyib_gc_roots_mark() == 0);
+    assert(pyib_gc_can_collect(true));
+    assert(!pyib_gc_can_collect(false));
+    double held = pyib_list_new();
+    pyib_list_append(held, 123, PYIB_TAG_INT);
+    pyib_gc_root_push(held, PYIB_TAG_LIST);
+    pyib_gc_roots_preserve();
+    int32_t depth = pyib_gc_function_enter();
+    assert(!pyib_gc_can_collect(true));
+    assert(pyib_gc_can_collect(false));
+    force_gc();
+    force_gc(); /* the suspended caller survives both root resets */
+    assert(pyib_list_lengths[pyib_id_index_of(held)] == 1);
+    int32_t inner = pyib_gc_function_enter();
+    assert(!pyib_gc_can_collect(false));
+    pyib_gc_function_leave(inner);
+    assert(pyib_gc_can_collect(false));
+    int32_t outer_mark = pyib_gc_roots_mark();
+    double extra = pyib_list_new();
+    pyib_gc_root_push(extra, PYIB_TAG_LIST);
+    pyib_gc_roots_preserve();
+    force_gc();
+    assert(pyib_list_capacities[pyib_id_index_of(extra)] != 0);
+    pyib_gc_roots_restore(outer_mark);
+    force_gc();
+    assert(pyib_list_capacities[pyib_id_index_of(extra)] == 0);
+    assert(pyib_list_capacities[pyib_id_index_of(held)] != 0);
+    pyib_gc_function_leave(depth);
+    pyib_gc_roots_restore(0);
+    force_gc();
+    assert(pyib_list_capacities[pyib_id_index_of(held)] == 0);
+    int32_t allocated = pyib_gc_allocated;
+    int32_t watermark = pyib_next_list_id;
+    double recycled = pyib_list_new();
+    assert(pyib_next_list_id == watermark);
+    assert(pyib_gc_allocated == allocated + 1);
+    pyib_list_release(recycled);
+    assert(pyib_gc_can_collect(true));
+    assert(!pyib_gc_can_collect(false));
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         double old = pyib_re_compile(pyib_str_new("a", 1), 0);
@@ -276,6 +318,7 @@ int main(int argc, char **argv) {
     registered_frames();
     regex_lifecycle();
     inplace_sets();
+    rooted_calls();
     puts("GC: scan boundaries, cycles, all tables, reuse and allocation failure passed");
     return 0;
 }

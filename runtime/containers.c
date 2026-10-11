@@ -135,8 +135,8 @@ __attribute__((noinline)) static int32_t list_fresh_row(void) {
     }
     pyib_list_gens[id] = 0;
     pyib_next_list_id = id + 1;
-    /* Every fresh row is allocation the collector's trigger counts. Only the
-     * fresh path: a recycled row is memory already accounted for. */
+    /* Fresh and recycled list rows both count toward the next collection:
+     * every construction allocates element buffers, even with a reused id. */
     pyib_gc_allocated++;
     return id;
 }
@@ -151,6 +151,7 @@ static int32_t list_take_row(void) {
     int32_t id = pyib_list_free_head;
     if (id >= 0) {
         pyib_list_free_head = pyib_list_lengths[id];
+        pyib_gc_allocated++;
         return id;
     }
     return list_fresh_row();

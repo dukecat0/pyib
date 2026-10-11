@@ -447,6 +447,14 @@ WIDGETS_IN_LOOP = (
 )
 
 SHAPES_WHOLE_PROGRAM: dict[str, str] = {
+    "retained_lists_in_fn": (
+        "def work(n):\n    keep = []\n    total = 0\n"
+        "    for i in range(n):\n        xs = [i, i + 1, i * 2, i ^ 7]\n"
+        "        if i % 100 == 0:\n            keep.append(xs)\n"
+        "            if len(keep) > 64:\n                keep = keep[1:]\n"
+        "            total = total + xs[0]\n"
+        "    return total + len(keep)\nprint(work({count}))\n"
+    ),
     "regex_discarded": (
         "import re\ntotal = 0\nfor i in range({count}):\n"
         "    m = re.search('a' + str(i), 'a' + str(i))\n"
@@ -510,6 +518,9 @@ SHAPES_WHOLE_PROGRAM: dict[str, str] = {
 # three points, 0.8 settled). Each ceiling is the settled figure rounded up to a
 # round number, at least 5.0; the noise on a flat shape is ~0.02 B/iter.
 CEILINGS_WITH_REGIONS: dict[str, float] = {
+    # Conditional retention defeats region rollback. A rooted direct function
+    # loop must collect the discarded rows instead of growing per iteration.
+    "retained_lists_in_fn": 5.0,
     "regex_discarded": 5.0,
     "regex_retained": 5.0,
     # The three module-level shapes are the ones the collector reaches: `xs =

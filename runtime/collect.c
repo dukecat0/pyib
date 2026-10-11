@@ -29,19 +29,19 @@
  * root map DESIGN.md explains pyib does not have and does not want.
  *
  * So the collector does not run wherever it likes. It runs at a **safepoint**,
- * and a safepoint is placed only at the header of a loop in a *module body* --
- * the one place where no user function frame is on the stack, so there are no
- * function-local ids to enumerate. What is live there is: the module's globals,
+ * and a safepoint is placed at the header of a supported loop. A module body
+ * can collect with no active user frame; a direct module callee can collect
+ * after its caller's live expression values have been preserved and its own
+ * locals spilled. Deeper function calls cannot collect yet: the suspended
+ * function caller's live registers are not enumerated. Other roots include globals,
  * which the compiler emits a table of; the loop header's own block parameters,
  * which the emitted code pushes as roots because the iterator is one of them;
  * the exception state; and the attribute storage of instances. That set is
  * enumerable, and `can_place_safepoint` in the emitter refuses the safepoint
  * rather than guessing whenever it cannot prove the set is complete.
  *
- * The cost of that restriction is honest and worth stating: a loop inside a
- * *function* never collects. It does not need to nearly as often -- that is the
- * shape regions already reclaim -- and 85% of pyib's own test corpus allocates
- * at module level, which is what this is for.
+ * Regions still reclaim most function-local allocations. Collection supplies
+ * reclamation where conditional retention defeats the region's ownership proof.
  */
 
 #include "pyib_rt.h"
@@ -131,6 +131,27 @@ typedef struct {
 static PyibRoot *pyib_gc_stack = NULL;
 static int32_t pyib_gc_stack_len = 0;
 static int32_t pyib_gc_stack_capacity = 0;
+/* Roots of a suspended module caller survive each collection in its direct
+ * callee. Deeper callers are not enumerated yet, so their loops cannot collect. */
+static int32_t pyib_gc_preserved = 0;
+static int32_t pyib_gc_function_depth = 0;
+
+int32_t pyib_gc_roots_mark(void) { return pyib_gc_preserved; }
+void pyib_gc_roots_preserve(void) { pyib_gc_preserved = pyib_gc_stack_len; }
+void pyib_gc_roots_restore(int32_t mark) {
+    pyib_gc_preserved = mark;
+    pyib_gc_stack_len = mark;
+}
+int32_t pyib_gc_function_enter(void) {
+    int32_t depth = pyib_gc_function_depth;
+    pyib_gc_function_depth++;
+    return depth;
+}
+void pyib_gc_function_leave(int32_t depth) { pyib_gc_function_depth = depth; }
+bool pyib_gc_can_collect(bool module) {
+    return !pyib_gc_disabled && (module ? pyib_gc_function_depth == 0 :
+        pyib_gc_function_depth == 1 && pyib_gc_preserved > 0);
+}
 
 void pyib_gc_init(const double *const *global_values, const int32_t *const *global_tags,
                   int32_t count) {
@@ -209,7 +230,7 @@ void pyib_gc_root_push(double value, int32_t tag) {
 }
 
 void pyib_gc_roots_reset(void) {
-    pyib_gc_stack_len = 0;
+    pyib_gc_stack_len = pyib_gc_preserved;
 }
 
 /* ----------------------------------------------------------------- policy */
@@ -622,10 +643,9 @@ static void mark_roots(PyibMarks *marks) {
             mark_value(marks, packed, PYIB_TAG_TUPLE);
         }
     }
-    /* Every row a region is holding for a frame that has not exited. At a
-     * module-body safepoint there is no such frame, so this is empty -- it is
-     * marked anyway, because "empty" is a property of where the safepoint is
-     * and not of this file. */
+    /* Every row a region owns until frame exit, even if no local currently
+     * references it. Function-loop collection must preserve this ownership:
+     * region exit will release these rows later. */
     int32_t tracked = pyib_region_tracked_count();
     for (int32_t i = 0; i < tracked; i++) {
         double packed;

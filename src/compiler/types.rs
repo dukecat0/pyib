@@ -596,6 +596,8 @@ pub(crate) struct CompilerState<'ctx> {
     /// A loop header compares the counter above against this inline and only
     /// then pushes its roots and calls the safepoint -- see `emit_safepoint`.
     pub(crate) gc_threshold_ptr: PointerValue<'ctx>,
+    /// Whether this program contains a function loop that can collect.
+    pub(crate) function_gc: bool,
     /// The closure a `CallValue` is dispatching through, read by the callee's
     /// `BindClosure`. See the comment where it is created.
     pub(crate) current_closure_ptr: PointerValue<'ctx>,

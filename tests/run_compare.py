@@ -174,20 +174,44 @@ def run_test(test: Path, ctx: Context) -> tuple[list[str], list[str]]:
         # instead, which turns "frees something still live" into a wrong
         # answer on the very next line rather than into a rare one.
         #
-        # No recompilation: it is a runtime switch, so this costs one extra
-        # run of a program that already exists.
+        # The string-key benchmark retains one million entries. Scanning the
+        # growing map every iteration is quadratic under stress, so stress its
+        # same operations at a bounded size; the full workload above still runs.
+        stress_bin = compiled_bin
+        stress_expected = outputs[backend.name]
+        if test.name == "benchmark_string_keys.py":
+            stress_source = ctx.artifacts_dir / (stem + backend.suffix + "_stress.py")
+            source = test.read_text(encoding="utf-8")
+            assert "RECORDS = 1000000" in source
+            stress_source.write_text(
+                source.replace("RECORDS = 1000000", "RECORDS = 2000"),
+                encoding="utf-8",
+            )
+            stress_bin = stress_source.with_suffix("")
+            stress_compile = run_command(
+                [str(ctx.pyib_bin), str(stress_source), str(stress_bin)],
+                ctx.project_root,
+                env=backend_env(backend),
+            )
+            if stress_compile.returncode != 0:
+                failures.append("\n".join([
+                    f"[FAIL] {label}: stress compiler failed",
+                    *describe("compiler", stress_compile),
+                ]))
+                continue
+            stress_expected = run_command([ctx.python_exe, str(stress_source)], ctx.project_root)
         stressed = run_command(
-            [str(compiled_bin)],
+            [str(stress_bin)],
             ctx.project_root,
             env={**os.environ, "PYIB_GC_STRESS": "1"},
         )
-        if stressed != outputs[backend.name]:
+        if stressed != stress_expected:
             failures.append(
                 "\n".join(
                     [
                         f"[FAIL] {label} [PYIB_GC_STRESS=1]: "
                         "collecting changed the answer",
-                        *describe("without collection", outputs[backend.name]),
+                        *describe("expected", stress_expected),
                         *describe("collecting at every safepoint", stressed),
                     ]
                 )
