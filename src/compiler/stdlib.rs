@@ -1052,14 +1052,14 @@ fn build_registry() -> Vec<StdlibModule> {
                 function("BitmapImage", Arity::Between(0, 0), TAG_IMAGE, emit_bitmapimage_new)
                     .with_dicts()
                     .keywords(&["file", "data", "background", "foreground", "maskfile", "maskdata"]),
-                // Module-level aliases and helpers (TKINTER_TODO 5.10)
+                // Module-level aliases and helpers.
                 function("mainloop", Arity::Exactly(0), TAG_NONE, emit_tk_mainloop_standalone),
                 function("update", Arity::Exactly(0), TAG_NONE, emit_tk_update_standalone),
                 function("update_idletasks", Arity::Exactly(0), TAG_NONE, emit_tk_update_idletasks_standalone),
                 function("getboolean", Arity::Exactly(1), TAG_BOOL, emit_tk_getboolean),
                 function("getint", Arity::Exactly(1), TAG_INT, emit_tk_getint),
                 function("getdouble", Arity::Exactly(1), TAG_FLOAT, emit_tk_getdouble),
-                // Pure data constants, string module style (TKINTER_TODO 5.10)
+                // Pure data constants, string module style.
                 text("ACTIVE", "active"),
                 text("ALL", "all"),
                 text("ANCHOR", "anchor"),

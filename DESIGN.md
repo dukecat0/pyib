@@ -2,7 +2,7 @@
 
 A design record and staged roadmap. The current implementation is summarized
 below; the target crate split and older measurements remain historical context.
-See `ARCHITECTURE_IMPLEMENTATION_PLAN.md` for the 2026-10-09 implementation results.
+See `ARCHITECTURE_REVIEW.md` for the 2026-10-09 implementation results.
 
 ## The thesis
 

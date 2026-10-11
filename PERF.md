@@ -3103,8 +3103,8 @@ formatting check and `git diff --check` also passed.
 
 ## Architecture contract experiments — 2026-10-09
 
-The remaining staged implementation and measurements are recorded in
-`ARCHITECTURE_IMPLEMENTATION_PLAN.md`. The control uses
+The implementation results and measurements are recorded in
+`ARCHITECTURE_REVIEW.md`. The control uses
 `PYIB_DISABLE_NEW_OPTIMIZATIONS=1` on the same correctness-fixed binary;
 it preserves the numeric, retention, exception and in-place semantics fixes.
 `PYIB_TIMINGS=1` records compiler phases separately from execution and launch.

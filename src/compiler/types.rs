@@ -136,7 +136,7 @@ pub(crate) const TAG_WIDGET: u64 = 25;
 
 /// A Tk variable (`StringVar`/`IntVar` etc.). The payload is an id into the
 /// Tcl variable table in `runtime/tcl.c` (`pyib_var_0`...), one row per
-/// variable. `TKINTER_TODO.md` Stage 5.1.
+/// variable.
 pub(crate) const TAG_VAR: u64 = 26;
 
 /// An `enum` member. The payload is a packed `(class_index << 16) | member_index`
@@ -1019,20 +1019,6 @@ impl<'ctx> CompilerState<'ctx> {
             .any(|class| self.class_const(class, member).is_some())
     }
 
-    /// The class that directly defines `member` as a constant and is most
-    /// specific for `class` (MRO walk). `None` when `class` has no such member
-    /// in its chain.
-    pub(crate) fn class_const_owner(&self, class: &str, member: &str) -> Option<String> {
-        for name in self.mro(class) {
-            if let Some(info) = self.classes.get(&name) {
-                if info.class_consts.contains_key(member) {
-                    return Some(name);
-                }
-            }
-        }
-        None
-    }
-
     /// Whether `class` is an `Enum` (plain, Int, Str, Flag, IntFlag).
     pub(crate) fn is_enum(&self, class: &str) -> bool {
         self.classes
@@ -1090,19 +1076,6 @@ impl<'ctx> CompilerState<'ctx> {
         Some((info.index << 16) | (member_index as u64))
     }
 
-    /// The `EnumMember` for `class.member`, following aliases to the canonical
-    /// member. `None` when not an enum or not a member.
-    pub(crate) fn enum_member(&self, class: &str, member: &str) -> Option<EnumMember> {
-        let info = self.classes.get(class)?;
-        if info.enum_kind.is_none() {
-            return None;
-        }
-        if let Some(m) = info.enum_members.iter().find(|m| m.name == member) {
-            return Some(m.clone());
-        }
-        let idx = *info.enum_aliases.get(member)?;
-        info.enum_members.get(idx).cloned()
-    }
 }
 
 /// One Python value, as codegen carries it.

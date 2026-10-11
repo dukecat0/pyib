@@ -664,19 +664,7 @@ pub(crate) fn emit_optionmenu_new<'ctx>(
         return Err(error_at(instruction, format!("OptionMenu() takes no keyword arguments")));
     }
     let parent = args[0].runtime;
-    // Build dict with variable as "variable" plus handling extra values via special handling in runtime: we pass a list of extra values?
-    // For simplicity, pack variable into options dict and handle extra values via additional string args passed as Tcl list? But our widget_new_opts only takes dict.
-    // We will build a dict containing "textvariable" -> variable and "value" placeholder, and let runtime handle extra values via varargs path.
-    // Simpler: build options dict containing textvariable
-    let dict = state.builder.build_call(state.rt.get("pyib_dict_new"), &[], "om_opts").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_dict_new returned void".to_owned())?.into_float_value();
-    // store textvariable
-    let (key_ptr, key_len) = intern_cstr_global(state, "textvariable");
-    let key = state.builder.build_call(state.rt.get("pyib_str_new"), &[key_ptr.into(), state.i32_type.const_int(key_len as u64, false).into()], "om_key").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_str_new returned void".to_owned())?.into_float_value();
-    state.builder.build_call(state.rt.get("pyib_dict_store"), &[dict.into(), key.into(), tag_const(state, TAG_STRING).into(), args[1].runtime.payload().into(), args[1].runtime.tag().into()], "om_store").map_err(builder_error)?;
-    // Also store first value as initial, if present? Tcl OptionMenu needs menu values; runtime will handle via special pyib_optionmenu_new that takes parent, variable, initial, rest_list
-    // For now create rest list for extra values beyond first two
-    let extra_vals: Vec<RuntimeValue<'ctx>> = vec![];
-    // We'll call a dedicated runtime that handles varargs list; construct list for remaining values (from index 2)
+    // The dedicated runtime takes the variable directly and the menu values as a list.
     let rest_list = {
         let list = state.builder.build_call(state.rt.get("pyib_list_new"), &[], "om_rest").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_list_new returned void".to_owned())?.into_float_value();
         let lst = RuntimeValue::new(list, tag_const(state, TAG_LIST));
@@ -687,8 +675,6 @@ pub(crate) fn emit_optionmenu_new<'ctx>(
     };
     let init_val = if positional >= 3 { args[2].runtime.payload() } else { state.f64_type.const_float(0.0) };
     let init_tag = if positional >= 3 { args[2].runtime.tag() } else { tag_const(state, TAG_STRING) };
-    // Use generic widget path for OptionMenu? Actually OptionMenu is a Tk megawidget: optionMenu .wN varName value ...
-    // We'll need a specific runtime function that takes parent, variable, initial, rest_list
     let widget = state.builder.build_call(state.rt.get("pyib_optionmenu_new"), &[parent.payload().into(), args[1].runtime.payload().into(), init_val.into(), init_tag.into(), rest_list.payload().into()], "om_new").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_optionmenu_new returned void".to_owned())?.into_float_value();
     Ok(RuntimeValue::new(widget, tag_const(state, TAG_WIDGET)))
 }
@@ -701,7 +687,7 @@ pub(crate) fn emit_stringvar_new<'ctx>(
     names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
     // StringVar(value="") etc. All var types share one table; the tag tells
-    // get/set how to convert. TKINTER_TODO 5.5.
+    // get/set how to convert.
     let positional = args.len() - names.len();
     if positional != 0 {
         return Err(error_at(
@@ -1487,52 +1473,6 @@ pub(crate) fn emit_ttk_style_new<'ctx>(state: &mut CompilerState<'ctx>, _unit: &
     let dummy = state.f64_type.const_float(0.0);
     let s = state.builder.build_call(state.rt.get("pyib_ttk_style_new"), &[dummy.into()], "ttk_style_new").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_ttk_style_new returned void".to_owned())?.into_float_value();
     Ok(RuntimeValue::new(s, tag_const(state, TAG_WIDGET)))
-}
-pub(crate) fn emit_style_method<'ctx>(state: &mut CompilerState<'ctx>, name: &str, receiver: RuntimeValue<'ctx>, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
-    match name {
-        "configure" | "map" => {
-            let opts = build_any_options(state, names, args)?;
-            let fn_name = if name=="configure" { "pyib_ttk_style_configure" } else { "pyib_ttk_style_map" };
-            state.builder.build_call(state.rt.get(fn_name), &[receiver.payload().into(), opts.into()], "style_cfg").map_err(builder_error)?;
-            Ok(none_value(state))
-        }
-        "lookup" => {
-            if args.len()!=2 { return Err(format!("Style.lookup() takes 2 args")); }
-            let v = state.builder.build_call(state.rt.get("pyib_ttk_style_lookup"), &[receiver.payload().into(), args[0].runtime.payload().into(), args[1].runtime.payload().into()], "style_lookup").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "lookup returned void".to_owned())?.into_float_value();
-            Ok(RuntimeValue::new(v, tag_const(state, TAG_STRING)))
-        }
-        "theme_use" => {
-            if args.len()>1 { return Err(format!("Style.theme_use() takes at most 1 arg")); }
-            let arg = if args.is_empty() { state.f64_type.const_float(0.0) } else { args[0].runtime.payload() };
-            let v = state.builder.build_call(state.rt.get("pyib_ttk_theme_use"), &[receiver.payload().into(), arg.into()], "theme_use").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "theme_use returned void".to_owned())?.into_float_value();
-            Ok(RuntimeValue::new(v, tag_const(state, TAG_STRING)))
-        }
-        "theme_names" => {
-            let v = state.builder.build_call(state.rt.get("pyib_ttk_theme_names"), &[receiver.payload().into()], "theme_names").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "theme_names returned void".to_owned())?.into_float_value();
-            Ok(RuntimeValue::new(v, tag_const(state, TAG_LIST)))
-        }
-        _ => Err(format!("'Style.{name}' is not supported")),
-    }
-}
-
-// filedialog/messagebox etc simple wrappers returning string
-pub(crate) fn emit_filedialog<'ctx>(state: &mut CompilerState<'ctx>, name: &str, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
-    let opts = build_any_options(state, names, args)?;
-    let fn_name = match name {
-        "askopenfilename" => "pyib_tk_dialog_file_open",
-        "asksaveasfilename" => "pyib_tk_dialog_file_save",
-        "askdirectory" => "pyib_tk_dialog_dir",
-        _ => "pyib_tk_dialog_file_open",
-    };
-    let v = state.builder.build_call(state.rt.get(fn_name), &[opts.into()], "filedlg").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| format!("{fn_name} returned void"))?.into_float_value();
-    Ok(RuntimeValue::new(v, tag_const(state, TAG_STRING)))
-}
-pub(crate) fn emit_messagebox<'ctx>(state: &mut CompilerState<'ctx>, name: &str, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
-    let opts = build_any_options(state, names, args)?;
-    let v = state.builder.build_call(state.rt.get("pyib_tk_dialog_messagebox"), &[opts.into()], "msgbox").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_tk_dialog_messagebox returned void".to_owned())?.into_float_value();
-    // messagebox returns string or bool depending on variant
-    let tag = if name.contains("ask") { TAG_BOOL } else { TAG_STRING };
-    Ok(RuntimeValue::new(v, tag_const(state, tag)))
 }
 pub(crate) fn emit_font_families<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, _args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
     let v = state.builder.build_call(state.rt.get("pyib_tk_font_families"), &[], "font_fam").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_tk_font_families returned void".to_owned())?.into_float_value();

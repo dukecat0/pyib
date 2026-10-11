@@ -198,7 +198,7 @@ enum BuiltinMethod {
     Array,
     /// A Tk widget: `w.pack()`, `w.grid()`, `root.mainloop()`. `TKINTER.md`.
     Widget,
-    /// A Tk variable: `v.get()`/`v.set(x)`/`v.trace_add(...)`. `TKINTER_TODO.md` 5.1.
+    /// A Tk variable: `v.get()`/`v.set(x)`/`v.trace_add(...)`.
     Var,
     /// `g.send(x)`, `g.close()`, `g.throw(E)` on a suspended generator.
     Generator,

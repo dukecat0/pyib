@@ -478,7 +478,7 @@ static WIDGET: BuiltinType = BuiltinType {
     attributes: &[],
 };
 
-/// A Tk variable (`StringVar` etc.). `TKINTER_TODO.md` 5.1.
+/// A Tk variable (`StringVar` etc.).
 static VAR: BuiltinType = BuiltinType {
     tag: Tag::Var,
     methods: &[

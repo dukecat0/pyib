@@ -1942,9 +1942,6 @@ fn module_opt_level(level: &str) -> (String, OptimizationLevel) {
     (format!("default<O{level}>"), machine)
 }
 
-pub(crate) fn optimize_module_for_output(module: &Module<'_>) -> Result<(), String> {
-    optimize_module_with_options(module, &CompilerOptions::from_env())
-}
 fn optimize_module_with_options(module: &Module<'_>, options: &CompilerOptions) -> Result<(), String> {
     if options.no_opt {
         return Ok(());

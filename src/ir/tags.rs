@@ -296,10 +296,10 @@ pub enum Tag {
     /// `runtime/tcl.c` (`.`, `.w0`, ...). `TKINTER.md` Stage 1.
     Widget,
     /// A Tk variable (`StringVar` etc.). The payload is an id into the Tcl
-    /// variable table. `TKINTER_TODO.md` 5.1.
+    /// variable table.
     Var,
     /// A Tk image (`PhotoImage`/`BitmapImage`). The payload is an id into the
-    /// Tcl image table. `TKINTER_TODO.md` 5.6.
+    /// Tcl image table.
     Image,
     /// An `enum` member. The payload is a packed `(class_index << 16) | member_index`
     /// as a `double` (exact under 2^53). Distinct from `TAG_INT` so

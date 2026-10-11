@@ -67,11 +67,15 @@ jobs:
       - name: Install numpy
         run: python3 -m pip install numpy
 
+      - name: Set up Codon
+        uses: ./.github/actions/setup-codon
+
       - name: Verify toolchain versions
         run: |
           clang --version
           llvm-config --version
           python3 --version
+          codon --version
           echo "tcl headers:"; ls /usr/include/tcl.h /usr/include/tcl8.6/tcl.h 2>&1 | head -n 5; pkg-config --modversion tcl 2>&1 | head -n 5 || true
 
       - uses: dtolnay/rust-toolchain@stable
@@ -88,7 +92,7 @@ jobs:
         run: cargo build --release
 
       - name: Run unit tests
-        run: cargo test
+        run: cargo test -- --test-threads=1
 
       # This one step is three checks. `run_compare.py` compiles and diffs every
       # program against CPython, runs each compiled binary a *second* time with
@@ -145,6 +149,9 @@ jobs:
 
       - name: Install numpy
         run: python3 -m pip install numpy
+
+      - name: Set up Codon
+        uses: ./.github/actions/setup-codon
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -203,20 +210,8 @@ jobs:
           sudo apt-get install -y hyperfine
           hyperfine --version
 
-      - name: Install Codon
-        run: |
-          set -e
-          mkdir -p "$HOME/.codon"
-          # Codon's install.sh is `curl -L ...codon-linux-x86_64.tar.gz | tar -xz -C ~/.codon --strip-components=1`.
-          # Do the same non-interactively with retries: GitHub releases redirect and CI hits them without a TTY.
-          curl -fsSL --retry 3 --retry-delay 2 \
-            https://github.com/exaloop/codon/releases/latest/download/codon-linux-x86_64.tar.gz \
-            -o /tmp/codon.tar.gz
-          tar -xzf /tmp/codon.tar.gz -C "$HOME/.codon" --strip-components=1
-          echo "$HOME/.codon/bin" >> "$GITHUB_PATH"
-          echo "CODON=$HOME/.codon/bin/codon" >> "$GITHUB_ENV"
-          "$HOME/.codon/bin/codon" --version
-          rm -f /tmp/codon.tar.gz
+      - name: Set up Codon
+        uses: ./.github/actions/setup-codon
 
       - name: Verify toolchain versions
         run: |

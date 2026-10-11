@@ -33,7 +33,6 @@ static double widget_new_path(const char *path);
 static int32_t widget_grow(void);
 static const char *var_name_of(double var);
 static int32_t var_grow(void);
-static void pyib_tcl_idle_gc(ClientData data);
 
 static Tcl_Interp *pyib_interp = NULL;
 
@@ -328,18 +327,6 @@ static int tcl_eval_word_path(const char *word, const char *path) {
 /* One interpreter per process, created lazily by the first `Tk()` so a program
  * that imports tkinter but never instantiates a window pays no Tcl cost at all,
  * and trapped only when `Tk_Init` would have needed a display anyway. */
-static void pyib_tcl_idle_gc(ClientData data) {
-    (void)data;
-    // At an event-loop idle there is no user frame on the stack, so the live
-    // set is exactly the module globals that pyib_gc_init registered. This is
-    // the only place a Tk program collects: a module-body loop header never
-    // runs once Tk_MainLoop is entered. TKINTER.md Stage 4.
-    pyib_gc_safepoint();
-    // Reschedule, so a long-lived GUI keeps collecting. The collector's
-    // threshold makes this cheap when nothing was allocated.
-    Tcl_DoWhenIdle(pyib_tcl_idle_gc, NULL);
-}
-
 static void ensure_interp(void) {
     if (pyib_interp != NULL) {
         return;
@@ -358,8 +345,6 @@ static void ensure_interp(void) {
         pyib_tk_init_tried = true;
         if (Tk_Init(pyib_interp) == TCL_OK) {
             pyib_tk_ready = true;
-            // Stage 4 idle GC disabled for window-show debug — min.c shows without it.
-            // Tcl_DoWhenIdle(pyib_tcl_idle_gc, NULL);
         } else {
             pyib_tk_ready = false;
         }
@@ -466,7 +451,6 @@ static double widget_new_opts(double parent, const char *class_name, double opti
         int32_t dict = pyib_dict_index(options);
         int32_t len = pyib_dict_lengths[dict];
         const double *kvals = pyib_dict_key_values[dict];
-        const int32_t *ktags = pyib_dict_key_tags[dict];
         const double *vals = pyib_dict_values[dict];
         const int32_t *vtags = pyib_dict_value_tags[dict];
         for (int32_t i = 0; i < len; i++) {
@@ -571,15 +555,6 @@ static double widget_new_opts(double parent, const char *class_name, double opti
         pyib_widget_cbs[(int)wid] = widget_command_idx;
     }
     return wid;
-}
-
-static double widget_new(double parent, const char *class_name, double text) {
-    double dict = pyib_dict_new();
-    if (text != 0.0) {
-        double key = pyib_str_new("text", 4);
-        pyib_dict_store(dict, key, PYIB_TAG_STRING, text, PYIB_TAG_STRING);
-    }
-    return widget_new_opts(parent, class_name, dict);
 }
 
 void pyib_widget_pack(double widget) {

@@ -250,33 +250,6 @@ pub(crate) fn emit_namespace_create<'ctx>(
     Ok(ns)
 }
 
-pub(crate) fn emit_namespace_get<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    attr: &str,
-    receiver: RuntimeValue<'ctx>,
-) -> Result<RuntimeValue<'ctx>, String> {
-    let key_id = string_id(state, attr)?;
-    let key = RuntimeValue::new(state.f64_type.const_float(key_id as f64), tag_const(state, TAG_STRING));
-    let dict = receiver.payload();
-    let val = emit_dict_load_key(state, unit, RuntimeValue::new(dict, tag_const(state, TAG_DICT)), RuntimeValue::new(key.payload(), key.tag()), None).unwrap_or_else(|_| none_value(state));
-    Ok(val)
-}
-
-pub(crate) fn emit_namespace_set<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    _unit: &mut UnitState<'ctx>,
-    attr: &str,
-    receiver: RuntimeValue<'ctx>,
-    value: RuntimeValue<'ctx>,
-) -> Result<(), String> {
-    let key_id = string_id(state, attr)?;
-    let key = RuntimeValue::new(state.f64_type.const_float(key_id as f64), tag_const(state, TAG_STRING));
-    let dict = receiver.payload();
-    state.builder.build_call(state.rt.get("pyib_dict_store"), &[dict.into(), key.payload().into(), key.tag().into(), value.payload().into(), value.tag().into()], "").map_err(builder_error)?;
-    Ok(())
-}
-
 pub(crate) fn emit_argparser_parse_args<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,

@@ -172,51 +172,6 @@ pub(crate) fn emit_getcwd<'ctx>(
     Ok(RuntimeValue::new(id, tag_const(state, TAG_STRING)))
 }
 
-fn emit_cstr_to_string<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    instruction: &PyInstruction,
-    ptr: PointerValue<'ctx>,
-    trap_msg: &str,
-) -> Result<RuntimeValue<'ctx>, String> {
-    let function = state
-        .builder
-        .get_insert_block()
-        .and_then(|block| block.get_parent())
-        .ok_or_else(|| error_at(instruction, "missing function"))?;
-    let i64_type = state.context.i64_type();
-    let is_null = state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            state
-                .builder
-                .build_ptr_to_int(ptr, i64_type, "cstr_as_int")
-                .map_err(builder_error)?,
-            i64_type.const_zero(),
-            "cstr_is_null",
-        )
-        .map_err(builder_error)?;
-    let ok_bb = state.context.append_basic_block(function, "cstr_ok");
-    let fail_bb = state.context.append_basic_block(function, "cstr_fail");
-    state
-        .builder
-        .build_conditional_branch(is_null, fail_bb, ok_bb)
-        .map_err(builder_error)?;
-    state.builder.position_at_end(fail_bb);
-    emit_trap(state, trap_msg)?;
-    state.builder.position_at_end(ok_bb);
-    let len = state
-        .builder
-        .build_call(state.strlen_fn, &[ptr.into()], "cstr_len")
-        .map_err(builder_error)?
-        .try_as_basic_value()
-        .basic()
-        .ok_or_else(|| error_at(instruction, "strlen returned void"))?
-        .into_int_value();
-    let id = emit_register_string(state, ptr, len)?;
-    Ok(RuntimeValue::new(id, tag_const(state, TAG_STRING)))
-}
-
 pub(crate) fn emit_strerror<'ctx>(
     state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
