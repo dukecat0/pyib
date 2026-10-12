@@ -12,7 +12,7 @@ mod telemetry;
 use std::env;
 use std::error::Error;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
@@ -52,7 +52,13 @@ fn run() -> Result<i32, Box<dyn Error>> {
         first
     } {
         Some(path) => PathBuf::from(path),
-        None => PathBuf::from(prompt_line("Enter path to Python script: ")?),
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Usage: pyib [script.py [output_executable]]",
+            )
+            .into())
+        }
     };
 
     if !script_path.exists() {
@@ -139,24 +145,6 @@ fn run() -> Result<i32, Box<dyn Error>> {
     println!("Generated LLVM IR: {}", ir_path.display());
     println!("Generated executable: {}", output_path.display());
     Ok(0)
-}
-
-fn prompt_line(prompt: &str) -> io::Result<String> {
-    print!("{prompt}");
-    io::stdout().flush()?;
-
-    let mut input = String::new();
-    io::stdin().read_line(&mut input)?;
-
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Input cannot be empty",
-        ));
-    }
-
-    Ok(trimmed.to_owned())
 }
 
 fn default_output_path(script_path: &Path) -> PathBuf {
