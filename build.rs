@@ -19,6 +19,45 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// C expands this catalog into opcodes, dtype rules and scalar kernels; Rust
+/// only needs its names and opcode-specialized call adapters. Keeping these
+/// together prevents a new public name from silently calling the wrong kernel.
+fn generate_numpy_unary_api() {
+    let source = std::fs::read_to_string("runtime/numpy_unary.def").expect("NumPy ufunc catalog");
+    let mut symbols = std::collections::HashMap::new();
+    let mut names = std::collections::HashSet::new();
+    let mut constants = String::new();
+    let mut members = String::new();
+    for line in source.lines().map(str::trim) {
+        let (name, symbol) = if let Some(body) = line.strip_prefix("NUMPY_UNARY_OP(") {
+            let fields: Vec<_> = body.splitn(5, ',').map(str::trim).collect();
+            assert_eq!(fields.len(), 5, "invalid NumPy ufunc row: {line}");
+            let symbol = fields[0];
+            let opcode: u64 = fields[1].parse().expect("NumPy opcode must be an integer");
+            assert_eq!(opcode, symbols.len() as u64, "NumPy opcodes must be contiguous and ordered");
+            assert!(symbols.insert(symbol, opcode).is_none(), "duplicate NumPy opcode symbol");
+            constants.push_str(&format!("const UNARY_{symbol}: u64 = {opcode};\n"));
+            (fields[2], symbol)
+        } else if let Some(body) = line.strip_prefix("NUMPY_UNARY_ALIAS(") {
+            let fields: Vec<_> = body.trim_end_matches(')').split(',').map(str::trim).collect();
+            assert_eq!(fields.len(), 2, "invalid NumPy alias row");
+            assert!(symbols.contains_key(fields[1]), "NumPy alias needs an existing opcode");
+            (fields[0], fields[1])
+        } else {
+            continue;
+        };
+        assert!(name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit()),
+            "invalid NumPy public name");
+        assert!(names.insert(name), "duplicate NumPy public name");
+        members.push_str(&format!("UnaryUfunc {{ name: \"{name}\", emit: emit_np_unary::<UNARY_{symbol}> }},\n"));
+    }
+    assert!(!symbols.is_empty(), "empty NumPy ufunc catalog");
+    let path = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"))
+        .join("numpy_unary_api.rs");
+    std::fs::write(path, format!("{constants}\nconst UNARY_UFUNCS: &[UnaryUfunc] = &[\n{members}];\n"))
+        .expect("write NumPy ufunc adapters");
+}
+
 /// The LLVM inkwell links against, from the feature that is enabled. Bitcode
 /// this build emits has to be readable by *that* LLVM, not by whatever clang
 /// happens to be first on PATH.
@@ -182,6 +221,7 @@ fn tcl_available() -> Option<(String, String)> {
 
 fn main() {
     println!("cargo:rerun-if-changed=runtime");
+    generate_numpy_unary_api();
     println!("cargo:rerun-if-env-changed=PYIB_RT_CLANG");
     println!("cargo:rerun-if-env-changed={LLVM_SYS_PREFIX_VAR}");
     println!("cargo:rerun-if-env-changed=PYIB_SANITIZE");

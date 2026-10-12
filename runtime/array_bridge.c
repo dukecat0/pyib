@@ -32,13 +32,17 @@ double pyib_array_from_list(double list_value) {
     const int32_t *tags = pyib_list_tag_ptrs[list];
 
     bool integral = true;
+    bool boolean = length > 0;
     for (int32_t i = 0; i < length; i++) {
         switch (tags[i]) {
         case PYIB_TAG_INT:
+            boolean = false;
+            break;
         case PYIB_TAG_BOOL:
             break;
         case PYIB_TAG_FLOAT:
             integral = false;
+            boolean = false;
             break;
         default:
             pyib_array_trap("numpy: np.array needs a list of numbers");
@@ -47,10 +51,28 @@ double pyib_array_from_list(double list_value) {
     }
 
     /* An empty list is float64, as `np.array([])` is. */
-    int32_t dtype = (integral && length > 0) ? PYIB_DTYPE_I64 : PYIB_DTYPE_F64;
+    int32_t dtype = boolean ? PYIB_DTYPE_BOOL :
+                    (integral && length > 0) ? PYIB_DTYPE_I64 : PYIB_DTYPE_F64;
     double array = pyib_array_new(dtype, 1, (double)length, 0.0);
     for (int32_t i = 0; i < length; i++) {
         pyib_array_set(array, (double)i, values[i]);
     }
     return array;
+}
+
+/* Shared array-like coercion for NumPy ufuncs. Lists and tuples use the same
+ * storage; ndarray views retain their descriptor. Scalars would require a
+ * zero-dimensional result, which this array representation does not model. */
+double pyib_numpy_array_operand(double value, int32_t tag) {
+    switch (tag) {
+    case PYIB_TAG_ARRAY:
+        (void)pyib_array_dtype(value); /* Check a possibly stale handle. */
+        return value;
+    case PYIB_TAG_LIST:
+    case PYIB_TAG_TUPLE:
+        return pyib_array_from_list(value);
+    default:
+        pyib_array_trap("numpy: unary ufunc needs an ndarray or a numeric list; scalar/0-d inputs are not supported");
+        return 0;
+    }
 }

@@ -1087,55 +1087,50 @@ pub(crate) fn emit_array_truthy<'ctx>(
         .into_int_value())
 }
 
-/// The float ufuncs: one runtime op code each, all giving float64.
-fn emit_unary<'ctx>(
+/// Public unary names and opcode-specialized adapters are generated from the
+/// runtime catalog. The compiler knows only argument/result contracts; the C
+/// module owns dtype selection, view traversal and scalar arithmetic.
+struct UnaryUfunc {
+    name: &'static str,
+    emit: super::stdlib::StdlibCallEmitter,
+}
+include!(concat!(env!("OUT_DIR"), "/numpy_unary_api.rs"));
+
+pub(crate) fn numpy_members() -> Vec<super::stdlib::StdlibMember> {
+    use super::stdlib::{function, Arity};
+    let mut members = vec![
+        function("array", Arity::Exactly(1), TAG_ARRAY, emit_np_array),
+        function("zeros", Arity::Exactly(1), TAG_ARRAY, emit_np_zeros),
+        function("ones", Arity::Exactly(1), TAG_ARRAY, emit_np_ones),
+        function("arange", Arity::Between(1, 3), TAG_ARRAY, emit_np_arange),
+        function("linspace", Arity::Between(2, 3), TAG_ARRAY, emit_np_linspace),
+    ];
+    members.extend(UNARY_UFUNCS.iter().map(|op|
+        function(op.name, Arity::Exactly(1), TAG_ARRAY, op.emit)));
+    members
+}
+
+fn emit_np_unary<'ctx, const OP: u64>(
     state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
-    op: u64,
-    label: &str,
+    _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let id = call_array(
-        state,
-        "pyib_array_unary",
-        &[args[0].runtime.payload().into(), state.i32_type.const_int(op, false).into()],
-        label,
-    )?;
+    let arg = args[0];
+    if matches!(arg.known_tag, Some(TAG_FLOAT | TAG_INT | TAG_BOOL)) {
+        return Err(error_at(instruction,
+            "numpy unary ufuncs require an ndarray or a numeric list here; scalar/0-d inputs are not supported"));
+    }
+    let operand = if arg.known_tag == Some(TAG_ARRAY) {
+        arg.runtime.payload()
+    } else {
+        call_array(state, "pyib_numpy_array_operand",
+            &[arg.runtime.payload().into(), arg.runtime.tag().into()], "numpy_array_operand")?
+    };
+    let id = call_array(state, "pyib_array_unary",
+        &[operand.into(), state.i32_type.const_int(OP, false).into()], "numpy_unary")?;
     Ok(array_value(state, id))
-}
-
-/// The unary op codes, matching `PYIB_UNARY_*` in runtime/arrays.h.
-const UNARY_ABS: u64 = 1;
-const UNARY_SQRT: u64 = 2;
-const UNARY_EXP: u64 = 3;
-
-pub(crate) fn emit_np_sqrt<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    _unit: &mut UnitState<'ctx>,
-    _instruction: &PyInstruction,
-    args: &[StackValueInfo<'ctx>],
-    _names: &[String],
-) -> Result<RuntimeValue<'ctx>, String> {
-    emit_unary(state, args, UNARY_SQRT, "np_sqrt")
-}
-
-pub(crate) fn emit_np_exp<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    _unit: &mut UnitState<'ctx>,
-    _instruction: &PyInstruction,
-    args: &[StackValueInfo<'ctx>],
-    _names: &[String],
-) -> Result<RuntimeValue<'ctx>, String> {
-    emit_unary(state, args, UNARY_EXP, "np_exp")
-}
-
-pub(crate) fn emit_np_abs<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    _unit: &mut UnitState<'ctx>,
-    _instruction: &PyInstruction,
-    args: &[StackValueInfo<'ctx>],
-    _names: &[String],
-) -> Result<RuntimeValue<'ctx>, String> {
-    emit_unary(state, args, UNARY_ABS, "np_abs")
 }
 
 /// The binary op codes, matching `PYIB_OP_*` in runtime/arrays.h.

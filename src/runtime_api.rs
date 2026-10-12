@@ -513,6 +513,7 @@ runtime_api! {
     // that needs both tables, and keeping it out of arrays.c is what lets that
     // file be compiled and checked against numpy on its own.
     fn pyib_array_from_list(list: F64) -> F64;
+    fn pyib_numpy_array_operand(value: F64, tag: I32) -> F64;
     fn pyib_array_zeros(count: F64) -> F64;
     fn pyib_array_ones(count: F64) -> F64;
     fn pyib_array_arange(start: F64, stop: F64, step: F64, dtype: I32) -> F64;

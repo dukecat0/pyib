@@ -44,6 +44,7 @@ FIXTURES = (
     "stdlib_statistics.py",
     "stdlib_readline.py",
     "numpy_arrays.py",
+    "numpy_ufuncs.py",
     "re_module.py",
     "sys_argv_time.py",
     "test_argparse.py",
@@ -308,6 +309,25 @@ print(x, shifted(-17, 3), shifted(5, 1000), 0 << 1000)
         for (frontend, mode), actual in self.numeric_modes(source):
             with self.subTest(frontend=frontend, mode=mode):
                 self.assertEqual(result(actual), result(expected))
+
+    def test_numpy_ufunc_contract_refusals(self):
+        sources = [
+            ("np.sin()", b'takes exactly one argument'),
+            ("np.sin(1.0)", b'scalar/0-d'),
+            ("np.sin([1.0], out=np.ones(1))", b'keyword'),
+            ("np.sin([True, False])", b'not supported on a bool array'),
+            ("np.square([True, False])", b'not supported on a bool array'),
+            ("np.log([0.0])", b'floating-point warnings'),
+            ("np.sqrt([-1.0])", b'floating-point warnings'),
+            ("np.sin(['bad'])", b'list of numbers'),
+        ]
+        for expression, diagnostic in sources:
+            source = 'import numpy as np\nprint(' + expression + ')\n'
+            for (frontend, mode), actual in self.numeric_modes(source, ("bytecode",)):
+                with self.subTest(expression=expression, mode=mode):
+                    self.assertNotEqual(actual.returncode, 0)
+                    self.assertIn(diagnostic, actual.stderr.lower())
+                    self.assertNotIn(b'internal error', actual.stderr)
 
     def test_checked_numeric_conversions(self):
         sources = [("""

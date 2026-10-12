@@ -228,7 +228,7 @@ fn value(name: &'static str, tag: u64, emit: StdlibValueEmitter) -> StdlibMember
 }
 
 /// A function whose result tag is the same for every call.
-fn function(
+pub(super) fn function(
     name: &'static str,
     arity: Arity,
     returns: u64,
@@ -497,21 +497,7 @@ fn build_registry() -> Vec<StdlibModule> {
         // CPython's object model and pyib has none of it. What is here is exact
         // and what is not is a named error, which is this file's rule; DESIGN.md
         // *Arrays* has the scope and the argument.
-        module(
-            "numpy",
-            vec![
-                function("array", Arity::Exactly(1), TAG_ARRAY, emit_np_array),
-                function("zeros", Arity::Exactly(1), TAG_ARRAY, emit_np_zeros),
-                function("ones", Arity::Exactly(1), TAG_ARRAY, emit_np_ones),
-                // numpy's own arities: `arange(stop)` up to
-                // `arange(start, stop, step)`.
-                function("arange", Arity::Between(1, 3), TAG_ARRAY, emit_np_arange),
-                function("linspace", Arity::Between(2, 3), TAG_ARRAY, emit_np_linspace),
-                function("sqrt", Arity::Exactly(1), TAG_ARRAY, emit_np_sqrt),
-                function("exp", Arity::Exactly(1), TAG_ARRAY, emit_np_exp),
-                function("abs", Arity::Exactly(1), TAG_ARRAY, emit_np_abs),
-            ],
-        ),
+        module("numpy", numpy_members()),
         // Everything here answers what CPython answers, including the *type*:
         // `sqrt` gives a float and `floor` an int. That distinction is why
         // `math` waited for `TAG_INT` -- without it, `math.floor(2.7)` would

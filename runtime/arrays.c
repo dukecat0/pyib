@@ -31,6 +31,7 @@
  * which is a double.
  */
 
+#include <fenv.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -1060,48 +1061,75 @@ static int32_t array_binop_at(int32_t left, int32_t right, int32_t op) {
     return out;
 }
 
+/* One scalar kernel per catalog row; shape/strides/allocation and dtype
+ * dispatch belong to this shared implementation, never to a public name. */
+enum UnaryPolicy { UNARY_SAME, UNARY_NUMERIC, UNARY_REAL, UNARY_PREDICATE };
+static const enum UnaryPolicy unary_policies[PYIB_UNARY_COUNT] = {
+#define NUMPY_UNARY_OP(symbol, code, name, policy, real, integral) [code] = UNARY_##policy,
+#define NUMPY_UNARY_ALIAS(name, symbol)
+#include "numpy_unary.def"
+#undef NUMPY_UNARY_OP
+#undef NUMPY_UNARY_ALIAS
+};
+
+static double unary_real(double value, int32_t op) {
+    switch (op) {
+#define NUMPY_UNARY_OP(symbol, code, name, policy, real, integral) case code: return (real);
+#define NUMPY_UNARY_ALIAS(name, symbol)
+#include "numpy_unary.def"
+#undef NUMPY_UNARY_OP
+#undef NUMPY_UNARY_ALIAS
+    default: array_fail("array: unknown unary operator"); return 0.0;
+    }
+}
+
+static int64_t unary_integral(int64_t value, int32_t op) {
+    switch (op) {
+#define NUMPY_UNARY_OP(symbol, code, name, policy, real, integral) case code: return (integral);
+#define NUMPY_UNARY_ALIAS(name, symbol)
+#include "numpy_unary.def"
+#undef NUMPY_UNARY_OP
+#undef NUMPY_UNARY_ALIAS
+    default: array_fail("array: unknown unary operator"); return 0;
+    }
+}
+
 static int32_t array_unary_at(int32_t id, int32_t op) {
-    /* `-x` keeps the dtype and `abs` keeps the kind; every other unary here is a
-     * float ufunc, which gives float64 whatever it was handed. numpy refuses
-     * `-x` on a bool array (`TypeError`), so this does too rather than picking
-     * an integer width it does not have. */
-    int32_t dtype = op == PYIB_UNARY_NEG ? array_dtypes[id] : PYIB_DTYPE_F64;
-    if (op == PYIB_UNARY_ABS) {
-        dtype = array_dtypes[id] == PYIB_DTYPE_F64 ? PYIB_DTYPE_F64 : PYIB_DTYPE_I64;
+    /* Validate even an empty input: a zero-trip loop must not mask a bad opcode
+     * or an unsupported promotion. NumPy's bool real-math loops use float16,
+     * and square(bool) uses int8; neither dtype exists in this runtime. */
+    if (op < 0 || op >= PYIB_UNARY_COUNT) array_fail("array: unknown unary operator");
+    enum UnaryPolicy policy = unary_policies[op];
+    int32_t input_dtype = array_dtypes[id];
+    if (input_dtype == PYIB_DTYPE_BOOL &&
+        (policy == UNARY_REAL || policy == UNARY_NUMERIC)) {
+        array_fail("array: this unary ufunc is not supported on a bool array");
     }
-    if (array_dtypes[id] == PYIB_DTYPE_BOOL && (op == PYIB_UNARY_NEG || op == PYIB_UNARY_ABS)) {
-        array_fail("array: the unary operators are not supported on a bool array");
-    }
-    int32_t out = array_new_at(dtype, array_ndims[id], array_shapes[id][0],
-                                 array_shapes[id][1]);
+    int32_t dtype = policy == UNARY_PREDICATE ? PYIB_DTYPE_BOOL :
+                    policy == UNARY_REAL ? PYIB_DTYPE_F64 : input_dtype;
+    /* NumPy normally warns for invalid/divide-by-zero/overflow results. Its
+     * warning/seterr machinery is outside this runtime's subset: refuse that
+     * domain explicitly rather than silently returning a plausible nan/inf.
+     * Preserve the caller's floating environment and ignore ordinary inexact
+     * and underflow flags, as NumPy's default policy does. */
+    fenv_t environment;
+    if (feholdexcept(&environment) != 0) array_fail("array: cannot inspect floating-point status");
+    int32_t out = array_new_at(dtype, array_ndims[id], array_shapes[id][0], array_shapes[id][1]);
     int64_t size = array_size_at(out);
     for (int64_t i = 0; i < size; i++) {
         if (dtype == PYIB_DTYPE_I64) {
-            int64_t value = array_get_i64_at(id, i);
-            array_set_i64_at(out, i,
-                               op == PYIB_UNARY_NEG ? (int64_t)(0 - (uint64_t)value)
-                                                    : (value < 0 ? -value : value));
-            continue;
+            /* Stay in int64 throughout: views and sparse integers above 2**53
+             * must not round through double. Overflow wraps via unsigned math. */
+            array_set_i64_at(out, i, unary_integral(array_get_i64_at(id, i), op));
+        } else if (dtype == PYIB_DTYPE_BOOL && input_dtype != PYIB_DTYPE_F64) {
+            array_set_at(out, i, (double)unary_integral(array_get_i64_at(id, i), op));
+        } else {
+            array_set_at(out, i, unary_real(array_get_at(id, i), op));
         }
-        double value = array_get_at(id, i);
-        switch (op) {
-        case PYIB_UNARY_NEG:
-            value = -value;
-            break;
-        case PYIB_UNARY_ABS:
-            value = fabs(value);
-            break;
-        case PYIB_UNARY_SQRT:
-            value = sqrt(value);
-            break;
-        case PYIB_UNARY_EXP:
-            value = exp(value);
-            break;
-        default:
-            array_fail("array: unknown unary operator");
-        }
-        array_set_at(out, i, value);
     }
+    int raised = fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
+    (void)fesetenv(&environment);
+    if (raised) array_fail("array: floating-point warnings from a NumPy ufunc are not supported");
     return out;
 }
 

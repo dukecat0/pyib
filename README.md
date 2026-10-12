@@ -23,6 +23,9 @@ Python script, but in binary
 
 ## Supported Features
 
+NumPy's native subset and the shared ufunc implementation are described in
+[NUMPY_API.md](NUMPY_API.md).
+
 - **Values**: integers, floats (CPython-matching repr), strings, lists, dicts,
   sets, tuples, ranges, `None`, booleans; structural equality for containers,
   and `repr()`/`str()` with recursion markers for cyclic lists, tuples and dicts.

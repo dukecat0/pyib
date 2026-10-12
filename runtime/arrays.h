@@ -48,10 +48,14 @@
 #define PYIB_OP_GT 10
 #define PYIB_OP_GE 11
 
-#define PYIB_UNARY_NEG 0
-#define PYIB_UNARY_ABS 1
-#define PYIB_UNARY_SQRT 2
-#define PYIB_UNARY_EXP 3
+enum PyibArrayUnaryOp {
+#define NUMPY_UNARY_OP(symbol, code, name, policy, real, integral) PYIB_UNARY_##symbol = code,
+#define NUMPY_UNARY_ALIAS(name, symbol)
+#include "numpy_unary.def"
+#undef NUMPY_UNARY_OP
+#undef NUMPY_UNARY_ALIAS
+    PYIB_UNARY_COUNT
+};
 
 /* The columns the collector walks. A NULL `data` is a dead row; `bases[id]` is
  * the row whose buffer this one borrows, or -1. */
@@ -75,6 +79,8 @@ double pyib_array_ones(double count);
 double pyib_array_arange(double start, double stop, double step, int32_t dtype);
 double pyib_array_linspace(double start, double stop, double count);
 double pyib_array_copy(double id);
+/* NumPy-facing array-like coercion, implemented by array_bridge.c. */
+double pyib_numpy_array_operand(double value, int32_t tag);
 
 /* Views. Each shares the base's buffer, so a write through one is visible
  * through the other -- which is why the collector marks base through view. */

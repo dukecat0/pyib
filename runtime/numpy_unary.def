@@ -1,0 +1,24 @@
+/* Shared unary ufunc catalog. Keep opcode numbers append-only and contiguous.
+ * OP(symbol, opcode, numpy_name, dtype_policy, float_kernel, integer_kernel)
+ * SAME preserves all dtypes; NUMERIC preserves int64/float64 and rejects bool;
+ * REAL returns float64 and rejects bool's unsupported float16 promotion;
+ * PREDICATE returns bool. Kernels receive one scalar named `value`.
+ * build.rs generates Rust registration from the same rows C expands below.
+ */
+NUMPY_UNARY_OP(NEG, 0, negative, NUMERIC, -value, (int64_t)(UINT64_C(0) - (uint64_t)value))
+NUMPY_UNARY_OP(ABS, 1, absolute, SAME, fabs(value), (int64_t)(value < 0 ? UINT64_C(0) - (uint64_t)value : (uint64_t)value))
+NUMPY_UNARY_OP(SQRT, 2, sqrt, REAL, sqrt(value), value)
+NUMPY_UNARY_OP(EXP, 3, exp, REAL, exp(value), value)
+NUMPY_UNARY_OP(SIN, 4, sin, REAL, sin(value), value)
+NUMPY_UNARY_OP(COS, 5, cos, REAL, cos(value), value)
+NUMPY_UNARY_OP(TAN, 6, tan, REAL, tan(value), value)
+NUMPY_UNARY_OP(LOG, 7, log, REAL, log(value), value)
+NUMPY_UNARY_OP(LOG10, 8, log10, REAL, log10(value), value)
+NUMPY_UNARY_OP(FLOOR, 9, floor, SAME, floor(value), value)
+NUMPY_UNARY_OP(CEIL, 10, ceil, SAME, ceil(value), value)
+NUMPY_UNARY_OP(SQUARE, 11, square, NUMERIC, value * value, (int64_t)((uint64_t)value * (uint64_t)value))
+NUMPY_UNARY_OP(ISFINITE, 12, isfinite, PREDICATE, isfinite(value), 1)
+NUMPY_UNARY_OP(ISNAN, 13, isnan, PREDICATE, isnan(value), 0)
+NUMPY_UNARY_OP(ISINF, 14, isinf, PREDICATE, isinf(value), 0)
+NUMPY_UNARY_OP(POS, 15, positive, NUMERIC, value, value)
+NUMPY_UNARY_ALIAS(abs, ABS)

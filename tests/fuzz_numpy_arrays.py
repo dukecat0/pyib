@@ -7,20 +7,22 @@ program is executed here with numpy. Every construction, view, operator and
 reduction in the v0 subset is one command, so a disagreement lands on the
 command that caused it rather than at the end of a compiled program.
 
-Two suites. `fixed_programs` is the hand-written surface -- the cases that are
+`fixed_programs` is the hand-written surface -- the cases that are
 interesting because of what they are (an empty array, a view written through, a
 transpose, `[0.1] * 10` summed). `random_programs` builds programs by picking
 operators and shapes, which is what finds the dtype-promotion and view-stride
-corners nobody writes down.
+corners nobody writes down. `ufunc_programs` checks each catalog operation's
+supported dtypes, empty inputs, views and integer edge values.
 
     python3 -m venv /tmp/np && /tmp/np/bin/pip install numpy
-    /tmp/np/bin/python tests/numpy_v0/check_arrays.py
+    /tmp/np/bin/python tests/fuzz_numpy_arrays.py
 """
 
 from __future__ import annotations
 
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -31,6 +33,16 @@ ROOT = Path(__file__).resolve().parents[1]
 F64, I64, BOOL = 0, 1, 2
 ADD, SUB, MUL, TRUEDIV, FLOORDIV, POW, EQ, NE, LT, LE, GT, GE = range(12)
 NEG, ABS, SQRT, EXP = range(4)
+
+# Decode public operation metadata, then use real NumPy as the independent
+# arithmetic/dtype oracle. No scalar kernel expression is copied into Python.
+UNARY_CATALOG = [
+    (int(code), name, policy)
+    for code, name, policy in re.findall(
+        r'^NUMPY_UNARY_OP\(\w+,\s*(\d+),\s*(\w+),\s*(\w+),',
+        (ROOT / 'runtime/numpy_unary.def').read_text(), re.M)
+]
+UNARY_NAMES = {code: name for code, name, _ in UNARY_CATALOG}
 
 ARITH = [ADD, SUB, MUL, TRUEDIV, FLOORDIV, POW]
 COMPARE = [EQ, NE, LT, LE, GT, GE]
@@ -88,7 +100,7 @@ class Program:
 
     def arange(self, start, stop, step, dtype) -> int:
         self.commands.append(f"arange {start!r} {stop!r} {step!r} {dtype}")
-        kind = self.np.float64 if dtype == F64 else self.np.int64
+        kind = {F64: self.np.float64, I64: self.np.int64, BOOL: self.np.bool_}[dtype]
         self.values.append(self.np.arange(start, stop, step, dtype=kind))
         return len(self.values) - 1
 
@@ -100,7 +112,7 @@ class Program:
     def fromlist(self, values, dtype) -> int:
         body = " ".join(repr(float(v)) for v in values)
         self.commands.append(f"fromlist {dtype} {len(values)} {body}")
-        kind = self.np.float64 if dtype == F64 else self.np.int64
+        kind = {F64: self.np.float64, I64: self.np.int64, BOOL: self.np.bool_}[dtype]
         self.values.append(self.np.array(values, dtype=kind))
         return len(self.values) - 1
 
@@ -129,13 +141,7 @@ class Program:
     def unary(self, a: int, op: int) -> int:
         self.commands.append(f"unary {a} {op}")
         value = self.values[a]
-        table = {
-            NEG: lambda x: -x,
-            ABS: self.np.abs,
-            SQRT: self.np.sqrt,
-            EXP: self.np.exp,
-        }
-        self.values.append(table[op](value))
+        self.values.append(getattr(self.np, UNARY_NAMES[op])(value))
         return len(self.values) - 1
 
     # -- views ----------------------------------------------------------------
@@ -409,6 +415,51 @@ def random_programs(np, count: int, seed: int) -> list[Program]:
     return programs
 
 
+def ufunc_programs(np) -> list[Program]:
+    rng = random.Random(37)
+    programs = []
+    for op, name, policy in UNARY_CATALOG:
+        for dtype in (F64, I64, BOOL):
+            if dtype == BOOL and policy in ('REAL', 'NUMERIC'):
+                continue
+            for count in (0, 1, 6, 24):
+                p = Program(np)
+                if name in ('sqrt', 'log', 'log10'):
+                    values = [rng.randint(1, 20) for _ in range(count)]
+                else:
+                    values = [rng.uniform(-3, 3) if dtype == F64 else rng.randint(-3, 3)
+                              for _ in range(count)]
+                source = p.fromlist(values, dtype)
+                operands = [source]
+                if count >= 6:
+                    operands.append(p.slice(source, 1, count, 2))
+                    operands.append(p.transpose(p.reshape(source, count // 3, 3)))
+                for operand in operands:
+                    result = p.unary(operand, op)
+                    p.show(result)
+                    p.dtype(result)
+                    p.shape(result)
+                programs.append(p)
+    # Signed overflow and predicates must stay exact for stored int64 values.
+    p = Program(np)
+    wide = p.fromlist([-9223372036854775808, 4611686018427387904], I64)
+    for op, _, policy in UNARY_CATALOG:
+        if policy != 'REAL':
+            result = p.unary(wide, op)
+            p.show(result)
+            p.dtype(result)
+    programs.append(p)
+    p = Program(np)
+    special = p.fromlist([float('nan'), float('inf'), -float('inf'), -0.0], F64)
+    for op, _, policy in UNARY_CATALOG:
+        if policy == 'PREDICATE':
+            result = p.unary(special, op)
+            p.show(result)
+            p.dtype(result)
+    programs.append(p)
+    return programs
+
+
 def run(binary: Path, program: Program) -> list[str]:
     result = subprocess.run(
         [str(binary)],
@@ -466,10 +517,21 @@ def main() -> int:
         print("fuzz_numpy_arrays: numpy not importable; skipped")
         return 0
 
-    programs = fixed_programs(np) + random_programs(np, 3000, seed=11)
+    programs = fixed_programs(np) + random_programs(np, 3000, seed=11) + ufunc_programs(np)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         binary = build(Path(tmpdir))
+        # Validate policy/opcode before a zero-trip loop, not inside its body.
+        for command, expected in [
+            ('fromlist 0 0\nunary 0 999\n', 'unknown unary operator'),
+            ('fromlist 2 0\nunary 0 4\n', 'not supported on a bool array'),
+            ('fromlist 0 1 0\nunary 0 7\n', 'floating-point warnings'),
+            ('fromlist 0 1 -1\nunary 0 2\n', 'floating-point warnings'),
+            ('fromlist 0 1 1000\nunary 0 3\n', 'floating-point warnings'),
+        ]:
+            refused = subprocess.run([str(binary)], input=command, capture_output=True, text=True)
+            if refused.returncode == 0 or expected not in refused.stderr:
+                raise AssertionError((command, refused.returncode, refused.stderr))
         failures = 0
         checks = 0
         for program in programs:
