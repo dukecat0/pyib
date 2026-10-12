@@ -29,6 +29,16 @@ from pathlib import Path
 # raised, which is what lets a user map a trap to the failure it stands for.
 SHAPES = [
     (
+        "dict_iteration_growth",
+        "d = {1: 10}\nfor key in d:\n    d[2] = 20\nprint('unreachable')\n",
+        "dictionary changed size during iteration",
+    ),
+    (
+        "dict_iteration_shrink",
+        "d = {1: 10}\nfor key in d:\n    d.pop(key)\nprint('unreachable')\n",
+        "dictionary changed size during iteration",
+    ),
+    (
         "dynamic_sequence_scalar_add",
         "def f(x):\n    return x + 1\nfor x in [[1, 2], 3]:\n    print(f(x))\n",
         "cannot add a sequence and a non-sequence",

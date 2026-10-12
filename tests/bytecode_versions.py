@@ -127,6 +127,7 @@ finally:
 
 
 CASES['numeric_edges'] = (ROOT / 'tests/numeric_edges.py').read_text(encoding='utf-8')
+CASES['dict_iteration_edges'] = (ROOT / 'tests/dict_iteration_edges.py').read_text(encoding='utf-8')
 
 
 class BytecodeVersionTests(unittest.TestCase):

@@ -1726,6 +1726,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             tag,
                             ir::tags::Tag::List
                                 | ir::tags::Tag::Tuple
+                                | ir::tags::Tag::Dict
                                 | ir::tags::Tag::Set
                                 | ir::tags::Tag::Generator
                                 | ir::tags::Tag::Range
@@ -6657,7 +6658,7 @@ fn emit_inst<'ctx>(
                                     }
                                 })
                             }
-                            (Some(TAG_RANGE), _) | (_, true) => {
+                            (Some(TAG_RANGE | TAG_DICT), _) | (_, true) => {
                                 let list = state
                                     .builder
                                     .build_call(
@@ -7157,9 +7158,9 @@ fn emit_inst<'ctx>(
                     if !has_ndigits {
                         let nan = state.builder.build_float_compare(FloatPredicate::UNO,
                             value, value, "round_nan").map_err(builder_error)?;
-                        emit_numeric_error_check(state, scratch, &instruction, nan, EXC_CODE_VALUE,
+                        emit_condition_error_check(state, scratch, &instruction, nan, EXC_CODE_VALUE,
                             "cannot convert float NaN to integer")?;
-                        emit_numeric_error_check(state, scratch, &instruction, input_infinite, EXC_CODE_OVERFLOW,
+                        emit_condition_error_check(state, scratch, &instruction, input_infinite, EXC_CODE_OVERFLOW,
                             "cannot convert float infinity to integer")?;
                     }
                     let ndigits = if has_ndigits {
@@ -7189,7 +7190,7 @@ fn emit_inst<'ctx>(
                             .map_err(builder_error)?;
                         let overflow = state.builder.build_and(input_finite, output_infinite, "round_overflow")
                             .map_err(builder_error)?;
-                        emit_numeric_error_check(state, scratch, &instruction, overflow, EXC_CODE_OVERFLOW,
+                        emit_condition_error_check(state, scratch, &instruction, overflow, EXC_CODE_OVERFLOW,
                             "rounded value too large to represent")?;
                     }
                     let tag = if has_ndigits {
@@ -8504,6 +8505,8 @@ fn emit_terminator<'ctx>(
             let slots = *iters
                 .get(iter)
                 .ok_or_else(|| format!("{func_name}: {iter} has no iterator state"))?;
+            let receiver = lookup(values, *iter, func_name)?;
+            emit_dict_iteration_check(state, scratch, receiver, slots.end_ptr)?;
             let step = emit_iter_step(state, slots)?;
 
             let function = state
@@ -8551,7 +8554,6 @@ fn emit_terminator<'ctx>(
                     RuntimeValue::new(step.current, tag_const(state, TAG_INT))
                 }
                 None => {
-                    let receiver = lookup(values, *iter, func_name)?;
                     emit_iter_item(state, scratch, tagged(receiver), step.current)?
                 }
             };

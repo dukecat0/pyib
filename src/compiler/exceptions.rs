@@ -30,6 +30,7 @@ pub(crate) const EXC_CODE_VALUE: u64 = 3;
 pub(crate) const EXC_CODE_TYPE: u64 = 4;
 pub(crate) const EXC_CODE_INDEX: u64 = 5;
 pub(crate) const EXC_CODE_KEY: u64 = 6;
+pub(crate) const EXC_CODE_RUNTIME: u64 = 7;
 pub(crate) const EXC_CODE_ARITHMETIC: u64 = 12;
 pub(crate) const EXC_CODE_LOOKUP: u64 = 13;
 pub(crate) const EXC_CODE_ATTRIBUTE: u64 = 14;
@@ -93,6 +94,7 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "rounded value too large to represent",
         "cannot convert float NaN to integer",
         "cannot convert float infinity to integer",
+        "dictionary changed size during iteration",
         "list index out of range",
         "tuple index out of range",
         "list assignment index out of range",
@@ -1272,9 +1274,9 @@ pub(crate) fn emit_checked_integer_result<'ctx>(state: &mut CompilerState<'ctx>,
     Ok(())
 }
 
-/// Guard an invalid numeric operation before evaluating its result. A program
+/// Guard an invalid operation before evaluating its result. A program
 /// with exception support raises and transfers; otherwise it exits by name.
-pub(crate) fn emit_numeric_error_check<'ctx>(
+pub(crate) fn emit_condition_error_check<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
     instruction: &PyInstruction,
@@ -1283,9 +1285,9 @@ pub(crate) fn emit_numeric_error_check<'ctx>(
     message: &str,
 ) -> Result<(), String> {
     let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
-        .ok_or_else(|| error_at(instruction, "no function for numeric error check"))?;
-    let raise = state.context.append_basic_block(function, "numeric_error");
-    let ok = state.context.append_basic_block(function, "numeric_ok");
+        .ok_or_else(|| error_at(instruction, "no function for error check"))?;
+    let raise = state.context.append_basic_block(function, "condition_error");
+    let ok = state.context.append_basic_block(function, "condition_ok");
     state.builder.build_conditional_branch(bad, raise, ok).map_err(builder_error)?;
     state.builder.position_at_end(raise);
     if state.uses_exceptions {

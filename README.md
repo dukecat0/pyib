@@ -30,7 +30,8 @@ Python script, but in binary
   (`lower`, `upper`, `strip`, `split`, `join`, `replace`, ...), Unicode case
   mapping, and exact `removeprefix`/`removesuffix` for Unicode strings.
 - **Control flow**: `if`/`elif`/`else`, `while`, `for` over lists/dicts/sets/
-  strings, comprehensions, unpacking (`a, *rest, b = seq`).
+  strings, comprehensions, unpacking (`a, *rest, b = seq`). Direct dict loops
+  detect size changes; iterable builtins consume insertion-ordered dict keys.
 - **Functions**: nested defs, closures with `nonlocal`, functions as values,
   keyword arguments, constant defaults, decorators.
 - **Generators**: `yield` and `yield from`, driven by iteration only.

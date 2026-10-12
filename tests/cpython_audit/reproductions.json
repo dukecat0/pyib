@@ -148,17 +148,17 @@
       "aot": {
         "returncode": 0,
         "stderr": "",
-        "stdout": "NO_ERROR\n"
+        "stdout": "RuntimeError\n"
       },
       "compiled": true,
       "jit": {
         "returncode": 0,
         "stderr": "",
-        "stdout": "NO_ERROR\n"
+        "stdout": "RuntimeError\n"
       },
       "matches": {
-        "aot": false,
-        "jit": false
+        "aot": true,
+        "jit": true
       },
       "name": "dict_mutation",
       "reference": {
@@ -167,6 +167,30 @@
         "stdout": "RuntimeError\n"
       },
       "source": "d = {1: 1}\ntry:\n    for i in d:\n        d[i + 1] = 1\n    print('NO_ERROR')\nexcept RuntimeError:\n    print('RuntimeError')\n"
+    },
+    {
+      "aot": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "[]\n"
+      },
+      "compiled": true,
+      "jit": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "[]\n"
+      },
+      "matches": {
+        "aot": true,
+        "jit": true
+      },
+      "name": "empty_dict_reverse",
+      "reference": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "[]\n"
+      },
+      "source": "print(list(reversed({})))\n"
     },
     {
       "aot": {
@@ -217,5 +241,5 @@
       "source": "try:\n    try:\n        raise ValueError\n    except 42:\n        pass\nexcept TypeError:\n    print('TypeError')\n"
     }
   ],
-  "pyib_sha256": "242899d0c5957aa31a1694a1202e4ccfe2f652da91d06f5c94931236859e0b7f"
+  "pyib_sha256": "92d98e015068dac98eaab841d8d999fe1be565bd7292bc0090e33c2786a6d83a"
 }

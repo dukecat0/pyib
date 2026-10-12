@@ -114,15 +114,15 @@ disagrees with CPython in both JIT and executable modes.
 
 | Case | CPython | pyib | Priority |
 | --- | --- | --- | --- |
-| Adding a key while iterating a dict | Raises `RuntimeError` | Completes without an error | Detect iterator invalidation |
 | `re.match(b'a', 'a')` | Raises `TypeError` | Returns a value printed as `0.0` | Preserve bytes/string distinction or refuse the domain |
 | `except 42` while handling `ValueError` | Raises `TypeError` | Propagates `ValueError` | Validate exception matcher types |
 
 The stored audit records two crashing probes covering huge right shifts and
 negative shift counts. The numeric increment below fixes counts within pyib's
 integer payload domain; a full upstream rerun is needed to update those counts.
-Internal runtime errors occur in reverse iteration over an empty dictionary, two
-assignment-expression/comprehension cases, and a regex codesize case.
+The historical internal errors include reverse iteration over an empty
+dictionary (fixed below), two assignment-expression/comprehension cases, and a
+regex codesize case.
 
 The broader probe results also identify dictionary view/set-operation behavior,
 generator call handling, closure variables, exception causes, regex substitution
@@ -174,6 +174,39 @@ opaque pointer declarations, and limits test-only ABI helpers to test builds.
 Release compilation succeeds with C `-Werror` and Rust `-D warnings`; CI enforces
 both flags. All 216 Rust tests, 20 JIT integration tests and 23 named-error
 checks pass after this cleanup.
+
+## Dictionary iteration support after the audit
+
+Direct dictionary loops now compare their original key count with the live
+count before each step, including the exhaustion check. Insertions and removals
+raise `RuntimeError("dictionary changed size during iteration")`; replacing
+values and updating existing keys leave the loop valid. Checks use each loop's
+own saved bounds, so nested loops, rebinding a name, and bounds saved across
+generator suspension work independently. Without exception support, a size
+change exits with the same named diagnostic.
+
+Dictionary arguments to iterable builtins materialize insertion-ordered keys
+before any list-table access. This fixes `list(reversed({}))` and preserves key
+order for lists, tuples, reverse copies, sorting, enumeration and zip, as well
+as key-based `sum`, `any` and `all`.
+
+The regression fixture is `tests/dict_iteration_edges.py`, included in the
+Python 3.12–3.15 executable/JIT/GC-stress matrix and the archive/bitcode JIT
+suite. All 216 Rust tests pass with warnings denied; the 20 existing JIT tests
+and two new native/frontend checks pass, as do the 25 named-error checks.
+Dictionary cases also match with optimizations disabled in executable, archive
+JIT and bitcode JIT modes under GC stress. Two isolated methods from the released
+CPython 3.15.0 source, `DictTest.test_mutating_iteration` and
+`DictTest.test_reverse_iterator_for_empty_dict`, pass with the audit adapter
+(nine assertions total). These focused results do not change the historical
+all-corpus counts above. The minimal reproduction report now matches eight of
+ten cases in both native modes.
+
+Dictionary views and reverse results still materialize snapshots. This batch
+does not add lazy iterator objects or detection of key changes that restore the
+original size before the next step. Generator coverage catches the size error
+inside the generator; general propagation of exceptions escaping a generator
+remains an audit gap.
 
 ## What to support next
 

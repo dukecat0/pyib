@@ -213,6 +213,45 @@ pub(crate) struct IterStep<'ctx> {
     pub(crate) next: FloatValue<'ctx>,
 }
 
+/// A dict loop retains its original length in `end_ptr`. Check before every
+/// step, including the exhaustion check: changing the final yielded key's
+/// dictionary must raise on the following step too. Value replacements are
+/// allowed because they leave the length unchanged.
+pub(crate) fn emit_dict_iteration_check<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    iterable: RuntimeValue<'ctx>,
+    end_ptr: PointerValue<'ctx>,
+) -> Result<(), String> {
+    if !state.uses_dict {
+        return Ok(());
+    }
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function while checking a dict iterator".to_owned())?;
+    let check = state.context.append_basic_block(function, "dict_iter_check");
+    let after = state.context.append_basic_block(function, "dict_iter_checked");
+    let is_dict = state.builder.build_int_compare(
+        inkwell::IntPredicate::EQ, iterable.tag(), tag_const(state, TAG_DICT), "iter_is_dict",
+    ).map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_dict, check, after).map_err(builder_error)?;
+    state.builder.position_at_end(check);
+    let length = emit_dict_length(state, unit, iterable)?;
+    let current_length = state.builder.build_unsigned_int_to_float(
+        length, state.f64_type, "dict_iter_current_length",
+    ).map_err(builder_error)?;
+    let original_length = state.builder.build_load(
+        state.f64_type, end_ptr, "dict_iter_original_length",
+    ).map_err(builder_error)?.into_float_value();
+    let changed = state.builder.build_float_compare(
+        FloatPredicate::ONE, current_length, original_length, "dict_iter_size_changed",
+    ).map_err(builder_error)?;
+    emit_condition_error_check(state, unit, &placeholder_instruction("FOR_ITER", 0),
+        changed, EXC_CODE_RUNTIME, "dictionary changed size during iteration")?;
+    state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+    state.builder.position_at_end(after);
+    Ok(())
+}
+
 pub(crate) fn emit_iter_step<'ctx>(
     state: &CompilerState<'ctx>,
     slots: IteratorSlots<'ctx>,

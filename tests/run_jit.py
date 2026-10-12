@@ -19,6 +19,7 @@ FIXTURES = (
     "architecture_contracts.py",
     "architecture_analysis.py",
     "numeric_edges.py",
+    "dict_iteration_edges.py",
     "source_dict_literals.py",
     "function.py",
     "nested_functions.py",
@@ -289,6 +290,21 @@ x >>= 2
 print(x, shifted(-17, 3), shifted(5, 1000), 0 << 1000)
 """
         expected = run([sys.executable, "-c", source])
+        for (frontend, mode), actual in self.numeric_modes(source):
+            with self.subTest(frontend=frontend, mode=mode):
+                self.assertEqual(result(actual), result(expected))
+
+    def test_dict_iteration_growth_stops_in_native_modes(self):
+        source = "d = {1: 10}\nfor key in d:\n    d[2] = 20\nprint('unreachable')\n"
+        for (frontend, mode), actual in self.numeric_modes(source, ("bytecode",)):
+            with self.subTest(frontend=frontend, mode=mode):
+                self.assertEqual(actual.returncode, 1)
+                self.assertEqual(actual.stdout, b'')
+                self.assertIn(b'dictionary changed size during iteration', actual.stderr)
+
+    def test_dict_reverse_materialization_both_frontends(self):
+        source = "print(list(reversed({})))\nd = {3: 30, 1: 10, 2: 20}\nprint(list(d), tuple(d), list(reversed(d)))\n"
+        expected = run([sys.executable, '-c', source])
         for (frontend, mode), actual in self.numeric_modes(source):
             with self.subTest(frontend=frontend, mode=mode):
                 self.assertEqual(result(actual), result(expected))

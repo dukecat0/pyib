@@ -735,12 +735,12 @@ fn emit_shift_value<'ctx>(
             operand.tag(), tag_const(state, TAG_BOOL), "shift_bool").map_err(builder_error)?;
         let integral = state.builder.build_or(int, boolean, "shift_integral").map_err(builder_error)?;
         let bad = state.builder.build_not(integral, "shift_bad_type").map_err(builder_error)?;
-        emit_numeric_error_check(state, unit, instruction, bad, EXC_CODE_TYPE,
+        emit_condition_error_check(state, unit, instruction, bad, EXC_CODE_TYPE,
             "shift operands must be integers")?;
     }
     let negative = state.builder.build_float_compare(FloatPredicate::OLT,
         rhs.payload(), state.f64_type.const_zero(), "shift_negative").map_err(builder_error)?;
-    emit_numeric_error_check(state, unit, instruction, negative, EXC_CODE_VALUE,
+    emit_condition_error_check(state, unit, instruction, negative, EXC_CODE_VALUE,
         "negative shift count")?;
     state.builder.build_call(state.rt.get("pyib_shift_value"), &[
         lhs.payload().into(), rhs.payload().into(),
