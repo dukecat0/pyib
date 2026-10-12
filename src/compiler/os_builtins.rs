@@ -700,7 +700,7 @@ pub(crate) fn emit_unsetenv<'ctx>(
 /// `os.uname()`, `os.times()` and `os.getloadavg()`.
 fn emit_os_tuple<'ctx>(
     state: &mut CompilerState<'ctx>,
-    instruction: &PyInstruction,
+    _instruction: &PyInstruction,
     name: &str,
 ) -> Result<RuntimeValue<'ctx>, String> {
     let value = state

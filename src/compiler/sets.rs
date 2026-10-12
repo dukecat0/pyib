@@ -154,21 +154,6 @@ pub(crate) fn emit_set_to_list<'ctx>(
     Ok(RuntimeValue::new(id, tag_const(state, TAG_LIST)))
 }
 
-/// `a == b` for two sets: membership both ways rather than slot by slot, since
-/// two equal sets built in different orders have different tables.
-pub(crate) fn emit_set_equal<'ctx>(
-    state: &CompilerState<'ctx>,
-    left: RuntimeValue<'ctx>,
-    right: RuntimeValue<'ctx>,
-) -> Result<IntValue<'ctx>, String> {
-    call_bool(
-        state,
-        "pyib_set_equal",
-        &[left.payload().into(), right.payload().into()],
-        "set_equal",
-    )
-}
-
 /// `|`, `&`, `-`, `^` between two sets.
 pub(crate) fn emit_set_binary<'ctx>(
     state: &CompilerState<'ctx>,

@@ -953,6 +953,7 @@ double pyib_any_all(double id, int32_t want_all);
  * `llvm.round`, which rounds halves away from zero. The caller tags the
  * result: no ndigits is an int, with ndigits it follows the argument. */
 double pyib_round_value(double value, double ndigits, int32_t ndigits_some);
+double pyib_shift_value(double value, double count, bool right);
 
 /* `pow(a, b)`. The result tag comes back through `out_tag`: both int-like
  * with a non-negative exponent is an int, anything else a float. */

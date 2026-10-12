@@ -180,7 +180,6 @@ const GRID_OPTS: &[&str] = &["row", "column", "rowspan", "columnspan", "sticky",
 const PLACE_OPTS: &[&str] = &["x", "y", "relx", "rely", "anchor", "relwidth", "relheight", "width", "height", "bordermode"];
 const PHOTOIMAGE_OPTS: &[&str] = &["file", "data", "format", "width", "height", "gamma", "palette"];
 const BITMAPIMAGE_OPTS: &[&str] = &["file", "data", "background", "foreground", "maskfile", "maskdata"];
-const TTK_STYLE_OPTS: &[&str] = &["background", "foreground", "font", "relief", "borderwidth", "bd", "anchor", "justify"];
 const VAR_OPTS: &[&str] = &["value"];
 
 /// `tkinter.Label(master, text="")`.
@@ -1482,7 +1481,7 @@ pub(crate) fn emit_font_names<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut
     let v = state.builder.build_call(state.rt.get("pyib_tk_font_names"), &[], "font_names").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_tk_font_names returned void".to_owned())?.into_float_value();
     Ok(RuntimeValue::new(v, tag_const(state, TAG_LIST)))
 }
-pub(crate) fn emit_font_new<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+pub(crate) fn emit_font_new<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
     let opts = build_any_options(state, names, args)?;
     let v = state.builder.build_call(state.rt.get("pyib_tk_font_new"), &[opts.into()], "font_new").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_tk_font_new returned void".to_owned())?.into_float_value();
     Ok(RuntimeValue::new(v, tag_const(state, TAG_STRING)))
@@ -1556,10 +1555,10 @@ pub(crate) fn emit_simpledialog_string<'ctx>(state: &mut CompilerState<'ctx>, _u
     Ok(RuntimeValue::new(empty, tag_const(state, TAG_STRING)))
 }
 pub(crate) fn emit_simpledialog_integer<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
-    let v = emit_simpledialog_string(state, _unit, _instruction, args, names)?;
+    emit_simpledialog_string(state, _unit, _instruction, args, names)?;
     // try parse as int? For simplicity return 0
     Ok(RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_INT)))
 }
-pub(crate) fn emit_simpledialog_float<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+pub(crate) fn emit_simpledialog_float<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>, _instruction: &PyInstruction, _args: &[StackValueInfo<'ctx>], _names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
     Ok(RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_FLOAT)))
 }

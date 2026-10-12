@@ -790,7 +790,7 @@ pub(crate) fn emit_enum_members_list<'ctx>(
     }
     let class_index = info.index;
     let count = info.enum_members.len();
-    let mut call = state
+    let call = state
         .builder
         .build_call(state.rt.get("pyib_list_new"), &[], "enum_members_list_new")
         .map_err(builder_error)?;
@@ -834,7 +834,7 @@ pub(crate) fn emit_enum_names_list<'ctx>(
         .iter()
         .map(|(name, _)| name.clone())
         .collect();
-    let mut call = state
+    let call = state
         .builder
         .build_call(state.rt.get("pyib_list_new"), &[], "enum_names_list_new")
         .map_err(builder_error)?;
@@ -917,7 +917,7 @@ pub(crate) fn emit_enum_call_by_value<'ctx>(
         let cases: Vec<(inkwell::values::IntValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> =
             numeric
                 .iter()
-                .map(|(value, idx)| {
+                .map(|(value, _idx)| {
                     let bb = state
                         .context
                         .append_basic_block(function, "enum_lookup_case");

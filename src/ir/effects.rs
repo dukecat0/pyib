@@ -5,7 +5,6 @@ use super::types::{Inst, ValueId};
 pub enum ResultOwnership {
     Unknown,
     Fresh,
-    Aliases(usize),
     Retains(Vec<usize>),
 }
 
@@ -28,13 +27,19 @@ pub fn stdlib(name: &str) -> CallContract {
 }
 
 #[derive(Clone, Debug, Default)]
+// Keep the full contract visible even before each descriptor has a production consumer.
 pub struct Effects {
     pub may_raise: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub may_trap: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub user_code: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub allocate: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub collect: bool,
     pub mutate: Vec<ValueId>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub unknown_mutation: bool,
 }
 
@@ -124,7 +129,7 @@ mod tests {
             offset: 0,
         };
         let effects = of(&op);
-        assert!(effects.may_raise && effects.user_code && !effects.collect);
+        assert!(effects.may_raise && effects.user_code && effects.unknown_mutation && !effects.collect);
         assert_eq!(effects.mutate, vec![ValueId(0)]);
         let constant = of(&Inst::Const {
             dst: ValueId(0),

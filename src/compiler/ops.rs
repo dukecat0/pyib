@@ -75,8 +75,13 @@ pub(crate) fn emit_dynamic_add<'ctx>(
         .build_conditional_branch(either_string, concat_bb, seq_check_bb)
         .map_err(builder_error)?;
     state.builder.position_at_end(seq_check_bb);
+    let seq_mixed_check_bb = state.context.append_basic_block(function, "add_seq_mixed_check");
     state.builder
-        .build_conditional_branch(both_seq, seq_concat_bb, numeric_bb)
+        .build_conditional_branch(both_seq, seq_concat_bb, seq_mixed_check_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(seq_mixed_check_bb);
+    state.builder
+        .build_conditional_branch(one_seq, seq_mixed_bb, numeric_bb)
         .map_err(builder_error)?;
 
     state.builder.position_at_end(concat_bb);
@@ -578,7 +583,7 @@ fn emit_operator_dunder<'ctx>(
     // `receiver.name(other)`, with the result stored and control merged. The
     // receiver goes on the scratch stack because that is where
     // `emit_method_call` takes it from.
-    let mut arm = |state: &mut CompilerState<'ctx>,
+    let arm = |state: &mut CompilerState<'ctx>,
                    unit: &mut UnitState<'ctx>,
                    name: &str,
                    receiver: StackValueInfo<'ctx>,
@@ -711,6 +716,38 @@ fn emit_operand_refusal<'ctx>(
             "pyib: unsupported operand type(s) for {operator}: no class here defines {wanted}"
         ),
     )
+}
+
+/// Shared by settled and dynamic operands; counts never reach an unchecked
+/// machine shift. The binary-op wrapper applies the integer result boundary.
+fn emit_shift_value<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    symbol: &str,
+    lhs: RuntimeValue<'ctx>,
+    rhs: RuntimeValue<'ctx>,
+) -> Result<FloatValue<'ctx>, String> {
+    for operand in [lhs, rhs] {
+        let int = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            operand.tag(), tag_const(state, TAG_INT), "shift_int").map_err(builder_error)?;
+        let boolean = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            operand.tag(), tag_const(state, TAG_BOOL), "shift_bool").map_err(builder_error)?;
+        let integral = state.builder.build_or(int, boolean, "shift_integral").map_err(builder_error)?;
+        let bad = state.builder.build_not(integral, "shift_bad_type").map_err(builder_error)?;
+        emit_numeric_error_check(state, unit, instruction, bad, EXC_CODE_TYPE,
+            "shift operands must be integers")?;
+    }
+    let negative = state.builder.build_float_compare(FloatPredicate::OLT,
+        rhs.payload(), state.f64_type.const_zero(), "shift_negative").map_err(builder_error)?;
+    emit_numeric_error_check(state, unit, instruction, negative, EXC_CODE_VALUE,
+        "negative shift count")?;
+    state.builder.build_call(state.rt.get("pyib_shift_value"), &[
+        lhs.payload().into(), rhs.payload().into(),
+        state.context.bool_type().const_int(u64::from(symbol.starts_with('>')), false).into(),
+    ], "shift_value").map_err(builder_error)?.try_as_basic_value().basic()
+        .ok_or_else(|| "pyib_shift_value returned void".to_owned())
+        .map(|value| value.into_float_value())
 }
 
 fn emit_binary_op_settled<'ctx>(
@@ -918,32 +955,8 @@ fn emit_binary_op_settled<'ctx>(
                     .build_signed_int_to_float(res_i, state.f64_type, "bit_to_float")
                     .map_err(builder_error)?
             }
-            "<<" | "<<=" | ">>" | ">>=" => {
-                let i64t = state.context.i64_type();
-                let lhs_i = state
-                    .builder
-                    .build_float_to_signed_int(lhs.runtime.payload(), i64t, "sh_lhs")
-                    .map_err(builder_error)?;
-                let rhs_i = state
-                    .builder
-                    .build_float_to_signed_int(rhs.runtime.payload(), i64t, "sh_rhs")
-                    .map_err(builder_error)?;
-                let res_i = if symbol.starts_with('>') {
-                    state
-                        .builder
-                        .build_right_shift(lhs_i, rhs_i, true, "shr")
-                        .map_err(builder_error)?
-                } else {
-                    state
-                        .builder
-                        .build_left_shift(lhs_i, rhs_i, "shl")
-                        .map_err(builder_error)?
-                };
-                state
-                    .builder
-                    .build_signed_int_to_float(res_i, state.f64_type, "sh_to_float")
-                    .map_err(builder_error)?
-            }
+            "<<" | "<<=" | ">>" | ">>=" =>
+                emit_shift_value(state, unit, instruction, symbol, lhs.runtime, rhs.runtime)?,
             _ => return Err(format!("binary operator '{symbol}' is not supported")),
         };
         return push_numeric(state, unit, out, tag);
@@ -1145,9 +1158,14 @@ fn emit_binary_op_settled<'ctx>(
             .map_err(builder_error)?;
 
         // First tuple (trap), then list (repeat), then string, then numeric.
+        let list_check_bb = state.context.append_basic_block(function, "mul_list_check");
         state
             .builder
-            .build_conditional_branch(either_tuple, tuple_trap_bb, numeric_bb)
+            .build_conditional_branch(either_tuple, tuple_trap_bb, list_check_bb)
+            .map_err(builder_error)?;
+
+        state.builder.position_at_end(list_check_bb);
+        state.builder.build_conditional_branch(either_list, repeat_bb, numeric_bb)
             .map_err(builder_error)?;
 
         state.builder.position_at_end(tuple_trap_bb);
@@ -1367,32 +1385,8 @@ fn emit_binary_op_settled<'ctx>(
                 .build_signed_int_to_float(res_i, state.f64_type, "bit_to_float")
                 .map_err(builder_error)?
         }
-        "<<" | "<<=" | ">>" | ">>=" => {
-            let i64t = state.context.i64_type();
-            let lhs_i = state
-                .builder
-                .build_float_to_signed_int(lhs.runtime.payload(), i64t, "sh_lhs")
-                .map_err(builder_error)?;
-            let rhs_i = state
-                .builder
-                .build_float_to_signed_int(rhs.runtime.payload(), i64t, "sh_rhs")
-                .map_err(builder_error)?;
-            let res_i = if symbol.starts_with('>') {
-                state
-                    .builder
-                    .build_right_shift(lhs_i, rhs_i, true, "shr")
-                    .map_err(builder_error)?
-            } else {
-                state
-                    .builder
-                    .build_left_shift(lhs_i, rhs_i, "shl")
-                    .map_err(builder_error)?
-            };
-            state
-                .builder
-                .build_signed_int_to_float(res_i, state.f64_type, "sh_to_float")
-                .map_err(builder_error)?
-        }
+        "<<" | "<<=" | ">>" | ">>=" =>
+            emit_shift_value(state, unit, instruction, symbol, lhs.runtime, rhs.runtime)?,
         _ => return Err(format!("binary operator '{symbol}' is not supported")),
     };
     // The operands' tags never settled, so neither does the result's: `a + b`
@@ -1402,15 +1396,7 @@ fn emit_binary_op_settled<'ctx>(
     push_value(state, unit, RuntimeValue::new(out, tag))
 }
 
-pub(crate) fn emit_compare_op<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
-    symbol: &str,
-) -> Result<(), String> {
-    emit_compare_op_with(state, unit, symbol, false)
-}
-
-/// `emit_compare_op`, told by the caller that both operands are numbers.
+/// Compare operands with the numeric fact supplied by the caller.
 ///
 /// The stack this pops from goes through *memory* -- `push_value` stores the
 /// payload and the tag into a slot and `pop_value_info` loads them back -- so a

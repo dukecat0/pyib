@@ -430,6 +430,8 @@ impl Lowerer {
                     hir::BinOp::FloorDiv => BinOp::FloorDiv,
                     hir::BinOp::Mod => BinOp::Mod,
                     hir::BinOp::Pow => BinOp::Pow,
+                    hir::BinOp::Shl => BinOp::Shl,
+                    hir::BinOp::Shr => BinOp::Shr,
                 };
                 self.push(Inst::Bin {
                     dst,

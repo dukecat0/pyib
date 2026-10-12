@@ -623,7 +623,7 @@ pub(crate) fn emit_path_open_write<'ctx>(
 /// it is `for line in lines: write(line)`.
 pub(crate) fn emit_wfile_method<'ctx>(
     state: &mut CompilerState<'ctx>,
-    unit: &mut UnitState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     name: &str,
     receiver: RuntimeValue<'ctx>,

@@ -38,6 +38,7 @@ pub(crate) const EXC_CODE_ATTRIBUTE: u64 = 14;
 pub(crate) const EXC_CODE_EOF: u64 = 15;
 /// `next()` on an exhausted iterator.
 pub(crate) const EXC_CODE_STOPITERATION: u64 = 8;
+pub(crate) const EXC_CODE_OVERFLOW: u64 = 9;
 /// `__cause__` of an exception raised without `from`.
 pub(crate) const EXC_NO_CAUSE: u64 = u32::MAX as u64;
 pub(crate) const INITIAL_EXC_TABLE_CAPACITY: u64 = 64;
@@ -87,6 +88,11 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "integer division or modulo by zero",
         "integer modulo by zero",
         "division by zero",
+        "negative shift count",
+        "shift operands must be integers",
+        "rounded value too large to represent",
+        "cannot convert float NaN to integer",
+        "cannot convert float infinity to integer",
         "list index out of range",
         "tuple index out of range",
         "list assignment index out of range",
@@ -1266,12 +1272,33 @@ pub(crate) fn emit_checked_integer_result<'ctx>(state: &mut CompilerState<'ctx>,
     Ok(())
 }
 
-/// Raise ZeroDivisionError when `divisor` is zero. The caller still computes
-/// (and later discards) the arithmetic result; the following propagation check
-/// redirects control when this fired.
-///
-/// The instance is built inside the branch: allocating one per division -- taken
-/// or not -- would grow the table on every loop iteration.
+/// Guard an invalid numeric operation before evaluating its result. A program
+/// with exception support raises and transfers; otherwise it exits by name.
+pub(crate) fn emit_numeric_error_check<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
+    bad: IntValue<'ctx>,
+    code: u64,
+    message: &str,
+) -> Result<(), String> {
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "no function for numeric error check"))?;
+    let raise = state.context.append_basic_block(function, "numeric_error");
+    let ok = state.context.append_basic_block(function, "numeric_ok");
+    state.builder.build_conditional_branch(bad, raise, ok).map_err(builder_error)?;
+    state.builder.position_at_end(raise);
+    if state.uses_exceptions {
+        emit_raise_builtin(state, unit, instruction, code, message)?;
+    } else {
+        emit_trap(state, &format!("pyib: {message}"))?;
+    }
+    state.builder.position_at_end(ok);
+    Ok(())
+}
+
+/// Set ZeroDivisionError on a zero divisor; the binary-op wrapper propagates
+/// before using the result. Allocate the exception only in the failing branch.
 pub(crate) fn emit_zero_division_check<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,

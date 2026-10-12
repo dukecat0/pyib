@@ -954,7 +954,7 @@ pub(crate) fn emit<'ctx>(
                 ir::Inst::Cmp { dst, op, lhs, rhs }
                     if elements.contains_key(lhs) || elements.contains_key(rhs) =>
                 {
-                    let mut operand = |value: ir::ValueId| -> Result<RuntimeValue<'ctx>, String> {
+                    let operand = |value: ir::ValueId| -> Result<RuntimeValue<'ctx>, String> {
                         match elements.get(&value) {
                             Some(element) => Ok(*element),
                             None => {
@@ -1193,10 +1193,9 @@ pub(crate) fn emit<'ctx>(
                 exit_args,
                 ..
             } => {
-                let Some((start, end, step)) = resolvable_bounds(&flow, *iter) else {
+                let Some((_start, end, step)) = resolvable_bounds(&flow, *iter) else {
                     return Err(format!("{name}: {iter} has no resolvable range bounds"));
                 };
-                let start = lookup_int(&values, start, name)?;
                 let end = lookup_int(&values, end, name)?;
                 let step = lookup_int(&values, step, name)?;
                 let current_ptr = iters

@@ -227,40 +227,6 @@ pub(crate) fn emit_string_index<'ctx>(
     emit_id_index(state, value.payload(), name)
 }
 
-/// `haystack[at .. at + needle_len] == needle`, assuming the caller has already
-/// bounds-checked `at`.
-pub(crate) fn emit_bytes_match<'ctx>(
-    state: &CompilerState<'ctx>,
-    haystack: PointerValue<'ctx>,
-    at: IntValue<'ctx>,
-    needle: PointerValue<'ctx>,
-    needle_len: IntValue<'ctx>,
-    name: &str,
-) -> Result<IntValue<'ctx>, String> {
-    let from = emit_byte_ptr(state, haystack, at, &format!("{name}_from"))?;
-    let cmp = state
-        .builder
-        .build_call(
-            state.memcmp_fn,
-            &[from.into(), needle.into(), needle_len.into()],
-            &format!("{name}_memcmp"),
-        )
-        .map_err(builder_error)?
-        .try_as_basic_value()
-        .basic()
-        .ok_or_else(|| "memcmp returned void".to_owned())?
-        .into_int_value();
-    state
-        .builder
-        .build_int_compare(
-            inkwell::IntPredicate::EQ,
-            cmp,
-            state.i32_type.const_zero(),
-            name,
-        )
-        .map_err(builder_error)
-}
-
 /// Call a runtime function whose result is a string id, and tag it.
 ///
 /// Everything below is a thin wrapper of this shape. The bodies these replaced

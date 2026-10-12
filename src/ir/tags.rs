@@ -526,7 +526,7 @@ fn attrs_with_unnamed_mutations(func: &Func) -> HashSet<String> {
     if attr_of.is_empty() {
         return unnamed;
     }
-    let mut poison = |value: &ValueId, unnamed: &mut HashSet<String>| {
+    let poison = |value: &ValueId, unnamed: &mut HashSet<String>| {
         if let Some(name) = attr_of.get(value) {
             unnamed.insert((*name).to_owned());
         }
@@ -593,7 +593,7 @@ fn attr_element_joins(func: &Func, tags: &TagInfo) -> Vec<(String, Tag)> {
     if attr_of.is_empty() {
         return found;
     }
-    let mut claim = |value: &ValueId, element: Tag, found: &mut Vec<(String, Tag)>| {
+    let claim = |value: &ValueId, element: Tag, found: &mut Vec<(String, Tag)>| {
         // `Bottom` claims nothing, exactly as it does in the store join: the
         // value has no tag *yet*, and the round after this one will have it.
         if element == Tag::Bottom {
@@ -1094,6 +1094,7 @@ pub fn infer_tags_with_globals(
     )
 }
 
+#[cfg(test)]
 pub fn infer_tags_full(
     func: &Func,
     module: &str,
@@ -2536,7 +2537,7 @@ fn globals_with_unnamed_mutations(func: &Func) -> BTreeSet<String> {
     if global_of.is_empty() {
         return unnamed;
     }
-    let mut poison = |value: &ValueId, unnamed: &mut BTreeSet<String>| {
+    let poison = |value: &ValueId, unnamed: &mut BTreeSet<String>| {
         if let Some(name) = global_of.get(value) {
             unnamed.insert((*name).to_owned());
         }
@@ -2607,7 +2608,7 @@ fn global_element_joins(func: &Func, tags: &TagInfo) -> Vec<(String, Tag)> {
     if global_of.is_empty() {
         return found;
     }
-    let mut claim = |value: &ValueId, element: Tag, found: &mut Vec<(String, Tag)>| {
+    let claim = |value: &ValueId, element: Tag, found: &mut Vec<(String, Tag)>| {
         // `Bottom` claims nothing, exactly as it does in the store join: the
         // value has no tag *yet*, and the round after this one will have it.
         if element == Tag::Bottom {
@@ -2654,6 +2655,7 @@ fn global_element_joins(func: &Func, tags: &TagInfo) -> Vec<(String, Tag)> {
     found
 }
 
+#[cfg(test)]
 pub fn infer_global_tags(
     units: &[(String, Func)],
     returns: &ReturnTags,

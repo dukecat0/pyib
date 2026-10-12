@@ -18,6 +18,7 @@ PYIB = ROOT / "target" / "release" / "pyib"
 FIXTURES = (
     "architecture_contracts.py",
     "architecture_analysis.py",
+    "numeric_edges.py",
     "source_dict_literals.py",
     "function.py",
     "nested_functions.py",
@@ -274,6 +275,20 @@ for text in ["\\0", "a\\0b", "a\\0b\\0a", "台\\0🙂", ""]:
             script.write_text(source, encoding="utf-8")
             expected = run([sys.executable, str(script)])
         self.assertEqual(expected.returncode, 0, expected.stderr)
+        for (frontend, mode), actual in self.numeric_modes(source):
+            with self.subTest(frontend=frontend, mode=mode):
+                self.assertEqual(result(actual), result(expected))
+
+    def test_source_and_bytecode_integer_shifts(self):
+        source = """
+def shifted(x, n):
+    return x >> n
+x = 17
+x <<= 4
+x >>= 2
+print(x, shifted(-17, 3), shifted(5, 1000), 0 << 1000)
+"""
+        expected = run([sys.executable, "-c", source])
         for (frontend, mode), actual in self.numeric_modes(source):
             with self.subTest(frontend=frontend, mode=mode):
                 self.assertEqual(result(actual), result(expected))

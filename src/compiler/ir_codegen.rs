@@ -272,7 +272,7 @@ fn emit_object_or_builtin_method<'ctx>(
         .build_conditional_branch(is_object, object_bb, builtin_bb)
         .map_err(builder_error)?;
 
-    let mut arm = |state: &mut CompilerState<'ctx>,
+    let arm = |state: &mut CompilerState<'ctx>,
                    scratch: &mut UnitState<'ctx>,
                    block: inkwell::basic_block::BasicBlock<'ctx>,
                    emit: &mut dyn FnMut(
@@ -5109,15 +5109,6 @@ fn emit_inst<'ctx>(
                         "enum_in_lhs_ok",
                     )
                     .map_err(builder_error)?;
-                let rhs_ok = state
-                    .builder
-                    .build_float_compare(
-                        inkwell::FloatPredicate::OGE,
-                        rhs_mask,
-                        zero,
-                        "enum_in_rhs_ok",
-                    )
-                    .map_err(builder_error)?;
                 let lm = float_to_i32(state, lhs_mask, "enum_in_lm")?;
                 let rm = float_to_i32(state, rhs_mask, "enum_in_rm")?;
                 let masked = state
@@ -5133,7 +5124,7 @@ fn emit_inst<'ctx>(
                         "enum_in_subset",
                     )
                     .map_err(builder_error)?;
-                let mut contained = state
+                let contained = state
                     .builder
                     .build_and(lhs_ok, subset, "enum_in_contained_rt")
                     .map_err(builder_error)?;
@@ -7151,6 +7142,26 @@ fn emit_inst<'ctx>(
                 // is an int, with ndigits it follows the argument.
                 ir::Builtin::Round => {
                     let has_ndigits = bound.len() > 1;
+                    let instruction = placeholder_instruction("CALL", 0);
+                    let is_infinite = |state: &CompilerState<'ctx>, value: FloatValue<'ctx>| {
+                        let positive = state.builder.build_float_compare(FloatPredicate::OGT,
+                            value, state.f64_type.const_float(f64::MAX), "round_pos_inf")
+                            .map_err(builder_error)?;
+                        let negative = state.builder.build_float_compare(FloatPredicate::OLT,
+                            value, state.f64_type.const_float(-f64::MAX), "round_neg_inf")
+                            .map_err(builder_error)?;
+                        state.builder.build_or(positive, negative, "round_infinite").map_err(builder_error)
+                    };
+                    let value = bound[0].runtime.payload();
+                    let input_infinite = is_infinite(state, value)?;
+                    if !has_ndigits {
+                        let nan = state.builder.build_float_compare(FloatPredicate::UNO,
+                            value, value, "round_nan").map_err(builder_error)?;
+                        emit_numeric_error_check(state, scratch, &instruction, nan, EXC_CODE_VALUE,
+                            "cannot convert float NaN to integer")?;
+                        emit_numeric_error_check(state, scratch, &instruction, input_infinite, EXC_CODE_OVERFLOW,
+                            "cannot convert float infinity to integer")?;
+                    }
                     let ndigits = if has_ndigits {
                         bound[1].runtime.payload()
                     } else {
@@ -7172,12 +7183,41 @@ fn emit_inst<'ctx>(
                         .basic()
                         .ok_or_else(|| "pyib_round_value returned void".to_owned())?
                         .into_float_value();
+                    if has_ndigits {
+                        let output_infinite = is_infinite(state, out)?;
+                        let input_finite = state.builder.build_not(input_infinite, "round_input_finite")
+                            .map_err(builder_error)?;
+                        let overflow = state.builder.build_and(input_finite, output_infinite, "round_overflow")
+                            .map_err(builder_error)?;
+                        emit_numeric_error_check(state, scratch, &instruction, overflow, EXC_CODE_OVERFLOW,
+                            "rounded value too large to represent")?;
+                    }
                     let tag = if has_ndigits {
-                        bound[0].runtime.tag()
+                        let boolean = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+                            bound[0].runtime.tag(), tag_const(state, TAG_BOOL), "round_bool")
+                            .map_err(builder_error)?;
+                        state.builder.build_select(boolean, tag_const(state, TAG_INT),
+                            bound[0].runtime.tag(), "round_result_tag").map_err(builder_error)?.into_int_value()
                     } else {
                         tag_const(state, TAG_INT)
                     };
-                    RuntimeValue::new(out, tag)
+                    let result = RuntimeValue::new(out, tag);
+                    // Preserve sparse wide integer identities. Converting a
+                    // float to an integer, or rounding an integer at a negative
+                    // decimal place, must stay in the arithmetic payload domain.
+                    let checked = if has_ndigits {
+                        state.builder.build_float_compare(FloatPredicate::OLT,
+                            ndigits, state.f64_type.const_zero(), "round_changes_integer")
+                            .map_err(builder_error)?
+                    } else {
+                        state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+                            bound[0].runtime.tag(), tag_const(state, TAG_FLOAT), "round_float_to_int")
+                            .map_err(builder_error)?
+                    };
+                    let check_tag = state.builder.build_select(checked, tag,
+                        tag_const(state, TAG_FLOAT), "round_check_tag").map_err(builder_error)?.into_int_value();
+                    emit_checked_integer_result(state, RuntimeValue::new(out, check_tag), &instruction)?;
+                    result
                 }
                 // `pow(a, b)`. The result tag comes back through an
                 // out-parameter, like `sum`'s: int only when both arguments are

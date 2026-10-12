@@ -62,6 +62,14 @@ truncates finite values within `[-2**53, 2**53]`; NaN, infinity and larger value
 receive an explicit unsupported-domain diagnostic. Conversion hooks such as
 `__int__` are unsupported, and nonnumeric handles cannot be converted to numbers.
 
+Integer shifts handle counts beyond the machine word width; negative counts
+raise `ValueError`, and left-shift results retain the arithmetic domain limit.
+The source frontend also supports `<<`, `>>`, `<<=`, and `>>=` through the same
+checked IR path.
+`round()` raises the appropriate numeric errors for non-finite integer results
+and decimal rounding overflow, and preserves non-finite floats and signed zero
+when `ndigits` is supplied. See `tests/numeric_edges.py` for the covered cases.
+
 ## Build
 
 ```bash
@@ -177,9 +185,9 @@ python3.12 tests/bench_jit.py --compare-pyib /path/to/previous/pyib --modes jit,
 ## Requirements
 
 - Rust toolchain (`cargo`)
-- CPython 3.12–3.14 for the bytecode frontend; 3.15 support is experimental
-  (locally verified with 3.15.0a1, and checked against the available 3.15 release
-  in CI). The Rust source frontend's supported subset requires no interpreter.
+- CPython 3.12–3.15 for the bytecode frontend, including native compatibility
+  checks on released 3.15.0. The Rust source frontend's supported subset requires
+  no interpreter.
   Set `PYIB_PYTHON=/path/to/python3.14` to choose an interpreter explicitly.
   Otherwise pyib tries `python3`, `python`, `py`, then versioned executables
   from 3.15 down to 3.12. Unsupported versions are skipped during discovery;

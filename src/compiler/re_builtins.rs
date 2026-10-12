@@ -18,12 +18,6 @@
 
 use super::*;
 
-/// `re.IGNORECASE`, `re.MULTILINE`, `re.DOTALL` -- CPython's own bit values, so
-/// a program that ORs them together gets what it asked for.
-pub(crate) const RE_IGNORECASE: u64 = 2;
-pub(crate) const RE_MULTILINE: u64 = 8;
-pub(crate) const RE_DOTALL: u64 = 16;
-
 /// Call a runtime function and take its `double` back.
 fn call_re<'ctx>(
     state: &mut CompilerState<'ctx>,

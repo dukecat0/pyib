@@ -114,14 +114,14 @@ disagrees with CPython in both JIT and executable modes.
 
 | Case | CPython | pyib | Priority |
 | --- | --- | --- | --- |
-| `round(1.6e308, -308)` | Raises `OverflowError` | Returns infinity | Match numeric error behavior |
 | Adding a key while iterating a dict | Raises `RuntimeError` | Completes without an error | Detect iterator invalidation |
 | `re.match(b'a', 'a')` | Raises `TypeError` | Returns a value printed as `0.0` | Preserve bytes/string distinction or refuse the domain |
 | `except 42` while handling `ValueError` | Raises `TypeError` | Propagates `ValueError` | Validate exception matcher types |
 
-The two remaining crashing probes cover huge right shifts and negative shift
-counts. Internal
-runtime errors occur in reverse iteration over an empty dictionary, two
+The stored audit records two crashing probes covering huge right shifts and
+negative shift counts. The numeric increment below fixes counts within pyib's
+integer payload domain; a full upstream rerun is needed to update those counts.
+Internal runtime errors occur in reverse iteration over an empty dictionary, two
 assignment-expression/comprehension cases, and a regex codesize case.
 
 The broader probe results also identify dictionary view/set-operation behavior,
@@ -129,6 +129,51 @@ generator call handling, closure variables, exception causes, regex substitution
 and matching semantics. Inspect the summary's `mismatches` and the detailed probe
 records before grouping these into fixes; a failing method can contain several
 assertions, and the first failure does not identify every remaining defect.
+
+## Numeric edge support after the audit
+
+- Negative shift counts raise `ValueError` with `negative shift count`, including
+  when the operation occurs in a callee or an in-place assignment. Large right
+  shifts return `0` or `-1`, and shifting zero by a large positive count returns
+  zero. The shared runtime operation avoids unchecked machine shifts and left
+  shift wraparound. Noninteger operands receive a named refusal/TypeError.
+  The source frontend now lowers ordinary and augmented shifts through this
+  same checked IR path, without requiring a Python bytecode subprocess.
+- `round(1.6e308, -308)` and its negative counterpart raise `OverflowError`
+  with `rounded value too large to represent`. Without `ndigits`, infinities
+  raise `OverflowError` and NaN raises `ValueError`; with `ndigits`, those values
+  are preserved. Coarse rounding preserves signed zero, and booleans produce
+  integer results. Sparse wide integer identities remain supported.
+- Integer-producing float rounding and negative-place integer rounding refuse
+  results outside the existing arithmetic payload domain. Large nonzero left
+  shifts also retain that explicit boundary; arbitrary precision integers and
+  integer conversion protocols are not added by this increment.
+
+The regression fixture is `tests/numeric_edges.py`, included in native AOT/JIT,
+archive/bitcode, GC stress, and Python-version compatibility checks. The minimal
+reproduction report now also includes huge and negative shift counts. The
+historical all-corpus counts above are unchanged; focused cases do not establish
+a new all-corpus pass count.
+
+Validation: 216 Rust tests, the 19 existing JIT integration tests and the new
+source/bytecode shift test passed. Numeric cases matched CPython in executable
+and JIT modes with GC stress on 3.12, 3.13, 3.14 and released 3.15.0; focused JIT checks
+also passed with both runtime archive and bitcode linking. The 21 named-error
+checks and 14 audit-adapter tests passed.
+
+Released 3.15.0 additionally uses `LOAD_COMMON_CONSTANT` for `None`, the empty
+string, booleans and `-1`. These resolve through `dis` to ordinary constants in
+the internal dialect, preserving their values and tags. Version checks include
+explicit constants, implicit `None` returns, assertions and dynamic sequence
+arithmetic in executable, JIT and GC stress modes. Dynamic list repetition now
+reaches its list branch, and sequence/scalar addition reaches its named refusal;
+two extra named-error cases cover both operand orders.
+
+The warning cleanup removes unused compiler paths and metadata, updates LLVM
+opaque pointer declarations, and limits test-only ABI helpers to test builds.
+Release compilation succeeds with C `-Werror` and Rust `-D warnings`; CI enforces
+both flags. All 216 Rust tests, 20 JIT integration tests and 23 named-error
+checks pass after this cleanup.
 
 ## What to support next
 
@@ -173,7 +218,7 @@ make cpython-audit
 ```
 
 This rebuilds pyib, checks the adapter, downloads/verifies the corpus, audits all
-eligible files and reruns the seven minimal cases. It reports gaps without failing
+eligible files and reruns the nine minimal cases. It reports gaps without failing
 the command. Use a parity gate explicitly:
 
 ```bash

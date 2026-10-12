@@ -131,6 +131,8 @@ pub enum BinOp {
     FloorDiv,
     Mod,
     Pow,
+    Shl,
+    Shr,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

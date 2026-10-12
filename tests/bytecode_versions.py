@@ -4,16 +4,39 @@
 PYIB_PYTHON is explicit so an installed 3.12 cannot mask a newer-version bug.
 Run after cargo build --release; CI runs this for each supported interpreter.
 """
+import importlib.util
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 PYIB = ROOT / 'target/release/pyib'
 CASES = {
+    'common_constants': '''
+def nothing(): pass
+def values(): return None, '', True, False, -1
+print(nothing(), values())
+for value in values():
+    print(value, value is None, bool(value))
+try:
+    assert False, 'assertion'
+except AssertionError as e:
+    print(str(e))
+''',
+    'dynamic_sequences': '''
+def add(a, b): return a + b
+def multiply(a, b): return a * b
+print(multiply([1, 2], 2), multiply(2, [1, 2]))
+print(multiply(3, 2), multiply(2, 3))
+print(multiply('ab', 2), multiply(2, 'ab'))
+for value in [[1, 2], 3]:
+    print(add(value, value))
+''',
     'locals_defaults_keywords': '''
 def f(a: int, b: int = 7):
     a += b
@@ -103,7 +126,34 @@ finally:
 }
 
 
+CASES['numeric_edges'] = (ROOT / 'tests/numeric_edges.py').read_text(encoding='utf-8')
+
+
 class BytecodeVersionTests(unittest.TestCase):
+    def test_common_constant_operand_decoding(self):
+        spec = importlib.util.spec_from_file_location('pyib_bytecode', ROOT / 'src/python_bytecode.py')
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        adapter.sys = SimpleNamespace(version_info=(3, 15))
+        adapter.OFFSET_STRIDE = 32
+        # Released 3.15 dis resolves literals. Older releases expose an index
+        # for callable constants; it must remain unsupported outside a guard.
+        operands = [(7, None, 'None'), (8, '', "''"), (9, True, 'True'),
+                    (10, False, 'False'), (11, -1, '-1'),
+                    (4, 4, '<built-in function any>'), (12, Ellipsis, 'Ellipsis')]
+        instructions = [SimpleNamespace(opname='LOAD_COMMON_CONSTANT', arg=arg,
+                                        argval=value, argrepr=label, offset=index * 2)
+                        for index, (arg, value, label) in enumerate(operands)]
+        with patch.object(adapter.dis, 'get_instructions', return_value=instructions):
+            normalized = adapter.normalized_instructions(None, lambda i: vars(i).copy())
+        self.assertEqual([i['opname'] for i in normalized],
+                         ['LOAD_CONST'] * 5 + ['LOAD_COMMON_CONSTANT'] * 2)
+        for item, (_, expected, _) in zip(normalized[:5], operands):
+            self.assertEqual(type(item['argval']), type(expected))
+            self.assertEqual(item['argval'], expected)
+        self.assertEqual([i['offset'] for i in normalized],
+                         [i.offset * 32 for i in instructions])
+
     def test_native_parity(self):
         self.assertIn(sys.version_info[:2], {(3, 12), (3, 13), (3, 14), (3, 15)})
         env = dict(os.environ, PYIB_PYTHON=sys.executable,

@@ -76,17 +76,17 @@
       "aot": {
         "returncode": 0,
         "stderr": "",
-        "stdout": "inf\n"
+        "stdout": "OverflowError\n"
       },
       "compiled": true,
       "jit": {
         "returncode": 0,
         "stderr": "",
-        "stdout": "inf\n"
+        "stdout": "OverflowError\n"
       },
       "matches": {
-        "aot": false,
-        "jit": false
+        "aot": true,
+        "jit": true
       },
       "name": "round_overflow",
       "reference": {
@@ -95,6 +95,54 @@
         "stdout": "OverflowError\n"
       },
       "source": "try:\n    print(round(1.6e308, -308))\nexcept OverflowError:\n    print('OverflowError')\n"
+    },
+    {
+      "aot": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "(0, -1, 0)\n"
+      },
+      "compiled": true,
+      "jit": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "(0, -1, 0)\n"
+      },
+      "matches": {
+        "aot": true,
+        "jit": true
+      },
+      "name": "huge_right_shift",
+      "reference": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "(0, -1, 0)\n"
+      },
+      "source": "def f(n):\n    return 5 >> n, -5 >> n, 0 << n\nprint(f(1152921504606846976))\n"
+    },
+    {
+      "aot": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "negative shift count\n"
+      },
+      "compiled": true,
+      "jit": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "negative shift count\n"
+      },
+      "matches": {
+        "aot": true,
+        "jit": true
+      },
+      "name": "negative_shift_count",
+      "reference": {
+        "returncode": 0,
+        "stderr": "",
+        "stdout": "negative shift count\n"
+      },
+      "source": "def f(n):\n    return 5 >> n\ntry:\n    print(f(-1))\nexcept ValueError as error:\n    print(str(error))\n"
     },
     {
       "aot": {
@@ -169,5 +217,5 @@
       "source": "try:\n    try:\n        raise ValueError\n    except 42:\n        pass\nexcept TypeError:\n    print('TypeError')\n"
     }
   ],
-  "pyib_sha256": "7d0f438b4f3919590a4dd693fe2059f26fdab5125f41c0937434209b1fa2148d"
+  "pyib_sha256": "242899d0c5957aa31a1694a1202e4ccfe2f652da91d06f5c94931236859e0b7f"
 }

@@ -617,7 +617,7 @@ pub(crate) fn emit<'ctx>(
     let iterator_slots = *iters
         .get(iter)
         .ok_or_else(|| format!("{name}: {iter} has no iterator state at an i64 loop entry"))?;
-    let mut bound = |tagged: PointerValue<'ctx>, label: &str| -> Result<IntValue<'ctx>, String> {
+    let bound = |tagged: PointerValue<'ctx>, label: &str| -> Result<IntValue<'ctx>, String> {
         let loaded = state
             .builder
             .build_load(state.f64_type, tagged, "i64_loop_bound")

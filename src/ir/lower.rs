@@ -656,7 +656,7 @@ fn lower_module_member(
     // `print(os.getenv("HOME"))` refused for an indirect call it does not have.
     // A member that is only a *value* leaves the marker alone -- the call it
     // heads is genuinely indirect, and that is what the refusal is for.
-    let mut take_marker = |lowering: &mut Lowering<'_>| {
+    let take_marker = |lowering: &mut Lowering<'_>| {
         if lowering.last_callee() == Some(&Callee::Unresolved) {
             lowering.callees.pop();
         }
@@ -2114,7 +2114,6 @@ fn const_from(instruction: &PyInstruction) -> Option<Const> {
             })
             .collect::<Option<Vec<_>>>()
             .map(Const::Tuple),
-        _ => None,
     }
 }
 
@@ -2863,7 +2862,7 @@ fn lower_inst(
             let after = (arg >> 8) & 0xFF;
             let sequence = lowering.pop(instruction)?;
 
-            let mut constant = |lowering: &mut Lowering<'_>, value: i64| {
+            let constant = |lowering: &mut Lowering<'_>, value: i64| {
                 let dst = lowering.func.new_value();
                 lowering.func.block_mut(block).insts.push(Inst::Const {
                     dst,

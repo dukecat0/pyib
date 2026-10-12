@@ -29,6 +29,16 @@ from pathlib import Path
 # raised, which is what lets a user map a trap to the failure it stands for.
 SHAPES = [
     (
+        "dynamic_sequence_scalar_add",
+        "def f(x):\n    return x + 1\nfor x in [[1, 2], 3]:\n    print(f(x))\n",
+        "cannot add a sequence and a non-sequence",
+    ),
+    (
+        "dynamic_scalar_sequence_add",
+        "def f(x):\n    return 1 + x\nfor x in [[1, 2], 3]:\n    print(f(x))\n",
+        "cannot add a sequence and a non-sequence",
+    ),
+    (
         "reraise_without_handler",
         "raise\n",
         "RuntimeError: No active exception to reraise",
@@ -62,6 +72,36 @@ SHAPES = [
         "division_by_zero",
         "print(1 // 0)\n",
         "pyib: integer division or modulo by zero",
+    ),
+    (
+        "negative_shift",
+        "def f(n):\n    return 1 >> n\nprint(f(-1))\n",
+        "negative shift count",
+    ),
+    (
+        "left_shift_range",
+        "def f(n):\n    return 1 << n\nprint(f(64))\n",
+        "integer arithmetic exceeded 2**53",
+    ),
+    (
+        "left_shift_wraparound",
+        "def f(x):\n    return x << 63\nprint(f(2))\n",
+        "integer arithmetic exceeded 2**53",
+    ),
+    (
+        "shift_non_integer",
+        "def f(x):\n    return x >> 1\nprint(f(1.0))\n",
+        "shift operands must be integers",
+    ),
+    (
+        "round_overflow",
+        "print(round(1.6e308, -308))\n",
+        "rounded value too large to represent",
+    ),
+    (
+        "round_integer_domain",
+        "def f(x):\n    return round(x)\nprint(f(1e100))\n",
+        "integer arithmetic exceeded 2**53",
     ),
     # The 2^53 trap, from inside a native-integer loop region -- where the check
     # is *deferred* to the way out rather than taken at the offending iteration

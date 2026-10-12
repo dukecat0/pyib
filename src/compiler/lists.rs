@@ -1180,7 +1180,6 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
     let zero_f64 = state.f64_type.const_float(0.0);
     let one_f64 = state.f64_type.const_float(1.0);
     let zero_i32 = state.i32_type.const_zero();
-    let one_i32 = state.i32_type.const_int(1, false);
 
     let step_is_positive = state
         .builder

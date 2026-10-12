@@ -349,6 +349,7 @@ impl<'a> Resolver<'a> {
                     BinOp::Add => "+=", BinOp::Sub => "-=", BinOp::Mul => "*=",
                     BinOp::TrueDiv => "/=", BinOp::FloorDiv => "//=", BinOp::Mod => "%=",
                     BinOp::Pow => "**=", BinOp::InPlace(_) => unreachable!(),
+                    BinOp::Shl => "<<=", BinOp::Shr => ">>=",
                 });
                 let target = self.target(&assign.target)?;
                 let lhs = Expr::Load(target.clone(), span_of(assign.target.as_ref()));
@@ -824,11 +825,10 @@ impl<'a> Resolver<'a> {
             ast::Operator::FloorDiv => Ok(BinOp::FloorDiv),
             ast::Operator::Mod => Ok(BinOp::Mod),
             ast::Operator::Pow => Ok(BinOp::Pow),
-            // pyib's numbers are doubles, so there are no bit operations to
-            // lower these to and no integer type to lower them on.
+            ast::Operator::LShift => Ok(BinOp::Shl),
+            ast::Operator::RShift => Ok(BinOp::Shr),
+            // Other bit operations remain outside the source subset.
             ast::Operator::MatMult
-            | ast::Operator::LShift
-            | ast::Operator::RShift
             | ast::Operator::BitOr
             | ast::Operator::BitXor
             | ast::Operator::BitAnd => self.refuse(span, "this operator is not supported"),

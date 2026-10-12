@@ -25,6 +25,9 @@ jobs:
       # apt.llvm.org's own 22 repository -- and the prefix is what keeps
       # llvm-sys off the distribution's copy.
       LLVM_SYS_221_PREFIX: /usr/lib/llvm-22
+      # Keep both compiler and runtime builds free of warnings.
+      RUSTFLAGS: '-D warnings'
+      CFLAGS: '-Werror'
 
     steps:
       - uses: actions/checkout@v4

@@ -81,7 +81,6 @@ pub(crate) enum AbstractCallTarget {
     ListMethod(String),
     StringMethod(String),
     UserFunction(String),
-    ArgparserMethod(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -680,15 +679,6 @@ pub(crate) fn transfer_instruction(
                 // min/max return an element of the sequence, which may be a
                 // string; unboxing the result as a number would drop its tag.
                 Some(AbstractCallTarget::Min) | Some(AbstractCallTarget::Max) => AbstractType::Top,
-                Some(AbstractCallTarget::ArgparserMethod(name)) => {
-                    if !state.stack.is_empty() {
-                        pop_stack(state);
-                    }
-                    match name.as_str() {
-                        "parse_args" => AbstractType::List,
-                        _ => AbstractType::Top,
-                    }
-                }
                 None => AbstractType::Top,
             };
             state.stack.push(result);

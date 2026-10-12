@@ -6,13 +6,6 @@ use super::*;
 pub(crate) struct Signature {
     pub name: String,
     pub parameters: Vec<String>,
-    pub generator: bool,
-    pub location: Location,
-}
-#[derive(Clone, Debug)]
-pub(crate) enum Location {
-    Source(crate::frontend::hir::Span),
-    Bytecode(Vec<usize>),
 }
 pub(crate) struct Declarations {
     pub classes: HashMap<String, ClassInfo>,
@@ -43,14 +36,6 @@ impl Declarations {
             .map(|u| Signature {
                 name: u.name.clone(),
                 parameters: u.varnames.iter().take(u.arg_count).cloned().collect(),
-                generator: u.is_generator,
-                location: source
-                    .and_then(|s| s.locations.get(&u.name))
-                    .copied()
-                    .map(Location::Source)
-                    .unwrap_or_else(|| {
-                        Location::Bytecode(u.instructions.iter().map(|i| i.offset).collect())
-                    }),
             })
             .collect();
         let mut globals = collect_module_globals(units, &function_names, &classes, imported);

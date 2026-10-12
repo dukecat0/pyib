@@ -971,7 +971,7 @@ fn escaping_values_seeded(
     // caller was still holding.
     let mut reads_from: Vec<(ValueId, ValueId)> = Vec::new();
 
-    let mut escape = |escaping: &mut BTreeMap<ValueId, Reason>, value: ValueId, reason: Reason| {
+    let escape = |escaping: &mut BTreeMap<ValueId, Reason>, value: ValueId, reason: Reason| {
         escaping.entry(value).or_insert(reason);
     };
 
@@ -1331,9 +1331,6 @@ fn escaping_values_seeded(
                             for index in indices {
                                 if let Some(arg) = args.get(index) { stored_into.push((*arg, *dst)); }
                             }
-                        }
-                        super::effects::ResultOwnership::Aliases(index) => {
-                            if let Some(arg) = args.get(index) { views.push((*arg, *dst)); }
                         }
                         _ => {}
                     }

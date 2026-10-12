@@ -199,7 +199,6 @@ pub(crate) enum ArgAction {
     Help,
     Version,
     Extend,
-    BooleanOptional,
 }
 
 /// A compile-time description of one argument registered via
@@ -215,7 +214,6 @@ pub(crate) struct ArgparserDef {
     pub(crate) default_id: Option<usize>,
     pub(crate) const_id: Option<usize>,
     pub(crate) type_name: Option<String>,
-    pub(crate) choices: Vec<usize>,
     pub(crate) required: bool,
     pub(crate) help_id: Option<usize>,
 }
@@ -231,7 +229,6 @@ impl ArgparserDef {
             default_id: None,
             const_id: None,
             type_name: None,
-            choices: Vec::new(),
             required: false,
             help_id: None,
         }
@@ -249,7 +246,6 @@ pub(crate) struct ArgParserInfo {
     pub(crate) allow_abbrev: bool,
     pub(crate) add_help: bool,
     pub(crate) exit_on_error: bool,
-    pub(crate) argument_default: Option<usize>,
 }
 
 impl Default for ArgParserInfo {
@@ -263,7 +259,6 @@ impl Default for ArgParserInfo {
             allow_abbrev: true,
             add_help: true,
             exit_on_error: true,
-            argument_default: None,
         }
     }
 }
@@ -525,7 +520,6 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) exit_fn: FunctionValue<'ctx>,
     pub(crate) snprintf_fn: FunctionValue<'ctx>,
     pub(crate) memcpy_fn: FunctionValue<'ctx>,
-    pub(crate) memcmp_fn: FunctionValue<'ctx>,
     pub(crate) strlen_fn: FunctionValue<'ctx>,
     /// `mkdir(path, mode)` and `access(path, mode)`. Deliberately not `stat`:
     /// reading `struct stat` means depending on its layout, which is why
@@ -548,9 +542,6 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) symlink_fn: FunctionValue<'ctx>,
     pub(crate) readlink_fn: FunctionValue<'ctx>,
     pub(crate) link_fn: FunctionValue<'ctx>,
-    pub(crate) strerror_fn: FunctionValue<'ctx>,
-    pub(crate) getlogin_fn: FunctionValue<'ctx>,
-    pub(crate) sysconf_fn: FunctionValue<'ctx>,
     /// `getcwd(buf, size)`, behind `os.getcwd()` and `os.path.abspath`.
     pub(crate) getcwd_fn: FunctionValue<'ctx>,
     /// Whole-file reads. `Path.open()` slurps the file at open time and the
@@ -627,7 +618,6 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) string_eq_fn: FunctionValue<'ctx>,
     /// `(lhs_id, rhs_id) -> i32`: three-way lexicographic ordering, negative /
     /// zero / positive as `lhs` sorts before / equal to / after `rhs`.
-    pub(crate) string_cmp_fn: FunctionValue<'ctx>,
     /// Recursive runtime printer: `(value, tag, repr) -> void`. Containers can
     /// nest to arbitrary depth and the element tag is only known at runtime, so
     /// element rendering has to recurse at *runtime* rather than during emission.
@@ -779,7 +769,6 @@ pub(crate) struct CompilerState<'ctx> {
     pub(crate) exc_classes: ExceptionClasses,
     /// Whether the program uses `argparse.ArgumentParser`, so `LOAD_ATTR` on
     /// an unknown tag has to consider `add_argument` / `parse_args`.
-    pub(crate) uses_argparse: bool,
     /// Whether every id this program can hold is reachable from a root the
     /// collector can enumerate, so a safepoint may be placed at all.
     ///
@@ -1366,11 +1355,8 @@ pub(crate) struct IteratorSlots<'ctx> {
 #[derive(Copy, Clone)]
 pub(crate) struct SliceSlots<'ctx> {
     pub(crate) start_val: PointerValue<'ctx>,
-    pub(crate) start_tag: PointerValue<'ctx>,
     pub(crate) end_val: PointerValue<'ctx>,
-    pub(crate) end_tag: PointerValue<'ctx>,
     pub(crate) step_val: PointerValue<'ctx>,
-    pub(crate) step_tag: PointerValue<'ctx>,
     pub(crate) start_none: PointerValue<'ctx>,
     pub(crate) end_none: PointerValue<'ctx>,
     pub(crate) step_none: PointerValue<'ctx>,

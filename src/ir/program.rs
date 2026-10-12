@@ -135,7 +135,7 @@ struct Entry {
 /// directly, so plain functions are keyed by their unit name — the name a call
 /// site resolves to against its own module, which is what `resolve_static_target`
 /// in `escape.rs` computes.
-fn fresh_returns(program: &Program, symbols: &Symbols) -> escape::Fresh {
+fn fresh_returns(program: &Program, _symbols: &Symbols) -> escape::Fresh {
     let mut fresh_methods: BTreeSet<String> = BTreeSet::new();
     let mut borrowed_methods: BTreeSet<String> = BTreeSet::new();
     let mut fresh_units: BTreeSet<String> = BTreeSet::new();
@@ -281,6 +281,7 @@ impl Program {
     ///
     /// `units` must already be pruned -- this is the program as it will be
     /// compiled, not as it was parsed.
+    #[cfg(test)]
     pub fn lower(units: &[CodeUnit], symbols: &Symbols) -> Program {
         Program::lower_with(units, symbols, None)
     }
@@ -295,6 +296,7 @@ impl Program {
     /// lowered-from-bytecode one. The verifier is what makes that safe to say:
     /// a source `Func` that broke a rule codegen assumes would be refused here
     /// with `Invalid`, the same as a lowerer bug.
+    #[cfg(test)]
     pub fn lower_with(
         units: &[CodeUnit],
         symbols: &Symbols,
@@ -890,11 +892,6 @@ impl Program {
         }
     }
 
-    /// Operation contracts over the same finalized body codegen consumes.
-    pub fn effects(&self, unit: &str) -> Option<Vec<Vec<super::effects::Effects>>> {
-        self.func(unit).map(|f| f.blocks.iter().map(|b| b.insts.iter().map(super::effects::of).collect()).collect())
-    }
-
     /// Every module-level binding's tag, joined over every store in the whole
     /// program -- keyed `(module, bare name)`, exactly as `infer_global_tags`
     /// built it.
@@ -1131,7 +1128,7 @@ fn infer_param_mutations(lowered: &[(String, Func)], symbols: &Symbols) -> Param
             if param_of.is_empty() {
                 continue;
             }
-            let mut mark = |value: &super::types::ValueId,
+            let mark = |value: &super::types::ValueId,
                             mutating: &mut ParamMutations,
                             changed: &mut bool| {
                 if let Some(index) = param_of.get(value).copied() {

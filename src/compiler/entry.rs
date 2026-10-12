@@ -140,8 +140,9 @@ fn column_ptr_type<'ctx>(context: &'ctx Context, name: &str) -> PointerType<'ctx
         "{name} is an Array column: it is emitted whole, not as a pointer to rows",
     );
     match column.elem {
-        crate::runtime_api::Elem::F64 => context.f64_type().ptr_type(AddressSpace::default()),
-        crate::runtime_api::Elem::I32 => context.i32_type().ptr_type(AddressSpace::default()),
+        crate::runtime_api::Elem::F64 | crate::runtime_api::Elem::I32 => {
+            context.ptr_type(AddressSpace::default())
+        }
         crate::runtime_api::Elem::ConstStr => {
             panic!("{name} holds string constants, which are never a pointer column")
         }
@@ -657,11 +658,6 @@ fn compile_units_inner<'ctx>(
         ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into()], false),
         None,
     );
-    let memcmp_fn = module.add_function(
-        "memcmp",
-        i32_type.fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into()], false),
-        None,
-    );
     let strlen_fn = module.add_function(
         "strlen",
         i32_type.fn_type(&[ptr_type.into()], false),
@@ -718,13 +714,6 @@ fn compile_units_inner<'ctx>(
         i32_type.fn_type(&[ptr_type.into(), ptr_type.into()], false),
         None,
     );
-    let strerror_fn = module.add_function(
-        "strerror",
-        ptr_type.fn_type(&[i32_type.into()], false),
-        None,
-    );
-    let getlogin_fn = module.add_function("getlogin", ptr_type.fn_type(&[], false), None);
-    let sysconf_fn = module.add_function("sysconf", i64_type.fn_type(&[i32_type.into()], false), None);
     // `char *getcwd(char *buf, size_t size)`; the size is `size_t`, hence i64.
     let getcwd_fn = module.add_function(
         "getcwd",
@@ -773,7 +762,6 @@ fn compile_units_inner<'ctx>(
     // sequence scans call them from inside a loop, so they stay functions
     // rather than being inlined -- now C ones.
     let string_eq_fn = rt.get("pyib_string_eq");
-    let string_cmp_fn = rt.get("pyib_string_cmp");
     // Rendering a value and comparing two structurally both have to recurse
     // into container elements at *runtime*, because an element's tag is not
     // known while emitting. They used to be self-calling functions built here;
@@ -1187,7 +1175,6 @@ fn compile_units_inner<'ctx>(
         exit_fn,
         snprintf_fn,
         memcpy_fn,
-        memcmp_fn,
         strlen_fn,
         mkdir_fn,
         access_fn,
@@ -1207,9 +1194,6 @@ fn compile_units_inner<'ctx>(
         symlink_fn,
         readlink_fn,
         link_fn,
-        strerror_fn,
-        getlogin_fn,
-        sysconf_fn,
         getcwd_fn,
         fopen_fn,
         fseek_fn,
@@ -1222,7 +1206,6 @@ fn compile_units_inner<'ctx>(
         deep_equal_fn,
         rt,
         string_eq_fn,
-        string_cmp_fn,
         string_ptrs_ptr,
         string_lengths_ptr,
         num_string_constants,
@@ -1300,7 +1283,6 @@ fn compile_units_inner<'ctx>(
         exc_matches_fn,
         exc_parents_ptr,
         exc_classes,
-        uses_argparse: false,
         argparse_defs: Vec::new(),
         argparse_infos: Vec::new(),
         next_argparse_id: 0,
@@ -1582,10 +1564,7 @@ fn compile_units_inner<'ctx>(
                 .fn_type(
                     &[
                         state.i32_type.into(),
-                        state
-                            .ptr_type
-                            .ptr_type(AddressSpace::default())
-                            .into(),
+                        state.ptr_type.into(),
                     ],
                     false,
                 ),
@@ -1605,7 +1584,7 @@ fn compile_units_inner<'ctx>(
         .get_nth_param(1)
         .ok_or_else(|| "main missing argv".to_owned())?
         .into_pointer_value();
-    let argv_ptr_type = state.ptr_type.ptr_type(AddressSpace::default());
+    let argv_ptr_type = state.ptr_type;
     state
         .builder
         .build_store(extern_global(&state.module, state.i32_type, "pyib_argc"), argc)

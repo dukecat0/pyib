@@ -170,6 +170,15 @@ def normalized_instructions(code, convert):
             index += 5
         elif op == "LOAD_COMMON_CONSTANT" and instruction.argrepr == "AssertionError":
             emit("LOAD_ASSERTION_ERROR")
+        elif op == "LOAD_COMMON_CONSTANT" and (
+                instruction.argval is None or type(instruction.argval) in {bool, int, float, str}
+                ) and instruction.argrepr == repr(instruction.argval):
+            # 3.15 moved None, '', True, False and -1 out of co_consts.
+            # dis resolves their actual values; numeric opargs index a
+            # version-specific table and must never be treated as literals.
+            # Older dis versions expose callable constants as table indices;
+            # their display name distinguishes them from literal integers.
+            emit("LOAD_CONST", value=instruction.argval, representation=repr(instruction.argval))
         elif op == "CALL_FUNCTION_EX" and sys.version_info >= (3, 14):
             # 3.14 always puts a kwargs slot on top (None when absent).
             if raw[index - 1].opname == "PUSH_NULL":

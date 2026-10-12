@@ -111,6 +111,30 @@ static int32_t decimal_exponent(double value) {
     return marker ? (int32_t)strtol(marker + 1, NULL, 10) : 0;
 }
 
+/* Integer shifts in the f64 payload domain. The emitter checks integer tags
+ * and negative counts before calling. A large right shift saturates to 0/-1;
+ * a large nonzero left shift returns the integer-domain boundary so the usual
+ * range guard refuses it. Never convert an unbounded count to a machine int
+ * or emit a C/LLVM shift whose count is outside the word size. */
+double pyib_shift_value(double value, double count, bool right) {
+    if (value == 0.0) return 0.0;
+    if (count >= 64.0) {
+        return right ? (value < 0.0 ? -1.0 : 0.0)
+                     : copysign(9007199254740992.0, value);
+    }
+    uint32_t bits = (uint32_t)count; /* count is now in [0, 63]. */
+    if (!right) {
+        /* Scale in floating point, so left shifts cannot wrap before the
+         * emitter's integer-domain guard sees the result. */
+        return value * (double)(UINT64_C(1) << bits);
+    }
+    int64_t integer = (int64_t)value; /* integer payloads originate in i64. */
+    if (integer >= 0) return (double)((uint64_t)integer >> bits);
+    /* floor(-m / 2^bits) = -1 - ((m - 1) >> bits). The complement forms
+     * m - 1 without negating INT64_MIN or relying on signed right shifts. */
+    return -1.0 - (double)((~(uint64_t)integer) >> bits);
+}
+
 /* `round(x[, ndigits])`, as a payload; the caller tags the result. No ndigits
  * is an int; with ndigits it follows the argument, which is what lets the
  * emitter fold the tag rather than pass one back.
@@ -131,6 +155,9 @@ double pyib_round_value(double value, double ndigits, int32_t ndigits_some) {
     if (!ndigits_some) {
         return round_half_even(value);
     }
+    if (value == 0.0 || !isfinite(value)) {
+        return value;
+    }
     /* Tested on the double, before the narrowing cast: `round(x, 1e18)` would
      * otherwise convert out of `int32_t`'s range. */
     if (ndigits >= 308.0) {
@@ -138,15 +165,12 @@ double pyib_round_value(double value, double ndigits, int32_t ndigits_some) {
          * mantissa distinguishes, so rounding there cannot move it. */
         return value;
     }
-    if (ndigits <= -323.0) {
-        /* Every finite double is below half of 10^323, so all of them round to
-         * zero -- the answer CPython gives across this whole range. */
-        return 0.0;
+    if (ndigits <= -309.0) {
+        /* Every finite double is below half of 10^309, so all of them round to
+         * zero. Decide here instead of overflowing pow(10, -n) below. */
+        return copysign(0.0, value);
     }
     int32_t n = (int32_t)ndigits;
-    if (value == 0.0 || !isfinite(value)) {
-        return value;
-    }
 
     /* Significant digits to keep: the leading digit sits at 10^exponent and the
      * rounding place at 10^-n, so the places between them, inclusive. */

@@ -1470,7 +1470,7 @@ fn call_argparse_namespace<'ctx>(
 }
 
 fn call_argparse_filetype<'ctx>(
-    state: &mut CompilerState<'ctx>,
+    _state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
@@ -1485,7 +1485,7 @@ fn call_argparse_filetype<'ctx>(
 fn call_argparse_argument_error<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
+    _instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
@@ -1496,7 +1496,7 @@ fn call_argparse_argument_error<'ctx>(
 fn call_argparse_argument_type_error<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
+    _instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
     _names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {

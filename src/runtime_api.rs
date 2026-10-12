@@ -35,6 +35,7 @@ pub(crate) struct Sig {
 /// Private-table lifecycle contracts complement emitted call signatures.
 /// These hooks are called by the C collector, not by LLVM declarations.
 #[derive(Clone, Copy, Debug)]
+#[cfg(test)]
 pub(crate) struct Lifecycle {
     pub tag: i32,
     pub begin: &'static str,
@@ -42,6 +43,7 @@ pub(crate) struct Lifecycle {
     pub sweep: &'static str,
     pub retained_tags: &'static [i32],
 }
+#[cfg(test)]
 pub(crate) const PRIVATE_LIFECYCLES: &[Lifecycle] = &[
     Lifecycle { tag: 31, begin: "pyib_re_gc_begin", trace: "pyib_re_gc_trace", sweep: "pyib_re_gc_sweep", retained_tags: &[4] },
     Lifecycle { tag: 32, begin: "pyib_re_gc_begin", trace: "pyib_re_gc_trace", sweep: "pyib_re_gc_sweep", retained_tags: &[4, 31] },
@@ -68,6 +70,7 @@ pub(crate) enum Elem {
     ConstStr,
 }
 
+#[cfg(test)]
 impl Elem {
     /// The C spelling, so the header check can compare text.
     fn c_type(self) -> &'static str {
@@ -595,6 +598,7 @@ runtime_api! {
     fn pyib_sorted_by(items: F64, keys: F64, reverse: I32) -> F64;
     fn pyib_any_all(id: F64, want_all: Bool) -> F64;
     fn pyib_round_value(value: F64, ndigits: F64, ndigits_some: I32) -> F64;
+    fn pyib_shift_value(value: F64, count: F64, right: Bool) -> F64;
     fn pyib_pow_value(a: F64, a_tag: I32, b: F64, b_tag: I32, out_tag: Ptr) -> F64;
     fn pyib_divmod_value(a: F64, a_tag: I32, b: F64, b_tag: I32) -> F64;
     fn pyib_enumerate(id: F64) -> F64;
@@ -1228,7 +1232,6 @@ mod tests {
     const TAG_TUPLE: i32 = 7;
     const TAG_NONE: i32 = 10;
     const TAG_INT: i32 = 18;
-    const TAG_SET: i32 = 22;
     const TAG_GENERATOR: i32 = 15;
 
     // The container tables live in C now, so reach them the way generated code
@@ -1344,15 +1347,8 @@ mod tests {
     /// `PYIB_TAG_ARRAY`, as the runtime spells it.
     const TAG_ARRAY_RUNTIME: i32 = 23;
 
-    /// The two array entries `runtime_api!` does not carry.
-    ///
-    /// `pyib_array_id_of` takes a *row index*, which is not a value shape the
-    /// emitter ever has -- the collector sweeps by row and needs an id to
-    /// release with. `pyib_gc_roots_reset` the emitter never calls, since
-    /// `pyib_gc_safepoint` resets on its way out. Everything else an array does
-    /// is in `runtime_api!` above.
+    // Collector entry points and columns used only by these tests.
     extern "C" {
-        fn pyib_array_id_of(row: i32) -> f64;
         /// Not in `runtime_api!` -- the emitter never calls it, since
         /// `pyib_gc_safepoint` resets on its way out. A test pushing roots does
         /// need to start from empty.

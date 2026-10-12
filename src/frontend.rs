@@ -73,7 +73,6 @@ impl Choice {
 /// global that were never created.
 #[derive(Debug, Default)]
 pub struct SourceProgram {
-    pub locations: HashMap<String, hir::Span>,
     /// The IR, by qualified unit name. The compile uses these in place of
     /// running the bytecode lowerer.
     pub funcs: HashMap<String, Func>,
@@ -145,9 +144,7 @@ fn load_source(script_path: &Path) -> Result<Loaded, Diagnostic> {
 
     let mut units = Vec::with_capacity(resolved.module.functions.len());
     let mut funcs = HashMap::with_capacity(resolved.module.functions.len());
-    let mut locations = HashMap::new();
     for function in &resolved.module.functions {
-        locations.insert(function.qualname.clone(), function.span);
         units.push(CodeUnit {
             name: function.qualname.clone(),
             simple_name: function.simple_name.clone(),
@@ -178,7 +175,6 @@ fn load_source(script_path: &Path) -> Result<Loaded, Diagnostic> {
         units,
         fallback: None,
         source: Some(SourceProgram {
-            locations,
             funcs,
             globals: resolved.module_globals,
             strings: resolved.strings,

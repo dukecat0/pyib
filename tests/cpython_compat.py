@@ -332,7 +332,8 @@ def execute(command, cwd, env, timeout):
 def environment():
     env = {key: value for key, value in os.environ.items()
            if not key.startswith("PYIB_") and key not in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP")}
-    env.update(PYIB_STRICT="1", PYIB_FRONTEND="bytecode", PYTHONHASHSEED="0", PYTHONDONTWRITEBYTECODE="1")
+    env.update(PYIB_STRICT="1", PYIB_FRONTEND="bytecode", PYIB_PYTHON=sys.executable,
+               PYTHONHASHSEED="0", PYTHONDONTWRITEBYTECODE="1")
     return env
 
 
