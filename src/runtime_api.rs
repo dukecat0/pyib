@@ -1362,8 +1362,8 @@ mod tests {
         /// The frame buffers a generated module allocates come from here, and a
         /// swept row's are freed by the collector -- so a test that builds a
         /// frame has to use the same allocator.
-        fn malloc(bytes: usize) -> *mut u8;
-        fn free(ptr: *mut u8);
+        fn malloc(bytes: usize) -> *mut std::ffi::c_void;
+        fn free(ptr: *mut std::ffi::c_void);
     }
 
     /// Whether the collector still considers this array's row live.
@@ -1561,8 +1561,8 @@ mod tests {
                 std::ptr::null(),
                 std::ptr::null(),
             );
-            free(value_rows[0] as *mut u8);
-            free(tag_rows[0] as *mut u8);
+            free(value_rows[0].cast());
+            free(tag_rows[0].cast());
         }
         empty_the_heap();
     }
