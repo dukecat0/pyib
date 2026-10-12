@@ -1130,7 +1130,8 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                 continue;
             };
             // Emitted by the compiler for every class body, not user members.
-            if matches!(member.as_str(), "__module__" | "__qualname__" | "__doc__") {
+            if matches!(member.as_str(), "__module__" | "__qualname__" | "__doc__"
+                | "__firstlineno__" | "__static_attributes__" | "__classdictcell__") {
                 continue;
             }
             // `boundary=` decides what a Flag does with a bit no member claims

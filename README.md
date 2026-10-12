@@ -177,7 +177,13 @@ python3.12 tests/bench_jit.py --compare-pyib /path/to/previous/pyib --modes jit,
 ## Requirements
 
 - Rust toolchain (`cargo`)
-- Python 3 (`python`, `py`, or `python3` in PATH)
+- CPython 3.12–3.14 for the bytecode frontend; 3.15 support is experimental
+  (locally verified with 3.15.0a1, and checked against the available 3.15 release
+  in CI). The Rust source frontend's supported subset requires no interpreter.
+  Set `PYIB_PYTHON=/path/to/python3.14` to choose an interpreter explicitly.
+  Otherwise pyib tries `python3`, `python`, `py`, then versioned executables
+  from 3.15 down to 3.12. Unsupported versions are skipped during discovery;
+  an explicit `PYIB_PYTHON` is never replaced with another interpreter.
 - LLVM 22 and a matching Clang. `llvm-sys` finds LLVM through `llvm-config` on
   PATH, or through `LLVM_SYS_221_PREFIX` when the machine has more than one --
   Homebrew's `llvm@22` is keg-only, so `LLVM_SYS_221_PREFIX=$(brew --prefix
@@ -186,6 +192,25 @@ python3.12 tests/bench_jit.py --compare-pyib /path/to/previous/pyib --modes jit,
   `llvm-config`); without one it warns, drops the runtime bitcode, and links the
   runtime as an archive instead.
 - Linux, macOS, or WSL. Not native Windows — see *Build* above.
+
+Bytecode is normalized to pyib's internal instruction dialect before analysis
+and lowering. This supports the existing Python subset on newer interpreters;
+new language features such as template strings and lazy imports remain outside
+that subset. Native stdlib implementations and diagnostics still follow the
+project's CPython 3.12 baseline, so interpreter compatibility does not imply
+complete parity with every newer stdlib behavior.
+
+Check native executable and JIT parity with a specific interpreter:
+
+```bash
+make python-compat PYTHON=python3.14
+make python-compat PYTHON=python3.15
+```
+
+`tests/run_compare.py` uses its running interpreter (or `PYIB_PYTHON`) for both
+bytecode extraction and the reference output. The complete corpus and upstream
+compatibility audit retain their CPython 3.12 baseline; CI additionally runs the
+native compatibility cases on 3.13, 3.14 and 3.15.
 
 ## Example Script
 

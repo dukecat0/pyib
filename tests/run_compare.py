@@ -15,7 +15,6 @@ worker assumes the compiler binary exists.
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -87,9 +86,7 @@ def describe(label: str, result: RunResult) -> list[str]:
 
 
 def pick_python() -> str:
-    if shutil.which("python3.12"):
-        return "python3.12"
-    raise RuntimeError("No python interpreter found in PATH (tried python3.12)")
+    return os.environ.get("PYIB_PYTHON") or sys.executable
 
 
 def job_count() -> int:
@@ -255,6 +252,8 @@ def main() -> int:
     artifacts_dir.mkdir(exist_ok=True)
 
     python_exe = pick_python()
+    # All child harnesses and bytecode extraction use this same interpreter.
+    os.environ["PYIB_PYTHON"] = python_exe
 
     print("Building pyib (release)...")
     build_result = run_command(["cargo", "build", "--release"], project_root)
@@ -284,6 +283,7 @@ def main() -> int:
         # coverage, so it is a harness over these tests rather than one of them.
         "source_frontend.py",
         "run_jit.py",
+        "bytecode_versions.py",
         "bench_jit.py",
         "bench_frontend.py",
         "architecture_checks.py",
@@ -360,6 +360,7 @@ def main() -> int:
             tests_dir / MEMORY_HARNESS,
             tests_dir / "unguarded_errors.py",
             tests_dir / "run_jit.py",
+            tests_dir / "bytecode_versions.py",
             # The external-corpus coverage probe: reports the count of Codon's
             # benchmarks that compile, run and match CPython. See its header.
             tests_dir / "codon_compare.py",

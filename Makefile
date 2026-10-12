@@ -1,4 +1,7 @@
-.PHONY: test bench bench-jit compare compare-all compare-mem compare-mem-all bench-runtime cpython-audit
+.PHONY: test bench bench-jit compare compare-all compare-mem compare-mem-all bench-runtime cpython-audit python-compat
+
+# Override with e.g. make python-compat PYTHON=python3.14.
+PYTHON ?= python3.12
 
 # Where `bench` collects hyperfine's JSON exports for the summary table.
 BENCH_EXPORTS := tests/.bench
@@ -7,8 +10,12 @@ BENCH_EXPORTS := tests/.bench
 # so that CPython, pyib and Codon are timed in one invocation per program.
 COMPARE_EXPORTS := tests/.bench_compare
 
+python-compat:
+	cargo build --release
+	$(PYTHON) tests/bytecode_versions.py
+
 test:
-	python3.12 tests/run_compare.py
+	$(PYTHON) tests/run_compare.py
 
 # Downloads a checksummed CPython 3.12.3 corpus and reports native coverage.
 # Gaps are expected; add --fail-on-gaps to use the audit as a parity gate.

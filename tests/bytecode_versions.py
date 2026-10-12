@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""Native bytecode parity with the CPython running this harness (3.12–3.15).
+
+PYIB_PYTHON is explicit so an installed 3.12 cannot mask a newer-version bug.
+Run after cargo build --release; CI runs this for each supported interpreter.
+"""
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PYIB = ROOT / 'target/release/pyib'
+CASES = {
+    'locals_defaults_keywords': '''
+def f(a: int, b: int = 7):
+    a += b
+    x, y = a, b
+    return x * 10 + y
+print(f(3), f(b=2, a=4))
+''',
+    'closures_and_computed_calls': '''
+def outer(n):
+    def inner(x): return x + n
+    return inner
+print(outer(4)(5))
+f = outer(8)
+print(f(3))
+''',
+    'loops_and_comprehensions': '''
+x = [i * i for i in range(6) if i % 2 == 0]
+print(x)
+print({i: i + 1 for i in range(3)})
+print({i for i in range(3)})
+print([i + j for i in range(2) for j in range(3)])
+total = 0
+for i in range(4):
+    for j in range(3): total += i + j
+print(total)
+''',
+    'truthiness_and_formatting': '''
+for x in [0, 3, '', 'ok', [], [1]]:
+    print(x and 7, x or 9, not x, bool(x))
+print(f'{12!r}:{12:>4d}:{"hi"!s}')
+''',
+    'classes_and_enums': '''
+from enum import Enum, Flag, auto
+class C:
+    def __init__(self, x=4): self.x = x
+    def add(self, y): return self.x + y
+class E(Enum):
+    A = auto()
+    B = auto()
+class F(Flag):
+    A = auto()
+    B = auto()
+print(C().add(y=3), E.A.value, E.B.value)
+print(F.A.value, F.B.value)
+class Boom(Exception): pass
+try: raise Boom('caught')
+except Boom as e: print(str(e))
+''',
+    'slices_and_stdlib_calls': '''
+import os.path
+x = [0, 1, 2, 3, 4]
+print(x[1:], x[::-1], 'abcdef'[1:4:2])
+x[1:3] = [7, 8, 9]
+print(x)
+print(os.path.join('/base', 'child'))
+print('-'.join(['a', 'b']))
+print('a b'.split())
+''',
+    'star_calls': '''
+import os.path
+def f(*rest): return sum(rest)
+print(f(*[1, 2, 3]))
+print(os.path.join('/base', *['a', 'b']))
+''',
+    'generators_and_builtin_guards': '''
+def gen():
+    yield 1
+    yield from [2, 3]
+print(list(gen()))
+print(any(i > 2 for i in range(4)), all(i >= 0 for i in range(4)))
+
+''',
+    'exceptions_and_context_managers': '''
+from pathlib import Path
+p = Path('__PYIB_TEST_FILE__')
+with p.open('w') as f:
+    f.write('hello')
+with p.open() as f:
+    print(f.read())
+try:
+    raise ValueError('caught')
+except ValueError as e:
+    print(str(e))
+finally:
+    print('done')
+''',
+}
+
+
+class BytecodeVersionTests(unittest.TestCase):
+    def test_native_parity(self):
+        self.assertIn(sys.version_info[:2], {(3, 12), (3, 13), (3, 14), (3, 15)})
+        env = dict(os.environ, PYIB_PYTHON=sys.executable,
+                   PYIB_FRONTEND='bytecode', PYIB_STRICT='1', PYTHONHASHSEED='0')
+        with tempfile.TemporaryDirectory(prefix='pyib-bytecode-') as directory:
+            directory = Path(directory)
+            for name, source in CASES.items():
+                with self.subTest(case=name, python=sys.version.split()[0]):
+                    script = directory / (name + '.py')
+                    binary = directory / name
+                    source = source.replace('__PYIB_TEST_FILE__', str(directory / 'data.txt'))
+                    script.write_text(source, encoding='utf-8')
+                    expected = subprocess.run([sys.executable, str(script)], env=env,
+                                              capture_output=True, timeout=30)
+                    compiled = subprocess.run([str(PYIB), str(script), str(binary)],
+                                              env=env, capture_output=True, timeout=30)
+                    self.assertEqual(compiled.returncode, 0, compiled.stderr.decode())
+                    actual = subprocess.run([str(binary)], env=env, capture_output=True, timeout=30)
+                    self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
+                                     (expected.returncode, expected.stdout, expected.stderr))
+                    stressed = subprocess.run([str(binary)], env=dict(env, PYIB_GC_STRESS='1'),
+                                              capture_output=True, timeout=30)
+                    self.assertEqual((stressed.returncode, stressed.stdout, stressed.stderr),
+                                     (expected.returncode, expected.stdout, expected.stderr))
+                    if not os.environ.get('PYIB_SANITIZE'):
+                        jit = subprocess.run([str(PYIB), '--jit', str(script)], env=env,
+                                             capture_output=True, timeout=30)
+                        self.assertEqual((jit.returncode, jit.stdout, jit.stderr),
+                                         (expected.returncode, expected.stdout, compiled.stderr + expected.stderr))
+
+    def test_explicit_interpreter_is_authoritative(self):
+        # A typo must not quietly select a different installed Python.
+        env = dict(os.environ, PYIB_PYTHON='/no/such/pyib-python', PYIB_FRONTEND='bytecode')
+        proc = subprocess.run([str(PYIB), '--jit', str(ROOT / 'tests/function.py')],
+                              env=env, capture_output=True, timeout=30)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertEqual(proc.stdout, b'')
+
+    @unittest.skipIf(sys.version_info < (3, 14), 'template strings require Python 3.14')
+    def test_new_unsupported_syntax_is_refused(self):
+        with tempfile.TemporaryDirectory(prefix='pyib-template-') as directory:
+            script = Path(directory) / 'template.py'
+            script.write_text("print(t'hello {1}')\n", encoding='utf-8')
+            env = dict(os.environ, PYIB_PYTHON=sys.executable,
+                       PYIB_FRONTEND='bytecode', PYIB_STRICT='1')
+            proc = subprocess.run([str(PYIB), '--jit', str(script)], env=env,
+                                  capture_output=True, timeout=30)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn(b'not lowered', proc.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()

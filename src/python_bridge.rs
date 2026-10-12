@@ -52,7 +52,9 @@ struct ExtractedCodeUnit {
     exception_table: Vec<ExceptionEntry>,
 }
 
-const EXTRACT_SCRIPT: &str = r#"
+const EXTRACT_SCRIPT: &str = concat!(
+    include_str!("python_bytecode.py"),
+    r#"
 import ast
 import dis
 import json
@@ -60,14 +62,9 @@ import os
 import sys
 
 
-# The compiler reads 3.12 bytecode, and reads it closely: `PUSH_NULL` marking a
-# call, bit 0 of `LOAD_GLOBAL`, the method bit on `LOAD_ATTR`, the
-# `MAKE_FUNCTION` flag layout, inlined comprehensions, `RETURN_GENERATOR`. Other
-# versions renumber and restructure enough of that to be misread rather than
-# rejected, so refusing here is the difference between a clear message and a
-# binary that is quietly wrong.
-REQUIRED_VERSION = (3, 12)
-if sys.version_info[:2] != REQUIRED_VERSION:
+# Normalize known CPython dialects before the Rust analyses see them. Keep a
+# version fence: unknown future bytecode must not silently acquire 3.12 meaning.
+if sys.implementation.name != "cpython" or sys.version_info[:2] not in SUPPORTED_VERSIONS:
     sys.stderr.write(
         "PYIB_VERSION_MISMATCH %d.%d\n" % (sys.version_info[0], sys.version_info[1])
     )
@@ -117,9 +114,9 @@ def exception_table(code_obj):
         return []
     return [
         {
-            "start": e.start,
-            "end": e.end,
-            "target": e.target,
+            "start": bytecode_offset(e.start),
+            "end": bytecode_offset(e.end),
+            "target": bytecode_offset(e.target),
             "depth": e.depth,
             "lasti": bool(e.lasti),
         }
@@ -210,7 +207,7 @@ def convert_code(code_obj, module, is_package, seen, rename_from="", rename_to="
             # slot the cell arrived in -- the one fact about a closure that
             # cannot be recovered from the nested unit's own bytecode.
             "freevars": list(code_obj.co_freevars),
-            "instructions": [convert_instruction(i) for i in dis.get_instructions(code_obj)],
+            "instructions": normalized_instructions(code_obj, convert_instruction),
             "exception_table": exception_table(code_obj),
         }
     ]
@@ -365,19 +362,34 @@ def load(module, file_path, is_package):
 
 load(main_module, path, False)
 print(json.dumps(units, separators=(",", ":")))
-"#;
+"#
+);
 
 pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn Error>> {
     // Interpreters found but running the wrong version, so the error can name
     // them rather than saying nothing was on PATH.
     let mut wrong_version: Vec<String> = Vec::new();
-    let candidates = if cfg!(target_os = "macos") {
-        vec!["/opt/homebrew/bin/python3.12", "python", "py", "python3"]
+    // An explicit interpreter is authoritative, including its errors. This
+    // also lets differential tests extract and execute with the same CPython.
+    let explicit = std::env::var_os("PYIB_PYTHON").filter(|value| !value.is_empty());
+    let candidates: Vec<std::ffi::OsString> = if let Some(ref candidate) = explicit {
+        vec![candidate.clone()]
     } else {
-        vec!["python", "py", "python3"]
+        [
+            "python3",
+            "python",
+            "py",
+            "python3.15",
+            "python3.14",
+            "python3.13",
+            "python3.12",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .collect()
     };
     for candidate in candidates {
-        let mut command = Command::new(candidate);
+        let mut command = Command::new(&candidate);
         if candidate == "py" {
             command.arg("-3");
         }
@@ -393,25 +405,32 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
             .output()
         {
             Ok(output) => output,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) if err.kind() == io::ErrorKind::NotFound && explicit.is_none() => continue,
             Err(err) => return Err(err.into()),
         };
 
         let stderr = String::from_utf8_lossy(&output.stderr);
-        // The wrong version is not a failure of this interpreter, it is the
-        // wrong interpreter -- so try the next one. On Windows `python` is
-        // often 3.14 while `python3` is the 3.12 this needs.
+        // Unsupported platform defaults may coexist with a supported
+        // versioned executable, so keep looking during automatic discovery.
         if let Some(found) = stderr
             .lines()
             .find_map(|line| line.strip_prefix("PYIB_VERSION_MISMATCH "))
         {
-            wrong_version.push(format!("{candidate} is {}", found.trim()));
+            wrong_version.push(format!(
+                "{} is {}",
+                candidate.to_string_lossy(),
+                found.trim()
+            ));
             continue;
         }
         if !output.status.success() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("{candidate} failed to extract bytecode: {}", stderr.trim()),
+                format!(
+                    "{} failed to extract bytecode: {}",
+                    candidate.to_string_lossy(),
+                    stderr.trim()
+                ),
             )
             .into());
         }
@@ -442,8 +461,8 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!(
-                "pyib needs CPython 3.12 to read bytecode, but found {}. \
-                 Put a 3.12 interpreter first on PATH.",
+                "pyib needs CPython 3.12–3.15 to read bytecode, but found {}. \
+                 Set PYIB_PYTHON to a supported interpreter.",
                 wrong_version.join(", ")
             ),
         )
@@ -451,7 +470,7 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "No CPython 3.12 interpreter found (tried the platform defaults)",
+        "No CPython 3.12–3.15 interpreter found; set PYIB_PYTHON to its executable",
     )
     .into())
 }

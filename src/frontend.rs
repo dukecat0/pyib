@@ -17,7 +17,8 @@
 //! Selection is `PYIB_FRONTEND`:
 //!
 //! * unset -- native source with silent fallback for JIT, bytecode for AOT;
-//! * `bytecode` -- `dis` over a 3.12 subprocess;
+//! * `bytecode` -- `dis` over a supported CPython subprocess, normalized to the
+//!   internal 3.12 instruction dialect;
 //! * `source` -- parse in Rust, and fall back to bytecode for a program the
 //!   subset does not cover, reporting why;
 //! * `source-only` -- parse in Rust and fail rather than fall back, which is

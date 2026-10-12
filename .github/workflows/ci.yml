@@ -12,8 +12,12 @@ concurrency:
 
 jobs:
   differential-tests:
-    name: Differential tests (Linux, LLVM 22, Python 3.12)
+    name: Native tests (Linux, LLVM 22, Python ${{ matrix.python }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.12', '3.13', '3.14', '3.15']
 
     env:
       # inkwell's `llvm22-1-*` feature drives llvm-sys, which locates LLVM via
@@ -39,14 +43,11 @@ jobs:
           # runtime when the pyib binary loads.
           echo "LD_LIBRARY_PATH=/usr/lib/llvm-22/lib:${LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
 
-      - name: Set up Python 3.12
+      - name: Set up Python ${{ matrix.python }}
         uses: actions/setup-python@v5
         with:
-          # The compiler targets CPython 3.12 opcodes; python_bridge.rs extracts
-          # bytecode from whatever `python`/`python3` is on PATH, and
-          # run_compare.py diffs against that same interpreter, so both must be
-          # 3.12 for the comparison to be meaningful.
-          python-version: '3.12'
+          python-version: ${{ matrix.python }}
+          allow-prereleases: true
 
       - name: Install Tcl/Tk dev headers (for tkinter, build.rs HAVE_TCL probe)
         run: |
@@ -65,9 +66,11 @@ jobs:
       # setup-python's interpreter is not PEP 668 externally managed, so a plain
       # pip install works.
       - name: Install numpy
+        if: matrix.python == '3.12'
         run: python3 -m pip install numpy
 
       - name: Set up Codon
+        if: matrix.python == '3.12'
         uses: ./.github/actions/setup-codon
 
       - name: Verify toolchain versions
@@ -75,7 +78,7 @@ jobs:
           clang --version
           llvm-config --version
           python3 --version
-          codon --version
+          if command -v codon >/dev/null; then codon --version; fi
           echo "tcl headers:"; ls /usr/include/tcl.h /usr/include/tcl8.6/tcl.h 2>&1 | head -n 5; pkg-config --modversion tcl 2>&1 | head -n 5 || true
 
       - uses: dtolnay/rust-toolchain@stable
@@ -94,6 +97,9 @@ jobs:
       - name: Run unit tests
         run: cargo test -- --test-threads=1
 
+      - name: Verify native bytecode parity with the selected CPython
+        run: python3 tests/bytecode_versions.py
+
       # This one step is three checks. `run_compare.py` compiles and diffs every
       # program against CPython, runs each compiled binary a *second* time with
       # `PYIB_GC_STRESS=1` (collect at every safepoint -- a difference between
@@ -101,6 +107,9 @@ jobs:
       # fuzz harnesses and `memory_growth.py`, whose per-allocation ceilings it
       # folds into this exit code. See the harness's own comments.
       - name: Run differential tests, GC stress and the allocation ratchet
+        # The full corpus pins stdlib output and diagnostics to 3.12. The
+        # matrix above checks native AOT/JIT compatibility on newer CPython.
+        if: matrix.python == '3.12'
         run: python3 tests/run_compare.py
 
   sanitized:

@@ -1,0 +1,188 @@
+"""Adapt CPython bytecode to pyib's internal 3.12 instruction dialect.
+
+Embedded before the extraction script; it never executes user code. Unknown
+instructions stay unknown so the native lowerer can refuse them explicitly.
+Offsets on newer versions reserve room for expanded instructions, including
+jump targets and the half-open ranges in exception tables.
+"""
+import dis
+import sys
+
+SUPPORTED_VERSIONS = {(3, 12), (3, 13), (3, 14), (3, 15)}
+OFFSET_STRIDE = 32 if sys.version_info >= (3, 13) else 1
+
+
+def bytecode_offset(offset):
+    return offset * OFFSET_STRIDE
+
+
+def normalized_instructions(code, convert):
+    raw = list(dis.get_instructions(code))
+    if sys.version_info < (3, 13):
+        return [convert(i) for i in raw]
+
+    result = []
+    suppressed = set()
+    if sys.version_info[:2] == (3, 13):
+        # Some 3.13 releases emit redundant GET_ITERs in comprehensions.
+        # Keep the first conversion (and its original exception coverage).
+        for position, instruction in enumerate(raw):
+            if instruction.opname != "GET_ITER":
+                continue
+            if position and raw[position - 1].opname == "GET_ITER":
+                suppressed.add(instruction.offset)
+            following = position + 1
+            while following < len(raw) and raw[following].opname == "LOAD_FAST_AND_CLEAR":
+                following += 1
+            tail = raw[following:following + 4]
+            if following > position + 1 and len(tail) == 4 and (
+                    tail[0].opname == "SWAP" and tail[1].opname in {"BUILD_LIST", "BUILD_MAP", "BUILD_SET"}
+                    and tail[2].opname == "SWAP" and tail[3].opname == "GET_ITER"):
+                suppressed.add(tail[3].offset)
+    index = 0
+    while index < len(raw):
+        instruction = raw[index]
+        item = convert(instruction)
+        item["offset"] = bytecode_offset(instruction.offset)
+        op = instruction.opname
+        if op in {"LOAD_GLOBAL", "LOAD_ATTR", "LOAD_SUPER_ATTR"}:
+            # Analyses also scan these display names for stdlib capabilities.
+            item["argrepr"] = instruction.argval
+
+        def emit(name, arg=None, value=None, representation=""):
+            result.append(dict(opname=name, arg=arg, argval=value,
+                               argrepr=representation, offset=item["offset"]))
+            item["offset"] += 1
+
+        if instruction.offset in suppressed:
+            emit("NOP")
+        elif op in {"LOAD_NAME", "LOAD_GLOBAL", "LOAD_FAST"} and [i.opname for i in raw[index + 1:index + 5]] == [
+                "COPY", "LOAD_COMMON_CONSTANT", "IS_OP", "POP_JUMP_IF_FALSE"]:
+            # 3.14 guards and inlines any/all over generator expressions. Use
+            # its generic call branch, preserving shadowed builtin behavior.
+            target = raw[index + 4].argval
+            emit("PUSH_NULL")
+            item["opname"] = op
+            item["arg"] = (instruction.arg & ~1) if op == "LOAD_GLOBAL" else instruction.arg
+            result.append(item.copy())
+            item["offset"] += 1
+            emit("JUMP_FORWARD", value=bytecode_offset(target))
+            suppressed.update(i.offset for i in raw[index + 1:] if i.offset <= target)
+        elif op == "LOAD_SMALL_INT":
+            emit("LOAD_CONST", value=instruction.arg, representation=str(instruction.arg))
+        elif op == "LOAD_CONST" and isinstance(instruction.argval, slice):
+            value = instruction.argval
+            if value.step is None and index + 1 < len(raw) and raw[index + 1].opname == "STORE_SUBSCR":
+                for bound in (value.start, value.stop):
+                    emit("LOAD_CONST", value=bound, representation=repr(bound))
+                item["offset"] = bytecode_offset(raw[index + 1].offset)
+                emit("STORE_SLICE")
+                index += 2
+                continue
+            bounds = (value.start, value.stop) if value.step is None else (value.start, value.stop, value.step)
+            for bound in bounds:
+                emit("LOAD_CONST", value=bound, representation=repr(bound))
+            emit("BUILD_SLICE", len(bounds), len(bounds))
+        elif op in {"LOAD_FAST_LOAD_FAST", "LOAD_FAST_BORROW_LOAD_FAST_BORROW",
+                  "STORE_FAST_LOAD_FAST", "STORE_FAST_STORE_FAST"}:
+            first, second = instruction.argval
+            names = ("STORE_FAST", "STORE_FAST") if op == "STORE_FAST_STORE_FAST" else (
+                "STORE_FAST" if op == "STORE_FAST_LOAD_FAST" else "LOAD_FAST", "LOAD_FAST")
+            for name, arg, value in zip(names, (instruction.arg >> 4, instruction.arg & 15), (first, second)):
+                if name == "LOAD_FAST" and value in code.co_cellvars + code.co_freevars:
+                    name = "LOAD_CLOSURE"
+                emit(name, arg, value, value)
+        elif op in {"LOAD_FAST_BORROW", "LOAD_FAST_CHECK"}:
+            # From 3.13 LOAD_CLOSURE is assembled as a fast load of a cell.
+            item["opname"] = "LOAD_CLOSURE" if instruction.argval in code.co_cellvars + code.co_freevars else "LOAD_FAST"
+            result.append(item)
+        elif op == "LOAD_FAST" and instruction.argval in code.co_cellvars + code.co_freevars:
+            item["opname"] = "LOAD_CLOSURE"
+            result.append(item)
+        elif op == "MAKE_FUNCTION":
+            flags = 0
+            while index + 1 < len(raw) and raw[index + 1].opname == "SET_FUNCTION_ATTRIBUTE":
+                index += 1
+                flags |= raw[index].arg
+            # EraseAnnotations removes the annotate function as well as the
+            # older annotations tuple. Any remaining new flag is refused.
+            if flags & ~15:
+                raise ValueError("unsupported function attributes: %d" % flags)
+            item.update(arg=flags, argval=flags)
+            result.append(item)
+        elif op == "CALL_KW" and result and result[-1]["opname"] == "LOAD_CONST":
+            result[-1]["opname"] = "KW_NAMES"
+            item["opname"] = "CALL"
+            result.append(item)
+        elif op == "PUSH_NULL" and sys.version_info >= (3, 14) and index + 1 < len(raw) and raw[index + 1].opname == "CALL_FUNCTION_EX":
+            emit("NOP")
+        elif op == "PUSH_NULL" and result and result[-1]["opname"] == "LOAD_ATTR":
+            result[-1]["arg"] |= 1
+            emit("NOP")
+        elif op == "PUSH_NULL" and result and result[-1]["opname"] in {"LOAD_NAME", "LOAD_FAST", "LOAD_BUILD_CLASS"}:
+            # 3.13 moved NULL above the callable. Simple loads can be reordered
+            # without evaluating anything twice; computed callees retain their
+            # marker and are dispatched through their resulting value.
+            previous = result.pop()
+            item["offset"], previous["offset"] = previous["offset"], item["offset"]
+            result.extend((item, previous))
+        elif op == "BINARY_OP" and instruction.argrepr == "[]":
+            item["opname"] = "BINARY_SUBSCR"
+            result.append(item)
+        elif op == "COMPARE_OP":
+            item["argrepr"] = instruction.argval
+            result.append(item)
+        elif op == "TO_BOOL":
+            emit("UNARY_NOT")
+            emit("UNARY_NOT")
+        elif op == "CONVERT_VALUE":
+            emit("FORMAT_VALUE", instruction.arg, instruction.arg)
+        elif op in {"FORMAT_SIMPLE", "FORMAT_WITH_SPEC"}:
+            emit("FORMAT_VALUE", 4 if op == "FORMAT_WITH_SPEC" else 0)
+        elif op == "END_FOR":
+            # Newer FOR_ITER leaves only the iterator on exhaustion. Its
+            # following POP_TOP/POP_ITER does the cleanup that our END_FOR did.
+            emit("NOP")
+        elif op == "POP_ITER":
+            emit("END_FOR")
+            if dis.stack_effect(dis.opmap["GET_ITER"]) == 1:
+                emit("POP_TOP")
+        elif op == "GET_ITER" and dis.stack_effect(dis.opmap["GET_ITER"]) == 1:
+            # Early 3.15 builds keep an iterator function pointer beside the
+            # iterator. Preserve that slot as None so depths, swaps and handler
+            # unwinds remain faithful without exposing a C pointer to the IR.
+            emit("LOAD_CONST", value=None, representation="None")
+            emit("SWAP", 2, 2)
+            emit("GET_ITER")
+        elif op == "NOT_TAKEN":
+            emit("NOP")
+        elif op == "COPY" and instruction.arg == 1 and [i.opname for i in raw[index:index + 6]] == [
+                "COPY", "LOAD_SPECIAL", "SWAP", "SWAP", "LOAD_SPECIAL", "CALL"]:
+            # The 3.14 context-manager prologue retains both __exit__ and its
+            # receiver. BEFORE_WITH plus a copy gives the lowerer those slots.
+            if [i.arg for i in raw[index:index + 6]] != [1, 1, 2, 3, 0, 0]:
+                raise ValueError("unsupported context-manager prologue")
+            emit("BEFORE_WITH")
+            emit("COPY", 1, 1)
+            for following in raw[index + 1:index + 6]:
+                result.append(dict(opname="NOP", arg=None, argval=None,
+                                   argrepr="", offset=bytecode_offset(following.offset)))
+            index += 5
+        elif op == "LOAD_COMMON_CONSTANT" and instruction.argrepr == "AssertionError":
+            emit("LOAD_ASSERTION_ERROR")
+        elif op == "CALL_FUNCTION_EX" and sys.version_info >= (3, 14):
+            # 3.14 always puts a kwargs slot on top (None when absent).
+            if raw[index - 1].opname == "PUSH_NULL":
+                item.update(arg=0, argval=0)
+            elif result and result[-1]["opname"] == "LOAD_CONST" and result[-1]["argval"] is None:
+                result[-1]["opname"] = "NOP"
+                item.update(arg=0, argval=0)
+            else:
+                item.update(arg=1, argval=1)
+            result.append(item)
+        else:
+            if op in {"FOR_ITER", "SEND"} or "JUMP" in op:
+                item["argval"] = bytecode_offset(instruction.argval)
+            result.append(item)
+        index += 1
+    return result

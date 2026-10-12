@@ -69,7 +69,8 @@ class JitTests(unittest.TestCase):
         cls.env = dict(os.environ)
         for key in ("PYIB_EMIT_IR", "PYIB_NO_BITCODE", "PYIB_JIT_BITCODE", "PYIB_GC_STRESS"):
             cls.env.pop(key, None)
-        cls.env.update(PYIB_FRONTEND="bytecode", PYIB_CLANG="/no/such/clang")
+        cls.env.update(PYIB_FRONTEND="bytecode", PYIB_CLANG="/no/such/clang",
+                       PYIB_PYTHON=os.environ.get("PYIB_PYTHON") or sys.executable)
         with tempfile.TemporaryDirectory(prefix="pyib-jit-") as directory:
             script = Path(directory) / "probe.py"
             script.write_text("print(42)\n", encoding="utf-8")
