@@ -1045,11 +1045,10 @@ the obvious rule is not numpy's:
 * **A bool array prints in a column of five whatever it holds** -- `[ True]` for
   one element, not `[True]`. The width is `len("False")`, not the widest word
   present.
-* **`reshape` of a non-contiguous view copies rather than failing.**
-  `a[::2].reshape(3, 2)` cannot be described by strides, and numpy gathers it;
-  the result aliases nothing, which is also numpy. Refusing the case would have
-  diverged on ordinary code, so the copy is reproduced -- including which array
-  ends up owning the buffer.
+* **`reshape` preserves compatible strides and copies incompatible layouts.**
+  `a[::2].reshape(3, 2)` shares the original buffer with strides `(4, 2)` in
+  elements. Flattening a general transpose instead needs a gathered copy.
+  Tests observe both mutations and byte strides against NumPy.
 
 **Measured**: 80,705 observations over 3,006 programs -- the v0 surface by hand,
 then generated programs that pick operators, shapes, slices and reshapes -- all
@@ -1134,14 +1133,19 @@ and it answers with the element's truthiness. `any` and `all` exist for the
 reason the message names them: an error recommending a method the compiler
 refuses would be worse than the answer it replaced.
 
-**What indexing costs, and the four edges it has.** `a[i]` is one syntax with
-two result types: an *element* of a 1-D array, a *row* of a 2-D one, and which
-it is depends on `ndim`, which is a runtime fact. So the emitter branches and
-the value's tag comes off a phi, and the lattice settles nothing for it -- which
-is visible in one place, a member call on a row (`grid[0].sum()`), refused
-because its receiver's type is not known until it runs. A *slice* has none of
-that: `a[1:3]` is an array by construction, the lattice says so, and every
-member reaches it. The other three edges:
+**Current NumPy interface.** [NUMPY_API.md](NUMPY_API.md) records the supported
+surface beyond v0: dtype instances and scalar class values, binary ufuncs with
+outputs and masks, axis reductions, and arrays through 64 dimensions. Shape and
+stride metadata are rank-independent, while typed buffers and owner links retain
+the original allocation/collector contract.
+
+**What indexing costs.** Integer indexing returns a typed scalar descriptor
+from a 1-D array and a view from a higher-dimensional array. Both carry the
+`Array` tag, so `grid[0].sum()` and `a[0].dtype` can use the same compiler route.
+Tuple integer indices consume leading axes, and a fully indexed result copies
+its scalar value. Slices and partial indices retain the buffer owner. Remaining
+indexing boundaries:
+
 
 * **A negative step is refused.** `a[::-1]` is ordinary numpy and it traps here.
   `array_slice_at`'s clamping is only right for a forward step -- it pins a

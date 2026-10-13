@@ -1511,7 +1511,8 @@ pub(crate) fn emit_call_unknown<'ctx>(
     // rather than having its own path because the callee is a value like any
     // other, and the tag it carries is what says which of the four it is.
     let callable_objects = !state.member_implementations("__call__", false).is_empty();
-    if constructible.is_empty() && !callable_functions && !callable_objects {
+    let callable_numpy = kw_names.is_none() && args.len() <= 1;
+    if constructible.is_empty() && !callable_functions && !callable_objects && !callable_numpy {
         return Err(error_at(
             instruction,
             match kw_names.is_some() {
@@ -1571,10 +1572,23 @@ pub(crate) fn emit_call_unknown<'ctx>(
         block
     });
 
+    let numpy_bb = callable_numpy.then(|| {
+        let block = state.context.append_basic_block(function, "value_call_numpy");
+        cases.push((tag_const(state, TAG_NUMPY_DTYPE), block));
+        block
+    });
+
     state
         .builder
         .build_switch(callee.runtime.tag(), trap_bb, &cases)
         .map_err(builder_error)?;
+
+    if let Some(numpy_bb) = numpy_bb {
+        state.builder.position_at_end(numpy_bb);
+        let result = emit_numpy_scalar_call(state, instruction, callee.runtime, args, &[])?;
+        store_call_result(state, value_ptr, tag_ptr, result)?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    }
 
     if let Some(class_bb) = class_bb {
         state.builder.position_at_end(class_bb);

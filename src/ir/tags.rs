@@ -210,6 +210,7 @@ pub enum Tag {
     /// concatenation, and `a == b` gives an *array* where every other tag gives
     /// a bool. See DESIGN.md, *Arrays*.
     Array,
+    NumpyDtype,
     /// A Python `complex`. Its own tag because its payload is a table id (two
     /// number columns in `runtime/containers.c`), not a number payload -- an
     /// arithmetic operator between two of them is a runtime call, and applying
@@ -1405,6 +1406,7 @@ pub fn infer_tags_full_with_symbols(
                             // the lattice has no Enum-with-kind to claim.
                             UnOp::Neg | UnOp::Invert => {
                                 match values.get(val).copied().unwrap_or(Tag::Bottom) {
+                                    Tag::Array if *op == UnOp::Neg => Tag::Array,
                                     Tag::Complex => Tag::Complex,
                                     other if other.is_number() => other,
                                     Tag::Bottom => Tag::Bottom,
@@ -1662,8 +1664,11 @@ pub fn infer_tags_full_with_symbols(
                     Inst::Subscript { dst, container, index } => {
                         // The supported empty-tuple index on a 0-D NumPy
                         // descriptor yields a typed NumPy scalar descriptor.
-                        if values.get(container) == Some(&Tag::Array) && values.get(index) == Some(&Tag::Tuple) {
+                        if values.get(container) == Some(&Tag::Array) {
                             changed |= widen(&mut values, *dst, Tag::Array);
+                            // Array indexing always returns a descriptor, even for a scalar.
+                            // Sequence element invalidation does not describe its result type.
+                            continue;
                         }
                         // Only when the element type is *known*. `widen` joins,
                         // and `Top` joined with anything is `Top` -- so a single
@@ -1979,6 +1984,7 @@ pub fn infer_tags_full_with_symbols(
                     Inst::CallValue { dst, callee, .. } => {
                         let tag = match values.get(callee).copied().unwrap_or(Tag::Bottom) {
                             Tag::Class => Tag::Object,
+                            Tag::NumpyDtype => Tag::Array,
                             Tag::ExcClass => Tag::Exception,
                             _ => Tag::Top,
                         };

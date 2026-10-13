@@ -55,7 +55,7 @@ static void emit(double id) {
 static void emit_double(double value) { printf("%.17g\n", value); }
 
 int main(void) {
-    char line[4096];
+    static char line[1048576];
     while (fgets(line, sizeof line, stdin)) {
         char command[32];
         if (sscanf(line, "%31s", command) != 1) {
@@ -100,6 +100,32 @@ int main(void) {
             int a, b, op;
             sscanf(rest, "%d %d %d", &a, &b, &op);
             push(pyib_array_binop(at(a), at(b), op));
+        } else if (strcmp(command, "binary_into") == 0) {
+            int a, b, op, out, mask;
+            sscanf(rest, "%d %d %d %d %d", &a, &b, &op, &out, &mask);
+            push(pyib_array_binary_into(at(a), at(b), op, out < 0 ? -1 : at(out), mask < 0 ? -1 : at(mask)));
+        } else if (strcmp(command, "reshape_nd") == 0) {
+            int a, rank, consumed;
+            int64_t shape[PYIB_ARRAY_MAX_NDIM];
+            sscanf(rest, "%d %d%n", &a, &rank, &consumed);
+            if (rank < 0 || rank > PYIB_ARRAY_MAX_NDIM) return 1;
+            const char *cursor = rest + consumed;
+            for (int axis = 0; axis < rank; axis++) {
+                long long extent; int step; sscanf(cursor, "%lld%n", &extent, &step);
+                shape[axis] = extent; cursor += step;
+            }
+            push(pyib_array_reshape_shape(at(a), rank, shape));
+        } else if (strcmp(command, "reduce") == 0) {
+            int a, op, count, keep, dtype, out, consumed;
+            int64_t axes[PYIB_ARRAY_MAX_NDIM];
+            sscanf(rest, "%d %d %d %d %d %d%n", &a, &op, &keep, &dtype, &out, &count, &consumed);
+            if (count > PYIB_ARRAY_MAX_NDIM) return 1;
+            const char *cursor = rest + consumed;
+            for (int axis = 0; axis < count; axis++) {
+                long long value; int step; sscanf(cursor, "%lld%n", &value, &step);
+                axes[axis] = value; cursor += step;
+            }
+            push(pyib_array_reduce(at(a), op, count, axes, keep != 0, dtype, out < 0 ? -1 : at(out)));
         } else if (strcmp(command, "unary") == 0) {
             int a, op;
             sscanf(rest, "%d %d", &a, &op);
@@ -141,6 +167,11 @@ int main(void) {
             int a;
             sscanf(rest, "%d", &a);
             emit(at(a));
+        } else if (strcmp(command, "values") == 0) {
+            int a; sscanf(rest, "%d", &a); double id = at(a);
+            printf("values:");
+            for (int64_t i = 0; i < (int64_t)pyib_array_size(id); i++) printf(" %.17g", pyib_array_get(id, (double)i));
+            printf("\n");
         } else if (strcmp(command, "sum") == 0) {
             int a;
             sscanf(rest, "%d", &a);
@@ -153,10 +184,16 @@ int main(void) {
             int a, want_max;
             sscanf(rest, "%d %d", &a, &want_max);
             emit_double(pyib_array_extreme(at(a), want_max != 0));
+        } else if (strcmp(command, "strides") == 0) {
+            int a; sscanf(rest, "%d", &a); double id = at(a);
+            int32_t rank = pyib_array_ndim(id);
+            printf("(");
+            for (int32_t axis = 0; axis < rank; axis++) printf("%s%.0f", axis ? ", " : "", pyib_array_stride_at(id, axis));
+            printf(rank == 1 ? ",)\n" : ")\n");
         } else if (strcmp(command, "shape") == 0) {
             int a;
             sscanf(rest, "%d", &a);
-            char text[64];
+            char text[2048];
             pyib_array_shape_text(at(a), text, (int32_t)sizeof text);
             printf("%s\n", text);
         } else if (strcmp(command, "dtype") == 0) {

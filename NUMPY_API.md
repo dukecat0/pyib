@@ -17,8 +17,8 @@ full NumPy interface is outside the supported subset.
 | --- | --- | --- |
 | Constructors | `pyib_numpy_array`, `pyib_numpy_full` | Scalar/sequence coercion, shape validation, dtype selection |
 | Unary ufuncs | `pyib_numpy_unary`, `pyib_array_unary_into` | Coercion, broadcasting, masks, dtype policy, overlap, scalar kernel |
-| Binary operations | `pyib_array_binop` | Existing promotion, broadcasting and typed arithmetic |
-| Reductions | `pyib_array_sum`, `pyib_array_mean`, `pyib_array_extreme` | Accumulation dtype, pairwise order and empty inputs |
+| Binary ufuncs | `pyib_numpy_binary`, `pyib_array_binary_into` | Scalar strength, promotion, broadcasting, masks, overlap and typed arithmetic |
+| Reductions | `pyib_numpy_reduce`, `pyib_array_reduce` | Axis plan, retained dimensions, accumulation order/dtype, output and empty inputs |
 | Views | Slice, row, reshape and transpose descriptors | Strides, aliasing and keeping the owning buffer alive |
 
 Unary operations now have one executable catalog:
@@ -50,11 +50,23 @@ operation in this family does not need another Rust emitter or C element loop.
 
 ## Supported interface
 
-Unary calls accept Python numeric scalars, ndarrays, and flat numeric lists or
-tuples. Kernels handle contiguous, strided and transposed 0-D/1-D/2-D inputs.
-The five stored dtypes are bool, int8, int64, float16 and float64. Lists infer
-bool/int64/float64 as NumPy does; `array`, `zeros`, `ones` and `.astype` accept
-supported dtype **strings**, such as `dtype="float16"`.
+Unary and binary calls accept Python numeric scalars, ndarrays, and rectangular
+nested numeric lists or tuples. Kernels handle contiguous, strided and transposed
+inputs with zero through 64 dimensions. The five stored dtypes are bool, int8,
+int64, float16 and float64. Python numeric sequences infer bool/int64/float64; sequences of NumPy scalar
+values retain/promote their stored dtypes and integer bits. Ragged
+and object sequences receive a named refusal.
+
+`np.dtype`, `.dtype`, and callable `np.float16`, `np.float64`, `np.int8`,
+`np.int64`, `np.bool_` values model native dtype metadata. Aliases include
+`half`, `double`, `byte`, `int_`, and `bool`. Scalar constructors accept zero or
+one argument, including supported numeric strings and arrays. Classes can be
+aliased, stored in containers, and passed into functions. Dtype attributes are
+`name`, `kind`, `char`, `num`, `str`, `itemsize`, `alignment`, `byteorder`,
+`isnative`, `hasobject` and callable `type`; class attributes include `__name__`
+and `__module__`. `array`, `zeros`, `ones`, `.astype`, and typed reductions
+accept dtype instances, scalar classes, or supported names/codes such as `f2`.
+Native byte-order prefixes are accepted; other byte orders are refused.
 
 Public names are `negative`, `positive`, `absolute`, `abs`, `sqrt`, `exp`,
 `sin`, `cos`, `tan`, `log`, `log10`, `floor`, `ceil`, `square`, `isfinite`,
@@ -71,18 +83,23 @@ Printing uses NumPy 2.5's dtype-specific notation and shortest half decimals.
 ndarrays with shape `()`, ndim 0 and size 1. Their `.T` and `.copy()` preserve
 zero dimensions. Empty-tuple indexing (`a[()]`) extracts a NumPy scalar;
 `a[()] = value` writes a 0-D ndarray. `.item()`, `float(...)` and `int(...)`
-extract Python scalars. `len` and ordinary integer indexing of 0-D inputs are
+extract Python scalars. These extractions obey pyib's double-payload integer
+limits; stored int64 values and NumPy scalar operations retain their bits.
+`len` and ordinary integer indexing of 0-D inputs are
 errors rather than accessing an absent axis.
 
-A unary ufunc's 0-D result is a NumPy scalar unless an ndarray is supplied as
+A ufunc's 0-D result is a NumPy scalar unless an ndarray is supplied as
 `out`. Scalars share typed 0-D descriptors internally, preserving dtype,
-shape, numeric operations and scalar `str`/`repr`; scalar class objects and
-NumPy dtype objects are not modeled. Passing an output keeps its ndarray
+shape, numeric operations and scalar `str`/`repr`. Integer indexing returns
+a typed scalar for a one-dimensional array and a view for higher ranks. Tuple
+integer indices may select a scalar or a partial view; element assignment accepts
+Python or NumPy scalars. Row, fancy, and boolean-index assignment remain unsupported. Passing an output keeps its ndarray
 identity, including a 0-D output.
 
 ### Output buffers and masks
 
-Unary calls support a second positional output or `out=`, including `None`,
+Unary calls support a second positional output; binary calls support a third.
+Both accept `out=`, including `None`,
 `(array,)` and `(None,)`. `where=` accepts Python numeric scalars, numeric
 sequences, or bool ndarrays. An existing non-bool ndarray mask is refused by
 NumPy's safe-casting rule. Input, mask and output broadcast across trailing
@@ -106,37 +123,64 @@ half = np.sin([True, False])          # float16
 scalar = np.sin(np.array(1.0))        # shape (), float64
 ```
 
-Nested sequences, dimensions above two, ufunc dtype/casting overrides,
-first-class ufunc objects and ufunc methods such as `.reduce` remain unsupported.
+Ufunc dtype/casting overrides, first-class ufunc objects and ufunc methods such
+as `.reduce` remain unsupported.
 Floating warning/settings machinery is also outside the subset: invalid,
 division-by-zero and overflow from an executed kernel or output conversion
 produce a named refusal. Ordinary inexact/underflow flags are ignored and the
 caller’s floating environment is restored. Quiet NaN/Inf predicates work.
 NumPy 2.5's warning for `where` without explicit `out` is not emitted by pyib.
 
-## Next families
+## Binary ufuncs, axes and views
 
-The next reusable addition would be an axis reduction interface: an axis plan
-should determine output shape and stride traversal once, then invoke an
-accumulation kernel. The same implementation could serve module functions and
-ndarray methods for `sum`, `mean`, `min`, `max`, `any` and `all`. It needs tests
-for negative axes, empty dimensions, accumulation dtype and `keepdims` before
-public aliases are added.
+Public binary names are `add`, `subtract`, `multiply`, `divide`, `true_divide`,
+`floor_divide`, `power`, `equal`, `not_equal`, `less`, `less_equal`, `greater`
+and `greater_equal`. The shared ufunc traversal supplies `out`, `where`,
+broadcasting and overlap protection. Python scalars follow weak promotion:
+float16 arrays with Python numbers retain float16; Python integers outside
+int8 bounds are refused. Strong int64/float16 operands promote to float64.
+Integral comparisons retain all stored int64 bits.
 
-Binary ufunc names can reuse the existing binary operation interface, but
-scalar coercion and NumPy's promotion rules must be verified before exposing
-them. Matrix multiplication and concatenation need their own shape operations;
-they should not be squeezed into elementwise kernels.
+Module functions and ndarray methods share `sum`, `mean`, `min`, `max`, `any`
+and `all`; module aliases include `amin` and `amax`. `axis` accepts an integer,
+negative integer, tuple, empty tuple, or `None`. `keepdims` retains reduced axes
+as size one. Sum and mean support `dtype`. An `out` ndarray must have exactly
+the result shape and keeps its identity, including overlapping input views.
+Sum widens bool/int8 to int64 by default; integer/bool mean produces float64.
+Float accumulation follows NumPy's contiguous inner chunks and pairwise order;
+float16 sum rounds between chunks, and default float16 mean accumulates in
+float32. Empty sums, any, and all use their identities. Empty min/max are
+refused; empty mean's warning machinery remains unsupported.
+
+Shapes and element strides cover 64 axes. `.shape`, `.strides` (in bytes),
+`.ndim`, `.size` and `.itemsize` expose their metadata. `.T` reverses every axis
+without copying. `.reshape` accepts a shape tuple/list or separate dimensions,
+including one inferred `-1`. Compatible contiguous or strided blocks share
+storage; incompatible views are gathered into a copy. Positive-step slicing selects the leading axis.
+All elementwise broadcasting aligns trailing axes, including singleton and
+empty dimensions. Array text retains NumPy's spacing, row wrapping and corner
+summaries at higher ranks.
+
+Structured, complex, object, float32 and other stored dtypes, newaxis/ellipsis,
+tuple slices, fancy indexing, custom transpose permutations, matrix operations,
+concatenation, and reductions with `initial`/`where` remain future families.
+Their shape or iterator behavior should get a dedicated shared operation rather
+than be squeezed into elementwise kernels.
 
 ## Verification
 
 `tests/numpy_ufuncs.py` checks public imports/aliases, sequence coercion, dtypes,
 predicates, wide integers, views, independent outputs and repeated allocation.
 `tests/numpy_options.py` adds scalar/0-D extraction, output identity, masks,
-broadcasting, dtype promotion and overlapping views. Both run in the executable
+broadcasting, dtype promotion and overlapping views. The new `numpy_dtypes.py`,
+`numpy_binary.py`, `numpy_reductions.py`, and
+`numpy_ndim.py` cover all four additions. These run in the executable
 and archive/bitcode JIT suite with GC stress.
 `tests/fuzz_numpy_arrays.py` exercises every catalog row against NumPy 2.5.2,
-including zero-length inputs, views, transposes and masked outputs. It checks
+including zero-length inputs, views, transposes and masked outputs. Random
+three- through six-dimensional programs check every reduction, exact element
+values, binary broadcasting and masked aliasing; fixed cases reach 64 axes and
+summarized layouts. It checks
 all 65,536 half bit patterns as single-element arrays and 0-D values, and checks
 named refusals before a zero-trip loop can hide an invalid operation.
 

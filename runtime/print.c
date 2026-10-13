@@ -617,6 +617,12 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
         print_set(r, value);
         return;
 
+    case PYIB_TAG_NUMPY_DTYPE: {
+        char text[64];
+        int32_t length = pyib_numpy_dtype_text(value, repr, text, sizeof text);
+        render_bytes(r, text, length);
+        return;
+    }
     case PYIB_TAG_ARRAY:
         print_array(r, value, repr);
         return;

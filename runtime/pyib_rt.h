@@ -38,6 +38,7 @@
  * its own against numpy (tests/fuzz_numpy_arrays.py), which a header pulling in
  * the whole runtime would prevent. */
 #include "arrays.h"
+#include "numpy_dtype.h"
 
 /* ---------------------------------------------------------------- strings */
 
@@ -472,6 +473,7 @@ double pyib_str_of(double value, int32_t tag);
  * stored as a `double` (exact under 2^53). `ENUM.md` Stage 1. */
 #define PYIB_TAG_ENUM 27
 #define PYIB_TAG_IMAGE 28
+#define PYIB_TAG_NUMPY_DTYPE 33
 /* (29 is TAG_NAMESPACE on the Rust side, which never crosses the boundary.) */
 /* A Python `complex`. The payload is an id into the complex table in
  * `runtime/containers.c` -- two number columns, no buffer -- so it recycles

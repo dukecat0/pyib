@@ -508,11 +508,20 @@ runtime_api! {
     // other container here the *elements* never cross this boundary as pyib
     // values: they live in a dense C buffer, which is what an array is for, so
     // there is no `to_list` the way sets have one.
+    fn pyib_array_new_shape(dtype: I32, ndim: I32, shape: Ptr) -> F64;
+    fn pyib_array_reshape_shape(id: F64, ndim: I32, shape: Ptr) -> F64;
+    fn pyib_array_index_tuple(id: F64, count: I32, indices: Ptr) -> F64;
     fn pyib_array_new(dtype: I32, ndim: I32, rows: F64, columns: F64) -> F64;
     // In runtime/array_bridge.c rather than arrays.c: it is the one operation
     // that needs both tables, and keeping it out of arrays.c is what lets that
     // file be compiled and checked against numpy on its own.
     fn pyib_array_from_list(list: F64) -> F64;
+    fn pyib_numpy_dtype_code(value: F64, tag: I32, fallback: I32) -> I32;
+    fn pyib_numpy_dtype(value: F64, tag: I32) -> F64;
+    fn pyib_numpy_scalar_construct(kind: F64, value: F64, tag: I32) -> F64;
+    fn pyib_numpy_dtype_attribute(value: F64, name: Ptr, tag: Ptr) -> F64;
+    fn pyib_numpy_dtype_equal(lhs: F64, lhs_tag: I32, rhs: F64, rhs_tag: I32) -> Bool;
+    fn pyib_numpy_dtype_text(value: F64, repr: Bool, out: Ptr, cap: I32) -> I32;
     fn pyib_numpy_array_operand(value: F64, tag: I32) -> F64;
     fn pyib_array_cast(id: F64, dtype: I32) -> F64;
     fn pyib_array_unary_into(id: F64, op: I32, out: F64, mask: F64) -> F64;
@@ -523,6 +532,7 @@ runtime_api! {
     fn pyib_array_scalar_value(id: F64) -> F64;
     fn pyib_array_item_value(id: F64) -> F64;
     fn pyib_array_scalar_copy(id: F64) -> F64;
+    fn pyib_array_scalar_element(id: F64, index: F64) -> F64;
     fn pyib_numpy_scalar_number(value: F64, tag: I32) -> F64;
     fn pyib_numpy_scalar_index(id: F64, index: F64, tag: I32) -> F64;
     fn pyib_numpy_scalar_set(id: F64, index: F64, tag: I32, value: F64, value_tag: I32) -> Void;
@@ -541,10 +551,18 @@ runtime_api! {
     fn pyib_array_row(id: F64, row: F64) -> F64;
     fn pyib_array_reshape(id: F64, ndim: I32, rows: F64, columns: F64) -> F64;
     fn pyib_array_transpose(id: F64) -> F64;
+    fn pyib_array_binary_into(left: F64, right: F64, op: I32, out: F64, mask: F64) -> F64;
+    fn pyib_numpy_binary(left: F64, left_tag: I32, right: F64, right_tag: I32, op: I32, out: F64, out_tag: I32, mask: F64, mask_tag: I32) -> F64;
+    fn pyib_array_reduce(id: F64, op: I32, axis_count: I32, axes: Ptr, keepdims: Bool, dtype: I32, out: F64) -> F64;
+    fn pyib_numpy_reduce(value: F64, tag: I32, op: I32, axis: F64, axis_tag: I32, keepdims: F64, keepdims_tag: I32, dtype: F64, dtype_tag: I32, out: F64, out_tag: I32) -> F64;
     fn pyib_array_binop(left: F64, right: F64, op: I32) -> F64;
     fn pyib_array_unary(id: F64, op: I32) -> F64;
     fn pyib_array_get(id: F64, index: F64) -> F64;
+    fn pyib_numpy_astype(value: F64, dtype: F64, tag: I32) -> F64;
+    fn pyib_array_stride_at(id: F64, axis: I32) -> F64;
+    fn pyib_array_itemsize(id: F64) -> F64;
     fn pyib_array_set(id: F64, index: F64, value: F64) -> Void;
+    fn pyib_numpy_set_element(id: F64, index: F64, value: F64, tag: I32) -> Void;
     fn pyib_array_size(id: F64) -> F64;
     fn pyib_array_ndim(id: F64) -> I32;
     fn pyib_array_dtype(id: F64) -> I32;

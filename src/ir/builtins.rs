@@ -311,40 +311,31 @@ static EXCEPTION: BuiltinType = BuiltinType {
 
 /// `numpy.ndarray`, the v0 subset. DESIGN.md *Arrays* has the scope.
 ///
-/// **The return tags are the whole point of this row, and they are not all
-/// `Array`.** A reduction gives a number, `shape` a tuple, `dtype` a string,
-/// `ndim` and `size` an int -- and claiming `Array` for any of them would be
-/// silent rather than loud, because the value would print through the array
-/// formatter and come out as nonsense instead of failing.
-///
-/// `sum`, `min` and `max` are `Number` rather than `Int` or `Float` because the
-/// answer follows the array's *dtype*, which is a runtime fact: an int64 array
-/// sums to an int and a float64 array to a float. The emitter reads the dtype
-/// and tags the value accordingly, so `print(a.sum())` matches numpy either
-/// way; `Number` is what the lattice can honestly say about both. `mean` is
-/// float64 in numpy whatever the input, so it is `Float`.
+/// Array views, element scalars and reductions share the Array descriptor tag.
+/// `.item()` alone extracts a Python number; shape/strides are tuples and dtype
+/// metadata is an immutable NumpyDtype value.
 static ARRAY: BuiltinType = BuiltinType {
     tag: Tag::Array,
     methods: &[
-        method("sum", Tag::Number),
-        method("mean", Tag::Float),
-        method("min", Tag::Number),
-        method("max", Tag::Number),
+        method("sum", Tag::Array),
+        method("mean", Tag::Array),
+        method("min", Tag::Array),
+        method("max", Tag::Array),
         method("copy", Tag::Array),
         method("astype", Tag::Array),
         method("item", Tag::Number),
         method("reshape", Tag::Array),
-        // The two numpy's truth-value error recommends. Both answer a bool
-        // whatever the dtype, so unlike the reductions above they need no
-        // runtime tag.
-        method("any", Tag::Bool),
-        method("all", Tag::Bool),
+        // Boolean reductions retain their NumPy scalar dtype and shape.
+        method("any", Tag::Array),
+        method("all", Tag::Array),
     ],
     attributes: &[
         ("shape", Tag::Tuple),
+        ("strides", Tag::Tuple),
+        ("itemsize", Tag::Int),
         ("ndim", Tag::Int),
         ("size", Tag::Int),
-        ("dtype", Tag::Str),
+        ("dtype", Tag::NumpyDtype),
         ("T", Tag::Array),
     ],
 };
@@ -531,9 +522,18 @@ static GENERATOR: BuiltinType = BuiltinType {
     attributes: &[],
 };
 
+static NUMPY_DTYPE: BuiltinType = BuiltinType {
+    tag: Tag::NumpyDtype,
+    methods: &[method("type", Tag::Array)],
+    attributes: &[("name", Tag::Str), ("kind", Tag::Str), ("char", Tag::Str), ("str", Tag::Str),
+        ("byteorder", Tag::Str), ("itemsize", Tag::Int), ("alignment", Tag::Int), ("num", Tag::Int),
+        ("type", Tag::NumpyDtype), ("isnative", Tag::Bool), ("hasobject", Tag::Bool),
+        ("__name__", Tag::Str), ("__module__", Tag::Str)],
+};
+
 static TYPES: &[&BuiltinType] = &[
     &STR, &LIST, &DICT, &SET, &PATH, &FILE, &WFILE, &CSVWRITER, &ARGPARSER, &EXCEPTION, &ARRAY,
-    &WIDGET, &VAR, &IMAGE, &COMPLEX, &GENERATOR, &PATTERN, &MATCH,
+    &WIDGET, &VAR, &IMAGE, &COMPLEX, &GENERATOR, &PATTERN, &MATCH, &NUMPY_DTYPE,
 ];
 
 /// The table for a settled receiver tag, if it names a builtin type.

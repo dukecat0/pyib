@@ -692,6 +692,11 @@ fn lower_module_member(
             Ok(())
         }
         Some(MemberShape::Value(tag)) => {
+            // 3.13+ normalizes LOAD_ATTR/PUSH_NULL into the method bit.
+            // A callable value still needs its own indirect-call marker.
+            if instruction.opname == "LOAD_METHOD" || instruction.arg.is_some_and(|arg| arg & 1 == 1) {
+                lowering.push_callee(Callee::Unresolved);
+            }
             let dst = lowering.func.new_value();
             lowering.func.block_mut(block).insts.push(Inst::ModuleMember {
                 dst,

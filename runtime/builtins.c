@@ -43,6 +43,9 @@ static bool pyib_truthy(double value, int32_t tag) {
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
         return pyib_list_lengths[pyib_list_index(value)] != 0;
+    case PYIB_TAG_ARRAY:
+        if (pyib_array_size(value) != 1) pyib_array_trap("numpy: ambiguous array truth value");
+        return pyib_array_is_truthy(value);
     case PYIB_TAG_DICT:
         return pyib_dict_lengths[pyib_dict_index(value)] != 0;
     default:

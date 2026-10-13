@@ -1882,6 +1882,9 @@ pub(crate) fn emit_runtime_equal<'ctx>(
         // All three numeric tags compare as one class -- `1 == 1.0` and
         // `1 == True` -- and the payload is the number for each, so one float
         // compare settles it.
+        if left == TAG_NUMPY_DTYPE || right == TAG_NUMPY_DTYPE {
+            return emit_deep_equal_call(state, lhs, rhs);
+        }
         let numeric = is_numeric_tag;
         if numeric(left) && numeric(right) {
             return value_eq();

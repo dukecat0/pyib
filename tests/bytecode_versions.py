@@ -185,6 +185,39 @@ class BytecodeVersionTests(unittest.TestCase):
                         self.assertEqual((jit.returncode, jit.stdout, jit.stderr),
                                          (expected.returncode, expected.stdout, compiled.stderr + expected.stderr))
 
+    def test_callable_numpy_module_values(self):
+        # NumPy is a native registry module, so the bytecode-only CI jobs can
+        # verify its callable values without installing the Python extension.
+        source = """
+import numpy as np
+from numpy import float16 as Half
+print(Half('0.5'), np.int8('3'), np.bool_(''), np.bool_('hello'))
+print(np.dtype(Half), np.dtype('<f8'), np.dtype(np.int64))
+print(np.half is np.float16, np.byte is np.int8)
+"""
+        expected = b'0.5 3 False True\nfloat16 float64 int64\nTrue True\n'
+        env = dict(os.environ, PYIB_PYTHON=sys.executable,
+                   PYIB_FRONTEND='bytecode', PYIB_STRICT='1')
+        with tempfile.TemporaryDirectory(prefix='pyib-numpy-call-') as directory:
+            script = Path(directory) / 'calls.py'
+            binary = Path(directory) / 'calls'
+            script.write_text(source, encoding='utf-8')
+            compiled = subprocess.run([str(PYIB), str(script), str(binary)],
+                                      env=env, capture_output=True, timeout=30)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr.decode())
+            actual = subprocess.run([str(binary)], env=env, capture_output=True, timeout=30)
+            self.assertEqual((actual.returncode, actual.stdout, actual.stderr), (0, expected, b''))
+            if not os.environ.get('PYIB_SANITIZE'):
+                for bitcode in (False, True):
+                    with self.subTest(bitcode=bitcode):
+                        mode = dict(env)
+                        if bitcode:
+                            mode['PYIB_JIT_BITCODE'] = '1'
+                        actual = subprocess.run([str(PYIB), '--jit', str(script)],
+                                                env=mode, capture_output=True, timeout=30)
+                        self.assertEqual((actual.returncode, actual.stdout, actual.stderr),
+                                         (0, expected, compiled.stderr))
+
     def test_explicit_interpreter_is_authoritative(self):
         # A typo must not quietly select a different installed Python.
         env = dict(os.environ, PYIB_PYTHON='/no/such/pyib-python', PYIB_FRONTEND='bytecode')

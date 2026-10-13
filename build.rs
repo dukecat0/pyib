@@ -110,6 +110,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/arrays.c",
     "runtime/array_format.c",
     "runtime/array_bridge.c",
+    "runtime/numpy_dtype.c",
     "runtime/regions.c",
     "runtime/collect.c",
     "runtime/files.c",

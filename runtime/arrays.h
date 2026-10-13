@@ -23,9 +23,8 @@
 #include <stdint.h>
 #include <stdio.h>
 
-/* Rank zero through two. Growing this means shape and stride stop being inline
- * pairs, which is the change, not the constant. */
-#define PYIB_ARRAY_MAX_NDIM 2
+/* NumPy 2 supports at most 64 dimensions; rank zero is a scalar shape. */
+#define PYIB_ARRAY_MAX_NDIM 64
 
 /* Stable dtype codes. Promotion is an explicit type rule in arrays.c;
  * float16 and int8 have genuine two-byte and one-byte numeric buffers. */
@@ -76,12 +75,20 @@ extern int32_t pyib_next_array_id;
 void pyib_array_trap(const char *message);
 
 double pyib_array_new(int32_t dtype, int32_t ndim, double rows, double columns);
+double pyib_array_stride_at(double id, int32_t axis);
+double pyib_array_itemsize(double id);
+int32_t pyib_array_promote_dtype(int32_t left, int32_t right);
+double pyib_array_new_shape(int32_t dtype, int32_t ndim, const int64_t *shape);
+double pyib_array_reshape_shape(double id, int32_t ndim, const int64_t *shape);
+double pyib_array_index_tuple(double id, int32_t count, const int64_t *indices);
+size_t pyib_array_format_ndim(int32_t dtype, const void *values, int32_t ndim, const int64_t *shape, char *out, size_t cap);
 double pyib_array_zeros(double count);
 double pyib_array_ones(double count);
 double pyib_array_arange(double start, double stop, double step, int32_t dtype);
 double pyib_array_linspace(double start, double stop, double count);
 double pyib_array_copy(double id);
 /* NumPy-facing array-like coercion, implemented by array_bridge.c. */
+double pyib_numpy_astype(double value, double dtype, int32_t tag);
 double pyib_numpy_array_operand(double value, int32_t tag);
 double pyib_array_cast(double id, int32_t dtype);
 double pyib_array_unary_into(double id, int32_t op, double out, double where);
@@ -94,6 +101,7 @@ double pyib_numpy_reshape(double id, double shape, int32_t tag);
 double pyib_array_scalar_value(double id);
 double pyib_array_item_value(double id);
 double pyib_array_scalar_copy(double id);
+double pyib_array_scalar_element(double id, double index);
 double pyib_numpy_scalar_number(double value, int32_t tag);
 double pyib_numpy_scalar_index(double id, double index, int32_t tag);
 void pyib_numpy_scalar_set(double id, double index, int32_t tag, double value, int32_t value_tag);
@@ -108,10 +116,16 @@ double pyib_array_row(double id, double row);
 double pyib_array_reshape(double id, int32_t ndim, double rows, double columns);
 double pyib_array_transpose(double id);
 
+double pyib_array_reduce(double id, int32_t op, int32_t axis_count, const int64_t *axes, bool keepdims, int32_t dtype, double out);
+double pyib_numpy_reduce(double value, int32_t tag, int32_t op, double axis, int32_t axis_tag, double keepdims, int32_t keepdims_tag, double dtype, int32_t dtype_tag, double out, int32_t out_tag);
 double pyib_array_binop(double left, double right, int32_t op);
+double pyib_array_binary_into(double left, double right, int32_t op, double out, double mask);
+double pyib_numpy_binary(double left, int32_t left_tag, double right, int32_t right_tag, int32_t op, double out, int32_t out_tag, double mask, int32_t mask_tag);
 double pyib_array_unary(double id, int32_t op);
 double pyib_array_get(double id, double index);
 void pyib_array_set(double id, double index, double value);
+void pyib_array_set_scalar(double id, double index, double scalar);
+void pyib_numpy_set_element(double id, double index, double value, int32_t tag);
 double pyib_array_size(double id);
 int32_t pyib_array_ndim(double id);
 int32_t pyib_array_dtype(double id);

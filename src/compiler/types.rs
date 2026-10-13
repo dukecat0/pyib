@@ -160,6 +160,7 @@ pub(crate) const TAG_PATTERN: u64 = 31;
 /// capture slots. Separate from `TAG_PATTERN` because the payload means a
 /// different thing and every reader has to know which.
 pub(crate) const TAG_MATCH: u64 = 32;
+pub(crate) const TAG_NUMPY_DTYPE: u64 = 33;
 
 /// The NaN-box layout (DESIGN.md, *Values*).
 ///
@@ -1456,6 +1457,7 @@ mod tests {
             ("IMAGE", super::TAG_IMAGE),
             ("PATTERN", super::TAG_PATTERN),
             ("MATCH", super::TAG_MATCH),
+            ("NUMPY_DTYPE", super::TAG_NUMPY_DTYPE),
             // 29 is TAG_NAMESPACE, which never reaches the runtime and so has
             // no header define; COMPLEX takes 30 on both sides.
             ("COMPLEX", super::TAG_COMPLEX),

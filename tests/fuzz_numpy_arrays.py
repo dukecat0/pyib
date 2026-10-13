@@ -158,6 +158,40 @@ class Program:
         self.values.append(self.values[a].reshape(()))
         return len(self.values) - 1
 
+    def reshape_nd(self, a, shape):
+        self.commands.append(f"reshape_nd {a} {len(shape)} " + " ".join(map(str, shape)))
+        self.values.append(self.values[a].reshape(shape))
+        return len(self.values) - 1
+
+    def binary_into(self, a, b, op, out=-1, mask=-1):
+        self.commands.append(f"binary_into {a} {b} {op} {out} {mask}")
+        names = ['add', 'subtract', 'multiply', 'divide', 'floor_divide', 'power',
+                 'equal', 'not_equal', 'less', 'less_equal', 'greater', 'greater_equal']
+        self.values.append(getattr(self.np, names[op])(self.values[a], self.values[b],
+            out=self.values[out] if out >= 0 else None,
+            where=self.values[mask] if mask >= 0 else True))
+        return len(self.values) - 1
+
+    def reduce(self, a, op, axis=None, keep=False, dtype=None, out=-1):
+        axes = () if axis is None else (axis,) if isinstance(axis, int) else axis
+        count = -1 if axis is None else len(axes)
+        kind = {F64: self.np.float64, I64: self.np.int64, BOOL: self.np.bool_, F16: self.np.float16, I8: self.np.int8}
+        kwargs = dict(axis=axis, keepdims=keep, out=self.values[out] if out >= 0 else None)
+        if dtype is not None:
+            kwargs['dtype'] = kind[dtype]
+        names = ['sum', 'mean', 'min', 'max', 'any', 'all']
+        value = getattr(self.np, names[op])(self.values[a], **kwargs)
+        selected = dtype if dtype is not None else {self.np.dtype(v): k for k, v in kind.items()}[value.dtype]
+        if out >= 0 and dtype is None and op == 0:
+            selected = {self.np.dtype(v): k for k, v in kind.items()}[self.np.promote_types(self.values[a].dtype, self.values[out].dtype)]
+        if out >= 0 and dtype is None and op != 0:
+            natural = getattr(self.np, names[op])(self.values[a], axis=axis, keepdims=keep)
+            selected = {self.np.dtype(v): k for k, v in kind.items()}[natural.dtype]
+        native_op = 6 if op == 1 and dtype == F16 else op
+        self.commands.append(f"reduce {a} {native_op} {int(keep)} {selected} {out} {count} " + " ".join(map(str, axes)))
+        self.values.append(value)
+        return len(self.values) - 1
+
     # -- views ----------------------------------------------------------------
 
     def slice(self, a: int, start: int, stop: int, step: int) -> int:
@@ -200,6 +234,10 @@ class Program:
         self.commands.append(f"print {a}")
         self.expected.append(str(self.values[a]))
 
+    def elements(self, a):
+        self.commands.append(f"values {a}")
+        self.expected.append("values: " + " ".join(repr(float(x)) for x in self.values[a].flat))
+
     def total(self, a: int) -> None:
         self.commands.append(f"sum {a}")
         self.expected.append(repr(float(self.values[a].sum())))
@@ -220,6 +258,10 @@ class Program:
     def dtype(self, a: int) -> None:
         self.commands.append(f"dtype {a}")
         self.expected.append(str(self.values[a].dtype))
+
+    def strides(self, a):
+        self.commands.append(f"strides {a}")
+        self.expected.append(str(self.values[a].strides))
 
     def size(self, a: int) -> None:
         self.commands.append(f"size {a}")
@@ -520,6 +562,124 @@ def half_repr_programs(np):
     return programs
 
 
+def ndim_programs(np, count=500, seed=29):
+    rng = random.Random(seed)
+    programs = []
+    for trial in range(count):
+        p = Program(np)
+        rank = rng.randint(3, 6)
+        shape = tuple(rng.randint(1, 4) for _ in range(rank))
+        size = int(np.prod(shape))
+        dtype = rng.choice([F64, I64, BOOL, F16, I8])
+        values = [rng.choice([-1.5, -0.1, 0.1, 1.5, 3.0]) if dtype in (F64, F16)
+                  else rng.randint(-3, 3) for _ in range(size)]
+        a = p.reshape_nd(p.fromlist(values, dtype), shape)
+        if rng.choice([False, True]):
+            a = p.transpose(a)
+            shape = p.values[a].shape
+        p.show(a); p.shape(a); p.size(a); p.strides(a)
+        axis = rng.choice([None, (), rng.randrange(-rank, rank),
+                           tuple(rng.sample(range(rank), rng.randrange(1, rank + 1)))])
+        for op in range(6):
+            result = p.reduce(a, op, axis, rng.choice([False, True]))
+            p.show(result); p.dtype(result); p.shape(result); p.elements(result)
+        small_shape = tuple(rng.choice([1, extent]) for extent in shape)
+        b = p.reshape_nd(p.fromlist([1] * int(np.prod(small_shape)), dtype), small_shape)
+        op = rng.choice([ADD, MUL, EQ, NE, LT, LE, GT, GE])
+        p.show(p.binop(a, b, op))
+        result = p.binary_into(a, b, op)
+        p.show(result); p.dtype(result)
+        mask = p.reshape_nd(p.fromlist([rng.choice([True, False]) for _ in range(shape[-1])], BOOL), (shape[-1],))
+        out = p.copy(result)
+        p.show(p.binary_into(a, b, op, out, mask))
+        p.show(p.unary_into(a, ABS, a, mask)); p.show(a)
+        programs.append(p)
+    # Large summarized arrays, narrow/wide rows, and high ranks exercise layout.
+    for shape in [(3, 4, 100), (10, 11, 12), (2, 3, 4, 5), (1,) * 64, (2, 0, 3, 4)]:
+        p = Program(np)
+        a = p.reshape_nd(p.arange(0, int(np.prod(shape)), 1, F64), shape)
+        p.show(a); p.shape(a); p.show(p.transpose(a))
+        programs.append(p)
+    return programs
+
+
+def reshape_alias_programs(np):
+    programs = []
+    for shape in [(24,), (2, 3, 4), (1, 2, 3, 4), (2, 1, 3, 4), (1, 1, 1)]:
+        for transposed in [False, True]:
+            for step in [1, 2, 3]:
+                size = int(np.prod(shape))
+                for target in [(size,), (1, size, 1), shape, tuple(reversed(shape))]:
+                    p = Program(np)
+                    base = p.arange(0, size * step, 1, I64)
+                    view = p.reshape_nd(p.slice(base, 0, size * step, step), shape)
+                    if transposed:
+                        view = p.transpose(view)
+                    result = p.reshape_nd(view, target)
+                    p.setitem(result, 0, 99)
+                    p.show(base); p.show(view); p.show(result); p.strides(result)
+                    programs.append(p)
+    for original in [(0,), (2, 0, 4), (2, 3, 0)]:
+        for target in [(0,), (2, 0, 4), (0, 8)]:
+            p = Program(np)
+            view = p.reshape_nd(p.zeros(0), original)
+            result = p.reshape_nd(view, target)
+            p.show(result); p.strides(result)
+            programs.append(p)
+    return programs
+
+
+def binary_edge_programs(np):
+    programs = []
+    for dtype in [F64, F16]:
+        for divisor in [.1, -.1, .3, -.3, 1., -1.]:
+            p = Program(np)
+            a = p.fromlist([1., -1., 0., -0., .3, -.3, 10., -10.], dtype)
+            b = p.fromlist([divisor], dtype)
+            for result in [p.binop(a, b, FLOORDIV), p.binary_into(a, b, FLOORDIV)]:
+                p.show(result); p.elements(result)
+            programs.append(p)
+    for dtype in [I8, I64]:
+        p = Program(np)
+        a = p.fromlist([-2, -1, 0, 1, 2], dtype)
+        b = p.fromlist([1000000], I64)
+        p.show(p.binary_into(a, b, POW))
+        programs.append(p)
+    return programs
+
+
+def typed_reduction_programs(np):
+    rng = random.Random(78)
+    programs = []
+    for dtype in [F64, F16]:
+        for shape in [(2, 130, 4), (2, 2, 10000), (3, 4, 257)]:
+            p = Program(np)
+            values = [rng.choice([.1, .2, .3, -.5, 2, 3]) for _ in range(int(np.prod(shape)))]
+            a = p.reshape_nd(p.fromlist(values, dtype), shape)
+            for source in [a, p.transpose(a)]:
+                for axis in [None, (), 0, 1, 2, (0, 2), (0, 1)]:
+                    for op in [0, 1]:
+                        for chosen in [None, F16, F64]:
+                            p.elements(p.reduce(source, op, axis, dtype=chosen))
+            programs.append(p)
+    for dtype in [F64, F16, I64, I8, BOOL]:
+        p = Program(np)
+        a = p.reshape_nd(p.fromlist([.1, .2, .3, .4, 1.7, 2.7] if dtype in (F64, F16) else [1, 2, 3, 4, 5, 6], dtype), (2, 1, 3))
+        for axis in [None, 0, -1, ()]:
+            for op in [0, 1]:
+                for chosen in [BOOL, I8, I64, F16, F64]:
+                    result = p.reduce(a, op, axis, dtype=chosen)
+                    p.show(result); p.elements(result)
+            for op in range(6):
+                for chosen in [F16, F64, I64]:
+                    natural = getattr(np, ['sum', 'mean', 'min', 'max', 'any', 'all'][op])(p.values[a], axis=axis)
+                    dest = p.reshape_nd(p.fromlist([0] * natural.size, chosen), natural.shape)
+                    result = p.reduce(a, op, axis, out=dest)
+                    p.show(result); p.elements(result)
+        programs.append(p)
+    return programs
+
+
 def run(binary: Path, program: Program) -> list[str]:
     result = subprocess.run(
         [str(binary)],
@@ -543,7 +703,10 @@ def compare(program: Program, produced: list[str]) -> list[str]:
         span = expected.count("\n") + 1
         actual = "\n".join(produced[cursor : cursor + span])
         cursor += span
-        if expected.startswith("(") or not _numeric(expected):
+        if expected.startswith("values:"):
+            a, b = expected.split()[1:], actual.split()[1:]
+            same = len(a) == len(b) and all(_same_number(x, y) for x, y in zip(a, b))
+        elif expected.startswith("(") or not _numeric(expected):
             same = expected == actual
         else:
             same = _same_number(expected, actual)
@@ -577,7 +740,7 @@ def main() -> int:
         print("fuzz_numpy_arrays: numpy not importable; skipped")
         return 0
 
-    programs = fixed_programs(np) + random_programs(np, 3000, seed=11) + ufunc_programs(np) + masked_programs(np) + half_repr_programs(np)
+    programs = fixed_programs(np) + random_programs(np, 3000, seed=11) + ufunc_programs(np) + masked_programs(np) + half_repr_programs(np) + ndim_programs(np) + typed_reduction_programs(np) + reshape_alias_programs(np) + binary_edge_programs(np)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         binary = build(Path(tmpdir))

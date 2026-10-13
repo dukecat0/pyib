@@ -163,6 +163,7 @@ fn builtin_method_kind(tag: ir::tags::Tag, name: &str) -> Option<BuiltinMethod> 
         Tag::Match => Some(BuiltinMethod::Match),
         Tag::Argparser => Some(BuiltinMethod::Argparser),
         Tag::Array => Some(BuiltinMethod::Array),
+        Tag::NumpyDtype => Some(BuiltinMethod::NumpyDtype),
         Tag::Widget => Some(BuiltinMethod::Widget),
         Tag::Var => Some(BuiltinMethod::Var),
         Tag::Image => Some(BuiltinMethod::Image),
@@ -196,6 +197,7 @@ enum BuiltinMethod {
     Argparser,
     /// `a.sum`, `a.mean`, `a.min`, `a.max`, `a.copy`, `a.reshape`.
     Array,
+    NumpyDtype,
     /// A Tk widget: `w.pack()`, `w.grid()`, `root.mainloop()`. `TKINTER.md`.
     Widget,
     /// A Tk variable: `v.get()`/`v.set(x)`/`v.trace_add(...)`.
@@ -341,7 +343,8 @@ fn emit_builtin_method<'ctx>(
         BuiltinMethod::Str => emit_string_method(state, scratch, instruction, name, args),
         BuiltinMethod::Dict => emit_dict_method(state, scratch, instruction, name, args),
         BuiltinMethod::Set => emit_set_method(state, scratch, instruction, name, args),
-        BuiltinMethod::Array => emit_array_method(state, scratch, instruction, name, args),
+        BuiltinMethod::NumpyDtype => emit_numpy_dtype_method(state, scratch, instruction, name, args),
+        BuiltinMethod::Array => emit_array_method(state, scratch, instruction, name, args, &[]),
         // `sole_builtin_kind` only ever names the six above; a kind that needs
         // more than the receiver and its arguments -- a path, a parser, a
         // widget -- cannot be one arm of a two-way branch, and is refused in
@@ -583,6 +586,7 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         Tag::Dict => Some(TAG_DICT),
         Tag::Set => Some(TAG_SET),
         Tag::Array => Some(TAG_ARRAY),
+        Tag::NumpyDtype => Some(TAG_NUMPY_DTYPE),
         Tag::Object => Some(TAG_OBJECT),
         Tag::Bool => Some(TAG_BOOL),
         Tag::Range => Some(TAG_RANGE),
@@ -1203,6 +1207,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             && !matches!(
                                 kind,
                                 BuiltinMethod::Path
+                                    | BuiltinMethod::Array
                                     | BuiltinMethod::Argparser
                                     | BuiltinMethod::Widget
                                     | BuiltinMethod::Var
@@ -1340,6 +1345,7 @@ ir::Inst::GetIter { iterable, .. } => {
                     // here sends the unit back to that exact behaviour rather
                     // than inventing a third.
                     match tags.tag(*callee) {
+                        ir::tags::Tag::NumpyDtype => {}
                         ir::tags::Tag::Class => {}
                         ir::tags::Tag::ExcClass => {}
                         // A function held as a value, dispatched by a switch
@@ -3290,9 +3296,12 @@ fn inst_can_allocate(tags: &ir::tags::TagInfo, inst: &ir::Inst) -> bool {
             ir::tags::Tag::List
                 | ir::tags::Tag::Tuple
                 | ir::tags::Tag::Dict
-                | ir::tags::Tag::Array
                 | ir::tags::Tag::Set
         ),
+        // Array views/scalars and dtype text allocate at attribute reads too.
+        ir::Inst::GetAttr { dst, obj, .. } => matches!(
+            tags.tag(*obj), ir::tags::Tag::Array | ir::tags::Tag::NumpyDtype
+        ) && matches!(tags.tag(*dst), ir::tags::Tag::Str | ir::tags::Tag::Tuple | ir::tags::Tag::Array),
         // String concatenation and set/array/complex algebra build a fresh
         // container. A result the lattice proves numeric is the one shape that
         // cannot.
@@ -3326,6 +3335,9 @@ fn inst_can_allocate(tags: &ir::tags::TagInfo, inst: &ir::Inst) -> bool {
                     | ir::tags::Tag::Complex
             )
         }
+        ir::Inst::Un { op: ir::UnOp::Neg, val, .. } => matches!(
+            tags.tag(*val), ir::tags::Tag::Array | ir::tags::Tag::Complex
+        ),
         // An array comparison yields an array of bools.
         ir::Inst::Cmp { lhs, rhs, .. } => {
             tags.tag(*lhs) == ir::tags::Tag::Array || tags.tag(*rhs) == ir::tags::Tag::Array
@@ -4248,6 +4260,11 @@ fn emit_inst<'ctx>(
             // built on the spot. Routed off the tag like the exception arm
             // above, and for the same reason -- the instance path would index
             // the object tables with an array id.
+            if tags.tag(*obj) == ir::tags::Tag::NumpyDtype {
+                let value = emit_numpy_dtype_attribute(state, name, receiver)?;
+                values.insert(*dst, value);
+                return Ok(());
+            }
             if tags.tag(*obj) == ir::tags::Tag::Array {
                 let value = emit_array_attribute(state, scratch, name, receiver)?;
                 values.insert(*dst, value);
@@ -5324,6 +5341,19 @@ fn emit_inst<'ctx>(
                 return Ok(());
             }
             let operand = lookup(values, *val, &func.name)?;
+            if tags.tag(*val) == ir::tags::Tag::Array {
+                if *op == ir::UnOp::Invert {
+                    return Err("'~' on arrays is not supported".to_owned());
+                }
+                if *op == ir::UnOp::Neg {
+                    let id = state.builder.build_call(state.rt.get("pyib_array_unary"),
+                        &[operand.payload().into(), state.i32_type.const_zero().into()], "array_negative")
+                        .map_err(builder_error)?.try_as_basic_value().basic()
+                        .ok_or_else(|| "array negative returned void".to_owned())?.into_float_value();
+                    values.insert(*dst, RuntimeValue::new(id, tag_const(state, TAG_ARRAY)));
+                    return Ok(());
+                }
+            }
             // `-z` on a complex negates both parts through the table; `~z` has
             // no meaning and the invert arm below would read the row id as a
             // number, so it refuses before that.
@@ -6001,8 +6031,11 @@ fn emit_inst<'ctx>(
                 Some(BuiltinMethod::Set) => {
                     emit_set_method(state, scratch, &instruction, name, bound)?
                 }
+                Some(BuiltinMethod::NumpyDtype) => {
+                    emit_numpy_dtype_method(state, scratch, &instruction, name, bound)?
+                }
                 Some(BuiltinMethod::Array) => {
-                    emit_array_method(state, scratch, &instruction, name, bound)?
+                    emit_array_method(state, scratch, &instruction, name, bound, kwnames)?
                 }
                 // The receiver comes off the scratch stack the way every other
                 // builtin method's does, and the helper takes it explicitly.
@@ -6365,6 +6398,10 @@ fn emit_inst<'ctx>(
             // `TAG_EXC_CLASS` payload builds an exception. `can_emit` has
             // already refused anything the lattice proved was neither.
             match tags.tag(*callee) {
+                ir::tags::Tag::NumpyDtype => {
+                    let result = emit_numpy_scalar_call(state, &instruction, callee_info.runtime, &bound, kwnames)?;
+                    values.insert(*dst, result);
+                }
                 ir::tags::Tag::ExcClass => {
                     let code = exception_code_value(
                         state,

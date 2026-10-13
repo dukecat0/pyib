@@ -615,3 +615,90 @@ size_t pyib_array_format_bool(const uint8_t *values, size_t count, void *scratch
                               char *out, size_t cap) {
     return format_shaped(PYIB_FMT_BOOL, values, (int64_t)count, 0, scratch, out, cap);
 }
+
+/* Rank-independent rendering, sharing the existing cell builders and row
+ * wrapping. Only visible corner cells vote on width/precision in summaries. */
+typedef struct {
+    int32_t ndim, dtype;
+    const int64_t *shape;
+    int64_t strides[64];
+    bool summary;
+    const void *source;
+    unsigned char *picked;
+    size_t item, taken;
+    Cell *cells;
+    size_t cursor;
+} NdFormat;
+static int64_t shown_extent(const NdFormat *p, int32_t axis) {
+    return p->summary && p->shape[axis] > 6 ? 6 : p->shape[axis];
+}
+static void pick_nd(NdFormat *p, int32_t axis, int64_t offset) {
+    if (axis == p->ndim) {
+        memcpy(p->picked + p->taken++ * p->item, (const unsigned char *)p->source + (size_t)offset * p->item, p->item);
+        return;
+    }
+    int64_t shown = shown_extent(p, axis);
+    for (int64_t i = 0; i < shown; i++) {
+        int64_t at = shown < p->shape[axis] && i >= 3 ? p->shape[axis] - 6 + i : i;
+        pick_nd(p, axis + 1, offset + at * p->strides[axis]);
+    }
+}
+static void render_nd(Emitter *e, NdFormat *p, int32_t axis) {
+    int64_t shown = shown_extent(p, axis);
+    bool abbreviated = shown < p->shape[axis];
+    if (axis == p->ndim - 1) {
+        if (!abbreviated) {
+            emit_row(e, p->cells + p->cursor, (size_t)shown, (size_t)axis + 1);
+            p->cursor += (size_t)shown;
+        } else {
+            Cell row[7];
+            memcpy(row, p->cells + p->cursor, 3 * sizeof(Cell));
+            strcpy(row[3].text, "...");
+            memcpy(row + 4, p->cells + p->cursor + 3, 3 * sizeof(Cell));
+            p->cursor += 6;
+            emit_row(e, row, 7, (size_t)axis + 1);
+        }
+        return;
+    }
+    put(e, '[');
+    int64_t entries = shown + (abbreviated ? 1 : 0);
+    for (int64_t i = 0; i < entries; i++) {
+        if (i) {
+            for (int32_t line = 0; line < p->ndim - axis - 1; line++) put(e, '\n');
+            e->line_len = 0;
+            for (int32_t indent = 0; indent <= axis; indent++) put(e, ' ');
+        }
+        if (abbreviated && i == 3) put_text(e, "...");
+        else render_nd(e, p, axis + 1);
+    }
+    put(e, ']');
+}
+size_t pyib_array_format_ndim(int32_t dtype, const void *values, int32_t ndim, const int64_t *shape,
+                             char *out, size_t cap) {
+    NdFormat p = {.ndim = ndim, .dtype = dtype, .shape = shape, .source = values,
+                  .item = dtype == PYIB_FMT_BOOL ? 1 : 8};
+    int64_t count = 1;
+    for (int32_t axis = ndim - 1; axis >= 0; axis--) {
+        p.strides[axis] = count;
+        count *= shape[axis];
+    }
+    if (!count) { if (cap) snprintf(out, cap, "[]"); return 2; }
+    p.summary = count > PYIB_NP_SUMMARY_THRESHOLD;
+    size_t shown = 1;
+    for (int32_t axis = 0; axis < ndim; axis++) shown *= (size_t)shown_extent(&p, axis);
+    p.picked = malloc(shown * p.item);
+    p.cells = malloc(shown * sizeof(Cell));
+    if (!p.picked || !p.cells) { fprintf(stderr, "pyib: array: out of memory while printing\n"); exit(1); }
+    pick_nd(&p, 0, 0);
+    size_t width = 0;
+    if (dtype == PYIB_FMT_BOOL) build_boolean(p.picked, shown, p.cells, &width);
+    else if (dtype == PYIB_FMT_I64) build_integer((const int64_t *)p.picked, shown, p.cells, &width);
+    else if (use_exponent((const double *)p.picked, shown, dtype == PYIB_FMT_F16))
+        build_exponential((const double *)p.picked, shown, p.cells, &width, dtype == PYIB_FMT_F16);
+    else build_positional((const double *)p.picked, shown, p.cells, &width, dtype == PYIB_FMT_F16);
+    Emitter emitter = {.out = out, .cap = cap};
+    render_nd(&emitter, &p, 0);
+    if (cap) out[emitter.written < cap ? emitter.written : cap - 1] = 0;
+    free(p.picked); free(p.cells);
+    return emitter.written;
+}

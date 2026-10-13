@@ -1799,6 +1799,7 @@ pub(crate) fn emit_value_call_dispatch<'ctx>(
     args: &[StackValueInfo<'ctx>],
 ) -> Result<RuntimeValue<'ctx>, String> {
     match callee.known_tag {
+        Some(TAG_NUMPY_DTYPE) => emit_numpy_scalar_call(state, instruction, callee.runtime, args, &[]),
         Some(TAG_CLOSURE) => {
             state
                 .builder

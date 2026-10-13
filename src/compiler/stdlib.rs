@@ -223,7 +223,7 @@ fn integer(name: &'static str, value: i64) -> StdlibMember {
 }
 
 /// A value built where it is read: `os.environ`.
-fn value(name: &'static str, tag: u64, emit: StdlibValueEmitter) -> StdlibMember {
+pub(super) fn value(name: &'static str, tag: u64, emit: StdlibValueEmitter) -> StdlibMember {
     member(name, MemberKind::Value { tag: Some(tag), emit })
 }
 
@@ -1655,6 +1655,7 @@ fn lattice_tag(returns: Option<u64>) -> crate::ir::tags::Tag {
         Some(TAG_MATCH) => Tag::Match,
         Some(TAG_ARGPARSER) => Tag::Argparser,
         Some(TAG_ARRAY) => Tag::Array,
+        Some(TAG_NUMPY_DTYPE) => Tag::NumpyDtype,
         Some(TAG_WIDGET) => Tag::Widget,
         Some(TAG_VAR) => Tag::Var,
         Some(TAG_IMAGE) => Tag::Image,
@@ -2166,9 +2167,10 @@ fn emit_libm_unary<'ctx>(
             None,
         ),
     };
+    let input = emit_numpy_numeric_operand(state, args[0])?;
     let out = state
         .builder
-        .build_call(function, &[args[0].runtime.payload().into()], "math_call")
+        .build_call(function, &[input.into()], "math_call")
         .map_err(builder_error)?
         .try_as_basic_value()
         .basic()
@@ -2223,13 +2225,15 @@ fn emit_math_pow<'ctx>(
             None,
         ),
     };
+    let left = emit_numpy_numeric_operand(state, args[0])?;
+    let right = emit_numpy_numeric_operand(state, args[1])?;
     let out = state
         .builder
         .build_call(
             function,
             &[
-                args[0].runtime.payload().into(),
-                args[1].runtime.payload().into(),
+                left.into(),
+                right.into(),
             ],
             "math_pow",
         )

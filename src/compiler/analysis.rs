@@ -186,6 +186,7 @@ pub(crate) fn infer_unit_return_tag(
                 stack.push(match value {
                     Some(TAG_INT) | Some(TAG_BOOL) => Some(TAG_INT),
                     Some(TAG_FLOAT) => Some(TAG_FLOAT),
+                    Some(TAG_ARRAY) => Some(TAG_ARRAY),
                     _ => None,
                 });
             }
@@ -365,7 +366,9 @@ pub(crate) fn infer_unit_return_tag(
             "BINARY_SUBSCR" => {
                 let index_tag = stack.pop().flatten();
                 let container_tag = stack.pop().flatten();
-                if index_tag == Some(TAG_SLICE) {
+                if container_tag == Some(TAG_ARRAY) {
+                    stack.push(Some(TAG_ARRAY));
+                } else if index_tag == Some(TAG_SLICE) {
                     stack.push(Some(TAG_LIST));
                 } else {
                     stack.push((container_tag == Some(TAG_STRING)).then_some(TAG_STRING));

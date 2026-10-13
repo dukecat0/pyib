@@ -92,6 +92,8 @@ void pyib_register_object_eq(bool (*fn)(double, double)) {
 
 bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
     if (pyib_exception_pending()) return false;
+    if (lhs_tag == PYIB_TAG_NUMPY_DTYPE || rhs_tag == PYIB_TAG_NUMPY_DTYPE)
+        return pyib_numpy_dtype_equal(lhs, lhs_tag, rhs, rhs_tag);
     if (is_numeric_tag(lhs_tag) && is_numeric_tag(rhs_tag)) {
         return lhs == rhs;
     }
