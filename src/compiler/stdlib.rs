@@ -170,12 +170,12 @@ impl StdlibMember {
         self
     }
 
-    fn keywords(mut self, names: &'static [&'static str]) -> Self {
+    pub(super) fn keywords(mut self, names: &'static [&'static str]) -> Self {
         self.keywords = names;
         self
     }
 
-    fn with_lists(mut self) -> Self {
+    pub(super) fn with_lists(mut self) -> Self {
         self.needs_lists = true;
         self
     }

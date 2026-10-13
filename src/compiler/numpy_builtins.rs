@@ -22,6 +22,8 @@ use crate::ir::tags::Tag;
 const DTYPE_F64: u64 = 0;
 const DTYPE_I64: u64 = 1;
 const DTYPE_BOOL: u64 = 2;
+const DTYPE_F16: u64 = 3;
+const DTYPE_I8: u64 = 4;
 
 /// What an out-of-range array index raises.
 ///
@@ -79,77 +81,44 @@ fn dtype_const<'ctx>(state: &CompilerState<'ctx>, dtype: u64) -> BasicMetadataVa
     state.i32_type.const_int(dtype, false).into()
 }
 
-/// Refuse a sequence where a *count* belongs.
-///
-/// `np.zeros((2, 3))` is the shape this exists for, and it is the one the
-/// registry cannot catch by itself: the arity matches, so nothing objects, and
-/// the tuple's id arrives where a length was expected. It printed `[]` -- a
-/// plausible answer to a question nobody asked. v0's constructors build 1-D
-/// arrays and `reshape` does the rest, so a shape tuple is a refusal rather
-/// than something to implement here.
-fn refuse_sequence_argument(
-    instruction: &PyInstruction,
-    arg: &StackValueInfo<'_>,
-    who: &str,
-) -> Result<(), String> {
-    match arg.known_tag {
-        Some(TAG_TUPLE) | Some(TAG_LIST) => Err(error_at(
-            instruction,
-            format!(
-                "{who}() takes a length here, not a shape: v0 builds 1-D arrays, \
-                 so use {who}(n).reshape(rows, columns)"
-            ),
-        )),
-        _ => Ok(()),
-    }
-}
-
-/// Refuse a bare number where a sequence belongs.
-///
-/// `np.array(3.0)` is a **0-d array** in numpy -- a scalar with a shape of `()`
-/// -- and pyib's shape scheme has no place for one: every array here is 1-D or
-/// 2-D, `len` reads axis 0, and the formatter prints brackets. Left alone it
-/// read the float's bits as a list id and died inside the list runtime with
-/// *internal error: list id 3 is out of range*, which is a bug report for the
-/// compiler rather than a message about the program.
-fn refuse_scalar_argument(
-    instruction: &PyInstruction,
-    arg: &StackValueInfo<'_>,
-    who: &str,
-) -> Result<(), String> {
-    match arg.known_tag {
-        Some(TAG_FLOAT) | Some(TAG_INT) | Some(TAG_BOOL) => Err(error_at(
-            instruction,
-            format!("{who}() takes a list here: a 0-d array is not supported"),
-        )),
-        _ => Ok(()),
-    }
-}
-
-/// `np.zeros(n)`.
-pub(crate) fn emit_np_zeros<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    _unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-    args: &[StackValueInfo<'ctx>],
-    _names: &[String],
+/// Optional positional/keyword arguments share one binder. Arity and allowed
+/// names are checked by the registry; duplicate values are rejected here.
+fn numpy_optional<'ctx>(
+    state: &mut CompilerState<'ctx>, args: &[StackValueInfo<'ctx>], names: &[String],
+    name: &str, position: Option<usize>, default: RuntimeValue<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
-    refuse_sequence_argument(instruction, &args[0], "np.zeros")?;
-    let id = call_array(state, "pyib_array_zeros", &[args[0].runtime.payload().into()], "np_zeros")?;
+    let positional = args.len() - names.len();
+    let by_position = position.filter(|index| *index < positional).map(|index| args[index].runtime);
+    let by_name = names.iter().position(|key| key == name).map(|index| args[positional + index].runtime);
+    if by_position.is_some() && by_name.is_some() {
+        return Err(format!("numpy: multiple values for '{name}'"));
+    }
+    let _ = state;
+    Ok(by_position.or(by_name).unwrap_or(default))
+}
+
+fn numpy_none<'ctx>(state: &mut CompilerState<'ctx>) -> RuntimeValue<'ctx> {
+    RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_NONE))
+}
+
+fn emit_np_fill<'ctx>(state: &mut CompilerState<'ctx>, args: &[StackValueInfo<'ctx>],
+                     names: &[String], fill: f64) -> Result<RuntimeValue<'ctx>, String> {
+    let none = numpy_none(state);
+    let dtype = numpy_optional(state, args, names, "dtype", Some(1), none)?;
+    let shape = args[0].runtime;
+    let id = call_array(state, "pyib_numpy_full", &[shape.payload().into(), shape.tag().into(),
+        state.f64_type.const_float(fill).into(), dtype.payload().into(), dtype.tag().into()], "numpy_fill")?;
     Ok(array_value(state, id))
 }
 
-/// `np.ones(n)`.
-pub(crate) fn emit_np_ones<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    _unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-    args: &[StackValueInfo<'ctx>],
-    _names: &[String],
-) -> Result<RuntimeValue<'ctx>, String> {
-    refuse_sequence_argument(instruction, &args[0], "np.ones")?;
-    let id = call_array(state, "pyib_array_ones", &[args[0].runtime.payload().into()], "np_ones")?;
-    Ok(array_value(state, id))
+pub(crate) fn emit_np_zeros<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    emit_np_fill(state, args, names, 0.0)
+}
+
+pub(crate) fn emit_np_ones<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    emit_np_fill(state, args, names, 1.0)
 }
 
 /// `np.arange(stop)`, `np.arange(start, stop)`, `np.arange(start, stop, step)`.
@@ -207,26 +176,14 @@ pub(crate) fn emit_np_linspace<'ctx>(
     Ok(array_value(state, id))
 }
 
-/// `np.array(xs)`, from a pyib list.
-///
-/// The dtype is the list's: all-int gives int64, anything else float64, which
-/// is numpy's rule for a Python list of numbers. That decision cannot be taken
-/// here -- the elements are only known at runtime -- so it is taken in C by
-/// `pyib_array_from_list`, which walks the tags it was handed.
-pub(crate) fn emit_np_array<'ctx>(
-    state: &mut CompilerState<'ctx>,
-    _unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
-    args: &[StackValueInfo<'ctx>],
-    _names: &[String],
-) -> Result<RuntimeValue<'ctx>, String> {
-    refuse_scalar_argument(instruction, &args[0], "np.array")?;
-    let id = call_array(
-        state,
-        "pyib_array_from_list",
-        &[args[0].runtime.payload().into()],
-        "np_array",
-    )?;
+/// Scalar/array-like construction and dtype selection live in the runtime.
+pub(crate) fn emit_np_array<'ctx>(state: &mut CompilerState<'ctx>, _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction, args: &[StackValueInfo<'ctx>], names: &[String]) -> Result<RuntimeValue<'ctx>, String> {
+    let none = numpy_none(state);
+    let dtype = numpy_optional(state, args, names, "dtype", Some(1), none)?;
+    let arg = args[0].runtime;
+    let id = call_array(state, "pyib_numpy_array", &[arg.payload().into(), arg.tag().into(),
+        dtype.payload().into(), dtype.tag().into()], "numpy_array")?;
     Ok(array_value(state, id))
 }
 
@@ -291,7 +248,9 @@ fn reduction_tag<'ctx>(
     bool_is_int: bool,
 ) -> Result<IntValue<'ctx>, String> {
     let dtype = dtype_of(state, id)?;
-    let is_float = dtype_is(state, dtype, DTYPE_F64, "array_dtype_is_float")?;
+    let is_double = dtype_is(state, dtype, DTYPE_F64, "array_dtype_is_double")?;
+    let is_half = dtype_is(state, dtype, DTYPE_F16, "array_dtype_is_half")?;
+    let is_float = state.builder.build_or(is_double, is_half, "array_dtype_is_float").map_err(builder_error)?;
     let integral = match bool_is_int {
         true => state.i32_type.const_int(TAG_INT, false),
         false => {
@@ -398,6 +357,18 @@ pub(crate) fn emit_array_method<'ctx>(
                 .map_err(builder_error)?;
             RuntimeValue::new(payload, tag_const(state, TAG_BOOL))
         }
+        "item" => {
+            arity(0)?;
+            let value = call_number(state, "pyib_array_item_value", &[id.into()], "array_item")?;
+            RuntimeValue::new(value, reduction_tag(state, id, false)?)
+        }
+        "astype" => {
+            arity(1)?;
+            let dtype = args[0].runtime;
+            let value = call_array(state, "pyib_numpy_array", &[id.into(), tag_const(state, TAG_ARRAY).into(),
+                dtype.payload().into(), dtype.tag().into()], "array_astype")?;
+            array_value(state, value)
+        }
         "copy" => {
             arity(0)?;
             let copied = call_array(state, "pyib_array_copy", &[id.into()], "array_copy")?;
@@ -415,13 +386,11 @@ pub(crate) fn emit_array_method<'ctx>(
                     format!("ndarray.reshape() takes 1 or 2 arguments, got {}", args.len()),
                 ));
             }
-            if args.iter().any(|arg| arg.known_tag == Some(TAG_TUPLE) || arg.known_tag == Some(TAG_LIST))
-            {
-                return Err(error_at(
-                    instruction,
-                    "ndarray.reshape() takes its shape as separate arguments here, \
-                     not as a tuple".to_owned(),
-                ));
+            if args.len() == 1 {
+                let shape = args[0].runtime;
+                let reshaped = call_array(state, "pyib_numpy_reshape", &[id.into(), shape.payload().into(), shape.tag().into()], "array_reshape_shape")?;
+                let result = array_value(state, reshaped);
+                return push_value(state, unit, result);
             }
             let ndim = state.i32_type.const_int(args.len() as u64, false);
             let columns = match args.len() {
@@ -465,38 +434,21 @@ pub(crate) fn emit_array_attribute<'ctx>(
         // conditional append rather than a loop.
         "shape" => {
             let tuple = RuntimeValue::new(allocate_list(state, unit)?, tag_const(state, TAG_TUPLE));
-            let rows = emit_shape_at(state, id, 0)?;
-            emit_list_append_value(state, unit, tuple, rows)?;
-
             let ndim = emit_ndim(state, id)?;
-            let is_2d = state
-                .builder
-                .build_int_compare(
-                    inkwell::IntPredicate::SGE,
-                    ndim,
-                    state.i32_type.const_int(2, false),
-                    "array_shape_is_2d",
-                )
-                .map_err(builder_error)?;
-            let function = state
-                .builder
-                .get_insert_block()
-                .and_then(|block| block.get_parent())
+            let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
                 .ok_or_else(|| "missing function while reading a shape".to_owned())?;
-            let columns_bb = state.context.append_basic_block(function, "array_shape_columns");
-            let after_bb = state.context.append_basic_block(function, "array_shape_done");
-            state
-                .builder
-                .build_conditional_branch(is_2d, columns_bb, after_bb)
-                .map_err(builder_error)?;
-            state.builder.position_at_end(columns_bb);
-            let columns = emit_shape_at(state, id, 1)?;
-            emit_list_append_value(state, unit, tuple, columns)?;
-            state
-                .builder
-                .build_unconditional_branch(after_bb)
-                .map_err(builder_error)?;
-            state.builder.position_at_end(after_bb);
+            for axis in 0..2 {
+                let present = state.builder.build_int_compare(inkwell::IntPredicate::SGT, ndim,
+                    state.i32_type.const_int(axis, false), "array_shape_axis_present").map_err(builder_error)?;
+                let axis_bb = state.context.append_basic_block(function, "array_shape_axis");
+                let after_bb = state.context.append_basic_block(function, "array_shape_next");
+                state.builder.build_conditional_branch(present, axis_bb, after_bb).map_err(builder_error)?;
+                state.builder.position_at_end(axis_bb);
+                let extent = emit_shape_at(state, id, axis)?;
+                emit_list_append_value(state, unit, tuple, extent)?;
+                state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+                state.builder.position_at_end(after_bb);
+            }
             Ok(tuple)
         }
         "ndim" => {
@@ -521,25 +473,13 @@ pub(crate) fn emit_array_attribute<'ctx>(
         // is a compile error.
         "dtype" => {
             let dtype = dtype_of(state, id)?;
-            let float64 = runtime_string_value(state, string_id(state, "float64")?)?;
-            let int64 = runtime_string_value(state, string_id(state, "int64")?)?;
-            let boolean = runtime_string_value(state, string_id(state, "bool")?)?;
-            let is_int = dtype_is(state, dtype, DTYPE_I64, "array_dtype_is_int")?;
-            let is_bool = dtype_is(state, dtype, DTYPE_BOOL, "array_dtype_is_bool")?;
-            let non_float = state
-                .builder
-                .build_select(is_int, int64.payload(), boolean.payload(), "array_dtype_integral")
-                .map_err(builder_error)?
-                .into_float_value();
-            let is_integral = state
-                .builder
-                .build_or(is_int, is_bool, "array_dtype_not_float")
-                .map_err(builder_error)?;
-            let text = state
-                .builder
-                .build_select(is_integral, non_float, float64.payload(), "array_dtype_text")
-                .map_err(builder_error)?
-                .into_float_value();
+            let mut text = runtime_string_value(state, string_id(state, "float64")?)?.payload();
+            for (code, name) in [(DTYPE_I64, "int64"), (DTYPE_BOOL, "bool"), (DTYPE_F16, "float16"), (DTYPE_I8, "int8")] {
+                let candidate = runtime_string_value(state, string_id(state, name)?)?.payload();
+                let matches = dtype_is(state, dtype, code, "array_dtype_matches")?;
+                text = state.builder.build_select(matches, candidate, text, "array_dtype_text")
+                    .map_err(builder_error)?.into_float_value();
+            }
             Ok(RuntimeValue::new(text, tag_const(state, TAG_STRING)))
         }
         // A view, not a copy -- `runtime/arrays.c` returns a transposed
@@ -743,6 +683,11 @@ pub(crate) fn emit_array_subscript<'ctx>(
     array: RuntimeValue<'ctx>,
     index: StackValueInfo<'ctx>,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    if index.known_tag == Some(TAG_TUPLE) {
+        let id = call_array(state, "pyib_numpy_scalar_index", &[array.payload().into(),
+            index.runtime.payload().into(), index.runtime.tag().into()], "numpy_scalar_index")?;
+        return Ok(array_value(state, id));
+    }
     refuse_non_scalar_index(state, instruction, &index)?;
     let id = array.payload();
     let position = emit_array_index(state, unit, instruction, id, index.runtime.payload())?;
@@ -841,6 +786,12 @@ pub(crate) fn emit_array_store<'ctx>(
     index: StackValueInfo<'ctx>,
     value: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
+    if index.known_tag == Some(TAG_TUPLE) {
+        state.builder.build_call(state.rt.get("pyib_numpy_scalar_set"), &[array.payload().into(),
+            index.runtime.payload().into(), index.runtime.tag().into(), value.payload().into(), value.tag().into()],
+            "numpy_scalar_set").map_err(builder_error)?;
+        return Ok(());
+    }
     refuse_non_scalar_index(state, instruction, &index)?;
     let id = array.payload();
     emit_array_dimension_guard(
@@ -1099,37 +1050,32 @@ include!(concat!(env!("OUT_DIR"), "/numpy_unary_api.rs"));
 pub(crate) fn numpy_members() -> Vec<super::stdlib::StdlibMember> {
     use super::stdlib::{function, Arity};
     let mut members = vec![
-        function("array", Arity::Exactly(1), TAG_ARRAY, emit_np_array),
-        function("zeros", Arity::Exactly(1), TAG_ARRAY, emit_np_zeros),
-        function("ones", Arity::Exactly(1), TAG_ARRAY, emit_np_ones),
+        function("array", Arity::Between(1, 2), TAG_ARRAY, emit_np_array).keywords(&["dtype"]).with_lists(),
+        function("zeros", Arity::Between(1, 2), TAG_ARRAY, emit_np_zeros).keywords(&["dtype"]).with_lists(),
+        function("ones", Arity::Between(1, 2), TAG_ARRAY, emit_np_ones).keywords(&["dtype"]).with_lists(),
         function("arange", Arity::Between(1, 3), TAG_ARRAY, emit_np_arange),
         function("linspace", Arity::Between(2, 3), TAG_ARRAY, emit_np_linspace),
     ];
     members.extend(UNARY_UFUNCS.iter().map(|op|
-        function(op.name, Arity::Exactly(1), TAG_ARRAY, op.emit)));
+        function(op.name, Arity::Between(1, 2), TAG_ARRAY, op.emit).keywords(&["out", "where"]).with_lists()));
     members
 }
 
 fn emit_np_unary<'ctx, const OP: u64>(
     state: &mut CompilerState<'ctx>,
     _unit: &mut UnitState<'ctx>,
-    instruction: &PyInstruction,
+    _instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
-    _names: &[String],
+    names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    let arg = args[0];
-    if matches!(arg.known_tag, Some(TAG_FLOAT | TAG_INT | TAG_BOOL)) {
-        return Err(error_at(instruction,
-            "numpy unary ufuncs require an ndarray or a numeric list here; scalar/0-d inputs are not supported"));
-    }
-    let operand = if arg.known_tag == Some(TAG_ARRAY) {
-        arg.runtime.payload()
-    } else {
-        call_array(state, "pyib_numpy_array_operand",
-            &[arg.runtime.payload().into(), arg.runtime.tag().into()], "numpy_array_operand")?
-    };
-    let id = call_array(state, "pyib_array_unary",
-        &[operand.into(), state.i32_type.const_int(OP, false).into()], "numpy_unary")?;
+    let none = numpy_none(state);
+    let out = numpy_optional(state, args, names, "out", Some(1), none)?;
+    let yes = RuntimeValue::new(state.f64_type.const_float(1.0), tag_const(state, TAG_BOOL));
+    let mask = numpy_optional(state, args, names, "where", None, yes)?;
+    let arg = args[0].runtime;
+    let id = call_array(state, "pyib_numpy_unary", &[arg.payload().into(), arg.tag().into(),
+        state.i32_type.const_int(OP, false).into(), out.payload().into(), out.tag().into(),
+        mask.payload().into(), mask.tag().into()], "numpy_unary")?;
     Ok(array_value(state, id))
 }
 
@@ -1167,7 +1113,7 @@ fn scalar_as_array<'ctx>(
     value: RuntimeValue<'ctx>,
     tag: Tag,
 ) -> Result<FloatValue<'ctx>, String> {
-    let dtype = if tag == Tag::Int { DTYPE_I64 } else { DTYPE_F64 };
+    let dtype = if tag == Tag::Int { DTYPE_I64 } else if tag == Tag::Bool { DTYPE_BOOL } else { DTYPE_F64 };
     let one = state.f64_type.const_float(1.0);
     let zero = state.f64_type.const_float(0.0);
     let id = call_array(
@@ -1175,7 +1121,7 @@ fn scalar_as_array<'ctx>(
         "pyib_array_new",
         &[
             state.i32_type.const_int(dtype, false).into(),
-            state.i32_type.const_int(1, false).into(),
+            state.i32_type.const_int(0, false).into(),
             one.into(),
             zero.into(),
         ],
@@ -1209,6 +1155,17 @@ pub(crate) fn emit_array_binary<'ctx>(
     let (left_value, left_tag) = lhs;
     let (right_value, right_tag) = rhs;
 
+    if (left_tag == Tag::Array) != (right_tag == Tag::Array) {
+        let (array, scalar, scalar_tag, scalar_left) = if left_tag == Tag::Array {
+            (left_value, right_value, right_tag, false)
+        } else { (right_value, left_value, left_tag, true) };
+        if scalar_tag.is_number() || scalar_tag == Tag::Bool {
+            let id = call_array(state, "pyib_numpy_binop_scalar", &[array.payload().into(), scalar.payload().into(),
+                scalar.tag().into(), state.i32_type.const_int(code, false).into(),
+                state.context.bool_type().const_int(scalar_left as u64, false).into()], "numpy_binop_scalar")?;
+            return Ok(Some(array_value(state, id)));
+        }
+    }
     // A non-array operand has to be a number: `[1, 2] * arr` is not something
     // numpy would broadcast either, and refusing by name beats guessing.
     let left = if left_tag == Tag::Array {

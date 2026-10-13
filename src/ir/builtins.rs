@@ -331,6 +331,8 @@ static ARRAY: BuiltinType = BuiltinType {
         method("min", Tag::Number),
         method("max", Tag::Number),
         method("copy", Tag::Array),
+        method("astype", Tag::Array),
+        method("item", Tag::Number),
         method("reshape", Tag::Array),
         // The two numpy's truth-value error recommends. Both answer a bool
         // whatever the dtype, so unlike the reductions above they need no

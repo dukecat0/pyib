@@ -1660,6 +1660,11 @@ pub fn infer_tags_full_with_symbols(
                     // otherwise the element holds whatever was put in it, which
                     // nothing tracks.
                     Inst::Subscript { dst, container, index } => {
+                        // The supported empty-tuple index on a 0-D NumPy
+                        // descriptor yields a typed NumPy scalar descriptor.
+                        if values.get(container) == Some(&Tag::Array) && values.get(index) == Some(&Tag::Tuple) {
+                            changed |= widen(&mut values, *dst, Tag::Array);
+                        }
                         // Only when the element type is *known*. `widen` joins,
                         // and `Top` joined with anything is `Top` -- so a single
                         // pass that ran before the element type had settled

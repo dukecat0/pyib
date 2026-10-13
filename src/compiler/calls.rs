@@ -1136,6 +1136,12 @@ pub(crate) fn emit_numeric_conversion<'ctx>(
         .or_else(|| arg.runtime.tag().get_zero_extended_constant())
     {
         Some(TAG_STRING) => emit_string_to_number(state, unit, instruction, arg.runtime, want_int),
+        Some(TAG_ARRAY) => {
+            let payload = state.builder.build_call(state.rt.get("pyib_array_scalar_value"),
+                &[arg.runtime.payload().into()], "numpy_scalar_number").map_err(builder_error)?
+                .try_as_basic_value().basic().ok_or_else(|| "missing scalar value".to_owned())?.into_float_value();
+            truncate(state, payload)
+        }
         Some(TAG_INT | TAG_BOOL) if want_int => Ok(arg.runtime.payload()),
         Some(tag) if is_numeric_tag(tag) => truncate(state, arg.runtime.payload()),
         Some(_) => Err(error_at(
@@ -1184,7 +1190,7 @@ pub(crate) fn emit_numeric_conversion<'ctx>(
 
             state.builder.position_at_end(number_bb);
             let mut numeric = state.context.bool_type().const_zero();
-            for tag in [TAG_FLOAT, TAG_INT, TAG_BOOL] {
+            for tag in [TAG_FLOAT, TAG_INT, TAG_BOOL, TAG_ARRAY] {
                 let matches = state
                     .builder
                     .build_int_compare(
@@ -1218,6 +1224,9 @@ pub(crate) fn emit_numeric_conversion<'ctx>(
                 ),
             )?;
             state.builder.position_at_end(ok);
+            let payload = state.builder.build_call(state.rt.get("pyib_numpy_scalar_number"),
+                &[arg.runtime.payload().into(), arg.runtime.tag().into()], "numpy_scalar_number").map_err(builder_error)?
+                .try_as_basic_value().basic().ok_or_else(|| "missing scalar value".to_owned())?.into_float_value();
             if want_int {
                 // int(existing_int) is an identity, including exact wider i64
                 // constants. Only float operands need truncation/range checks.
@@ -1227,7 +1236,7 @@ pub(crate) fn emit_numeric_conversion<'ctx>(
                 let integral_bb = state
                     .context
                     .append_basic_block(function, "convert_integral");
-                let is_float = state
+                let is_float_tag = state
                     .builder
                     .build_int_compare(
                         inkwell::IntPredicate::EQ,
@@ -1236,6 +1245,9 @@ pub(crate) fn emit_numeric_conversion<'ctx>(
                         "convert_is_float",
                     )
                     .map_err(builder_error)?;
+                let is_array = state.builder.build_int_compare(inkwell::IntPredicate::EQ, arg.runtime.tag(),
+                    tag_const(state, TAG_ARRAY), "convert_is_array").map_err(builder_error)?;
+                let is_float = state.builder.build_or(is_float_tag, is_array, "convert_needs_truncation").map_err(builder_error)?;
                 state
                     .builder
                     .build_conditional_branch(is_float, float_bb, integral_bb)
@@ -1243,7 +1255,7 @@ pub(crate) fn emit_numeric_conversion<'ctx>(
                 state.builder.position_at_end(integral_bb);
                 state
                     .builder
-                    .build_store(result_ptr, arg.runtime.payload())
+                    .build_store(result_ptr, payload)
                     .map_err(builder_error)?;
                 state
                     .builder
@@ -1251,7 +1263,7 @@ pub(crate) fn emit_numeric_conversion<'ctx>(
                     .map_err(builder_error)?;
                 state.builder.position_at_end(float_bb);
             }
-            let truncated = truncate(state, arg.runtime.payload())?;
+            let truncated = truncate(state, payload)?;
             state
                 .builder
                 .build_store(result_ptr, truncated)

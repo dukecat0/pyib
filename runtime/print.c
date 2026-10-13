@@ -170,14 +170,16 @@ static void print_sequence(pyib_render *r, double id_value, bool as_tuple) {
  * and lives in runtime/array_format.c. Sized with one call and filled with a
  * second, because that text is far larger than anything else here and a fixed
  * buffer would either waste or truncate. */
-static void print_array(pyib_render *r, double id) {
-    int32_t needed = pyib_array_text(id, NULL, 0);
+static void print_array(pyib_render *r, double id, bool repr) {
+    bool scalar = pyib_array_ndim(id) == 0;
+    int32_t needed = scalar ? pyib_array_scalar_text(id, repr, NULL, 0) : pyib_array_text(id, NULL, 0);
     char *text = malloc((size_t)needed + 1);
     if (text == NULL) {
         render_text(r, "<array>");
         return;
     }
-    pyib_array_text(id, text, needed + 1);
+    if (scalar) pyib_array_scalar_text(id, repr, text, needed + 1);
+    else pyib_array_text(id, text, needed + 1);
     r->write(text, needed, r->ctx);
     free(text);
 }
@@ -616,7 +618,7 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
         return;
 
     case PYIB_TAG_ARRAY:
-        print_array(r, value);
+        print_array(r, value, repr);
         return;
 
     /* A complex renders through its own formatter, and repr and str are the

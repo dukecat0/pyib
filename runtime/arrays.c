@@ -21,14 +21,11 @@
  * columns, and `a_live_view_keeps_its_base_alive` in src/runtime_api.rs is the
  * check that it does.
  *
- * DTYPES, AND WHY THERE ARE THREE. pyib has one number type; numpy's dtype is
- * visible in the first line of output -- `np.array([1, 2, 3])` prints `[1 2 3]`
- * and `np.zeros(3)` prints `[0. 0. 0.]` -- so a float64-only subset would be
- * wrong on the most common call there is. int64 and float64 both exist, and
- * bool exists because a comparison returns one. The buffer holds the real type,
- * so an int64 element is a true 64-bit integer and wraps as numpy's does; the
- * limit is at the boundary, where extracting an element yields a pyib number,
- * which is a double.
+ * DTYPES. bool, int8, int64, float16 and float64 have genuine typed buffers.
+ * int8/half are needed by NumPy's bool ufunc promotions; scalar results share
+ * rank-zero descriptors with ndarrays, distinguished by their scalar flag.
+ * Extracting a stored int64 still uses pyib's double payload and therefore
+ * refuses values above its exact integer range rather than silently rounding.
  */
 
 #include <fenv.h>
@@ -41,6 +38,7 @@
 
 #include "arrays.h"
 #include "pyib_id.h"
+#include "shortest_float.h"
 
 /* The collector's allocation counter, declared here rather than reached through
  * pyib_rt.h so this file keeps compiling on its own for the numpy checks. */
@@ -111,6 +109,8 @@ static int64_t (*array_shapes)[PYIB_ARRAY_MAX_NDIM] = NULL;
 static int64_t (*array_strides)[PYIB_ARRAY_MAX_NDIM] = NULL;
 static int64_t *array_offsets = NULL;
 static bool *array_owns = NULL;
+/* A NumPy scalar shares the typed 0-D descriptor, but has scalar repr. */
+static bool *array_scalars = NULL;
 /* Doubles as the free-list link while a row is dead, the way the set table uses
  * `used` -- it is the field nothing may read of a released row. */
 static int32_t *array_links = NULL;
@@ -140,7 +140,10 @@ static size_t array_item_size(int32_t dtype) {
     case PYIB_DTYPE_F64:
     case PYIB_DTYPE_I64:
         return 8;
+    case PYIB_DTYPE_F16:
+        return 2;
     case PYIB_DTYPE_BOOL:
+    case PYIB_DTYPE_I8:
         return 1;
     default:
         array_fail("unknown array dtype");
@@ -161,6 +164,7 @@ static int32_t array_fresh_row(void) {
         array_bases = realloc(array_bases, (size_t)capacity * sizeof(int32_t));
         pyib_array_gens = realloc(pyib_array_gens, (size_t)capacity * sizeof(uint32_t));
         array_owns = realloc(array_owns, (size_t)capacity * sizeof(bool));
+        array_scalars = realloc(array_scalars, (size_t)capacity * sizeof(bool));
         array_links = realloc(array_links, (size_t)capacity * sizeof(int32_t));
         array_table_capacity = capacity;
     }
@@ -203,18 +207,29 @@ static int64_t array_size_at(int32_t id) {
 
 static int32_t array_ndim_at(int32_t id) { return array_ndims[id]; }
 static int32_t array_dtype_at(int32_t id) { return array_dtypes[id]; }
-static int64_t array_shape_at_at(int32_t id, int32_t axis) { return array_shapes[id][axis]; }
+static int64_t array_shape_at_at(int32_t id, int32_t axis) {
+    if (axis < 0 || axis >= array_ndims[id]) array_fail("array: axis is out of bounds (unsized object for a 0-D array)");
+    return array_shapes[id][axis];
+}
 
 /* The array this one is a view of, or -1. `collect.c` marks through this. */
 int32_t array_base_of_at(int32_t id) { return array_bases[id]; }
 
 static int32_t array_new_at(int32_t dtype, int32_t ndim, int64_t rows, int64_t columns) {
-    if (ndim < 1 || ndim > PYIB_ARRAY_MAX_NDIM) {
-        array_fail("array: only 1 and 2 dimensions are supported");
+    if (ndim < 0 || ndim > PYIB_ARRAY_MAX_NDIM) {
+        array_fail("array: only 0, 1 and 2 dimensions are supported");
     }
+    if ((ndim > 0 && rows < 0) || (ndim == 2 && columns < 0))
+        array_fail("array: negative dimensions are not allowed");
+    if (ndim == 2 && columns > 0 && rows > INT64_MAX / columns)
+        array_fail("array: shape is too large");
+    int64_t count = ndim == 0 ? 1 : ndim == 1 ? rows : rows * columns;
+    if ((uint64_t)count > SIZE_MAX / array_item_size(dtype))
+        array_fail("array: shape is too large");
     int32_t id = array_take_row();
     array_dtypes[id] = dtype;
     array_ndims[id] = ndim;
+    array_scalars[id] = false;
     array_shapes[id][0] = rows;
     array_shapes[id][1] = ndim > 1 ? columns : 0;
     array_offsets[id] = 0;
@@ -238,6 +253,7 @@ static int32_t array_new_view(int32_t base, int32_t ndim) {
     int32_t id = array_take_row();
     array_dtypes[id] = array_dtypes[base];
     array_ndims[id] = ndim;
+    array_scalars[id] = ndim == 0 && array_scalars[base];
     array_shapes[id][0] = 0;
     array_shapes[id][1] = 0;
     array_offsets[id] = 0;
@@ -311,6 +327,7 @@ void pyib_array_free_all(void) {
     free(array_bases);
     free(pyib_array_gens);
     free(array_owns);
+    free(array_scalars);
     free(array_links);
     array_data = NULL;
     array_dtypes = NULL;
@@ -321,6 +338,7 @@ void pyib_array_free_all(void) {
     array_bases = NULL;
     pyib_array_gens = NULL;
     array_owns = NULL;
+    array_scalars = NULL;
     array_links = NULL;
     pyib_next_array_id = 0;
     array_table_capacity = 0;
@@ -337,6 +355,7 @@ void pyib_array_free_all(void) {
  * copy.
  */
 static int64_t array_element_offset(int32_t id, int64_t index) {
+    if (array_ndims[id] == 0) return array_offsets[id];
     if (array_ndims[id] == 1) {
         return array_offsets[id] + index * array_strides[id][0];
     }
@@ -352,6 +371,10 @@ static double array_get_at(int32_t id, int64_t index) {
     switch (array_dtypes[id]) {
     case PYIB_DTYPE_F64:
         return ((const double *)array_data[id])[at];
+    case PYIB_DTYPE_F16:
+        return (double)((const _Float16 *)array_data[id])[at];
+    case PYIB_DTYPE_I8:
+        return ((const int8_t *)array_data[id])[at];
     case PYIB_DTYPE_I64:
         return (double)((const int64_t *)array_data[id])[at];
     default:
@@ -364,6 +387,10 @@ static int64_t array_get_i64_at(int32_t id, int64_t index) {
     switch (array_dtypes[id]) {
     case PYIB_DTYPE_F64:
         return (int64_t)((const double *)array_data[id])[at];
+    case PYIB_DTYPE_F16:
+        return (int64_t)((const _Float16 *)array_data[id])[at];
+    case PYIB_DTYPE_I8:
+        return ((const int8_t *)array_data[id])[at];
     case PYIB_DTYPE_I64:
         return ((const int64_t *)array_data[id])[at];
     default:
@@ -377,7 +404,17 @@ static void array_set_at(int32_t id, int64_t index, double value) {
     case PYIB_DTYPE_F64:
         ((double *)array_data[id])[at] = value;
         break;
+    case PYIB_DTYPE_F16:
+        ((_Float16 *)array_data[id])[at] = (_Float16)value;
+        break;
+    case PYIB_DTYPE_I8:
+        if (!isfinite(value) || value < -9223372036854775808.0 || value >= 9223372036854775808.0)
+            array_fail("array: number outside integer dtype range");
+        ((int8_t *)array_data[id])[at] = (int8_t)(int64_t)value;
+        break;
     case PYIB_DTYPE_I64:
+        if (!isfinite(value) || value < -9223372036854775808.0 || value >= 9223372036854775808.0)
+            array_fail("array: number outside int64 dtype range");
         ((int64_t *)array_data[id])[at] = (int64_t)value;
         break;
     default:
@@ -391,6 +428,12 @@ static void array_set_i64_at(int32_t id, int64_t index, int64_t value) {
     switch (array_dtypes[id]) {
     case PYIB_DTYPE_F64:
         ((double *)array_data[id])[at] = (double)value;
+        break;
+    case PYIB_DTYPE_F16:
+        ((_Float16 *)array_data[id])[at] = (_Float16)value;
+        break;
+    case PYIB_DTYPE_I8:
+        ((int8_t *)array_data[id])[at] = (int8_t)value;
         break;
     case PYIB_DTYPE_I64:
         ((int64_t *)array_data[id])[at] = value;
@@ -527,7 +570,7 @@ static bool array_is_contiguous(int32_t id) {
  * source. */
 static int32_t array_reshape_at(int32_t id, int32_t ndim, int64_t rows, int64_t columns) {
     int64_t size = array_size_at(id);
-    int64_t wanted = ndim == 1 ? rows : rows * columns;
+    int64_t wanted = ndim == 0 ? 1 : ndim == 1 ? rows : rows * columns;
     if (wanted != size) {
         array_fail("array: cannot reshape, sizes differ");
     }
@@ -555,7 +598,7 @@ static int32_t array_transpose_at(int32_t id) {
     int32_t ndim = array_ndims[id];
     int32_t view = array_new_view(id, ndim);
     array_offsets[view] = array_offsets[id];
-    if (ndim == 1) {
+    if (ndim <= 1) {
         array_shapes[view][0] = array_shapes[id][0];
         array_strides[view][0] = array_strides[id][0];
         return view;
@@ -571,9 +614,10 @@ static int32_t array_transpose_at(int32_t id) {
 static int32_t array_copy_at(int32_t id) {
     int32_t out = array_new_at(array_dtypes[id], array_ndims[id], array_shapes[id][0],
                                  array_shapes[id][1]);
+    array_scalars[out] = array_scalars[id];
     int64_t size = array_size_at(id);
     for (int64_t i = 0; i < size; i++) {
-        if (array_dtypes[id] == PYIB_DTYPE_F64) {
+        if (array_dtypes[id] == PYIB_DTYPE_F64 || array_dtypes[id] == PYIB_DTYPE_F16) {
             array_set_at(out, i, array_get_at(id, i));
         } else {
             array_set_i64_at(out, i, array_get_i64_at(id, i));
@@ -584,25 +628,19 @@ static int32_t array_copy_at(int32_t id) {
 
 /* ------------------------------------------------------ elementwise ops */
 
-/* numpy's promotion, for the three dtypes here: bool loses to int64, which
- * loses to float64. True division and the float ufuncs always give float64,
- * and a comparison always gives bool -- both are the operator's rule rather
- * than the operands', so they are decided at the call below.
- *
- * Two bools under an arithmetic operator are *not* promoted, because numpy does
- * something else entirely there: `+` is logical or and `*` is logical and, both
- * staying bool; `-` raises `TypeError`; and `//` and `**` produce **int8**, a
- * dtype this file does not have. Four rules, none of them promotion. STDLIB.md
- * says an error naming the case beats a plausible wrong answer, so this refuses
- * it. A bool against a number is ordinary promotion and works. */
+/* NumPy's strong promotion among the five stored dtypes. Python weak scalars
+ * are adapted in array_bridge.c before they reach this shared operation. */
+static bool dtype_float(int32_t dtype) {
+    return dtype == PYIB_DTYPE_F64 || dtype == PYIB_DTYPE_F16;
+}
+
 static int32_t promote(int32_t left, int32_t right) {
-    if (left == PYIB_DTYPE_F64 || right == PYIB_DTYPE_F64) {
-        return PYIB_DTYPE_F64;
-    }
-    if (left == PYIB_DTYPE_I64 || right == PYIB_DTYPE_I64) {
-        return PYIB_DTYPE_I64;
-    }
-    array_fail("array: arithmetic between two bool arrays is not supported");
+    if (left == PYIB_DTYPE_F64 || right == PYIB_DTYPE_F64) return PYIB_DTYPE_F64;
+    if ((left == PYIB_DTYPE_F16 && right == PYIB_DTYPE_I64) ||
+        (right == PYIB_DTYPE_F16 && left == PYIB_DTYPE_I64)) return PYIB_DTYPE_F64;
+    if (left == PYIB_DTYPE_F16 || right == PYIB_DTYPE_F16) return PYIB_DTYPE_F16;
+    if (left == PYIB_DTYPE_I64 || right == PYIB_DTYPE_I64) return PYIB_DTYPE_I64;
+    if (left == PYIB_DTYPE_I8 || right == PYIB_DTYPE_I8) return PYIB_DTYPE_I8;
     return PYIB_DTYPE_BOOL;
 }
 
@@ -635,6 +673,26 @@ static double apply_f64(int32_t op, double a, double b) {
         return floor(a / b);
     case PYIB_OP_POW:
         return pow(a, b);
+    default:
+        array_fail("array: unknown elementwise operator");
+        return 0.0;
+    }
+}
+
+static float apply_f16(int32_t op, float a, float b) {
+    switch (op) {
+    case PYIB_OP_ADD:
+        return a + b;
+    case PYIB_OP_SUB:
+        return a - b;
+    case PYIB_OP_MUL:
+        return a * b;
+    case PYIB_OP_TRUEDIV:
+        return a / b;
+    case PYIB_OP_FLOORDIV:
+        return floorf(a / b);
+    case PYIB_OP_POW:
+        return powf(a, b);
     default:
         array_fail("array: unknown elementwise operator");
         return 0.0;
@@ -689,32 +747,45 @@ static bool apply_compare(int32_t op, double a, double b) {
 /* The result shape of `left op right`, or a failure naming both shapes the way
  * numpy names them. v0 broadcasts a size-1 array (and a scalar, which reaches
  * here as one) against any shape, and nothing else. */
+/* Trailing-axis broadcasting, including rank zero and empty axes. */
+static void broadcast_merge(int32_t id, int32_t *ndim, int64_t shape[2]) {
+    int32_t rank = array_ndims[id];
+    int32_t next = rank > *ndim ? rank : *ndim;
+    int64_t merged[2] = {1, 1};
+    for (int32_t axis = 0; axis < next; axis++) {
+        int32_t old_axis = axis - (next - *ndim);
+        int32_t new_axis = axis - (next - rank);
+        int64_t a = old_axis < 0 ? 1 : shape[old_axis];
+        int64_t b = new_axis < 0 ? 1 : array_shapes[id][new_axis];
+        if (a != b && a != 1 && b != 1) array_fail("array: operands could not be broadcast together");
+        merged[axis] = a == 1 ? b : a;
+    }
+    *ndim = next;
+    shape[0] = merged[0]; shape[1] = merged[1];
+}
+
+static int64_t broadcast_index(int32_t id, int32_t ndim, const int64_t shape[2], int64_t flat) {
+    if (array_ndims[id] == 0) return 0;
+    int64_t coords[2] = {0, 0};
+    for (int32_t axis = ndim - 1; axis >= 0; axis--) {
+        coords[axis] = shape[axis] == 0 ? 0 : flat % shape[axis];
+        if (shape[axis] != 0) flat /= shape[axis];
+    }
+    int64_t result = 0;
+    for (int32_t axis = 0; axis < array_ndims[id]; axis++) {
+        int64_t extent = array_shapes[id][axis];
+        result = result * extent + (extent == 1 ? 0 : coords[axis + ndim - array_ndims[id]]);
+    }
+    return result;
+}
+
 static void broadcast_shape(int32_t left, int32_t right, int32_t *ndim, int64_t *rows,
                             int64_t *columns) {
-    int64_t left_size = array_size_at(left);
-    int64_t right_size = array_size_at(right);
-    int32_t wider = left_size >= right_size ? left : right;
-    bool compatible = left_size == right_size || left_size == 1 || right_size == 1;
-    if (compatible && left_size == right_size) {
-        compatible = array_ndims[left] == array_ndims[right]
-                     && array_shapes[left][0] == array_shapes[right][0]
-                     && array_shapes[left][1] == array_shapes[right][1];
-    }
-    if (!compatible) {
-        char message[128];
-        char left_text[32];
-        char right_text[32];
-        array_shape_text_at(left, left_text, sizeof left_text);
-        array_shape_text_at(right, right_text, sizeof right_text);
-        /* numpy's wording, trailing space included. */
-        snprintf(message, sizeof message,
-                 "operands could not be broadcast together with shapes %s %s ",
-                 left_text, right_text);
-        array_fail(message);
-    }
-    *ndim = array_ndims[wider];
-    *rows = array_shapes[wider][0];
-    *columns = array_shapes[wider][1];
+    int64_t shape[2] = {1, 1};
+    *ndim = 0;
+    broadcast_merge(left, ndim, shape);
+    broadcast_merge(right, ndim, shape);
+    *rows = shape[0]; *columns = *ndim == 2 ? shape[1] : 0;
 }
 
 /* ------------------------------------------------- the elementwise loop */
@@ -728,6 +799,7 @@ static void broadcast_shape(int32_t left, int32_t right, int32_t *ndim, int64_t 
  * `array_element_offset` -- and with it the integer division a 2-D index costs.
  * The offset is still the array's own; only the step is assumed. */
 static bool array_is_dense(int32_t id) {
+    if (array_ndims[id] == 0) return true;
     if (array_ndims[id] == 1) {
         return array_strides[id][0] == 1;
     }
@@ -823,7 +895,7 @@ static const double *operand_f64(int32_t id, int64_t count, void **owned) {
     if (buffer == NULL) {
         array_fail("array: out of memory");
     }
-    if (count == array_size_at(id)) {
+    if (count == array_size_at(id) && array_dtypes[id] <= PYIB_DTYPE_BOOL && array_ndims[id] != 0) {
         switch (array_dtypes[id]) {
         case PYIB_DTYPE_F64:
             ARRAY_GATHER(double, v);
@@ -855,7 +927,7 @@ static const int64_t *operand_i64(int32_t id, int64_t count, void **owned) {
     if (buffer == NULL) {
         array_fail("array: out of memory");
     }
-    if (count == array_size_at(id)) {
+    if (count == array_size_at(id) && array_dtypes[id] <= PYIB_DTYPE_BOOL && array_ndims[id] != 0) {
         switch (array_dtypes[id]) {
         case PYIB_DTYPE_I64:
             ARRAY_GATHER(int64_t, v);
@@ -1025,19 +1097,47 @@ static int32_t array_binop_at(int32_t left, int32_t right, int32_t op) {
     if (op_is_comparison(op)) {
         dtype = PYIB_DTYPE_BOOL;
     } else if (op == PYIB_OP_TRUEDIV) {
-        dtype = PYIB_DTYPE_F64;
+        dtype = promote(array_dtypes[left], array_dtypes[right]);
+        if (!dtype_float(dtype)) dtype = PYIB_DTYPE_F64;
     } else {
         dtype = promote(array_dtypes[left], array_dtypes[right]);
+    }
+
+    if (dtype == PYIB_DTYPE_BOOL && !op_is_comparison(op)) {
+        if (op == PYIB_OP_SUB) array_fail("array: boolean subtraction is not supported");
+        if (op == PYIB_OP_FLOORDIV || op == PYIB_OP_POW) dtype = PYIB_DTYPE_I8;
     }
 
     /* Nothing may hold a column pointer across this: a fresh row grows the
      * table, and `array_data` among the rest is realloc'd out from under it. */
     int32_t out = array_new_at(dtype, ndim, rows, columns);
+    array_scalars[out] = ndim == 0;
     int64_t size = array_size_at(out);
     /* Exactly the old `left_size == 1 ? 0 : i`, decided once. */
     bool a_scalar = array_size_at(left) == 1;
     bool b_scalar = array_size_at(right) == 1;
 
+    bool simple = (a_scalar || (array_ndims[left] == ndim && array_shapes[left][0] == rows && array_shapes[left][1] == columns)) &&
+                  (b_scalar || (array_ndims[right] == ndim && array_shapes[right][0] == rows && array_shapes[right][1] == columns));
+    if (!simple || dtype == PYIB_DTYPE_F16 || dtype == PYIB_DTYPE_I8 ||
+        (dtype == PYIB_DTYPE_BOOL && !op_is_comparison(op))) {
+        int64_t shape[2] = {rows, columns};
+        for (int64_t i = 0; i < size; i++) {
+            int64_t a = broadcast_index(left, ndim, shape, i);
+            int64_t b = broadcast_index(right, ndim, shape, i);
+            if (dtype == PYIB_DTYPE_I8) {
+                array_set_i64_at(out, i, apply_i64(op, array_get_i64_at(left, a), array_get_i64_at(right, b)));
+            } else if (dtype == PYIB_DTYPE_BOOL) {
+                double x = array_get_at(left, a), y = array_get_at(right, b);
+                array_set_at(out, i, op_is_comparison(op) ? apply_compare(op, x, y) :
+                             op == PYIB_OP_ADD ? (x != 0 || y != 0) : (x != 0 && y != 0));
+            } else {
+                double x = array_get_at(left, a), y = array_get_at(right, b);
+                array_set_at(out, i, dtype == PYIB_DTYPE_F16 ? apply_f16(op, (float)x, (float)y) : apply_f64(op, x, y));
+            }
+        }
+        return out;
+    }
     void *a_owned = NULL;
     void *b_owned = NULL;
     /* `array_new_at` gives a contiguous buffer at offset 0, so the result needs
@@ -1063,7 +1163,7 @@ static int32_t array_binop_at(int32_t left, int32_t right, int32_t op) {
 
 /* One scalar kernel per catalog row; shape/strides/allocation and dtype
  * dispatch belong to this shared implementation, never to a public name. */
-enum UnaryPolicy { UNARY_SAME, UNARY_NUMERIC, UNARY_REAL, UNARY_PREDICATE };
+enum UnaryPolicy { UNARY_SAME, UNARY_NUMERIC, UNARY_REAL, UNARY_PREDICATE, UNARY_SQUARE };
 static const enum UnaryPolicy unary_policies[PYIB_UNARY_COUNT] = {
 #define NUMPY_UNARY_OP(symbol, code, name, policy, real, integral) [code] = UNARY_##policy,
 #define NUMPY_UNARY_ALIAS(name, symbol)
@@ -1094,43 +1194,121 @@ static int64_t unary_integral(int64_t value, int32_t op) {
     }
 }
 
-static int32_t array_unary_at(int32_t id, int32_t op) {
-    /* Validate even an empty input: a zero-trip loop must not mask a bad opcode
-     * or an unsupported promotion. NumPy's bool real-math loops use float16,
-     * and square(bool) uses int8; neither dtype exists in this runtime. */
+/* Half-precision loops evaluate in float32, then round once into the buffer. */
+static float unary_half(float value, int32_t op) {
+#define fabs fabsf
+#define sqrt sqrtf
+#define exp expf
+#define sin sinf
+#define cos cosf
+#define tan tanf
+#define log logf
+#define log10 log10f
+#define floor floorf
+#define ceil ceilf
+    switch (op) {
+#define NUMPY_UNARY_OP(symbol, code, name, policy, real, integral) case code: return (real);
+#define NUMPY_UNARY_ALIAS(name, symbol)
+#include "numpy_unary.def"
+#undef NUMPY_UNARY_OP
+#undef NUMPY_UNARY_ALIAS
+    default: array_fail("array: unknown unary operator"); return 0;
+    }
+#undef fabs
+#undef sqrt
+#undef exp
+#undef sin
+#undef cos
+#undef tan
+#undef log
+#undef log10
+#undef floor
+#undef ceil
+}
+
+static int32_t unary_dtype(int32_t input, int32_t op) {
     if (op < 0 || op >= PYIB_UNARY_COUNT) array_fail("array: unknown unary operator");
     enum UnaryPolicy policy = unary_policies[op];
-    int32_t input_dtype = array_dtypes[id];
-    if (input_dtype == PYIB_DTYPE_BOOL &&
-        (policy == UNARY_REAL || policy == UNARY_NUMERIC)) {
-        array_fail("array: this unary ufunc is not supported on a bool array");
+    if (policy == UNARY_PREDICATE) return PYIB_DTYPE_BOOL;
+    if (input == PYIB_DTYPE_BOOL) {
+        if (policy == UNARY_NUMERIC) array_fail("array: this unary ufunc is not supported on a bool array");
+        if (policy == UNARY_REAL) return PYIB_DTYPE_F16;
+        if (policy == UNARY_SQUARE) return PYIB_DTYPE_I8;
     }
-    int32_t dtype = policy == UNARY_PREDICATE ? PYIB_DTYPE_BOOL :
-                    policy == UNARY_REAL ? PYIB_DTYPE_F64 : input_dtype;
-    /* NumPy normally warns for invalid/divide-by-zero/overflow results. Its
-     * warning/seterr machinery is outside this runtime's subset: refuse that
-     * domain explicitly rather than silently returning a plausible nan/inf.
-     * Preserve the caller's floating environment and ignore ordinary inexact
-     * and underflow flags, as NumPy's default policy does. */
+    if (policy == UNARY_REAL && input == PYIB_DTYPE_I8) return PYIB_DTYPE_F16;
+    if (policy == UNARY_REAL && !dtype_float(input)) return PYIB_DTYPE_F64;
+    return input;
+}
+
+static bool same_kind_cast(int32_t from, int32_t to) {
+    if (dtype_float(from)) return dtype_float(to);
+    if (from == PYIB_DTYPE_BOOL) return true;
+    return to != PYIB_DTYPE_BOOL;
+}
+
+static int32_t unary_into_at(int32_t id, int32_t op, int32_t destination, int32_t mask) {
+    int32_t dtype = unary_dtype(array_dtypes[id], op);
+    int32_t ndim = 0;
+    int64_t shape[2] = {1, 1};
+    broadcast_merge(id, &ndim, shape);
+    if (mask >= 0) {
+        if (array_dtypes[mask] != PYIB_DTYPE_BOOL) array_fail("numpy: where array must have bool dtype (safe casting)");
+        broadcast_merge(mask, &ndim, shape);
+    }
+    if (destination >= 0) {
+        if (array_scalars[destination]) array_fail("numpy: out must be an ndarray, not a NumPy scalar");
+        if (!same_kind_cast(dtype, array_dtypes[destination])) array_fail("numpy: out dtype cannot receive this ufunc result with same_kind casting");
+        broadcast_merge(destination, &ndim, shape);
+        if (array_ndims[destination] != ndim) array_fail("numpy: out shape does not match the broadcast shape");
+        for (int32_t axis = 0; axis < ndim; axis++) {
+            if (array_shapes[destination][axis] != shape[axis]) array_fail("numpy: out shape does not match the broadcast shape");
+        }
+    }
+    /* Compute a temporary before touching out: overlapping input/output/mask
+     * views cannot change a later read. Masked-off kernels never execute. */
+    int32_t result = array_new_at(dtype, ndim, shape[0], ndim == 2 ? shape[1] : 0);
+    int64_t size = array_size_at(result);
+    memset(array_data[result], 0, (size_t)size * array_item_size(dtype));
+    uint8_t *selected = array_alloc((size_t)(size ? size : 1));
+    if (selected == NULL) array_fail("array: out of memory");
     fenv_t environment;
     if (feholdexcept(&environment) != 0) array_fail("array: cannot inspect floating-point status");
-    int32_t out = array_new_at(dtype, array_ndims[id], array_shapes[id][0], array_shapes[id][1]);
-    int64_t size = array_size_at(out);
     for (int64_t i = 0; i < size; i++) {
-        if (dtype == PYIB_DTYPE_I64) {
-            /* Stay in int64 throughout: views and sparse integers above 2**53
-             * must not round through double. Overflow wraps via unsigned math. */
-            array_set_i64_at(out, i, unary_integral(array_get_i64_at(id, i), op));
-        } else if (dtype == PYIB_DTYPE_BOOL && input_dtype != PYIB_DTYPE_F64) {
-            array_set_at(out, i, (double)unary_integral(array_get_i64_at(id, i), op));
+        selected[i] = mask < 0 || array_get_at(mask, broadcast_index(mask, ndim, shape, i)) != 0;
+        if (!selected[i]) continue;
+        int64_t source = broadcast_index(id, ndim, shape, i);
+        if (!dtype_float(dtype) && !dtype_float(array_dtypes[id])) {
+            array_set_i64_at(result, i, unary_integral(array_get_i64_at(id, source), op));
+        } else if (array_dtypes[id] == PYIB_DTYPE_F16 || dtype == PYIB_DTYPE_F16) {
+            array_set_at(result, i, unary_half((float)array_get_at(id, source), op));
         } else {
-            array_set_at(out, i, unary_real(array_get_at(id, i), op));
+            array_set_at(result, i, unary_real(array_get_at(id, source), op));
         }
     }
     int raised = fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
     (void)fesetenv(&environment);
     if (raised) array_fail("array: floating-point warnings from a NumPy ufunc are not supported");
-    return out;
+    if (destination < 0) {
+        array_scalars[result] = ndim == 0;
+        array_free(selected);
+        return result;
+    }
+    if (feholdexcept(&environment) != 0) array_fail("array: cannot inspect floating-point status");
+    for (int64_t i = 0; i < size; i++) {
+        if (!selected[i]) continue;
+        if (dtype_float(dtype)) array_set_at(destination, i, array_get_at(result, i));
+        else array_set_i64_at(destination, i, array_get_i64_at(result, i));
+    }
+    raised = fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
+    (void)fesetenv(&environment);
+    if (raised) array_fail("array: floating-point warnings from a NumPy ufunc are not supported");
+    pyib_array_release(array_id_of(result));
+    array_free(selected);
+    return destination;
+}
+
+static int32_t array_unary_at(int32_t id, int32_t op) {
+    return unary_into_at(id, op, -1, -1);
 }
 
 /* ------------------------------------------------------------ reductions */
@@ -1146,39 +1324,44 @@ static int32_t array_unary_at(int32_t id, int32_t op) {
  */
 #define PYIB_PW_BLOCKSIZE 128
 
-static double pairwise_sum(int32_t id, int64_t start, int64_t count) {
-    if (count < 8) {
-        double total = 0.0;
-        for (int64_t i = 0; i < count; i++) {
-            total += array_get_at(id, start + i);
-        }
-        return total;
-    }
-    if (count <= PYIB_PW_BLOCKSIZE) {
-        double r[8];
-        for (int64_t lane = 0; lane < 8; lane++) {
-            r[lane] = array_get_at(id, start + lane);
-        }
-        int64_t i = 8;
-        for (; i < count - (count % 8); i += 8) {
-            for (int64_t lane = 0; lane < 8; lane++) {
-                r[lane] += array_get_at(id, start + i + lane);
-            }
-        }
-        double total = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]));
-        for (; i < count; i++) {
-            total += array_get_at(id, start + i);
-        }
-        return total;
-    }
-    int64_t half = count / 2;
-    half -= half % 8;
-    return pairwise_sum(id, start, half) + pairwise_sum(id, start + half, count - half);
+#define DEFINE_PAIRWISE_SUM(NAME, TYPE) \
+static TYPE NAME(int32_t id, int64_t start, int64_t count) { \
+    if (count < 8) { \
+        TYPE total = 0.0; \
+        for (int64_t i = 0; i < count; i++) { \
+            total += (TYPE)array_get_at(id, start + i); \
+        } \
+        return total; \
+    } \
+    if (count <= PYIB_PW_BLOCKSIZE) { \
+        TYPE r[8]; \
+        for (int64_t lane = 0; lane < 8; lane++) { \
+            r[lane] = (TYPE)array_get_at(id, start + lane); \
+        } \
+        int64_t i = 8; \
+        for (; i < count - (count % 8); i += 8) { \
+            for (int64_t lane = 0; lane < 8; lane++) { \
+                r[lane] += (TYPE)array_get_at(id, start + i + lane); \
+            } \
+        } \
+        TYPE total = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7])); \
+        for (; i < count; i++) { \
+            total += (TYPE)array_get_at(id, start + i); \
+        } \
+        return total; \
+    } \
+    int64_t half = count / 2; \
+    half -= half % 8; \
+    return NAME(id, start, half) + NAME(id, start + half, count - half); \
 }
+
+DEFINE_PAIRWISE_SUM(pairwise_sum, double)
+DEFINE_PAIRWISE_SUM(pairwise_sum_half, float)
+#undef DEFINE_PAIRWISE_SUM
 
 static double array_sum_at(int32_t id) {
     int64_t size = array_size_at(id);
-    if (array_dtypes[id] != PYIB_DTYPE_F64) {
+    if (array_dtypes[id] != PYIB_DTYPE_F64 && array_dtypes[id] != PYIB_DTYPE_F16) {
         /* An integer sum is exact in any order, so it needs no blocking -- and
          * numpy's integer reduction is a plain loop for the same reason. */
         int64_t total = 0;
@@ -1187,6 +1370,7 @@ static double array_sum_at(int32_t id) {
         }
         return (double)total;
     }
+    if (array_dtypes[id] == PYIB_DTYPE_F16) return (double)(_Float16)pairwise_sum_half(id, 0, size);
     return pairwise_sum(id, 0, size);
 }
 
@@ -1194,6 +1378,10 @@ static double array_mean_at(int32_t id) {
     int64_t size = array_size_at(id);
     if (size == 0) {
         return NAN;
+    }
+    if (array_dtypes[id] == PYIB_DTYPE_F16) {
+        float total = pairwise_sum_half(id, 0, size);
+        return (double)(_Float16)(total / (float)size);
     }
     return array_sum_at(id) / (double)size;
 }
@@ -1253,7 +1441,9 @@ static bool array_all_at(int32_t id) {
 
 /* `(3,)` / `(2, 3)`, for the broadcast message and for `.shape`. */
 static void array_shape_text_at(int32_t id, char *out, size_t cap) {
-    if (array_ndims[id] == 1) {
+    if (array_ndims[id] == 0) {
+        snprintf(out, cap, "()");
+    } else if (array_ndims[id] == 1) {
         snprintf(out, cap, "(%lld,)", (long long)array_shapes[id][0]);
     } else {
         snprintf(out, cap, "(%lld, %lld)", (long long)array_shapes[id][0],
@@ -1277,8 +1467,10 @@ static size_t array_format_at(int32_t id, char *out, size_t cap) {
     int64_t rows = array_shapes[id][0];
     int64_t columns = array_ndims[id] == 1 ? 0 : array_shapes[id][1];
 
+    if (array_ndims[id] == 0) return (size_t)pyib_array_scalar_text(array_id_of(id), false, out, (int32_t)cap);
+    int32_t format_dtype = dtype == PYIB_DTYPE_I8 ? PYIB_DTYPE_I64 : dtype;
     void *values = array_alloc((size_t)(size == 0 ? 1 : size)
-                               * array_item_size(dtype));
+                               * (dtype == PYIB_DTYPE_BOOL ? 1 : 8));
     void *scratch = array_alloc(pyib_array_format_scratch((size_t)size) + 1);
     if (values == NULL || scratch == NULL) {
         array_fail("array: out of memory while printing");
@@ -1286,9 +1478,11 @@ static size_t array_format_at(int32_t id, char *out, size_t cap) {
     for (int64_t i = 0; i < size; i++) {
         switch (dtype) {
         case PYIB_DTYPE_F64:
+        case PYIB_DTYPE_F16:
             ((double *)values)[i] = array_get_at(id, i);
             break;
         case PYIB_DTYPE_I64:
+        case PYIB_DTYPE_I8:
             ((int64_t *)values)[i] = array_get_i64_at(id, i);
             break;
         default:
@@ -1296,7 +1490,7 @@ static size_t array_format_at(int32_t id, char *out, size_t cap) {
             break;
         }
     }
-    size_t needed = pyib_array_format_shaped(dtype, values, rows, columns, scratch, out,
+    size_t needed = pyib_array_format_shaped(format_dtype, values, rows, columns, scratch, out,
                                              cap);
     array_free(values);
     array_free(scratch);
@@ -1422,4 +1616,124 @@ void pyib_array_shape_text(double id, char *out, int32_t cap) {
  * nested in a list, and all of those go through the renderer there. */
 int32_t pyib_array_text(double id, char *out, int32_t cap) {
     return (int32_t)array_format_at(array_index(id), out, (size_t)(cap < 0 ? 0 : cap));
+}
+
+/* Shared cast/0-D boundaries also serve constructors and ndarray methods. */
+double pyib_array_cast(double packed, int32_t dtype) {
+    int32_t id = array_index(packed);
+    int32_t result = array_new_at(dtype, array_ndims[id], array_shapes[id][0], array_shapes[id][1]);
+    for (int64_t i = 0; i < array_size_at(id); i++) {
+        if (dtype_float(array_dtypes[id])) array_set_at(result, i, array_get_at(id, i));
+        else array_set_i64_at(result, i, array_get_i64_at(id, i));
+    }
+    return array_id_of(result);
+}
+
+double pyib_array_unary_into(double id, int32_t op, double out, double where) {
+    return array_id_of(unary_into_at(array_index(id), op, out < 0 ? -1 : array_index(out),
+                                    where < 0 ? -1 : array_index(where)));
+}
+
+bool pyib_array_is_scalar(double id) { return array_scalars[array_index(id)]; }
+
+double pyib_array_scalar_value(double id) {
+    if (array_ndims[array_index(id)] != 0) array_fail("numpy: only 0-D arrays can convert to a Python scalar");
+    return pyib_array_get(id, 0);
+}
+
+/* NumPy scalar str uses shortest round-trip digits, unlike array precision=8.
+ * Half values round-trip to the half buffer, not to their double widening. */
+static void scalar_float_text(double value, bool half, char text[128]) {
+    if (isnan(value)) { strcpy(text, "nan"); return; }
+    if (isinf(value)) { strcpy(text, value < 0 ? "-inf" : "inf"); return; }
+    if (value == 0) { strcpy(text, signbit(value) ? "-0.0" : "0.0"); return; }
+    double magnitude = fabs(value);
+    if (!half) {
+        char digits[18];
+        int32_t decpt;
+        int32_t count = pyib_shortest_float_digits(value, digits, &decpt);
+        digits[count] = 0;
+        char *cursor = text;
+        if (signbit(value)) *cursor++ = '-';
+        if (decpt <= -4 || decpt > 16) {
+            *cursor++ = digits[0];
+            if (count > 1) { *cursor++ = '.'; memcpy(cursor, digits + 1, (size_t)count - 1); cursor += count - 1; }
+            snprintf(cursor, (size_t)(128 - (cursor - text)), "e%+03d", decpt - 1);
+        } else if (decpt <= 0) {
+            *cursor++ = '0'; *cursor++ = '.';
+            for (int32_t i = 0; i < -decpt; i++) *cursor++ = '0';
+            memcpy(cursor, digits, (size_t)count); cursor[count] = 0;
+        } else {
+            for (int32_t i = 0; i < decpt; i++) *cursor++ = i < count ? digits[i] : '0';
+            *cursor++ = '.';
+            if (decpt >= count) *cursor++ = '0';
+            else { memcpy(cursor, digits + decpt, (size_t)(count - decpt)); cursor += count - decpt; }
+            *cursor = 0;
+        }
+        return;
+    }
+    char candidate[64];
+    int digits;
+    for (digits = 1; digits < 6; digits++) {
+        pyib_array_format_half(candidate, sizeof candidate, magnitude, digits - 1, true);
+        if ((_Float16)strtod(candidate, NULL) == (_Float16)magnitude) break;
+    }
+    pyib_array_format_half(candidate, sizeof candidate, magnitude, digits - 1, true);
+    int exponent = atoi(strchr(candidate, 'e') + 1);
+    if (exponent < -4 || exponent >= 3) {
+        *strchr(candidate, 'e') = 0;
+        snprintf(text, 128, "%s%se%+03d", signbit(value) ? "-" : "", candidate, exponent);
+    } else {
+        int precision = digits - 1 - exponent;
+        /* Preserve a short decimal chosen inside an asymmetric interval. */
+        double chosen = strtod(candidate, NULL);
+        if (signbit(value)) chosen = -chosen;
+        snprintf(text, 128, "%.*f", precision > 0 ? precision : 0, chosen);
+        if (!strchr(text, '.')) strcat(text, ".0");
+    }
+
+}
+
+int32_t pyib_array_scalar_text(double packed, bool repr, char *out, int32_t cap) {
+    int32_t id = array_index(packed);
+    int32_t dtype = array_dtypes[id];
+    char scalar[128];
+    if (dtype_float(dtype)) scalar_float_text(array_get_at(id, 0), dtype == PYIB_DTYPE_F16, scalar);
+    else if (dtype == PYIB_DTYPE_BOOL) strcpy(scalar, array_get_at(id, 0) ? "True" : "False");
+    else snprintf(scalar, sizeof scalar, "%lld", (long long)array_get_i64_at(id, 0));
+    if (!repr) return snprintf(out, (size_t)cap, "%s", scalar);
+    const char *name = dtype == PYIB_DTYPE_F64 ? "float64" : dtype == PYIB_DTYPE_F16 ? "float16" :
+                       dtype == PYIB_DTYPE_I64 ? "int64" : dtype == PYIB_DTYPE_I8 ? "int8" : "bool";
+    if (array_scalars[id]) {
+        if (dtype == PYIB_DTYPE_BOOL) return snprintf(out, (size_t)cap, "np.%s_", scalar);
+        return snprintf(out, (size_t)cap, "np.%s(%s)", name, scalar);
+    }
+    /* 0-D ndarray repr uses the ordinary array precision and trailing dot. */
+    char cell[128];
+    unsigned char scratch[256];
+    double real = array_get_at(id, 0);
+    int64_t integral = dtype_float(dtype) ? 0 : array_get_i64_at(id, 0);
+    uint8_t boolean = real != 0;
+    const void *value = dtype_float(dtype) ? (const void *)&real : dtype == PYIB_DTYPE_BOOL ?
+                        (const void *)&boolean : (const void *)&integral;
+    int32_t fmt = dtype == PYIB_DTYPE_I8 ? PYIB_DTYPE_I64 : dtype;
+    pyib_array_format_shaped(fmt, value, 1, 0, scratch, cell, sizeof cell);
+    size_t length = strlen(cell);
+    if (length >= 2) cell[length - 1] = 0;
+    return snprintf(out, (size_t)cap, "array(%s%s%s)", cell + 1,
+                    dtype == PYIB_DTYPE_F16 || dtype == PYIB_DTYPE_I8 ? ", dtype=" : "",
+                    dtype == PYIB_DTYPE_F16 || dtype == PYIB_DTYPE_I8 ? name : "");
+}
+
+double pyib_array_scalar_copy(double packed) {
+    int32_t id = array_index(packed);
+    if (array_ndims[id] != 0) array_fail("numpy: empty-tuple indexing here requires a 0-D value");
+    int32_t result = array_copy_at(id);
+    array_scalars[result] = true;
+    return array_id_of(result);
+}
+
+double pyib_array_item_value(double id) {
+    if (array_size_at(array_index(id)) != 1) array_fail("numpy: item() requires an array of size one");
+    return pyib_array_get(id, 0);
 }

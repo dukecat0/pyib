@@ -15,8 +15,8 @@ full NumPy interface is outside the supported subset.
 
 | Family | Native interface | Where common behavior belongs |
 | --- | --- | --- |
-| Constructors | `pyib_array_new`, `pyib_array_from_list` | Shape validation, dtype inference, allocation |
-| Unary ufuncs | `pyib_numpy_array_operand`, `pyib_array_unary` | Array-like coercion, dtype policy, view traversal, scalar kernel |
+| Constructors | `pyib_numpy_array`, `pyib_numpy_full` | Scalar/sequence coercion, shape validation, dtype selection |
+| Unary ufuncs | `pyib_numpy_unary`, `pyib_array_unary_into` | Coercion, broadcasting, masks, dtype policy, overlap, scalar kernel |
 | Binary operations | `pyib_array_binop` | Existing promotion, broadcasting and typed arithmetic |
 | Reductions | `pyib_array_sum`, `pyib_array_mean`, `pyib_array_extreme` | Accumulation dtype, pairwise order and empty inputs |
 | Views | Slice, row, reshape and transpose descriptors | Strides, aliasing and keeping the owning buffer alive |
@@ -33,9 +33,10 @@ An alias adds a name without adding a kernel.
 
 1. Append one `NUMPY_UNARY_OP` row with the next opcode. Keep existing opcode
    numbers unchanged. Kernels receive one scalar named `value`.
-2. Choose a policy: `SAME` preserves all three dtypes; `NUMERIC` preserves
-   int64/float64 and refuses bool; `REAL` promotes int64 to float64 and refuses
-   bool's unavailable float16 result; `PREDICATE` returns bool.
+2. Choose a policy: `SAME` preserves all five dtypes; `NUMERIC` preserves
+   numeric dtypes and refuses bool; `REAL` promotes bool/int8 to float16 and
+   int64 to float64, preserving floating inputs; `PREDICATE` returns bool.
+   `SQUARE` preserves numeric dtypes and promotes bool to int8.
 3. Supply an integer kernel that never rounds through double. Arithmetic that
    wraps must use unsigned operations, including negation of `INT64_MIN`.
 4. Run the array fuzzer and add compiled examples or refusal cases when the
@@ -49,28 +50,69 @@ operation in this family does not need another Rust emitter or C element loop.
 
 ## Supported interface
 
-Unary calls accept an ndarray, flat numeric list or tuple. An ndarray view
-keeps its strides; a sequence creates an array with NumPy's bool/int64/float64
-inference. Outputs are fresh arrays with the input's logical shape. Kernels
-work on contiguous, strided and transposed 1-D/2-D inputs.
+Unary calls accept Python numeric scalars, ndarrays, and flat numeric lists or
+tuples. Kernels handle contiguous, strided and transposed 0-D/1-D/2-D inputs.
+The five stored dtypes are bool, int8, int64, float16 and float64. Lists infer
+bool/int64/float64 as NumPy does; `array`, `zeros`, `ones` and `.astype` accept
+supported dtype **strings**, such as `dtype="float16"`.
 
 Public names are `negative`, `positive`, `absolute`, `abs`, `sqrt`, `exp`,
 `sin`, `cos`, `tan`, `log`, `log10`, `floor`, `ceil`, `square`, `isfinite`,
-`isnan` and `isinf`. Predicates produce bool arrays; integer-preserving kernels
-retain the full stored int64 value, including wrapping overflow.
+`isnan` and `isinf`. Predicates produce bool. `floor`/`ceil` preserve integer and
+bool dtypes. Real math on bool/int8 produces float16; `square(bool)` produces
+int8. Bool negation/positive remain invalid operations in NumPy. Integer
+arithmetic wraps in its stored width; int64 kernels retain all stored bits.
+Half kernels compute in float32, then round into actual two-byte half buffers.
+Printing uses NumPy 2.5's dtype-specific notation and shortest half decimals.
 
-This is the NumPy 2.5 behavior for the supported dtypes. `floor` and `ceil`
-preserve integer/bool dtypes, while real math on bool generally selects
-float16. `square(bool)` selects int8, and bool negation/positive are invalid.
-The latter combinations receive named refusals because those result dtypes or
-operations are outside the subset. Bool `absolute` and predicates are supported.
+### Scalars and zero dimensions
 
-Scalar/0-D inputs, nested sequences, `out=`, `where=`, dtype/casting overrides,
-ufunc objects as first-class values, and ufunc methods such as `.reduce` remain
-unsupported. Floating-point warning/settings machinery is also unsupported:
-invalid, division-by-zero or overflow flags from a kernel produce a named
-refusal. Ordinary inexact and underflow flags are ignored; the caller's floating
-environment is restored. Quiet NaN/Inf inputs to predicates work normally.
+`np.array(1.0)`, `np.zeros(())`, `np.ones(())` and `.reshape(())` create 0-D
+ndarrays with shape `()`, ndim 0 and size 1. Their `.T` and `.copy()` preserve
+zero dimensions. Empty-tuple indexing (`a[()]`) extracts a NumPy scalar;
+`a[()] = value` writes a 0-D ndarray. `.item()`, `float(...)` and `int(...)`
+extract Python scalars. `len` and ordinary integer indexing of 0-D inputs are
+errors rather than accessing an absent axis.
+
+A unary ufunc's 0-D result is a NumPy scalar unless an ndarray is supplied as
+`out`. Scalars share typed 0-D descriptors internally, preserving dtype,
+shape, numeric operations and scalar `str`/`repr`; scalar class objects and
+NumPy dtype objects are not modeled. Passing an output keeps its ndarray
+identity, including a 0-D output.
+
+### Output buffers and masks
+
+Unary calls support a second positional output or `out=`, including `None`,
+`(array,)` and `(None,)`. `where=` accepts Python numeric scalars, numeric
+sequences, or bool ndarrays. An existing non-bool ndarray mask is refused by
+NumPy's safe-casting rule. Input, mask and output broadcast across trailing
+axes; the output must have the full broadcast shape. Default `same_kind`
+casting allows integer results in floating buffers and narrowing within a kind,
+but forbids floating results in integer/bool buffers.
+
+Masked-off cells never execute their kernel and supplied outputs retain those
+cells' previous values. A temporary result and mask snapshot protect
+input/output/mask overlap, including shifted slices and transposes. Newly
+allocated masked-off cells have unspecified contents in NumPy; pyib initializes
+those cells to zero. Observe only selected cells or supply an initialized out.
+
+```python
+x = np.array([0.0, 1.0, 0.0, 2.0])
+out = np.ones(4)
+result = np.log(x, out=out, where=[False, True, False, True])
+# result is out; zero inputs are never passed to log.
+small = np.square([True, False])       # int8
+half = np.sin([True, False])          # float16
+scalar = np.sin(np.array(1.0))        # shape (), float64
+```
+
+Nested sequences, dimensions above two, ufunc dtype/casting overrides,
+first-class ufunc objects and ufunc methods such as `.reduce` remain unsupported.
+Floating warning/settings machinery is also outside the subset: invalid,
+division-by-zero and overflow from an executed kernel or output conversion
+produce a named refusal. Ordinary inexact/underflow flags are ignored and the
+caller’s floating environment is restored. Quiet NaN/Inf predicates work.
+NumPy 2.5's warning for `where` without explicit `out` is not emitted by pyib.
 
 ## Next families
 
@@ -90,10 +132,13 @@ they should not be squeezed into elementwise kernels.
 
 `tests/numpy_ufuncs.py` checks public imports/aliases, sequence coercion, dtypes,
 predicates, wide integers, views, independent outputs and repeated allocation.
-It runs in the executable and archive/bitcode JIT suite with GC stress.
+`tests/numpy_options.py` adds scalar/0-D extraction, output identity, masks,
+broadcasting, dtype promotion and overlapping views. Both run in the executable
+and archive/bitcode JIT suite with GC stress.
 `tests/fuzz_numpy_arrays.py` exercises every catalog row against NumPy 2.5.2,
-including zero-length inputs, views and transposes, and checks named refusals
-before a zero-trip loop can hide an invalid operation.
+including zero-length inputs, views, transposes and masked outputs. It checks
+all 65,536 half bit patterns as single-element arrays and 0-D values, and checks
+named refusals before a zero-trip loop can hide an invalid operation.
 
 Run with a Python interpreter that has NumPy installed:
 

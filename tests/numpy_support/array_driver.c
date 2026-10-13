@@ -104,6 +104,10 @@ int main(void) {
             int a, op;
             sscanf(rest, "%d %d", &a, &op);
             push(pyib_array_unary(at(a), op));
+        } else if (strcmp(command, "unary_into") == 0) {
+            int a, op, out, mask;
+            sscanf(rest, "%d %d %d %d", &a, &op, &out, &mask);
+            push(pyib_array_unary_into(at(a), op, out < 0 ? -1 : at(out), mask < 0 ? -1 : at(mask)));
         } else if (strcmp(command, "slice") == 0) {
             int a;
             long long start, stop, step;
@@ -161,6 +165,8 @@ int main(void) {
             int32_t dtype = pyib_array_dtype(at(a));
             printf("%s\n", dtype == PYIB_DTYPE_F64  ? "float64"
                            : dtype == PYIB_DTYPE_I64 ? "int64"
+                           : dtype == PYIB_DTYPE_F16 ? "float16"
+                           : dtype == PYIB_DTYPE_I8 ? "int8"
                                                      : "bool");
         } else if (strcmp(command, "size") == 0) {
             int a;

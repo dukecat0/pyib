@@ -514,6 +514,21 @@ runtime_api! {
     // file be compiled and checked against numpy on its own.
     fn pyib_array_from_list(list: F64) -> F64;
     fn pyib_numpy_array_operand(value: F64, tag: I32) -> F64;
+    fn pyib_array_cast(id: F64, dtype: I32) -> F64;
+    fn pyib_array_unary_into(id: F64, op: I32, out: F64, mask: F64) -> F64;
+    fn pyib_numpy_unary(value: F64, tag: I32, op: I32, out: F64, out_tag: I32, mask: F64, where_tag: I32) -> F64;
+    fn pyib_numpy_array(value: F64, tag: I32, dtype: F64, dtype_tag: I32) -> F64;
+    fn pyib_numpy_full(shape: F64, shape_tag: I32, fill: F64, dtype: F64, dtype_tag: I32) -> F64;
+    fn pyib_numpy_reshape(id: F64, shape: F64, tag: I32) -> F64;
+    fn pyib_array_scalar_value(id: F64) -> F64;
+    fn pyib_array_item_value(id: F64) -> F64;
+    fn pyib_array_scalar_copy(id: F64) -> F64;
+    fn pyib_numpy_scalar_number(value: F64, tag: I32) -> F64;
+    fn pyib_numpy_scalar_index(id: F64, index: F64, tag: I32) -> F64;
+    fn pyib_numpy_scalar_set(id: F64, index: F64, tag: I32, value: F64, value_tag: I32) -> Void;
+    fn pyib_numpy_binop_scalar(array: F64, value: F64, tag: I32, op: I32, left: Bool) -> F64;
+    fn pyib_array_scalar_text(id: F64, repr: Bool, out: Ptr, cap: I32) -> I32;
+    fn pyib_array_is_scalar(id: F64) -> Bool;
     fn pyib_array_zeros(count: F64) -> F64;
     fn pyib_array_ones(count: F64) -> F64;
     fn pyib_array_arange(start: F64, stop: F64, step: F64, dtype: I32) -> F64;

@@ -23,15 +23,17 @@
 #include <stdint.h>
 #include <stdio.h>
 
-/* v0 is 1-D and 2-D. Growing this means shape and stride stop being inline
+/* Rank zero through two. Growing this means shape and stride stop being inline
  * pairs, which is the change, not the constant. */
 #define PYIB_ARRAY_MAX_NDIM 2
 
-/* The dtypes, ordered by numpy's promotion: bool loses to int64, int64 loses to
- * float64. `promote` in arrays.c depends on nothing but that order. */
+/* Stable dtype codes. Promotion is an explicit type rule in arrays.c;
+ * float16 and int8 have genuine two-byte and one-byte numeric buffers. */
 #define PYIB_DTYPE_F64 0
 #define PYIB_DTYPE_I64 1
 #define PYIB_DTYPE_BOOL 2
+#define PYIB_DTYPE_F16 3
+#define PYIB_DTYPE_I8 4
 
 /* Binary operators. The comparisons sit above `PYIB_OP_EQ` so one test tells
  * the result-dtype rule which group an operator is in. */
@@ -81,6 +83,23 @@ double pyib_array_linspace(double start, double stop, double count);
 double pyib_array_copy(double id);
 /* NumPy-facing array-like coercion, implemented by array_bridge.c. */
 double pyib_numpy_array_operand(double value, int32_t tag);
+double pyib_array_cast(double id, int32_t dtype);
+double pyib_array_unary_into(double id, int32_t op, double out, double where);
+double pyib_numpy_unary(double value, int32_t tag, int32_t op,
+                        double out, int32_t out_tag, double where, int32_t where_tag);
+double pyib_numpy_array(double value, int32_t tag, double dtype, int32_t dtype_tag);
+double pyib_numpy_full(double shape, int32_t shape_tag, double fill,
+                       double dtype, int32_t dtype_tag);
+double pyib_numpy_reshape(double id, double shape, int32_t tag);
+double pyib_array_scalar_value(double id);
+double pyib_array_item_value(double id);
+double pyib_array_scalar_copy(double id);
+double pyib_numpy_scalar_number(double value, int32_t tag);
+double pyib_numpy_scalar_index(double id, double index, int32_t tag);
+void pyib_numpy_scalar_set(double id, double index, int32_t tag, double value, int32_t value_tag);
+double pyib_numpy_binop_scalar(double array, double value, int32_t tag, int32_t op, bool left);
+int32_t pyib_array_scalar_text(double id, bool repr, char *out, int32_t cap);
+bool pyib_array_is_scalar(double id);
 
 /* Views. Each shares the base's buffer, so a write through one is visible
  * through the other -- which is why the collector marks base through view. */
@@ -117,6 +136,7 @@ void pyib_array_free_all(void);
  * gathers a view's elements (they are not adjacent) and dispatches on dtype.
  * Both return the length the full text needs, like `snprintf`, and write at
  * most `cap` bytes including the NUL. */
+int pyib_array_format_half(char *out, size_t cap, double value, int precision, bool exponential);
 size_t pyib_array_format_scratch(size_t count);
 size_t pyib_array_format_f64(const double *values, size_t count, void *scratch,
                              char *out, size_t cap);

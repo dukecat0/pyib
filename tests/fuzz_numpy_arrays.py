@@ -30,7 +30,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-F64, I64, BOOL = 0, 1, 2
+F64, I64, BOOL, F16, I8 = range(5)
 ADD, SUB, MUL, TRUEDIV, FLOORDIV, POW, EQ, NE, LT, LE, GT, GE = range(12)
 NEG, ABS, SQRT, EXP = range(4)
 
@@ -63,6 +63,7 @@ def build(tmp: Path) -> Path:
             f"-I{ROOT / 'runtime'}",
             str(ROOT / "runtime" / "arrays.c"),
             str(ROOT / "runtime" / "array_format.c"),
+            str(ROOT / "runtime" / "shortest_float.c"),
             str(Path(__file__).parent / "numpy_support" / "array_driver.c"),
             "-lm",
             "-o",
@@ -100,7 +101,7 @@ class Program:
 
     def arange(self, start, stop, step, dtype) -> int:
         self.commands.append(f"arange {start!r} {stop!r} {step!r} {dtype}")
-        kind = {F64: self.np.float64, I64: self.np.int64, BOOL: self.np.bool_}[dtype]
+        kind = {F64: self.np.float64, I64: self.np.int64, BOOL: self.np.bool_, F16: self.np.float16, I8: self.np.int8}[dtype]
         self.values.append(self.np.arange(start, stop, step, dtype=kind))
         return len(self.values) - 1
 
@@ -112,7 +113,7 @@ class Program:
     def fromlist(self, values, dtype) -> int:
         body = " ".join(repr(float(v)) for v in values)
         self.commands.append(f"fromlist {dtype} {len(values)} {body}")
-        kind = {F64: self.np.float64, I64: self.np.int64, BOOL: self.np.bool_}[dtype]
+        kind = {F64: self.np.float64, I64: self.np.int64, BOOL: self.np.bool_, F16: self.np.float16, I8: self.np.int8}[dtype]
         self.values.append(self.np.array(values, dtype=kind))
         return len(self.values) - 1
 
@@ -142,6 +143,19 @@ class Program:
         self.commands.append(f"unary {a} {op}")
         value = self.values[a]
         self.values.append(getattr(self.np, UNARY_NAMES[op])(value))
+        return len(self.values) - 1
+
+    def unary_into(self, a, op, out, mask):
+        self.commands.append(f"unary_into {a} {op} {out} {mask}")
+        destination = self.values[out] if out >= 0 else None
+        where = self.values[mask] if mask >= 0 else True
+        value = getattr(self.np, UNARY_NAMES[op])(self.values[a], out=destination, where=where)
+        self.values.append(value)
+        return len(self.values) - 1
+
+    def zero_dim(self, a):
+        self.commands.append(f"reshape {a} 0 1 0")
+        self.values.append(self.values[a].reshape(()))
         return len(self.values) - 1
 
     # -- views ----------------------------------------------------------------
@@ -419,15 +433,15 @@ def ufunc_programs(np) -> list[Program]:
     rng = random.Random(37)
     programs = []
     for op, name, policy in UNARY_CATALOG:
-        for dtype in (F64, I64, BOOL):
-            if dtype == BOOL and policy in ('REAL', 'NUMERIC'):
+        for dtype in (F64, I64, BOOL, F16, I8):
+            if dtype == BOOL and policy == 'NUMERIC':
                 continue
             for count in (0, 1, 6, 24):
                 p = Program(np)
                 if name in ('sqrt', 'log', 'log10'):
                     values = [rng.randint(1, 20) for _ in range(count)]
                 else:
-                    values = [rng.uniform(-3, 3) if dtype == F64 else rng.randint(-3, 3)
+                    values = [rng.uniform(-3, 3) if dtype in (F64, F16) else rng.randint(-3, 3)
                               for _ in range(count)]
                 source = p.fromlist(values, dtype)
                 operands = [source]
@@ -457,6 +471,52 @@ def ufunc_programs(np) -> list[Program]:
             p.show(result)
             p.dtype(result)
     programs.append(p)
+    return programs
+
+
+def masked_programs(np):
+    programs = []
+    for op, name, policy in UNARY_CATALOG:
+        for dtype in (F64, I64, BOOL, F16, I8):
+            if dtype == BOOL and policy == 'NUMERIC':
+                continue
+            p = Program(np)
+            source = p.fromlist([1, 2, 3, 4, 5, 6], dtype)
+            mask = p.fromlist([True, False, True, False, True, False], BOOL)
+            destination = p.fromlist([9] * 6, F64)
+            result = p.unary_into(source, op, destination, mask)
+            p.show(result)
+            p.show(destination)
+            # One scalar broadcasts to a 2-D output through a column mask.
+            scalar = p.zero_dim(p.fromlist([1], dtype))
+            grid = p.reshape(p.fromlist([7] * 6, F64), 2, 3)
+            column = p.reshape(p.fromlist([True, False], BOOL), 2, 1)
+            result = p.unary_into(scalar, op, grid, column)
+            p.show(result)
+            p.shape(result)
+            # Overlapping views must not change a future kernel input.
+            base = p.fromlist([1, 2, 3, 4, 5, 6], F64)
+            left = p.slice(base, 0, 5, 1)
+            right = p.slice(base, 1, 6, 1)
+            result = p.unary_into(left, op, right, -1)
+            p.show(base)
+            programs.append(p)
+    return programs
+
+
+def half_repr_programs(np):
+    # Every half bit pattern, including signs, subnormals, infinities and NaNs.
+    # Individual cells prove shortest printing; short vectors prove padding.
+    programs = []
+    halves = np.arange(65536, dtype=np.uint16).view(np.float16)
+    for start in range(0, len(halves), 512):
+        p = Program(np)
+        for value in halves[start:start + 512]:
+            original = p.fromlist([float(value)], F16)
+            p.show(original)
+            scalar = p.zero_dim(original)
+            p.show(scalar)
+        programs.append(p)
     return programs
 
 
@@ -517,14 +577,14 @@ def main() -> int:
         print("fuzz_numpy_arrays: numpy not importable; skipped")
         return 0
 
-    programs = fixed_programs(np) + random_programs(np, 3000, seed=11) + ufunc_programs(np)
+    programs = fixed_programs(np) + random_programs(np, 3000, seed=11) + ufunc_programs(np) + masked_programs(np) + half_repr_programs(np)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         binary = build(Path(tmpdir))
         # Validate policy/opcode before a zero-trip loop, not inside its body.
         for command, expected in [
             ('fromlist 0 0\nunary 0 999\n', 'unknown unary operator'),
-            ('fromlist 2 0\nunary 0 4\n', 'not supported on a bool array'),
+            ('fromlist 2 0\nunary 0 0\n', 'not supported on a bool array'),
             ('fromlist 0 1 0\nunary 0 7\n', 'floating-point warnings'),
             ('fromlist 0 1 -1\nunary 0 2\n', 'floating-point warnings'),
             ('fromlist 0 1 1000\nunary 0 3\n', 'floating-point warnings'),
