@@ -1580,6 +1580,7 @@ static size_t array_format_at(int32_t id, char *out, size_t cap) {
     int64_t columns = array_ndims[id] == 1 ? 0 : array_shapes[id][1];
 
     if (array_ndims[id] == 0) return (size_t)pyib_array_scalar_text(array_id_of(id), false, out, (int32_t)cap);
+    if (!size) return (size_t)snprintf(out, cap, "[]");
     int32_t format_dtype = dtype == PYIB_DTYPE_I8 ? PYIB_DTYPE_I64 : dtype;
     void *values = array_alloc((size_t)(size == 0 ? 1 : size)
                                * (dtype == PYIB_DTYPE_BOOL ? 1 : 8));
@@ -2083,3 +2084,287 @@ double pyib_array_stride_at(double packed, int32_t axis) {
 double pyib_array_itemsize(double packed) { return (double)array_item_size(array_dtypes[array_index(packed)]); }
 
 int32_t pyib_array_promote_dtype(int32_t left, int32_t right) { return promote(left, right); }
+
+/* Joining owns shape validation, casting, layout and copying. Stack inserts a
+ * size-one axis into each operand's logical shape; the same copy plan then
+ * serves both families without manufacturing temporary view descriptors. */
+static bool array_cast_allowed(int32_t from, int32_t to, int32_t casting) {
+    if (casting == 4) return true; /* unsafe */
+    if (from == to) return true;
+    if (casting <= 1) return false; /* no/equiv: all stored dtypes are native */
+    if (casting == 3) return same_kind_cast(from, to);
+    if (from == PYIB_DTYPE_BOOL) return true;
+    if (from == PYIB_DTYPE_I8) return to == PYIB_DTYPE_I64 || dtype_float(to);
+    return (from == PYIB_DTYPE_I64 || from == PYIB_DTYPE_F16) && to == PYIB_DTYPE_F64;
+}
+
+static int64_t join_input_extent(int32_t id, int32_t axis, int32_t inserted) {
+    if (axis == inserted) return 1;
+    return array_shapes[id][axis - (inserted >= 0 && axis > inserted)];
+}
+static int64_t join_input_stride(int32_t id, int32_t axis, int32_t inserted) {
+    if (axis == inserted) return 0;
+    return array_strides[id][axis - (inserted >= 0 && axis > inserted)];
+}
+static void join_layout(int32_t result, int32_t count, const int32_t *ids, int32_t inserted) {
+    if (!array_size_at(result)) return;
+    int32_t rank = array_ndims[result], order[PYIB_ARRAY_MAX_NDIM];
+    for (int32_t i = 0; i < rank; i++) order[i] = i;
+    /* Stable stride ordering across all operands. Unit axes are ambiguous;
+     * contradictory layouts keep the C-order preference. */
+    for (int32_t i = 1; i < rank; i++) {
+        int32_t axis = order[i], position = i;
+        for (int32_t j = i - 1; j >= 0; j--) {
+            bool ambiguous = true, swap = false;
+            for (int32_t k = 0; k < count; k++) {
+                if (join_input_extent(ids[k], axis, inserted) == 1 ||
+                    join_input_extent(ids[k], order[j], inserted) == 1) continue;
+                if (llabs(join_input_stride(ids[k], axis, inserted)) <=
+                    llabs(join_input_stride(ids[k], order[j], inserted))) swap = false;
+                else if (ambiguous) swap = true;
+                ambiguous = false;
+            }
+            if (!ambiguous) {
+                if (!swap) break;
+                position = j;
+            }
+        }
+        for (int32_t j = i; j > position; j--) order[j] = order[j - 1];
+        order[position] = axis;
+    }
+    int64_t stride = 1;
+    for (int32_t i = rank - 1; i >= 0; i--) {
+        array_strides[result][order[i]] = stride;
+        stride *= array_shapes[result][order[i]];
+    }
+}
+
+static void array_copy_cell(int32_t target, int64_t position, int32_t source, int64_t index) {
+    int32_t dtype = array_dtypes[source];
+    if (dtype == array_dtypes[target]) {
+        size_t item = array_item_size(dtype);
+        memcpy((unsigned char *)array_data[target] + (size_t)array_element_offset(target, position) * item,
+               (const unsigned char *)array_data[source] + (size_t)array_element_offset(source, index) * item, item);
+    } else if (dtype_float(dtype)) array_set_at(target, position, array_get_at(source, index));
+    else array_set_i64_at(target, position, array_get_i64_at(source, index));
+}
+
+double pyib_array_join(int32_t count, const double *inputs, int32_t axis,
+                       bool stack, int32_t dtype, double destination, int32_t casting) {
+    if (count <= 0) array_fail("numpy: need at least one array to join");
+    if (casting < 0 || casting > 4) array_fail("numpy: invalid casting rule");
+    int32_t *ids = array_alloc((size_t)count * sizeof(int32_t));
+    if (!ids) array_fail("array: out of memory");
+    int32_t promoted = PYIB_DTYPE_BOOL;
+    for (int32_t k = 0; k < count; k++) {
+        ids[k] = array_index(inputs[k]);
+        promoted = promote(promoted, array_dtypes[ids[k]]);
+    }
+    bool flattened = !stack && axis == PYIB_ARRAY_MAX_NDIM;
+    int32_t rank = array_ndims[ids[0]] + (stack ? 1 : 0);
+    if (flattened) rank = 1;
+    if (rank > PYIB_ARRAY_MAX_NDIM) array_fail("numpy: rank exceeds 64 dimensions");
+    if (!flattened) {
+        if (!rank) array_fail("numpy: zero-dimensional arrays cannot be concatenated");
+        if (axis < 0) axis += rank;
+        if (axis < 0 || axis >= rank) array_fail("numpy: join axis is out of bounds");
+    } else axis = 0;
+    int64_t shape[PYIB_ARRAY_MAX_NDIM] = {0};
+    if (!flattened) for (int32_t i = 0; i < rank; i++)
+        shape[i] = join_input_extent(ids[0], i, stack ? axis : -1);
+    shape[axis] = 0;
+    for (int32_t k = 0; k < count; k++) {
+        if (!flattened) {
+            if (array_ndims[ids[k]] + (stack ? 1 : 0) != rank)
+                array_fail("numpy: joined arrays must have the same number of dimensions");
+            for (int32_t i = 0; i < rank; i++) if (i != axis &&
+                join_input_extent(ids[k], i, stack ? axis : -1) != shape[i])
+                array_fail("numpy: joined array shapes must match outside the join axis");
+        }
+        int64_t width = flattened ? array_size_at(ids[k]) : stack ? 1 : array_shapes[ids[k]][axis];
+        if (shape[axis] > INT64_MAX - width) array_fail("array: joined shape is too large");
+        shape[axis] += width;
+    }
+    int32_t out = destination < 0 ? -1 : array_index(destination);
+    if (out >= 0 && dtype >= 0) array_fail("numpy: dtype and out cannot be provided together");
+    if (out >= 0 && (array_scalars[out] || array_ndims[out] != rank ||
+        memcmp(array_shapes[out], shape, (size_t)rank * sizeof(int64_t))))
+        array_fail("numpy: join out shape must match the result");
+    int32_t wanted = out >= 0 ? array_dtypes[out] : dtype < 0 ? promoted : dtype;
+    for (int32_t k = 0; k < count; k++) if (!array_cast_allowed(array_dtypes[ids[k]], wanted, casting))
+        array_fail("numpy: join input cannot cast under the requested casting rule");
+    int32_t result = array_new_shape_at(wanted, rank, shape);
+    if (!flattened) join_layout(result, count, ids, stack ? axis : -1);
+    int64_t inner = 1, offset = 0;
+    for (int32_t i = axis + 1; i < rank; i++) inner *= shape[i];
+    /* NumPy writes operands sequentially: later operands may observe an
+     * earlier write through out. Gather each operand before its own writes,
+     * preserving overlap within that operand and casting directly to out. */
+    fenv_t environment;
+    if (feholdexcept(&environment) != 0) array_fail("array: cannot inspect floating-point status");
+    for (int32_t k = 0; k < count; k++) {
+        int64_t width = flattened ? array_size_at(ids[k]) : stack ? 1 : array_shapes[ids[k]][axis];
+        int64_t block = width * inner, size = array_size_at(ids[k]);
+        for (int64_t i = 0; i < size; i++) {
+            int64_t target = (i / block) * shape[axis] * inner + offset * inner + i % block;
+            array_copy_cell(result, target, ids[k], i);
+        }
+        if (out >= 0) for (int64_t i = 0; i < size; i++) {
+            int64_t target = (i / block) * shape[axis] * inner + offset * inner + i % block;
+            array_copy_cell(out, target, result, target);
+        }
+        offset += width;
+    }
+    int raised = fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
+    (void)fesetenv(&environment);
+    if (raised) array_fail("numpy: floating-point warnings from join casting are not supported");
+    array_free(ids);
+    if (out < 0) return array_id_of(result);
+    pyib_array_release(array_id_of(result));
+    return destination;
+}
+
+/* Core dimensions are contracted; only the preceding batch dimensions
+ * broadcast. Vectors omit their corresponding result axis. Walking logical
+ * indices keeps slices and transposes on the same kernel as owned arrays. */
+static int64_t matmul_batch_index(int32_t id, int32_t batch_rank,
+                                   const int64_t *shape, int64_t index) {
+    int32_t input_rank = array_ndims[id] > 1 ? array_ndims[id] - 2 : 0;
+    int64_t result = 0, stride = 1;
+    for (int32_t axis = batch_rank - 1; axis >= 0; axis--) {
+        int64_t coordinate = index % shape[axis];
+        index /= shape[axis];
+        int32_t input_axis = axis - (batch_rank - input_rank);
+        if (input_axis >= 0) {
+            int64_t extent = array_shapes[id][input_axis];
+            if (extent != 1) result += coordinate * stride;
+            stride *= extent;
+        }
+    }
+    return result;
+}
+
+static void matmul_layout(int32_t result, int32_t a, int32_t b, int32_t batch_rank) {
+    if (!array_size_at(result)) return;
+    int32_t order[PYIB_ARRAY_MAX_NDIM], inputs[2] = {a, b};
+    for (int32_t i = 0; i < batch_rank; i++) order[i] = batch_rank - 1 - i;
+    /* The core matrix stays row-major. Gufunc loop dimensions retain the
+     * common batch stride order, with C-order for ambiguous/conflicting axes. */
+    for (int32_t i = 1; i < batch_rank; i++) {
+        int32_t axis = order[i], position = i;
+        for (int32_t j = i - 1; j >= 0; j--) {
+            bool ambiguous = true, swap = false;
+            for (int32_t k = 0; k < 2; k++) {
+                int32_t id = inputs[k], rank = array_ndims[id] > 1 ? array_ndims[id] - 2 : 0;
+                int32_t x = axis - (batch_rank - rank), y = order[j] - (batch_rank - rank);
+                if (x < 0 || y < 0 || array_shapes[id][x] == 1 || array_shapes[id][y] == 1) continue;
+                if (llabs(array_strides[id][y]) <= llabs(array_strides[id][x])) swap = false;
+                else if (ambiguous) swap = true;
+                ambiguous = false;
+            }
+            if (!ambiguous) { if (!swap) break; position = j; }
+        }
+        for (int32_t j = i; j > position; j--) order[j] = order[j - 1];
+        order[position] = axis;
+    }
+    int64_t stride = 1;
+    for (int32_t i = array_ndims[result] - 1; i >= batch_rank; i--) {
+        array_strides[result][i] = stride; stride *= array_shapes[result][i];
+    }
+    for (int32_t i = 0; i < batch_rank; i++) {
+        array_strides[result][order[i]] = stride; stride *= array_shapes[result][order[i]];
+    }
+}
+
+double pyib_array_matmul(double left, double right, double destination, int32_t dtype, int32_t casting) {
+    int32_t a = array_index(left), b = array_index(right);
+    int32_t ar = array_ndims[a], br = array_ndims[b];
+    if (!ar || !br) array_fail("numpy: matmul inputs must have at least one dimension");
+    if (casting < 0 || casting > 4) array_fail("numpy: invalid casting rule");
+    int64_t k = array_shapes[a][ar - 1];
+    if (k != array_shapes[b][br > 1 ? br - 2 : 0])
+        array_fail("numpy: matmul contraction dimensions must match");
+    int64_t rows = ar > 1 ? array_shapes[a][ar - 2] : 1;
+    int64_t columns = br > 1 ? array_shapes[b][br - 1] : 1;
+    int32_t ab = ar > 1 ? ar - 2 : 0, bb = br > 1 ? br - 2 : 0;
+    int32_t batch_rank = ab > bb ? ab : bb, core_rank = (ar > 1) + (br > 1);
+    int32_t out = destination < 0 ? -1 : array_index(destination);
+    int64_t shape[PYIB_ARRAY_MAX_NDIM] = {0};
+    if (out >= 0) {
+        if (array_scalars[out]) array_fail("numpy: matmul out must be an ndarray");
+        if (array_ndims[out] < batch_rank + core_rank)
+            array_fail("numpy: matmul out shape cannot reduce batch or core dimensions");
+        batch_rank = array_ndims[out] - core_rank;
+        memcpy(shape, array_shapes[out], sizeof shape);
+        if ((ar > 1 && shape[batch_rank] != rows) ||
+            (br > 1 && shape[batch_rank + (ar > 1)] != columns))
+            array_fail("numpy: matmul out core shape must match the result");
+    }
+    int32_t rank = batch_rank + core_rank;
+    if (rank > PYIB_ARRAY_MAX_NDIM) array_fail("numpy: rank exceeds 64 dimensions");
+    for (int32_t axis = 0; axis < batch_rank; axis++) {
+        int32_t aa = axis - (batch_rank - ab), ba = axis - (batch_rank - bb);
+        int64_t x = aa < 0 ? 1 : array_shapes[a][aa], y = ba < 0 ? 1 : array_shapes[b][ba];
+        if (x != y && x != 1 && y != 1) array_fail("numpy: matmul batch dimensions cannot broadcast");
+        int64_t extent = x == 1 ? y : x;
+        if (out >= 0) {
+            if (extent != 1 && extent != shape[axis]) array_fail("numpy: matmul out batch shape cannot broadcast");
+        } else shape[axis] = extent;
+    }
+    if (ar > 1) shape[batch_rank] = rows;
+    if (br > 1) shape[batch_rank + (ar > 1)] = columns;
+    int32_t wanted = dtype < 0 ? promote(array_dtypes[a], array_dtypes[b]) : dtype;
+    if (!array_cast_allowed(array_dtypes[a], wanted, casting) ||
+        !array_cast_allowed(array_dtypes[b], wanted, casting))
+        array_fail("numpy: matmul input cannot cast under the requested casting rule");
+    if (out >= 0 && !array_cast_allowed(wanted, array_dtypes[out], casting))
+        array_fail("numpy: matmul output cannot cast under the requested casting rule");
+    fenv_t environment;
+    if (feholdexcept(&environment) != 0) array_fail("array: cannot inspect floating-point status");
+    /* Resolve the computation dtype independently of out. Cast before the
+     * multiply, so half rounding and unsafe integer casts affect each input. */
+    int32_t original_a = a, original_b = b;
+    bool cast_a = array_dtypes[a] != wanted, cast_b = array_dtypes[b] != wanted;
+    if (cast_a) a = array_index(pyib_array_cast(left, wanted));
+    if (cast_b) b = array_index(pyib_array_cast(right, wanted));
+    int32_t result = array_new_shape_at(wanted, rank, shape);
+    if (out < 0) matmul_layout(result, original_a, original_b, batch_rank);
+    array_scalars[result] = rank == 0 && out < 0;
+    for (int64_t cell = 0; cell < array_size_at(result); cell++) {
+        int64_t column = cell % columns, row = (cell / columns) % rows;
+        int64_t batch = cell / columns / rows;
+        int64_t ai = (matmul_batch_index(a, batch_rank, shape, batch) * rows + row) * k;
+        int64_t bi = matmul_batch_index(b, batch_rank, shape, batch) * k * columns + column;
+        if (dtype_float(wanted)) {
+            double total = 0;
+            float half_total = 0;
+            for (int64_t j = 0; j < k; j++) {
+                double x = array_get_at(a, ai + j), y = array_get_at(b, bi + j * columns);
+                if (wanted == PYIB_DTYPE_F16) half_total += (float)x * (float)y;
+                else total += x * y;
+            }
+            array_set_at(result, cell, wanted == PYIB_DTYPE_F16 ? (double)half_total : total);
+        } else {
+            uint64_t total = 0;
+            for (int64_t j = 0; j < k; j++) {
+                uint64_t x = (uint64_t)array_get_i64_at(a, ai + j), y = (uint64_t)array_get_i64_at(b, bi + j * columns);
+                if (wanted == PYIB_DTYPE_BOOL) { if (x && y) { total = 1; break; } }
+                else total += x * y; /* Defined modular integer arithmetic. */
+            }
+            int64_t bits;
+            memcpy(&bits, &total, sizeof bits);
+            array_set_i64_at(result, cell, bits);
+        }
+    }
+    /* Complete the contraction before touching out, including across batches. */
+    if (out >= 0) for (int64_t cell = 0; cell < array_size_at(result); cell++)
+        array_copy_cell(out, cell, result, cell);
+    int raised = fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
+    (void)fesetenv(&environment);
+    if (raised) array_fail("numpy: floating-point warnings from matmul are not supported");
+    if (cast_a) pyib_array_release(array_id_of(a));
+    if (cast_b) pyib_array_release(array_id_of(b));
+    if (out < 0) return array_id_of(result);
+    pyib_array_release(array_id_of(result));
+    return destination;
+}

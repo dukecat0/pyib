@@ -50,6 +50,8 @@ FIXTURES = (
     "numpy_binary.py",
     "numpy_reductions.py",
     "numpy_ndim.py",
+    "numpy_join.py",
+    "numpy_matmul.py",
     "re_module.py",
     "sys_argv_time.py",
     "test_argparse.py",
@@ -348,6 +350,69 @@ print(x, shifted(-17, 3), shifted(5, 1000), 0 << 1000)
             ("np.sum(np.ones((2, 3, 4)), axis=(1, 1))", b'duplicate reduction axis'),
             ("np.sum(np.ones((2, 3, 4)), axis=1, out=np.zeros((2, 3)))", b'out shape'),
             ("np.min(np.zeros((2, 0, 3)), axis=1)", b'zero-size'),
+        ]
+        for expression, diagnostic in sources:
+            source = 'import numpy as np\nprint(' + expression + ')\n'
+            for (frontend, mode), actual in self.numeric_modes(source, ("bytecode",)):
+                with self.subTest(expression=expression, mode=mode):
+                    self.assertNotEqual(actual.returncode, 0)
+                    self.assertIn(diagnostic, actual.stderr.lower())
+                    self.assertNotIn(b'internal error', actual.stderr)
+
+    def test_numpy_join_contract_refusals(self):
+        sources = [
+            ("np.concatenate([])", b'at least one array'),
+            ("np.stack(1)", b'sequence of arrays'),
+            ("np.stack(np.array(1))", b'cannot iterate a 0-d'),
+            ("np.concatenate([1, 2])", b'zero-dimensional'),
+            ("np.stack([[1, 2], [3]])", b'shapes must match'),
+            ("np.concatenate([np.zeros((2, 3)), np.zeros(3)])", b'number of dimensions'),
+            ("np.concatenate([np.zeros((2, 3)), np.zeros((2, 4))])", b'shapes must match'),
+            ("np.stack([[1], [2]], axis=None)", b'axis needs an integer'),
+            ("np.stack([[1], [2]], axis=2)", b'axis is out of bounds'),
+            ("np.concatenate([[1], [2]], axis=True)", b'axis needs an integer'),
+            ("np.stack([[1], [2]], out=np.zeros(3))", b'out shape'),
+            ("np.concatenate([[1], [2]], out=(np.zeros(2),))", b'out needs an ndarray'),
+            ("np.concatenate([[1], [2]], out=np.zeros(2), dtype=np.float64)", b'dtype and out'),
+            ("np.concatenate([[1.0]], dtype=np.int64)", b'casting rule'),
+            ("np.stack([[1]], dtype=np.float64, casting='no')", b'casting rule'),
+            ("np.stack([[1]], casting='sometimes')", b'invalid casting'),
+            ("np.stack([[1]], casting=None)", b'casting needs'),
+            ("np.stack([[1]], 0, axis=0)", b'multiple values'),
+            ("np.stack([np.ones((1,)*64)])", b'rank exceeds'),
+        ]
+        for expression, diagnostic in sources:
+            source = 'import numpy as np\nprint(' + expression + ')\n'
+            for (frontend, mode), actual in self.numeric_modes(source, ("bytecode",)):
+                with self.subTest(expression=expression, mode=mode):
+                    self.assertNotEqual(actual.returncode, 0)
+                    self.assertIn(diagnostic, actual.stderr.lower())
+                    self.assertNotIn(b'internal error', actual.stderr)
+
+    def test_numpy_matmul_contract_refusals(self):
+        sources = [
+            ("np.matmul()", b'takes between 2 and 3 arguments'),
+            ("np.matmul(1, [1])", b'at least one dimension'),
+            ("np.array(1) @ np.array([1])", b'at least one dimension'),
+            ("np.matmul([1, 2], [1])", b'contraction dimensions'),
+            ("np.ones((2, 3, 4)) @ np.ones((3, 4, 2))", b'batch dimensions'),
+            ("np.matmul(np.ones((2, 3)), np.ones((3, 4)), out=np.zeros((2, 3)))", b'out core shape'),
+            ("np.matmul(np.ones((2, 3, 4)), np.ones((4, 2)), out=np.zeros((3, 2)))", b'out shape'),
+            ("np.matmul(np.ones((2, 3, 4)), np.ones((4, 2)), out=np.zeros((3, 3, 2)))", b'out batch shape'),
+            ("np.matmul([1.0], [1.0], out=np.zeros((), dtype=np.int64))", b'casting rule'),
+            ("np.matmul([1.0], [1.0], dtype=np.int8)", b'casting rule'),
+            ("np.matmul([1], [1], dtype=np.float64, casting='no')", b'casting rule'),
+            ("np.matmul([1], [1], casting='bad')", b'invalid casting'),
+            ("np.matmul([1], [1], casting=None)", b'casting needs'),
+            ("np.matmul([1], [1], out=(None, None))", b'exactly one entry'),
+            ("np.matmul([1], [1], out=[0])", b'out must be'),
+            ("np.matmul([1], [1], out=np.int64(0))", b'out must be an ndarray'),
+            ("np.matmul([1], [1], None, out=None)", b'multiple values'),
+            ("np.matmul([1], [1], where=True)", b'where'),
+            ("np.matmul([1], [1], dtype=np.dtype('float32'))", b'unsupported dtype'),
+            ("np.matmul([float('inf')], [0.0])", b'floating-point warnings'),
+            ("np.matmul([1e300], [1e300])", b'floating-point warnings'),
+            ("2 @ 3", b'@'),
         ]
         for expression, diagnostic in sources:
             source = 'import numpy as np\nprint(' + expression + ')\n'

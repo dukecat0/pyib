@@ -426,6 +426,7 @@ impl Lowerer {
                     hir::BinOp::InPlace(s) => BinOp::from_symbol(s).unwrap(),
                     hir::BinOp::Sub => BinOp::Sub,
                     hir::BinOp::Mul => BinOp::Mul,
+                    hir::BinOp::MatMul => BinOp::MatMul,
                     hir::BinOp::TrueDiv => BinOp::TrueDiv,
                     hir::BinOp::FloorDiv => BinOp::FloorDiv,
                     hir::BinOp::Mod => BinOp::Mod,

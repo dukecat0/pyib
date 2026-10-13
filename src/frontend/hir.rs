@@ -127,6 +127,7 @@ pub enum BinOp {
     Add,
     Sub,
     Mul,
+    MatMul,
     TrueDiv,
     FloorDiv,
     Mod,

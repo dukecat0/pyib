@@ -78,6 +78,7 @@ double pyib_array_new(int32_t dtype, int32_t ndim, double rows, double columns);
 double pyib_array_stride_at(double id, int32_t axis);
 double pyib_array_itemsize(double id);
 int32_t pyib_array_promote_dtype(int32_t left, int32_t right);
+double pyib_array_matmul(double left, double right, double out, int32_t dtype, int32_t casting);
 double pyib_array_new_shape(int32_t dtype, int32_t ndim, const int64_t *shape);
 double pyib_array_reshape_shape(double id, int32_t ndim, const int64_t *shape);
 double pyib_array_index_tuple(double id, int32_t count, const int64_t *indices);
@@ -119,6 +120,10 @@ double pyib_array_transpose(double id);
 double pyib_array_reduce(double id, int32_t op, int32_t axis_count, const int64_t *axes, bool keepdims, int32_t dtype, double out);
 double pyib_numpy_reduce(double value, int32_t tag, int32_t op, double axis, int32_t axis_tag, double keepdims, int32_t keepdims_tag, double dtype, int32_t dtype_tag, double out, int32_t out_tag);
 double pyib_array_binop(double left, double right, int32_t op);
+/* axis=MAX_NDIM means flatten for concatenate; dtype=-1 means infer.
+ * casting codes: no, equiv, safe, same_kind, unsafe. Inputs are packed ids. */
+double pyib_array_join(int32_t count, const double *inputs, int32_t axis, bool stack, int32_t dtype, double out, int32_t casting);
+double pyib_numpy_join(double values, int32_t tag, bool stack, double axis, int32_t axis_tag, double out, int32_t out_tag, double dtype, int32_t dtype_tag, double casting, int32_t casting_tag);
 double pyib_array_binary_into(double left, double right, int32_t op, double out, double mask);
 double pyib_numpy_binary(double left, int32_t left_tag, double right, int32_t right_tag, int32_t op, double out, int32_t out_tag, double mask, int32_t mask_tag);
 double pyib_array_unary(double id, int32_t op);

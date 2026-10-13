@@ -526,6 +526,8 @@ runtime_api! {
     fn pyib_array_cast(id: F64, dtype: I32) -> F64;
     fn pyib_array_unary_into(id: F64, op: I32, out: F64, mask: F64) -> F64;
     fn pyib_numpy_unary(value: F64, tag: I32, op: I32, out: F64, out_tag: I32, mask: F64, where_tag: I32) -> F64;
+    fn pyib_numpy_join(values: F64, tag: I32, stack: Bool, axis: F64, axis_tag: I32, out: F64, out_tag: I32, dtype: F64, dtype_tag: I32, casting: F64, casting_tag: I32) -> F64;
+    fn pyib_numpy_matmul(left: F64, left_tag: I32, right: F64, right_tag: I32, out: F64, out_tag: I32, dtype: F64, dtype_tag: I32, casting: F64, casting_tag: I32) -> F64;
     fn pyib_numpy_array(value: F64, tag: I32, dtype: F64, dtype_tag: I32) -> F64;
     fn pyib_numpy_full(shape: F64, shape_tag: I32, fill: F64, dtype: F64, dtype_tag: I32) -> F64;
     fn pyib_numpy_reshape(id: F64, shape: F64, tag: I32) -> F64;

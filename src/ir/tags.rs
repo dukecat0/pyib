@@ -963,6 +963,7 @@ pub(crate) fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
         // `==` does not give a bool. One array operand is enough: the other
         // broadcasts, which is what makes `a * 2` an array.
         _ if lhs == Tag::Array || rhs == Tag::Array => Tag::Array,
+        BinOp::MatMul => Tag::Top,
         // A complex operand makes the result a complex -- `z * 2` included,
         // where the number side is coerced the way CPython's arithmetic does.
         // Ops that have no complex meaning (`%`, `//`, the bitwise set) claim

@@ -12,6 +12,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <math.h>
 #include <string.h>
 
@@ -338,4 +339,81 @@ double pyib_numpy_astype(double value, double dtype, int32_t tag) {
     double scalar = pyib_array_scalar_copy(result);
     pyib_array_release(result);
     return scalar;
+}
+
+static int32_t numpy_casting(double casting, int32_t casting_tag) {
+    if (casting_tag != PYIB_TAG_STRING) pyib_array_trap("numpy: casting needs a rule name");
+    const char *rule = pyib_str_buffer(casting);
+    int32_t mode = !strcmp(rule, "no") ? 0 : !strcmp(rule, "equiv") ? 1 : !strcmp(rule, "safe") ? 2 :
+                   !strcmp(rule, "same_kind") ? 3 : !strcmp(rule, "unsafe") ? 4 : -1;
+    if (mode < 0) pyib_array_trap("numpy: invalid casting rule");
+    return mode;
+}
+
+double pyib_numpy_matmul(double left, int32_t left_tag, double right, int32_t right_tag,
+                         double out, int32_t out_tag, double dtype, int32_t dtype_tag,
+                         double casting, int32_t casting_tag) {
+    if (out_tag == PYIB_TAG_TUPLE) {
+        int32_t tuple = pyib_list_index(out);
+        if (pyib_list_lengths[tuple] != 1) pyib_array_trap("numpy: out tuple must have exactly one entry");
+        out_tag = pyib_list_tag_ptrs[tuple][0]; out = pyib_list_value_ptrs[tuple][0];
+    }
+    if (out_tag != PYIB_TAG_NONE && out_tag != PYIB_TAG_ARRAY) pyib_array_trap("numpy: matmul out must be an ndarray or None");
+    int32_t wanted = pyib_numpy_dtype_code(dtype, dtype_tag, -1), mode = numpy_casting(casting, casting_tag);
+    double a = pyib_numpy_array_operand(left, left_tag), b = pyib_numpy_array_operand(right, right_tag);
+    double result = pyib_array_matmul(a, b, out_tag == PYIB_TAG_NONE ? -1 : out, wanted, mode);
+    if (left_tag != PYIB_TAG_ARRAY) pyib_array_release(a);
+    if (right_tag != PYIB_TAG_ARRAY) pyib_array_release(b);
+    return result;
+}
+
+/* A sequence of array-like operands, or a single ndarray interpreted as a
+ * sequence along its leading axis, as NumPy's join functions do. */
+double pyib_numpy_join(double values, int32_t tag, bool stack,
+                       double axis, int32_t axis_tag, double out, int32_t out_tag,
+                       double dtype, int32_t dtype_tag, double casting, int32_t casting_tag) {
+    int32_t count, list = -1;
+    if (tag == PYIB_TAG_ARRAY) {
+        if (!pyib_array_ndim(values)) pyib_array_trap("numpy: cannot iterate a 0-D join input");
+        double extent = pyib_array_shape_at(values, 0);
+        if (extent > INT32_MAX) pyib_array_trap("numpy: too many join inputs");
+        count = (int32_t)extent;
+    } else if (tag == PYIB_TAG_LIST || tag == PYIB_TAG_TUPLE) {
+        list = pyib_list_index(values);
+        count = pyib_list_lengths[list];
+    } else { pyib_array_trap("numpy: join needs a sequence of arrays"); return 0; }
+    if (!count) pyib_array_trap("numpy: need at least one array to join");
+    int32_t join_axis;
+    if (axis_tag == PYIB_TAG_NONE && !stack) join_axis = PYIB_ARRAY_MAX_NDIM;
+    else {
+        if (axis_tag == PYIB_TAG_ARRAY) {
+            int32_t kind = pyib_array_dtype(axis);
+            if (kind != PYIB_DTYPE_I8 && kind != PYIB_DTYPE_I64) pyib_array_trap("numpy: join axis needs an integer");
+            axis = pyib_array_scalar_value(axis); axis_tag = PYIB_TAG_INT;
+        }
+        if (stack && axis_tag == PYIB_TAG_BOOL) axis_tag = PYIB_TAG_INT;
+        if (axis_tag != PYIB_TAG_INT || axis < -PYIB_ARRAY_MAX_NDIM || axis >= PYIB_ARRAY_MAX_NDIM)
+            pyib_array_trap("numpy: join axis needs an integer within the supported rank");
+        join_axis = (int32_t)axis;
+    }
+    if (out_tag != PYIB_TAG_NONE && out_tag != PYIB_TAG_ARRAY) pyib_array_trap("numpy: join out needs an ndarray");
+    int32_t wanted = pyib_numpy_dtype_code(dtype, dtype_tag, -1);
+    int32_t mode = numpy_casting(casting, casting_tag);
+    double *inputs = malloc((size_t)count * sizeof(double));
+    bool *owned = malloc((size_t)count * sizeof(bool));
+    if (!inputs || !owned) pyib_array_trap("numpy: out of memory joining arrays");
+    for (int32_t k = 0; k < count; k++) {
+        if (list < 0) {
+            inputs[k] = pyib_array_ndim(values) == 1 ? pyib_array_scalar_element(values, (double)k) : pyib_array_row(values, (double)k);
+            owned[k] = true;
+        } else {
+            int32_t item_tag = pyib_list_tag_ptrs[list][k];
+            inputs[k] = pyib_numpy_array_operand(pyib_list_value_ptrs[list][k], item_tag);
+            owned[k] = item_tag != PYIB_TAG_ARRAY;
+        }
+    }
+    double result = pyib_array_join(count, inputs, join_axis, stack, wanted, out_tag == PYIB_TAG_NONE ? -1 : out, mode);
+    for (int32_t k = 0; k < count; k++) if (owned[k]) pyib_array_release(inputs[k]);
+    free(inputs); free(owned);
+    return result;
 }

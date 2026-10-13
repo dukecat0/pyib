@@ -100,6 +100,21 @@ int main(void) {
             int a, b, op;
             sscanf(rest, "%d %d %d", &a, &b, &op);
             push(pyib_array_binop(at(a), at(b), op));
+        } else if (strcmp(command, "matmul") == 0) {
+            int a, b, dtype, out, casting;
+            sscanf(rest, "%d %d %d %d %d", &a, &b, &dtype, &out, &casting);
+            push(pyib_array_matmul(at(a), at(b), out < 0 ? -1 : at(out), dtype, casting));
+        } else if (strcmp(command, "join") == 0) {
+            int count, axis, stack_mode, dtype, out, casting, consumed;
+            sscanf(rest, "%d %d %d %d %d %d%n", &count, &axis, &stack_mode, &dtype, &out, &casting, &consumed);
+            if (count < 0 || count > MAX_ARRAYS) return 1;
+            double inputs[MAX_ARRAYS];
+            const char *cursor = rest + consumed;
+            for (int i = 0; i < count; i++) {
+                int index, step; sscanf(cursor, "%d%n", &index, &step);
+                cursor += step; inputs[i] = at(index);
+            }
+            push(pyib_array_join(count, inputs, axis, stack_mode != 0, dtype, out < 0 ? -1 : at(out), casting));
         } else if (strcmp(command, "binary_into") == 0) {
             int a, b, op, out, mask;
             sscanf(rest, "%d %d %d %d %d", &a, &b, &op, &out, &mask);

@@ -19,6 +19,8 @@ full NumPy interface is outside the supported subset.
 | Unary ufuncs | `pyib_numpy_unary`, `pyib_array_unary_into` | Coercion, broadcasting, masks, dtype policy, overlap, scalar kernel |
 | Binary ufuncs | `pyib_numpy_binary`, `pyib_array_binary_into` | Scalar strength, promotion, broadcasting, masks, overlap and typed arithmetic |
 | Reductions | `pyib_numpy_reduce`, `pyib_array_reduce` | Axis plan, retained dimensions, accumulation order/dtype, output and empty inputs |
+| Array joins | `pyib_numpy_join`, `pyib_array_join` | Axis plan, shapes, promotion, casting, layout and sequential output writes |
+| Matrix products | `pyib_numpy_matmul`, `pyib_array_matmul` | Core contraction, vector axes, batch broadcasting, calculation dtype and buffered output |
 | Views | Slice, row, reshape and transpose descriptors | Strides, aliasing and keeping the owning buffer alive |
 
 Unary operations now have one executable catalog:
@@ -162,10 +164,73 @@ empty dimensions. Array text retains NumPy's spacing, row wrapping and corner
 summaries at higher ranks.
 
 Structured, complex, object, float32 and other stored dtypes, newaxis/ellipsis,
-tuple slices, fancy indexing, custom transpose permutations, matrix operations,
-concatenation, and reductions with `initial`/`where` remain future families.
+tuple slices, fancy indexing, custom transpose permutations, other linear algebra,
+and reductions with `initial`/`where` remain future families.
 Their shape or iterator behavior should get a dedicated shared operation rather
 than be squeezed into elementwise kernels.
+
+## Array joins
+
+`np.concatenate` (alias `np.concat`) joins along an existing axis;
+`np.stack` inserts a new axis. Both accept lists/tuples of array-like inputs or
+an ndarray interpreted as a sequence along its leading axis. Stack accepts
+scalar inputs. Concatenate accepts `axis=None` to flatten all inputs in logical
+C order, including scalars. Ordinary axes may be negative; shapes must match
+outside the join axis, and stack inputs must have identical shapes.
+
+Both support a positional/keyword `axis` and `out`, plus keyword-only `dtype`
+and `casting`. An output must have exactly the resulting shape and preserves
+its identity and strides. `dtype` cannot be combined with `out`. All five
+stored dtypes participate in strong promotion. Cast rules `no`, `equiv`,
+`safe`, `same_kind` (default), and `unsafe` are checked against every input,
+including empty inputs. Unsupported dtypes and casting warnings receive named
+refusals. Stored integer bits never pass through double for integer copies.
+
+Fresh results own a separate buffer. Their axis layout follows the input
+strides with a C-order preference when inputs disagree; empty results have
+zero strides. Joining into `out` follows NumPy's sequential operand writes:
+each operand is gathered before its writes, while later operands can observe
+earlier writes through aliases. This differs from the ufunc loop's complete
+input/mask snapshot.
+
+```python
+x = np.arange(6).reshape(2, 3)
+a = np.concatenate([x, x], axis=1)        # shape (2, 6)
+b = np.stack([x, x], axis=-1)             # shape (2, 3, 2)
+c = np.concatenate([x.T, [9]], axis=None) # logical flatten, shape (7,)
+```
+
+The common join plan is the place to adapt future `vstack`, `hstack` and
+`column_stack` entry points; they should normalize operand shapes and axes
+before calling it, rather than duplicate element-copy loops.
+
+## Matrix products
+
+`np.matmul(a, b, out=None, *, dtype=None, casting='same_kind')` and `a @ b`
+share a contraction plan. Inputs may be ndarrays or rectangular numeric
+lists/tuples. Both inputs need at least one dimension. Vector/vector returns a
+typed NumPy scalar; matrix/vector and vector/matrix omit the corresponding
+size-one result axis. Matrix batches broadcast along their preceding axes,
+including singleton/empty dimensions and ranks up to 64. The contraction
+dimensions must agree. Strided and transposed inputs use their logical values.
+
+The calculation dtype follows strong promotion unless explicitly selected.
+The five stored dtypes and all five casting rules are supported. Integer
+products/sums wrap in their calculation dtype; bool uses AND products and OR
+accumulation. Half products accumulate in float32 and round once to float16.
+Float64 uses a native scalar reduction; it may differ in the last few bits
+from an optimized BLAS reduction. Numerical differential tests use a tolerance
+only for non-exact float64 contraction inputs; dyadic, integer, bool and half
+cases remain exact.
+
+`out` retains its identity, accepts a one-entry tuple, and may add broadcast
+batch dimensions. Its core dimensions must match, and it cannot reduce batch
+dimensions. The calculation dtype is resolved independently of `out`.
+The full result is buffered before any output writes, protecting overlapping
+inputs across batches. Fresh outputs own their buffer, keep core axes in
+C-order and choose batch stride order from the inputs. Empty contractions
+produce zeros. Scalar/0-D inputs, `@=`, `where`, alternate core axes/signatures,
+explicit memory-order options and floating-point warning handling are refused.
 
 ## Verification
 
@@ -174,13 +239,17 @@ predicates, wide integers, views, independent outputs and repeated allocation.
 `tests/numpy_options.py` adds scalar/0-D extraction, output identity, masks,
 broadcasting, dtype promotion and overlapping views. The new `numpy_dtypes.py`,
 `numpy_binary.py`, `numpy_reductions.py`, and
-`numpy_ndim.py` cover all four additions. These run in the executable
+`numpy_ndim.py` cover dtype, elementwise, reduction and dimensional support.
+`numpy_join.py` covers joins, casts, layout, sequential aliases and output identity.
+`numpy_matmul.py` covers vector/matrix/batch products, casts, empty dimensions,
+wide integers and buffered output aliases. These run in the executable
 and archive/bitcode JIT suite with GC stress.
 `tests/fuzz_numpy_arrays.py` exercises every catalog row against NumPy 2.5.2,
 including zero-length inputs, views, transposes and masked outputs. Random
 three- through six-dimensional programs check every reduction, exact element
 values, binary broadcasting and masked aliasing; fixed cases reach 64 axes and
-summarized layouts. It checks
+summarized layouts. Random join and matrix-product programs compare layouts, casts, zero axes and
+output buffers; fixed cases observe mutations through overlapping outputs. It checks
 all 65,536 half bit patterns as single-element arrays and 0-D values, and checks
 named refusals before a zero-trip loop can hide an invalid operation.
 

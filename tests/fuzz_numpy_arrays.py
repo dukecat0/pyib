@@ -21,6 +21,7 @@ supported dtypes, empty inputs, views and integer edge values.
 from __future__ import annotations
 
 import os
+import math
 import random
 import re
 import subprocess
@@ -191,6 +192,34 @@ class Program:
         self.commands.append(f"reduce {a} {native_op} {int(keep)} {selected} {out} {count} " + " ".join(map(str, axes)))
         self.values.append(value)
         return len(self.values) - 1
+
+    def join(self, inputs, axis=0, stack=False, dtype=None, out=-1, casting='same_kind'):
+        kinds = {F64: self.np.float64, I64: self.np.int64, BOOL: self.np.bool_, F16: self.np.float16, I8: self.np.int8}
+        self.commands.append(f"join {len(inputs)} {64 if axis is None else axis} {int(stack)} "
+            f"{-1 if dtype is None else dtype} {out} {['no','equiv','safe','same_kind','unsafe'].index(casting)} "
+            + " ".join(map(str, inputs)))
+        kwargs = dict(axis=axis, casting=casting)
+        if dtype is not None: kwargs['dtype'] = kinds[dtype]
+        if out >= 0: kwargs['out'] = self.values[out]
+        result = (self.np.stack if stack else self.np.concatenate)([self.values[i] for i in inputs], **kwargs)
+        self.values.append(result)
+        return len(self.values) - 1
+
+    def matmul(self, a, b, dtype=None, out=-1, casting='same_kind'):
+        kinds = [self.np.float64, self.np.int64, self.np.bool_, self.np.float16, self.np.int8]
+        self.commands.append(f"matmul {a} {b} {-1 if dtype is None else dtype} {out} "
+                             f"{['no','equiv','safe','same_kind','unsafe'].index(casting)}")
+        kwargs = dict(casting=casting)
+        if dtype is not None: kwargs['dtype'] = kinds[dtype]
+        if out >= 0: kwargs['out'] = self.values[out]
+        self.values.append(self.np.matmul(self.values[a], self.values[b], **kwargs))
+        return len(self.values) - 1
+
+    def approximate_elements(self, a):
+        # BLAS reductions may use a different addition order. Restrict this
+        # tolerance to float64 contraction checks; all other checks stay exact.
+        self.commands.append(f"values {a}")
+        self.expected.append("matmul-values: " + " ".join(repr(float(x)) for x in self.values[a].flat))
 
     # -- views ----------------------------------------------------------------
 
@@ -680,6 +709,149 @@ def typed_reduction_programs(np):
     return programs
 
 
+def join_programs(np, count=500, seed=103):
+    rng = random.Random(seed)
+    programs = []
+    for trial in range(count):
+        p = Program(np)
+        rank = rng.randint(1, 5)
+        shape = tuple(rng.randint(0, 4) for _ in range(rank))
+        stack = bool(rng.randrange(2))
+        axis = rng.randrange(rank + int(stack))
+        selected_axis = axis if rng.randrange(2) else axis - rank - int(stack)
+        inputs = []
+        for k in range(rng.randint(1, 4)):
+            current = list(shape)
+            if not stack: current[axis] = rng.randint(0, 4)
+            dtype = rng.choice([F64, I64, BOOL, F16, I8])
+            values = [rng.randint(-5, 5) for _ in range(int(np.prod(current)))]
+            a = p.reshape_nd(p.fromlist(values, dtype), tuple(current))
+            inputs.append(a)
+        # Same layouts and mixed layouts, including transposed empty axes.
+        if rng.randrange(2):
+            inputs = [p.transpose(a) for a in inputs]
+            if stack: selected_axis = rank - axis
+            else: selected_axis = rank - axis - 1
+        if not stack and rng.randrange(5) == 0: selected_axis = None
+        result = p.join(inputs, selected_axis, stack)
+        p.show(result); p.dtype(result); p.shape(result); p.strides(result); p.elements(result)
+        out = p.copy(result)
+        result = p.join(inputs, selected_axis, stack, out=out)
+        p.show(result); p.strides(result)
+        # Explicit unsafe conversions exercise every stored destination dtype.
+        result = p.join(inputs, selected_axis, stack, dtype=rng.choice([F64,I64,BOOL,F16,I8]), casting='unsafe')
+        p.show(result); p.dtype(result); p.elements(result)
+        programs.append(p)
+    # Sequential operand writes through out, and within-operand transpose alias.
+    p = Program(np)
+    a = p.arange(0, 6, 1, I64)
+    p.show(p.join([p.slice(a, 3, 6, 1), p.slice(a, 0, 3, 1)], out=a)); p.show(a)
+    a = p.reshape_nd(p.arange(0, 6, 1, F64), (2, 3))
+    p.show(p.join([p.row(a, 1), p.row(a, 0)], stack=True, out=a)); p.show(a)
+    a = p.reshape_nd(p.arange(0, 9, 1, I64), (3, 3))
+    p.show(p.join([p.transpose(a)], out=a)); p.show(a)
+    programs.append(p)
+    return programs
+
+
+def matmul_programs(np, count=600, seed=137):
+    rng = random.Random(seed)
+    programs = []
+    for trial in range(count):
+        p = Program(np)
+        batches = tuple(rng.randint(0, 3) for _ in range(rng.randint(0, 4)))
+        rows, contraction, columns = [rng.randint(0, 4) for _ in range(3)]
+        operands = []
+        for side in range(2):
+            vector = bool(rng.randrange(3) == 0)
+            batch = tuple(1 if rng.randrange(3) == 0 else size for size in batches)
+            if rng.randrange(2): batch = batch[rng.randrange(len(batch) + 1):]
+            shape = (contraction,) if vector else batch + ((rows, contraction) if side == 0 else (contraction, columns))
+            dtype = rng.randrange(5)
+            values = [rng.randint(-5, 5) / (4 if dtype in (F16, F64) else 1) for _ in range(int(np.prod(shape)))]
+            transpose = rng.randrange(2) and len(shape) > 1
+            operand = p.reshape_nd(p.fromlist(values, dtype), shape[::-1] if transpose else shape)
+            operands.append(p.transpose(operand) if transpose else operand)
+        a, b = operands
+        # Disagreement between non-unit batch extents is covered by refusals.
+        result = p.matmul(a, b)
+        p.show(result); p.shape(result); p.dtype(result); p.strides(result); p.elements(result)
+        out = p.copy(result) if np.ndim(p.values[result]) else p.reshape_nd(p.fromlist([0], F64), ())
+        result = p.matmul(a, b, out=out)
+        p.show(result); p.dtype(result)
+        dtype = rng.randrange(5)
+        result = p.matmul(a, b, dtype=dtype, casting='unsafe')
+        p.show(result); p.dtype(result); p.elements(result)
+        programs.append(p)
+    for dtype in range(5):
+        p = Program(np)
+        a = p.reshape_nd(p.fromlist(range(9), dtype), (3, 3))
+        b = p.transpose(a)
+        p.show(p.matmul(a, b, out=b)); p.show(a)
+        vector = p.fromlist([1, 2, 3], dtype)
+        out = p.reshape_nd(p.fromlist([0] * 24, dtype), (2, 3, 4))
+        p.show(p.matmul(vector, vector, out=out)); p.elements(out)
+        programs.append(p)
+    p = Program(np)
+    a = p.reshape_nd(p.fromlist([1], I64), (1,) * 64)
+    result = p.matmul(a, a); p.shape(result); p.elements(p.reshape_nd(result, (1,))); programs.append(p)
+    # Non-dyadic double inputs compare numerically, rather than asserting a
+    # particular BLAS library's reduction ordering or printed final decimal.
+    for trial in range(80):
+        p = Program(np)
+        rows, k, columns = rng.randint(1, 6), rng.randint(1, 50), rng.randint(1, 6)
+        a = p.reshape_nd(p.fromlist([rng.uniform(-1, 1) for _ in range(rows * k)], F64), (rows, k))
+        b = p.reshape_nd(p.fromlist([rng.uniform(-1, 1) for _ in range(k * columns)], F64), (k, columns))
+        p.approximate_elements(p.matmul(a, b)); programs.append(p)
+    # Half's float32 accumulator must round only after the contraction.
+    for trial in range(100):
+        p = Program(np)
+        k = rng.randint(1, 300)
+        a = p.fromlist([rng.uniform(-8, 8) for _ in range(k)], F16)
+        b = p.fromlist([rng.uniform(-8, 8) for _ in range(k)], F16)
+        result = p.matmul(a, b)
+        p.show(result); p.elements(result)
+        programs.append(p)
+    return programs
+
+
+def matmul_cast_programs(np):
+    kinds = [np.float64, np.int64, np.bool_, np.float16, np.int8]
+    programs, refusals = [], []
+    for source, kind in enumerate(kinds):
+        for target, wanted in enumerate(kinds):
+            for mode, casting in enumerate(['no', 'equiv', 'safe', 'same_kind', 'unsafe']):
+                for output in [False, True]:
+                    p = Program(np)
+                    a = p.fromlist([1, 2, 3], source)
+                    out = p.reshape_nd(p.fromlist([0], target), ()) if output else -1
+                    if np.can_cast(kind, wanted, casting=casting):
+                        result = p.matmul(a, a, dtype=None if output else target, out=out, casting=casting)
+                        p.show(result); p.dtype(result); p.elements(result)
+                        programs.append(p)
+                    else:
+                        refusals.append(("\n".join(p.commands) + f"\nmatmul 0 0 {-1 if output else target} {out} {mode}\n", 'casting rule'))
+    return programs, refusals
+
+
+def join_cast_programs(np):
+    kinds = [np.float64, np.int64, np.bool_, np.float16, np.int8]
+    programs, refusals = [], []
+    for source, kind in enumerate(kinds):
+        for target, wanted in enumerate(kinds):
+            for mode, casting in enumerate(['no', 'equiv', 'safe', 'same_kind', 'unsafe']):
+                for stack in [False, True]:
+                    p = Program(np)
+                    a = p.fromlist([0, 1, 2], source)
+                    if np.can_cast(kind, wanted, casting=casting):
+                        result = p.join([a, a], stack=stack, dtype=target, casting=casting)
+                        p.show(result); p.dtype(result); p.elements(result)
+                        programs.append(p)
+                    else:
+                        refusals.append(("\n".join(p.commands) + f"\njoin 2 0 {int(stack)} {target} -1 {mode} 0 0\n", 'casting rule'))
+    return programs, refusals
+
+
 def run(binary: Path, program: Program) -> list[str]:
     result = subprocess.run(
         [str(binary)],
@@ -703,7 +875,10 @@ def compare(program: Program, produced: list[str]) -> list[str]:
         span = expected.count("\n") + 1
         actual = "\n".join(produced[cursor : cursor + span])
         cursor += span
-        if expected.startswith("values:"):
+        if expected.startswith("matmul-values:"):
+            a, b = expected.split()[1:], actual.split()[1:]
+            same = len(a) == len(b) and all(math.isclose(float(x), float(y), rel_tol=5e-13, abs_tol=5e-13) for x, y in zip(a, b))
+        elif expected.startswith("values:"):
             a, b = expected.split()[1:], actual.split()[1:]
             same = len(a) == len(b) and all(_same_number(x, y) for x, y in zip(a, b))
         elif expected.startswith("(") or not _numeric(expected):
@@ -740,7 +915,10 @@ def main() -> int:
         print("fuzz_numpy_arrays: numpy not importable; skipped")
         return 0
 
-    programs = fixed_programs(np) + random_programs(np, 3000, seed=11) + ufunc_programs(np) + masked_programs(np) + half_repr_programs(np) + ndim_programs(np) + typed_reduction_programs(np) + reshape_alias_programs(np) + binary_edge_programs(np)
+    cast_programs, cast_refusals = join_cast_programs(np)
+    matrix_casts, matrix_refusals = matmul_cast_programs(np)
+    cast_refusals += matrix_refusals
+    programs = matrix_casts + cast_programs + matmul_programs(np) + fixed_programs(np) + random_programs(np, 3000, seed=11) + ufunc_programs(np) + masked_programs(np) + half_repr_programs(np) + ndim_programs(np) + typed_reduction_programs(np) + reshape_alias_programs(np) + binary_edge_programs(np) + join_programs(np)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         binary = build(Path(tmpdir))
@@ -751,7 +929,7 @@ def main() -> int:
             ('fromlist 0 1 0\nunary 0 7\n', 'floating-point warnings'),
             ('fromlist 0 1 -1\nunary 0 2\n', 'floating-point warnings'),
             ('fromlist 0 1 1000\nunary 0 3\n', 'floating-point warnings'),
-        ]:
+        ] + cast_refusals:
             refused = subprocess.run([str(binary)], input=command, capture_output=True, text=True)
             if refused.returncode == 0 or expected not in refused.stderr:
                 raise AssertionError((command, refused.returncode, refused.stderr))

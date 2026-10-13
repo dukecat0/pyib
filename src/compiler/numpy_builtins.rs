@@ -1246,6 +1246,9 @@ pub(crate) fn numpy_members() -> Vec<super::stdlib::StdlibMember> {
         function("ones", Arity::Between(1, 2), TAG_ARRAY, emit_np_ones)
             .keywords(&["dtype"])
             .with_lists(),
+        function("matmul", Arity::Between(2, 3), TAG_ARRAY, emit_np_matmul)
+            .keywords(&["out", "dtype", "casting"])
+            .with_lists(),
         function("arange", Arity::Between(1, 3), TAG_ARRAY, emit_np_arange),
         function(
             "linspace",
@@ -1254,6 +1257,20 @@ pub(crate) fn numpy_members() -> Vec<super::stdlib::StdlibMember> {
             emit_np_linspace,
         ),
     ];
+    for (name, emit) in [
+        (
+            "concatenate",
+            emit_np_join::<false> as super::stdlib::StdlibCallEmitter,
+        ),
+        ("concat", emit_np_join::<false>),
+        ("stack", emit_np_join::<true>),
+    ] {
+        members.push(
+            function(name, Arity::Between(1, 3), TAG_ARRAY, emit)
+                .keywords(&["axis", "out", "dtype", "casting"])
+                .with_lists(),
+        );
+    }
     let reductions = [
         (
             "sum",
@@ -1301,6 +1318,106 @@ pub(crate) fn numpy_members() -> Vec<super::stdlib::StdlibMember> {
             .with_lists()
     }));
     members
+}
+
+fn numpy_casting_rule<'ctx>(state: &mut CompilerState<'ctx>) -> Result<RuntimeValue<'ctx>, String> {
+    let text = state
+        .builder
+        .build_global_string_ptr("same_kind", "numpy_default_casting")
+        .map_err(builder_error)?;
+    let id = call_array(
+        state,
+        "pyib_str_new",
+        &[
+            text.as_pointer_value().into(),
+            state.i32_type.const_int(9, false).into(),
+        ],
+        "numpy_casting_rule",
+    )?;
+    Ok(RuntimeValue::new(id, tag_const(state, TAG_STRING)))
+}
+
+fn emit_matmul<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    left: RuntimeValue<'ctx>,
+    right: RuntimeValue<'ctx>,
+    out: RuntimeValue<'ctx>,
+    dtype: RuntimeValue<'ctx>,
+    casting: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let result = call_array(
+        state,
+        "pyib_numpy_matmul",
+        &[
+            left.payload().into(),
+            left.tag().into(),
+            right.payload().into(),
+            right.tag().into(),
+            out.payload().into(),
+            out.tag().into(),
+            dtype.payload().into(),
+            dtype.tag().into(),
+            casting.payload().into(),
+            casting.tag().into(),
+        ],
+        "numpy_matmul",
+    )?;
+    Ok(array_value(state, result))
+}
+
+fn emit_np_matmul<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let none = numpy_none(state);
+    let out = numpy_optional(state, args, names, "out", Some(2), none)?;
+    let dtype = numpy_optional(state, args, names, "dtype", None, none)?;
+    let rule = numpy_casting_rule(state)?;
+    let casting = numpy_optional(state, args, names, "casting", None, rule)?;
+    emit_matmul(state, args[0].runtime, args[1].runtime, out, dtype, casting)
+}
+
+fn emit_np_join<'ctx, const STACK: bool>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    _instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let none = numpy_none(state);
+    let zero = RuntimeValue::new(state.f64_type.const_zero(), tag_const(state, TAG_INT));
+    let axis = numpy_optional(state, args, names, "axis", Some(1), zero)?;
+    let out = numpy_optional(state, args, names, "out", Some(2), none)?;
+    let dtype = numpy_optional(state, args, names, "dtype", None, none)?;
+    let rule = numpy_casting_rule(state)?;
+    let casting = numpy_optional(state, args, names, "casting", None, rule)?;
+    let input = args[0].runtime;
+    let result = call_array(
+        state,
+        "pyib_numpy_join",
+        &[
+            input.payload().into(),
+            input.tag().into(),
+            state
+                .context
+                .bool_type()
+                .const_int(STACK as u64, false)
+                .into(),
+            axis.payload().into(),
+            axis.tag().into(),
+            out.payload().into(),
+            out.tag().into(),
+            dtype.payload().into(),
+            dtype.tag().into(),
+            casting.payload().into(),
+            casting.tag().into(),
+        ],
+        "numpy_join",
+    )?;
+    Ok(array_value(state, result))
 }
 
 fn emit_numpy_reduction<'ctx>(
@@ -1512,6 +1629,11 @@ pub(crate) fn emit_array_binary<'ctx>(
     lhs: (RuntimeValue<'ctx>, Tag),
     rhs: (RuntimeValue<'ctx>, Tag),
 ) -> Result<Option<RuntimeValue<'ctx>>, String> {
+    if symbol == "@" {
+        let none = numpy_none(state);
+        let rule = numpy_casting_rule(state)?;
+        return emit_matmul(state, lhs.0, rhs.0, none, none, rule).map(Some);
+    }
     let Some(code) = binary_op_code(symbol) else {
         return Ok(None);
     };

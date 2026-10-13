@@ -349,6 +349,7 @@ impl<'a> Resolver<'a> {
                     BinOp::Add => "+=", BinOp::Sub => "-=", BinOp::Mul => "*=",
                     BinOp::TrueDiv => "/=", BinOp::FloorDiv => "//=", BinOp::Mod => "%=",
                     BinOp::Pow => "**=", BinOp::InPlace(_) => unreachable!(),
+                    BinOp::MatMul => return self.refuse(span, "array @= is not supported"),
                     BinOp::Shl => "<<=", BinOp::Shr => ">>=",
                 });
                 let target = self.target(&assign.target)?;
@@ -821,6 +822,7 @@ impl<'a> Resolver<'a> {
             ast::Operator::Add => Ok(BinOp::Add),
             ast::Operator::Sub => Ok(BinOp::Sub),
             ast::Operator::Mult => Ok(BinOp::Mul),
+            ast::Operator::MatMult => Ok(BinOp::MatMul),
             ast::Operator::Div => Ok(BinOp::TrueDiv),
             ast::Operator::FloorDiv => Ok(BinOp::FloorDiv),
             ast::Operator::Mod => Ok(BinOp::Mod),
@@ -828,8 +830,7 @@ impl<'a> Resolver<'a> {
             ast::Operator::LShift => Ok(BinOp::Shl),
             ast::Operator::RShift => Ok(BinOp::Shr),
             // Other bit operations remain outside the source subset.
-            ast::Operator::MatMult
-            | ast::Operator::BitOr
+            ast::Operator::BitOr
             | ast::Operator::BitXor
             | ast::Operator::BitAnd => self.refuse(span, "this operator is not supported"),
         }
