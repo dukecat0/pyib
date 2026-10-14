@@ -52,6 +52,8 @@ FIXTURES = (
     "numpy_ndim.py",
     "numpy_join.py",
     "numpy_matmul.py",
+    "numpy_allocation_gc.py",
+    "numpy_fusion.py",
     "re_module.py",
     "sys_argv_time.py",
     "test_argparse.py",
@@ -115,6 +117,33 @@ class JitTests(unittest.TestCase):
                             env["PYIB_GC_STRESS"] = "1"
                         actual = run([str(PYIB), "--jit", str(script)], env=env)
                         self.assertEqual(result(actual), combined)
+
+    def test_numpy_expression_fusion_is_emitted(self):
+        setup = "import numpy as np\na = np.ones(1024)\nb = np.ones(1024)\n"
+        cases = [
+            ("print((a * 2.0 + b).sum())\n", True),
+            ("temporary = a * 2.0\nprint((temporary + b).sum(), temporary[0])\n", False),
+            ("def change(a):\n    a[0] = 9.0\n    return a\nprint((a * 2.0 + change(a)).sum())\n", False),
+            ("try:\n    print((a * 2.0 + b).sum())\nexcept ValueError:\n    print('error')\n", False),
+        ]
+        with tempfile.TemporaryDirectory(prefix="pyib-numpy-fusion-") as directory:
+            for index, (body, eligible) in enumerate(cases):
+                script = Path(directory) / f"case{index}.py"
+                script.write_text(setup + body)
+                expected = run([sys.executable, str(script)])
+                for enabled in (False, True):
+                    binary = Path(directory) / f"case{index}_{enabled}"
+                    env = {**self.env, "PYIB_NO_BITCODE": "1", "PYIB_NO_OPT": "1", "PYIB_STRICT": "1"}
+                    env.pop("PYIB_CLANG", None)
+                    if enabled:
+                        env.pop("PYIB_DISABLE_NEW_OPTIMIZATIONS", None)
+                    else:
+                        env["PYIB_DISABLE_NEW_OPTIMIZATIONS"] = "1"
+                    compiled = run([str(PYIB), str(script), str(binary)], env=env)
+                    self.assertEqual(compiled.returncode, 0, compiled.stderr)
+                    llvm = binary.with_suffix(".ll").read_text()
+                    self.assertEqual("call double @pyib_array_scale_add" in llvm, enabled and eligible)
+                    self.assertEqual(result(run([str(binary)], env=env)), result(expected))
 
     def test_function_loop_collection_is_emitted(self):
         with tempfile.TemporaryDirectory(prefix="pyib-function-gc-") as directory:
@@ -412,6 +441,10 @@ print(x, shifted(-17, 3), shifted(5, 1000), 0 << 1000)
             ("np.matmul([1], [1], dtype=np.dtype('float32'))", b'unsupported dtype'),
             ("np.matmul([float('inf')], [0.0])", b'floating-point warnings'),
             ("np.matmul([1e300], [1e300])", b'floating-point warnings'),
+            ("(np.ones((32, 32)) * float('inf')) @ np.zeros((32, 32))", b'floating-point warnings'),
+            ("(np.ones((32, 32)) * 1e300) @ (np.ones((32, 32)) * 1e300)", b'floating-point warnings'),
+            ("(np.ones(32768) * float('inf')) @ np.zeros(32768)", b'floating-point warnings'),
+            ("(np.ones(32768) * 1e300) @ (np.ones(32768) * 1e300)", b'floating-point warnings'),
             ("2 @ 3", b'@'),
         ]
         for expression, diagnostic in sources:

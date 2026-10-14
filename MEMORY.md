@@ -522,9 +522,16 @@ conditional retention that defeats region ownership, as measured by
 pyib_gc_threshold = min(INT32_MAX, max(4096, 2 * live));
 ```
 
-Work is amortised against allocation, not time. `pyib_gc_allocated` counts rows
-since the last collection — see invariant 3. List constructors count recycled
-rows as well as fresh rows: reusing an id still allocates element buffers.
+Work is amortised against allocation, not time. `pyib_gc_allocated` counts
+allocation units since the last collection — see invariant 3. Array constructors
+charge every descriptor, including recycled rows, plus one unit per 4 KiB of
+owned buffer storage. Views charge only their descriptor. At the minimum
+threshold, this brings multi-megabyte temporaries to a safepoint after roughly
+16 MiB of buffer allocations, allowing freed pages to be reused rather than
+accumulating thousands of large buffers. Array charges saturate below
+`INT32_MAX`; allocation still never runs collection inside a runtime kernel.
+List constructors count recycled rows as well as fresh rows: reusing an id
+still allocates element buffers.
 Counting only fresh list rows makes the watermark grow between collections
 even when the live list set is bounded. Other tables retain their existing
 fresh-row counters; broadening that policy remains separate work.

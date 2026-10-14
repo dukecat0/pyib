@@ -558,6 +558,7 @@ runtime_api! {
     fn pyib_array_reduce(id: F64, op: I32, axis_count: I32, axes: Ptr, keepdims: Bool, dtype: I32, out: F64) -> F64;
     fn pyib_numpy_reduce(value: F64, tag: I32, op: I32, axis: F64, axis_tag: I32, keepdims: F64, keepdims_tag: I32, dtype: F64, dtype_tag: I32, out: F64, out_tag: I32) -> F64;
     fn pyib_array_binop(left: F64, right: F64, op: I32) -> F64;
+    fn pyib_array_scale_add(array: F64, scale: F64, addend: F64) -> F64;
     fn pyib_array_unary(id: F64, op: I32) -> F64;
     fn pyib_array_get(id: F64, index: F64) -> F64;
     fn pyib_numpy_astype(value: F64, dtype: F64, tag: I32) -> F64;

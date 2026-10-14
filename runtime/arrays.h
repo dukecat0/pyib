@@ -79,6 +79,7 @@ double pyib_array_stride_at(double id, int32_t axis);
 double pyib_array_itemsize(double id);
 int32_t pyib_array_promote_dtype(int32_t left, int32_t right);
 double pyib_array_matmul(double left, double right, double out, int32_t dtype, int32_t casting);
+double pyib_array_scale_add(double source, double scale, double addend);
 double pyib_array_new_shape(int32_t dtype, int32_t ndim, const int64_t *shape);
 double pyib_array_reshape_shape(double id, int32_t ndim, const int64_t *shape);
 double pyib_array_index_tuple(double id, int32_t count, const int64_t *indices);

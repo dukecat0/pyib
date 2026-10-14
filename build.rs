@@ -111,6 +111,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/array_format.c",
     "runtime/array_bridge.c",
     "runtime/numpy_dtype.c",
+    "runtime/numpy_blas.c",
     "runtime/regions.c",
     "runtime/collect.c",
     "runtime/files.c",
@@ -223,6 +224,9 @@ fn tcl_available() -> Option<(String, String)> {
 fn main() {
     println!("cargo:rerun-if-changed=runtime");
     generate_numpy_unary_api();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-lib=dl");
+    }
     println!("cargo:rerun-if-env-changed=PYIB_RT_CLANG");
     println!("cargo:rerun-if-env-changed={LLVM_SYS_PREFIX_VAR}");
     println!("cargo:rerun-if-env-changed=PYIB_SANITIZE");

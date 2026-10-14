@@ -1618,11 +1618,21 @@ fn scalar_as_array<'ctx>(
     Ok(id)
 }
 
+/// A proven single-use `(array * Python float) + array` expression.
+pub(crate) fn emit_array_scale_add<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    array: RuntimeValue<'ctx>,
+    scale: RuntimeValue<'ctx>,
+    addend: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let id = call_array(state, "pyib_array_scale_add",
+        &[array.payload().into(), scale.payload().into(), addend.payload().into()],
+        "array_scale_add")?;
+    Ok(array_value(state, id))
+}
+
 /// `a + b` and friends, where at least one side is an array.
-///
-/// `None` for an operator arrays do not have, which leaves the caller to emit
-/// its ordinary path and fail there with the message it would have given --
-/// rather than this inventing one for an operator it does not recognise.
+/// Returns None for operators handled by the ordinary diagnostic path.
 pub(crate) fn emit_array_binary<'ctx>(
     state: &mut CompilerState<'ctx>,
     symbol: &str,

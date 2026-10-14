@@ -1,0 +1,105 @@
+/* Optional LP64 CBLAS kernels. Loading at runtime keeps compiled programs
+ * usable without BLAS and requires neither CPython nor NumPy's object model.
+ * The array runtime is single-threaded; initialization follows that contract.
+ * BLAS may use its own worker threads. Keep the library open for their lifetime.
+ */
+#include "numpy_blas.h"
+#include "arrays.h"
+
+#include <float.h>
+#include <limits.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#if defined(__APPLE__) || defined(__linux__)
+#include <dlfcn.h>
+#endif
+
+typedef void (*Dgemm)(int, int, int, int, int, int, double, const double *, int,
+                      const double *, int, double, double *, int);
+typedef double (*Ddot)(int, const double *, int, const double *, int);
+static Dgemm dgemm;
+static Ddot ddot;
+static bool initialized;
+
+static void initialize(void) {
+    if (initialized) return;
+    initialized = true;
+    const char *mode = getenv("PYIB_NUMPY_BACKEND");
+    if (mode && strcmp(mode, "native") == 0) return;
+    if (mode && strcmp(mode, "auto") != 0)
+        pyib_array_trap("numpy: PYIB_NUMPY_BACKEND must be auto or native");
+#if defined(__APPLE__) || defined(__linux__)
+    const char *custom = getenv("PYIB_BLAS_LIBRARY");
+    const char *libraries[] = {
+#if defined(__APPLE__)
+        "/System/Library/Frameworks/Accelerate.framework/Accelerate",
+#else
+        "libopenblas.so.0", "libopenblas.so", "libblas.so.3",
+#endif
+        NULL
+    };
+    for (int i = 0; custom ? i == 0 : libraries[i] != NULL; i++) {
+        void *handle = dlopen(custom ? custom : libraries[i], RTLD_NOW | RTLD_LOCAL);
+        if (!handle) continue;
+        /* An unsuffixed OpenBLAS symbol can still use 64-bit integers. Never
+         * call that ABI with this adapter's 32-bit dimensions. */
+        typedef const char *(*Config)(void);
+        Config config = (Config)dlsym(handle, "openblas_get_config");
+        const char *description = config ? config() : NULL;
+        if (!description || !strstr(description, "USE64BITINT"))
+            dgemm = (Dgemm)dlsym(handle, "cblas_dgemm");
+        if (dgemm) {
+            ddot = (Ddot)dlsym(handle, "cblas_ddot");
+            return;
+        }
+        dlclose(handle);
+    }
+    if (custom) pyib_array_trap("numpy: PYIB_BLAS_LIBRARY must provide LP64 cblas_dgemm");
+#endif
+}
+
+/* Worker-thread floating-point flags need not reach the calling thread.
+ * Nonfinite inputs and products which could overflow retain the native path,
+ * where pyib's existing warning refusal is observable. This O(mk + kn) scan
+ * is small beside a matrix product and does not change contraction precision.
+ */
+static double magnitude(const double *values, int64_t count) {
+    /* IEEE float64's absolute bit patterns have the same order as magnitudes.
+     * An integer max reduction vectorizes without fast-math, while NaN/Inf
+     * still win over every finite value and force the native fallback. */
+    uint64_t largest = 0;
+    for (int64_t i = 0; i < count; i++) {
+        uint64_t value;
+        memcpy(&value, values + i, sizeof value);
+        value &= UINT64_C(0x7fffffffffffffff);
+        if (value > largest) largest = value;
+    }
+    double result;
+    memcpy(&result, &largest, sizeof result);
+    return result;
+}
+
+bool pyib_numpy_blas_matmul(double *out, const double *a, const double *b,
+                            int64_t rows, int64_t columns, int64_t k) {
+    /* Avoid library startup, dispatch and scanning for small products. Use
+     * floating work estimates so the test cannot overflow an integer. */
+    bool dot = rows == 1 && columns == 1;
+    if ((!dot && (rows < 2 || columns < 2)) || k < 2 ||
+        rows > INT_MAX || columns > INT_MAX || k > INT_MAX ||
+        (double)rows * (double)columns * (double)k < 32768) return false;
+    initialize();
+    if (!dgemm || (dot && !ddot)) return false;
+    double amax = magnitude(a, rows * k), bmax = magnitude(b, k * columns);
+    if (!isfinite(amax) || !isfinite(bmax)) return false;
+    if (amax > 1 && bmax > (DBL_MAX / (double)k) / amax) return false;
+    if (amax <= 1 && bmax > DBL_MAX / (double)k) return false;
+    if (dot) {
+        *out = ddot((int)k, a, 1, b, 1);
+        return true;
+    }
+    /* CblasRowMajor=101, CblasNoTrans=111, standard LP64 CBLAS ABI. */
+    dgemm(101, 111, 111, (int)rows, (int)columns, (int)k, 1.0,
+          a, (int)k, b, (int)columns, 0.0, out, (int)columns);
+    return true;
+}

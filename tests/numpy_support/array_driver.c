@@ -141,6 +141,11 @@ int main(void) {
                 axes[axis] = value; cursor += step;
             }
             push(pyib_array_reduce(at(a), op, count, axes, keep != 0, dtype, out < 0 ? -1 : at(out)));
+        } else if (strcmp(command, "scale_add") == 0) {
+            int a, b;
+            double scale;
+            sscanf(rest, "%d %lf %d", &a, &scale, &b);
+            push(pyib_array_scale_add(at(a), scale, at(b)));
         } else if (strcmp(command, "unary") == 0) {
             int a, op;
             sscanf(rest, "%d %d", &a, &op);

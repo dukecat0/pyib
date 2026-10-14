@@ -30,6 +30,7 @@ pub mod builtins;
 pub mod escape;
 pub mod lower;
 pub mod names;
+pub mod numpy_fusion;
 pub mod origin;
 pub mod print;
 pub mod program;

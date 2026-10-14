@@ -2946,7 +2946,21 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             state.uses_objects(),
         );
         let mut dict_indices = HashMap::new();
+        let array_fusions = if state.new_optimizations && !func.is_generator && block.handler.is_none() {
+            ir::numpy_fusion::plan(&block.insts, |value| tags.tag(value), block.term.used_values())
+        } else { HashMap::new() };
+        let fused_products: HashSet<_> = array_fusions.values().map(|plan| plan.multiply_at).collect();
         for (at, inst) in block.insts.iter().enumerate() {
+            if fused_products.contains(&at) { continue; }
+            if let Some(plan) = array_fusions.get(&at) {
+                let array = lookup(&values, plan.array, &func.name)?;
+                let scale = lookup(&values, plan.scale, &func.name)?;
+                let addend = lookup(&values, plan.addend, &func.name)?;
+                let result = emit_array_scale_add(state, array, scale, addend)?;
+                region.track(state, plan.dst, result)?;
+                values.insert(plan.dst, result);
+                continue;
+            }
             // Only direct module calls grant collection in the callee. Other
             // call paths may have unenumerated function or C runtime frames.
             let root_call = state.function_gc

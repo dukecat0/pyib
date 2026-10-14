@@ -218,10 +218,16 @@ The calculation dtype follows strong promotion unless explicitly selected.
 The five stored dtypes and all five casting rules are supported. Integer
 products/sums wrap in their calculation dtype; bool uses AND products and OR
 accumulation. Half products accumulate in float32 and round once to float16.
-Float64 uses a native scalar reduction; it may differ in the last few bits
-from an optimized BLAS reduction. Numerical differential tests use a tolerance
-only for non-exact float64 contraction inputs; dyadic, integer, bool and half
-cases remain exact.
+Float64 gathers strided inputs once and dispatches sufficiently large matrix
+products to an optional LP64 CBLAS backend. macOS uses Accelerate; Linux probes
+OpenBLAS and the system BLAS. Small matrices, unavailable libraries, nonfinite
+inputs and potentially overflowing contractions use the tiled native kernel.
+Both paths retain float64 precision; accumulation order can differ in
+the last few bits between backends. Numerical differential tests use a tolerance
+only for non-exact float64 contraction inputs; exactly representable, integer,
+bool and half cases are compared exactly. Vector contractions use a native
+16-lane reduction, with hardware FMA where available. This avoids a separate
+input scan and keeps floating-point status on the calling thread.
 
 `out` retains its identity, accepts a one-entry tuple, and may add broadcast
 batch dimensions. Its core dimensions must match, and it cannot reduce batch
@@ -234,6 +240,82 @@ explicit memory-order options and floating-point warning handling are refused.
 
 ## Verification
 
+Contiguous float64 arithmetic and unmasked ufuncs dispatch outside the element
+loop. Binary broadcasting walks contiguous inner rows and advances outer
+coordinates without integer division; independent contiguous
+`out` buffers can be written directly, while overlapping inputs retain a
+temporary snapshot. Contiguous float64 reduction chunks use direct buffer
+access with the same pairwise summation order. One-dimensional float64 views
+use their strides directly, avoiding temporary gathers for arithmetic and
+unmasked ufuncs. Other dtypes, masks and layouts retain the general kernels.
+Owned array buffers also contribute to the collector's allocation budget, so
+large temporary results are reclaimed at existing safepoints sooner.
+
+The compiler also fuses `(array * python_float) + array` when the intermediate
+is used only by the addition and plain loads/constants separate the operations.
+Calls, mutations, escaping intermediates, generators and exception-handler
+blocks retain eager evaluation. Equal-shape float64 contiguous arrays and 1-D
+views compute one output in one pass. Other dtypes/layouts use the ordinary
+two-operation kernels, preserving weak scalar promotion and half rounding.
+The fused loop retains separate multiplication/addition rounding, rather than
+contracting into an FMA. `PYIB_DISABLE_NEW_OPTIMIZATIONS=1` disables this compiler
+rewrite for comparisons.
+
+The default `PYIB_NUMPY_BACKEND=auto` discovers BLAS once on the first eligible
+matrix product and falls back to native kernels if none is available.
+`PYIB_NUMPY_BACKEND=native` disables BLAS. Set `PYIB_BLAS_LIBRARY` to an explicit
+shared-library path to use another LP64 implementation; a missing library,
+missing `cblas_dgemm`, or an OpenBLAS ILP64 configuration is refused when an
+eligible product first loads it. These settings apply when the generated
+executable or JIT program runs. No NumPy/CPython dependency is introduced.
+BLAS thread counts follow the library's own environment settings.
+
+Measure computation separately from Python imports and process startup with:
+
+```sh
+cargo build --release
+python3.12 tests/numpy_support/bench.py
+# Interleave an older compiler build to measure an optimization:
+python3.12 tests/numpy_support/bench.py --baseline /path/to/old/pyib
+```
+
+The benchmark uses identical float64 workloads for native pyib and installed
+NumPy, checks result checksums, and saves repeated samples under
+`tests/.bench_artifacts/numpy_compare/current`. Result allocation and loop
+overhead are included; compilation, input setup and imports are excluded.
+
+On macOS arm64 with NumPy 2.5.2, seven interleaved runs measured these medians
+on 2026-10-14. The baseline includes the contiguous native kernels; the changes
+measured here add BLAS, direct strided loops and the buffer allocation budget.
+Times include result allocation and loop overhead, in milliseconds per operation.
+
+| Workload | Native baseline | Current pyib | NumPy | Speedup |
+| --- | ---: | ---: | ---: | ---: |
+| Float64 256×256 matrix product | 1.6504 | 0.1393 | 0.1114 | 11.84× |
+| Float64 million-element add | 0.9509 | 0.4829 | 0.4478 | 1.97× |
+| Float64 million-element square root | 0.8622 | 0.3699 | 0.3480 | 2.33× |
+| Float64 `a * 2.0 + b`, million elements | 1.8603 | 0.8920 | 0.8218 | 2.09× |
+| Float64 strided add, 500,000 elements | 1.0484 | 0.4316 | 0.3440 | 2.43× |
+| Float64 million-element dot | 0.9918 | 0.6484 | 0.2756 | 1.53× |
+
+These figures precede compiler expression fusion and the native SIMD dot
+reduction. Performance varies by hardware and BLAS implementation.
+
+After expression fusion, division-free broadcast traversal and the SIMD dot
+reduction, nine interleaved runs on the same machine measured:
+
+| Workload | Previous pyib | Current pyib | NumPy | Current vs NumPy |
+| --- | ---: | ---: | ---: | ---: |
+| Float64 `a * 2.0 + b`, million elements | 0.8166 | 0.4920 | 0.7147 | 1.45× faster |
+| Same expression over 500,000 strided elements | 0.5547 | 0.3734 | 0.5345 | 1.43× faster |
+| Broadcast add, million elements | 0.5367 | 0.2306 | 0.4142 | 1.80× faster |
+| Float64 million-element dot | 0.6365 | 0.2769 | 0.2764 | About equal |
+
+Dot is 2.30× faster than the previous pyib implementation. Simple full-size
+addition/multiplication remain near NumPy's memory-bandwidth limit; the largest
+compiler advantage is removing passes and allocations across operations.
+The 256×256 matrix product still takes 0.1387 ms versus NumPy's 0.1102 ms.
+
 `tests/numpy_ufuncs.py` checks public imports/aliases, sequence coercion, dtypes,
 predicates, wide integers, views, independent outputs and repeated allocation.
 `tests/numpy_options.py` adds scalar/0-D extraction, output identity, masks,
@@ -244,6 +326,10 @@ broadcasting, dtype promotion and overlapping views. The new `numpy_dtypes.py`,
 `numpy_matmul.py` covers vector/matrix/batch products, casts, empty dimensions,
 wide integers and buffered output aliases. These run in the executable
 and archive/bitcode JIT suite with GC stress.
+`numpy_fusion.py` covers dtype/layout fallbacks, explicit multiply/add rounding,
+observable intermediates, mutations and handler blocks. The JIT suite checks
+that the runtime call appears only in eligible expressions and that disabling
+the compiler rewrite restores eager emission.
 `tests/fuzz_numpy_arrays.py` exercises every catalog row against NumPy 2.5.2,
 including zero-length inputs, views, transposes and masked outputs. Random
 three- through six-dimensional programs check every reduction, exact element
@@ -259,6 +345,7 @@ Run with a Python interpreter that has NumPy installed:
 RUSTFLAGS='-D warnings' CFLAGS='-Werror' cargo test -- --test-threads=1
 cargo build --release
 python3.12 tests/fuzz_numpy_arrays.py
+python3.12 tests/numpy_support/check_backend.py
 python3.12 tests/run_jit.py
 ```
 

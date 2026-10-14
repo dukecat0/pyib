@@ -372,6 +372,7 @@ def main() -> int:
             # big enough input and invisible on everything smaller.
             tests_dir / "ir_entry_allocas.py",
             tests_dir / "architecture_checks.py",
+            tests_dir / "numpy_support" / "check_backend.py",
         ]
         for backend in BACKENDS
     ]

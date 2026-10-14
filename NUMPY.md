@@ -286,6 +286,14 @@ intermediates are used once and never escape is a fusion candidate, and
 `escape.rs` already computes the "used once, does not escape" property for other
 reasons.
 
+The first implemented rewrite is `(array * python_float) + array`:
+`src/ir/numpy_fusion.rs` proves single use within a block and excludes calls,
+mutations and externally observed intermediates. Float64 contiguous arrays and
+one-dimensional views use one output allocation and one loop, retaining separate
+multiply/add rounding. Other dtypes and layouts keep the eager kernels.
+General array DAG fusion, array-array products and fused reductions remain
+extensions of this proof rather than current capabilities. See NUMPY_API.md.
+
 **Verify:**
 ```bash
 make compare-mem       # the temporaries are visible as peak RSS, not just time
