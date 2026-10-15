@@ -1,6 +1,6 @@
 /* Tk bridge, Stage 1: a Tcl interpreter and the four calls `examples/tk_hello.py` needs.
  *
- * Design: TKINTER.md. This is Design A's tcl.c -- the six-symbol wrapper that
+ * Design: DESIGN.md#tkinter. This is Design A's tcl.c -- the six-symbol wrapper that
  * the whole tkinter architecture rests on, compiled once into `libpyib_rt.a` the
  * way every other runtime source is, and reached through `pyib_tcl_*` the
  * emitter calls. A widget is a path name (`.`, `.w0`) held in `pyib_widget_*`
@@ -8,7 +8,7 @@
  *
  * When the build machine has no Tcl headers the file still compiles: a stub
  * interpreter explains that this pyib was built without Tk support. See
- * `build.rs`'s probe and `TKINTER.md: Paying the cost...`.
+ * `build.rs`'s probe and `DESIGN.md#tkinter`.
  */
 
 #include "pyib_rt.h"
@@ -21,7 +21,7 @@
 /* When `HAVE_TCL` is set by build.rs (a `-DHAVE_TCL` from `cc` rather than a
  * `cfg` the Rust side has to invent), the headers exist and the symbols below
  * resolve. Otherwise the whole file is a trap that names the build reason,
- * which is the `STDLIB.md` rule applied to a build option. */
+ * which is the `DESIGN.md#standard-library` rule applied to a build option. */
 #ifdef HAVE_TCL
 #include <tcl.h>
 #include <tk.h>
@@ -43,7 +43,7 @@ static Tcl_Interp *pyib_interp = NULL;
  * `Tcl_NewListObj` calls, no `Tcl_DecrRefCount` anywhere. A fresh object starts
  * at refcount 0 and the elements appended to it are owned by the list, so the
  * whole command -- the list and every string in it -- leaked on each call. That
- * is MEMORY.md's widget leak: ~640 bytes a widget, and the same per call for
+ * is DESIGN.md#memory's widget leak: ~640 bytes a widget, and the same per call for
  * every other Tk operation a program performs in a loop.
  *
  * The refcount is raised and lowered around the eval rather than merely lowered
@@ -86,6 +86,7 @@ static void tcl_eval_cmd_or_die(Tcl_Obj *cmd) {
 
 static bool pyib_tk_ready = false;
 static bool pyib_tk_init_tried = false;
+static bool pyib_tcl_only = false;
 
 /* Widget path table, like `pyib_string_*` but simpler: each row is a heap
  * `strdup` owned here and free'd only when the process goes away. Index 0 is
@@ -193,76 +194,54 @@ static const char *image_name_of(double img){
  * passed it.
  *
  * `Tcl_NewStringObj` copies the bytes, so the caller's buffer is its own
- * afterwards, and a fresh object arrives with a reference count of zero:
- * `Tcl_SetVar2Ex` retains it on success and releases it on failure, which is
- * why nothing here adjusts the count itself. */
-static void set_global_var(const char *name, const char *value) {
-    Tcl_SetVar2Ex(pyib_interp, name, NULL, Tcl_NewStringObj(value, -1),
-                  TCL_GLOBAL_ONLY);
+ * afterwards. variable_store holds an extra reference across Tcl_SetVar2Ex:
+ * a trace can overwrite the variable while that assignment is still active. */
+/* Use Tcl's object constructors, preserving byte lengths and Tcl's scalar
+ * formatting (including booleans, zero-valued floats and wide integers). */
+static Tcl_Obj *variable_value(double value, int32_t tag, bool initializing) {
+    if (tag == PYIB_TAG_STRING) return Tcl_NewStringObj(pyib_str_buffer(value), pyib_str_length(value));
+    if (tag == PYIB_TAG_NONE) return Tcl_NewStringObj(initializing ? "" : "None", -1);
+    if (tag == PYIB_TAG_FLOAT) return Tcl_NewDoubleObj(value);
+    if (tag == PYIB_TAG_BOOL || tag == PYIB_TAG_INT) {
+        char text[64];
+        int length = pyib_format_int(text, value);
+        return Tcl_NewStringObj(text, length);
+    }
+    fprintf(stderr, "pyib: Tk Variable value type is not supported\n"); exit(1);
 }
 
-/* The variable's string, or NULL when it is not set. The bytes belong to the
- * object the interpreter holds, so they are read before anything else touches
- * that variable -- which is what every caller does. */
-static const char *get_global_var(const char *name) {
-    Tcl_Obj *held = Tcl_GetVar2Ex(pyib_interp, name, NULL, TCL_GLOBAL_ONLY);
-    return held ? Tcl_GetString(held) : NULL;
+static void variable_store(const char *name, Tcl_Obj *value) {
+    Tcl_IncrRefCount(value);
+    Tcl_Obj *result = Tcl_SetVar2Ex(pyib_interp, name, NULL, value, TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG);
+    Tcl_DecrRefCount(value);
+    if (!result) {
+        fprintf(stderr, "pyib: Variable.set: %s\n", Tcl_GetStringResult(pyib_interp)); exit(1);
+    }
 }
 
-double pyib_var_new(double value, int32_t tag) {
+double pyib_var_new(double value, int32_t tag, bool has_master) {
+    if (!has_master && !pyib_tk_ready) {
+        fprintf(stderr, "pyib: Tk Variable needs a master or a Tk default root\n"); exit(1);
+    }
     ensure_interp();
     int32_t id = var_grow();
     char name[32];
-    snprintf(name, sizeof(name), "pyib_var_%d", id);
+    snprintf(name, sizeof(name), "PY_VAR%d", id);
     pyib_var_names[id] = strdup(name);
-    if (tag == PYIB_TAG_STRING) {
-        const char *s = pyib_str_buffer(value);
-        int32_t len = pyib_str_length(value);
-        char *copy = malloc((size_t)len + 1);
-        memcpy(copy, s, (size_t)len);
-        copy[len] = '\0';
-        set_global_var(name, copy);
-        free(copy);
-    } else if (tag == PYIB_TAG_INT) {
-        char buf[32];
-        snprintf(buf, sizeof(buf), "%d", (int)value);
-        set_global_var(name, buf);
-    } else if (value != 0.0 || tag != 0) {
-        char buf[32];
-        pyib_format_number(buf, value);
-        set_global_var(name, buf);
-    } else {
-        set_global_var(name, "");
-    }
-    return (double)id;
+    variable_store(name, variable_value(value, tag, true));
+    return id;
 }
 
 double pyib_var_get(double var) {
-    const char *name = var_name_of(var);
-    const char *val = get_global_var(name);
-    if (!val) val = "";
-    return pyib_str_new(val, (int32_t)strlen(val));
+    Tcl_Obj *value = Tcl_GetVar2Ex(pyib_interp, var_name_of(var), NULL, TCL_GLOBAL_ONLY | TCL_LEAVE_ERR_MSG);
+    if (!value) { fprintf(stderr, "pyib: Variable.get: %s\n", Tcl_GetStringResult(pyib_interp)); exit(1); }
+    int length;
+    const char *text = Tcl_GetStringFromObj(value, &length);
+    return pyib_str_new(text, length);
 }
 
 void pyib_var_set(double var, double value, int32_t tag) {
-    const char *name = var_name_of(var);
-    if (tag == PYIB_TAG_STRING) {
-        const char *s = pyib_str_buffer(value);
-        int32_t len = pyib_str_length(value);
-        char *copy = malloc((size_t)len + 1);
-        memcpy(copy, s, (size_t)len);
-        copy[len] = '\0';
-        set_global_var(name, copy);
-        free(copy);
-    } else if (tag == PYIB_TAG_INT) {
-        char buf[32];
-        snprintf(buf, sizeof(buf), "%d", (int)value);
-        set_global_var(name, buf);
-    } else {
-        char buf[32];
-        pyib_format_number(buf, value);
-        set_global_var(name, buf);
-    }
+    variable_store(var_name_of(var), variable_value(value, tag, false));
 }
 
 double pyib_entry_new(double parent, double options) {
@@ -298,7 +277,7 @@ static const char *widget_path_of(double widget) {
  * of a compiled script are interned in the interpreter. These commands carry a
  * widget path, so every call is a different script: a program that creates and
  * destroys widgets in a loop was handing Tcl a new script to compile each time.
- * That is the residue MEMORY.md's widget leak still had after the command
+ * That is the residue DESIGN.md#memory's widget leak still had after the command
  * objects were released -- ~109 bytes a widget, all of it inside Tcl.
  *
  * The object form skips the compiler entirely, which is also the reason
@@ -341,6 +320,12 @@ static void ensure_interp(void) {
         fprintf(stderr, "pyib: Tcl_Init: %s\n", Tcl_GetStringResult(pyib_interp));
         exit(1);
     }
+}
+
+/* Tcl variables and traces do not require a display. Only an explicit Tk()
+ * loads the Tk package and enters its platform GUI initialization. */
+static void ensure_tk(void) {
+    ensure_interp();
     if (!pyib_tk_init_tried) {
         pyib_tk_init_tried = true;
         if (Tk_Init(pyib_interp) == TCL_OK) {
@@ -349,6 +334,15 @@ static void ensure_interp(void) {
             pyib_tk_ready = false;
         }
     }
+}
+
+double pyib_tcl_new(void) {
+    if (pyib_interp != NULL) {
+        fprintf(stderr, "pyib: multiple Tcl/Tk interpreters are not supported\n"); exit(1);
+    }
+    ensure_interp();
+    pyib_tcl_only = true;
+    return widget_new_path(".");
 }
 
 void pyib_tcl_init(void) {
@@ -397,7 +391,7 @@ static const char *tcl_alias(const char *name) {
     return name;
 }
 
-/* Stage 3 callbacks: Button(command=func). `TKINTER.md:193`. A Tcl command
+/* Stage 3 callbacks: Button(command=func). `DESIGN.md#tkinter`. A Tcl command
  * `pyib_cb_N` is created for each distinct function value that reaches a
  * Button, and its ClientData is the function's dense index. The trampoline
  * looks it up in the same table `CallValue` would have switched on, which is
@@ -429,6 +423,9 @@ static int pyib_callback_trampoline(ClientData data, Tcl_Interp *interp, int obj
 
 static double widget_new_opts(double parent, const char *class_name, double options) {
     ensure_interp();
+    if (pyib_tcl_only) {
+        fprintf(stderr, "pyib: Tk widgets require Tk; Tcl() has not loaded Tk\n"); exit(1);
+    }
     const char *parent_path = widget_path_of(parent);
 
     char new_path[64];
@@ -597,7 +594,7 @@ void pyib_widget_invoke(double widget) {
 
 void pyib_widget_destroy(double widget) {
     int id = (int)widget;
-    if (id <= 0 || id >= pyib_widget_count || pyib_widget_paths[id] == NULL) {
+    if (id < 0 || id >= pyib_widget_count || pyib_widget_paths[id] == NULL) {
         fprintf(stderr, "pyib: widget id %d is out of range for destroy\n", id);
         exit(1);
     }
@@ -611,8 +608,11 @@ void pyib_widget_destroy(double widget) {
     }
     free(pyib_widget_paths[id]);
     pyib_widget_paths[id] = NULL;
-    pyib_widget_cbs[id] = pyib_widget_free_head;
-    pyib_widget_free_head = id;
+    /* Slot zero remains reserved for the root even after its destruction. */
+    if (id != 0) {
+        pyib_widget_cbs[id] = pyib_widget_free_head;
+        pyib_widget_free_head = id;
+    }
 }
 
 void pyib_tk_mainloop(double widget) {
@@ -638,7 +638,10 @@ double pyib_widget_path(double widget) {
 }
 
 double pyib_tk_new(void) {
-    ensure_interp();
+    if (pyib_widget_count != 0) {
+        fprintf(stderr, "pyib: multiple Tcl/Tk interpreters are not supported\n"); exit(1);
+    }
+    ensure_tk();
     if (pyib_widget_count == 0) {
         return widget_new_path(".");
     }
@@ -798,8 +801,24 @@ void pyib_widget_configure(double widget, double options) {
     if(getenv("PYIB_TCL_ECHO")!=NULL) fprintf(stderr,"[tcl] %s\n", Tcl_GetStringFromObj(cmd,NULL));
     tcl_eval_cmd_or_die(cmd);
 }
-double pyib_widget_winfo_width(double widget){ ensure_interp(); if (!pyib_tk_ready) return pyib_str_new("0",1); const char *p=widget_path_of(widget); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("winfo",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("width",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); if (tcl_eval_cmd(cmd) != TCL_OK){fprintf(stderr,"pyib: winfo width %s: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} return pyib_str_new(Tcl_GetStringResult(pyib_interp),(int32_t)strlen(Tcl_GetStringResult(pyib_interp)));}
-double pyib_widget_winfo_height(double widget){ ensure_interp(); if (!pyib_tk_ready) return pyib_str_new("0",1); const char *p=widget_path_of(widget); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("winfo",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("height",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); if (tcl_eval_cmd(cmd) != TCL_OK){fprintf(stderr,"pyib: winfo height %s: %s\n",p,Tcl_GetStringResult(pyib_interp)); exit(1);} return pyib_str_new(Tcl_GetStringResult(pyib_interp),(int32_t)strlen(Tcl_GetStringResult(pyib_interp)));}
+static double widget_dimension(double widget, const char *dimension) {
+    ensure_interp();
+    if (!pyib_tk_ready) return 0;
+    const char *path = widget_path_of(widget);
+    Tcl_Obj *cmd = Tcl_NewListObj(0, NULL);
+    Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj("winfo", -1));
+    Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(dimension, -1));
+    Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(path, -1));
+    tcl_eval_cmd_or_die(cmd);
+    int result;
+    if (Tcl_GetIntFromObj(pyib_interp, Tcl_GetObjResult(pyib_interp), &result) != TCL_OK) {
+        fprintf(stderr, "pyib: winfo %s: %s\n", dimension, Tcl_GetStringResult(pyib_interp));
+        exit(1);
+    }
+    return result;
+}
+double pyib_widget_winfo_width(double widget) { return widget_dimension(widget, "width"); }
+double pyib_widget_winfo_height(double widget) { return widget_dimension(widget, "height"); }
 
 static void tcl_append_tagged(Tcl_Obj *cmd, double v, int32_t tag){ if(tag==PYIB_TAG_STRING){ const char *s=pyib_str_buffer(v); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(v))); } else if(tag==PYIB_TAG_INT){ char buf[32]; snprintf(buf,sizeof(buf),"%d",(int)v); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(buf,-1)); } else { char buf[32]; pyib_format_number(buf,v); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(buf,-1)); } }
 void pyib_entry_insert(double entry, double index, int32_t index_tag, double text){ ensure_interp(); if (!pyib_tk_ready) return; const char *path=widget_path_of(entry); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(path,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("insert",-1)); tcl_append_tagged(cmd,index,index_tag); const char *s=pyib_str_buffer(text); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(text))); if (tcl_eval_cmd(cmd) != TCL_OK){fprintf(stderr,"pyib: %s insert: %s\n",path,Tcl_GetStringResult(pyib_interp)); exit(1);} }
@@ -887,7 +906,154 @@ double pyib_after(double w, int32_t ms, double cb_val, int32_t cb_tag){ (void)w;
 void pyib_after_cancel(double w, double id){ ensure_interp(); (void)w; const char *s=pyib_str_buffer(id); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("after",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("cancel",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(id))); tcl_eval_cmd(cmd); }
 void pyib_bind(double w, double seq, double cb_val, int32_t cb_tag){ ensure_interp(); if (!pyib_tk_ready) return; const char *p=widget_path_of(w); const char *s=pyib_str_buffer(seq); int cb_index=cb_index_of(cb_val, cb_tag); char cb_name[32]; snprintf(cb_name,sizeof(cb_name),"pyib_bind_cb_%d", pyib_callback_seq++); PyibBindData *bd=(PyibBindData*)malloc(sizeof(PyibBindData)); bd->func_idx=cb_index; bd->widget_path=strdup(p); Tcl_CreateObjCommand(pyib_interp,cb_name,pyib_bind_trampoline,(ClientData)bd,pyib_bind_free); char script[96]; snprintf(script,sizeof(script),"%s %%x %%y %%W", cb_name); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("bind",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(seq))); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(script,-1)); if(getenv("PYIB_TCL_ECHO")!=NULL) fprintf(stderr,"[tcl] bind %s %s {%s}\n", p, s, script); if (tcl_eval_cmd(cmd) != TCL_OK){fprintf(stderr,"pyib: bind: %s\n",Tcl_GetStringResult(pyib_interp)); exit(1);} }
 void pyib_unbind(double w, double seq){ ensure_interp(); const char *p=widget_path_of(w); const char *s=pyib_str_buffer(seq); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("bind",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(s,pyib_str_length(seq))); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("",0)); tcl_eval_cmd(cmd); }
-void pyib_var_trace_add(double var, double mode, double cb_val, int32_t cb_tag){ ensure_interp(); if (!pyib_tk_ready) return; const char *vname=var_name_of(var); const char *m=pyib_str_buffer(mode); int cb_index=cb_index_of(cb_val, cb_tag); char cb_name[32]; snprintf(cb_name,sizeof(cb_name),"pyib_cb_%d", pyib_callback_seq++); Tcl_CreateObjCommand(pyib_interp,cb_name,pyib_callback_trampoline,(ClientData)(intptr_t)cb_index,NULL); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("trace",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("add",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("variable",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(vname,-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(m,pyib_str_length(mode))); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(cb_name,-1)); if (tcl_eval_cmd(cmd) != TCL_OK){fprintf(stderr,"pyib: trace add: %s\n",Tcl_GetStringResult(pyib_interp)); exit(1);} }
+/* Trace callbacks retain the original callable, including captured cells.
+ * Command deletion drops its owner reference; an active invocation keeps a
+ * second reference so self-removal cannot release its capture environment. */
+typedef struct { double value; int32_t tag, pin, references; } PyibTraceCallback;
+static uint64_t pyib_trace_sequence;
+static void (*pyib_trace_dispatch)(double, int32_t, double, double, double);
+
+void pyib_register_trace_dispatch(void *dispatch) { pyib_trace_dispatch = dispatch; }
+
+static void trace_release(PyibTraceCallback *callback) {
+    if (--callback->references == 0) {
+        pyib_gc_unpin(callback->pin);
+        free(callback);
+    }
+}
+
+static void trace_deleted(ClientData data) { trace_release(data); }
+
+static int trace_invoke(ClientData data, Tcl_Interp *interp, int objc, Tcl_Obj *const objv[]) {
+    if (objc != 4 || !pyib_trace_dispatch) {
+        Tcl_SetObjResult(interp, Tcl_NewStringObj("unsupported pyib variable trace callback", -1));
+        return TCL_ERROR;
+    }
+    PyibTraceCallback *callback = data;
+    callback->references++;
+    double arguments = pyib_list_new(), values[3];
+    int32_t pin = pyib_gc_pin(arguments, PYIB_TAG_TUPLE);
+    for (int i = 0; i < 3; i++) {
+        int length;
+        const char *text = Tcl_GetStringFromObj(objv[i + 1], &length);
+        values[i] = pyib_str_new(text, length);
+        pyib_list_append(arguments, values[i], PYIB_TAG_STRING);
+    }
+    pyib_trace_dispatch(callback->value, callback->tag, values[0], values[1], values[2]);
+    pyib_gc_unpin(pin);
+    trace_release(callback);
+    if (pyib_exception_pending()) {
+        fprintf(stderr, "pyib: Variable trace callback exception reporting is not supported\n");
+        exit(1);
+    }
+    Tcl_ResetResult(interp);
+    return TCL_OK;
+}
+
+static Tcl_Obj *trace_mode(double value, int32_t tag) {
+    if (tag == PYIB_TAG_STRING) return Tcl_NewStringObj(pyib_str_buffer(value), pyib_str_length(value));
+    if (tag == PYIB_TAG_LIST || tag == PYIB_TAG_TUPLE) {
+        Tcl_Obj *mode = Tcl_NewListObj(0, NULL);
+        int32_t row = pyib_list_index(value);
+        for (int32_t i = 0; i < pyib_list_lengths[row]; i++) {
+            if (pyib_list_tag_ptrs[row][i] != PYIB_TAG_STRING) {
+                fprintf(stderr, "pyib: Variable trace modes must be strings\n"); exit(1);
+            }
+            double item = pyib_list_value_ptrs[row][i];
+            Tcl_ListObjAppendElement(pyib_interp, mode, Tcl_NewStringObj(pyib_str_buffer(item), pyib_str_length(item)));
+        }
+        return mode;
+    }
+    fprintf(stderr, "pyib: Variable trace mode must be str, list or tuple\n"); exit(1);
+}
+
+static Tcl_Obj *trace_command(double var, const char *operation) {
+    Tcl_Obj *cmd = Tcl_NewListObj(0, NULL);
+    const char *words[] = {"trace", operation, "variable", var_name_of(var)};
+    for (int i = 0; i < 4; i++) Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(words[i], -1));
+    return cmd;
+}
+
+double pyib_var_trace_add(double var, double mode, int32_t mode_tag, double value, int32_t tag) {
+    ensure_interp();
+    if (!pyib_trace_dispatch || (tag != PYIB_TAG_FUNCTION && tag != PYIB_TAG_CLOSURE && tag != PYIB_TAG_OBJECT)) {
+        fprintf(stderr, "pyib: Variable.trace_add callback type is not supported\n"); exit(1);
+    }
+    PyibTraceCallback *callback = malloc(sizeof(*callback));
+    if (!callback) { fprintf(stderr, "pyib: cannot allocate variable trace callback\n"); exit(1); }
+    *callback = (PyibTraceCallback){value, tag, pyib_gc_pin(value, tag), 1};
+    char name[64];
+    snprintf(name, sizeof(name), "pyib_trace_%llu", (unsigned long long)pyib_trace_sequence++);
+    Tcl_CreateObjCommand(pyib_interp, name, trace_invoke, callback, trace_deleted);
+    Tcl_Obj *cmd = trace_command(var, "add");
+    Tcl_ListObjAppendElement(pyib_interp, cmd, trace_mode(mode, mode_tag));
+    Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(name, -1));
+    tcl_eval_cmd_or_die(cmd);
+    return pyib_str_new(name, (int32_t)strlen(name));
+}
+
+double pyib_var_trace_info(double var) {
+    ensure_interp();
+    tcl_eval_cmd_or_die(trace_command(var, "info"));
+    Tcl_Obj *result = Tcl_GetObjResult(pyib_interp);
+    Tcl_IncrRefCount(result);
+    int count;
+    Tcl_Obj **entries;
+    Tcl_ListObjGetElements(pyib_interp, result, &count, &entries);
+    double out = pyib_list_new();
+    for (int i = 0; i < count; i++) {
+        int fields, mode_count;
+        Tcl_Obj **parts, **modes;
+        Tcl_ListObjGetElements(pyib_interp, entries[i], &fields, &parts);
+        if (fields != 2) { fprintf(stderr, "pyib: malformed Tcl trace info\n"); exit(1); }
+        Tcl_ListObjGetElements(pyib_interp, parts[0], &mode_count, &modes);
+        double mode_tuple = pyib_list_new();
+        for (int j = 0; j < mode_count; j++) {
+            int length;
+            const char *text = Tcl_GetStringFromObj(modes[j], &length);
+            pyib_list_append(mode_tuple, pyib_str_new(text, length), PYIB_TAG_STRING);
+        }
+        double pair = pyib_list_new();
+        pyib_list_append(pair, mode_tuple, PYIB_TAG_TUPLE);
+        int length;
+        const char *text = Tcl_GetStringFromObj(parts[1], &length);
+        pyib_list_append(pair, pyib_str_new(text, length), PYIB_TAG_STRING);
+        pyib_list_append(out, pair, PYIB_TAG_TUPLE);
+    }
+    Tcl_DecrRefCount(result);
+    return out;
+}
+
+void pyib_var_trace_remove(double var, double mode, int32_t mode_tag, double command, int32_t command_tag) {
+    ensure_interp();
+    if (command_tag != PYIB_TAG_STRING) {
+        fprintf(stderr, "pyib: Variable.trace_remove callback name must be str\n"); exit(1);
+    }
+
+    const char *name = pyib_str_buffer(command);
+    if (memchr(name, 0, (size_t)pyib_str_length(command))) {
+        fprintf(stderr, "pyib: Variable.trace_remove callback name contains NUL\n"); exit(1);
+    }
+
+    Tcl_Obj *cmd = trace_command(var, "remove");
+    Tcl_ListObjAppendElement(pyib_interp, cmd, trace_mode(mode, mode_tag));
+    Tcl_ListObjAppendElement(pyib_interp, cmd, Tcl_NewStringObj(name, pyib_str_length(command)));
+    tcl_eval_cmd_or_die(cmd);
+    tcl_eval_cmd_or_die(trace_command(var, "info"));
+    int count;
+    Tcl_Obj **entries;
+    Tcl_ListObjGetElements(pyib_interp, Tcl_GetObjResult(pyib_interp), &count, &entries);
+    for (int i = 0; i < count; i++) {
+        int fields;
+        Tcl_Obj **parts;
+        Tcl_ListObjGetElements(pyib_interp, entries[i], &fields, &parts);
+        if (fields == 2 && strcmp(Tcl_GetString(parts[1]), name) == 0) return;
+    }
+    if (Tcl_DeleteCommand(pyib_interp, name) != TCL_OK) {
+        fprintf(stderr, "pyib: Variable.trace_remove cannot delete callback command\n"); exit(1);
+    }
+}
+
 
 bool pyib_tk_getboolean(double value, int32_t tag){
     if (tag==PYIB_TAG_BOOL) return (int)value != 0;
@@ -936,7 +1102,11 @@ static bool winfo_bool(const char *op, double w){ ensure_interp(); if(!pyib_tk_r
 double pyib_winfo_toplevel(double w){ return winfo_string("toplevel",w); }
 double pyib_winfo_children(double w){ ensure_interp(); if(!pyib_tk_ready) return pyib_list_new(); const char *p=widget_path_of(w); Tcl_Obj *cmd=Tcl_NewListObj(0,NULL); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("winfo",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj("children",-1)); Tcl_ListObjAppendElement(pyib_interp,cmd,Tcl_NewStringObj(p,-1)); if (tcl_eval_cmd(cmd) != TCL_OK) return pyib_list_new(); Tcl_Obj *res=Tcl_GetObjResult(pyib_interp); int len; Tcl_Obj **elems; if(Tcl_ListObjGetElements(pyib_interp,res,&len,&elems)!=TCL_OK) return pyib_list_new(); double lst=pyib_list_new(); for(int i=0;i<len;i++){ const char *s=Tcl_GetString(elems[i]); double sid=pyib_str_new(s,(int32_t)strlen(s)); pyib_list_append(lst,sid,PYIB_TAG_STRING);} return lst; }
 double pyib_winfo_class(double w){ return winfo_string("class",w); }
-bool pyib_winfo_exists(double w){ return winfo_bool("exists",w); }
+bool pyib_winfo_exists(double w){
+    int id = (int)w;
+    if (id >= 0 && id < pyib_widget_count && pyib_widget_paths[id] == NULL) return false;
+    return winfo_bool("exists",w);
+}
 bool pyib_winfo_ismapped(double w){ return winfo_bool("ismapped",w); }
 double pyib_winfo_x(double w){ return winfo_string("x",w); }
 double pyib_winfo_y(double w){ return winfo_string("y",w); }
@@ -1101,6 +1271,8 @@ void pyib_tcl_init(void) {
 }
 void pyib_tcl_eval(const char *text, int32_t length) { (void)text; (void)length; pyib_tcl_init(); }
 double pyib_tcl_result(void) { pyib_tcl_init(); return 0; }
+double pyib_tcl_new(void) { pyib_tcl_init(); return 0; }
+void pyib_register_trace_dispatch(void *fn) { (void)fn; pyib_tcl_init(); }
 double pyib_tk_new(void) { pyib_tcl_init(); return 0; }
 double pyib_label_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
 double pyib_button_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
@@ -1118,7 +1290,7 @@ void pyib_widget_destroy(double widget) { (void)widget; pyib_tcl_init(); }
 void pyib_tk_mainloop(double widget) { (void)widget; pyib_tcl_init(); }
 double pyib_widget_path(double widget) { (void)widget; pyib_tcl_init(); return 0; }
 void pyib_register_callback(int index, void *fn) { (void)index; (void)fn; pyib_tcl_init(); }
-double pyib_var_new(double value, int32_t tag) { (void)value; (void)tag; pyib_tcl_init(); return 0; }
+double pyib_var_new(double value, int32_t tag, bool has_master) { (void)value; (void)tag; (void)has_master; pyib_tcl_init(); return 0; }
 double pyib_var_get(double var) { (void)var; pyib_tcl_init(); return 0; }
 void pyib_var_set(double var, double value, int32_t tag) { (void)var; (void)value; (void)tag; pyib_tcl_init(); }
 double pyib_entry_new(double parent, double options) { (void)parent; (void)options; pyib_tcl_init(); return 0; }
@@ -1179,7 +1351,10 @@ double pyib_after(double w, int32_t ms, double cb_val, int32_t cb_tag) { (void)w
 void pyib_after_cancel(double w, double id) { (void)w; (void)id; pyib_tcl_init(); }
 void pyib_bind(double w, double seq, double cb_val, int32_t cb_tag) { (void)w; (void)seq; (void)cb_val; (void)cb_tag; pyib_tcl_init(); }
 void pyib_unbind(double w, double seq) { (void)w; (void)seq; pyib_tcl_init(); }
-void pyib_var_trace_add(double var, double mode, double cb_val, int32_t cb_tag) { (void)var; (void)mode; (void)cb_val; (void)cb_tag; pyib_tcl_init(); }
+double pyib_var_trace_add(double var, double mode, int32_t mode_tag, double value, int32_t tag) { (void)var; (void)mode; (void)mode_tag; (void)value; (void)tag; pyib_tcl_init(); return 0; }
+double pyib_var_trace_info(double var) { (void)var; pyib_tcl_init(); return 0; }
+void pyib_var_trace_remove(double var, double mode, int32_t mode_tag, double command, int32_t command_tag) { (void)var; (void)mode; (void)mode_tag; (void)command; (void)command_tag; pyib_tcl_init(); }
+
 double pyib_photoimage_new(double options) { (void)options; pyib_tcl_init(); return 0; }
 double pyib_bitmapimage_new(double options) { (void)options; pyib_tcl_init(); return 0; }
 double pyib_image_width(double img) { (void)img; pyib_tcl_init(); return 0; }

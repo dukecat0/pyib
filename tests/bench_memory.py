@@ -128,7 +128,7 @@ def main() -> int:
     # Build first, like `bench_compare.py` and `run_compare.py` do. Measuring
     # whatever binary happens to be on disk is how this harness once reported
     # 49.4MB for `benchmark_alloc` -- 400000 x 124 B/iter, the pre-regions
-    # figure -- against a tree where every layer of MEMORY.md had landed. A
+    # figure -- against a tree where every layer of DESIGN.md#memory had landed. A
     # memory number is only about the compiler if it was taken from this source.
     if not args.no_build:
         print("Building pyib (release)...", file=sys.stderr)

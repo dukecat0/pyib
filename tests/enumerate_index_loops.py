@@ -1,4 +1,4 @@
-# The `enumerate`/`zip` index-loop rewrite (PERF.md, finding 2): a call the
+# The `enumerate`/`zip` index-loop rewrite (DESIGN.md#performance, finding 2): a call the
 # pre-scan consumes directly as an unpacking `for` is never materialised, so
 # every shape here is one the rewrite must either take or leave -- and either
 # way answer exactly as CPython does.

@@ -1,7 +1,7 @@
 # A module-level `complex` is a global, and a global the whole program only
 # ever stores a complex into is carried as *two* slots -- its real part in the
 # value slot, its imaginary part in a second one -- rather than as a row id.
-# COMPLEX.md, *the carrier*.
+# DESIGN.md#complex-values, *the carrier*.
 #
 # Every read of such a name here is of its parts: `.real`, `.imag`, `abs()`, or
 # more arithmetic. That is what qualifies it. A name with a reader that wants

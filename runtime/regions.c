@@ -1,6 +1,6 @@
 /* Reclaiming what a frame allocated and did not let out.
  *
- * MEMORY.md's Layer 0. The compiler's escape analysis decides, per allocation
+ * DESIGN.md#memory's Layer 0. The compiler's escape analysis decides, per allocation
  * site, whether anything outside the frame can still reach the value; the sites
  * where nothing can are the only ones that call `pyib_region_track`, so this
  * file never has to decide anything -- it frees exactly what it was handed.
@@ -88,7 +88,7 @@ void pyib_region_track(double id, int32_t tag) {
     pyib_region_log_push(id, tag, false);
 }
 
-/* MEMORY.md's second open leak, and the whole of this file's part in it: one
+/* DESIGN.md#memory's second open leak, and the whole of this file's part in it: one
  * flag. Everything that makes it safe is decided in `escape::deep_owned`, which
  * has to prove that no element read out of this list is reachable once the
  * region ends -- the same shape of proof the ordinary track already rests on,
@@ -110,6 +110,7 @@ static void pyib_release(double id, int32_t kind) {
     switch (kind) {
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
+    case PYIB_TAG_BYTES:
         pyib_list_release(id);
         break;
     case PYIB_TAG_DICT:

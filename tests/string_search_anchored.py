@@ -1,6 +1,6 @@
 # The cases an anchored substring scan gets wrong if its bounds are off.
 #
-# PERF.md finding 6: `in`, `count`, `index`, `replace`, `split`, `rsplit` and
+# DESIGN.md#performance finding 6: `in`, `count`, `index`, `replace`, `split`, `rsplit` and
 # both `partition`s stopped testing every offset with a `memcmp` and now anchor
 # the scan on the needle's first byte -- `memchr` forwards, a byte loop
 # backwards. Everything below is a shape where the anchor hits and the rest of

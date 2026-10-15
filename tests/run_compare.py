@@ -51,7 +51,7 @@ BACKENDS = (
 
 # Not a `fuzz_*` harness -- it compares a compiled program against a ceiling
 # rather than against CPython -- but it runs the same way: it generates its own
-# programs and reports itself. See MEMORY.md.
+# programs and reports itself. See DESIGN.md#memory.
 MEMORY_HARNESS = "memory_growth.py"
 
 
@@ -164,7 +164,7 @@ def run_test(test: Path, ctx: Context) -> tuple[list[str], list[str]]:
 
         # The same binary again, collecting at every safepoint.
         #
-        # MEMORY.md Layer 2 only runs when allocation passes a threshold, so
+        # DESIGN.md#memory Layer 2 only runs when allocation passes a threshold, so
         # on a test that allocates a handful of values it would never run at
         # all -- and a collector the suite never exercises is a collector
         # whose bugs ship. `PYIB_GC_STRESS` collects at every safepoint

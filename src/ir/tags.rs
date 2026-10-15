@@ -55,7 +55,7 @@ pub type ParamElems = HashMap<(String, usize), Tag>;
 /// tuple, whose entire purpose is that position 0 and position 1 hold different
 /// things. `def part(i_u): i, u = i_u` therefore read both halves as `Bottom`,
 /// and `Bottom` operands are what expand five arithmetic operators into a
-/// runtime type dispatch -- PERF.md finding 10.
+/// runtime type dispatch -- DESIGN.md#performance finding 10.
 ///
 /// Keyed and joined exactly as `ParamElems` is, with one simplification a list
 /// does not get: **a tuple is immutable**, so handing one to a callee cannot
@@ -195,6 +195,7 @@ pub enum Tag {
     Number,
     Bool,
     Str,
+    Bytes,
     List,
     Tuple,
     Dict,
@@ -294,7 +295,7 @@ pub enum Tag {
     /// read the index out of it and hand the cells to the callee.
     Closure,
     /// A Tk widget. The payload is an id into the Tcl path-name table in
-    /// `runtime/tcl.c` (`.`, `.w0`, ...). `TKINTER.md` Stage 1.
+    /// `runtime/tcl.c` (`.`, `.w0`, ...). `DESIGN.md#tkinter` Stage 1.
     Widget,
     /// A Tk variable (`StringVar` etc.). The payload is an id into the Tcl
     /// variable table.
@@ -931,7 +932,7 @@ pub(crate) fn binary_tag(op: BinOp, lhs: Tag, rhs: Tag) -> Tag {
         {
             Tag::Set
         }
-        // Flag algebra (ENUM.md Stage 4): `|`, `&`, `^` between two enum
+        // Flag algebra (DESIGN.md#enums Stage 4): `|`, `&`, `^` between two enum
         // members fold to a composite, which is still an enum member. This is
         // what keeps a composite stored in a global tagged through to its
         // later uses.
@@ -1665,6 +1666,10 @@ pub fn infer_tags_full_with_symbols(
                     Inst::Subscript { dst, container, index } => {
                         // The supported empty-tuple index on a 0-D NumPy
                         // descriptor yields a typed NumPy scalar descriptor.
+                        if values.get(container) == Some(&Tag::Bytes) {
+                            changed |= widen(&mut values, *dst, Tag::Int);
+                            continue;
+                        }
                         if values.get(container) == Some(&Tag::Array) {
                             changed |= widen(&mut values, *dst, Tag::Array);
                             // Array indexing always returns a descriptor, even for a scalar.
@@ -1712,6 +1717,7 @@ pub fn infer_tags_full_with_symbols(
                         let tag = match values.get(container).copied().unwrap_or(Tag::Bottom) {
                             Tag::List => Tag::List,
                             Tag::Tuple => Tag::Tuple,
+                            Tag::Bytes => Tag::Bytes,
                             // A slice of an array is an array -- a *view* of
                             // one, which is the same type. Settling it is what
                             // lets `a[1:3].sum()` reach the array emitter

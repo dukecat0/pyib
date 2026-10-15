@@ -942,7 +942,7 @@ impl Program {
     /// Whether any unit puts an exception instance somewhere that outlives the
     /// frame that handles it.
     ///
-    /// The whole-program half of MEMORY.md's first open leak: a handler may only
+    /// The whole-program half of DESIGN.md#memory's first open leak: a handler may only
     /// release what it caught if *nothing* anywhere kept a name for it, because
     /// the frame that raised it is usually not the frame that catches it. See
     /// `escape::keeps_exceptions`.

@@ -1,6 +1,6 @@
 # Every root the collector has to find, exercised at a module-level loop.
 #
-# MEMORY.md Layer 2 runs at one place only: the header of a loop in a module
+# DESIGN.md#memory Layer 2 runs at one place only: the header of a loop in a module
 # body, where no user function frame is on the stack. Everything alive at that
 # point has to be reachable from a root the runtime can enumerate -- the module
 # globals, the loop header's own block parameters, the exception tables, and an

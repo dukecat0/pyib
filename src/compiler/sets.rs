@@ -183,7 +183,7 @@ pub(crate) fn emit_set_binary<'ctx>(
 /// and are a `TypeError` in Python too, so this is only about the methods.
 ///
 /// A list becomes a set once, here. The temporary has no `dst` for a region to
-/// name, so the caller releases it -- MEMORY.md's rule about an allocation an
+/// name, so the caller releases it -- DESIGN.md#memory's rule about an allocation an
 /// instruction makes but does not name.
 fn emit_iterable_as_set<'ctx>(
     state: &mut CompilerState<'ctx>,

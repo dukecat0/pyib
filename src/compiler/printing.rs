@@ -121,7 +121,7 @@ pub(crate) fn folded_enum_text(
     }
     let member = info.enum_members.get(low as usize)?;
     let class_simple = info_index_class_name(state, class_idx);
-    // ENUM.md Stage 3: `str()` differs by base class. An `IntEnum`/`StrEnum`
+    // DESIGN.md#enums Stage 3: `str()` differs by base class. An `IntEnum`/`StrEnum`
     // member renders as its *value* (`1`, `a`) because `ReprEnum` inherits the
     // mixin's `__str__`; a plain `Enum` member renders as `Color.RED`. repr
     // keeps the angle-bracket form for every kind.
@@ -174,7 +174,7 @@ pub(crate) fn emit_print_value_call<'ctx>(
     value: RuntimeValue<'ctx>,
     repr: bool,
 ) -> Result<(), String> {
-    // Stage 1 of `ENUM.md`: a constant enum member folds to its text here,
+    // Stage 1 of `DESIGN.md#enums`: a constant enum member folds to its text here,
     // because the runtime printer has no `TAG_ENUM` arm. See
     // `folded_enum_text` for the boundary of what folds.
     if let Some(text) = folded_enum_text(state, value, false) {

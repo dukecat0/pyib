@@ -316,7 +316,7 @@ void pyib_register_object_text(double (*fn)(double, int32_t)) {
 
 /* One enum class's member tables, registered by the generated module before
  * any module body runs. A member value carries `(class_index << 16) |
- * member_index` packed in its payload (`ENUM.md` Stage 1), and this is what
+ * member_index` packed in its payload (`DESIGN.md#enums` Stage 1), and this is what
  * unpacks it: which class it belongs to, and what its name/value are. The
  * tables themselves are constants in the generated module -- the same ones
  * `.name`/`.value` read -- so registration only hands over their addresses. */
@@ -431,7 +431,7 @@ int32_t pyib_enum_kind_of(double value) {
 /* str() and repr() of a member read out of a list, where the payload is no
  * longer a compile-time constant the emitter could have folded.
  *
- * Measured against CPython 3.12 (`ENUM.md` Stage 4): a declared member str()s
+ * Measured against CPython 3.12 (`DESIGN.md#enums` Stage 4): a declared member str()s
  * as its value for IntEnum/StrEnum and as `Color.RED` for plain; a composite
  * str()s as `P.R|W` -- or the bare number for IntFlag -- repr()s as
  * `<P.R|W: 3>`, and the empty combination is `<P: 0>` / `P(0)`. */
@@ -583,6 +583,36 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
         }
         return;
 
+    case PYIB_TAG_BYTES: {
+        int32_t id = pyib_list_index(value);
+        const double *values = pyib_list_value_ptrs[id];
+        int32_t count = pyib_list_lengths[id];
+        bool single = false, dual = false;
+        for (int32_t i = 0; i < count; i++) {
+            if ((int)values[i] == 39) single = true;
+            if ((int)values[i] == 34) dual = true;
+        }
+        char quote = single && !dual ? 34 : 39;
+        render_text(r, "b");
+        render_bytes(r, &quote, 1);
+        for (int32_t i = 0; i < count; i++) {
+            unsigned char c = (unsigned char)values[i];
+            if (c == quote || c == 92) {
+                char escaped[2] = {92, (char)c};
+                render_bytes(r, escaped, 2);
+            } else if (c == 10) render_text(r, "\\n");
+            else if (c == 13) render_text(r, "\\r");
+            else if (c == 9) render_text(r, "\\t");
+            else if (c >= 32 && c < 127) render_bytes(r, (const char *)&c, 1);
+            else {
+                char escaped[5];
+                snprintf(escaped, sizeof escaped, "\\x%02x", c);
+                render_bytes(r, escaped, 4);
+            }
+        }
+        render_bytes(r, &quote, 1);
+        return;
+    }
     case PYIB_TAG_LIST:
         print_sequence(r, value, false);
         return;

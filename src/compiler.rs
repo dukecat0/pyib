@@ -68,7 +68,7 @@ mod sets;
 mod specialize;
 mod stack;
 // The registry of natively provided stdlib modules. Adding a function is a row
-// there plus an emitter; see STDLIB.md.
+// there plus an emitter; see DESIGN.md#standard-library.
 mod stdlib;
 mod stats_builtins;
 mod string_methods;

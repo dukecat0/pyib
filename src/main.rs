@@ -102,7 +102,11 @@ fn run() -> Result<i32, Box<dyn Error>> {
     .map_err(|msg| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Bytecode to LLVM IR translation failed: {msg}"),
+            if source.is_some() {
+                format!("{}:1:1: source lowering failed: {msg}", script_path.display())
+            } else {
+                format!("Bytecode to LLVM IR translation failed: {msg}")
+            },
         )
     })?;
 
@@ -287,7 +291,7 @@ fn build_executable(
         // Tk: only when the program imported `tkinter`. The import set is known
         // before clang runs (`pruning.rs` already decided which modules are compiled
         // in), so the flags are a lookup, not an analysis. A program that never uses
-        // tkinter must not link Tcl -- `TKINTER.md: Paying the cost...` and the
+        // tkinter must not link Tcl -- `DESIGN.md#tkinter` and the
         // `otool -L` check there. The IR is the cheapest place to look: a tkinter
         // program calls `pyib_tk_new`/`pyib_label_new` etc.
         if ir_needs_tk(ir_path) {
@@ -355,7 +359,7 @@ fn build_executable(
     // because a file does get written, `train_profile`'s "no profile was
     // written" check passes, the final link gets a profile flag, and there is
     // nothing to apply. This code passed the frontend flags for exactly that
-    // reason: everything it checks succeeded. PERF.md finding 22 has the
+    // reason: everything it checks succeeded. DESIGN.md#performance finding 22 has the
     // measurement, both directions: 0 functions against 492 on one module, and
     // -- with a profile that is not empty -- a geometric mean of 1.112x over
     // the benchmark corpus, best 1.713x, at roughly triple the compile time.
@@ -537,7 +541,7 @@ fn wait_up_to(child: &mut Child, seconds: u64) -> Option<ExitStatus> {
 /// The library's own symbols cannot be inlined away, because there is no body
 /// for them here to inline -- they are what the module declares and the linker
 /// resolves. A program that never touches tkinter names none of them and still
-/// links without Tcl, which is the property `TKINTER.md: Paying the cost` is
+/// links without Tcl, which is the property `DESIGN.md#tkinter: Paying the cost` is
 /// about -- and that file's own check, `ldd` over a compiled `hello.py`, is what
 /// says so.
 ///
@@ -640,7 +644,7 @@ fn tcl_link_args() -> Option<Vec<String>> {
     // If the headers were not found at pyib build time the runtime is a stub
     // and the program will trap at `Tk()` with a message naming the build
     // reason; linking against Tcl then is optional and this still succeeds
-    // because the stub references no Tcl symbols. The `TKINTER.md` fallback.
+    // because the stub references no Tcl symbols. The `DESIGN.md#tkinter` fallback.
     // Probe whether Tcl is available on this machine at all -- without it the
     // link would fail with "library not found" rather than the nicer build-time
     // trap. If nothing was found above, do not add the libs.

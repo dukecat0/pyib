@@ -17,7 +17,7 @@
 #
 # What is deliberately not here: printing a match object. CPython renders it as
 # `<re.Match object; span=(0, 3), match='abc'>` and pyib does not, so the tests
-# read values out of it instead -- STDLIB.md's rule about printing nothing whose
+# read values out of it instead -- DESIGN.md#standard-library's rule about printing nothing whose
 # formatting pyib does not match.
 
 import re

@@ -1264,10 +1264,6 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
     let one_f64 = state.f64_type.const_float(1.0);
     let zero_i32 = state.i32_type.const_zero();
 
-    let step_is_positive = state
-        .builder
-        .build_float_compare(FloatPredicate::OGT, step_val, zero_f64, "step_positive")
-        .map_err(builder_error)?;
     let actual_step = state
         .builder
         .build_select(
@@ -1286,6 +1282,10 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
         )
         .map_err(builder_error)?
         .into_float_value();
+
+    let step_is_positive = state.builder
+        .build_float_compare(FloatPredicate::OGT, actual_step, zero_f64, "step_positive")
+        .map_err(builder_error)?;
 
     let default_start = state
         .builder
@@ -1494,6 +1494,10 @@ pub(crate) fn emit_list_slice_operands<'ctx>(
         )
         .map_err(builder_error)?
         .into_int_value();
+    let source_is_bytes = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+        list.tag(), tag_const(state, TAG_BYTES), "slice_source_is_bytes").map_err(builder_error)?;
+    let target_tag = state.builder.build_select(source_is_bytes, tag_const(state, TAG_BYTES),
+        target_tag, "slice_bytes_tag").map_err(builder_error)?.into_int_value();
     let target = RuntimeValue::new(target_id, target_tag);
 
     let step_i32 = state

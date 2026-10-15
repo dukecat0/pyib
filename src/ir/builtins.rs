@@ -166,6 +166,7 @@ static PATH: BuiltinType = BuiltinType {
         method("mkdir", Tag::Top),
         method("exists", Tag::Bool),
         method("open", Tag::File),
+        method("read_bytes", Tag::Bytes),
     ],
     // `parent` chains: `p.parent.parent` stays a path all the way down, which is
     // what keeps the second read off the instance-attribute path.
@@ -346,7 +347,7 @@ static ARRAY: BuiltinType = BuiltinType {
     ],
 };
 
-/// A Tk widget: what `tkinter.Tk()`/`Label`/`Button` return. `TKINTER.md` Stage 1.
+/// A Tk widget: what `tkinter.Tk()`/`Label`/`Button` return. `DESIGN.md#tkinter` Stage 1.
 static WIDGET: BuiltinType = BuiltinType {
     tag: Tag::Widget,
     methods: &[
@@ -391,8 +392,8 @@ static WIDGET: BuiltinType = BuiltinType {
         method("after_cancel", Tag::None),
         method("bind", Tag::None),
         method("unbind", Tag::None),
-        method("winfo_width", Tag::Str),
-        method("winfo_height", Tag::Str),
+        method("winfo_width", Tag::Int),
+        method("winfo_height", Tag::Int),
         method("winfo_toplevel", Tag::Str),
         method("winfo_children", Tag::List),
         method("winfo_class", Tag::Str),
@@ -483,7 +484,7 @@ static VAR: BuiltinType = BuiltinType {
     methods: &[
         method("get", Tag::Top),
         method("set", Tag::None),
-        method("trace_add", Tag::None),
+        method("trace_add", Tag::Str),
         method("trace_remove", Tag::None),
         method("trace_info", Tag::List),
     ],

@@ -1,6 +1,6 @@
 # Instances that a region may reclaim, and instances it may not.
 #
-# MEMORY.md stage 3 finished here: an instance's attribute storage is a row in
+# DESIGN.md#memory stage 3 finished here: an instance's attribute storage is a row in
 # the runtime's slots table, so a frame that built one and let nothing out may
 # free it. Everything below exists to pin down the "let nothing out" half, which
 # for an instance is a harder question than for a list -- calling a method is

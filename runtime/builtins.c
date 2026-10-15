@@ -42,6 +42,7 @@ static bool pyib_truthy(double value, int32_t tag) {
         return pyib_str_length(value) != 0;
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
+    case PYIB_TAG_BYTES:
         return pyib_list_lengths[pyib_list_index(value)] != 0;
     case PYIB_TAG_ARRAY:
         if (pyib_array_size(value) != 1) pyib_array_trap("numpy: ambiguous array truth value");
@@ -305,6 +306,7 @@ double pyib_iterable_to_list(double value, int32_t tag) {
     switch (tag) {
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
+    case PYIB_TAG_BYTES:
         return pyib_list_copy(value, false);
     case PYIB_TAG_SET:
         return pyib_set_to_list(value);

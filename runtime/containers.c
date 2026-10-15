@@ -18,7 +18,7 @@
  * growing the table with the iteration count. `pyib_id_index_checked` bounds-checks
  * against that watermark and checks the generation too, because the watermark
  * on its own stops being evidence of anything once a row can be handed out
- * twice. MEMORY.md Layer 1, and the id layout is in pyib_rt.h.
+ * twice. DESIGN.md#memory Layer 1, and the id layout is in pyib_rt.h.
  *
  * The tables have separate growth policies. Bulk list builders reserve their
  * known lengths directly rather than growing once per appended element.
@@ -63,7 +63,7 @@ int32_t pyib_dict_table_capacity = 0;
 
 /* Rows waiting to be handed out again, threaded through the `lengths` column of
  * each dead row -- a row with no buffers has no length to record, so the free
- * list costs no memory. -1 is the end. MEMORY.md Layer 1.
+ * list costs no memory. -1 is the end. DESIGN.md#memory Layer 1.
  *
  * These are what turn `pyib_next_*_id` from "every row ever handed out" into
  * "the high-water mark of rows live at once", which is the whole reclamation
@@ -703,7 +703,7 @@ static const pyib_element *merge_sort_elements(pyib_element *items, pyib_element
  * is bound by moving elements rather than comparing them -- on a nearly ordered
  * list it makes 3.4 comparisons an element against 11 moves -- and a move of
  * eight bytes measured 0.53 ns against 1.16 for sixteen, linear in the bytes.
- * Halving the element is the only thing left that halves the sort; PERF.md
+ * Halving the element is the only thing left that halves the sort; DESIGN.md#performance
  * finding 19 has the measurements that rule out the alternatives. The tagged
  * version stays for the lists that really are mixed, where a tag has to travel
  * beside its value or `1` and `True` come out in the wrong order.
@@ -860,7 +860,7 @@ static const double *merge_sort_values(double *items, double *scratch, int32_t l
  *
  * Kept out of `pyib_list_sort` deliberately. The sort in this file is unusually
  * sensitive to whether clang specialises the merge per comparison kind --
- * PERF.md finding 19 records a second flag costing half the sort for that
+ * DESIGN.md#performance finding 19 records a second flag costing half the sort for that
  * reason alone -- and the first version of this lived inline, where the extra
  * code moved the *numeric* rows by up to 32% in both directions without
  * changing one instruction they execute. A separate function puts the
@@ -1793,7 +1793,7 @@ double pyib_range_new(double start, double end, double step) {
     pyib_range_starts[id] = start;
     pyib_range_ends[id] = end;
     pyib_range_steps[id] = step;
-    /* Invariant 3 in MEMORY.md: a row the collector may free has to move the
+    /* Invariant 3 in DESIGN.md#memory: a row the collector may free has to move the
      * threshold, or the sweep that would reclaim it never runs. */
     pyib_gc_allocated++;
     return pyib_id_pack((uint32_t)id, pyib_range_gens[id]);
@@ -2296,7 +2296,7 @@ static int32_t pyib_objects_free_head = -1;
 /* Out of line for the reason `slots_fresh_row` is: a free-list path and a
  * growth path together push the caller past the inliner's threshold, and
  * `pyib_object_new` staying inlined into generated code is worth more than the
- * call this costs. See MEMORY.md, *Layer 1 — id reuse*. */
+ * call this costs. See DESIGN.md#memory, *Layer 1 — id reuse*. */
 __attribute__((noinline)) static int32_t object_fresh_row(void) {
     int32_t id = pyib_next_object_id;
     if (id >= pyib_object_table_capacity) {

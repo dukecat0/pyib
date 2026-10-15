@@ -49,7 +49,7 @@ print(Color2.RED.msg())
 print(Shape.SQUARE.msg() == "S:20")
 print(Color2.RED.msg() == "C:RED")
 
-# enum.property via the synthetic `enum` module (ENUM.md Stage 5)
+# enum.property via the synthetic `enum` module (DESIGN.md#enums Stage 5)
 class E(Enum):
     X = 1
 

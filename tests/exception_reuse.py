@@ -1,6 +1,6 @@
 # Exception instances after their table started recycling rows.
 #
-# MEMORY.md, *The tables*: the exception table is the generated module's, so no
+# DESIGN.md#memory, *The tables*: the exception table is the generated module's, so no
 # region can reach it and the collector's sweep is the only thing that hands a
 # row back. That makes this the shape to pin down -- a row freed while something
 # still names it is not a leak but a wrong answer, and the generation column is

@@ -136,7 +136,7 @@ pub(crate) fn emit_string_char_count<'ctx>(
 
 /// Hand the collector everything it cannot find for itself.
 ///
-/// MEMORY.md Layer 2. What is registered is exactly what the *generated module*
+/// DESIGN.md#memory Layer 2. What is registered is exactly what the *generated module*
 /// owns rather than the runtime: the module globals, which are the root set a
 /// module body's loop is collected against; the exception tables, which hold a
 /// message string and an args tuple per instance; and `os.environ`'s dict,

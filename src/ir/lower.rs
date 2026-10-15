@@ -2266,9 +2266,15 @@ fn lower_inst(
             // the opcode called the *outer* one, silently and with no refusal --
             // the only way to get a wrong answer out of a name that shadows.
             let names_a_local = instruction.opname == "LOAD_FAST";
+            let resolved = lowering.symbols.resolve(&lowering.unit.module, &name);
+            // Imported aliases may have a different bare name, including a
+            // package re-export. Resolve the binding before deciding its shape.
+            let imported_function = lowering.symbols.is_static_callee(&resolved)
+                && !lowering.symbols.is_class(&resolved)
+                && !lowering.symbols.is_module_global(&resolved);
             let callee = if let Some(module_ref) = module_ref {
                 Some(module_ref)
-            } else if !names_a_local && lowering.functions.contains(&name) {
+            } else if !names_a_local && (lowering.functions.contains(&name) || imported_function) {
                 // A function in call position stays a direct call by name. Anywhere
                 // else it is a value -- `f = work`, `return work`, `build(work, x)`
                 // -- carried under `TAG_FUNCTION` and dispatched by `CallValue`. The
@@ -2295,7 +2301,8 @@ fn lower_inst(
                     return Ok(());
                 }
                 Some(Callee::Static(name.clone()))
-            } else if lowering.classes.contains(&name) {
+            } else if !names_a_local && (lowering.classes.contains(&name)
+                || lowering.symbols.is_class(&resolved)) {
                 // A class in *call* position -- a `PUSH_NULL` marker is pending
                 // on the callee stack -- stays a compile-time callee, resolved
                 // to `Construct` by the `CALL`. Anywhere else the class is an

@@ -13,18 +13,26 @@ Python script, but in binary
   `PYIB_FRONTEND=source` to try source with a diagnostic on fallback,
   or `source-only` to fail instead of falling back. Both
   frontends produce the same IR, and everything downstream is shared. See
-  DESIGN.md, *Frontend: source, not bytecode*.
+  [DESIGN.md](DESIGN.md#frontends).
 - Lowers supported bytecode ops into LLVM IR via the Inkwell API.
-- Automatically falls back to a runtime Python launcher executable when bytecode or lowering is unsupported.
+- Reports unsupported module-level constructs by name. Unsupported function
+  bodies can become terminating runtime stubs; `PYIB_STRICT=1` rejects them
+  during compilation.
 - Invokes `clang -O2` to emit an executable.
 - With `--jit`, hands the verified LLVM module directly to ORC LLJIT to execute
   native code in memory. Runtime bitcode is loaded from embedded bytes. See
   [DESIGN.md](DESIGN.md#current-compilerbackend-boundary) for module ownership.
 
+## Documentation
+
+[DESIGN.md](DESIGN.md) is the single reference for architecture, ownership,
+library APIs, contributor procedures, verification, the open roadmap and dated
+performance measurements.
+
 ## Supported Features
 
 NumPy's native subset and the shared ufunc implementation are described in
-[NUMPY_API.md](NUMPY_API.md).
+[the NumPy reference](DESIGN.md#numpy).
 
 - **Values**: integers, floats (CPython-matching repr), strings, lists, dicts,
   sets, tuples, ranges, `None`, booleans; structural equality for containers,
@@ -50,7 +58,7 @@ NumPy's native subset and the shared ufunc implementation are described in
   with nested handler state restored on exit.
 - **Imports**: local modules and packages compiled into one binary, with
   aliases and transitive imports.
-- **Standard library** ([STDLIB.md](STDLIB.md)): selected `os`/`os.path`/
+- **Standard library** ([extension guide](DESIGN.md#standard-library)): selected `os`/`os.path`/
   `sys`/`string` members, `os.environ`, `pathlib.Path` (construction, `/`,
   `.name`, `.parent`, `mkdir`, `exists`, `open`), `readline` behind `input()`,
   `statistics` (exact rational arithmetic, matching CPython to the last
@@ -78,6 +86,15 @@ checked IR path.
 `round()` raises the appropriate numeric errors for non-finite integer results
 and decimal rounding overflow, and preserves non-finite floats and signed zero
 when `ndigits` is supplied. See `tests/numeric_edges.py` for the covered cases.
+
+## LC-3 example
+
+[examples/lc3](examples/lc3/README.md) contains an LC-3 simulator with a native
+VM and object-file runner, supervisor/interrupt support, an assembler,
+disassembler, debugger, terminal adapter, a small guest OS and regression checks.
+The VM and batch runner also compile in source-only mode.
+Run `python3.12 examples/lc3/main.py` or, after building,
+`./target/release/pyib --jit examples/lc3/main.py`.
 
 ## Build
 
@@ -176,7 +193,7 @@ Run the JIT regression checks after building with
 Audit native compatibility against the complete pinned CPython 3.12.3 test
 corpus with `make cpython-audit`. The runner separates suite import blockers,
 isolated native passes, unsupported behavior and correctness defects. See
-[CPYTHON_COMPATIBILITY.md](CPYTHON_COMPATIBILITY.md) for the measured scope,
+[the compatibility audit](DESIGN.md#compatibility-audit) for the measured scope,
 results and remaining work.
 
 Benchmark JIT against CPython and executable mode with `make bench-jit`.
@@ -243,6 +260,11 @@ booleans; custom `__index__` objects remain unsupported. `expandtabs()` accepts 
 boolean tab size (also as `tabsize=`), within the signed 32-bit C integer
 range. Results must fit the runtime’s 32-bit string buffers; oversized
 results stop with a named size error.
+
+Tk support includes display-free `tkinter.Tcl()`, explicit StringVar masters,
+and Variable trace registration, inspection and removal. Traces retain captured
+callbacks across collection and deliver the Tcl name/index/operation arguments.
+See [the Tkinter reference](DESIGN.md#tkinter) for tested call forms and remaining boundaries.
 
 ## Example Script
 

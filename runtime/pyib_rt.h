@@ -106,7 +106,7 @@ PYIB_COLD _Noreturn void pyib_trap_stack_underflow(const char *unit, int32_t slo
  * `math` argument the compiled program cannot answer for. */
 PYIB_COLD _Noreturn void pyib_trap_math(const char *what);
 
-/* Frame regions -- MEMORY.md Layer 0, implemented in `regions.c`.
+/* Frame regions -- DESIGN.md#memory Layer 0, implemented in `regions.c`.
  *
  * `enter` returns a mark, `exit` frees everything tracked since it. The mark
  * travels in the generated code rather than on a stack here, so a frame left by
@@ -116,7 +116,7 @@ void pyib_region_track(double id, int32_t tag);
 /* A list whose *elements* the frame owns too, so the exit frees them before the
  * list itself.
  *
- * MEMORY.md's second open leak. A region frees a container's row and buffers
+ * DESIGN.md#memory's second open leak. A region frees a container's row and buffers
  * and never its elements, because an element is ordinarily owned by the site
  * that made it -- but `"a:b".split(":")` builds its pieces itself, so nothing
  * else names them and nothing else can free them. The compiler decides which
@@ -164,7 +164,7 @@ int32_t pyib_re_gc_sweep(void);
 /* The id layout -- 32 bits of index under 21 of generation, in one double -- is
  * in runtime/pyib_id.h, along with the helpers that pack and unpack it. This
  * file's job is the *checked* accessor below: turning a payload into a row
- * index and refusing the ones that do not name a live occupant. MEMORY.md
+ * index and refusing the ones that do not name a live occupant. DESIGN.md#memory
  * Layer 1. */
 
 /* An id payload as a table index, checked against the table's watermark and,
@@ -469,14 +469,24 @@ double pyib_str_of(double value, int32_t tag);
  * the lattice could not settle*, and TAG_CLOSURE in src/compiler/types.rs. */
 #define PYIB_TAG_CLOSURE 24
 /* A Tk widget. The payload is an id into the Tcl path-name table in
- * `runtime/tcl.c` (`.`, `.w0`, ...), like a list row. `TKINTER.md` has the
+ * `runtime/tcl.c` (`.`, `.w0`, ...), like a list row. `DESIGN.md#tkinter` has the
  * design; Stage 1 needs only `Tk`, `Label`, `pack` and `mainloop`. */
 #define PYIB_TAG_WIDGET 25
 /* A Tk variable (`StringVar` etc.). The payload is an id into the Tcl
- * variable table in `runtime/tcl.c` (`pyib_var_0`...). `TKINTER_TODO.md` 5.1. */
+ * variable table in `runtime/tcl.c` (`PY_VAR0`...). `DESIGN.md#roadmap` 5.1. */
 #define PYIB_TAG_VAR 26
+/* Display-free Tcl and variable traces. Callback names are opaque strings. */
+double pyib_tcl_new(void);
+void pyib_register_trace_dispatch(void *dispatch);
+double pyib_var_new(double value, int32_t tag, bool has_master);
+double pyib_var_get(double var);
+void pyib_var_set(double var, double value, int32_t tag);
+double pyib_var_trace_add(double var, double mode, int32_t mode_tag, double callback, int32_t callback_tag);
+double pyib_var_trace_info(double var);
+void pyib_var_trace_remove(double var, double mode, int32_t mode_tag, double command, int32_t command_tag);
+
 /* An `enum` member. The payload is a packed `(class_index << 16) | member_index`
- * stored as a `double` (exact under 2^53). `ENUM.md` Stage 1. */
+ * stored as a `double` (exact under 2^53). `DESIGN.md#enums` Stage 1. */
 #define PYIB_TAG_ENUM 27
 #define PYIB_TAG_IMAGE 28
 #define PYIB_TAG_NUMPY_DTYPE 33
@@ -485,6 +495,7 @@ double pyib_str_of(double value, int32_t tag);
  * `runtime/containers.c` -- two number columns, no buffer -- so it recycles
  * exactly like a range row does. */
 #define PYIB_TAG_COMPLEX 30
+#define PYIB_TAG_BYTES 34
 
 /* A compiled regular expression. The payload indexes the pattern table in
  * `runtime/regex.c`, which holds the NFA program the Thompson simulation runs
@@ -705,6 +716,9 @@ void pyib_gc_register_generators(double ***values, int32_t ***tags, int32_t **ki
                                  const int32_t *slot_counts, int32_t kind_count,
                                  int32_t **generations, int32_t **links,
                                  int32_t *free_head);
+/* Persistent roots owned by native callback registrations. */
+int32_t pyib_gc_pin(double value, int32_t tag);
+void pyib_gc_unpin(int32_t slot);
 void pyib_gc_root_push(double value, int32_t tag);
 int32_t pyib_gc_roots_mark(void);
 void pyib_gc_roots_preserve(void);
@@ -725,7 +739,7 @@ extern int32_t pyib_gc_allocated;
  * make the two calls a safepoint costs -- a `pyib_gc_root_push` per live value,
  * then `pyib_gc_safepoint` -- only on the iteration where the answer is yes.
  * Every other iteration pays a load, a compare and a branch it does not take.
- * PERF.md finding 1 called this the weaker fallback and took the stronger one,
+ * DESIGN.md#performance finding 1 called this the weaker fallback and took the stronger one,
  * which drops the safepoint entirely from a loop that cannot allocate; this is
  * for the loops where it can, which finding 1 leaves paying in full.
  *
@@ -762,7 +776,7 @@ double pyib_object_text_of(double object, int32_t repr);
  * `class_index` is the `ClassInfo.index` a member packs into its payload's
  * high half; `names` are string ids and `values`/`tags` the member values.
  * `kind` is 0=Enum, 1=IntEnum, 2=StrEnum, 3=Flag, 4=IntFlag -- it decides
- * whether str() renders `Color.RED` or the member's value. `ENUM.md` Stage 2.
+ * whether str() renders `Color.RED` or the member's value. `DESIGN.md#enums` Stage 2.
  * See print.c. */
 void pyib_register_enum(int32_t class_index, const char *class_text,
                         int32_t count, const double *names,
@@ -772,7 +786,7 @@ void pyib_register_enum(int32_t class_index, const char *class_text,
  * as a fresh string id. `repr` selects the `<Color.RED: 1>` form. */
 double pyib_enum_text_of(double value, int32_t repr);
 /* A member value iterated / listed: itself for a declared member, one single
- * per set bit for a composite (`P.R | P.W`). Fresh list id, `ENUM.md` 4. */
+ * per set bit for a composite (`P.R | P.W`). Fresh list id, `DESIGN.md#enums` 4. */
 double pyib_enum_members_of(double value);
 /* The value bits of a member or composite, or -1 for a non-member: what
  * `m in rw` and member-vs-number equality answer through when the payloads
@@ -908,7 +922,7 @@ static inline bool pyib_is_numeric_tag(int32_t tag) {
  * reading it still cost a call and the switch inside it, once per probe, on
  * every lookup of a dict whose keys were hashed long ago. A group-by over 20M
  * records hashes 64 distinct keys and then reads that column 80M times, so the
- * call around it is the whole remaining cost. PERF.md finding 16. */
+ * call around it is the whole remaining cost. DESIGN.md#performance finding 16. */
 static inline uint32_t pyib_hash_key(double value, int32_t tag) {
     if (pyib_is_numeric_tag(tag)) {
         return pyib_hash_double(value);
@@ -1008,6 +1022,8 @@ double pyib_hex_value(double value);
 
 /* `ord(s)` / `chr(i)`, in strings.c where the UTF-8 helpers live. */
 double pyib_str_ord(double id);
+double pyib_char_checked(double value, int32_t tag, int32_t chr, int32_t *error);
+double pyib_path_read_bytes(double path, int32_t *error);
 double pyib_str_chr(double value);
 
 /* Whole-list scans. Both report a tag through `out_tag`: `min_max` because the

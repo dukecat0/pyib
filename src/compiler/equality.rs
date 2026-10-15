@@ -12,7 +12,7 @@ use super::*;
 /// Tags whose payload is a table id, i.e. where a payload compare would mean
 /// identity rather than equality.
 pub(crate) fn is_container_tag(tag: u64) -> bool {
-    matches!(tag, TAG_LIST | TAG_TUPLE | TAG_DICT)
+    matches!(tag, TAG_LIST | TAG_TUPLE | TAG_DICT | TAG_BYTES)
 }
 
 /// Call `pyib_deep_equal` for one pair of values.

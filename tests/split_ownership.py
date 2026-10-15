@@ -4,7 +4,7 @@
 # an element is ordinarily owned by the site that made it: `xs.append(p)` puts
 # an instance in a list and `p` is the site that will be freed. `split()` has no
 # such site — the runtime allocates every piece inside the call — so the region
-# has to free them with the list or nothing ever will. MEMORY.md's second open
+# has to free them with the list or nothing ever will. DESIGN.md#memory's second open
 # leak, and `escape::deep_owned` is what decides when it may.
 #
 # Deciding it wrong is a use-after-free, not a leak, so every shape below is

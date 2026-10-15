@@ -144,7 +144,7 @@ int32_t pyib_string_constant_count = 0;
 
 /* The head of the free list, or -1. Freed rows are threaded through
  * `pyib_string_lengths`, which costs nothing: a row with no buffer has no
- * length to record. MEMORY.md Layer 1. */
+ * length to record. DESIGN.md#memory Layer 1. */
 static int32_t pyib_string_free_head = -1;
 
 /* Matches INITIAL_STRING_TABLE_CAPACITY in src/compiler/types.rs. */
@@ -1998,7 +1998,7 @@ static int32_t emit_fixed(char *out, const char *digits, int32_t ndigits, int32_
  * values below it are spaced half as far as the values above -- so for 92 of
  * the 4094 powers of two the nearest decimal fell outside the narrow side
  * while the one past it fell inside the wide side, and pyib printed a digit
- * more than CPython. PERF.md finding 18 has the worked example. Computing the
+ * more than CPython. DESIGN.md#performance finding 18 has the worked example. Computing the
  * digits from the interval rather than searching for them is what fixes it,
  * and the asymmetry is a term in that computation rather than a special case.
  *
@@ -2812,4 +2812,31 @@ double pyib_math_factorial(double n) {
         }
     }
     return product;
+}
+
+/* Validate runtime tags before interpreting a payload as a string-table id.
+ * Return status instead of trapping so Python exception handlers remain usable. */
+double pyib_char_checked(double value, int32_t tag, int32_t chr, int32_t *error) {
+    *error = 0;
+    if (chr) {
+        if (tag != PYIB_TAG_INT && tag != PYIB_TAG_BOOL) {
+            *error = 1;
+            return 0;
+        }
+        if (value < 0 || value > 0x10FFFF) {
+            *error = 2;
+            return 0;
+        }
+        char buffer[4];
+        int32_t width = utf8_encode(buffer, (uint32_t)value);
+        return pyib_str_new(buffer, width);
+    }
+    if (tag == PYIB_TAG_BYTES) {
+        int32_t index = pyib_list_index(value);
+        if (pyib_list_lengths[index] == 1) return pyib_list_value_ptrs[index][0];
+    } else if (tag == PYIB_TAG_STRING && pyib_str_char_count(value) == 1) {
+        return pyib_str_ord(value);
+    }
+    *error = 1;
+    return 0;
 }

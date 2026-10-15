@@ -165,3 +165,22 @@ int32_t pyib_newline_translate(char *data, int32_t length) {
     }
     return out;
 }
+
+/* Bytes are immutable list-backed sequences: no UTF-8 decoding or newline
+ * translation is allowed here, including NULs and bytes x80 through xFF. */
+double pyib_path_read_bytes(double path, int32_t *error) {
+    *error = 0;
+    FILE *file = fopen(pyib_str_buffer(path), "rb");
+    if (file == NULL) { *error = 1; return 0; }
+    double result = pyib_list_new();
+    unsigned char buffer[8192];
+    size_t count;
+    while ((count = fread(buffer, 1, sizeof buffer, file)) != 0) {
+        for (size_t i = 0; i < count; i++)
+            pyib_list_append(result, buffer[i], PYIB_TAG_INT);
+    }
+    int failed = ferror(file);
+    if (fclose(file) != 0) failed = 1;
+    if (failed) *error = 1;
+    return result;
+}

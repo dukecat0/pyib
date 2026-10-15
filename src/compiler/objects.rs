@@ -773,7 +773,7 @@ pub(crate) fn emit_enum_attribute<'ctx>(
 /// definition order.
 ///
 /// This is what iteration over an enum class materialises (`for c in Color`,
-/// `list(Color)`, `sorted(Color)`) — ENUM.md Stage 2's "constant array of
+/// `list(Color)`, `sorted(Color)`) — DESIGN.md#enums Stage 2's "constant array of
 /// ordinals". Aliases are not in it: `len(Color)` counts canonical members
 /// only. Building a list rather than a bespoke iterator reuses the whole
 /// counted-loop machinery unchanged; the list is built once per `GET_ITER`.
@@ -818,7 +818,7 @@ pub(crate) fn emit_enum_members_list<'ctx>(
 }
 
 /// A fresh list of every member *and* alias name of `class`, in class-body
-/// order — the `__members__` view (ENUM.md Stage 2). A plain `TAG_LIST` of
+/// order — the `__members__` view (DESIGN.md#enums Stage 2). A plain `TAG_LIST` of
 /// strings rather than a mapping: every use pyib needs (`list(...)`,
 /// iteration, `len`, `in`) reads the same off a list.
 pub(crate) fn emit_enum_names_list<'ctx>(
@@ -865,7 +865,7 @@ pub(crate) fn emit_enum_names_list<'ctx>(
 }
 
 /// `Color(value)`: lookup by value, as a runtime switch over the canonical
-/// members (ENUM.md Stage 2). Numeric members become switch cases; string
+/// members (DESIGN.md#enums Stage 2). Numeric members become switch cases; string
 /// members are sequential compares. The result is the canonical packed id, so
 /// an alias's value finds its canonical member and `is` stays a bare compare.
 ///

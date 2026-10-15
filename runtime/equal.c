@@ -119,6 +119,7 @@ bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
 
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
+    case PYIB_TAG_BYTES:
         return sequence_equal(lhs, rhs);
 
     case PYIB_TAG_DICT:
@@ -195,6 +196,9 @@ int32_t pyib_value_cmp(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag)
      * arm its equality takes. */
     if (lhs_tag == PYIB_TAG_PATH && rhs_tag == PYIB_TAG_PATH) {
         return pyib_string_cmp(lhs, rhs);
+    }
+    if (lhs_tag == PYIB_TAG_BYTES && rhs_tag == PYIB_TAG_BYTES) {
+        return sequence_cmp(lhs, rhs);
     }
     bool lhs_sequence =
         lhs_tag == PYIB_TAG_LIST || lhs_tag == PYIB_TAG_TUPLE;
@@ -383,6 +387,7 @@ static uint32_t hash_at(double value, int32_t tag, int32_t depth) {
 
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
+    case PYIB_TAG_BYTES:
         return hash_sequence(value, tag, depth);
 
     /* Unhashable in Python, so a dict key of this shape is already a program

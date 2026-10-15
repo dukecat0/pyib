@@ -1,6 +1,6 @@
 # Values a region reclaims that no allocation site names.
 #
-# MEMORY.md, *Untracked intermediates*: an instruction that allocates more than
+# DESIGN.md#memory, *Untracked intermediates*: an instruction that allocates more than
 # once has a `dst` for one of them and nothing for the rest -- a set literal
 # builds a list to hand to `pyib_set_from_list`, an f-string of three parts
 # concatenates twice and keeps only the second result. Those unnamed
@@ -51,7 +51,7 @@ def slices(n):
     # container on a sequence this path really builds. A *string* slice is
     # deliberately not here: it comes back holding a list id built from the
     # string's payload, which is a wrong answer that predates the region work
-    # (TODO.md), and codegen refuses to track a site it cannot trust.
+    # (DESIGN.md#roadmap), and codegen refuses to track a site it cannot trust.
     base = [0, 1, 2, 3, 4, 5]
     total = 0
     for i in range(n):
@@ -84,7 +84,7 @@ def kept_ranges(n):
     # freed while one of these still names it would read whatever the next range
     # wrote. Bound to names rather than appended to a list: a *list* of ranges
     # built in a loop is broken for reasons that predate the range table
-    # recycling anything (TODO.md), so it would test that bug rather than this
+    # recycling anything (DESIGN.md#roadmap), so it would test that bug rather than this
     # one.
     first = range(0, n)
     second = range(1, n + 1)

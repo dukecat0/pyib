@@ -127,7 +127,7 @@ pub(crate) fn emit_runtime_iter_end<'ctx>(
             unit,
             iterable,
             end,
-            &[TAG_LIST, TAG_TUPLE],
+            &[TAG_LIST, TAG_TUPLE, TAG_BYTES],
             "seq",
             |state, unit| {
                 let length = emit_list_length(state, unit, iterable)?;

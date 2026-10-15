@@ -229,7 +229,7 @@ fn emit_take_gen_row<'ctx>(
     // A fresh row starts at generation 1, never 0: every generator id therefore
     // has a bit set above its index, so an accessor that forgot to unpack one
     // indexes far off the end on the very first generator rather than on some
-    // later reuse of a particular row. `MEMORY.md`, *Generations*, records the
+    // later reuse of a particular row. `DESIGN.md#memory`, *Generations*, records the
     // same device for the tables the runtime owns.
     let fresh_gen = state.i32_type.const_int(1, false);
     let fresh_gen_slot =

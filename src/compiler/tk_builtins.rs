@@ -1,13 +1,13 @@
 use super::*;
 
-// `tkinter` -- TKINTER.md Stage 1.
+// `tkinter` -- DESIGN.md#tkinter Stage 1.
 //
 // A `Tk` widget is a Tcl path name (`.`, `.w0`) held in `runtime/tcl.c` and
 // tagged `TAG_WIDGET`. This is Design A's tcl.c -- the six-symbol wrapper that
 // Tk documents, plus one table for the paths. The whole tkinter architecture
 // is six Tcl symbols, so the four calls below are the proof that the path
 // works: `Tk()`, `Label`, `pack` and `mainloop`. Every later widget is one
-// more row in `stdlib.rs` and one more arm here, exactly as `STDLIB.md` says.
+// more row in `stdlib.rs` and one more arm here, exactly as `DESIGN.md#standard-library` says.
 
 /// `tkinter.Tk()`: one Tcl interpreter per process, and the path `"."` that
 /// `Tk_Init` creates. No arguments today; an empty `Tk(screenName=...)` style
@@ -31,6 +31,258 @@ pub(crate) fn emit_tk_new<'ctx>(
         .ok_or_else(|| "pyib_tk_new returned void".to_owned())?
         .into_float_value();
     Ok(RuntimeValue::new(widget, tag_const(state, TAG_WIDGET)))
+}
+
+/// A display-free Tcl interpreter. The current bridge admits one per process.
+pub(crate) fn emit_tcl_new<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    args: &[StackValueInfo<'ctx>],
+    names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    if !args.is_empty() || !names.is_empty() {
+        return Err(error_at(instruction, "Tcl() currently takes no arguments"));
+    }
+    let value = state
+        .builder
+        .build_call(state.rt.get("pyib_tcl_new"), &[], "tcl_new")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or("pyib_tcl_new returned void")?
+        .into_float_value();
+    Ok(RuntimeValue::new(value, tag_const(state, TAG_WIDGET)))
+}
+
+/// A uniform Tcl trace entry point uses the ordinary callable dispatch. Its
+/// outer wrapper restores closure context even if the callback raises early.
+pub(crate) fn emit_tcl_trace_dispatch<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<FunctionValue<'ctx>, String> {
+    let resume = state
+        .builder
+        .get_insert_block()
+        .ok_or("missing trace registration block")?;
+    let ty = state.context.void_type().fn_type(
+        &[
+            state.f64_type.into(),
+            state.i32_type.into(),
+            state.f64_type.into(),
+            state.f64_type.into(),
+            state.f64_type.into(),
+        ],
+        false,
+    );
+    let inner = state
+        .module
+        .add_function("pyib_trace_call", ty, Some(Linkage::Internal));
+    state
+        .builder
+        .position_at_end(state.context.append_basic_block(inner, "entry"));
+    let mut unit = helper_unit_state(state)?;
+    state
+        .builder
+        .build_store(unit.sp_ptr, state.i32_type.const_zero())
+        .map_err(builder_error)?;
+    let info = |runtime| StackValueInfo {
+        runtime,
+        known_tag: None,
+        known_string_id: None,
+        known_argparser_id: None,
+        known_global_name: None,
+    };
+    let callable = RuntimeValue::new(
+        inner.get_nth_param(0).unwrap().into_float_value(),
+        inner.get_nth_param(1).unwrap().into_int_value(),
+    );
+    let args: Vec<_> = (2..5)
+        .map(|i| {
+            info(RuntimeValue::new(
+                inner.get_nth_param(i).unwrap().into_float_value(),
+                tag_const(state, TAG_STRING),
+            ))
+        })
+        .collect();
+    let function_bb = state.context.append_basic_block(inner, "trace_function");
+    let closure_bb = state.context.append_basic_block(inner, "trace_closure");
+    let invoke_bb = state
+        .context
+        .append_basic_block(inner, "trace_invoke_function");
+    let object_bb = state
+        .context
+        .append_basic_block(inner, "trace_callable_object");
+    let invalid_bb = state
+        .context
+        .append_basic_block(inner, "trace_not_callable");
+    let index = entry_alloca(state, state.f64_type, "trace_function_index")?;
+    state
+        .builder
+        .build_switch(
+            callable.tag(),
+            invalid_bb,
+            &[
+                (tag_const(state, TAG_FUNCTION), function_bb),
+                (tag_const(state, TAG_CLOSURE), closure_bb),
+                (tag_const(state, TAG_OBJECT), object_bb),
+            ],
+        )
+        .map_err(builder_error)?;
+    state.builder.position_at_end(function_bb);
+    state
+        .builder
+        .build_store(index, callable.payload())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(invoke_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(closure_bb);
+    state
+        .builder
+        .build_store(state.current_closure_ptr, callable.payload())
+        .map_err(builder_error)?;
+    let closure_index = emit_list_load_index(state, &unit, callable, state.i32_type.const_zero())?;
+    state
+        .builder
+        .build_store(index, closure_index.payload())
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_unconditional_branch(invoke_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(invoke_bb);
+    let value = state
+        .builder
+        .build_load(state.f64_type, index, "trace_index")
+        .map_err(builder_error)?
+        .into_float_value();
+    emit_dynamic_function_call(
+        state,
+        &mut unit,
+        &placeholder_instruction("CALL", 0),
+        info(RuntimeValue::new(value, tag_const(state, TAG_FUNCTION))),
+        &args,
+    )?;
+    state.builder.build_return(None).map_err(builder_error)?;
+    state.builder.position_at_end(object_bb);
+    let receiver = RuntimeValue::new(callable.payload(), tag_const(state, TAG_OBJECT));
+    let class = emit_object_class(state, &unit, receiver)?;
+    // Wrong-arity classes in the same program must not prevent unrelated
+    // function callbacks from compiling. Refuse only the selected class.
+    for (id, name) in state.member_implementations("__call__", false) {
+        let hit = state.context.append_basic_block(inner, "trace_object_call");
+        let next = state.context.append_basic_block(inner, "trace_object_next");
+        let matches = state
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                class,
+                state.i32_type.const_int(id, false),
+                "trace_object_class",
+            )
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_conditional_branch(matches, hit, next)
+            .map_err(builder_error)?;
+        state.builder.position_at_end(hit);
+        let parameters = state.function_params.get(&name).map_or(0, |p| p.len());
+        let defaults = state
+            .function_defaults
+            .get(&name)
+            .map(|p| p.len())
+            .or_else(|| state.function_runtime_defaults.get(&name).copied())
+            .unwrap_or(0);
+        if 4 < parameters.saturating_sub(defaults)
+            || (4 > parameters && !state.function_varargs.contains_key(&name))
+        {
+            emit_trap(
+                state,
+                "pyib: Variable trace callable cannot take three arguments",
+            )?;
+        } else {
+            let mut bound = vec![info(receiver)];
+            bound.extend_from_slice(&args);
+            emit_direct_call(
+                state,
+                &mut unit,
+                &placeholder_instruction("CALL", 0),
+                &name,
+                &bound,
+                None,
+            )?;
+            state.builder.build_return(None).map_err(builder_error)?;
+        }
+        state.builder.position_at_end(next);
+    }
+    state
+        .builder
+        .build_unconditional_branch(invalid_bb)
+        .map_err(builder_error)?;
+    state.builder.position_at_end(invalid_bb);
+    emit_trap(state, "pyib: Variable trace callback is not callable")?;
+    let outer = state
+        .module
+        .add_function("pyib_trace_dispatch", ty, Some(Linkage::Internal));
+    state
+        .builder
+        .position_at_end(state.context.append_basic_block(outer, "entry"));
+    let saved = state
+        .builder
+        .build_load(
+            state.f64_type,
+            state.current_closure_ptr,
+            "trace_saved_closure",
+        )
+        .map_err(builder_error)?;
+    let active = state
+        .builder
+        .build_float_compare(
+            FloatPredicate::ONE,
+            saved.into_float_value(),
+            state.f64_type.const_zero(),
+            "trace_has_saved_closure",
+        )
+        .map_err(builder_error)?;
+    let saved_tag = state
+        .builder
+        .build_select(
+            active,
+            tag_const(state, TAG_CLOSURE),
+            tag_const(state, TAG_NONE),
+            "trace_saved_tag",
+        )
+        .map_err(builder_error)?
+        .into_int_value();
+    let pin = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_gc_pin"),
+            &[saved.into(), saved_tag.into()],
+            "trace_saved_root",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or("pyib_gc_pin returned void")?
+        .into_int_value();
+    let args: Vec<BasicMetadataValueEnum<'ctx>> = outer.get_param_iter().map(Into::into).collect();
+    state
+        .builder
+        .build_call(inner, &args, "")
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_store(state.current_closure_ptr, saved)
+        .map_err(builder_error)?;
+    state
+        .builder
+        .build_call(state.rt.get("pyib_gc_unpin"), &[pin.into()], "")
+        .map_err(builder_error)?;
+    state.builder.build_return(None).map_err(builder_error)?;
+    state.builder.position_at_end(resume);
+    Ok(outer)
 }
 
 fn build_tk_options<'ctx>(
@@ -180,7 +432,6 @@ const GRID_OPTS: &[&str] = &["row", "column", "rowspan", "columnspan", "sticky",
 const PLACE_OPTS: &[&str] = &["x", "y", "relx", "rely", "anchor", "relwidth", "relheight", "width", "height", "bordermode"];
 const PHOTOIMAGE_OPTS: &[&str] = &["file", "data", "format", "width", "height", "gamma", "palette"];
 const BITMAPIMAGE_OPTS: &[&str] = &["file", "data", "background", "foreground", "maskfile", "maskdata"];
-const VAR_OPTS: &[&str] = &["value"];
 
 /// `tkinter.Label(master, text="")`.
 pub(crate) fn emit_tk_label<'ctx>(
@@ -680,24 +931,30 @@ pub(crate) fn emit_optionmenu_new<'ctx>(
 
 pub(crate) fn emit_stringvar_new<'ctx>(
     state: &mut CompilerState<'ctx>,
-    _unit: &mut UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     args: &[StackValueInfo<'ctx>],
     names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
-    // StringVar(value="") etc. All var types share one table; the tag tells
-    // get/set how to convert.
     let positional = args.len() - names.len();
-    if positional != 0 {
-        return Err(error_at(
-            instruction,
-            format!("StringVar() takes no positional arguments, got {positional}"),
-        ));
-    }
+    if positional > 2 { return Err(error_at(instruction, "Tk Variable takes at most master and value positionally")); }
     for name in names {
-        if !VAR_OPTS.contains(&name.as_str()) {
-            return Err(error_at(instruction, format!("StringVar() has no '{name}' keyword")));
+        if !matches!(name.as_str(), "master" | "value") {
+            return Err(error_at(instruction, format!("Tk Variable has no '{name}' keyword")));
         }
+        if (name == "master" && positional > 0) || (name == "value" && positional > 1) {
+            return Err(error_at(instruction, format!("Tk Variable has multiple values for '{name}'")));
+        }
+    }
+    let master = if positional > 0 { Some(args[0].runtime) } else {
+        names.iter().position(|n| n == "master").map(|i| args[positional + i].runtime)
+    };
+    if let Some(master) = master {
+        let widget = string_argument_has_tag(state, master, TAG_WIDGET)?;
+        let none = string_argument_has_tag(state, master, TAG_NONE)?;
+        let valid = state.builder.build_or(widget, none, "var_master_type").map_err(builder_error)?;
+        require_string_argument(state, unit, instruction, valid, EXC_CODE_TYPE,
+            "Tk Variable master must be a Tcl/Tk interpreter")?;
     }
     // Extract initial value if any: look up "value" in opts dict. For stage 5
     // minimal we can just handle value=="": if dict empty, make empty string.
@@ -705,7 +962,8 @@ pub(crate) fn emit_stringvar_new<'ctx>(
     // among the args, or use empty string.
     let mut init_val = state.f64_type.const_float(0.0);
     let mut init_tag = tag_const(state, TAG_STRING);
-    let mut has_init = false;
+    let mut has_init = positional == 2;
+    if has_init { init_val = args[1].runtime.payload(); init_tag = args[1].runtime.tag(); }
     for (idx, name) in names.iter().enumerate() {
         if name == "value" {
             let info = args[positional + idx];
@@ -729,11 +987,15 @@ pub(crate) fn emit_stringvar_new<'ctx>(
         init_val = empty;
         init_tag = tag_const(state, TAG_STRING);
     }
+    let has_master = match master {
+        Some(value) => string_argument_has_tag(state, value, TAG_WIDGET)?,
+        None => state.context.bool_type().const_zero(),
+    };
     let var = state
         .builder
         .build_call(
             state.rt.get("pyib_var_new"),
-            &[init_val.into(), init_tag.into()],
+            &[init_val.into(), init_tag.into(), has_master.into()],
             "var_new",
         )
         .map_err(builder_error)?
@@ -789,6 +1051,45 @@ pub(crate) fn emit_var_method<'ctx>(
     args: &[StackValueInfo<'ctx>],
     names: &[String],
 ) -> Result<RuntimeValue<'ctx>, String> {
+    let reordered = if !names.is_empty() && matches!(name, "trace_add" | "trace_remove") {
+        if args.len() > 2 {
+            return Err(format!("Var.{name}() takes two arguments"));
+        }
+        let parameters = if name == "trace_add" {
+            ["mode", "callback"]
+        } else {
+            ["mode", "cbname"]
+        };
+        let positional = args.len() - names.len();
+        let mut slots = [None, None];
+        for (index, value) in args.iter().take(positional).enumerate() {
+            slots[index] = Some(*value);
+        }
+        for (key, value) in names.iter().zip(args.iter().skip(positional)) {
+            let index = parameters
+                .iter()
+                .position(|p| *p == key)
+                .ok_or_else(|| format!("Var.{name}() has no '{key}' keyword"))?;
+            if slots[index].replace(*value).is_some() {
+                return Err(format!("Var.{name}() has multiple values for '{key}'"));
+            }
+        }
+        Some(
+            slots
+                .into_iter()
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                    format!(
+                        "Var.{name}() requires {} and {}",
+                        parameters[0], parameters[1]
+                    )
+                })?,
+        )
+    } else {
+        None
+    };
+    let args = reordered.as_deref().unwrap_or(args);
+    let names = if reordered.is_some() { &[][..] } else { names };
     match name {
         "get" => {
             if !args.is_empty() || !names.is_empty() {
@@ -796,7 +1097,11 @@ pub(crate) fn emit_var_method<'ctx>(
             }
             let val = state
                 .builder
-                .build_call(state.rt.get("pyib_var_get"), &[receiver.payload().into()], "var_get")
+                .build_call(
+                    state.rt.get("pyib_var_get"),
+                    &[receiver.payload().into()],
+                    "var_get",
+                )
                 .map_err(builder_error)?
                 .try_as_basic_value()
                 .basic()
@@ -806,50 +1111,89 @@ pub(crate) fn emit_var_method<'ctx>(
         }
         "set" => {
             if args.len() != 1 || !names.is_empty() {
-                return Err(format!("Var.set() takes exactly one argument, got {}", args.len()));
+                return Err(format!(
+                    "Var.set() takes exactly one argument, got {}",
+                    args.len()
+                ));
             }
             state
                 .builder
                 .build_call(
                     state.rt.get("pyib_var_set"),
-                    &[receiver.payload().into(), args[0].runtime.payload().into(), args[0].runtime.tag().into()],
+                    &[
+                        receiver.payload().into(),
+                        args[0].runtime.payload().into(),
+                        args[0].runtime.tag().into(),
+                    ],
                     "var_set",
                 )
                 .map_err(builder_error)?;
             Ok(none_value(state))
         }
         "trace_add" => {
-            if names.len() != 0 {
-                return Err(format!("Var.trace_add() takes no keyword arguments"));
+            if !names.is_empty() || args.len() != 2 {
+                return Err("Var.trace_add() expects mode and callback".to_owned());
             }
-            if args.len() != 2 {
-                return Err(format!("Var.trace_add() takes exactly 2 arguments (mode, callback), got {}", args.len()));
-            }
-            // mode is string, callback is function
-            state
+            let value = state
                 .builder
                 .build_call(
                     state.rt.get("pyib_var_trace_add"),
-                    &[receiver.payload().into(), args[0].runtime.payload().into(), args[1].runtime.payload().into(), args[1].runtime.tag().into()],
+                    &[
+                        receiver.payload().into(),
+                        args[0].runtime.payload().into(),
+                        args[0].runtime.tag().into(),
+                        args[1].runtime.payload().into(),
+                        args[1].runtime.tag().into(),
+                    ],
                     "var_trace_add",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or("pyib_var_trace_add returned void")?
+                .into_float_value();
+            Ok(RuntimeValue::new(value, tag_const(state, TAG_STRING)))
+        }
+        "trace_remove" => {
+            if !names.is_empty() || args.len() != 2 {
+                return Err("Var.trace_remove() expects mode and callback name".to_owned());
+            }
+            if args[1].known_tag.is_some_and(|tag| tag != TAG_STRING) {
+                return Err("Var.trace_remove() callback name must be str".to_owned());
+            }
+            state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_var_trace_remove"),
+                    &[
+                        receiver.payload().into(),
+                        args[0].runtime.payload().into(),
+                        args[0].runtime.tag().into(),
+                        args[1].runtime.payload().into(),
+                        args[1].runtime.tag().into(),
+                    ],
+                    "var_trace_remove",
                 )
                 .map_err(builder_error)?;
             Ok(none_value(state))
         }
-        "trace_remove" | "trace_info" => {
-            // Not yet implemented fully - stub as no-op/list
-            if name == "trace_info" {
-                let lst = state
-                    .builder
-                    .build_call(state.rt.get("pyib_list_new"), &[], "trace_info")
-                    .map_err(builder_error)?
-                    .try_as_basic_value()
-                    .basic()
-                    .ok_or_else(|| "pyib_list_new returned void".to_owned())?
-                    .into_float_value();
-                return Ok(RuntimeValue::new(lst, tag_const(state, TAG_LIST)));
+        "trace_info" => {
+            if !names.is_empty() || !args.is_empty() {
+                return Err("Var.trace_info() takes no arguments".to_owned());
             }
-            Ok(none_value(state))
+            let value = state
+                .builder
+                .build_call(
+                    state.rt.get("pyib_var_trace_info"),
+                    &[receiver.payload().into()],
+                    "var_trace_info",
+                )
+                .map_err(builder_error)?
+                .try_as_basic_value()
+                .basic()
+                .ok_or("pyib_var_trace_info returned void")?
+                .into_float_value();
+            Ok(RuntimeValue::new(value, tag_const(state, TAG_LIST)))
         }
         _ => Err(format!("'Var.{name}' is not supported")),
     }
@@ -1124,12 +1468,12 @@ pub(crate) fn emit_widget_method<'ctx>(
         "winfo_width" => {
             if !args.is_empty() || !names.is_empty() { return Err(format!("widget.winfo_width() takes no arguments")); }
             let val = state.builder.build_call(state.rt.get("pyib_widget_winfo_width"), &[receiver.payload().into()], "winfo_w").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_widget_winfo_width returned void".to_owned())?.into_float_value();
-            Ok(RuntimeValue::new(val, tag_const(state, TAG_STRING)))
+            Ok(RuntimeValue::new(val, tag_const(state, TAG_INT)))
         }
         "winfo_height" => {
             if !args.is_empty() || !names.is_empty() { return Err(format!("widget.winfo_height() takes no arguments")); }
             let val = state.builder.build_call(state.rt.get("pyib_widget_winfo_height"), &[receiver.payload().into()], "winfo_h").map_err(builder_error)?.try_as_basic_value().basic().ok_or_else(|| "pyib_widget_winfo_height returned void".to_owned())?.into_float_value();
-            Ok(RuntimeValue::new(val, tag_const(state, TAG_STRING)))
+            Ok(RuntimeValue::new(val, tag_const(state, TAG_INT)))
         }
         "winfo_toplevel" => {
             if !args.is_empty() || !names.is_empty() { return Err(format!("widget.winfo_toplevel() takes no arguments")); }

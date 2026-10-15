@@ -2,7 +2,7 @@
 # is a *freshly built* string, so each lookup pays a content hash on a row
 # whose cache is still cold. That is the case the string-hash loop in
 # runtime/equal.c costs -- a dict probed with strings that already exist reads
-# the cached answer instead (PERF.md finding 16), and benchmarks that.
+# the cached answer instead (DESIGN.md#performance finding 16), and benchmarks that.
 #
 # Keys are ~30 bytes, past the point where a byte-at-a-time hash is a loop and
 # not a tail. Both phases hash: phase 1 on insert, phase 2 because the rebuilt

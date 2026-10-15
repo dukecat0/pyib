@@ -25,7 +25,7 @@
  *
  * A non-numeric element is refused by name rather than coerced. numpy would
  * build an object array, which pyib has no dtype for, and quietly making it a
- * float array is the kind of plausible wrong answer STDLIB.md's rule exists to
+ * float array is the kind of plausible wrong answer DESIGN.md#standard-library's rule exists to
  * prevent.
  */
 typedef struct {

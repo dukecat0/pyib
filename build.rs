@@ -275,7 +275,7 @@ fn main() {
         // Link pyib itself against Tcl/Tk so the `LINK_GUARD` references in
         // `runtime_api.rs` resolve. This is the one place the *pyib binary*
         // acquires a Tcl dependency; a program that never imports tkinter still
-        // carries the link, which `TKINTER.md: Paying the cost...` notes is the
+        // carries the link, which `DESIGN.md#tkinter` notes is the
         // trade of keeping `tcl.c` in `RUNTIME_SOURCES`. The alternative
         // (compiling `tcl.c` only when needed) removes even this, but needs a
         // second archive. Stage 1 keeps the single archive.

@@ -299,6 +299,21 @@ pub(crate) fn emit_path_method<'ctx>(
             }
             emit_path_exists(state, receiver)
         }
+        "read_bytes" => {
+            if !args.is_empty() || !names.is_empty() {
+                return Err(error_at(instruction, "Path.read_bytes takes no arguments"));
+            }
+            let status_slot = entry_alloca(state, state.i32_type, "read_bytes_error")?;
+            let payload = state.builder.build_call(state.rt.get("pyib_path_read_bytes"),
+                &[receiver.payload().into(), status_slot.into()], "read_bytes")
+                .map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or_else(|| "pyib_path_read_bytes returned void".to_owned())?.into_float_value();
+            let status = state.builder.build_load(state.i32_type, status_slot, "read_bytes_status")
+                .map_err(builder_error)?.into_int_value();
+            let code = state.exc_classes.builtin_code("OSError").ok_or("missing OSError")?;
+            emit_runtime_status_check(state, unit, instruction, status, 1, code, "cannot read file")?;
+            Ok(RuntimeValue::new(payload, tag_const(state, TAG_BYTES)))
+        }
         "open" => {
             if let Some(unknown) = names.iter().find(|name| name.as_str() != "mode") {
                 return Err(error_at(
@@ -770,6 +785,9 @@ pub(crate) fn emit_store_subscr<'ctx>(
     let index = index_info.runtime;
     let container = pop_value_info(state, unit)?;
     let value = pop_value(state, unit)?;
+
+    emit_runtime_status_check(state, unit, instruction, container.runtime.tag(), TAG_BYTES,
+        EXC_CODE_TYPE, "'bytes' object does not support item assignment")?;
 
     if known_or_const_tag(index_info, TAG_SLICE) {
         return Err(error_at(

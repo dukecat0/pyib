@@ -13,7 +13,7 @@
 # named compile error rather than an approximation. DESIGN.md, *Arrays*, has the
 # scope.
 #
-# Two rules govern what is printed, from STDLIB.md. Nothing that differs between
+# Two rules govern what is printed, from DESIGN.md#standard-library. Nothing that differs between
 # the two runs, and nothing whose formatting pyib does not match. The second one
 # bites here in a way it does nowhere else: an array *element* is a pyib number,
 # and pyib has one number type, so `print(a[0])` would be `1.0` under CPython and

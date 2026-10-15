@@ -4,7 +4,7 @@
 # *value* -- `eval_times_u(func, u)` calling `func(...)` -- therefore had `Top`
 # parameters, and `Top` operands are what turn an operator into a runtime
 # dispatch over strings, lists and tuples. `ParamCallees` names the functions a
-# parameter can hold, so those call sites join in like any other. PERF.md
+# parameter can hold, so those call sites join in like any other. DESIGN.md#performance
 # finding 11. `tests/function_values.py` is about *emitting* such a call; this
 # file is about what the fixpoint may conclude from one.
 #

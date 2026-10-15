@@ -333,18 +333,18 @@ runtime_api! {
 
     // Frame regions. Only allocation sites the escape analysis proved local are
     // tracked, so the runtime frees exactly what it is handed and decides
-    // nothing -- see MEMORY.md.
+    // nothing -- see DESIGN.md#memory.
     fn pyib_region_enter() -> I32;
     fn pyib_region_track(id: F64, tag: I32) -> Void;
     // A list whose elements the frame owns too, so the exit frees them first.
-    // `escape::deep_owned` is the proof; MEMORY.md's second open leak is why.
+    // `escape::deep_owned` is the proof; DESIGN.md#memory's second open leak is why.
     fn pyib_region_track_deep(id: F64) -> Void;
     fn pyib_region_exit(mark: I32) -> Void;
     // Outside any region: the value a store is about to overwrite, when the
     // analysis proved the slot was its only name. See `rebind_reclaimable_locals`.
     fn pyib_release_value(id: F64, tag: I32) -> Void;
 
-    // The collector -- MEMORY.md Layer 2, in runtime/collect.c. Everything the
+    // The collector -- DESIGN.md#memory Layer 2, in runtime/collect.c. Everything the
     // runtime cannot see for itself is registered from `main`: the module
     // globals, and the exception tables, which the generated module defines.
     // The object table used to be registered here too and is the runtime's own
@@ -361,7 +361,7 @@ runtime_api! {
     // its payload's high half; `names` are string ids, `values`/`tags` the
     // member values; `kind` is 0=Enum, 1=IntEnum, 2=StrEnum, 3=Flag, 4=IntFlag
     // and decides whether str() renders `Color.RED` or the bare value.
-    // `ENUM.md` Stages 2-3 -- this is what lets the runtime printer and
+    // `DESIGN.md#enums` Stages 2-3 -- this is what lets the runtime printer and
     // `str()` render a member read out of a list, where the payload is no
     // longer a compile-time constant.
     fn pyib_register_enum(
@@ -375,7 +375,7 @@ runtime_api! {
     ) -> Void;
     // A member *value* iterated or listed: itself for a declared member, one
     // single per set bit for a composite. Fresh list of packed `TAG_ENUM`
-    // payloads; `ENUM.md` Stage 4.
+    // payloads; `DESIGN.md#enums` Stage 4.
     fn pyib_enum_members_of(value: F64) -> F64;
     // The value bits behind a member payload, or -1 for a non-member; and the
     // registered kind of its class. What runtime containment (`m in rw`) and
@@ -418,6 +418,8 @@ runtime_api! {
         links: Ptr,
         free_head: Ptr,
     ) -> Void;
+    fn pyib_gc_pin(value: F64, tag: I32) -> I32;
+    fn pyib_gc_unpin(slot: I32) -> Void;
     fn pyib_gc_root_push(value: F64, tag: I32) -> Void;
     fn pyib_gc_roots_mark() -> I32;
     fn pyib_gc_roots_preserve() -> Void;
@@ -437,7 +439,7 @@ runtime_api! {
     // these are the only way a program gets an id.
     //
     // The five that mint one return `F64` rather than `I32`, and that is not
-    // cosmetic: an id carries a generation above its index (MEMORY.md Layer 1,
+    // cosmetic: an id carries a generation above its index (DESIGN.md#memory Layer 1,
     // and the layout in pyib_rt.h), and the table is the only thing that knows
     // which. Handing back a bare index and letting the emitter widen it would
     // put the packing in the one place that must not get it wrong.
@@ -656,16 +658,20 @@ runtime_api! {
     fn pyib_class_is(value: F64, tag: I32, class_payload: F64) -> F64;
     fn pyib_hex_value(value: F64) -> F64;
     fn pyib_str_ord(id: F64) -> F64;
+    fn pyib_char_checked(value: F64, tag: I32, chr: I32, error: Ptr) -> F64;
+    fn pyib_path_read_bytes(path: F64, error: Ptr) -> F64;
     fn pyib_str_chr(value: F64) -> F64;
 
     // `tkinter` -- runtime/tcl.c. One Tcl interpreter per process; a widget is
-    // a path name (`.`, `.w0`) held in a Tcl-owned string. `TKINTER.md` Stage 1
+    // a path name (`.`, `.w0`) held in a Tcl-owned string. `DESIGN.md#tkinter` Stage 1
     // `pyib_register_callback` is Stage 3: the generated `main` registers each
     // plain function's address so a Tcl button press can call it without going
-    // through `CallValue`'s per-site switch. `TKINTER.md:193`.
+    // through `CallValue`'s per-site switch. `DESIGN.md#tkinter`.
     fn pyib_tcl_init() -> Void;
     fn pyib_tcl_eval(text: Ptr, length: I32) -> Void;
     fn pyib_tcl_result() -> F64;
+    fn pyib_tcl_new() -> F64;
+    fn pyib_register_trace_dispatch(dispatch: Ptr) -> Void;
     fn pyib_tk_new() -> F64;
     fn pyib_label_new(parent: F64, options: F64) -> F64;
     fn pyib_button_new(parent: F64, options: F64) -> F64;
@@ -675,7 +681,7 @@ runtime_api! {
     fn pyib_widget_invoke(widget: F64) -> Void;
     fn pyib_widget_destroy(widget: F64) -> Void;
     fn pyib_register_callback(index: I32, func: Ptr) -> Void;
-    fn pyib_var_new(value: F64, tag: I32) -> F64;
+    fn pyib_var_new(value: F64, tag: I32, has_master: Bool) -> F64;
     fn pyib_var_get(var: F64) -> F64;
     fn pyib_var_set(var: F64, value: F64, tag: I32) -> Void;
     fn pyib_entry_new(parent: F64, options: F64) -> F64;
@@ -754,7 +760,9 @@ runtime_api! {
     fn pyib_after_cancel(widget: F64, id: F64) -> Void;
     fn pyib_bind(widget: F64, seq: F64, cb_value: F64, cb_tag: I32) -> Void;
     fn pyib_unbind(widget: F64, seq: F64) -> Void;
-    fn pyib_var_trace_add(var: F64, mode: F64, cb_value: F64, cb_tag: I32) -> Void;
+    fn pyib_var_trace_add(var: F64, mode: F64, mode_tag: I32, cb_value: F64, cb_tag: I32) -> F64;
+    fn pyib_var_trace_info(var: F64) -> F64;
+    fn pyib_var_trace_remove(var: F64, mode: F64, mode_tag: I32, command: F64, command_tag: I32) -> Void;
     fn pyib_tk_getboolean(value: F64, tag: I32) -> Bool;
     fn pyib_tk_getint(value: F64, tag: I32) -> F64;
     fn pyib_tk_getdouble(value: F64, tag: I32) -> F64;
@@ -1350,7 +1358,7 @@ mod tests {
         for content in contents {
             let id = unsafe { pyib_list_new() };
             // The columns are indexed by the row, not by the id: an id carries
-            // a generation above it (MEMORY.md Layer 1). Generated code goes
+            // a generation above it (DESIGN.md#memory Layer 1). Generated code goes
             // through `pyib_list_index`, which does the same masking.
             let at = row(id);
             unsafe {
