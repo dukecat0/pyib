@@ -998,10 +998,7 @@ pub(crate) fn emit_list_method<'ctx>(
             push_int(state, unit, value)
         }
         "index" => {
-            if args.len() != 1 {
-                return Err(error_at(instruction, "index expects one argument"));
-            }
-            let value = emit_list_index_value(state, unit, receiver, args[0].runtime)?;
+            let value = emit_list_index_value(state, unit, instruction, receiver, &args)?;
             push_int(state, unit, value)
         }
         "sort" => {
@@ -1298,13 +1295,12 @@ pub(crate) fn emit_shared_method<'ctx>(
     args: Vec<StackValueInfo<'ctx>>,
 ) -> Result<(), String> {
     let receiver = pop_value(state, unit)?;
-    if args.len() != 1 {
+    if !(1..=3).contains(&args.len()) {
         return Err(error_at(
             instruction,
-            format!("{name} expects one argument, got {}", args.len()),
+            format!("{name} expects one to three arguments, got {}", args.len()),
         ));
     }
-    let needle = args[0].runtime;
 
     let function = state
         .builder
@@ -1331,11 +1327,9 @@ pub(crate) fn emit_shared_method<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(string_bb);
-    let string_result = if name == "count" {
-        emit_string_count(state, receiver, needle)?
-    } else {
-        emit_string_index_of(state, unit, instruction, receiver, needle)?
-    };
+    push_value(state, unit, receiver)?;
+    emit_string_method(state, unit, instruction, name, args.clone(), &[])?;
+    let string_result = pop_value(state, unit)?;
     state
         .builder
         .build_store(result_ptr, string_result.payload())
@@ -1347,10 +1341,18 @@ pub(crate) fn emit_shared_method<'ctx>(
 
     state.builder.position_at_end(list_bb);
     if state.uses_list {
+        require_list_receiver(state, unit, instruction, receiver)?;
+    }
+    if state.uses_list && name == "count" && args.len() != 1 {
+        if state.uses_exceptions {
+            emit_raise_builtin(state, unit, instruction, EXC_CODE_TYPE, "list.count() takes exactly one argument")?;
+        } else { emit_trap(state, "list.count() takes exactly one argument")?; }
+    } else if state.uses_list {
+        let needle = args[0].runtime;
         let list_result = if name == "count" {
             emit_list_count_value(state, unit, receiver, needle)?
         } else {
-            emit_list_index_value(state, unit, receiver, needle)?
+            emit_list_index_value(state, unit, instruction, receiver, &args)?
         };
         state
             .builder

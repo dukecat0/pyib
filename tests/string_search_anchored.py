@@ -8,9 +8,9 @@
 # offset the scan visits. `string_contains.py` and `string_count_index.py` cover
 # the ordinary spellings; this one covers the scan.
 #
-# `s.find(sub)` is deliberately absent: pyib has no bare `find` method, so the
-# miss cases go through `in` and the hits through `index`, which is the same
-# `pyib_str_find` underneath.
+# `string_features.py` also exercises find/rfind and bounded searches,
+# including Unicode character offsets and misses.
+
 
 
 def anchors_everywhere():

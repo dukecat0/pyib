@@ -460,8 +460,12 @@ pub(crate) fn infer_unit_return_tag(
                         // Pops the receiver the LOAD_ATTR pushed back.
                         let _ = stack.pop();
                         match name.as_str() {
-                            "startswith" | "endswith" => Some(TAG_BOOL),
-                            "split" => Some(TAG_LIST),
+                            "startswith" | "endswith" | "isidentifier" | "isalpha" | "isdecimal"
+                            | "isdigit" | "isnumeric" | "isalnum" | "isspace" | "islower"
+                            | "isupper" | "istitle" | "isascii" | "isprintable" => Some(TAG_BOOL),
+                            "find" | "rfind" | "rindex" => Some(TAG_INT),
+                            "split" | "rsplit" | "splitlines" => Some(TAG_LIST),
+                            "partition" | "rpartition" => Some(TAG_TUPLE),
                             _ => Some(TAG_STRING),
                         }
                     }

@@ -268,6 +268,31 @@ double pyib_list_find(double id_value, double needle, int32_t needle_tag) {
     return -1.0;
 }
 
+/* Python's index bounds normalize negatives against the initial length. A
+ * positive stop may exceed it: __eq__ can append elements during the scan.
+ * Reload columns after every comparison because callbacks may grow the tables. */
+double pyib_list_find_range(double value, double needle, int32_t needle_tag,
+                            double start, double stop) {
+    int32_t id = pyib_list_index(value), length = pyib_list_lengths[id];
+    if (start < 0) start += length;
+    if (stop < 0) stop += length;
+    if (start < 0) start = 0;
+    if (stop < 0) stop = 0;
+    if (start > INT32_MAX) start = INT32_MAX;
+    if (stop > INT32_MAX) stop = INT32_MAX;
+    for (int32_t i = (int32_t)start; i < (int32_t)stop; i++) {
+        id = pyib_list_index(value);
+        if (i >= pyib_list_lengths[id]) break;
+        double item = pyib_list_value_ptrs[id][i];
+        int32_t tag = pyib_list_tag_ptrs[id][i];
+        bool equal = (tag == needle_tag && item == needle)
+            || pyib_deep_equal(item, tag, needle, needle_tag);
+        if (pyib_exception_pending()) return -1;
+        if (equal) return i;
+    }
+    return -1;
+}
+
 /* Open a gap at `index` and write into it.
  *
  * `index` is the caller's responsibility, as it is for `pyib_list_reserve`: the

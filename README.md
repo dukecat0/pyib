@@ -31,7 +31,12 @@ NumPy's native subset and the shared ufunc implementation are described in
   and `repr()`/`str()` with recursion markers for cyclic lists, tuples and dicts.
 - **Strings**: f-strings, `str()`, concatenation, comparison, common methods
   (`lower`, `upper`, `strip`, `split`, `join`, `replace`, ...), Unicode case
-  mapping, and exact `removeprefix`/`removesuffix` for Unicode strings.
+  mapping (including `casefold`), `isidentifier`, `expandtabs`, and exact
+  `removeprefix`/`removesuffix`. `find`/`rfind`, `index`/`rindex` and `count`
+  accept optional start/end bounds measured in Unicode code points.
+  `split`/`rsplit` accept `sep` and `maxsplit` (including keywords), recognize
+  Unicode whitespace, and preserve the unsplit remainder. `replace` accepts a
+  count and supports empty-pattern insertion between characters.
 - **Control flow**: `if`/`elif`/`else`, `while`, `for` over lists/dicts/sets/
   strings, comprehensions, unpacking (`a, *rest, b = seq`). Direct dict loops
   detect size changes; iterable builtins consume insertion-ordered dict keys.
@@ -223,6 +228,21 @@ make python-compat PYTHON=python3.15
 bytecode extraction and the reference output. The complete corpus and upstream
 compatibility audit retain their CPython 3.12 baseline; CI additionally runs the
 native compatibility cases on 3.13, 3.14 and 3.15.
+
+
+`list.index(value[, start[, stop]])` and `tuple.index` accept negative
+bounds and return original sequence positions. A missing item raises
+`ValueError`; the scan stops at the first match and supports user equality
+methods, including exceptions and list mutation during comparison.
+
+String Unicode tables follow CPython 3.12 / Unicode 15.0. `isidentifier()`
+checks XID rules, including underscore; Python keywords also return true, as
+in CPython. String search bounds accept integers, booleans and `None`.
+Sequence index bounds and split/replacement limits accept integers and
+booleans; custom `__index__` objects remain unsupported. `expandtabs()` accepts an integer or
+boolean tab size (also as `tabsize=`), within the signed 32-bit C integer
+range. Results must fit the runtime’s 32-bit string buffers; oversized
+results stop with a named size error.
 
 ## Example Script
 

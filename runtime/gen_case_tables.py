@@ -9,7 +9,7 @@ the same source pyib is checked against. `tests/strings_utf8.py` compares
 built from a *different* Unicode version would show up as a test failure rather
 than as a handful of wrong characters.
 
-Two tables per direction (upper, lower, title):
+Two tables per direction (upper, lower, title, casefold):
 
   * ranges of consecutive code points sharing one delta, which is how most of
     Unicode maps (Latin-1 and Greek are +/-32, Cyrillic +/-32 and +/-80), stored
@@ -41,7 +41,7 @@ def mappings(kind):
     expansions = []
     for cp in range(MAX):
         ch = chr(cp)
-        mapped = ch.upper() if kind == "upper" else ch.title() if kind == "title" else ch.lower()
+        mapped = getattr(ch, kind)()
         if mapped == ch:
             continue
         if len(mapped) == 1:
@@ -184,6 +184,7 @@ def main():
     emit_direction("upper", out)
     emit_direction("lower", out)
     emit_direction("title", out)
+    emit_direction("casefold", out)
     # Only U+03A3 lowercases differently depending on its neighbours, but
     # deciding that needs two whole-Unicode properties. See `final_sigma`.
     property_ranges("cased", cased, out)
@@ -205,6 +206,9 @@ def main():
     property_ranges("numeric", lambda cp: chr(cp).isnumeric(), out)
     property_ranges("space", lambda cp: chr(cp).isspace(), out)
     property_ranges("printable", lambda cp: chr(cp).isprintable(), out)
+    # Python identifiers include underscore and use normalized XID properties.
+    property_ranges("xid_start", lambda cp: chr(cp).isidentifier(), out)
+    property_ranges("xid_continue", lambda cp: ("A" + chr(cp)).isidentifier(), out)
     out.append("#endif /* PYIB_CASE_TABLES_H */")
     print("\n".join(out))
 

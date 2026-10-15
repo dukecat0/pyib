@@ -26,8 +26,9 @@ then unsupported ordinary Python, then library breadth. Follow
   guarded-yield bodies program-wide because receivers are runtime generator ids.
 - Preserve a generator result tag through instance `__call__` dispatch so
   `list(Counting()(4))` can drive a generator returned by a callable instance.
-- Add `str.rfind`, `rindex`, `casefold`, `expandtabs`, `translate`, `maketrans`
-  and `isidentifier`. The identifier check needs exact Unicode XID rules.
+- Add `str.translate` and `str.maketrans`.
+- Accept objects implementing `__index__` for string/list search bounds,
+  split/replacement limits and tab sizes.
 
 ## Library work
 

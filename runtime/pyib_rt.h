@@ -276,17 +276,21 @@ double pyib_str_slice(double subject, double start, bool start_none,
 bool pyib_string_eq(double lhs, double rhs);
 
 /* Three-way lexicographic ordering for `<` `<=` `>` `>=`. Bytes compare
- * unsigned, so this is ASCII-only -- consistent with the byte-based `len()`. */
+ * unsigned. For valid UTF-8 this also orders Unicode code points. */
 int32_t pyib_string_cmp(double lhs, double rhs);
 
 /* --------------------------------------------------------- string methods */
-/* All of these are ASCII-only and take/return string ids as doubles. */
+/* UTF-8 operations take/return string handles as doubles. */
 
 bool pyib_str_startswith(double subject, double affix);
 bool pyib_str_endswith(double subject, double affix);
 /* Exact UTF-8 affix removal. Returns a fresh string even on a miss. */
 double pyib_str_removeprefix(double subject, double affix);
 double pyib_str_removesuffix(double subject, double affix);
+double pyib_str_casefold(double subject);
+double pyib_str_isidentifier(double subject);
+double pyib_str_expandtabs(double subject, int32_t tabsize);
+double pyib_str_search_range(double subject, double needle, double start, double end, int32_t mode);
 double pyib_str_lower(double subject);
 double pyib_str_upper(double subject);
 double pyib_str_title(double subject);
@@ -309,6 +313,8 @@ bool pyib_code_point_printable(uint32_t cp);
  * whitespace; the `_chars` form trims any byte appearing in `chars`. */
 double pyib_str_strip_ws(double subject, bool left, bool right);
 double pyib_str_strip_chars(double subject, double chars, bool left, bool right);
+double pyib_str_replace_count(double subject, double from, double to, int32_t limit);
+double pyib_str_split_full(double subject, double separator, bool has_separator, int32_t limit, bool reverse);
 double pyib_str_replace(double subject, double from, double to);
 /* Splitting around a separator: `partition`/`rpartition` return a 3-piece list
  * id the emitter tags `TAG_TUPLE`; `splitlines` drops (or keeps, with
@@ -328,7 +334,7 @@ double pyib_str_rjust(double subject, int32_t width, bool has_pad, double pad);
 double pyib_str_zfill(double subject, int32_t width);
 /* Number of non-overlapping occurrences, as a number payload. */
 double pyib_str_count(double subject, double needle);
-/* Byte offset of the first occurrence, or -1. The caller raises ValueError. */
+/* Internal byte offset for membership tests; public searches use character bounds. */
 double pyib_str_find(double subject, double needle);
 
 /* Concatenation, and the number rendering `str(n)` and f-strings share. */
@@ -746,6 +752,8 @@ void pyib_release_value(double id, int32_t tag);
  * file cannot, because which class implements which is a compile-time fact.
  * Registered before any module body runs. See print.c. */
 void pyib_register_object_text(double (*fn)(double, int32_t));
+/* Instance equality receives the other operand with its original tag. */
+void pyib_register_object_eq(bool (*fn)(double, double, int32_t));
 /* The rendered text of an instance, as a string id. Shared by the printer and
  * by , so both render an instance the same way. */
 double pyib_object_text_of(double object, int32_t repr);
@@ -819,6 +827,7 @@ void pyib_objects_free_all(void);
  * `pyib_str_find` does. */
 double pyib_list_count(double id, double needle, int32_t needle_tag);
 double pyib_list_find(double id, double needle, int32_t needle_tag);
+double pyib_list_find_range(double id, double needle, int32_t needle_tag, double start, double stop);
 
 /* Index of `key`, or -1 -- the same 32 bits as the `u32::MAX` sentinel the
  * emitter compares against. A probe of the dict's index table, not a scan. */

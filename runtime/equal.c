@@ -81,12 +81,11 @@ static bool dict_equal(double lhs, double rhs) {
     return true;
 }
 
-/* How two instances compare, when the program defines `__eq__`. See the
- * `PYIB_TAG_OBJECT` arm below, and `pyib_register_object_text` in print.c for
- * the same arrangement on the printing side. */
-static bool (*pyib_object_eq)(double, double) = NULL;
+/* A registered instance equality method receives the other value and its tag,
+ * allowing comparisons against primitives as well as other instances. */
+static bool (*pyib_object_eq)(double, double, int32_t) = NULL;
 
-void pyib_register_object_eq(bool (*fn)(double, double)) {
+void pyib_register_object_eq(bool (*fn)(double, double, int32_t)) {
     pyib_object_eq = fn;
 }
 
@@ -98,34 +97,21 @@ bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
         return lhs == rhs;
     }
 
-    /* Anything else has to carry the same tag: `None == 0` and `[1] == (1,)`
-     * are both false in Python. */
-    if (lhs_tag != rhs_tag) {
-        return false;
+    /* Container searches use identity before rich equality. The callback also
+     * receives the other operand's tag: an instance may compare to an int,
+     * string or any other Python value. */
+    if (lhs_tag == rhs_tag && lhs == rhs) return true;
+    if (pyib_object_eq != NULL) {
+        if (lhs_tag == PYIB_TAG_OBJECT) return pyib_object_eq(lhs, rhs, rhs_tag);
+        if (rhs_tag == PYIB_TAG_OBJECT) return pyib_object_eq(rhs, lhs, lhs_tag);
     }
-
-    /* Same tag and same payload is the same object, equal to itself without a
-     * walk. NaN cannot reach here -- it is PYIB_TAG_FLOAT, settled above -- so
-     * this is also what stops a self-referential list recursing forever. */
-    if (lhs == rhs) {
-        return true;
-    }
+    if (lhs_tag != rhs_tag) return false;
 
     /* Both tags are equal from here, so testing one is enough. A Path compares
      * by text like a string; its payload is a string id. */
     switch (lhs_tag) {
-    /* An instance, when the program defines `__eq__` for its class. Registered
-     * by the generated module for the same reason the printer's renderer is:
-     * which class implements it is a compile-time fact, and `[a] == [b]`
-     * recurses to here with the emitter long gone.
-     *
-     * Unregistered, the identity test above is the answer -- which is CPython's
-     * default `__eq__`, so falling through costs nothing. */
     case PYIB_TAG_OBJECT:
-        if (pyib_object_eq != NULL) {
-            return pyib_object_eq(lhs, rhs);
-        }
-        return false;
+        return false; /* Identity and registered rich comparison were handled above. */
 
     case PYIB_TAG_STRING:
     case PYIB_TAG_PATH:

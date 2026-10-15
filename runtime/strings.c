@@ -1,10 +1,8 @@
 /* The string table and every operation over it.
  *
- * Semantics here are the ones the emitter used to build inline, preserved
- * deliberately -- including the two places pyib diverges from CPython, which
- * are called out at their definitions. The differential suite compares against
- * CPython, so a change in behaviour shows up as a test failure rather than a
- * silent drift.
+ * UTF-8 operations are checked against CPython by the differential suite.
+ * Allocation and table ownership stay here; Python exceptions are raised by
+ * the compiler at the original call site.
  */
 
 #include "pyib_rt.h"
@@ -803,7 +801,7 @@ double pyib_str_count(double subject, double needle) {
      * end, which is CPython's len(s) + 1. Kept out of the scan below, whose
      * "step over the hit" would not advance on a zero-length needle. */
     if (needle_len == 0) {
-        return (double)(length + 1);
+        return (double)pyib_str_char_count(subject) + 1.0;
     }
     /* Occurrences do not overlap, so a hit steps over the whole needle. */
     int32_t hits = 0;
@@ -821,6 +819,54 @@ double pyib_str_count(double subject, double needle) {
 double pyib_str_find(double subject, double needle) {
     return (double)str_search(str_ptr(subject), str_len(subject), str_ptr(needle),
                               str_len(needle), 0);
+}
+
+/* Search bounds are Python character indices, clipped before any integer
+ * conversion. Keep start > len distinct: even an empty needle must miss there.
+ * mode: 0 = find, 1 = rfind, 2 = non-overlapping count. */
+double pyib_str_search_range(double subject, double needle, double start,
+                             double end, int32_t mode) {
+    int32_t chars = pyib_str_char_count(subject);
+    if (start < 0) start += chars;
+    if (end < 0) end += chars;
+    if (start < 0) start = 0;
+    if (end < 0) end = 0;
+    if (end > chars) end = chars;
+    if (start > end) return mode == 2 ? 0 : -1;
+    int32_t first = (int32_t)start, last = (int32_t)end;
+    const char *source = str_ptr(subject);
+    int32_t length = str_len(subject), first_byte = first, last_byte = last;
+    if (chars != length) {
+        int32_t index = 0, byte = 0;
+        for (; byte < length && index < first; byte++) {
+            if (((unsigned char)source[byte] & 0xC0) != 0x80) index++;
+        }
+        while (byte < length && ((unsigned char)source[byte] & 0xC0) == 0x80) byte++;
+        first_byte = byte;
+        for (; byte < length && index < last; byte++) {
+            if (((unsigned char)source[byte] & 0xC0) != 0x80) index++;
+        }
+        while (byte < length && ((unsigned char)source[byte] & 0xC0) == 0x80) byte++;
+        last_byte = byte;
+    }
+    int32_t needle_len = str_len(needle), span = last_byte - first_byte;
+    if (needle_len == 0) return mode == 2 ? (double)last - first + 1
+                                            : (mode == 1 ? last : first);
+    const char *hay = source + first_byte, *pattern = str_ptr(needle);
+    if (mode == 2) {
+        int32_t hits = 0;
+        for (int32_t cursor = 0; cursor <= span - needle_len;) {
+            int32_t hit = str_search(hay, span, pattern, needle_len, cursor);
+            if (hit < 0) break;
+            hits++;
+            cursor = hit + needle_len;
+        }
+        return hits;
+    }
+    int32_t found = mode == 1 ? str_rsearch(hay, span, pattern, needle_len, span)
+                              : str_search(hay, span, pattern, needle_len, 0);
+    if (found < 0) return -1;
+    return first + (chars == length ? found : count_characters(hay, found));
 }
 
 /* ------------------------------------------------------------- rewriting */
@@ -950,29 +996,34 @@ static int32_t utf8_encode(char *out, uint32_t cp) {
     return 4;
 }
 
-/* Which of the three case tables a mapping reads. `CASE_TITLE` is not
+/* Which case table a mapping reads. `CASE_TITLE` is not
  * `CASE_UPPER`: U+01C4 uppercases to itself and titlecases to U+01C5, and
  * `.title()` and `.capitalize()` want the second answer. */
-typedef enum { CASE_LOWER, CASE_UPPER, CASE_TITLE } pyib_case_dir;
+typedef enum { CASE_LOWER, CASE_UPPER, CASE_TITLE, CASE_FOLD } pyib_case_dir;
 
 /* One code point's replacement. Writes to `out` when it is not NULL and returns
  * the byte count either way, so the sizing and filling passes cannot disagree. */
 static int32_t map_case(char *out, uint32_t cp, pyib_case_dir dir) {
-    const uint32_t *exp_cp = dir == CASE_UPPER   ? pyib_upper_exp_cp
-                             : dir == CASE_TITLE ? pyib_title_exp_cp
-                                                 : pyib_lower_exp_cp;
-    const uint16_t *exp_offset = dir == CASE_UPPER   ? pyib_upper_exp_offset
-                                 : dir == CASE_TITLE ? pyib_title_exp_offset
-                                                     : pyib_lower_exp_offset;
-    const uint8_t *exp_len = dir == CASE_UPPER   ? pyib_upper_exp_len
-                             : dir == CASE_TITLE ? pyib_title_exp_len
-                                                 : pyib_lower_exp_len;
-    const uint8_t *exp_bytes = dir == CASE_UPPER   ? pyib_upper_exp_bytes
-                               : dir == CASE_TITLE ? pyib_title_exp_bytes
-                                                   : pyib_lower_exp_bytes;
-    int32_t exp_count = dir == CASE_UPPER   ? PYIB_UPPER_EXPANSIONS
-                        : dir == CASE_TITLE ? PYIB_TITLE_EXPANSIONS
-                                            : PYIB_LOWER_EXPANSIONS;
+    const uint32_t *exp_cp = dir == CASE_UPPER ? pyib_upper_exp_cp
+        : dir == CASE_TITLE ? pyib_title_exp_cp
+        : dir == CASE_FOLD ? pyib_casefold_exp_cp
+        : pyib_lower_exp_cp;
+    const uint16_t *exp_offset = dir == CASE_UPPER ? pyib_upper_exp_offset
+        : dir == CASE_TITLE ? pyib_title_exp_offset
+        : dir == CASE_FOLD ? pyib_casefold_exp_offset
+        : pyib_lower_exp_offset;
+    const uint8_t *exp_len = dir == CASE_UPPER ? pyib_upper_exp_len
+        : dir == CASE_TITLE ? pyib_title_exp_len
+        : dir == CASE_FOLD ? pyib_casefold_exp_len
+        : pyib_lower_exp_len;
+    const uint8_t *exp_bytes = dir == CASE_UPPER ? pyib_upper_exp_bytes
+        : dir == CASE_TITLE ? pyib_title_exp_bytes
+        : dir == CASE_FOLD ? pyib_casefold_exp_bytes
+        : pyib_lower_exp_bytes;
+    int32_t exp_count = dir == CASE_UPPER ? PYIB_UPPER_EXPANSIONS
+        : dir == CASE_TITLE ? PYIB_TITLE_EXPANSIONS
+        : dir == CASE_FOLD ? PYIB_CASEFOLD_EXPANSIONS
+        : PYIB_LOWER_EXPANSIONS;
 
     /* Expansions first: a code point in this table has no simple mapping. */
     for (int32_t i = 0; i < exp_count; i++) {
@@ -984,20 +1035,23 @@ static int32_t map_case(char *out, uint32_t cp, pyib_case_dir dir) {
         }
     }
 
-    const uint32_t *start = dir == CASE_UPPER   ? pyib_upper_start
-                            : dir == CASE_TITLE ? pyib_title_start
-                                                : pyib_lower_start;
-    const uint16_t *count = dir == CASE_UPPER   ? pyib_upper_count
-                            : dir == CASE_TITLE ? pyib_title_count
-                                                : pyib_lower_count;
-    const int32_t *delta = dir == CASE_UPPER   ? pyib_upper_delta
-                           : dir == CASE_TITLE ? pyib_title_delta
-                                               : pyib_lower_delta;
+    const uint32_t *start = dir == CASE_UPPER ? pyib_upper_start
+        : dir == CASE_TITLE ? pyib_title_start
+        : dir == CASE_FOLD ? pyib_casefold_start
+        : pyib_lower_start;
+    const uint16_t *count = dir == CASE_UPPER ? pyib_upper_count
+        : dir == CASE_TITLE ? pyib_title_count
+        : dir == CASE_FOLD ? pyib_casefold_count
+        : pyib_lower_count;
+    const int32_t *delta = dir == CASE_UPPER ? pyib_upper_delta
+        : dir == CASE_TITLE ? pyib_title_delta
+        : dir == CASE_FOLD ? pyib_casefold_delta
+        : pyib_lower_delta;
     int32_t lo = 0;
-    int32_t hi = (dir == CASE_UPPER   ? PYIB_UPPER_RANGES
-                  : dir == CASE_TITLE ? PYIB_TITLE_RANGES
-                                      : PYIB_LOWER_RANGES) -
-                 1;
+    int32_t hi = (dir == CASE_UPPER ? PYIB_UPPER_RANGES
+        : dir == CASE_TITLE ? PYIB_TITLE_RANGES
+        : dir == CASE_FOLD ? PYIB_CASEFOLD_RANGES
+        : PYIB_LOWER_RANGES) - 1;
     while (lo <= hi) {
         int32_t mid = lo + (hi - lo) / 2;
         if (cp < start[mid]) {
@@ -1179,6 +1233,99 @@ double pyib_str_lower(double subject) {
 
 double pyib_str_upper(double subject) {
     return map_case_string(subject, true);
+}
+
+/* New strings must have independent storage even when no character changes:
+ * callers track these methods as fresh allocations. */
+double pyib_str_casefold(double subject) {
+    const char *source = str_ptr(subject);
+    int32_t length = str_len(subject);
+    char *ascii = map_case_ascii(source, length, false);
+    if (ascii != NULL) return pyib_str_adopt(ascii, length);
+    int64_t total = 0;
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        int32_t width = utf8_decode(source, length, i, &cp);
+        total += width == 1 && cp >= 0x80 ? 1 : map_case(NULL, cp, CASE_FOLD);
+        i += width;
+    }
+    if (total >= INT32_MAX) {
+        fprintf(stderr, "pyib: str.casefold result exceeds native string size\n");
+        exit(1);
+    }
+    char *buffer = pyib_str_alloc((int32_t)total + 1);
+    int32_t out = 0;
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        int32_t width = utf8_decode(source, length, i, &cp);
+        if (width == 1 && cp >= 0x80) buffer[out++] = source[i];
+        else out += map_case(buffer + out, cp, CASE_FOLD);
+        i += width;
+    }
+    return pyib_str_adopt(buffer, (int32_t)total);
+}
+
+double pyib_str_isidentifier(double subject) {
+    const char *source = str_ptr(subject);
+    int32_t length = str_len(subject);
+    if (length == 0) return 0;
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        int32_t width = utf8_decode(source, length, i, &cp);
+        if ((width == 1 && cp >= 0x80) || (width == 2 && cp < 0x80)
+            || (width == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)))
+            || (width == 4 && (cp < 0x10000 || cp > 0x10FFFF))) return 0;
+        bool valid = i == 0
+            ? in_ranges(cp, pyib_xid_start_start, pyib_xid_start_end, PYIB_XID_START_RANGES)
+            : in_ranges(cp, pyib_xid_continue_start, pyib_xid_continue_end, PYIB_XID_CONTINUE_RANGES);
+        if (!valid) return 0;
+        i += width;
+    }
+    return 1;
+}
+
+/* A column counts code points, including combining and wide characters.
+ * Only CR/LF reset it; other control characters occupy one column in Python. */
+double pyib_str_expandtabs(double subject, int32_t tabsize) {
+    const char *source = str_ptr(subject);
+    int32_t length = str_len(subject);
+    int64_t total = 0, column = 0;
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        int32_t width = utf8_decode(source, length, i, &cp);
+        if (cp == '\t') {
+            int64_t spaces = tabsize > 0 ? tabsize - column % tabsize : 0;
+            total += spaces;
+            column += spaces;
+        } else {
+            total += width;
+            column = cp == '\r' || cp == '\n' ? 0 : column + 1;
+        }
+        if (total >= INT32_MAX) {
+            fprintf(stderr, "pyib: str.expandtabs result exceeds native string size\n");
+            exit(1);
+        }
+        i += width;
+    }
+    char *buffer = pyib_str_alloc((int32_t)total + 1);
+    int32_t out = 0;
+    column = 0;
+    for (int32_t i = 0; i < length;) {
+        uint32_t cp;
+        int32_t width = utf8_decode(source, length, i, &cp);
+        if (cp == '\t') {
+            int32_t spaces = tabsize > 0 ? (int32_t)(tabsize - column % tabsize) : 0;
+            memset(buffer + out, ' ', (size_t)spaces);
+            out += spaces;
+            column += spaces;
+        } else {
+            memcpy(buffer + out, source + i, (size_t)width);
+            out += width;
+            column = cp == '\r' || cp == '\n' ? 0 : column + 1;
+        }
+        i += width;
+    }
+    return pyib_str_adopt(buffer, (int32_t)total);
 }
 
 #define PYIB_UPPERCASE(cp) \
@@ -1567,55 +1714,51 @@ double pyib_str_strip_chars(double subject, double chars, bool left, bool right)
     return strip_impl(subject, str_ptr(chars), str_len(chars), true, left, right);
 }
 
-double pyib_str_replace(double subject, double from, double to) {
-    const char *source = str_ptr(subject);
-    const char *old = str_ptr(from);
-    const char *new_text = str_ptr(to);
-    int32_t length = str_len(subject);
-    int32_t old_len = str_len(from);
-    int32_t new_len = str_len(to);
-
-    /* An empty `old` is a no-op here rather than CPython's
-     * insert-between-every-character. Deliberate, and inherited from the
-     * emitter this replaced. Still a fresh string, so `is` keeps its meaning. */
-    if (old_len <= 0) {
-        return pyib_str_new(source, length);
-    }
-
-    /* Two passes: count the hits to size the buffer, then rebuild. Both scan
-     * through `str_search` rather than testing every offset, and the rebuild
-     * copies the run *between* two hits in one `memcpy` instead of a byte at a
-     * time -- the second is worth as much as the first on a subject with few
-     * hits, which is the common shape. */
+/* Bounded replacement, including insertion at Unicode character boundaries. */
+double pyib_str_replace_count(double subject, double from, double to, int32_t limit) {
+    const char *source = str_ptr(subject), *old = str_ptr(from), *replacement = str_ptr(to);
+    int32_t length = str_len(subject), old_len = str_len(from), new_len = str_len(to);
+    if (limit < 0) limit = INT32_MAX;
     int32_t hits = 0;
-    for (int32_t cursor = 0; cursor + old_len <= length;) {
-        int32_t found = str_search(source, length, old, old_len, cursor);
-        if (found < 0) {
-            break;
+    if (old_len == 0) {
+        int64_t positions = (int64_t)pyib_str_char_count(subject) + 1;
+        hits = positions < limit ? (int32_t)positions : limit;
+    } else {
+        for (int32_t cursor = 0; hits < limit && cursor <= length - old_len;) {
+            int32_t found = str_search(source, length, old, old_len, cursor);
+            if (found < 0) break;
+            hits++;
+            cursor = found + old_len;
         }
-        hits++;
-        cursor = found + old_len;
     }
-
-    int32_t total = length + hits * (new_len - old_len);
-    char *buffer = pyib_str_alloc(total + 1);
-    int32_t out = 0;
-    int32_t cursor = 0;
-    while (cursor <= length - old_len) {
-        int32_t found = str_search(source, length, old, old_len, cursor);
-        if (found < 0) {
-            break;
-        }
+    int64_t total = (int64_t)length + (int64_t)hits * (new_len - old_len);
+    if (total >= INT32_MAX) {
+        fprintf(stderr, "pyib: str.replace result exceeds native string size\n");
+        exit(1);
+    }
+    char *buffer = pyib_str_alloc((int32_t)total + 1);
+    int32_t out = 0, cursor = 0;
+    for (int32_t count = 0; count < hits; count++) {
+        int32_t found = old_len ? str_search(source, length, old, old_len, cursor) : cursor;
         str_copy(buffer + out, source + cursor, (size_t)(found - cursor));
         out += found - cursor;
-        str_copy(buffer + out, new_text, (size_t)new_len);
+        str_copy(buffer + out, replacement, (size_t)new_len);
         out += new_len;
         cursor = found + old_len;
+        if (old_len == 0 && cursor < length) {
+            uint32_t cp;
+            int32_t width = utf8_decode(source, length, cursor, &cp);
+            str_copy(buffer + out, source + cursor, (size_t)width);
+            cursor += width;
+            out += width;
+        }
     }
-    /* Whatever follows the last hit, which is the whole string when there was
-     * none. */
     str_copy(buffer + out, source + cursor, (size_t)(length - cursor));
-    return pyib_str_adopt(buffer, total);
+    return pyib_str_adopt(buffer, (int32_t)total);
+}
+
+double pyib_str_replace(double subject, double from, double to) {
+    return pyib_str_replace_count(subject, from, to, -1);
 }
 
 /* -------------------------------------------------- padding (center, ljust, rjust, zfill) */
@@ -2259,69 +2402,98 @@ double pyib_str_format(const char *prefix, int32_t prefix_len, double arg, const
  * they cross into the list tables -- `split` builds a list and `join` consumes
  * one. Those tables live here now (containers.c), so the reason is gone. */
 
-/* `s.split(sep)`.
- *
- * Two divergences from CPython, both inherited from the emitted version rather
- * than chosen here. There is no whitespace-splitting `split()` -- the separator
- * is always explicit, which the emitter enforces. And an empty separator is
- * `ValueError` in CPython; a builtin here has no way to raise, so the scan below
- * is skipped and the whole string comes back as the single tail piece, giving
- * `[s]`. Looping instead would never terminate, since an empty needle matches at
- * every position. */
-double pyib_str_split(double subject, double separator) {
+/* Decode whitespace with the same Unicode property used by isspace(). */
+static bool split_space(const char *source, int32_t length, int32_t at, int32_t *width) {
+    unsigned char byte = (unsigned char)source[at];
+    if (byte < 0x80) {
+        *width = 1;
+        return is_space_byte((char)byte) || (byte >= 0x1C && byte <= 0x1F);
+    }
+    uint32_t cp;
+    *width = utf8_decode(source, length, at, &cp);
+    return in_ranges(cp, pyib_space_start, pyib_space_end, PYIB_SPACE_RANGES);
+}
+
+static int32_t previous_character(const char *source, int32_t end) {
+    int32_t at = end - 1;
+    while (at > 0 && ((unsigned char)source[at] & 0xC0) == 0x80) at--;
+    return at;
+}
+
+/* Split from either side, keeping the unsplit remainder verbatim. In whitespace
+ * mode a zero limit removes only leading (or trailing) whitespace. */
+double pyib_str_split_full(double subject, double separator, bool has_separator,
+                            int32_t limit, bool reverse) {
     const char *source = str_ptr(subject);
-    const char *sep = str_ptr(separator);
-    int32_t length = str_len(subject);
-    int32_t sep_len = str_len(separator);
-
+    int32_t length = str_len(subject), pieces = 0;
+    if (limit < 0) limit = INT32_MAX;
     double list = pyib_list_new();
-
-    int32_t start = 0;
-    if (sep_len > 0) {
-        for (int32_t cursor = 0; cursor + sep_len <= length;) {
-            int32_t found = str_search(source, length, sep, sep_len, cursor);
-            if (found < 0) {
+    if (has_separator) {
+        const char *sep = str_ptr(separator);
+        int32_t sep_len = str_len(separator);
+        if (sep_len == 0) pyib_trap_math("empty separator");
+        int32_t cursor = reverse ? length : 0;
+        while (pieces < limit) {
+            int32_t found = reverse
+                ? str_rsearch(source, cursor, sep, sep_len, cursor - sep_len)
+                : str_search(source, length, sep, sep_len, cursor);
+            if (found < 0) break;
+            int32_t start = reverse ? found + sep_len : cursor;
+            int32_t end = reverse ? cursor : found;
+            pyib_list_append(list, pyib_str_new(source + start, end - start), PYIB_TAG_STRING);
+            cursor = reverse ? found : found + sep_len;
+            pieces++;
+        }
+        pyib_list_append(list, pyib_str_new(source + (reverse ? 0 : cursor),
+                         reverse ? cursor : length - cursor), PYIB_TAG_STRING);
+    } else if (!reverse) {
+        int32_t cursor = 0, width;
+        while (cursor < length) {
+            while (cursor < length && split_space(source, length, cursor, &width)) cursor += width;
+            if (cursor == length) break;
+            int32_t start = cursor;
+            if (pieces == limit) {
+                pyib_list_append(list, pyib_str_new(source + start, length - start), PYIB_TAG_STRING);
                 break;
             }
-            pyib_list_append(list, pyib_str_new(source + start, found - start), PYIB_TAG_STRING);
-            cursor = found + sep_len;
-            start = cursor;
+            while (cursor < length && !split_space(source, length, cursor, &width)) cursor += width;
+            pyib_list_append(list, pyib_str_new(source + start, cursor - start), PYIB_TAG_STRING);
+            pieces++;
+        }
+    } else {
+        int32_t cursor = length, width;
+        while (cursor > 0) {
+            int32_t at = previous_character(source, cursor);
+            while (split_space(source, length, at, &width)) {
+                cursor = at;
+                if (cursor == 0) break;
+                at = previous_character(source, cursor);
+            }
+            if (cursor == 0) break;
+            int32_t end = cursor;
+            if (pieces == limit) {
+                pyib_list_append(list, pyib_str_new(source, end), PYIB_TAG_STRING);
+                break;
+            }
+            while (cursor > 0) {
+                at = previous_character(source, cursor);
+                if (split_space(source, length, at, &width)) break;
+                cursor = at;
+            }
+            pyib_list_append(list, pyib_str_new(source + cursor, end - cursor), PYIB_TAG_STRING);
+            pieces++;
         }
     }
-    /* Whatever follows the last separator is always a piece, including "" when
-     * the string ends with the separator. */
-    pyib_list_append(list, pyib_str_new(source + start, length - start), PYIB_TAG_STRING);
+    if (reverse) pyib_list_reverse(list);
     return list;
 }
 
-/* `s.split()` with no separator: split on runs of whitespace, dropping the
- * empty pieces -- which is the whole difference from the explicit-separator
- * form, and why CPython's `" a b ".split()` is `["a", "b"]` where
- * `"a b".split(" ")` is `["a", "", "b"]`. Leading and trailing whitespace
- * produce no pieces at all. */
+double pyib_str_split(double subject, double separator) {
+    return pyib_str_split_full(subject, separator, true, -1, false);
+}
+
 double pyib_str_split_whitespace(double subject) {
-    const char *source = str_ptr(subject);
-    int32_t length = str_len(subject);
-
-    double list = pyib_list_new();
-
-    int32_t index = 0;
-    while (index < length) {
-        /* Skip any run of whitespace, then take the piece that follows. */
-        while (index < length && is_space_byte(source[index])) {
-            index++;
-        }
-        if (index >= length) {
-            break;
-        }
-        int32_t start = index;
-        while (index < length && !is_space_byte(source[index])) {
-            index++;
-        }
-        pyib_list_append(list, pyib_str_new(source + start, index - start),
-                         PYIB_TAG_STRING);
-    }
-    return list;
+    return pyib_str_split_full(subject, 0, false, -1, false);
 }
 
 /* `sep.join(items)`.
@@ -2490,44 +2662,7 @@ double pyib_str_splitlines(double subject, bool keepends) {
  * the right and reversed into the list with direct writes into the backing
  * arrays (the emitter reads them back as element ids). */
 double pyib_str_rsplit(double subject, double separator) {
-    const char *source = str_ptr(subject);
-    int32_t length = str_len(subject);
-    int32_t sep_len = str_len(separator);
-    double list = pyib_list_new();
-    int32_t end = length;
-    /* An empty separator produced no pieces and never advanced -- the match at
-     * `cursor` left `cursor` where it was, so this appended an empty string for
-     * ever. CPython raises ValueError for it; the runtime cannot raise, so the
-     * whole string is the single piece, which is at least an answer. */
-    if (sep_len > 0) {
-        int32_t cursor = length;
-        while (cursor >= sep_len) {
-            int32_t found = str_rsearch(source, length, str_ptr(separator), sep_len,
-                                        cursor - sep_len);
-            if (found < 0) {
-                break;
-            }
-            pyib_list_append(list, pyib_str_new(source + found + sep_len,
-                                                end - found - sep_len),
-                             PYIB_TAG_STRING);
-            end = found;
-            cursor = found;
-        }
-    }
-    pyib_list_append(list, pyib_str_new(source, end), PYIB_TAG_STRING);
-    /* The pieces were appended in reverse order; swap them in place. */
-    int32_t count = pyib_list_lengths[(int32_t)pyib_list_index(list)];
-    double *values = pyib_list_value_ptrs[(int32_t)pyib_list_index(list)];
-    int32_t *tags = pyib_list_tag_ptrs[(int32_t)pyib_list_index(list)];
-    for (int32_t i = 0; i < count / 2; i++) {
-        double tmp_value = values[i];
-        values[i] = values[count - 1 - i];
-        values[count - 1 - i] = tmp_value;
-        int32_t tmp_tag = tags[i];
-        tags[i] = tags[count - 1 - i];
-        tags[count - 1 - i] = tmp_tag;
-    }
-    return list;
+    return pyib_str_split_full(subject, separator, true, -1, true);
 }
 
 /* Ids of "None", "True" and "False" in the constant table.

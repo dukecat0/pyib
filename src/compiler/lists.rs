@@ -734,69 +734,152 @@ pub(crate) fn emit_list_count_value<'ctx>(
         .into_float_value())
 }
 
+pub(crate) fn require_list_receiver<'ctx>(
+    state: &mut CompilerState<'ctx>, unit: &UnitState<'ctx>,
+    instruction: &PyInstruction, value: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let list = string_argument_has_tag(state, value, TAG_LIST)?;
+    let tuple = string_argument_has_tag(state, value, TAG_TUPLE)?;
+    let valid = state.builder.build_or(list, tuple, "sequence_receiver").map_err(builder_error)?;
+    require_string_argument(state, unit, instruction, valid, EXC_CODE_ATTRIBUTE,
+        "sequence method requires a list or tuple receiver")
+}
+
 pub(crate) fn emit_list_index_value<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
+    instruction: &PyInstruction,
     list: RuntimeValue<'ctx>,
-    needle: RuntimeValue<'ctx>,
+    args: &[StackValueInfo<'ctx>],
 ) -> Result<FloatValue<'ctx>, String> {
-    let length = emit_list_length(state, unit, list)?;
-    let index_ptr = entry_alloca(state, state.i32_type, "list_index_i")?;
-    let result_ptr = entry_alloca(state, state.i32_type, "list_index_result")?;
+    if !(1..=3).contains(&args.len()) {
+        return Err(error_at(
+            instruction,
+            "list.index() takes one to three arguments",
+        ));
+    }
+    require_list_receiver(state, unit, instruction, list)?;
+    let needle = args[0].runtime;
+    let mut bounds = [
+        state.f64_type.const_zero(),
+        state.f64_type.const_float(i32::MAX as f64),
+    ];
+    for (index, arg) in args.iter().skip(1).enumerate() {
+        bounds[index] = require_integer_argument(state, unit, instruction, arg.runtime)?;
+    }
+    let result = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_list_find_range"),
+            &[
+                list.payload().into(),
+                needle.payload().into(),
+                needle.tag().into(),
+                bounds[0].into(),
+                bounds[1].into(),
+            ],
+            "list_index",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_list_find_range returned void".to_owned())?
+        .into_float_value();
+    emit_propagation_check(state, unit, instruction)?;
+    let found = state
+        .builder
+        .build_float_compare(
+            FloatPredicate::OGE,
+            result,
+            state.f64_type.const_zero(),
+            "list_index_found",
+        )
+        .map_err(builder_error)?;
+    let function = state
+        .builder
+        .get_insert_block()
+        .and_then(|b| b.get_parent())
+        .unwrap();
+    let missing = state
+        .context
+        .append_basic_block(function, "list_index_missing");
+    let ok = state.context.append_basic_block(function, "list_index_ok");
     state
         .builder
-        .build_store(index_ptr, state.i32_type.const_zero())
+        .build_conditional_branch(found, ok, missing)
         .map_err(builder_error)?;
-    state
-        .builder
-        .build_store(result_ptr, state.i32_type.const_int(u32::MAX as u64, false))
-        .map_err(builder_error)?;
-    emit_counted_loop(state, "list_index", index_ptr, length, |state| {
-        let index = state
-            .builder
-            .build_load(state.i32_type, index_ptr, "list_index_index")
-            .map_err(builder_error)?
-            .into_int_value();
-        let result = state
-            .builder
-            .build_load(state.i32_type, result_ptr, "list_index_current")
-            .map_err(builder_error)?
-            .into_int_value();
-        let not_found = state
+    state.builder.position_at_end(missing);
+    if state.uses_exceptions {
+        let tuple = state
             .builder
             .build_int_compare(
                 inkwell::IntPredicate::EQ,
-                result,
-                state.i32_type.const_int(u32::MAX as u64, false),
-                "list_index_not_found",
+                list.tag(),
+                tag_const(state, TAG_TUPLE),
+                "index_receiver_tuple",
             )
             .map_err(builder_error)?;
-        let item = emit_list_load_index(state, unit, list, index)?;
-        let eq = emit_runtime_equal(state, item, needle)?;
-        let should_store = state
-            .builder
-            .build_and(not_found, eq, "list_index_should_store")
-            .map_err(builder_error)?;
-        let next_result = state
-            .builder
-            .build_select(should_store, index, result, "list_index_next_result")
-            .map_err(builder_error)?
-            .into_int_value();
+        let tuple_error = state
+            .context
+            .append_basic_block(function, "tuple_index_missing");
+        let list_error = state
+            .context
+            .append_basic_block(function, "list_index_message");
         state
             .builder
-            .build_store(result_ptr, next_result)
+            .build_conditional_branch(tuple, tuple_error, list_error)
             .map_err(builder_error)?;
-        Ok(())
-    })?;
-    let result = state
-        .builder
-        .build_load(state.i32_type, result_ptr, "list_index_result")
-        .map_err(builder_error)?
-        .into_int_value();
-    state
-        .builder
-        .build_signed_int_to_float(result, state.f64_type, "list_index_result_f64")
-        .map_err(builder_error)
+        state.builder.position_at_end(tuple_error);
+        emit_raise_builtin(
+            state,
+            unit,
+            instruction,
+            EXC_CODE_VALUE,
+            "tuple.index(x): x not in tuple",
+        )?;
+        state.builder.position_at_end(list_error);
+        let repr = state
+            .builder
+            .build_call(
+                state.rt.get("pyib_repr_of"),
+                &[needle.payload().into(), needle.tag().into()],
+                "index_needle_repr",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_repr_of returned void".to_owned())?
+            .into_float_value();
+        emit_propagation_check(state, unit, instruction)?;
+        let suffix = runtime_string_value(state, string_id(state, " is not in list")?)?;
+        let message = state
+            .builder
+            .build_call(
+                state.rt.get("pyib_str_concat"),
+                &[repr.into(), suffix.payload().into()],
+                "index_error_message",
+            )
+            .map_err(builder_error)?
+            .try_as_basic_value()
+            .basic()
+            .ok_or_else(|| "pyib_str_concat returned void".to_owned())?
+            .into_float_value();
+        let code = state.i32_type.const_int(EXC_CODE_VALUE, false);
+        let args_id = allocate_list(state, unit)?;
+        emit_list_append_value(
+            state,
+            unit,
+            RuntimeValue::new(args_id, tag_const(state, TAG_TUPLE)),
+            RuntimeValue::new(message, tag_const(state, TAG_STRING)),
+        )?;
+        let instance = emit_new_exception_call(state, code, message, args_id)?;
+        store_raised(state, code, instance)?;
+        emit_raise_transfer(state, unit, instruction)?;
+    } else {
+        emit_trap(state, "list.index(): value is not in list")?;
+    }
+    state.builder.position_at_end(ok);
+    Ok(result)
 }
 
 /// `xs.sort()`, in place. `pyib_list_sort` in runtime/containers.c.

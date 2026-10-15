@@ -285,6 +285,7 @@ fn emit_object_or_builtin_method<'ctx>(
         state.builder.position_at_end(block);
         push_value(state, scratch, receiver)?;
         emit(state, scratch)?;
+        if block_has_terminator(state) { return Ok(()); }
         let result = pop_value(state, scratch)?;
         state
             .builder
@@ -308,7 +309,20 @@ fn emit_object_or_builtin_method<'ctx>(
         emit_method_call(state, scratch, instruction, name, &owned, kw.as_deref(), None)
     })?;
     arm(state, scratch, builtin_bb, &mut |state, scratch| {
-        emit_builtin_method(state, scratch, instruction, name, kind, owned.clone())
+        if matches!(kind, BuiltinMethod::Str)
+            && kw.as_ref().is_some_and(|names| !names.is_empty())
+            && !string_keywords_supported(name, owned.len(), kw.as_deref().unwrap_or(&[]))
+        {
+            let message = "string method does not accept these keyword arguments";
+            let _ = pop_value(state, scratch)?;
+            if state.uses_exceptions {
+                emit_raise_builtin(state, scratch, instruction, EXC_CODE_TYPE, message)?;
+            } else {
+                emit_trap(state, message)?;
+            }
+            return Ok(());
+        }
+        emit_builtin_method(state, scratch, instruction, name, kind, owned.clone(), kw.as_deref().unwrap_or(&[]))
     })?;
 
     state.builder.position_at_end(merge_bb);
@@ -336,11 +350,12 @@ fn emit_builtin_method<'ctx>(
     name: &str,
     kind: BuiltinMethod,
     args: Vec<StackValueInfo<'ctx>>,
+    kwnames: &[String],
 ) -> Result<(), String> {
     match kind {
         BuiltinMethod::Shared => emit_shared_method(state, scratch, instruction, name, args),
         BuiltinMethod::List => emit_list_method(state, scratch, instruction, name, args),
-        BuiltinMethod::Str => emit_string_method(state, scratch, instruction, name, args),
+        BuiltinMethod::Str => emit_string_method(state, scratch, instruction, name, args, kwnames),
         BuiltinMethod::Dict => emit_dict_method(state, scratch, instruction, name, args),
         BuiltinMethod::Set => emit_set_method(state, scratch, instruction, name, args),
         BuiltinMethod::NumpyDtype => emit_numpy_dtype_method(state, scratch, instruction, name, args),
@@ -362,6 +377,12 @@ fn emit_builtin_method<'ctx>(
 /// runtime tag -- which it can only do if it knows which builtin emitter the
 /// other arm would be.
 ///
+fn string_keywords_supported(name: &str, argc: usize, names: &[String]) -> bool {
+    (name == "expandtabs" && argc == 1 && names == ["tabsize"])
+        || (matches!(name, "split" | "rsplit") && argc <= 2
+            && names.iter().all(|n| matches!(n.as_str(), "sep" | "maxsplit")))
+}
+
 /// `None` unless *this* call can be sent to a builtin emitter without knowing
 /// the receiver's type, which is a narrower question than "does a builtin have
 /// this name".
@@ -394,7 +415,13 @@ fn dispatchable_builtin(
     }
     // A class can define these names too. For an unsettled receiver, retain
     // both the class and string arms instead of calling the class on a string.
-    if matches!(name, "removeprefix" | "removesuffix") && argc == 1 {
+    if (matches!(name, "removeprefix" | "removesuffix") && argc == 1)
+        || (matches!(name, "casefold" | "isidentifier") && argc == 0)
+        || (name == "expandtabs" && argc <= 1)
+        || (matches!(name, "split" | "rsplit") && argc <= 2)
+        || (name == "replace" && (2..=3).contains(&argc))
+        || (matches!(name, "find" | "rfind" | "rindex") && (1..=3).contains(&argc))
+    {
         return Some(BuiltinMethod::Str);
     }
     let _ = state;
@@ -1204,6 +1231,8 @@ ir::Inst::GetIter { iterable, .. } => {
                         // names itself -- `mkdir(parents=True, exist_ok=True)`
                         // *only* takes them that way.
                         if !kwnames.is_empty()
+                            && !(matches!(kind, BuiltinMethod::Str)
+                                && string_keywords_supported(name, args.len(), kwnames))
                             && !matches!(
                                 kind,
                                 BuiltinMethod::Path
@@ -6021,7 +6050,7 @@ fn emit_inst<'ctx>(
             let instruction = placeholder_instruction("CALL", 0);
             match method_kind(state, tags.tag(*obj), name) {
                 Some(BuiltinMethod::Str) => {
-                    emit_string_method(state, scratch, &instruction, name, bound)?
+                    emit_string_method(state, scratch, &instruction, name, bound, kwnames)?
                 }
                 // `count`/`index` on a receiver whose type only the runtime
                 // knows: one emitter, branching on the tag.

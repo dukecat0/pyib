@@ -209,6 +209,10 @@ runtime_api! {
     fn pyib_str_endswith(subject: F64, affix: F64) -> Bool;
     fn pyib_str_removeprefix(subject: F64, affix: F64) -> F64;
     fn pyib_str_removesuffix(subject: F64, affix: F64) -> F64;
+    fn pyib_str_casefold(subject: F64) -> F64;
+    fn pyib_str_isidentifier(subject: F64) -> F64;
+    fn pyib_str_expandtabs(subject: F64, tabsize: I32) -> F64;
+    fn pyib_str_search_range(subject: F64, needle: F64, start: F64, end: F64, mode: I32) -> F64;
     fn pyib_str_lower(subject: F64) -> F64;
     fn pyib_str_upper(subject: F64) -> F64;
     fn pyib_str_title(subject: F64) -> F64;
@@ -227,6 +231,8 @@ runtime_api! {
     fn pyib_str_isprintable(subject: F64) -> F64;
     fn pyib_str_strip_ws(subject: F64, left: Bool, right: Bool) -> F64;
     fn pyib_str_strip_chars(subject: F64, chars: F64, left: Bool, right: Bool) -> F64;
+    fn pyib_str_replace_count(subject: F64, from: F64, to: F64, limit: I32) -> F64;
+    fn pyib_str_split_full(subject: F64, separator: F64, has_separator: Bool, limit: I32, reverse: Bool) -> F64;
     fn pyib_str_replace(subject: F64, from: F64, to: F64) -> F64;
     fn pyib_str_partition(subject: F64, sep: F64) -> F64;
     fn pyib_str_rpartition(subject: F64, sep: F64) -> F64;
@@ -466,6 +472,7 @@ runtime_api! {
     fn pyib_objects_free_all() -> Void;
     fn pyib_list_count(id: F64, needle: F64, needle_tag: I32) -> F64;
     fn pyib_list_find(id: F64, needle: F64, needle_tag: I32) -> F64;
+    fn pyib_list_find_range(id: F64, needle: F64, needle_tag: I32, start: F64, stop: F64) -> F64;
     fn pyib_dict_find(id: F64, key: F64, key_tag: I32) -> I32;
     fn pyib_dict_store(id: F64, key: F64, key_tag: I32, value: F64, value_tag: I32) -> Void;
     // `update` merges one dict into another through `pyib_dict_store`, so the
@@ -1081,6 +1088,29 @@ mod tests {
         assert_eq!(text(unsafe { pyib_str_lower(upper_hello) }), "hello");
         assert_eq!(text(unsafe { pyib_str_lower(empty) }), "");
 
+        let make = |value: &str| unsafe { pyib_str_new(value.as_ptr().cast(), value.len() as i32) };
+        let unicode = make("é🙂é");
+        let emoji = make("🙂");
+        assert_eq!(unsafe { pyib_str_count(unicode, empty) }, 4.0);
+        assert_eq!(unsafe { pyib_str_search_range(unicode, emoji, 0.0, 3.0, 0) }, 1.0);
+        assert_eq!(unsafe { pyib_str_search_range(unicode, empty, 4.0, 3.0, 0) }, -1.0);
+        assert_eq!(unsafe { pyib_str_search_range(unicode, empty, -1e100, 1e100, 2) }, 4.0);
+        let folded = unsafe { pyib_str_casefold(make("StraßeΣςᎠꭰ")) };
+        assert_eq!(text(folded), "strasseσσᎠᎠ");
+        assert_eq!(unsafe { pyib_str_isidentifier(make("e\u{301}")) }, 1.0);
+        assert_eq!(unsafe { pyib_str_isidentifier(make("\u{301}e")) }, 0.0);
+        // A runtime file can contain invalid UTF-8, which is never an identifier.
+        for bytes in [&b"\xC0\xAF"[..], &b"\xED\xA0\x80"[..], &b"\xF4\x90\x80\x80"[..], &b"a\xFF"[..]] {
+            let invalid = unsafe { pyib_str_new(bytes.as_ptr().cast(), bytes.len() as i32) };
+            assert_eq!(unsafe { pyib_str_isidentifier(invalid) }, 0.0);
+        }
+        assert_eq!(text(unsafe { pyib_str_expandtabs(make("é\t🙂\t\rX\t"), 4) }), "é   🙂   \rX   ");
+        for copy in [unsafe { pyib_str_casefold(hello) }, unsafe { pyib_str_expandtabs(hello, 8) }] {
+            assert_ne!(copy, hello, "unchanged methods must own their result");
+            unsafe { pyib_str_release(copy) };
+            assert_eq!(text(hello), "hello");
+        }
+
         assert_eq!(text(unsafe { pyib_str_strip_ws(pad, true, true) }), "pad");
         assert_eq!(text(unsafe { pyib_str_strip_ws(pad, true, false) }), "pad  ");
         assert_eq!(text(unsafe { pyib_str_strip_ws(pad, false, true) }), "  pad");
@@ -1089,9 +1119,12 @@ mod tests {
 
         assert_eq!(text(unsafe { pyib_str_replace(hello, l, big_l) }), "heLLo");
         assert_eq!(text(unsafe { pyib_str_replace(hello, l, empty) }), "heo");
-        // Documented divergence: an empty `old` is a no-op, not CPython's
-        // insert-between-every-character.
-        assert_eq!(text(unsafe { pyib_str_replace(hello, empty, x) }), "hello");
+        assert_eq!(text(unsafe { pyib_str_replace(hello, empty, x) }), "xhxexlxlxox");
+
+        assert_eq!(text(unsafe { pyib_str_replace_count(unicode, empty, x, 2) }), "xéx🙂é");
+        assert_eq!(text(unsafe { pyib_str_replace_count(hello, l, x, 1) }), "hexlo");
+        assert_eq!(pieces(unsafe { pyib_str_split_full(pad, 0.0, false, 0, false) }), ["pad  "]);
+        assert_eq!(pieces(unsafe { pyib_str_split_full(pad, 0.0, false, 0, true) }), ["  pad"]);
 
         // Non-overlapping, and an empty needle matches len + 1 times.
         assert_eq!(unsafe { pyib_str_count(hello, l) }, 2.0);
@@ -1116,7 +1149,7 @@ mod tests {
         // Documented divergence: CPython raises ValueError on an empty
         // separator. Looping would not terminate, so the whole string comes
         // back as one piece.
-        assert_eq!(pieces(unsafe { pyib_str_split(hello, empty) }), ["hello"]);
+        // Empty separators raise at the compiler call site (string_limits.py).
 
         let joined = install_lists(&[
             &[(he, TAG_STRING), (lo, TAG_STRING)],
@@ -1145,7 +1178,7 @@ mod tests {
         // empty piece for ever. It answers like `split` does now -- the same
         // documented divergence from CPython's ValueError, and a terminating
         // one.
-        assert_eq!(pieces(unsafe { pyib_str_rsplit(hello, empty) }), ["hello"]);
+        // Empty separators raise at the compiler call site (string_limits.py).
 
         // The scans anchor on the needle's first byte, so the cases that
         // matter are the ones where the anchor hits and the rest does not.

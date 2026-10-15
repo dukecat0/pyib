@@ -110,6 +110,20 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "'frozenset' object has no attribute 'clear'",
         "'frozenset' object has no attribute 'update'",
         "substring not found",
+        "integer argument required",
+        "separator must be str or None",
+        "empty separator",
+        "str.replace arguments must be str",
+        "list.count() takes exactly one argument",
+        " is not in list",
+        "tuple.index(x): x not in tuple",
+        "sequence method requires a list or tuple receiver",
+        "string method requires a string receiver",
+        "str search argument must be str",
+        "string method does not accept these keyword arguments",
+        "slice indices must be integers or None or have an __index__ method",
+        "str.expandtabs() tabsize must be an integer",
+        "Python int too large to convert to C int",
         "No active exception to reraise",
         "str.removeprefix() requires a string receiver",
         "str.removesuffix() requires a string receiver",
@@ -1029,9 +1043,8 @@ pub(crate) fn emit_exception_attribute<'ctx>(
 }
 
 /// Raise a builtin exception with a fixed message from inside an emitted
-/// operation (a bad index, a missing key). Terminates the current block, then
-/// leaves the builder in a fresh unreachable-from-here block so the caller can
-/// keep emitting the non-raising path.
+/// operation (a bad index, a missing key). Terminates the current block; the
+/// caller must position the builder at a continuation before emitting more code.
 pub(crate) fn emit_raise_builtin<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
