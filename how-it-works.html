@@ -434,7 +434,7 @@
       Sixteen shapes in <code>tests/memory_growth.py</code> hold bytes-per-iteration ceilings as a
       ratchet. Four unbounded leaks are known and documented (an exception raised in a loop inside a
       function; <code>str.split()</code>'s runtime-allocated elements; a call result in a loop
-      inside a function; tkinter widgets) — none is silent, all are measured in <code>MEMORY.md</code>.
+      inside a function; tkinter widgets) — none is silent, all are measured in <code>DESIGN.md#memory</code>.
     </p>
   </div>
 </section>
@@ -538,7 +538,7 @@ print(a + b)</pre>
   Generated from the pyib source tree — <code>src/frontend.rs</code>, <code>src/compiler/entry.rs</code>,
   <code>src/compiler/stdlib.rs</code>, <code>src/ir/program.rs</code>, <code>src/python_bridge.rs</code>,
   <code>src/runtime.rs</code>, <code>runtime/*.c</code>. Design record: <code>DESIGN.md</code>;
-  memory system: <code>MEMORY.md</code>; open work: <code>TODO.md</code>. Open
+  memory system: <code>DESIGN.md#memory</code>; open work: <code>DESIGN.md#roadmap</code>. Open
   <code>how-it-works.html</code> in a browser.
 </footer>
 

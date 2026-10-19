@@ -137,7 +137,7 @@ pub(crate) const TAG_CLOSURE: u64 = 24;
 pub(crate) const TAG_WIDGET: u64 = 25;
 
 /// A Tk variable (`StringVar`/`IntVar` etc.). The payload is an id into the
-/// Tcl variable table in `runtime/tcl.c` (`pyib_var_0`...), one row per
+/// Tcl variable table in `runtime/tcl.c` (`PY_VAR0`...), one row per
 /// variable.
 pub(crate) const TAG_VAR: u64 = 26;
 
@@ -153,6 +153,8 @@ pub(crate) const TAG_NAMESPACE: u64 = 29;
 /// exactly like a range's does. Arithmetic is runtime calls, and the collector
 /// marks the table like any other.
 pub(crate) const TAG_COMPLEX: u64 = 30;
+/// Immutable bytes, stored as a list of integer byte values.
+pub(crate) const TAG_BYTES: u64 = 34;
 
 /// A compiled regular expression: the payload indexes `runtime/regex.c`'s
 /// pattern table, which holds the NFA program. Its own tag rather than a
@@ -585,7 +587,7 @@ pub(crate) struct CompilerState<'ctx> {
     /// makes reuse sound: a generator handle carries the generation its row had
     /// when it was made, so a handle to a *finished* generator no longer matches
     /// the row and cannot drive whatever now occupies it. A fresh row starts at
-    /// 1, never 0, for the reason `MEMORY.md` gives under *Generations*.
+    /// 1, never 0, for the reason `DESIGN.md#memory` gives under *Generations*.
     pub(crate) gen_generation_ptr: PointerValue<'ctx>,
     /// Per-row finished flag: 1 once the generator ran off the end and its frame
     /// was released, 0 while it is live. Distinct from `gen_done_ptr` below,
@@ -1020,7 +1022,7 @@ impl<'ctx> CompilerState<'ctx> {
 
     /// The value of `member` as a class-level constant on `class`, walking the
     /// MRO. `None` when no class in the chain defines it. This is what Stage 0
-    /// of `ENUM.md` describes — a compile-time constant bound to
+    /// of `DESIGN.md#enums` describes — a compile-time constant bound to
     /// `ClassName.member`, visible on the class and, via fallback, on its
     /// instances.
     pub(crate) fn class_const(&self, class: &str, member: &str) -> Option<JsonValue> {
@@ -1079,7 +1081,7 @@ impl<'ctx> CompilerState<'ctx> {
     }
 
     /// Whether `.name` / `.value` on an *unsettled* receiver can only be the
-    /// enum-member attribute (ENUM.md Stage 2). No class in the program may
+    /// enum-member attribute (DESIGN.md#enums Stage 2). No class in the program may
     /// claim the name as an attribute slot, method, or property -- otherwise a
     /// plain instance could reach the same site and the enum answer would be
     /// wrong for it.
@@ -1506,6 +1508,7 @@ mod tests {
             // 29 is TAG_NAMESPACE, which never reaches the runtime and so has
             // no header define; COMPLEX takes 30 on both sides.
             ("COMPLEX", super::TAG_COMPLEX),
+            ("BYTES", super::TAG_BYTES),
         ];
 
         for (name, value) in expected {

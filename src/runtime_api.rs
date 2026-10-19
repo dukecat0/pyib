@@ -212,6 +212,10 @@ runtime_api! {
     fn pyib_str_endswith(subject: F64, affix: F64) -> Bool;
     fn pyib_str_removeprefix(subject: F64, affix: F64) -> F64;
     fn pyib_str_removesuffix(subject: F64, affix: F64) -> F64;
+    fn pyib_str_casefold(subject: F64) -> F64;
+    fn pyib_str_isidentifier(subject: F64) -> F64;
+    fn pyib_str_expandtabs(subject: F64, tabsize: I32) -> F64;
+    fn pyib_str_search_range(subject: F64, needle: F64, start: F64, end: F64, mode: I32) -> F64;
     fn pyib_str_lower(subject: F64) -> F64;
     fn pyib_str_upper(subject: F64) -> F64;
     fn pyib_str_title(subject: F64) -> F64;
@@ -230,6 +234,8 @@ runtime_api! {
     fn pyib_str_isprintable(subject: F64) -> F64;
     fn pyib_str_strip_ws(subject: F64, left: Bool, right: Bool) -> F64;
     fn pyib_str_strip_chars(subject: F64, chars: F64, left: Bool, right: Bool) -> F64;
+    fn pyib_str_replace_count(subject: F64, from: F64, to: F64, limit: I32) -> F64;
+    fn pyib_str_split_full(subject: F64, separator: F64, has_separator: Bool, limit: I32, reverse: Bool) -> F64;
     fn pyib_str_replace(subject: F64, from: F64, to: F64) -> F64;
     fn pyib_str_partition(subject: F64, sep: F64) -> F64;
     fn pyib_str_rpartition(subject: F64, sep: F64) -> F64;
@@ -334,18 +340,18 @@ runtime_api! {
 
     // Frame regions. Only allocation sites the escape analysis proved local are
     // tracked, so the runtime frees exactly what it is handed and decides
-    // nothing -- see MEMORY.md.
+    // nothing -- see DESIGN.md#memory.
     fn pyib_region_enter() -> I32;
     fn pyib_region_track(id: F64, tag: I32) -> Void;
     // A list whose elements the frame owns too, so the exit frees them first.
-    // `escape::deep_owned` is the proof; MEMORY.md's second open leak is why.
+    // `escape::deep_owned` is the proof; DESIGN.md#memory's second open leak is why.
     fn pyib_region_track_deep(id: F64) -> Void;
     fn pyib_region_exit(mark: I32) -> Void;
     // Outside any region: the value a store is about to overwrite, when the
     // analysis proved the slot was its only name. See `rebind_reclaimable_locals`.
     fn pyib_release_value(id: F64, tag: I32) -> Void;
 
-    // The collector -- MEMORY.md Layer 2, in runtime/collect.c. Everything the
+    // The collector -- DESIGN.md#memory Layer 2, in runtime/collect.c. Everything the
     // runtime cannot see for itself is registered from `main`: the module
     // globals, and the exception tables, which the generated module defines.
     // The object table used to be registered here too and is the runtime's own
@@ -367,7 +373,7 @@ runtime_api! {
     // its payload's high half; `names` are string ids, `values`/`tags` the
     // member values; `kind` is 0=Enum, 1=IntEnum, 2=StrEnum, 3=Flag, 4=IntFlag
     // and decides whether str() renders `Color.RED` or the bare value.
-    // `ENUM.md` Stages 2-3 -- this is what lets the runtime printer and
+    // `DESIGN.md#enums` Stages 2-3 -- this is what lets the runtime printer and
     // `str()` render a member read out of a list, where the payload is no
     // longer a compile-time constant.
     fn pyib_register_enum(
@@ -381,7 +387,7 @@ runtime_api! {
     ) -> Void;
     // A member *value* iterated or listed: itself for a declared member, one
     // single per set bit for a composite. Fresh list of packed `TAG_ENUM`
-    // payloads; `ENUM.md` Stage 4.
+    // payloads; `DESIGN.md#enums` Stage 4.
     fn pyib_enum_members_of(value: F64) -> F64;
     // The value bits behind a member payload, or -1 for a non-member; and the
     // registered kind of its class. What runtime containment (`m in rw`) and
@@ -424,6 +430,8 @@ runtime_api! {
         links: Ptr,
         free_head: Ptr,
     ) -> Void;
+    fn pyib_gc_pin(value: F64, tag: I32) -> I32;
+    fn pyib_gc_unpin(slot: I32) -> Void;
     fn pyib_gc_root_push(value: F64, tag: I32) -> Void;
     fn pyib_gc_roots_mark() -> I32;
     fn pyib_gc_roots_preserve() -> Void;
@@ -443,7 +451,7 @@ runtime_api! {
     // these are the only way a program gets an id.
     //
     // The five that mint one return `F64` rather than `I32`, and that is not
-    // cosmetic: an id carries a generation above its index (MEMORY.md Layer 1,
+    // cosmetic: an id carries a generation above its index (DESIGN.md#memory Layer 1,
     // and the layout in pyib_rt.h), and the table is the only thing that knows
     // which. Handing back a bare index and letting the emitter widen it would
     // put the packing in the one place that must not get it wrong.
@@ -492,6 +500,7 @@ runtime_api! {
     fn pyib_objects_free_all() -> Void;
     fn pyib_list_count(id: F64, needle: F64, needle_tag: I32) -> F64;
     fn pyib_list_find(id: F64, needle: F64, needle_tag: I32) -> F64;
+    fn pyib_list_find_range(id: F64, needle: F64, needle_tag: I32, start: F64, stop: F64) -> F64;
     fn pyib_dict_find(id: F64, key: F64, key_tag: I32) -> I32;
     fn pyib_dict_store(id: F64, key: F64, key_tag: I32, value: F64, value_tag: I32) -> Void;
     // `update` merges one dict into another through `pyib_dict_store`, so the
@@ -584,6 +593,7 @@ runtime_api! {
     fn pyib_array_reduce(id: F64, op: I32, axis_count: I32, axes: Ptr, keepdims: Bool, dtype: I32, out: F64) -> F64;
     fn pyib_numpy_reduce(value: F64, tag: I32, op: I32, axis: F64, axis_tag: I32, keepdims: F64, keepdims_tag: I32, dtype: F64, dtype_tag: I32, out: F64, out_tag: I32) -> F64;
     fn pyib_array_binop(left: F64, right: F64, op: I32) -> F64;
+    fn pyib_array_scale_add(array: F64, scale: F64, addend: F64) -> F64;
     fn pyib_array_unary(id: F64, op: I32) -> F64;
     fn pyib_array_get(id: F64, index: F64) -> F64;
     fn pyib_numpy_astype(value: F64, dtype: F64, tag: I32) -> F64;
@@ -677,16 +687,20 @@ runtime_api! {
     fn pyib_builtin_str(value: F64, tag: I32) -> F64;
     fn pyib_hex_value(value: F64) -> F64;
     fn pyib_str_ord(id: F64) -> F64;
+    fn pyib_char_checked(value: F64, tag: I32, chr: I32, error: Ptr) -> F64;
+    fn pyib_path_read_bytes(path: F64, error: Ptr) -> F64;
     fn pyib_str_chr(value: F64) -> F64;
 
     // `tkinter` -- runtime/tcl.c. One Tcl interpreter per process; a widget is
-    // a path name (`.`, `.w0`) held in a Tcl-owned string. `TKINTER.md` Stage 1
+    // a path name (`.`, `.w0`) held in a Tcl-owned string. `DESIGN.md#tkinter` Stage 1
     // `pyib_register_callback` is Stage 3: the generated `main` registers each
     // plain function's address so a Tcl button press can call it without going
-    // through `CallValue`'s per-site switch. `TKINTER.md:193`.
+    // through `CallValue`'s per-site switch. `DESIGN.md#tkinter`.
     fn pyib_tcl_init() -> Void;
     fn pyib_tcl_eval(text: Ptr, length: I32) -> Void;
     fn pyib_tcl_result() -> F64;
+    fn pyib_tcl_new() -> F64;
+    fn pyib_register_trace_dispatch(dispatch: Ptr) -> Void;
     fn pyib_tk_new() -> F64;
     fn pyib_label_new(parent: F64, options: F64) -> F64;
     fn pyib_button_new(parent: F64, options: F64) -> F64;
@@ -696,7 +710,7 @@ runtime_api! {
     fn pyib_widget_invoke(widget: F64) -> Void;
     fn pyib_widget_destroy(widget: F64) -> Void;
     fn pyib_register_callback(index: I32, func: Ptr) -> Void;
-    fn pyib_var_new(value: F64, tag: I32) -> F64;
+    fn pyib_var_new(value: F64, tag: I32, has_master: Bool) -> F64;
     fn pyib_var_get(var: F64) -> F64;
     fn pyib_var_set(var: F64, value: F64, tag: I32) -> Void;
     fn pyib_entry_new(parent: F64, options: F64) -> F64;
@@ -775,7 +789,9 @@ runtime_api! {
     fn pyib_after_cancel(widget: F64, id: F64) -> Void;
     fn pyib_bind(widget: F64, seq: F64, cb_value: F64, cb_tag: I32) -> Void;
     fn pyib_unbind(widget: F64, seq: F64) -> Void;
-    fn pyib_var_trace_add(var: F64, mode: F64, cb_value: F64, cb_tag: I32) -> Void;
+    fn pyib_var_trace_add(var: F64, mode: F64, mode_tag: I32, cb_value: F64, cb_tag: I32) -> F64;
+    fn pyib_var_trace_info(var: F64) -> F64;
+    fn pyib_var_trace_remove(var: F64, mode: F64, mode_tag: I32, command: F64, command_tag: I32) -> Void;
     fn pyib_tk_getboolean(value: F64, tag: I32) -> Bool;
     fn pyib_tk_getint(value: F64, tag: I32) -> F64;
     fn pyib_tk_getdouble(value: F64, tag: I32) -> F64;
@@ -1111,6 +1127,29 @@ mod tests {
         assert_eq!(text(unsafe { pyib_str_lower(upper_hello) }), "hello");
         assert_eq!(text(unsafe { pyib_str_lower(empty) }), "");
 
+        let make = |value: &str| unsafe { pyib_str_new(value.as_ptr().cast(), value.len() as i32) };
+        let unicode = make("é🙂é");
+        let emoji = make("🙂");
+        assert_eq!(unsafe { pyib_str_count(unicode, empty) }, 4.0);
+        assert_eq!(unsafe { pyib_str_search_range(unicode, emoji, 0.0, 3.0, 0) }, 1.0);
+        assert_eq!(unsafe { pyib_str_search_range(unicode, empty, 4.0, 3.0, 0) }, -1.0);
+        assert_eq!(unsafe { pyib_str_search_range(unicode, empty, -1e100, 1e100, 2) }, 4.0);
+        let folded = unsafe { pyib_str_casefold(make("StraßeΣςᎠꭰ")) };
+        assert_eq!(text(folded), "strasseσσᎠᎠ");
+        assert_eq!(unsafe { pyib_str_isidentifier(make("e\u{301}")) }, 1.0);
+        assert_eq!(unsafe { pyib_str_isidentifier(make("\u{301}e")) }, 0.0);
+        // A runtime file can contain invalid UTF-8, which is never an identifier.
+        for bytes in [&b"\xC0\xAF"[..], &b"\xED\xA0\x80"[..], &b"\xF4\x90\x80\x80"[..], &b"a\xFF"[..]] {
+            let invalid = unsafe { pyib_str_new(bytes.as_ptr().cast(), bytes.len() as i32) };
+            assert_eq!(unsafe { pyib_str_isidentifier(invalid) }, 0.0);
+        }
+        assert_eq!(text(unsafe { pyib_str_expandtabs(make("é\t🙂\t\rX\t"), 4) }), "é   🙂   \rX   ");
+        for copy in [unsafe { pyib_str_casefold(hello) }, unsafe { pyib_str_expandtabs(hello, 8) }] {
+            assert_ne!(copy, hello, "unchanged methods must own their result");
+            unsafe { pyib_str_release(copy) };
+            assert_eq!(text(hello), "hello");
+        }
+
         assert_eq!(text(unsafe { pyib_str_strip_ws(pad, true, true) }), "pad");
         assert_eq!(text(unsafe { pyib_str_strip_ws(pad, true, false) }), "pad  ");
         assert_eq!(text(unsafe { pyib_str_strip_ws(pad, false, true) }), "  pad");
@@ -1119,9 +1158,12 @@ mod tests {
 
         assert_eq!(text(unsafe { pyib_str_replace(hello, l, big_l) }), "heLLo");
         assert_eq!(text(unsafe { pyib_str_replace(hello, l, empty) }), "heo");
-        // Documented divergence: an empty `old` is a no-op, not CPython's
-        // insert-between-every-character.
-        assert_eq!(text(unsafe { pyib_str_replace(hello, empty, x) }), "hello");
+        assert_eq!(text(unsafe { pyib_str_replace(hello, empty, x) }), "xhxexlxlxox");
+
+        assert_eq!(text(unsafe { pyib_str_replace_count(unicode, empty, x, 2) }), "xéx🙂é");
+        assert_eq!(text(unsafe { pyib_str_replace_count(hello, l, x, 1) }), "hexlo");
+        assert_eq!(pieces(unsafe { pyib_str_split_full(pad, 0.0, false, 0, false) }), ["pad  "]);
+        assert_eq!(pieces(unsafe { pyib_str_split_full(pad, 0.0, false, 0, true) }), ["  pad"]);
 
         // Non-overlapping, and an empty needle matches len + 1 times.
         assert_eq!(unsafe { pyib_str_count(hello, l) }, 2.0);
@@ -1146,7 +1188,7 @@ mod tests {
         // Documented divergence: CPython raises ValueError on an empty
         // separator. Looping would not terminate, so the whole string comes
         // back as one piece.
-        assert_eq!(pieces(unsafe { pyib_str_split(hello, empty) }), ["hello"]);
+        // Empty separators raise at the compiler call site (string_limits.py).
 
         let joined = install_lists(&[
             &[(he, TAG_STRING), (lo, TAG_STRING)],
@@ -1175,7 +1217,7 @@ mod tests {
         // empty piece for ever. It answers like `split` does now -- the same
         // documented divergence from CPython's ValueError, and a terminating
         // one.
-        assert_eq!(pieces(unsafe { pyib_str_rsplit(hello, empty) }), ["hello"]);
+        // Empty separators raise at the compiler call site (string_limits.py).
 
         // The scans anchor on the needle's first byte, so the cases that
         // matter are the ones where the anchor hits and the rest does not.
@@ -1347,7 +1389,7 @@ mod tests {
         for content in contents {
             let id = unsafe { pyib_list_new() };
             // The columns are indexed by the row, not by the id: an id carries
-            // a generation above it (MEMORY.md Layer 1). Generated code goes
+            // a generation above it (DESIGN.md#memory Layer 1). Generated code goes
             // through `pyib_list_index`, which does the same masking.
             let at = row(id);
             unsafe {

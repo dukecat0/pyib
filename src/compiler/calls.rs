@@ -349,6 +349,21 @@ pub(crate) fn emit_path_method<'ctx>(
             }
             emit_path_exists(state, receiver)
         }
+        "read_bytes" => {
+            if !args.is_empty() || !names.is_empty() {
+                return Err(error_at(instruction, "Path.read_bytes takes no arguments"));
+            }
+            let status_slot = entry_alloca(state, state.i32_type, "read_bytes_error")?;
+            let payload = state.builder.build_call(state.rt.get("pyib_path_read_bytes"),
+                &[receiver.payload().into(), status_slot.into()], "read_bytes")
+                .map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or_else(|| "pyib_path_read_bytes returned void".to_owned())?.into_float_value();
+            let status = state.builder.build_load(state.i32_type, status_slot, "read_bytes_status")
+                .map_err(builder_error)?.into_int_value();
+            let code = state.exc_classes.builtin_code("OSError").ok_or("missing OSError")?;
+            emit_runtime_status_check(state, unit, instruction, status, 1, code, "cannot read file")?;
+            Ok(RuntimeValue::new(payload, tag_const(state, TAG_BYTES)))
+        }
         "open" => {
             if let Some(unknown) = names.iter().find(|name| name.as_str() != "mode") {
                 return Err(error_at(
@@ -821,6 +836,9 @@ pub(crate) fn emit_store_subscr<'ctx>(
     let container = pop_value_info(state, unit)?;
     let value = pop_value(state, unit)?;
 
+    emit_runtime_status_check(state, unit, instruction, container.runtime.tag(), TAG_BYTES,
+        EXC_CODE_TYPE, "'bytes' object does not support item assignment")?;
+
     if known_or_const_tag(index_info, TAG_SLICE) {
         return Err(error_at(
             instruction,
@@ -1048,10 +1066,7 @@ pub(crate) fn emit_list_method<'ctx>(
             push_int(state, unit, value)
         }
         "index" => {
-            if args.len() != 1 {
-                return Err(error_at(instruction, "index expects one argument"));
-            }
-            let value = emit_list_index_value(state, unit, receiver, args[0].runtime)?;
+            let value = emit_list_index_value(state, unit, instruction, receiver, &args)?;
             push_int(state, unit, value)
         }
         "sort" => {
@@ -1348,13 +1363,12 @@ pub(crate) fn emit_shared_method<'ctx>(
     args: Vec<StackValueInfo<'ctx>>,
 ) -> Result<(), String> {
     let receiver = pop_value(state, unit)?;
-    if args.len() != 1 {
+    if !(1..=3).contains(&args.len()) {
         return Err(error_at(
             instruction,
-            format!("{name} expects one argument, got {}", args.len()),
+            format!("{name} expects one to three arguments, got {}", args.len()),
         ));
     }
-    let needle = args[0].runtime;
 
     let function = state
         .builder
@@ -1381,11 +1395,9 @@ pub(crate) fn emit_shared_method<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(string_bb);
-    let string_result = if name == "count" {
-        emit_string_count(state, receiver, needle)?
-    } else {
-        emit_string_index_of(state, unit, instruction, receiver, needle)?
-    };
+    push_value(state, unit, receiver)?;
+    emit_string_method(state, unit, instruction, name, args.clone(), &[])?;
+    let string_result = pop_value(state, unit)?;
     state
         .builder
         .build_store(result_ptr, string_result.payload())
@@ -1397,10 +1409,18 @@ pub(crate) fn emit_shared_method<'ctx>(
 
     state.builder.position_at_end(list_bb);
     if state.uses_list {
+        require_list_receiver(state, unit, instruction, receiver)?;
+    }
+    if state.uses_list && name == "count" && args.len() != 1 {
+        if state.uses_exceptions {
+            emit_raise_builtin(state, unit, instruction, EXC_CODE_TYPE, "list.count() takes exactly one argument")?;
+        } else { emit_trap(state, "list.count() takes exactly one argument")?; }
+    } else if state.uses_list {
+        let needle = args[0].runtime;
         let list_result = if name == "count" {
             emit_list_count_value(state, unit, receiver, needle)?
         } else {
-            emit_list_index_value(state, unit, receiver, needle)?
+            emit_list_index_value(state, unit, instruction, receiver, &args)?
         };
         state
             .builder

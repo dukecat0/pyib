@@ -15,6 +15,25 @@ static double seconds(void) {
     return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
 }
 
+/* Report the BLAS library this process mapped, so a benchmark can tell an
+ * accelerated product from the native kernel. Linux only; other systems
+ * report nothing and the caller decides what to do. */
+static void report_mapped_blas(void) {
+#if defined(__linux__)
+    FILE *maps = fopen("/proc/self/maps", "r");
+    if (!maps) return;
+    char line[4096];
+    while (fgets(line, sizeof line, maps)) {
+        char *name = strchr(line, '/');
+        if (!name) continue;
+        char *end = strchr(name, '\n');
+        if (end) *end = '\0';
+        if (strstr(name, "blas") || strstr(name, "BLAS")) fprintf(stderr, "pyib-bench: mapped %s\n", name);
+    }
+    fclose(maps);
+#endif
+}
+
 int main(int argc, char **argv) {
     if (argc != 4) return 2;
     int n = atoi(argv[1]), iterations = atoi(argv[3]);
@@ -45,6 +64,7 @@ int main(int argc, char **argv) {
     double elapsed = seconds() - started;
     printf("{\"seconds\":%.17g,\"first_seconds\":%.17g,\"checksum\":%.17g}\n",
            elapsed / iterations, first_seconds, pyib_array_sum(result));
+    report_mapped_blas();
     pyib_array_free_all();
     return 0;
 }

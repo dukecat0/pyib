@@ -460,8 +460,12 @@ pub(crate) fn infer_unit_return_tag(
                         // Pops the receiver the LOAD_ATTR pushed back.
                         let _ = stack.pop();
                         match name.as_str() {
-                            "startswith" | "endswith" => Some(TAG_BOOL),
-                            "split" => Some(TAG_LIST),
+                            "startswith" | "endswith" | "isidentifier" | "isalpha" | "isdecimal"
+                            | "isdigit" | "isnumeric" | "isalnum" | "isspace" | "islower"
+                            | "isupper" | "istitle" | "isascii" | "isprintable" => Some(TAG_BOOL),
+                            "find" | "rfind" | "rindex" => Some(TAG_INT),
+                            "split" | "rsplit" | "splitlines" => Some(TAG_LIST),
+                            "partition" | "rpartition" => Some(TAG_TUPLE),
                             _ => Some(TAG_STRING),
                         }
                     }
@@ -1173,7 +1177,7 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                 continue;
             }
             // `boundary=` decides what a Flag does with a bit no member claims
-            // (`ENUM.md` Stage 4): accepting and silently picking one policy
+            // (`DESIGN.md#enums` Stage 4): accepting and silently picking one policy
             // would be a subtly different answer for a program that asked for
             // another. Refuse the name -- accessing it reports, and the class
             // itself never carries the keyword.
@@ -1229,7 +1233,7 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
             }
             // Enum members vs class-level constants. An `Enum`'s `STORE_NAME`
             // is an enum member, not a `class_const`; a plain class's is the
-            // latter. This is Stage 1 of `ENUM.md`.
+            // latter. This is Stage 1 of `DESIGN.md#enums`.
             if info.enum_kind.is_some() {
                 let mut member_value: Option<JsonValue> = None;
                 let mut is_alias = false;
@@ -1290,7 +1294,7 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                         info.enum_aliases.insert(member.clone(), existing_idx);
                         name_to_index.insert(member.clone(), existing_idx);
                         // Namespace order, not name order: `__members__`
-                        // iterates this (ENUM.md Stage 2).
+                        // iterates this (DESIGN.md#enums Stage 2).
                         info.enum_all_names.push((member.clone(), existing_idx));
                         continue;
                     }
@@ -1347,7 +1351,7 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                 // Only scalar constants that `const_tag` already folds are honest
                 // to treat as immediates — an expression like `RED = 1 + other`
                 // is not a `LOAD_CONST` and stays in `unsupported` with a named
-                // error. This is Stage 0 of `ENUM.md`.
+                // error. This is Stage 0 of `DESIGN.md#enums`.
                 if let Some(prev) = significant.get(index.wrapping_sub(1)) {
                     if prev.opname == "LOAD_CONST" || prev.opname == "LOAD_SMALL_INT" {
                         let is_eligible = match &prev.argval {
@@ -1379,7 +1383,7 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                 // underlying function is still a normal unit; it is just read
                 // as an attribute instead of called.
                 // `enum.property` is the same — the synthetic `enum` module's
-                // `property` (ENUM.md Stage 5). A qualified name ending in
+                // `property` (DESIGN.md#enums Stage 5). A qualified name ending in
                 // `.property` is therefore treated the same as bare `property`.
                 Some([single]) if has_unit && (single == "property" || single.ends_with(".property")) => {
                     info.properties.insert(member, qualname);

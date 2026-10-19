@@ -18,7 +18,7 @@ instead of one per execution, and `mem2reg` can then promote it, which it only
 does for allocas in the entry block. This is the ratchet that keeps a new
 `build_alloca` at the insert point from putting one back.
 
-PERF.md finding 1's rule applies: **assert on the IR, not on the timing.** A
+DESIGN.md#performance finding 1's rule applies: **assert on the IR, not on the timing.** A
 stack that grows per iteration is a crash on a big enough input and noise on
 everything smaller, so a timing or output test cannot see it. Reading the
 emitted `.ll` can.

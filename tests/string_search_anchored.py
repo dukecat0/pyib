@@ -1,6 +1,6 @@
 # The cases an anchored substring scan gets wrong if its bounds are off.
 #
-# PERF.md finding 6: `in`, `count`, `index`, `replace`, `split`, `rsplit` and
+# DESIGN.md#performance finding 6: `in`, `count`, `index`, `replace`, `split`, `rsplit` and
 # both `partition`s stopped testing every offset with a `memcmp` and now anchor
 # the scan on the needle's first byte -- `memchr` forwards, a byte loop
 # backwards. Everything below is a shape where the anchor hits and the rest of
@@ -8,9 +8,9 @@
 # offset the scan visits. `string_contains.py` and `string_count_index.py` cover
 # the ordinary spellings; this one covers the scan.
 #
-# `s.find(sub)` is deliberately absent: pyib has no bare `find` method, so the
-# miss cases go through `in` and the hits through `index`, which is the same
-# `pyib_str_find` underneath.
+# `string_features.py` also exercises find/rfind and bounded searches,
+# including Unicode character offsets and misses.
+
 
 
 def anchors_everywhere():

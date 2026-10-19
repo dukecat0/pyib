@@ -180,10 +180,9 @@ pub(crate) fn emit_object_text_function<'ctx>(
     Ok(Some(function))
 }
 
-/// Emit the function `runtime/equal.c` calls to compare two instances.
-///
-/// `bool (*)(double lhs, double rhs)`. Dispatches on the *left* operand's
-/// class, which is what Python does before considering the reflected operation.
+/// Emit the runtime equality callback. The runtime supplies an instance as
+/// `lhs` and preserves the other operand's payload and tag, including when it
+/// asks the right-hand instance for a reflected comparison.
 pub(crate) fn emit_object_eq_function<'ctx>(
     state: &mut CompilerState<'ctx>,
 ) -> Result<Option<FunctionValue<'ctx>>, String> {
@@ -197,7 +196,10 @@ pub(crate) fn emit_object_eq_function<'ctx>(
         state
             .context
             .bool_type()
-            .fn_type(&[state.f64_type.into(), state.f64_type.into()], false),
+            .fn_type(
+                &[state.f64_type.into(), state.f64_type.into(), state.i32_type.into()],
+                false,
+            ),
         None,
     );
     function.set_linkage(Linkage::Internal);
@@ -212,6 +214,10 @@ pub(crate) fn emit_object_eq_function<'ctx>(
         .get_nth_param(1)
         .ok_or("object eq dispatch is missing its right operand")?
         .into_float_value();
+    let rhs_tag = function
+        .get_nth_param(2)
+        .ok_or("object eq dispatch is missing its right tag")?
+        .into_int_value();
     let object_tag = tag_const(state, TAG_OBJECT);
     let receiver = RuntimeValue::new(lhs, object_tag);
 
@@ -247,9 +253,9 @@ pub(crate) fn emit_object_eq_function<'ctx>(
             known_global_name: None,
             },
             StackValueInfo {
-                runtime: RuntimeValue::new(rhs, object_tag),
+                runtime: RuntimeValue::new(rhs, rhs_tag),
                 known_string_id: None,
-                known_tag: Some(TAG_OBJECT),
+                known_tag: None,
                 known_argparser_id: None,
             known_global_name: None,
             },

@@ -4,7 +4,7 @@
 # resolved by *name* at its call site, so binding one to a variable had no
 # representation. A function value is now `TAG_FUNCTION` carrying a
 # compile-time index, and a call on it switches over the program's functions.
-# The generator collection work is recorded in DESIGN.md and MEMORY.md.
+# The generator collection work is recorded in DESIGN.md and DESIGN.md#memory.
 
 def inc(x):
     return x + 1

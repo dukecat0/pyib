@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Differential test for the five case methods over the whole of Unicode.
+"""Differential test for the six case methods over the whole of Unicode.
 
-`.upper()`, `.lower()`, `.title()`, `.capitalize()` and `.swapcase()`.
+`.upper()`, `.lower()`, `.title()`, `.capitalize()`, `.swapcase()` and `.casefold()`.
 
 The case tables in `runtime/case_tables.h` are generated from CPython's own
 database by `runtime/gen_case_tables.py`, so the two agree by construction --
@@ -48,7 +48,11 @@ def cased_code_points() -> list[str]:
         chr(cp)
         for cp in range(0x110000)
         if not (0xD800 <= cp <= 0xDFFF)
-        and (chr(cp).upper() != chr(cp) or chr(cp).lower() != chr(cp))
+        and (
+            chr(cp).upper() != chr(cp)
+            or chr(cp).lower() != chr(cp)
+            or chr(cp).casefold() != chr(cp)
+        )
     ]
 
 
@@ -107,7 +111,7 @@ def build_program(chars: list[str]) -> str:
     lines += [
         "]",
         "for p in parts:",
-        "    print(p.upper(), p.lower(), p.title(), p.capitalize(), p.swapcase())",
+        "    print(p.upper(), p.lower(), p.title(), p.capitalize(), p.swapcase(), p.casefold())",
     ]
     return "\n".join(lines) + "\n"
 

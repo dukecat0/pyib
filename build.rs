@@ -112,6 +112,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/array_format.c",
     "runtime/array_bridge.c",
     "runtime/numpy_dtype.c",
+    "runtime/numpy_blas.c",
     "runtime/regions.c",
     "runtime/collect.c",
     "runtime/files.c",
@@ -225,13 +226,11 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_FAMILY").is_ok_and(|family| family == "unix") {
         println!("cargo:rustc-link-lib=pthread");
     }
-    // The optional OpenBLAS loader lives in the runtime and is also reachable
-    // from archive/bitcode JIT modules through process symbol lookup.
-    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux") {
-        println!("cargo:rustc-link-lib=dl");
-    }
     println!("cargo:rerun-if-changed=runtime");
     generate_numpy_unary_api();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-lib=dl");
+    }
     println!("cargo:rerun-if-env-changed=PYIB_RT_CLANG");
     println!("cargo:rerun-if-env-changed={LLVM_SYS_PREFIX_VAR}");
     println!("cargo:rerun-if-env-changed=PYIB_SANITIZE");
@@ -280,7 +279,7 @@ fn main() {
         // Link pyib itself against Tcl/Tk so the `LINK_GUARD` references in
         // `runtime_api.rs` resolve. This is the one place the *pyib binary*
         // acquires a Tcl dependency; a program that never imports tkinter still
-        // carries the link, which `TKINTER.md: Paying the cost...` notes is the
+        // carries the link, which `DESIGN.md#tkinter` notes is the
         // trade of keeping `tcl.c` in `RUNTIME_SOURCES`. The alternative
         // (compiling `tcl.c` only when needed) removes even this, but needs a
         // second archive. Stage 1 keeps the single archive.

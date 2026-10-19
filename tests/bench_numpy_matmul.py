@@ -3,9 +3,10 @@
 
 Inputs and two warmup products are outside the monotonic timer; result
 allocation/release is inside. Samples are shuffled, run in fresh processes,
-and checked against NumPy. --baseline-source can compile a preserved arrays.c.
-Run with PYIB_BLAS_LIBRARY pointing to an LP64 OpenBLAS shared library if it
-is not installed in the normal loader search path.
+and checked against NumPy. The BLAS backend is the runtime's optional
+loader: `PYIB_NUMPY_BACKEND=auto` uses it when a library is available and
+`native` keeps the scalar kernel. `PYIB_BLAS_LIBRARY` names the library.
+The accelerated run is verified by the shared object the process mapped.
 """
 from __future__ import annotations
 
@@ -52,10 +53,24 @@ def checked_run(args, env):
     return result
 
 
+def baseline_source():
+    """The arrays.c from before the runtime grew its BLAS loader."""
+    added = subprocess.run(["git", "log", "--diff-filter=A", "--format=%H", "--",
+                            "runtime/numpy_blas.c"], cwd=ROOT, text=True,
+                           capture_output=True, check=True).stdout.split()
+    if not added:
+        raise RuntimeError("no commit added runtime/numpy_blas.c")
+    parent = subprocess.run(["git", "rev-parse", f"{added[-1]}^"], cwd=ROOT, text=True,
+                             capture_output=True, check=True).stdout.strip()
+    return subprocess.run(["git", "show", f"{parent}:runtime/arrays.c"], cwd=ROOT, text=True,
+                          capture_output=True, check=True).stdout
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--baseline-source", type=Path)
+    parser.add_argument("--blas-library", help="shared library the loader should open")
     parser.add_argument("--cc", default=shutil.which("clang-22") or "clang")
     parser.add_argument("--linker", default="gold" if sys.platform.startswith("linux") and shutil.which("ld.gold") else "lld")
     parser.add_argument("--json", type=Path, default=ROOT / "tests/.bench/numpy_matmul.json")
@@ -68,32 +83,38 @@ def main():
     if args.runs < 3: parser.error("use at least three repeated samples")
     env = dict(os.environ, OPENBLAS_NUM_THREADS="1", OPENBLAS_DEFAULT_NUM_THREADS="1",
                OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", VECLIB_MAXIMUM_THREADS="1")
-    env.pop("PYIB_BLAS_VERBOSE", None)
+    env.pop("PYIB_NUMPY_BACKEND", None)
+    library = args.blas_library or os.environ.get("PYIB_BLAS_LIBRARY")
+    if library: env["PYIB_BLAS_LIBRARY"] = library
     folder = ROOT / "tests/.bench_artifacts/matmul"
     folder.mkdir(parents=True, exist_ok=True)
     binaries = {}
-    sources = {"before": args.baseline_source or ROOT / "runtime/arrays.c",
-               "blas": ROOT / "runtime/arrays.c"}
+    baseline = args.baseline_source
+    if baseline is None:
+        baseline = folder / "arrays_before.c"
+        baseline.write_text(baseline_source(), encoding="utf-8")
+    sources = {"before": baseline, "blas": ROOT / "runtime/arrays.c"}
     for mode, source in sources.items():
         binary = folder / mode
+        extra = [str(ROOT / "runtime/numpy_blas.c")] if mode == "blas" else []
         checked_run([args.cc, "-std=c11", "-O2", "-flto", f"-fuse-ld={args.linker}", "-Wall", "-Wextra", "-Werror",
-                     f"-I{ROOT / 'runtime'}", str(source), str(ROOT / "runtime/array_format.c"),
+                     f"-I{ROOT / 'runtime'}", str(source), *extra, str(ROOT / "runtime/array_format.c"),
                      str(ROOT / "runtime/shortest_float.c"), str(ROOT / "tests/bench_numpy_matmul.c"),
                      "-lm", *(["-ldl"] if sys.platform.startswith("linux") else []),
                      "-o", str(binary)], env)
         binaries[mode] = binary
 
-    def sample(mode, n, layout, iterations, verbose=False):
-        mode_env = dict(env, PYIB_BLAS="1" if mode == "blas" else "0")
-        if verbose: mode_env["PYIB_BLAS_VERBOSE"] = "1"
+    def sample(mode, n, layout, iterations):
+        mode_env = dict(env, PYIB_NUMPY_BACKEND="auto" if mode == "blas" else "native")
         command = ([sys.executable, str(Path(__file__).resolve()), "--numpy-worker", str(n), layout, str(iterations)]
                    if mode == "numpy" else [str(binaries[mode]), str(n), layout, str(iterations)])
         result = checked_run(command, mode_env)
         return json.loads(result.stdout), result.stderr.strip()
 
     import numpy as np
-    probe, backend = sample("blas", 32, "contiguous", 1, verbose=True)
-    if "matmul BLAS:" not in backend: raise RuntimeError("BLAS acceleration was not observed")
+    probe, backend = sample("blas", 64, "contiguous", 1)
+    if "pyib-bench: mapped" not in backend:
+        raise RuntimeError("no BLAS library was mapped; set PYIB_BLAS_LIBRARY to an LP64 OpenBLAS")
     report = dict(date=time.strftime("%Y-%m-%d"), platform=platform.platform(),
                   cpu=platform.processor(), numpy=np.__version__, threads=1, runs=args.runs,
                   backend=backend, compiler=checked_run([args.cc, "--version"], env).stdout.splitlines()[0],

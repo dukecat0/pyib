@@ -99,7 +99,7 @@ static int64_t hash_double_cpython(double v) {
      *
      * The range test is a pair of comparisons rather than `fabs`, because that
      * is also what excludes a NaN and an infinity -- both compare false against
-     * everything -- so the cast is always in range. PERF.md finding 15. */
+     * everything -- so the cast is always in range. DESIGN.md#performance finding 15. */
     if (v >= -9223372036854775808.0 && v < 9223372036854775808.0) {
         int64_t n = (int64_t)v;
         if ((double)n == v) {

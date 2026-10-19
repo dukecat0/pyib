@@ -25,7 +25,7 @@
  * backreferences (`\1`) and lookaround (`(?=...)`). Both need to re-run part of
  * the match against a captured span, which a single left-to-right pass has no
  * way to do. They are refused by name at `re.compile` rather than approximated
- * -- STDLIB.md's rule, and the alternative would be a second engine.
+ * -- DESIGN.md#standard-library's rule, and the alternative would be a second engine.
  *
  * ASCII only, like the rest of pyib's strings.
  */

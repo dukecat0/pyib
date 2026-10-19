@@ -63,6 +63,7 @@ def build(tmp: Path) -> Path:
             *os.environ.get("CFLAGS", "").split(),
             f"-I{ROOT / 'runtime'}",
             str(ROOT / "runtime" / "arrays.c"),
+            str(ROOT / "runtime" / "numpy_blas.c"),
             str(ROOT / "runtime" / "array_format.c"),
             str(ROOT / "runtime" / "shortest_float.c"),
             str(Path(__file__).parent / "numpy_support" / "array_driver.c"),
@@ -816,6 +817,136 @@ def matmul_programs(np, count=600, seed=137):
     return programs
 
 
+def dense_kernel_programs(np):
+    """Fast loops must retain offsets, pairwise boundaries and alias snapshots."""
+    programs = []
+    for size in [0, 1, 7, 8, 127, 128, 129, 8193]:
+        p = Program(np)
+        # Explicit dyadic inputs isolate kernels from linspace's rounding.
+        a = p.slice(p.fromlist([.25 + (i % 17) / 16 for i in range(size + 2)], F64), 1, size + 1, 1)
+        out = p.slice(p.zeros(size + 2), 1, size + 1, 1)
+        for op in [NEG, SQRT, EXP]:
+            p.elements(p.unary(a, op))
+            p.elements(p.unary_into(a, op, out, -1))
+        for op in [ADD, SUB, MUL, TRUEDIV, FLOORDIV, POW]:
+            p.elements(p.binary_into(a, a, op, out=out))
+        for op in [0, 1] if size else [0]:
+            p.elements(p.reduce(a, op))
+        programs.append(p)
+    # Both inputs can be scalar along the inner axis while out broadcasts it.
+    for ashape, bshape, oshape in [((3, 1), (3, 1), (3, 7)),
+                                 ((2, 1, 5), (1, 3, 1), (2, 3, 5)),
+                                 ((), (), (4, 9))]:
+        p = Program(np)
+        a = p.reshape_nd(p.fromlist([.25 + i / 8 for i in range(int(np.prod(ashape)))], F64), ashape)
+        b = p.reshape_nd(p.fromlist([1. + i / 8 for i in range(int(np.prod(bshape)))], F64), bshape)
+        out = p.reshape_nd(p.zeros(int(np.prod(oshape))), oshape)
+        p.elements(p.binary_into(a, b, ADD, out=out))
+        mask = p.reshape_nd(p.fromlist([1], BOOL), (1,) * len(oshape))
+        p.elements(p.binary_into(a, b, ADD, out=out, mask=mask))
+        p.elements(p.binop(a, b, MUL))
+        programs.append(p)
+    for shift in [-1, 0, 1]:
+        p = Program(np)
+        base = p.fromlist([.25 + i / 64 for i in range(35)], F64)
+        a = p.slice(base, 1, 34, 1)
+        out = p.slice(base, 1 + shift, 34 + shift, 1)
+        p.elements(p.unary_into(a, SQRT, out, -1)); p.elements(base)
+        p.elements(p.binary_into(a, a, ADD, out=out)); p.elements(base)
+        programs.append(p)
+    rng = random.Random(701)
+    for rows, k, columns in [(4, 5, 4), (5, 7, 9), (9, 17, 7), (5, 65, 17)]:
+        for transpose in [False, True]:
+            p = Program(np)
+            a = p.reshape_nd(p.fromlist([rng.randint(-8, 8) / 4 for _ in range(rows*k)], F64), (rows, k))
+            b = p.reshape_nd(p.fromlist([rng.randint(-8, 8) / 4 for _ in range(k*columns)], F64),
+                             (columns, k) if transpose else (k, columns))
+            if transpose: b = p.transpose(b)
+            p.elements(p.matmul(a, b))
+            programs.append(p)
+    p = Program(np)
+    a = p.reshape_nd(p.linspace(.25, 1.25, 81), (9, 9))
+    out = p.transpose(a)
+    p.approximate_elements(p.matmul(a, out, out=out))
+    programs.append(p)
+    # Cross the BLAS dispatch threshold, including non-square dimensions,
+    # gathered transposes, offsets, broadcast batches and overlapping out.
+    for rows, k, columns in [(31, 32, 33), (32, 32, 32), (33, 35, 37)]:
+        for transpose in [False, True]:
+            p = Program(np)
+            a = p.slice(p.linspace(-.75, 1.25, rows * k + 2), 1, rows * k + 1, 1)
+            a = p.reshape_nd(a, (rows, k))
+            b = p.reshape_nd(p.linspace(-1., .5, k * columns),
+                             (columns, k) if transpose else (k, columns))
+            if transpose: b = p.transpose(b)
+            result = p.matmul(a, b)
+            p.shape(result); p.strides(result); p.approximate_elements(result)
+            out = p.transpose(p.reshape_nd(p.zeros(rows * columns), (columns, rows)))
+            p.approximate_elements(p.matmul(a, b, out=out))
+            programs.append(p)
+    p = Program(np)
+    a = p.reshape_nd(p.linspace(-.75, 1.25, 2 * 33 * 33), (2, 33, 33))
+    b = p.reshape_nd(p.linspace(-1., .5, 33 * 33), (1, 33, 33))
+    p.approximate_elements(p.matmul(a, b, out=a)); p.approximate_elements(a)
+    programs.append(p)
+    p = Program(np)
+    a = p.linspace(-.75, 1.25, 32768)
+    b = p.linspace(-1., .5, 32768)
+    p.approximate_elements(p.matmul(a, b))
+    programs.append(p)
+    # Direct strided ufuncs must preserve masks and snapshot an aliased out.
+    for step in [2, 3, 7]:
+        p = Program(np)
+        base = p.linspace(.25, 1.25, 8193)
+        a = p.slice(base, 1, 8192, step)
+        out = p.copy(a)
+        for op in [ADD, SUB, MUL, TRUEDIV, FLOORDIV, POW]:
+            p.elements(p.binop(a, a, op))
+            p.elements(p.binary_into(a, a, op, out=out))
+        for op in [NEG, SQRT, EXP]:
+            p.elements(p.unary_into(a, op, out, -1))
+        p.elements(p.binary_into(a, a, ADD, out=a)); p.elements(base)
+        programs.append(p)
+    # Fused loops retain separate multiplication rounding and dtype/layout
+    # fallback. Compare against two eager NumPy operations, never np.fma.
+    for dtype in range(5):
+        for layout in ["dense", "strided", "transpose", "broadcast"]:
+            p = Program(np)
+            a = p.reshape_nd(p.fromlist(range(1, 17), dtype), (4, 4))
+            b = p.copy(a)
+            if layout == "strided":
+                a = p.slice(a, 0, 4, 2); b = p.slice(b, 0, 4, 2)
+            elif layout == "transpose": a = p.transpose(a)
+            elif layout == "broadcast": b = p.row(b, 0)
+            p.commands.append(f"scale_add {a} 2.0 {b}")
+            p.values.append(p.values[a] * 2.0 + p.values[b])
+            result = len(p.values) - 1
+            p.elements(result); p.dtype(result); p.shape(result)
+            programs.append(p)
+    p = Program(np)
+    a = p.fromlist([0.9999999925494194], F64)
+    b = p.fromlist([-1.0], F64)
+    p.commands.append(f"scale_add {a} 1.0000000074505806 {b}")
+    p.values.append(p.values[a] * 1.0000000074505806 + p.values[b])
+    p.elements(len(p.values) - 1)
+    programs.append(p)
+    for k in [0, 1, 7, 8, 15, 16, 17, 31, 32, 33, 127, 128, 129, 32769]:
+        p = Program(np)
+        a = p.fromlist([rng.uniform(-1, 1) for _ in range(k)], F64)
+        b = p.fromlist([rng.uniform(-1, 1) for _ in range(k)], F64)
+        p.approximate_elements(p.matmul(a, b))
+        programs.append(p)
+    for step in [2, 3, 7]:
+        p = Program(np)
+        a = p.slice(p.linspace(.25, 1.25, 8193), 1, 8192, step)
+        b = p.slice(p.linspace(1., 2., 8193), 1, 8192, step)
+        p.commands.append(f"scale_add {a} 2.0 {b}")
+        p.values.append(p.values[a] * 2.0 + p.values[b])
+        p.elements(len(p.values) - 1)
+        programs.append(p)
+    return programs
+
+
 def blas_programs(np, count=80, seed=811):
     """Larger contractions cover direct, transposed and packed BLAS layouts.
 
@@ -964,7 +1095,7 @@ def main() -> int:
     cast_programs, cast_refusals = join_cast_programs(np)
     matrix_casts, matrix_refusals = matmul_cast_programs(np)
     cast_refusals += matrix_refusals
-    programs = blas_programs(np) + matrix_casts + cast_programs + matmul_programs(np) + fixed_programs(np) + random_programs(np, 3000, seed=11) + ufunc_programs(np) + masked_programs(np) + half_repr_programs(np) + ndim_programs(np) + typed_reduction_programs(np) + reshape_alias_programs(np) + binary_edge_programs(np) + join_programs(np)
+    programs = blas_programs(np) + dense_kernel_programs(np) + matrix_casts + cast_programs + matmul_programs(np) + fixed_programs(np) + random_programs(np, 3000, seed=11) + ufunc_programs(np) + masked_programs(np) + half_repr_programs(np) + ndim_programs(np) + typed_reduction_programs(np) + reshape_alias_programs(np) + binary_edge_programs(np) + join_programs(np)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         binary = build(Path(tmpdir))
@@ -975,6 +1106,8 @@ def main() -> int:
             ('fromlist 0 1 0\nunary 0 7\n', 'floating-point warnings'),
             ('fromlist 0 1 -1\nunary 0 2\n', 'floating-point warnings'),
             ('fromlist 0 1 1000\nunary 0 3\n', 'floating-point warnings'),
+            ('linspace inf inf 16\nzeros 16\nmatmul 0 1 -1 -1 3\n', 'floating-point warnings'),
+            ('linspace 1e300 1e300 16\nmatmul 0 0 -1 -1 3\n', 'floating-point warnings'),
         ] + cast_refusals:
             refused = subprocess.run([str(binary)], input=command, capture_output=True, text=True)
             if refused.returncode == 0 or expected not in refused.stderr:

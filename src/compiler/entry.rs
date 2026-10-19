@@ -79,7 +79,7 @@ pub(crate) fn scan_list_dict_usage(units: &[CodeUnit]) -> (bool, bool, bool) {
                         // only sequence is a shape gets dummy list tables, and
                         // `a.shape[0]` refuses with "list subscript on non-list
                         // value" -- which is what it did.
-                        "shape" => uses_list = true,
+                        "shape" | "read_bytes" => uses_list = true,
                         _ => {}
                     }
                     // `os.environ` and everything reading it need the dict
@@ -840,7 +840,7 @@ fn compile_units_inner<'ctx>(
     // Class-level constants that are strings must be interned before the table
     // freezes, exactly as module-level string constants are. Without this
     // `string_id` at `C.NAME`'s load site would fail with "missing from string
-    // table". This is Stage 0 of `ENUM.md`.
+    // table". This is Stage 0 of `DESIGN.md#enums`.
     for info in classes.values() {
         for value in info.class_consts.values() {
             if let JsonValue::String(text) = value {
@@ -1388,7 +1388,7 @@ fn compile_units_inner<'ctx>(
     // second payload slot, and stops holding a row id at all: the value slot
     // becomes its real part and this new one its imaginary part.
     //
-    // COMPLEX.md, *the carrier*. `z = z**2 + c` at module level computes its
+    // DESIGN.md#complex-values, *the carrier*. `z = z**2 + c` at module level computes its
     // parts in registers already and then mints a row purely to have something
     // to *store*, once per iteration; with two slots the store is two doubles
     // and the row is never built. The decision has to be the whole program's,
@@ -1553,7 +1553,7 @@ fn compile_units_inner<'ctx>(
 
     // Allocations that outlive the loop that made them, named at compile time.
     //
-    // MEMORY.md's promise is *peak live data + garbage in the current region
+    // DESIGN.md#memory's promise is *peak live data + garbage in the current region
     // chain*, and this is the residual: an allocation a loop cannot reclaim
     // grows with the iteration count, which is the program's own retention
     // rather than a compiler failure. A compiler that says where its output
@@ -1696,7 +1696,7 @@ fn compile_units_inner<'ctx>(
     if uses_environ {
         emit_environ_init(&mut state)?;
     }
-    // Enum member tables (ENUM.md Stage 2): handed to the runtime printer so a
+    // Enum member tables (DESIGN.md#enums Stage 2): handed to the runtime printer so a
     // member read out of a list — its payload no longer a compile-time
     // constant — still renders as `Color.RED`. The same constants `.name` and
     // `.value` read; registration only publishes their addresses. Registered
@@ -1714,7 +1714,7 @@ fn compile_units_inner<'ctx>(
         let simple = qual.rsplit(':').next().unwrap_or(&qual);
         // 0=Enum, 1=IntEnum, 2=StrEnum, 3=Flag, 4=IntFlag -- the runtime
         // printer reads it to decide whether str() renders `Color.RED` or the
-        // member's value (ENUM.md Stage 3).
+        // member's value (DESIGN.md#enums Stage 3).
         let kind_code = match info.enum_kind.as_ref().unwrap() {
             EnumKind::Plain => 0,
             EnumKind::Int => 1,
@@ -1752,11 +1752,22 @@ fn compile_units_inner<'ctx>(
     // switch. The table is the same one CallValue would have used, so a plain
     // function already works; a closure is the list whose first element is the
     // index and whose cells the callee will read via pyib_current_closure.
-    // TKINTER.md:193.
+    // DESIGN.md#tkinter.
     // Only emit when the program actually uses tkinter; otherwise a build
     // without Tcl headers would trap every program at startup via the stub
     // `pyib_register_callback` (see runtime/tcl.c !HAVE_TCL).
     if uses_tk {
+        let uses_traces = units.iter().any(|unit| unit.instructions.iter().any(|instruction| {
+            matches!(instruction.opname.as_str(), "LOAD_ATTR" | "LOAD_METHOD")
+                && extract_name(instruction).as_deref() == Some("trace_add")
+        }));
+        if uses_traces && !state.function_indices.is_empty() {
+            let dispatch = emit_tcl_trace_dispatch(&mut state)?;
+            state.builder.build_call(state.rt.get("pyib_register_trace_dispatch"),
+                &[dispatch.as_global_value().as_pointer_value().into()], "")
+                .map_err(builder_error)?;
+        }
+
         for (qualname, idx) in &state.function_indices {
         if state.generators.contains_key(qualname) { continue; }
         if let Some(func) = state.functions.get(qualname) {
@@ -1945,7 +1956,7 @@ fn link_runtime_bitcode<'ctx>(
     // Removing them lets each function inherit whatever the compile is actually
     // targeting, which is never narrower than the baseline they named.
     //
-    // Measured in PERF.md finding 21: a byte scan 182.3 ns -> 125.0, a
+    // Measured in DESIGN.md#performance finding 21: a byte scan 182.3 ns -> 125.0, a
     // compare-and-count scan over doubles 0.281 ns an element -> 0.148, and 19
     // of 28 runtime primitives faster instead of 5.
     for name in defined {
@@ -1991,7 +2002,7 @@ fn link_runtime_bitcode<'ctx>(
 /// compile time, one program in fifteen moving more than 2%. Compile time is a
 /// column `bench_compare.py` reports and an axis pyib means to win, so that
 /// trade is not worth taking by default and `PYIB_MODULE_OPT=2` is how to take
-/// it anyway. See PERF.md finding 23.
+/// it anyway. See DESIGN.md#performance finding 23.
 struct CompilerOptions { level: String, no_opt: bool, emit_ir: bool, new_optimizations: bool }
 impl CompilerOptions {
     fn from_env() -> Self {

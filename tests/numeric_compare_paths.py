@@ -2,7 +2,7 @@
 # must not reach `hypot`.
 #
 # Two separate rewrites, both about the same loop condition -- `while abs(z) <= 2`
-# in `tests/.codon/mandelbrot_adapted.py`. PERF.md finding 12.
+# in `tests/.codon/mandelbrot_adapted.py`. DESIGN.md#performance finding 12.
 #
 #   * A comparison whose operands the *lattice* proves numeric is an `fcmp`.
 #     The emitter's value stack goes through memory, so a tag that was a

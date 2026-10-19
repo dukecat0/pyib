@@ -49,7 +49,7 @@
 /* --------------------------------------------------------------------- */
 
 /* Function values are dense indices; a closure is a list whose first element
- * is the function's index (see TKINTER.md Stage 3, which this mirrors). */
+ * is the function's index (see DESIGN.md#tkinter Stage 3, which this mirrors). */
 #define PYIB_RL_CALLBACKS 2048
 
 static void *pyib_rl_callback_table[PYIB_RL_CALLBACKS];

@@ -207,7 +207,7 @@ print(in_a_loop())
 # A closure that outlives every frame that built it, driven across a loop long
 # enough to reach a safepoint under `PYIB_GC_STRESS=1`. The cell is a list row,
 # so a collection that could not see it through the closure would sweep it and
-# the count would come back wrong -- which is the same hazard MEMORY.md records
+# the count would come back wrong -- which is the same hazard DESIGN.md#memory records
 # for a generator's frame.
 def survives_a_collection():
     counter = make_counter()

@@ -51,7 +51,7 @@ BACKENDS = (
 
 # Not a `fuzz_*` harness -- it compares a compiled program against a ceiling
 # rather than against CPython -- but it runs the same way: it generates its own
-# programs and reports itself. See MEMORY.md.
+# programs and reports itself. See DESIGN.md#memory.
 MEMORY_HARNESS = "memory_growth.py"
 
 
@@ -164,7 +164,7 @@ def run_test(test: Path, ctx: Context) -> tuple[list[str], list[str]]:
 
         # The same binary again, collecting at every safepoint.
         #
-        # MEMORY.md Layer 2 only runs when allocation passes a threshold, so
+        # DESIGN.md#memory Layer 2 only runs when allocation passes a threshold, so
         # on a test that allocates a handful of values it would never run at
         # all -- and a collector the suite never exercises is a collector
         # whose bugs ship. `PYIB_GC_STRESS` collects at every safepoint
@@ -286,7 +286,6 @@ def main() -> int:
         "bytecode_versions.py",
         "bench_jit.py",
         "bench_numpy_matmul.py",
-        "test_numpy_blas_backend.py",
         "bench_frontend.py",
         "architecture_checks.py",
         "bench_summary.py",
@@ -362,7 +361,6 @@ def main() -> int:
             tests_dir / MEMORY_HARNESS,
             tests_dir / "unguarded_errors.py",
             tests_dir / "run_jit.py",
-            tests_dir / "test_numpy_blas_backend.py",
             tests_dir / "bytecode_versions.py",
             tests_dir / "native_packages" / "test_packages.py",
             tests_dir / "native_packages" / "test_terminal.py",
@@ -382,6 +380,7 @@ def main() -> int:
             # big enough input and invisible on everything smaller.
             tests_dir / "ir_entry_allocas.py",
             tests_dir / "architecture_checks.py",
+            tests_dir / "numpy_support" / "check_backend.py",
         ]
         for backend in BACKENDS
     ]

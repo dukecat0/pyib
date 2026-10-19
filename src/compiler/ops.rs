@@ -268,6 +268,15 @@ pub(crate) fn emit_binary_op<'ctx>(
     let rhs = pop_value_info(state, unit)?;
     let lhs = pop_value_info(state, unit)?;
 
+    // Bytes have their own immutable tag. Until byte arithmetic is modeled,
+    // refuse it explicitly rather than performing arithmetic on list row ids.
+    let unsupported = state.exc_classes.builtin_code("NotImplementedError")
+        .ok_or("missing NotImplementedError")?;
+    for value in [lhs, rhs] {
+        emit_runtime_status_check(state, unit, instruction, value.runtime.tag(), TAG_BYTES,
+            unsupported, "binary arithmetic on bytes is not supported")?;
+    }
+
     if symbol.ends_with('=') {
         // Mutable list addition has its own branch even with unsettled tags.
         // Other mutable in-place operations are refused until modelled.
@@ -1593,7 +1602,7 @@ pub(crate) fn emit_contains_op<'ctx>(
             }
             emit_dict_contains(state, unit, container.runtime, needle)?
         }
-        Some(TAG_LIST) | Some(TAG_TUPLE) => {
+        Some(TAG_LIST) | Some(TAG_TUPLE) | Some(TAG_BYTES) => {
             if !state.uses_list {
                 return Err(error_at(instruction, "'in' on non-sequence value"));
             }
@@ -2213,7 +2222,7 @@ pub(crate) fn emit_truthy<'ctx>(
             TAG_TUPLE if state.module.get_function("pyib_tuple_truth_dispatch").is_some() => {
                 emit_tuple_truth(state, value.runtime)
             }
-            TAG_LIST | TAG_TUPLE if state.uses_list => {
+            TAG_LIST | TAG_TUPLE | TAG_BYTES if state.uses_list => {
                 let len = emit_list_length(state, unit, value.runtime)?;
                 state
                     .builder
@@ -2461,7 +2470,7 @@ pub(crate) fn emit_truthy<'ctx>(
 
     if state.uses_list {
         state.builder.position_at_end(rest_bb);
-        let (list_bb, miss_bb) = next_check(state, &[TAG_LIST, TAG_TUPLE], "list")?;
+        let (list_bb, miss_bb) = next_check(state, &[TAG_LIST, TAG_TUPLE, TAG_BYTES], "list")?;
         state.builder.position_at_end(list_bb);
         let len = emit_list_length(state, unit, value.runtime)?;
         let non_empty = state

@@ -10,11 +10,12 @@ extension or add FFT/linalg entry points.
 
 `runtime/arrays.c` keeps the existing descriptors, shape/casting checks,
 broadcasting, collector ownership, result layout and buffered output writes.
-Eligible products call OpenBLAS's existing `cblas_dgemm` through an optional
-dynamic loader, shared by executable and archive/bitcode JIT modes. Ordinary,
-transposed and padded matrices are passed directly. Other core strides use
-scratch buffers reused across batches. Half, integer and bool arithmetic and
-empty contractions use the existing kernel.
+Eligible products call OpenBLAS's existing `cblas_dgemm` through the optional
+loader in `runtime/numpy_blas.c`, shared by executable and archive/bitcode JIT
+modes. The loader is consulted once per process: `PYIB_NUMPY_BACKEND=auto`
+discovers a library on the first eligible product, and `native` keeps the
+scalar kernel. `PYIB_BLAS_LIBRARY` names the library to open. Half, integer and
+bool arithmetic and empty contractions use the existing kernel.
 
 The loader checks OpenBLAS configuration before calling its kernel and rejects
 `USE64BITINT` builds. No `PyObject`, Python interpreter, NumPy extension, or
@@ -32,8 +33,11 @@ before a timing is accepted; full per-element correctness is checked separately.
 The old kernel is compiled from the literal pre-change `arrays.c` snapshot,
 SHA-256 `36ec02436a6fcf058b115199c7bc4504a7bc35d7ad112343801c34f337d48f83`.
 The new source SHA-256 is `c54ae416c2acda40944747fcb06be88a0acb3cb44d59fd896ae1b46ff41f36cf`.
-These warmed measurements use `PYIB_BLAS=1` to exercise BLAS at every eligible
-size, including small repeated products.
+
+These numbers were taken with the strided-aware loader that preceded
+`runtime/numpy_blas.c`. The shipped loader reaches the same kernels through a
+contiguous gather, so read the BLAS column as an upper bound and re-run
+`make bench-numpy` for the current numbers.
 
 | Product / layout | Original ms | OpenBLAS ms | NumPy ms | Speedup |
 | --- | ---: | ---: | ---: | ---: |
@@ -61,12 +65,11 @@ about 70.0 ms in a fresh process. Filesystem caches are warm; this is first
 use in a process, not a disk-cache eviction test. The operation JSON also records
 first-product timings for each native sample.
 
-`PYIB_BLAS=auto` therefore defers loading until eligible products accumulate
-16,777,216 multiply-adds across their batches (one 256-square product or eight
-128-square products). After that, eligible core products
-with at least 512 multiply-adds reuse BLAS. `PYIB_BLAS=1` opts into immediate
-loading for smaller repeated workloads. Installing the native library in the
-WSL filesystem may reduce loading cost; that configuration was not measured.
+`PYIB_NUMPY_BACKEND=auto` therefore pays the load on the first eligible
+product rather than on every small one; a product whose core matrix has at
+least 32768 multiply-adds is eligible. `native` never loads a library.
+Installing the native library in the WSL filesystem may reduce loading cost;
+that configuration was not measured.
 
 The whole-program workload creates its inputs, performs eight 256-square
 products, and prints a checked integer checksum. Five shuffled samples, one
@@ -75,7 +78,8 @@ first-use BLAS loading, allocation/GC and printing. Wall time additionally
 includes process startup and, for JIT, frontend/code generation and optimization.
 Compilation of the AOT binary is excluded. NumPy import is inside its execution
 timer. BLAS loading is inside native execution timers. `*-no-blas` sets
-`PYIB_BLAS=0` in the same compiler/binary, selecting the original scalar loops.
+`PYIB_NUMPY_BACKEND=native` in the same compiler/binary, selecting the original
+scalar loops.
 
 | Mode | Execution ms | Launch-inclusive wall ms |
 | --- | ---: | ---: |
@@ -108,8 +112,8 @@ system package. For a permanent installation on Ubuntu/WSL, install
 `libopenblas0-pthread`; macOS can use Homebrew's `openblas`. With a normal native
 installation, auto mode needs no environment setup. An alternate LP64 library
 can be selected with `PYIB_BLAS_LIBRARY=/absolute/path/to/libopenblas.so.0`.
-Set `PYIB_BLAS_VERBOSE=1` to confirm the loaded backend. Set `PYIB_BLAS=0` to
-disable it. Ordinary executables retain scalar fallback when OpenBLAS is absent.
+Set `PYIB_NUMPY_BACKEND=native` to disable the backend. Ordinary executables
+retain scalar fallback when OpenBLAS is absent.
 
 ```bash
 python3.12 tests/bench_numpy_matmul.py \
@@ -117,15 +121,19 @@ python3.12 tests/bench_numpy_matmul.py \
 # Or compare the current BLAS and scalar paths:
 make bench-numpy
 
-PYIB_BLAS=1 OPENBLAS_NUM_THREADS=1 OPENBLAS_DEFAULT_NUM_THREADS=1 OMP_NUM_THREADS=1 \
+OPENBLAS_NUM_THREADS=1 OPENBLAS_DEFAULT_NUM_THREADS=1 OMP_NUM_THREADS=1 \
 python3.12 tests/bench_jit.py --runs 5 --filter benchmark_numpy_matmul \
   --modes cpython,aot,aot-no-blas,jit,jit-no-blas,jit-bitcode,jit-bitcode-no-blas \
   --output tests/.bench/numpy_matmul_execution.json
 ```
 
+The benchmark harness extracts the pre-loader `arrays.c` from git when no
+`--baseline-source` is given, and it verifies the accelerated run by the shared
+object the process mapped.
+
 Generated executables need the optional native OpenBLAS library for acceleration;
 Python and NumPy are used only as build/test/benchmark reference tools.
-See [NUMPY_API.md](NUMPY_API.md#matrix-products) for dispatch and ABI boundaries.
+See [the NumPy reference](DESIGN.md#numpy) for dispatch and ABI boundaries.
 
 ## Validation
 
@@ -134,10 +142,11 @@ See [NUMPY_API.md](NUMPY_API.md#matrix-products) for dispatch and ABI boundaries
 - 870 focused matmul programs under AddressSanitizer and UndefinedBehaviorSanitizer.
 - 25 JIT integration tests, including AOT parity, archive/bitcode JIT and GC stress.
 - Loader tests cover disabled mode, missing libraries, bad controls, absent
-  symbols, ILP64 rejection, cold-load deferral/reuse and floating-point overflow.
+  symbols, ILP64 rejection and floating-point overflow.
 - The new native fixture covers transposes, interleaved packing, vector products,
   batch broadcasting/layout, casts, empty contractions and overlapping outputs.
 
-CI now installs optional native OpenBLAS for differential and sanitizer jobs.
-Its new backend checks run as a harness instead of being compiled as Python
-programs. CI configuration changes were inspected locally; CI was not run here.
+CI installs the optional native OpenBLAS package for differential and sanitizer
+jobs, and its backend checks run as a harness instead of being compiled as
+Python programs. CI configuration changes were inspected locally; CI was not
+run here.

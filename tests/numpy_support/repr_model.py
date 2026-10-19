@@ -15,7 +15,7 @@ over the whole array that picks *one* notation, *one* precision and *one* column
 width for every element, and those choices are visible in the first line of a
 differential test. `np.array([1, 2.5])` prints `[1.  2.5]` -- the `1.` carries a
 trailing space so its decimal point lines up. Guessing that is how a numpy
-subset ends up plausibly wrong, which is the outcome STDLIB.md's rule exists to
+subset ends up plausibly wrong, which is the outcome DESIGN.md#standard-library's rule exists to
 prevent.
 
 Reading numpy's `_core/arrayprint.py` gives the rules; running them gives the

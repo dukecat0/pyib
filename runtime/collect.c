@@ -1,6 +1,6 @@
 /* Layer 2: a mark-sweep collector for what a region cannot reclaim.
  *
- * MEMORY.md stages the layers as regions, then id reuse, then this. Regions
+ * DESIGN.md#memory stages the layers as regions, then id reuse, then this. Regions
  * reclaim what dies with a frame or a loop iteration; reuse hands the row back.
  * What neither reaches is a value that outlives its frame and then dies anyway,
  * and the commonest shape of that is module-level code, where *every* binding is
@@ -12,7 +12,7 @@
  *
  * THE ROOT PROBLEM, AND WHY THE SAFEPOINT IS WHERE IT IS.
  *
- * MEMORY.md claimed every id in the global region is reachable from a root the
+ * DESIGN.md#memory claimed every id in the global region is reachable from a root the
  * runtime can enumerate, on the grounds that promotion is the only way an id
  * gets there and promotion writes it into a buffer. That is not true of the
  * regions that were built. They do not promote: an allocation the analysis
@@ -203,6 +203,43 @@ void pyib_gc_register_generators(double ***values, int32_t ***tags, int32_t **ki
     pyib_gc_gen_free_head = free_head;
 }
 
+/* Native libraries can retain Python values beyond a compiled frame. Slots
+ * are reused on release, so churn costs space proportional to live callbacks. */
+typedef struct { double value; int32_t tag, next; bool live; } PyibPinnedRoot;
+static PyibPinnedRoot *pyib_gc_pins;
+static int32_t pyib_gc_pin_count, pyib_gc_pin_capacity, pyib_gc_pin_free = -1;
+
+int32_t pyib_gc_pin(double value, int32_t tag) {
+    int32_t slot;
+    if (pyib_gc_pin_free >= 0) {
+        slot = pyib_gc_pin_free;
+        pyib_gc_pin_free = pyib_gc_pins[slot].next;
+    } else {
+        if (pyib_gc_pin_count == pyib_gc_pin_capacity) {
+            if (pyib_gc_pin_capacity > INT32_MAX / 2) {
+                fprintf(stderr, "pyib: too many native callback roots\n"); exit(1);
+            }
+            int32_t capacity = pyib_gc_pin_capacity ? pyib_gc_pin_capacity * 2 : 32;
+            PyibPinnedRoot *grown = realloc(pyib_gc_pins, (size_t)capacity * sizeof(*grown));
+            if (!grown) { fprintf(stderr, "pyib: cannot retain native callback root\n"); exit(1); }
+            pyib_gc_pins = grown;
+            pyib_gc_pin_capacity = capacity;
+        }
+        slot = pyib_gc_pin_count++;
+    }
+    pyib_gc_pins[slot] = (PyibPinnedRoot){value, tag, -1, true};
+    return slot;
+}
+
+void pyib_gc_unpin(int32_t slot) {
+    if (slot < 0 || slot >= pyib_gc_pin_count || !pyib_gc_pins[slot].live) {
+        fprintf(stderr, "pyib: invalid native callback root\n"); exit(1);
+    }
+    pyib_gc_pins[slot].live = false;
+    pyib_gc_pins[slot].next = pyib_gc_pin_free;
+    pyib_gc_pin_free = slot;
+}
+
 void pyib_gc_root_push(double value, int32_t tag) {
     if (pyib_gc_stack_len == pyib_gc_stack_capacity) {
         int32_t capacity = pyib_gc_stack_capacity ? pyib_gc_stack_capacity * 2 : 32;
@@ -275,7 +312,7 @@ static int32_t gc_stress(void) {
 
 /* One bit per row, per sweepable table, allocated for the collection and freed
  * with it. A bitmap over indices rather than a bit in the object, because the
- * tables are dense arrays of small entries -- MEMORY.md's Layer 2. */
+ * tables are dense arrays of small entries -- DESIGN.md#memory's Layer 2. */
 typedef struct {
     uint8_t *lists;
     uint8_t *dicts;
@@ -432,6 +469,7 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
         return;
     case PYIB_TAG_LIST:
     case PYIB_TAG_TUPLE:
+    case PYIB_TAG_BYTES:
     /* A closure's payload is a list id -- `[function index, cell, ...]` -- so
      * marking it is marking that list, and marking the list is what keeps its
      * cells alive. Without this case a closure in a module global was a root
@@ -622,6 +660,9 @@ static void mark_generator(PyibMarks *marks, double packed) {
 }
 
 static void mark_roots(PyibMarks *marks) {
+    for (int32_t i = 0; i < pyib_gc_pin_count; i++) {
+        if (pyib_gc_pins[i].live) mark_value(marks, pyib_gc_pins[i].value, pyib_gc_pins[i].tag);
+    }
     pyib_local_gc_roots(mark_retained, marks);
     for (int32_t i = 0; i < pyib_gc_global_count; i++) {
         mark_value(marks, *pyib_gc_global_values[i], *pyib_gc_global_tags[i]);
@@ -716,7 +757,7 @@ static int32_t sweep_generators(PyibMarks *marks) {
  * src/compiler/exceptions.rs, which is the only other writer of this free list:
  * negative `codes` marks the row dead, the generation is bumped so an id issued
  * against this occupant fails its check, and the row goes on the list whose head
- * is biased by one. Order matters -- bump, then push (MEMORY.md invariant 2).
+ * is biased by one. Order matters -- bump, then push (DESIGN.md#memory invariant 2).
  *
  * Nothing is freed here beyond the row. The message string and the args tuple
  * are ordinary table-backed values with their own sweeps; what kept them alive

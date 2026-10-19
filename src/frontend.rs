@@ -28,6 +28,7 @@ pub mod hir;
 pub mod lower;
 pub mod parse;
 pub mod resolve;
+mod stack;
 
 #[cfg(test)]
 mod tests;
@@ -138,9 +139,13 @@ fn load_source(script_path: &Path) -> Result<Loaded, Diagnostic> {
         message: err.to_string(),
     })?;
     let tree = parse::parse(&source)?;
-    // One module for now: `import` is outside the subset, so the script is the
-    // whole program and `__main__` is the only module name in play.
-    let resolved = resolve::resolve(&source, "__main__", &tree)?;
+    // The structured HIR remains the short path for simple scripts. Classes,
+    // imports and other extended constructs use native AST-to-stack lowering;
+    // both routes parse in Rust and converge on the same IR backend.
+    let resolved = match resolve::resolve(&source, "__main__", &tree) {
+        Ok(resolved) => resolved,
+        Err(_) => return stack::load(script_path),
+    };
 
     let mut units = Vec::with_capacity(resolved.module.functions.len());
     let mut funcs = HashMap::with_capacity(resolved.module.functions.len());

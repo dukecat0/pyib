@@ -304,6 +304,23 @@ static void rooted_calls(void) {
     assert(!pyib_gc_can_collect(false));
 }
 
+static void pinned_callbacks(void) {
+    for (int round = 0; round < 100; round++) {
+        double child = pyib_str_new("retained capture", 16);
+        double closure = pyib_list_new();
+        pyib_list_append(closure, child, PYIB_TAG_STRING);
+        int32_t slot = pyib_gc_pin(closure, PYIB_TAG_CLOSURE);
+        force_gc();
+        assert(pyib_string_ptrs[pyib_id_index_of(child)] != NULL);
+        assert(pyib_list_value_ptrs[pyib_id_index_of(closure)] != NULL);
+        pyib_gc_unpin(slot);
+        force_gc();
+        assert(pyib_string_ptrs[pyib_id_index_of(child)] == NULL);
+        assert(pyib_list_value_ptrs[pyib_id_index_of(closure)] == NULL);
+    }
+    assert(pyib_gc_pin_count <= 1); /* Native registration churn reuses slots. */
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         double old = pyib_re_compile(pyib_str_new("a", 1), 0);
@@ -319,6 +336,7 @@ int main(int argc, char **argv) {
     regex_lifecycle();
     inplace_sets();
     rooted_calls();
+    pinned_callbacks();
     puts("GC: scan boundaries, cycles, all tables, reuse and allocation failure passed");
     return 0;
 }

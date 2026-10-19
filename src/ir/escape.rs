@@ -1,6 +1,6 @@
 //! Where an allocation dies.
 //!
-//! What MEMORY.md's *Layer 0 — regions* calls the tracking gate. Reporting
+//! What DESIGN.md#memory's *Layer 0 — regions* calls the tracking gate. Reporting
 //! only: nothing here changes what is emitted.
 //! The question it answers, per allocation, is whether the value can still be
 //! reached after the region that made it ends — because that is exactly the
@@ -411,7 +411,7 @@ fn uses_are_reads_only(func: &Func, receivers: &Receivers, value: ValueId) -> bo
 
 /// Locals whose previous value dies the moment they are reassigned.
 ///
-/// MEMORY.md's interprocedural case. A region cannot reclaim `p` in
+/// DESIGN.md#memory's interprocedural case. A region cannot reclaim `p` in
 /// `p = p.shifted(...)`: `p` is live at the loop header, so the value the
 /// previous iteration left in it is still readable and rolling the iteration
 /// back would free it. But the moment `p` is *rebound*, the value it held is
@@ -704,6 +704,7 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
             Tag::Str => Some("string"),
             Tag::List => Some("list"),
             Tag::Tuple => Some("tuple"),
+            Tag::Bytes => Some("list"),
             _ => None,
         },
         // A call *result* is deliberately not an allocation site here. Whatever
@@ -1102,7 +1103,7 @@ fn escaping_values_seeded(
                 // region frees the cells when the enclosing frame exits and the
                 // returned closure reads a recycled row: a segfault on the
                 // first program that returned one, which is how it was found.
-                // MEMORY.md warned about exactly this shape for generator
+                // DESIGN.md#memory warned about exactly this shape for generator
                 // frames; a closure is the same hazard with a different name.
                 Inst::MakeClosure { dst, cells, .. } => stored_into.push((*cells, *dst)),
                 Inst::ListExtend { list, source } => stored_into.push((*source, *list)),
@@ -1522,7 +1523,7 @@ fn escaping_values_seeded(
 
 /// Containers whose *elements* the frame owns as well.
 ///
-/// MEMORY.md's second open leak. A region frees a container's row and buffers
+/// DESIGN.md#memory's second open leak. A region frees a container's row and buffers
 /// and never its elements, because an element is ordinarily owned by the site
 /// that made it — `xs.append(p)` puts an instance in a list and `p` is the
 /// site. `"a:b".split(":")` has no such site: the runtime allocates the pieces
@@ -1543,7 +1544,7 @@ fn escaping_values_seeded(
 ///    list to a callee could do the same out of sight — so the uses are a
 ///    whitelist: read an element, iterate it, ask its length, bind it to a
 ///    local, carry it along an edge. Anything else disqualifies it.
-/// 3. **No element outlives the region.** This is the one MEMORY.md said needed
+/// 3. **No element outlives the region.** This is the one DESIGN.md#memory said needed
 ///    a new answer, and it does: `parts[0]` is seeded "owned elsewhere" by the
 ///    ordinary analysis, which is the right answer to *that* question (the list
 ///    owns it, so no region should track it separately) and no answer at all to
@@ -1840,7 +1841,7 @@ pub fn keeps_exceptions(func: &Func, tags: &TagInfo) -> bool {
 
 /// Where the exception a handler caught may be released.
 ///
-/// MEMORY.md's first open leak. The exception table recycles, but only the
+/// DESIGN.md#memory's first open leak. The exception table recycles, but only the
 /// collector hands a row back, and a loop inside a function reaches no
 /// safepoint -- so `try: raise ValueError(...) except ValueError as e:` in one
 /// costs 152 B an iteration and grows without bound, where the same loop at

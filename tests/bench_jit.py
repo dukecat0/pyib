@@ -38,11 +38,11 @@ WORKLOADS = (
 MODES = {
     "cpython": {},
     "aot": {},
-    "aot-no-blas": {"PYIB_BLAS": "0"},
+    "aot-no-blas": {"PYIB_NUMPY_BACKEND": "native"},
     "codon": {},
     "jit": {},
-    "jit-no-blas": {"PYIB_BLAS": "0"},
-    "jit-bitcode-no-blas": {"PYIB_JIT_BITCODE": "1", "PYIB_BLAS": "0"},
+    "jit-no-blas": {"PYIB_NUMPY_BACKEND": "native"},
+    "jit-bitcode-no-blas": {"PYIB_JIT_BITCODE": "1", "PYIB_NUMPY_BACKEND": "native"},
     "jit-generic": {"PYIB_DISABLE_NEW_OPTIMIZATIONS": "1"},
     "jit-archive": {"PYIB_NO_BITCODE": "1"},
     "jit-bitcode": {"PYIB_JIT_BITCODE": "1"},
@@ -141,7 +141,7 @@ def main():
         "pyib_sha256": hashlib.sha256(pyib.read_bytes()).hexdigest(),
         "compiler_source_sha256": compiler_source_hash(),
         "modes": modes, "environment_overrides": mode_envs,
-        "compiler_environment": {k: env.get(k) for k in ("LLVM_SYS_221_PREFIX", "PYIB_RT_CLANG", "PYIB_MODULE_OPT", "PYIB_CLANG_OPT", "PYIB_NO_OPT", "PYIB_TIMINGS", "PYIB_BLAS", "PYIB_BLAS_LIBRARY", "OPENBLAS_NUM_THREADS", "OPENBLAS_DEFAULT_NUM_THREADS", "OMP_NUM_THREADS")},
+        "compiler_environment": {k: env.get(k) for k in ("LLVM_SYS_221_PREFIX", "PYIB_RT_CLANG", "PYIB_MODULE_OPT", "PYIB_CLANG_OPT", "PYIB_NO_OPT", "PYIB_TIMINGS", "PYIB_NUMPY_BACKEND", "PYIB_BLAS_LIBRARY", "OPENBLAS_NUM_THREADS", "OPENBLAS_DEFAULT_NUM_THREADS", "OMP_NUM_THREADS")},
         "git_commit": command(["git", "rev-parse", "HEAD"], env)[0].stdout.decode().strip(),
         "measured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }

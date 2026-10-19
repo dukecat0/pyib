@@ -4,7 +4,7 @@
 # shape for a list and the wrong one for a tuple: `(i, u)` has no single element
 # type and a perfectly good pair of them. Without the pair, `def part(i_u): i, u
 # = i_u` read both halves as `Bottom`, and `Bottom` operands are what turn `+`
-# into a runtime dispatch over strings, lists and tuples. PERF.md finding 10.
+# into a runtime dispatch over strings, lists and tuples. DESIGN.md#performance finding 10.
 #
 # Every shape below is one the new `ParamTupleElems` could get wrong:
 #

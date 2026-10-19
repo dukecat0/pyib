@@ -4,7 +4,7 @@
 The other three `fuzz_*` harnesses each fix one subsystem and vary its input:
 `fuzz_float_repr` varies a float, `fuzz_format_specs` varies a spec,
 `fuzz_int_overflow` varies an expression's magnitude. Nothing varied the
-*program*, and the argument for doing so is written down in TODO.md: every P0
+*program*, and the argument for doing so is written down in DESIGN.md#roadmap: every P0
 this project has had was found by probing shapes rather than by a test going
 red, because the test that would have gone red was one nobody had written. A
 generator writes the ones nobody would.

@@ -65,6 +65,7 @@ static BUILTIN_EXCEPTIONS: &[(&str, u64)] = &[
     ("AttributeError", EXC_CODE_EXCEPTION),
     ("EOFError", EXC_CODE_EXCEPTION),
     ("NotImplementedError", EXC_CODE_RUNTIME),
+    ("OSError", EXC_CODE_EXCEPTION),
 ];
 
 /// The names a program can write for a builtin exception class, `BaseException`
@@ -88,6 +89,12 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "",
         "'",
         "integer division or modulo by zero",
+        "ord() expected a character",
+        "chr() argument must be an integer",
+        "chr() arg not in range(0x110000)",
+        "cannot read file",
+        "binary arithmetic on bytes is not supported",
+        "'bytes' object does not support item assignment",
         "integer modulo by zero",
         "division by zero",
         "negative shift count",
@@ -117,6 +124,21 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "'frozenset' object has no attribute 'clear'",
         "'frozenset' object has no attribute 'update'",
         "substring not found",
+        "Tk Variable master must be a Tcl/Tk interpreter",
+        "integer argument required",
+        "separator must be str or None",
+        "empty separator",
+        "str.replace arguments must be str",
+        "list.count() takes exactly one argument",
+        " is not in list",
+        "tuple.index(x): x not in tuple",
+        "sequence method requires a list or tuple receiver",
+        "string method requires a string receiver",
+        "str search argument must be str",
+        "string method does not accept these keyword arguments",
+        "slice indices must be integers or None or have an __index__ method",
+        "str.expandtabs() tabsize must be an integer",
+        "Python int too large to convert to C int",
         "No active exception to reraise",
         "str.removeprefix() requires a string receiver",
         "str.removesuffix() requires a string receiver",
@@ -476,7 +498,7 @@ pub(crate) fn emit_new_exception_function<'ctx>(
     // A fresh row starts at generation 1, never 0, so every exception id has a
     // bit set above its index and an accessor that forgot to unpack one indexes
     // far off the end on the first exception rather than on some later reuse.
-    // The generator table does the same, and MEMORY.md records why.
+    // The generator table does the same, and DESIGN.md#memory records why.
     let fresh_gen_slot = emit_exc_field_ptr(state, state.exc_gens_ptr, fresh_id, "exc_fresh_gen")?;
     state
         .builder
@@ -501,7 +523,7 @@ pub(crate) fn emit_new_exception_function<'ctx>(
     id_phi.add_incoming(&[(&reused_id, reuse_end), (&fresh_id, fresh_end)]);
     let id = id_phi.as_basic_value().into_int_value();
 
-    // Invariant 3 in MEMORY.md. The threshold counts allocations, and this one
+    // Invariant 3 in DESIGN.md#memory. The threshold counts allocations, and this one
     // is made by the generated module rather than by the runtime, so nothing
     // else would count it -- and a sweep that never runs reclaims nothing,
     // which is exactly how the generator table measured before it did this.
@@ -1036,9 +1058,8 @@ pub(crate) fn emit_exception_attribute<'ctx>(
 }
 
 /// Raise a builtin exception with a fixed message from inside an emitted
-/// operation (a bad index, a missing key). Terminates the current block, then
-/// leaves the builder in a fresh unreachable-from-here block so the caller can
-/// keep emitting the non-raising path.
+/// operation (a bad index, a missing key). Terminates the current block; the
+/// caller must position the builder at a continuation before emitting more code.
 pub(crate) fn emit_raise_builtin<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &UnitState<'ctx>,
@@ -1807,13 +1828,13 @@ pub(crate) fn emit_restore_exception<'ctx>(
 /// Hand the row of the exception a handler just finished with back to its free
 /// list, and free the args tuple that was built with it.
 ///
-/// MEMORY.md's first open leak, and the mirror of `emit_new_exception_function`:
+/// DESIGN.md#memory's first open leak, and the mirror of `emit_new_exception_function`:
 /// the exception table is the *generated module's*, so a release is emitted
 /// rather than called. What is written here has to agree with `sweep_exceptions`
 /// in `runtime/collect.c`, the only other writer of this free list -- a negative
 /// code marks the row dead, the generation is bumped so an id issued against
 /// this occupant fails its check, and the row goes on the list whose head is
-/// biased by one. Order matters: bump, then push (MEMORY.md invariant 2).
+/// biased by one. Order matters: bump, then push (DESIGN.md#memory invariant 2).
 ///
 /// Emitted only at an `ExcHandled` that `escape::handled_exceptions` accepted,
 /// which is where the proof lives. Two things are deliberately *not* freed:
@@ -1844,7 +1865,7 @@ pub(crate) fn emit_release_handled_exception<'ctx>(
     let code = emit_exc_field(state, state.exc_codes_ptr, id, "handled_code")?;
     // Already on the free list. The analysis says this cannot happen; the check
     // is here for the same reason `pyib_str_release` has one, and it is the
-    // cheap half of MEMORY.md invariant 1 -- a row pushed twice would be handed
+    // cheap half of DESIGN.md#memory invariant 1 -- a row pushed twice would be handed
     // out twice, and two live instances sharing a row is a wrong answer rather
     // than a leak.
     let live = state
@@ -2243,4 +2264,26 @@ pub(crate) fn intern_cstr_global<'ctx>(
         .collect();
     global.set_initializer(&state.context.i8_type().const_array(&values));
     (global.as_pointer_value(), bytes.len())
+}
+
+/// A C helper reports an error without aborting, so Python handlers can catch it.
+pub(crate) fn emit_runtime_status_check<'ctx>(
+    state: &mut CompilerState<'ctx>, unit: &UnitState<'ctx>, instruction: &PyInstruction,
+    status: IntValue<'ctx>, expected: u64, code: u64, message: &str,
+) -> Result<(), String> {
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function for runtime status check".to_owned())?;
+    let failed = state.builder.build_int_compare(inkwell::IntPredicate::EQ, status,
+        state.i32_type.const_int(expected, false), "runtime_failed").map_err(builder_error)?;
+    let bad = state.context.append_basic_block(function, "runtime_error");
+    let ok = state.context.append_basic_block(function, "runtime_success");
+    state.builder.build_conditional_branch(failed, bad, ok).map_err(builder_error)?;
+    state.builder.position_at_end(bad);
+    if state.uses_exceptions {
+        emit_raise_builtin(state, unit, instruction, code, message)?;
+    } else {
+        emit_trap(state, message)?;
+    }
+    state.builder.position_at_end(ok);
+    Ok(())
 }

@@ -1,6 +1,6 @@
 # Reclaiming the value a local held when the local is reassigned.
 #
-# MEMORY.md's interprocedural case. `p = p.shifted(...)` in a loop allocates in
+# DESIGN.md#memory's interprocedural case. `p = p.shifted(...)` in a loop allocates in
 # the callee, returns it, and rebinds -- so the instance the previous iteration
 # held dies at the store. No region can take it: the loop's rollback happens
 # before the store and `p` is live across the header anyway, and the frame's

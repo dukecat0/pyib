@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 // is adding a row and an emitter; nothing else in the compiler has to learn
 // about it.
 //
-// See `STDLIB.md` at the repository root for the step-by-step version of that,
+// See `DESIGN.md#standard-library` at the repository root for the step-by-step version of that,
 // written for someone (or something) adding the next function.
 //
 // Only members with a well-defined answer for a *compiled binary* are exposed.
@@ -273,7 +273,7 @@ pub(crate) const fn target_platform() -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
-// The registry itself. One row per member; see STDLIB.md before adding to it.
+// The registry itself. One row per member; see DESIGN.md#standard-library before adding to it.
 // ---------------------------------------------------------------------------
 
 /// The `readline` surface, present only when the build found readline's
@@ -281,7 +281,7 @@ pub(crate) const fn target_platform() -> &'static str {
 /// whole table has to vanish on a machine without the library: the emitters
 /// call runtime functions whose bodies are stubs there, and a member that
 /// compiled against a stub would silently do nothing -- exactly the plausible
-/// wrong behaviour STDLIB.md's rule forbids.
+/// wrong behaviour DESIGN.md#standard-library's rule forbids.
 #[cfg(pyib_readline)]
 fn readline_members() -> Vec<StdlibMember> {
     vec![
@@ -664,7 +664,7 @@ fn build_registry() -> Vec<StdlibModule> {
         // backtracking has and this does not -- backreferences and lookaround
         // -- are refused by name rather than approximated.
         //
-        // `finditer` is absent for STDLIB.md's reason: CPython returns an
+        // `finditer` is absent for DESIGN.md#standard-library's reason: CPython returns an
         // iterator, and a list would be a different object the moment anything
         // printed it. `findall` covers what `finditer` is used for.
         module(
@@ -907,13 +907,14 @@ fn build_registry() -> Vec<StdlibModule> {
                 text("PARSER", "A..."),
             ],
         ),
-        // `tkinter` -- TKINTER.md Stage 2: options via dict, proper quoting,
+        // `tkinter` -- DESIGN.md#tkinter Stage 2: options via dict, proper quoting,
         // aliases bg/fg/bd. Unknown option is a compile error, which is
-        // STDLIB.md's rule.
+        // DESIGN.md#standard-library's rule.
         module(
             "tkinter",
             vec![
                 function("Tk", Arity::Exactly(0), TAG_WIDGET, emit_tk_new),
+                function("Tcl", Arity::Exactly(0), TAG_WIDGET, emit_tcl_new).with_lists(),
                 function("Label", Arity::Between(1, 1), TAG_WIDGET, emit_tk_label)
                     .with_dicts()
                     .keywords(&[
@@ -940,18 +941,18 @@ fn build_registry() -> Vec<StdlibModule> {
                         "width", "textvariable", "bg", "background", "fg", "foreground", "relief",
                         "borderwidth", "bd", "font", "show", "state", "justify",
                     ]),
-                function("StringVar", Arity::Between(0, 0), TAG_VAR, emit_stringvar_new)
-                    .with_dicts()
-                    .keywords(&["value"]),
-                function("IntVar", Arity::Between(0, 0), TAG_VAR, emit_stringvar_new)
-                    .with_dicts()
-                    .keywords(&["value"]),
-                function("DoubleVar", Arity::Between(0, 0), TAG_VAR, emit_stringvar_new)
-                    .with_dicts()
-                    .keywords(&["value"]),
-                function("BooleanVar", Arity::Between(0, 0), TAG_VAR, emit_stringvar_new)
-                    .with_dicts()
-                    .keywords(&["value"]),
+                function("StringVar", Arity::Between(0, 2), TAG_VAR, emit_stringvar_new)
+                    .with_dicts().with_lists()
+                    .keywords(&["master", "value"]),
+                function("IntVar", Arity::Between(0, 2), TAG_VAR, emit_stringvar_new)
+                    .with_dicts().with_lists()
+                    .keywords(&["master", "value"]),
+                function("DoubleVar", Arity::Between(0, 2), TAG_VAR, emit_stringvar_new)
+                    .with_dicts().with_lists()
+                    .keywords(&["master", "value"]),
+                function("BooleanVar", Arity::Between(0, 2), TAG_VAR, emit_stringvar_new)
+                    .with_dicts().with_lists()
+                    .keywords(&["master", "value"]),
                 function("Checkbutton", Arity::Between(1, 1), TAG_WIDGET, emit_checkbutton_new)
                     .with_dicts()
                     .keywords(&[

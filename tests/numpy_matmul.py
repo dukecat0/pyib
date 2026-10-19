@@ -53,3 +53,13 @@ print(result)
 def product(a, b):
     return a @ b
 print(product(np.array([1, 2]), np.array([3, 4])))
+
+# Large float64 contractions reach the optional BLAS backend in AOT and JIT.
+# Dyadic inputs make this independent of the backend's accumulation order.
+a = np.arange(2048.0).reshape(2, 32, 32) / 8.0
+b = np.ones((1, 32, 32)) / 4.0
+result = a @ b
+print(result.shape, result.strides, result.sum(), result[0][0][0])
+print(np.matmul(a, b, out=a) is a, a.sum())
+print((np.ones((33, 35)).T @ np.ones((33, 37))).sum())
+print(np.ones(32768) @ np.ones(32768))

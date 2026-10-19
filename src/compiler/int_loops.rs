@@ -23,7 +23,7 @@
 //! startup. `fadd` is not associative, so the same recurrence on `double` may
 //! not be reassociated, folded or vectorised by any pass, and 50M dependent
 //! four-cycle adds is what is left: ~70 ms against Codon's ~0 on this machine.
-//! PERF.md finding 9.
+//! DESIGN.md#performance finding 9.
 //!
 //! So the unit here is a **loop**, and the boundary is the loop's edges rather
 //! than a call. Everything the region carries lives in an `i64` alloca:

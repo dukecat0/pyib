@@ -1,7 +1,7 @@
 //! `re`, over the Thompson NFA in `runtime/regex.c`.
 //!
 //! Everything here is a call: the engine is a byte scan that builds strings and
-//! lists, which STDLIB.md says belongs in `runtime/` rather than in builder
+//! lists, which DESIGN.md#standard-library says belongs in `runtime/` rather than in builder
 //! calls. What the emitters add is the three things the runtime cannot do for
 //! itself.
 //!

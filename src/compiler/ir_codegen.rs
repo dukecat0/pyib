@@ -198,7 +198,7 @@ enum BuiltinMethod {
     /// `a.sum`, `a.mean`, `a.min`, `a.max`, `a.copy`, `a.reshape`.
     Array,
     NumpyDtype,
-    /// A Tk widget: `w.pack()`, `w.grid()`, `root.mainloop()`. `TKINTER.md`.
+    /// A Tk widget: `w.pack()`, `w.grid()`, `root.mainloop()`. `DESIGN.md#tkinter`.
     Widget,
     /// A Tk variable: `v.get()`/`v.set(x)`/`v.trace_add(...)`.
     Var,
@@ -285,6 +285,7 @@ fn emit_object_or_builtin_method<'ctx>(
         state.builder.position_at_end(block);
         push_value(state, scratch, receiver)?;
         emit(state, scratch)?;
+        if block_has_terminator(state) { return Ok(()); }
         let result = pop_value(state, scratch)?;
         state
             .builder
@@ -308,7 +309,20 @@ fn emit_object_or_builtin_method<'ctx>(
         emit_method_call(state, scratch, instruction, name, &owned, kw.as_deref(), None)
     })?;
     arm(state, scratch, builtin_bb, &mut |state, scratch| {
-        emit_builtin_method(state, scratch, instruction, name, kind, owned.clone())
+        if matches!(kind, BuiltinMethod::Str)
+            && kw.as_ref().is_some_and(|names| !names.is_empty())
+            && !string_keywords_supported(name, owned.len(), kw.as_deref().unwrap_or(&[]))
+        {
+            let message = "string method does not accept these keyword arguments";
+            let _ = pop_value(state, scratch)?;
+            if state.uses_exceptions {
+                emit_raise_builtin(state, scratch, instruction, EXC_CODE_TYPE, message)?;
+            } else {
+                emit_trap(state, message)?;
+            }
+            return Ok(());
+        }
+        emit_builtin_method(state, scratch, instruction, name, kind, owned.clone(), kw.as_deref().unwrap_or(&[]))
     })?;
 
     state.builder.position_at_end(merge_bb);
@@ -336,11 +350,12 @@ fn emit_builtin_method<'ctx>(
     name: &str,
     kind: BuiltinMethod,
     args: Vec<StackValueInfo<'ctx>>,
+    kwnames: &[String],
 ) -> Result<(), String> {
     match kind {
         BuiltinMethod::Shared => emit_shared_method(state, scratch, instruction, name, args),
         BuiltinMethod::List => emit_list_method(state, scratch, instruction, name, args),
-        BuiltinMethod::Str => emit_string_method(state, scratch, instruction, name, args),
+        BuiltinMethod::Str => emit_string_method(state, scratch, instruction, name, args, kwnames),
         BuiltinMethod::Dict => emit_dict_method(state, scratch, instruction, name, args),
         BuiltinMethod::Set => emit_set_method(state, scratch, instruction, name, args),
         BuiltinMethod::NumpyDtype => emit_numpy_dtype_method(state, scratch, instruction, name, args),
@@ -362,6 +377,12 @@ fn emit_builtin_method<'ctx>(
 /// runtime tag -- which it can only do if it knows which builtin emitter the
 /// other arm would be.
 ///
+fn string_keywords_supported(name: &str, argc: usize, names: &[String]) -> bool {
+    (name == "expandtabs" && argc == 1 && names == ["tabsize"])
+        || (matches!(name, "split" | "rsplit") && argc <= 2
+            && names.iter().all(|n| matches!(n.as_str(), "sep" | "maxsplit")))
+}
+
 /// `None` unless *this* call can be sent to a builtin emitter without knowing
 /// the receiver's type, which is a narrower question than "does a builtin have
 /// this name".
@@ -394,7 +415,13 @@ fn dispatchable_builtin(
     }
     // A class can define these names too. For an unsettled receiver, retain
     // both the class and string arms instead of calling the class on a string.
-    if matches!(name, "removeprefix" | "removesuffix") && argc == 1 {
+    if (matches!(name, "removeprefix" | "removesuffix") && argc == 1)
+        || (matches!(name, "casefold" | "isidentifier") && argc == 0)
+        || (name == "expandtabs" && argc <= 1)
+        || (matches!(name, "split" | "rsplit") && argc <= 2)
+        || (name == "replace" && (2..=3).contains(&argc))
+        || (matches!(name, "find" | "rfind" | "rindex") && (1..=3).contains(&argc))
+    {
         return Some(BuiltinMethod::Str);
     }
     let _ = state;
@@ -581,6 +608,7 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
     use ir::tags::Tag;
     match tag {
         Tag::Str => Some(TAG_STRING),
+        Tag::Bytes => Some(TAG_BYTES),
         Tag::List => Some(TAG_LIST),
         Tag::Tuple => Some(TAG_TUPLE),
         Tag::Dict => Some(TAG_DICT),
@@ -640,7 +668,7 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
 /// unit reading it. Without the split, `resolve_symbol` would qualify an
 /// already-qualified name and produce `__main__:shapes.base:Rect`, which matches
 /// nothing and would fall back for every cross-module reference.
-/// The composite marker bit in a Flag member's low half (ENUM.md Stage 4).
+/// The composite marker bit in a Flag member's low half (DESIGN.md#enums Stage 4).
 ///
 /// A declared member's index sits below it; a folded combination (`P.R |
 /// `P.W`) carries the *value bitmask* of its set members above it. That keeps
@@ -757,7 +785,7 @@ fn resolve_ir_name(state: &CompilerState<'_>, module: &str, name: &str) -> Strin
 /// The member value behind a compile-time enum constant of an `IntEnum` /
 /// `StrEnum` (or Flag family), with its kind.
 ///
-/// `ENUM.md` Stage 3: an `IntEnum`/`StrEnum` member *is* its value wherever a
+/// `DESIGN.md#enums` Stage 3: an `IntEnum`/`StrEnum` member *is* its value wherever a
 /// value is consumed -- arithmetic, concatenation, comparison against a bare
 /// number or string -- while a plain `Enum` member equals nothing but itself,
 /// so a plain member never unwraps and `Color.RED == 1` stays `False`. This
@@ -1220,6 +1248,8 @@ ir::Inst::GetIter { iterable, .. } => {
                         // names itself -- `mkdir(parents=True, exist_ok=True)`
                         // *only* takes them that way.
                         if !kwnames.is_empty()
+                            && !(matches!(kind, BuiltinMethod::Str)
+                                && string_keywords_supported(name, args.len(), kwnames))
                             && !matches!(
                                 kind,
                                 BuiltinMethod::Path
@@ -1502,7 +1532,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             return Err(format!("'{name}' read on a receiver that may be a {claimed:?}"));
                         }
                     }
-                    // Stage 0/1 of `ENUM.md` — a class-level constant (`class C: RED = 1`)
+                    // Stage 0/1 of `DESIGN.md#enums` — a class-level constant (`class C: RED = 1`)
                     // or an enum member (`class Color(Enum): RED = 1`) is reachable
                     // on a `Class` receiver and, via fallback, on an instance.
                     // The `Class` tag is not `could_be_object`, so the check below
@@ -1788,7 +1818,7 @@ ir::Inst::GetIter { iterable, .. } => {
                         ) || known_tag_of(tag).is_none()
                     };
                     // An enum class is a sequence for everything that walks it
-                    // (ENUM.md Stage 2): `GetIter` materialises its members.
+                    // (DESIGN.md#enums Stage 2): `GetIter` materialises its members.
                     let is_enum_arg = |arg: ir::ValueId| {
                         enum_receiver_class(state, func, arg).is_some()
                     };
@@ -1849,10 +1879,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             bad
                         ));
                     }
-                    if matches!(builtin, ir::Builtin::Ord) && tags.tag(args[0]) != ir::tags::Tag::Str {
-                        return Err(format!("ord() of a {:?}", tags.tag(args[0])));
-                    }
-                    if matches!(builtin, ir::Builtin::Chr | ir::Builtin::Hex)
+                    if matches!(builtin, ir::Builtin::Hex)
                         && !matches!(tags.tag(args[0]), ir::tags::Tag::Int | ir::tags::Tag::Bool)
                     {
                         return Err(format!(
@@ -2388,7 +2415,7 @@ pub(crate) fn unboxed_complexes_in(
 
 /// Which module globals are carried as two doubles rather than as a row id.
 ///
-/// COMPLEX.md, *the carrier*. The candidates are the names the whole-program
+/// DESIGN.md#complex-values, *the carrier*. The candidates are the names the whole-program
 /// join says only ever hold a `complex`; what this adds is the second condition,
 /// and it is a *whole-program* one because the representation is:
 ///
@@ -2689,7 +2716,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // **generator**'s frame outlives each step by construction: a value the
     // analysis calls frame-local is still reachable from a local after the next
     // resume, so freeing at the step's return would be a use-after-free. Both
-    // are exclusions of the region, not of the analysis -- see MEMORY.md.
+    // are exclusions of the region, not of the analysis -- see DESIGN.md#memory.
     // The `enumerate`/`zip` calls this function consumes directly as a `for`
     // target, found by the pre-scan in `enumerate_index_loops`. A call that
     // qualifies is never built: the loop below iterates its (already
@@ -2699,7 +2726,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     // The complex values whose readers all take the two parts, so no row is
     // built for them at all -- see `unboxed_complexes`.
     let unboxed_complex = unboxed_complexes_in(state, module, func, tags);
-    // Where a finished handler may hand its exception's row back. MEMORY.md's
+    // Where a finished handler may hand its exception's row back. DESIGN.md#memory's
     // first open leak; `escape::handled_exceptions` carries the proof.
     let released_exceptions =
         ir::escape::handled_exceptions(func, tags, receivers, keeps_exceptions);
@@ -2725,7 +2752,7 @@ pub(crate) fn emit_func_from_ir<'ctx>(
     scratch.integer_ops = spec.integer_ops.clone();
 
     // The loops in this function that can run on `i64` even where the function
-    // as a whole cannot -- `int_loops`, and PERF.md finding 9. Planned before
+    // as a whole cannot -- `int_loops`, and DESIGN.md#performance finding 9. Planned before
     // the blocks exist, because the plan is what decides whose parameters get
     // tagged phis: a region carries its own in allocas instead.
     let int_regions = int_loops::plan(func, tags, &for_iter_call, module, global_tags);
@@ -2978,7 +3005,21 @@ pub(crate) fn emit_func_from_ir<'ctx>(
             state.uses_objects(),
         );
         let mut dict_indices = HashMap::new();
+        let array_fusions = if state.new_optimizations && !func.is_generator && block.handler.is_none() {
+            ir::numpy_fusion::plan(&block.insts, |value| tags.tag(value), block.term.used_values())
+        } else { HashMap::new() };
+        let fused_products: HashSet<_> = array_fusions.values().map(|plan| plan.multiply_at).collect();
         for (at, inst) in block.insts.iter().enumerate() {
+            if fused_products.contains(&at) { continue; }
+            if let Some(plan) = array_fusions.get(&at) {
+                let array = lookup(&values, plan.array, &func.name)?;
+                let scale = lookup(&values, plan.scale, &func.name)?;
+                let addend = lookup(&values, plan.addend, &func.name)?;
+                let result = emit_array_scale_add(state, array, scale, addend)?;
+                region.track(state, plan.dst, result)?;
+                values.insert(plan.dst, result);
+                continue;
+            }
             // Only direct module calls grant collection in the callee. Other
             // call paths may have unenumerated function or C runtime frames.
             let root_call = state.function_gc
@@ -3267,7 +3308,7 @@ fn loop_body_blocks(func: &ir::Func, header: ir::BlockId) -> BTreeSet<ir::BlockI
 /// `pyib_gc_allocated` has grown past the threshold, and `collect()` is
 /// reachable from nowhere else. So a loop with neither can never collect: its
 /// safepoint is two opaque calls that cannot fire, and omitting it lets LLVM
-/// fold, hoist and vectorise the body whole. PERF.md finding 1.
+/// fold, hoist and vectorise the body whole. DESIGN.md#performance finding 1.
 fn loop_can_allocate(func: &ir::Func, tags: &ir::tags::TagInfo, header: ir::BlockId) -> bool {
     loop_body_blocks(func, header).iter().any(|block| {
         let block = &func.blocks[block.0 as usize];
@@ -3353,7 +3394,7 @@ fn inst_can_allocate(tags: &ir::tags::TagInfo, inst: &ir::Inst) -> bool {
         // its safepoint, and the safepoint's opaque calls pinned the
         // accumulator in memory: a store and a load per iteration where a
         // register would do. Finding 1's whole mechanism, still firing on the
-        // most ordinary loop there is. PERF.md finding 14.
+        // most ordinary loop there is. DESIGN.md#performance finding 14.
         ir::Inst::Bin { dst, lhs, rhs, .. } => {
             !matches!(
                 tags.tag(*dst),
@@ -3520,7 +3561,7 @@ fn live_across_is_only_parameters(func: &ir::Func, header: ir::BlockId) -> bool 
 /// nothing pushed to. What is left in the common case is a load, a compare and
 /// a branch that is not taken.
 ///
-/// PERF.md finding 1 names this as the weaker fallback and takes the stronger
+/// DESIGN.md#performance finding 1 names this as the weaker fallback and takes the stronger
 /// one instead: drop the safepoint entirely from a loop whose body cannot
 /// allocate. That is `loop_can_allocate`, and it still runs first. This is for
 /// the loops it leaves behind -- the ones that *can* allocate, and so pay in
@@ -3804,7 +3845,7 @@ fn frame_region<'ctx>(
 
 /// This frame's region: where it started, and which allocations belong to it.
 ///
-/// MEMORY.md Layer 0. `mark` is the value `pyib_region_enter` returned in the
+/// DESIGN.md#memory Layer 0. `mark` is the value `pyib_region_enter` returned in the
 /// entry block, which dominates every `Return`, so no alloca is needed to carry
 /// it. `None` means this unit has no region at all -- see `frame_region` for
 /// the two kinds that do not.
@@ -3847,7 +3888,7 @@ impl<'ctx> FrameRegion<'ctx> {
             return Ok(());
         }
         // A container the analysis proved owns its elements is tracked by the
-        // door that frees them too. MEMORY.md's second open leak, and
+        // door that frees them too. DESIGN.md#memory's second open leak, and
         // `escape::deep_owned` is the whole of the proof -- the difference here
         // is one call.
         if self.deep_owned.contains(&dst) {
@@ -3874,7 +3915,7 @@ impl<'ctx> FrameRegion<'ctx> {
 
     /// Release what a local holds, immediately before it is overwritten.
     ///
-    /// The whole of MEMORY.md's interprocedural case, and the only reclamation
+    /// The whole of DESIGN.md#memory's interprocedural case, and the only reclamation
     /// in the compiler that is not a region: `p = p.shifted(...)` kills the
     /// instance `p` held at the store, which is neither the end of the
     /// iteration (the loop rolls back before the store, and `p` is live across
@@ -4365,18 +4406,18 @@ fn emit_inst<'ctx>(
                 values.insert(*dst, result);
                 return Ok(());
             }
-            // Stage 0/1 of `ENUM.md` — `class C: RED = 1` then `C.RED`, or
+            // Stage 0/1 of `DESIGN.md#enums` — `class C: RED = 1` then `C.RED`, or
             // `class Color(Enum): RED = 1` then `Color.RED`. The receiver is
             // `Tag::Class` (a `ClassRef` value). For a plain class the member is a
             // `class_const`; for an `Enum` it is a packed `TAG_ENUM` value.
             // `Top`/`Bottom` must also be considered — a class loaded from a
-            // module global is `Top` until the global fixpoint settles (ENUM.md
+            // module global is `Top` until the global fixpoint settles (DESIGN.md#enums
             // Stage 0 checklist, item 3).
             if matches!(
                 tags.tag(*obj),
                 ir::tags::Tag::Class | ir::tags::Tag::Top | ir::tags::Tag::Bottom
             ) {
-                // `Color.__members__` (ENUM.md Stage 2): every member and alias
+                // `Color.__members__` (DESIGN.md#enums Stage 2): every member and alias
                 // name in class-body order, as a fresh list of strings.
                 if name == "__members__" {
                     if let Some(enum_cls) =
@@ -4759,7 +4800,7 @@ fn emit_inst<'ctx>(
                 return Ok(());
             }
             // Flag algebra, before the value-unwrap below would flatten both
-            // sides to plain ints and lose the tag (ENUM.md Stage 4): `P.R |
+            // sides to plain ints and lose the tag (DESIGN.md#enums Stage 4): `P.R |
             // P.W` folds to a composite pseudo-member whose payload carries
             // the mask, so `is` stays one compare and repr still knows the
             // bits to name.
@@ -4781,7 +4822,7 @@ fn emit_inst<'ctx>(
             // modulo. `.format()` was unaffected because its template is the
             // receiver, which is still pushed by `push_value`.
             //
-            // ENUM.md Stage 3 first: an `IntEnum`/`StrEnum` member unwraps to
+            // DESIGN.md#enums Stage 3 first: an `IntEnum`/`StrEnum` member unwraps to
             // its value for arithmetic (`P.LOW + 1`, `P.HIGH - P.LOW`,
             // `S.A + "!"`). Unwrapping here -- before the push -- means every
             // existing numeric and string path runs unchanged.
@@ -4968,7 +5009,7 @@ fn emit_inst<'ctx>(
                 );
                 return Ok(());
             }
-            // Flag equality against a bare number (ENUM.md Stage 4):
+            // Flag equality against a bare number (DESIGN.md#enums Stage 4):
             // an IntFlag member *is* an int, so `Q.A == 1` and `qab == 3`
             // compare the bits numerically -- but a plain `Flag` member
             // equals nothing but itself, so only IntFlag folds here.
@@ -5059,7 +5100,7 @@ fn emit_inst<'ctx>(
             // on a set fell through to the runtime dispatch, which knows
             // sequences and dicts and answered `False`.
             //
-            // `x in Color` for a non-flag enum (ENUM.md Stage 2): Python 3.12
+            // `x in Color` for a non-flag enum (DESIGN.md#enums Stage 2): Python 3.12
             // answers it two ways -- identity, so an equal-valued member of
             // *another* enum is out, or a value equal to some canonical
             // member's value, which is why `1 in Color` is True. The first is
@@ -5163,7 +5204,7 @@ fn emit_inst<'ctx>(
             }
             // Runtime member values: a payload that reached a global or a list
             // has no compile-time constant to fold (`m in rw`, `rw == 3`), so
-            // the registered tables answer instead (ENUM.md Stage 4).
+            // the registered tables answer instead (DESIGN.md#enums Stage 4).
             //
             // Containment is a bit test between two masks; a non-member lhs
             // reads -1 and stays out. Equality against a bare number folds
@@ -5342,7 +5383,7 @@ fn emit_inst<'ctx>(
                     }
                 }
             }
-            // ENUM.md Stage 3, equality and ordering: an `IntEnum`/`StrEnum`
+            // DESIGN.md#enums Stage 3, equality and ordering: an `IntEnum`/`StrEnum`
             // member compares by its *value* against a non-member (`P.LOW ==
             // 1`, `S.A == "a"`, `P.LOW < P.HIGH`). Unwrap only when the other
             // side is not itself an enum member -- two members of a plain
@@ -5463,7 +5504,7 @@ fn emit_inst<'ctx>(
                 return Ok(());
             }
             // `~flag` inverts within the bits the class claims, folding to a
-            // composite (ENUM.md Stage 4): `~P.R` is `<P.W|X: 6>`.
+            // composite (DESIGN.md#enums Stage 4): `~P.R` is `<P.W|X: 6>`.
             if *op == ir::UnOp::Invert {
                 if let Some((qual, bits)) = enum_flag_const(state, operand) {
                     let claimed = enum_flag_claimed_bits(state, &qual);
@@ -5584,7 +5625,7 @@ fn emit_inst<'ctx>(
             }
             let container_value = lookup(values, *container, &func.name)?;
             let index_value = lookup(values, *index, &func.name)?;
-            // `Color["RED"]`: lookup by name on an enum class (ENUM.md Stage
+            // `Color["RED"]`: lookup by name on an enum class (DESIGN.md#enums Stage
             // 2). A compile-time string constant folds to the packed id; a
             // runtime string would need a probe chain over every name, which
             // this refuses by shape rather than emitting.
@@ -5782,7 +5823,7 @@ fn emit_inst<'ctx>(
             // analysis never saw it and no region will ever free it. That made
             // `{i, i + 1, i + 2}` in a loop inside a function leak the list
             // forever: 124 B/iter, the largest of the shapes probed for
-            // MEMORY.md's *Untracked intermediates*. Released here rather than
+            // DESIGN.md#memory's *Untracked intermediates*. Released here rather than
             // tracked because the proof is local and complete --
             // `pyib_set_from_list` copies each member and keeps nothing.
             state
@@ -5908,7 +5949,7 @@ fn emit_inst<'ctx>(
                 values.insert(*dst, value);
                 return Ok(());
             }
-            // An enum class iterates its canonical members (ENUM.md Stage 2):
+            // An enum class iterates its canonical members (DESIGN.md#enums Stage 2):
             // materialise them once as a list of packed `TAG_ENUM` values and
             // the counted loop below runs unchanged. Aliases are not in it,
             // which is the same answer `len(Color)` gives.
@@ -5916,7 +5957,7 @@ fn emit_inst<'ctx>(
                 value = emit_enum_members_list(state, &enum_cls)?;
             }
             // An enum *value* — a composite like `P.R | P.W` most often —
-            // iterates one single per set bit (ENUM.md Stage 4). The class is
+            // iterates one single per set bit (DESIGN.md#enums Stage 4). The class is
             // only known at runtime, so the registry answers.
             if tags.tag(*iterable) == ir::tags::Tag::Enum {
                 let list = state
@@ -6098,7 +6139,7 @@ fn emit_inst<'ctx>(
             let instruction = placeholder_instruction("CALL", 0);
             match method_kind(state, tags.tag(*obj), name) {
                 Some(BuiltinMethod::Str) => {
-                    emit_string_method(state, scratch, &instruction, name, bound)?
+                    emit_string_method(state, scratch, &instruction, name, bound, kwnames)?
                 }
                 // `count`/`index` on a receiver whose type only the runtime
                 // knows: one emitter, branching on the tag.
@@ -6319,7 +6360,7 @@ fn emit_inst<'ctx>(
         ir::Inst::Construct { dst, class, args, kwnames } => {
             let qualname = resolve_ir_name(state, &scratch.module, class);
             // `Color(1)` on an enum class is lookup by value, not construction
-            // (ENUM.md Stage 2). One positional argument; anything else is a
+            // (DESIGN.md#enums Stage 2). One positional argument; anything else is a
             // refusal naming the shape.
             if state.is_enum(&qualname) {
                 if !kwnames.is_empty() || args.len() != 1 {
@@ -6823,7 +6864,7 @@ fn emit_inst<'ctx>(
                             // An enum class walked by any of these builtins
                             // (`list(Color)`, `sorted(Color)`, `sum(...)`)
                             // materialises its canonical members first -- the
-                            // same list `GetIter` builds (ENUM.md Stage 2).
+                            // same list `GetIter` builds (DESIGN.md#enums Stage 2).
                             (Some(TAG_CLASS), _)
                                 if enum_receiver_class(state, func, *arg_id).is_some() =>
                             {
@@ -6837,7 +6878,7 @@ fn emit_inst<'ctx>(
                                 })
                             }
                             // An enum *value* — a composite, usually — walks
-                            // as its set-bit singles (ENUM.md Stage 4).
+                            // as its set-bit singles (DESIGN.md#enums Stage 4).
                             (Some(TAG_ENUM), _) => {
                                 let list = state
                                     .builder
@@ -6892,7 +6933,7 @@ fn emit_inst<'ctx>(
                     // `print` evaluates to None.
                     none_value(state)
                 }
-                // `len(Color)` is the canonical member count (ENUM.md Stage 2):
+                // `len(Color)` is the canonical member count (DESIGN.md#enums Stage 2):
                 // aliases never count, which is the property that separates
                 // this from one table holding every name.
                 ir::Builtin::Len
@@ -6954,7 +6995,7 @@ fn emit_inst<'ctx>(
                 }
                 // `str(member)` where the member's payload reached runtime
                 // (`str(rw)` on a composite held in a global): the registered
-                // tables answer, kind-aware (ENUM.md Stages 3-4).
+                // tables answer, kind-aware (DESIGN.md#enums Stages 3-4).
                 ir::Builtin::Str if bound[0].known_tag == Some(TAG_ENUM) => {
                     let id = state
                         .builder
@@ -6973,7 +7014,7 @@ fn emit_inst<'ctx>(
                         .into_float_value();
                     RuntimeValue::new(id, tag_const(state, TAG_STRING))
                 }
-                // `str(Color.RED)` is `Color.RED` (ENUM.md Stage 1): fold the
+                // `str(Color.RED)` is `Color.RED` (DESIGN.md#enums Stage 1): fold the
                 // packed id to its text, the same way `print` does.
                 ir::Builtin::Str
                     if folded_enum_text(state, bound[0].runtime, false).is_some() =>
@@ -7537,27 +7578,24 @@ fn emit_inst<'ctx>(
                 }
                 // `ord(s)` / `chr(i)` / `hex(i)`: character code, one-character
                 // string, and the `0x` rendering -- each one runtime function.
-                ir::Builtin::Ord => {
-                    let out = state
-                        .builder
-                        .build_call(state.rt.get("pyib_str_ord"), &[bound[0].runtime.payload().into()], "str_ord")
-                        .map_err(builder_error)?
-                        .try_as_basic_value()
-                        .basic()
-                        .ok_or_else(|| "pyib_str_ord returned void".to_owned())?
-                        .into_float_value();
-                    RuntimeValue::new(out, tag_const(state, TAG_INT))
-                }
-                ir::Builtin::Chr => {
-                    let out = state
-                        .builder
-                        .build_call(state.rt.get("pyib_str_chr"), &[bound[0].runtime.payload().into()], "str_chr")
-                        .map_err(builder_error)?
-                        .try_as_basic_value()
-                        .basic()
-                        .ok_or_else(|| "pyib_str_chr returned void".to_owned())?
-                        .into_float_value();
-                    RuntimeValue::new(out, tag_const(state, TAG_STRING))
+                ir::Builtin::Ord | ir::Builtin::Chr => {
+                    let error_slot = entry_alloca(state, state.i32_type, "character_error")?;
+                    let is_chr = matches!(builtin, ir::Builtin::Chr);
+                    let out = state.builder.build_call(
+                        state.rt.get("pyib_char_checked"),
+                        &[bound[0].runtime.payload().into(), bound[0].runtime.tag().into(),
+                          state.i32_type.const_int(is_chr as u64, false).into(), error_slot.into()],
+                        "character_checked",
+                    ).map_err(builder_error)?.try_as_basic_value().basic()
+                        .ok_or_else(|| "pyib_char_checked returned void".to_owned())?.into_float_value();
+                    let error = state.builder.build_load(state.i32_type, error_slot, "character_status")
+                        .map_err(builder_error)?.into_int_value();
+                    let instruction = placeholder_instruction("CALL", 0);
+                    emit_runtime_status_check(state, scratch, &instruction, error, 1, EXC_CODE_TYPE,
+                        if is_chr { "chr() argument must be an integer" } else { "ord() expected a character" })?;
+                    emit_runtime_status_check(state, scratch, &instruction, error, 2, EXC_CODE_VALUE,
+                        "chr() arg not in range(0x110000)")?;
+                    RuntimeValue::new(out, tag_const(state, if is_chr { TAG_STRING } else { TAG_INT }))
                 }
                 ir::Builtin::Hex => {
                     let out = state
@@ -8014,7 +8052,7 @@ fn emit_inst<'ctx>(
             let previous = lookup(values, *previous, &func.name)?;
             store_exc_type(state, state.i32_type.const_zero())?;
             // The handler finished, and at the sites `handled_exceptions`
-            // accepted that is where the instance dies -- MEMORY.md's first
+            // accepted that is where the instance dies -- DESIGN.md#memory's first
             // open leak. The set is a program *point* rather than a value,
             // because what the release names is the runtime's
             // currently-handled slot; the proof that nothing else names it is

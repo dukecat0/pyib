@@ -29,7 +29,6 @@
  */
 
 #include <fenv.h>
-#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -37,11 +36,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__unix__) || defined(__APPLE__)
-#include <dlfcn.h>
-#endif
-
 #include "arrays.h"
+#include "numpy_blas.h"
 #include "pyib_id.h"
 #include "shortest_float.h"
 
@@ -55,6 +51,7 @@ extern int32_t pyib_gc_allocated;
  * and checked against numpy on its own, before it is wired into the runtime. */
 #define array_alloc(bytes) malloc(bytes)
 #define array_free(pointer) free(pointer)
+
 
 /* The internal layer, in row indices and `int64_t` extents. Declared here
  * rather than in arrays.h because nothing outside this file calls it: the
@@ -176,13 +173,23 @@ static int32_t array_fresh_row(void) {
     }
     pyib_array_gens[id] = 0;
     pyib_next_array_id = id + 1;
-    /* Counted like every other allocation, or a program that allocates nothing
-     * but arrays never reaches the threshold and never collects. */
-    pyib_gc_allocated++;
     return id;
 }
 
+/* Large buffers must reach the next compiler-placed safepoint well before
+ * 4096 multi-megabyte arrays accumulate. One additional allocation unit per
+ * 4 KiB gives the collector's minimum budget about 16 MiB of array storage.
+ * Charge recycled rows too; retaining a view never charges its shared buffer.
+ * Collection itself cannot run here: intermediate operands are not roots yet.
+ */
+static void array_allocation_debt(size_t units) {
+    int32_t room = INT32_MAX - 1 - pyib_gc_allocated;
+    if (room <= 0 || units >= (size_t)room) pyib_gc_allocated = INT32_MAX - 1;
+    else pyib_gc_allocated += (int32_t)units;
+}
+
 static int32_t array_take_row(void) {
+    array_allocation_debt(1);
     int32_t id = array_free_head;
     if (id >= 0) {
         array_free_head = array_links[id];
@@ -262,6 +269,8 @@ static int32_t array_new_shape_at(int32_t dtype, int32_t ndim, const int64_t *sh
     size_t bytes = (size_t)size * array_item_size(dtype);
     array_data[id] = array_alloc(bytes ? bytes : 1);
     if (!array_data[id]) array_fail("array: out of memory");
+    /* The descriptor has already charged one unit. Only the payload is new. */
+    array_allocation_debt(bytes / 4096);
     return id;
 }
 
@@ -1049,7 +1058,10 @@ static const int64_t *operand_i64(int32_t id, int64_t count, void **owned) {
  * once the operator is a constant, which it is at every use here. */
 #define ARRAY_MAP(TYPE, EXPR)                                                      \
     do {                                                                           \
-        if (!a_scalar && !b_scalar) {                                              \
+        if (a_scalar && b_scalar) {                                                \
+            TYPE x = a[0], y = b[0];                                               \
+            for (int64_t i = 0; i < n; i++) out[i] = EXPR;                         \
+        } else if (!a_scalar && !b_scalar) {                                       \
             for (int64_t i = 0; i < n; i++) {                                      \
                 TYPE x = a[i];                                                     \
                 TYPE y = b[i];                                                     \
@@ -1099,6 +1111,35 @@ static void binop_f64(double *restrict out, const double *a, const double *b, in
         array_fail("array: unknown elementwise operator");
         break;
     }
+}
+
+/* A one-dimensional view needs only its signed stride. Reading it directly
+ * avoids two full-size gather buffers for e.g. a[::2] + b[::2]. A zero stride
+ * broadcasts a scalar; out remains disjoint even when the inputs overlap. */
+static void binop_strided_f64(double *restrict out, const double *a, const double *b,
+                              int64_t n, int64_t astep, int64_t bstep, int32_t op) {
+#define STRIDED_MAP(OP) \
+    for (int64_t i = 0; i < n; i++) \
+        out[i] = apply_f64(OP, a[i * astep], b[i * bstep]);
+    switch (op) {
+    case PYIB_OP_ADD: STRIDED_MAP(PYIB_OP_ADD); break;
+    case PYIB_OP_SUB: STRIDED_MAP(PYIB_OP_SUB); break;
+    case PYIB_OP_MUL: STRIDED_MAP(PYIB_OP_MUL); break;
+    case PYIB_OP_TRUEDIV: STRIDED_MAP(PYIB_OP_TRUEDIV); break;
+    case PYIB_OP_FLOORDIV: STRIDED_MAP(PYIB_OP_FLOORDIV); break;
+    case PYIB_OP_POW: STRIDED_MAP(PYIB_OP_POW); break;
+    default: array_fail("array: unknown elementwise operator");
+    }
+#undef STRIDED_MAP
+}
+
+static void binary_vector_f64(double *out, int32_t a, int32_t b, int64_t size, int32_t op) {
+    if (!size) return;
+    binop_strided_f64(out,
+        (const double *)array_data[a] + array_offsets[a],
+        (const double *)array_data[b] + array_offsets[b], size,
+        array_size_at(a) == 1 ? 0 : array_strides[a][0],
+        array_size_at(b) == 1 ? 0 : array_strides[b][0], op);
 }
 
 /* True division and the comparisons never arrive here -- both fix the result
@@ -1157,6 +1198,42 @@ static void binop_bool(uint8_t *restrict out, const double *a, const double *b, 
     }
 }
 
+/* Dense operands only need broadcast bookkeeping once per inner row. Equal
+ * shapes and scalar operands collapse to one call over the entire buffer.
+ * The destination must be disjoint from both inputs (binop_f64 uses restrict). */
+static void binary_dense_f64(double *out, int32_t a, int32_t b, int32_t rank,
+                             const int64_t *shape, int64_t size, int32_t op) {
+    if (!size) return;
+    const double *x = (const double *)array_data[a] + array_offsets[a];
+    const double *y = (const double *)array_data[b] + array_offsets[b];
+    int64_t as = array_size_at(a), bs = array_size_at(b);
+    if ((as == size || as == 1) && (bs == size || bs == 1)) {
+        binop_f64(out, x, y, size, as == 1, bs == 1, op);
+        return;
+    }
+    int64_t inner = rank ? shape[rank - 1] : 1;
+    bool ax = !array_ndims[a] || array_shapes[a][array_ndims[a] - 1] == 1;
+    bool bx = !array_ndims[b] || array_shapes[b][array_ndims[b] - 1] == 1;
+    int64_t astep[PYIB_ARRAY_MAX_NDIM] = {0}, bstep[PYIB_ARRAY_MAX_NDIM] = {0};
+    int64_t coordinates[PYIB_ARRAY_MAX_NDIM] = {0}, ai = 0, bi = 0;
+    for (int32_t axis = 0; axis < rank - 1; axis++) {
+        int32_t aa = axis - (rank - array_ndims[a]), ba = axis - (rank - array_ndims[b]);
+        if (aa >= 0 && array_shapes[a][aa] != 1) astep[axis] = array_strides[a][aa];
+        if (ba >= 0 && array_shapes[b][ba] != 1) bstep[axis] = array_strides[b][ba];
+    }
+    for (int64_t start = 0; start < size; start += inner) {
+        binop_f64(out + start, x + ai, y + bi, inner, ax, bx, op);
+        /* Advance outer coordinates once per row, with no integer division. */
+        for (int32_t axis = rank - 2; axis >= 0; axis--) {
+            ai += astep[axis]; bi += bstep[axis];
+            if (++coordinates[axis] < shape[axis]) break;
+            ai -= coordinates[axis] * astep[axis];
+            bi -= coordinates[axis] * bstep[axis];
+            coordinates[axis] = 0;
+        }
+    }
+}
+
 /* `left op right`.
  *
  * What this used to be was a loop over the flat index with three tests in it --
@@ -1207,6 +1284,16 @@ static int32_t array_binop_at(int32_t left, int32_t right, int32_t op) {
     int32_t out = array_new_shape_at(dtype, ndim, shape);
     array_scalars[out] = ndim == 0;
     int64_t size = array_size_at(out);
+    if (dtype == PYIB_DTYPE_F64 && array_dtypes[left] == PYIB_DTYPE_F64 &&
+        array_dtypes[right] == PYIB_DTYPE_F64 && array_is_dense(left) && array_is_dense(right)) {
+        binary_dense_f64(array_data[out], left, right, ndim, shape, size, op);
+        return out;
+    }
+    if (dtype == PYIB_DTYPE_F64 && array_dtypes[left] == PYIB_DTYPE_F64 &&
+        array_dtypes[right] == PYIB_DTYPE_F64 && ndim == 1) {
+        binary_vector_f64(array_data[out], left, right, size, op);
+        return out;
+    }
     /* Exactly the old `left_size == 1 ? 0 : i`, decided once. */
     bool a_scalar = array_size_at(left) == 1;
     bool b_scalar = array_size_at(right) == 1;
@@ -1345,6 +1432,23 @@ static bool same_kind_cast(int32_t from, int32_t to) {
     return to != PYIB_DTYPE_BOOL;
 }
 
+/* Expand the shared catalog with the opcode outside the loop so contiguous
+ * real-valued ufuncs can vectorize without per-element dtype/shape dispatch. */
+static void unary_strided_f64(double *restrict out, const double *source, int64_t size,
+                              int64_t step, int32_t op) {
+    switch (op) {
+#define NUMPY_UNARY_OP(symbol, code, name, policy, real, integral) \
+    case code: \
+        for (int64_t i = 0; i < size; i++) { double value = source[i * step]; out[i] = (real); } \
+        return;
+#define NUMPY_UNARY_ALIAS(name, symbol)
+#include "numpy_unary.def"
+#undef NUMPY_UNARY_OP
+#undef NUMPY_UNARY_ALIAS
+    default: array_fail("array: unknown unary operator");
+    }
+}
+
 static int32_t ufunc_into_at(int32_t id, int32_t right, int32_t op, int32_t destination, int32_t mask) {
     int32_t dtype = right < 0 ? unary_dtype(array_dtypes[id], op) : binary_dtype(array_dtypes[id], array_dtypes[right], op);
     int32_t ndim = 0;
@@ -1364,10 +1468,47 @@ static int32_t ufunc_into_at(int32_t id, int32_t right, int32_t op, int32_t dest
             if (array_shapes[destination][axis] != shape[axis]) array_fail("numpy: out shape does not match the broadcast shape");
         }
     }
+    validate_shape_capacity(dtype, ndim, shape);
+    int64_t size = 1;
+    for (int32_t axis = 0; axis < ndim; axis++) size *= shape[axis];
+    /* The Python bridge represents default where=True as a bool scalar. Its
+     * shape has already participated in broadcasting, so it is safe to lift
+     * the one mask value out of the loop as well. */
+    bool unmasked = mask < 0 || (array_size_at(mask) == 1 && array_get_at(mask, 0) != 0);
+    bool dense = unmasked && dtype == PYIB_DTYPE_F64 &&
+        array_dtypes[id] == PYIB_DTYPE_F64 && (array_is_dense(id) || ndim == 1) &&
+        (right >= 0 ? array_dtypes[right] == PYIB_DTYPE_F64 && (array_is_dense(right) || ndim == 1)
+                    : array_size_at(id) == size) &&
+        (destination < 0 || (array_dtypes[destination] == PYIB_DTYPE_F64 && array_is_dense(destination)));
+    if (dense) {
+        /* Views of one buffer conservatively retain snapshot semantics. Only
+         * independently owned storage may bypass the temporary allocation. */
+        bool direct = destination >= 0 && array_data[destination] != array_data[id] &&
+            (right < 0 || array_data[destination] != array_data[right]);
+        int32_t result = direct ? destination : array_new_shape_at(dtype, ndim, shape);
+        double *target = (double *)array_data[result] + array_offsets[result];
+        fenv_t environment;
+        if (feholdexcept(&environment) != 0) array_fail("array: cannot inspect floating-point status");
+        if (right >= 0) {
+            if (array_is_dense(id) && array_is_dense(right))
+                binary_dense_f64(target, id, right, ndim, shape, size, op);
+            else binary_vector_f64(target, id, right, size, op);
+        } else unary_strided_f64(target, (const double *)array_data[id] + array_offsets[id],
+                                size, array_is_dense(id) ? 1 : array_strides[id][0], op);
+        int raised = fetestexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
+        (void)fesetenv(&environment);
+        if (raised) array_fail("array: floating-point warnings from a NumPy ufunc are not supported");
+        if (destination < 0) { array_scalars[result] = ndim == 0; return result; }
+        if (!direct) {
+            memcpy((double *)array_data[destination] + array_offsets[destination], target, (size_t)size * sizeof(double));
+            pyib_array_release(array_id_of(result));
+        }
+        return destination;
+    }
     /* Compute a temporary before touching out: overlapping input/output/mask
      * views cannot change a later read. Masked-off kernels never execute. */
     int32_t result = array_new_shape_at(dtype, ndim, shape);
-    int64_t size = array_size_at(result);
+    size = array_size_at(result);
     memset(array_data[result], 0, (size_t)size * array_item_size(dtype));
     uint8_t *selected = array_alloc((size_t)(size ? size : 1));
     if (selected == NULL) array_fail("array: out of memory");
@@ -1669,6 +1810,46 @@ double pyib_array_binop(double left, double right, int32_t op) {
     return array_value(array_binop_at(array_index(left), array_index(right), op));
 }
 
+/* The compiler proves the multiply's result is unobserved and no side effects
+ * intervene. Runtime dtype/layout checks retain the eager path when precision
+ * changes between operations (notably float16 with weak Python scalars). */
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("fp-contract=off")))
+#endif
+double pyib_array_scale_add(double source, double scale, double addend) {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+    int32_t a = array_index(source), b = array_index(addend);
+    int32_t rank = array_ndims[a];
+    if (array_dtypes[a] == PYIB_DTYPE_F64 && array_dtypes[b] == PYIB_DTYPE_F64 &&
+        array_ndims[b] == rank && !memcmp(array_shapes[a], array_shapes[b], (size_t)rank * sizeof(int64_t)) &&
+        ((array_is_dense(a) && array_is_dense(b)) || rank == 1)) {
+        int32_t result = array_new_shape_at(PYIB_DTYPE_F64, rank, array_shapes[a]);
+        const double *x = (const double *)array_data[a] + array_offsets[a];
+        const double *y = (const double *)array_data[b] + array_offsets[b];
+        double *restrict out = array_data[result];
+        int64_t size = array_size_at(result);
+        int64_t astep = array_is_dense(a) ? 1 : array_strides[a][0];
+        int64_t bstep = array_is_dense(b) ? 1 : array_strides[b][0];
+        /* Separate rounding is part of NumPy's eager multiply/add semantics. */
+        for (int64_t i = 0; i < size; i++) {
+            double product = x[i * astep] * scale;
+            out[i] = product + y[i * bstep];
+        }
+        array_scalars[result] = rank == 0;
+        return array_id_of(result);
+    }
+    int32_t dtype = array_dtypes[a] == PYIB_DTYPE_F16 ? PYIB_DTYPE_F16 : PYIB_DTYPE_F64;
+    int32_t scalar = array_new_at(dtype, 0, 1, 0);
+    array_set_at(scalar, 0, scale);
+    int32_t product = array_binop_at(a, scalar, PYIB_OP_MUL);
+    int32_t result = array_binop_at(product, b, PYIB_OP_ADD);
+    pyib_array_release(array_id_of(product));
+    pyib_array_release(array_id_of(scalar));
+    return array_id_of(result);
+}
+
 double pyib_array_unary(double id, int32_t op) {
     return array_value(array_unary_at(array_index(id), op));
 }
@@ -1917,28 +2098,35 @@ static double reduction_value(const ReductionPlan *p, int64_t index) {
     double value = array_get_at(p->id, index);
     return p->dtype == PYIB_DTYPE_F16 ? (double)(_Float16)value : value;
 }
-#define REDUCE_PAIRWISE(NAME, TYPE) \
-static TYPE NAME(const ReductionPlan *p, int64_t base, int64_t start, int64_t count) { \
+static double reduction_read(const ReductionPlan *p, int64_t base, int64_t ordinal) {
+    return reduction_value(p, reduction_index(p, base, ordinal));
+}
+static double reduction_dense_read(const double *p, int64_t base, int64_t ordinal) {
+    return p[base + ordinal];
+}
+#define REDUCE_PAIRWISE(NAME, TYPE, CONTEXT, READ) \
+static TYPE NAME(const CONTEXT *p, int64_t base, int64_t start, int64_t count) { \
     if (count < 8) { \
         TYPE total = 0; \
-        for (int64_t i = 0; i < count; i++) total += (TYPE)reduction_value(p, reduction_index(p, base, start + i)); \
+        for (int64_t i = 0; i < count; i++) total += (TYPE)READ(p, base, start + i); \
         return total; \
     } \
     if (count <= PYIB_PW_BLOCKSIZE) { \
         TYPE lanes[8]; \
-        for (int i = 0; i < 8; i++) lanes[i] = (TYPE)reduction_value(p, reduction_index(p, base, start + i)); \
+        for (int i = 0; i < 8; i++) lanes[i] = (TYPE)READ(p, base, start + i); \
         int64_t i = 8; \
         for (; i < count - count % 8; i += 8) \
-            for (int lane = 0; lane < 8; lane++) lanes[lane] += (TYPE)reduction_value(p, reduction_index(p, base, start + i + lane)); \
+            for (int lane = 0; lane < 8; lane++) lanes[lane] += (TYPE)READ(p, base, start + i + lane); \
         TYPE total = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7])); \
-        for (; i < count; i++) total += (TYPE)reduction_value(p, reduction_index(p, base, start + i)); \
+        for (; i < count; i++) total += (TYPE)READ(p, base, start + i); \
         return total; \
     } \
     int64_t half = (count / 2) & ~INT64_C(7); \
     return NAME(p, base, start, half) + NAME(p, base, start + half, count - half); \
 }
-REDUCE_PAIRWISE(reduce_sum_f64, double)
-REDUCE_PAIRWISE(reduce_sum_f16, float)
+REDUCE_PAIRWISE(reduce_sum_f64, double, ReductionPlan, reduction_read)
+REDUCE_PAIRWISE(reduce_sum_f16, float, ReductionPlan, reduction_read)
+REDUCE_PAIRWISE(reduce_dense_f64, double, double, reduction_dense_read)
 #undef REDUCE_PAIRWISE
 
 double pyib_array_reduce(double packed, int32_t op, int32_t axis_count, const int64_t *axes,
@@ -2018,7 +2206,10 @@ double pyib_array_reduce(double packed, int32_t op, int32_t axis_count, const in
             double total = 0;
             for (int64_t start = 0; start < p.group_size; start += inner) {
                 double part;
-                if (pairwise) part = dtype == PYIB_DTYPE_F16
+                if (pairwise && dtype == PYIB_DTYPE_F64 && array_dtypes[p.id] == PYIB_DTYPE_F64) {
+                    int64_t offset = array_element_offset(p.id, reduction_index(&p, base, start));
+                    part = reduce_dense_f64((const double *)array_data[p.id] + offset, 0, 0, inner);
+                } else if (pairwise) part = dtype == PYIB_DTYPE_F16
                     ? reduce_sum_f16(&p, base, start, inner) : reduce_sum_f64(&p, base, start, inner);
                 else part = reduction_value(&p, reduction_index(&p, base, start));
                 if (dtype == PYIB_DTYPE_F16) {
@@ -2281,125 +2472,55 @@ static void matmul_layout(int32_t result, int32_t a, int32_t b, int32_t batch_ra
     }
 }
 
-/* OpenBLAS is an optional native dependency, loaded on the first substantial
- * float64 contraction. No Python objects or NumPy extension are involved.
- * Keep the handle alive for the process: ORC-generated code also calls here.
- * This runtime, including its descriptor tables, is single-threaded. */
-typedef void (*MatmulDgemm)(int, int, int, int, int, int, double,
-                           const double *, int, const double *, int,
-                           double, double *, int);
-
-static MatmulDgemm matmul_blas_kernel(double work) {
-    static bool initialized = false;
-    static MatmulDgemm kernel = NULL;
-    static double pending_work = 0;
-    if (initialized) return kernel;
-    const char *mode = getenv("PYIB_BLAS");
-    if (mode && !strcmp(mode, "0")) { initialized = true; return NULL; }
-    if (mode && strcmp(mode, "1") && strcmp(mode, "auto"))
-        array_fail("numpy: PYIB_BLAS must be auto, 0, or 1");
-    /* Loading a shared BLAS costs milliseconds (especially from WSL /mnt/c).
-     * Auto mode defers that cost until eligible products have accumulated
-     * enough work to amortize it. Repeated small products eventually opt in,
-     * and once loaded, smaller eligible products reuse the backend.
-     * PYIB_BLAS=1 explicitly opts into loading on the first eligible call. */
-    if (!mode || strcmp(mode, "1")) {
-        pending_work += work;
-        if (pending_work < 16777216.0) return NULL;
-    }
-    initialized = true;
-    const char *specified = getenv("PYIB_BLAS_LIBRARY");
-    if (specified && !*specified) specified = NULL;
-#if defined(__unix__) || defined(__APPLE__)
-    const char *candidates[] = {
-        "libopenblas.so.0", "libopenblas.so", "libopenblas.dylib",
-        "/opt/homebrew/opt/openblas/lib/libopenblas.dylib",
-        "/usr/local/opt/openblas/lib/libopenblas.dylib", NULL
-    };
-    for (int i = 0; specified ? i == 0 : candidates[i] != NULL; i++) {
-        const char *path = specified ? specified : candidates[i];
-        void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-        if (!handle) continue;
-        /* This adapter uses LP64 CBLAS. An ILP64 build can export the same
-         * symbol, so checking just cblas_dgemm would corrupt its arguments. */
-        const char *(*config)(void) = (const char *(*)(void))dlsym(handle, "openblas_get_config");
-        MatmulDgemm found = (MatmulDgemm)dlsym(handle, "cblas_dgemm");
-        const char *options = config ? config() : NULL;
-        if (!found || !options || strstr(options, "USE64BITINT")) {
-            dlclose(handle);
-            continue;
-        }
-        kernel = found;
-        const char *verbose = getenv("PYIB_BLAS_VERBOSE");
-        if (verbose && !strcmp(verbose, "1"))
-            fprintf(stderr, "pyib: matmul BLAS: %s (%s)\n", path, options);
-        return kernel;
-    }
+/* Four rows by four columns keep independent accumulators in registers and
+ * reuse each input load. Matrix cells accumulate in increasing k order;
+ * vector contractions use independent SIMD lanes, all in float64. */
+static void matmul_dense_f64(double *restrict out, const double *a, const double *b,
+                              int64_t rows, int64_t columns, int64_t k) {
+    if (rows == 1 && columns == 1 && k >= 16) {
+        /* Independent lanes expose SIMD without fast-math or a second scan.
+         * All arithmetic runs on this thread, so the caller can still inspect
+         * invalid/overflow flags. Small contractions retain their old order. */
+        double lanes[16] = {0};
+        int64_t j = 0;
+        for (; j <= k - 16; j += 16)
+            for (int lane = 0; lane < 16; lane++)
+#if defined(__aarch64__) || defined(__FMA__)
+                lanes[lane] = fma(a[j + lane], b[j + lane], lanes[lane]);
+#else
+                lanes[lane] += a[j + lane] * b[j + lane];
 #endif
-    if (specified || (mode && !strcmp(mode, "1")))
-        array_fail("numpy: could not load LP64 OpenBLAS; check PYIB_BLAS_LIBRARY or use PYIB_BLAS=0");
-    return NULL;
-}
-
-typedef struct {
-    int transpose, leading;
-    int64_t row_stride, column_stride;
-    double *packed;
-} MatmulBlasInput;
-
-/* Represent ordinary and transposed/padded matrices directly. Only layouts
- * CBLAS cannot express (e.g. negative or interleaved strides) need packing. */
-static MatmulBlasInput matmul_blas_input(int32_t id, int64_t rows, int64_t columns, bool left) {
-    int32_t rank = array_ndims[id];
-    int64_t rs = rank > 1 ? array_strides[id][rank - 2] : left ? columns : array_strides[id][0];
-    int64_t cs = rank > 1 ? array_strides[id][rank - 1] : left ? array_strides[id][0] : 1;
-    MatmulBlasInput input = {111, (int)columns, rs, cs, NULL}; /* CblasNoTrans */
-    if ((columns == 1 || cs == 1) && (rows == 1 || rs >= columns) && rs <= INT_MAX) {
-        input.leading = (int)(rows == 1 ? columns : rs);
-    } else if ((rows == 1 || rs == 1) && (columns == 1 || cs >= rows) && cs <= INT_MAX) {
-        input.transpose = 112; /* CblasTrans */
-        input.leading = (int)(columns == 1 ? rows : cs);
-    } else {
-        input.packed = array_alloc((size_t)rows * (size_t)columns * sizeof(double));
-        if (!input.packed) array_fail("array: out of memory packing a BLAS input");
+        double total = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) +
+                       ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
+        total += ((lanes[8] + lanes[9]) + (lanes[10] + lanes[11])) +
+                 ((lanes[12] + lanes[13]) + (lanes[14] + lanes[15]));
+        for (; j < k; j++) total += a[j] * b[j];
+        *out = total;
+        return;
     }
-    return input;
-}
-
-static const double *matmul_blas_values(int32_t id, int64_t first, int64_t rows,
-                                       int64_t columns, const MatmulBlasInput *input) {
-    const double *data = (const double *)array_data[id] + array_element_offset(id, first);
-    if (!input->packed) return data;
-    for (int64_t row = 0; row < rows; row++)
-        for (int64_t column = 0; column < columns; column++)
-            input->packed[row * columns + column] = data[row * input->row_stride + column * input->column_stride];
-    return input->packed;
-}
-
-static bool matmul_blas(int32_t a, int32_t b, int32_t result, int32_t batch_rank,
-                        const int64_t *shape, int64_t rows, int64_t columns, int64_t k) {
-    if (array_dtypes[result] != PYIB_DTYPE_F64 || !rows || !columns || !k ||
-        !array_size_at(result) || rows > INT_MAX || columns > INT_MAX || k > INT_MAX ||
-        (double)rows * (double)columns * (double)k < 512) return false;
-    double work = (double)array_size_at(result) * (double)k;
-    MatmulDgemm kernel = matmul_blas_kernel(work);
-    if (!kernel) return false;
-    MatmulBlasInput left = matmul_blas_input(a, rows, k, true);
-    MatmulBlasInput right = matmul_blas_input(b, k, columns, false);
-    int64_t batches = array_size_at(result) / rows / columns;
-    for (int64_t batch = 0; batch < batches; batch++) {
-        int64_t ai = matmul_batch_index(a, batch_rank, shape, batch) * rows * k;
-        int64_t bi = matmul_batch_index(b, batch_rank, shape, batch) * k * columns;
-        const double *av = matmul_blas_values(a, ai, rows, k, &left);
-        const double *bv = matmul_blas_values(b, bi, k, columns, &right);
-        /* matmul_layout changes only batch strides: every core matrix is C-order. */
-        double *cv = (double *)array_data[result] + array_element_offset(result, batch * rows * columns);
-        kernel(101, left.transpose, right.transpose, (int)rows, (int)columns, (int)k,
-               1.0, av, left.leading, bv, right.leading, 0.0, cv, (int)columns);
+    int64_t full_rows = rows - rows % 4, full_columns = columns - columns % 4;
+    for (int64_t row = 0; row < full_rows; row += 4) {
+        for (int64_t column = 0; column < full_columns; column += 4) {
+            double sums[4][4] = {{0}};
+            for (int64_t j = 0; j < k; j++) {
+                const double *y = b + j * columns + column;
+                for (int i = 0; i < 4; i++) {
+                    double x = a[(row + i) * k + j];
+                    for (int c = 0; c < 4; c++) sums[i][c] += x * y[c];
+                }
+            }
+            for (int i = 0; i < 4; i++)
+                memcpy(out + (row + i) * columns + column, sums[i], sizeof sums[i]);
+        }
     }
-    array_free(left.packed);
-    array_free(right.packed);
-    return true;
+    /* Covers vectors, small matrices and the incomplete edge tiles. */
+    for (int64_t row = 0; row < rows; row++) {
+        for (int64_t column = row < full_rows ? full_columns : 0; column < columns; column++) {
+            double total = 0;
+            for (int64_t j = 0; j < k; j++) total += a[row * k + j] * b[j * columns + column];
+            out[row * columns + column] = total;
+        }
+    }
 }
 
 double pyib_array_matmul(double left, double right, double destination, int32_t dtype, int32_t casting) {
@@ -2456,8 +2577,25 @@ double pyib_array_matmul(double left, double right, double destination, int32_t 
     int32_t result = array_new_shape_at(wanted, rank, shape);
     if (out < 0) matmul_layout(result, original_a, original_b, batch_rank);
     array_scalars[result] = rank == 0 && out < 0;
-    bool accelerated = matmul_blas(a, b, result, batch_rank, shape, rows, columns, k);
-    for (int64_t cell = 0; !accelerated && cell < array_size_at(result); cell++) {
+    int64_t result_size = array_size_at(result);
+    if (wanted == PYIB_DTYPE_F64 && result_size && k) {
+        /* Gather noncontiguous inputs once, rather than decoding strides in
+         * every multiply. The fresh result also protects overlapping out. */
+        void *a_owned = NULL, *b_owned = NULL;
+        const double *x = operand_f64(a, array_size_at(a), &a_owned);
+        const double *y = operand_f64(b, array_size_at(b), &b_owned);
+        for (int64_t batch = 0; batch < result_size / rows / columns; batch++) {
+            int64_t ai = matmul_batch_index(a, batch_rank, shape, batch) * rows * k;
+            int64_t bi = matmul_batch_index(b, batch_rank, shape, batch) * k * columns;
+            int64_t target = array_element_offset(result, batch * rows * columns);
+            double *output = (double *)array_data[result] + target;
+            if ((rows == 1 && columns == 1) ||
+                !pyib_numpy_blas_matmul(output, x + ai, y + bi, rows, columns, k))
+                matmul_dense_f64(output, x + ai, y + bi, rows, columns, k);
+        }
+        array_free(a_owned);
+        array_free(b_owned);
+    } else for (int64_t cell = 0; cell < result_size; cell++) {
         int64_t column = cell % columns, row = (cell / columns) % rows;
         int64_t batch = cell / columns / rows;
         int64_t ai = (matmul_batch_index(a, batch_rank, shape, batch) * rows + row) * k;

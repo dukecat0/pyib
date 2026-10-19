@@ -4,7 +4,7 @@
 A loop that allocates and drops one value per iteration should not grow with the
 iteration count. This measures the *slope* -- bytes of peak RSS per iteration --
 rather than a peak, because the slope is what "grows forever" means and it is
-what MEMORY.md's layers take to zero.
+what DESIGN.md#memory's layers take to zero.
 
 `CEILINGS_WITH_REGIONS` is the only ceiling table. The emitter is gone, so there
 is no second path to hold to a looser ceiling; the old emitter figures are kept
@@ -18,7 +18,7 @@ iteration counts cancels all of it, and what is left is driven by an exact
 allocation count.
 
 The ceilings below are today's behaviour plus headroom, so this is a ratchet: it
-fails if a change makes the leak worse, and the ceilings come down as MEMORY.md's
+fails if a change makes the leak worse, and the ceilings come down as DESIGN.md#memory's
 layers land. `control` is the harness's own teeth -- a loop allocating nothing
 must measure flat, and if it does not, the measurement is broken rather than the
 compiler.
@@ -69,14 +69,14 @@ SHAPES: dict[str, str] = {
     # 1.6M iterations -- because `pyib_next_exc_id` was every exception the
     # program had ever raised. Module level is the only place it can be
     # measured flat: a loop inside a function reaches no safepoint, so
-    # nothing collects and the same shape still grows there (MEMORY.md,
+    # nothing collects and the same shape still grows there (DESIGN.md#memory,
     # *Known limits*).
     "exception": "    try:\n        raise ValueError(\"bad\")\n    except ValueError:\n        total = total + 1\n",
 }
 
 # The same list allocation, inside a function instead of at module level.
 #
-# Not a duplicate: the escape analysis (MEMORY.md stage 2) says these two are
+# Not a duplicate: the escape analysis (DESIGN.md#memory stage 2) says these two are
 # different problems. At module level every binding is a *global*, so `xs = [..]`
 # stores into a slot that outlives the loop and no region can roll it back --
 # reclaiming it needs the collector. In a function `xs` is a local, the value
@@ -231,7 +231,7 @@ ABANDONED_GENERATOR = (
 # is always in flight. Here the honest answer is 0.0 or it is a leak.
 #
 # Every one of them measured between 25 and 205 B/iter and grew without bound
-# until the work MEMORY.md records under *Untracked intermediates*. They are
+# until the work DESIGN.md#memory records under *Untracked intermediates*. They are
 # here because a ratchet only holds what it measures, and four of the five are
 # the allocation no site names: one made inside a single instruction, with no
 # ValueId for the escape analysis to reach and so no site for a region to track.
@@ -311,7 +311,7 @@ JOIN_IN_FN = (
 
 # A call result in a loop inside a function, where neither side of the call
 # tracks it unless the callee is known to return fresh -- the one case the
-# escape analysis has an interprocedural answer for. See MEMORY.md, *The open
+# escape analysis has an interprocedural answer for. See DESIGN.md#memory, *The open
 # leaks* #3.
 CALL_RESULT_IN_FN = (
     "def build(i):\n"
@@ -357,7 +357,7 @@ ELEMENT_PARAM_IN_FN = (
 # `text.split(":")`, whose pieces the *runtime* allocates inside the call. The
 # list was always freed and its contents never were: an element is ordinarily
 # owned by the site that made it, and these have no site in the IR at all --
-# MEMORY.md's second open leak, 80 B/iter and the largest in the corpus until
+# DESIGN.md#memory's second open leak, 80 B/iter and the largest in the corpus until
 # `escape::deep_owned` proved the pieces die with the list.
 #
 # Both spellings, because they read the pieces through different instructions
@@ -386,7 +386,7 @@ SPLIT_ITER_IN_FN = (
 
 # `try: raise ... except ... as e:` in a loop *inside a function*, where no
 # safepoint runs. The exception table recycles, but only the collector handed a
-# row back, so this grew by 152 B an iteration without bound -- MEMORY.md's
+# row back, so this grew by 152 B an iteration without bound -- DESIGN.md#memory's
 # first open leak, and the one a region could never reach, since the instance
 # leaves the frame that built it through the unwind.
 #
@@ -424,7 +424,7 @@ EXCEPTION_FROM_CALLEE_IN_FN = (
 )
 
 # A widget created and destroyed in a loop, which is a GUI's most ordinary
-# pattern and was MEMORY.md's last open leak: ~605 B a widget, with `.destroy()`
+# pattern and was DESIGN.md#memory's last open leak: ~605 B a widget, with `.destroy()`
 # called. Every Tk command in `runtime/tcl.c` was built as a `Tcl_Obj` list and
 # handed to `Tcl_EvalObjv`, and not one of them was ever released.
 #
@@ -432,7 +432,7 @@ EXCEPTION_FROM_CALLEE_IN_FN = (
 # initialised, so this measures pyib's own side of a widget -- the command
 # object, the path, the table row -- rather than Tcl's. That is the side pyib
 # controls and the side that leaked. What Tk itself retains is recorded in
-# MEMORY.md against CPython's tkinter on the same machine, because a ratchet
+# DESIGN.md#memory against CPython's tkinter on the same machine, because a ratchet
 # cannot hold another library to account.
 WIDGETS_IN_LOOP = (
     "import tkinter as tk\n"
@@ -841,7 +841,7 @@ def main() -> int:
             if compiled.returncode != 0:
                 failures.append(f"  {name}: pyib failed to compile it: {compiled.stderr.strip()}")
                 break
-            # This ratchet measures pyib's widget bookkeeping, as MEMORY.md
+            # This ratchet measures pyib's widget bookkeeping, as DESIGN.md#memory
             # specifies. WSLg supplies DISPLAY even in unattended runs; clear it
             # for this shape so real Tk/X allocations do not change the test.
             measured_env = None

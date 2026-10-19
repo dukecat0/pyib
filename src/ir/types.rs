@@ -150,7 +150,7 @@ pub enum UnOp {
     Neg,
     Not,
     /// `~x`: integer inversion (`~5 == -6`), and the bit-inversion of a
-    /// `Flag` member within its class's claimed bits (ENUM.md Stage 4).
+    /// `Flag` member within its class's claimed bits (DESIGN.md#enums Stage 4).
     /// Codegen answers both; the lattice only claims Int for the numeric one.
     Invert,
 }
