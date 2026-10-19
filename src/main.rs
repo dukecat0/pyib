@@ -315,6 +315,12 @@ fn build_executable(
         if !cfg!(any(target_os = "macos", target_os = "windows")) {
             command.arg("-lm");
         }
+        if cfg!(target_os = "linux") {
+            command.arg("-ldl");
+        }
+        if cfg!(unix) {
+            command.arg("-pthread");
+        }
 
         // Drop the sections nothing reaches. The spelling is per linker: ld64 calls
         // it -dead_strip, ELF linkers --gc-sections. Windows is left alone because

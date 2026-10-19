@@ -29,12 +29,17 @@
  */
 
 #include <fenv.h>
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__unix__) || defined(__APPLE__)
+#include <dlfcn.h>
+#endif
 
 #include "arrays.h"
 #include "pyib_id.h"
@@ -2276,6 +2281,127 @@ static void matmul_layout(int32_t result, int32_t a, int32_t b, int32_t batch_ra
     }
 }
 
+/* OpenBLAS is an optional native dependency, loaded on the first substantial
+ * float64 contraction. No Python objects or NumPy extension are involved.
+ * Keep the handle alive for the process: ORC-generated code also calls here.
+ * This runtime, including its descriptor tables, is single-threaded. */
+typedef void (*MatmulDgemm)(int, int, int, int, int, int, double,
+                           const double *, int, const double *, int,
+                           double, double *, int);
+
+static MatmulDgemm matmul_blas_kernel(double work) {
+    static bool initialized = false;
+    static MatmulDgemm kernel = NULL;
+    static double pending_work = 0;
+    if (initialized) return kernel;
+    const char *mode = getenv("PYIB_BLAS");
+    if (mode && !strcmp(mode, "0")) { initialized = true; return NULL; }
+    if (mode && strcmp(mode, "1") && strcmp(mode, "auto"))
+        array_fail("numpy: PYIB_BLAS must be auto, 0, or 1");
+    /* Loading a shared BLAS costs milliseconds (especially from WSL /mnt/c).
+     * Auto mode defers that cost until eligible products have accumulated
+     * enough work to amortize it. Repeated small products eventually opt in,
+     * and once loaded, smaller eligible products reuse the backend.
+     * PYIB_BLAS=1 explicitly opts into loading on the first eligible call. */
+    if (!mode || strcmp(mode, "1")) {
+        pending_work += work;
+        if (pending_work < 16777216.0) return NULL;
+    }
+    initialized = true;
+    const char *specified = getenv("PYIB_BLAS_LIBRARY");
+    if (specified && !*specified) specified = NULL;
+#if defined(__unix__) || defined(__APPLE__)
+    const char *candidates[] = {
+        "libopenblas.so.0", "libopenblas.so", "libopenblas.dylib",
+        "/opt/homebrew/opt/openblas/lib/libopenblas.dylib",
+        "/usr/local/opt/openblas/lib/libopenblas.dylib", NULL
+    };
+    for (int i = 0; specified ? i == 0 : candidates[i] != NULL; i++) {
+        const char *path = specified ? specified : candidates[i];
+        void *handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        if (!handle) continue;
+        /* This adapter uses LP64 CBLAS. An ILP64 build can export the same
+         * symbol, so checking just cblas_dgemm would corrupt its arguments. */
+        const char *(*config)(void) = (const char *(*)(void))dlsym(handle, "openblas_get_config");
+        MatmulDgemm found = (MatmulDgemm)dlsym(handle, "cblas_dgemm");
+        const char *options = config ? config() : NULL;
+        if (!found || !options || strstr(options, "USE64BITINT")) {
+            dlclose(handle);
+            continue;
+        }
+        kernel = found;
+        const char *verbose = getenv("PYIB_BLAS_VERBOSE");
+        if (verbose && !strcmp(verbose, "1"))
+            fprintf(stderr, "pyib: matmul BLAS: %s (%s)\n", path, options);
+        return kernel;
+    }
+#endif
+    if (specified || (mode && !strcmp(mode, "1")))
+        array_fail("numpy: could not load LP64 OpenBLAS; check PYIB_BLAS_LIBRARY or use PYIB_BLAS=0");
+    return NULL;
+}
+
+typedef struct {
+    int transpose, leading;
+    int64_t row_stride, column_stride;
+    double *packed;
+} MatmulBlasInput;
+
+/* Represent ordinary and transposed/padded matrices directly. Only layouts
+ * CBLAS cannot express (e.g. negative or interleaved strides) need packing. */
+static MatmulBlasInput matmul_blas_input(int32_t id, int64_t rows, int64_t columns, bool left) {
+    int32_t rank = array_ndims[id];
+    int64_t rs = rank > 1 ? array_strides[id][rank - 2] : left ? columns : array_strides[id][0];
+    int64_t cs = rank > 1 ? array_strides[id][rank - 1] : left ? array_strides[id][0] : 1;
+    MatmulBlasInput input = {111, (int)columns, rs, cs, NULL}; /* CblasNoTrans */
+    if ((columns == 1 || cs == 1) && (rows == 1 || rs >= columns) && rs <= INT_MAX) {
+        input.leading = (int)(rows == 1 ? columns : rs);
+    } else if ((rows == 1 || rs == 1) && (columns == 1 || cs >= rows) && cs <= INT_MAX) {
+        input.transpose = 112; /* CblasTrans */
+        input.leading = (int)(columns == 1 ? rows : cs);
+    } else {
+        input.packed = array_alloc((size_t)rows * (size_t)columns * sizeof(double));
+        if (!input.packed) array_fail("array: out of memory packing a BLAS input");
+    }
+    return input;
+}
+
+static const double *matmul_blas_values(int32_t id, int64_t first, int64_t rows,
+                                       int64_t columns, const MatmulBlasInput *input) {
+    const double *data = (const double *)array_data[id] + array_element_offset(id, first);
+    if (!input->packed) return data;
+    for (int64_t row = 0; row < rows; row++)
+        for (int64_t column = 0; column < columns; column++)
+            input->packed[row * columns + column] = data[row * input->row_stride + column * input->column_stride];
+    return input->packed;
+}
+
+static bool matmul_blas(int32_t a, int32_t b, int32_t result, int32_t batch_rank,
+                        const int64_t *shape, int64_t rows, int64_t columns, int64_t k) {
+    if (array_dtypes[result] != PYIB_DTYPE_F64 || !rows || !columns || !k ||
+        !array_size_at(result) || rows > INT_MAX || columns > INT_MAX || k > INT_MAX ||
+        (double)rows * (double)columns * (double)k < 512) return false;
+    double work = (double)array_size_at(result) * (double)k;
+    MatmulDgemm kernel = matmul_blas_kernel(work);
+    if (!kernel) return false;
+    MatmulBlasInput left = matmul_blas_input(a, rows, k, true);
+    MatmulBlasInput right = matmul_blas_input(b, k, columns, false);
+    int64_t batches = array_size_at(result) / rows / columns;
+    for (int64_t batch = 0; batch < batches; batch++) {
+        int64_t ai = matmul_batch_index(a, batch_rank, shape, batch) * rows * k;
+        int64_t bi = matmul_batch_index(b, batch_rank, shape, batch) * k * columns;
+        const double *av = matmul_blas_values(a, ai, rows, k, &left);
+        const double *bv = matmul_blas_values(b, bi, k, columns, &right);
+        /* matmul_layout changes only batch strides: every core matrix is C-order. */
+        double *cv = (double *)array_data[result] + array_element_offset(result, batch * rows * columns);
+        kernel(101, left.transpose, right.transpose, (int)rows, (int)columns, (int)k,
+               1.0, av, left.leading, bv, right.leading, 0.0, cv, (int)columns);
+    }
+    array_free(left.packed);
+    array_free(right.packed);
+    return true;
+}
+
 double pyib_array_matmul(double left, double right, double destination, int32_t dtype, int32_t casting) {
     int32_t a = array_index(left), b = array_index(right);
     int32_t ar = array_ndims[a], br = array_ndims[b];
@@ -2330,7 +2456,8 @@ double pyib_array_matmul(double left, double right, double destination, int32_t 
     int32_t result = array_new_shape_at(wanted, rank, shape);
     if (out < 0) matmul_layout(result, original_a, original_b, batch_rank);
     array_scalars[result] = rank == 0 && out < 0;
-    for (int64_t cell = 0; cell < array_size_at(result); cell++) {
+    bool accelerated = matmul_blas(a, b, result, batch_rank, shape, rows, columns, k);
+    for (int64_t cell = 0; !accelerated && cell < array_size_at(result); cell++) {
         int64_t column = cell % columns, row = (cell / columns) % rows;
         int64_t batch = cell / columns / rows;
         int64_t ai = (matmul_batch_index(a, batch_rank, shape, batch) * rows + row) * k;

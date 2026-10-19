@@ -225,6 +225,11 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_FAMILY").is_ok_and(|family| family == "unix") {
         println!("cargo:rustc-link-lib=pthread");
     }
+    // The optional OpenBLAS loader lives in the runtime and is also reachable
+    // from archive/bitcode JIT modules through process symbol lookup.
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "linux") {
+        println!("cargo:rustc-link-lib=dl");
+    }
     println!("cargo:rerun-if-changed=runtime");
     generate_numpy_unary_api();
     println!("cargo:rerun-if-env-changed=PYIB_RT_CLANG");
