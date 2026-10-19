@@ -140,6 +140,10 @@ uint32_t *pyib_string_hashes = NULL;
  * `pyib_str_release` before a row is recycled, so an id issued against the
  * previous occupant fails the generation compare in `pyib_id_index_checked`. */
 uint32_t *pyib_string_gens = NULL;
+/* Class identity for marker subclasses. The bytes remain ordinary immutable
+ * strings, so hashing, comparison and GC use the same storage and lifetime. */
+static int32_t *string_classes = NULL;
+static int32_t empty_string_id = -1;
 int32_t pyib_next_string_id = 0;
 int32_t pyib_string_table_capacity = 0;
 int32_t pyib_string_constant_count = 0;
@@ -172,6 +176,7 @@ static void str_reserve(int32_t id) {
         realloc(pyib_string_char_lengths, (size_t)capacity * sizeof(int32_t));
     pyib_string_gens = realloc(pyib_string_gens, (size_t)capacity * sizeof(uint32_t));
     pyib_string_hashes = realloc(pyib_string_hashes, (size_t)capacity * sizeof(uint32_t));
+    string_classes = realloc(string_classes, (size_t)capacity * sizeof(int32_t));
     pyib_string_table_capacity = capacity;
 }
 
@@ -208,6 +213,7 @@ static int32_t str_take_row(void) {
 }
 
 void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_t count) {
+    empty_string_id = -1;
     if (count <= 0) {
         /* No constants: the tables stay null with capacity 0 and grow lazily. */
         return;
@@ -217,6 +223,7 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
     pyib_string_char_lengths = malloc((size_t)count * sizeof(int32_t));
     pyib_string_gens = malloc((size_t)count * sizeof(uint32_t));
     pyib_string_hashes = malloc((size_t)count * sizeof(uint32_t));
+    string_classes = malloc((size_t)count * sizeof(int32_t));
     for (int32_t i = 0; i < count; i++) {
         /* Constants point at static globals in the generated module, so the
          * table borrows them; only runtime strings are owned. */
@@ -231,6 +238,8 @@ void pyib_str_table_init(const char *const *data, const int32_t *lengths, int32_
          * table whose ids carry nothing above the index. `pyib_str_release`
          * refuses them, so the row never comes back round to be bumped. */
         pyib_string_gens[i] = 0;
+        string_classes[i] = PYIB_TYPE_STR;
+        if (lengths[i] == 0) empty_string_id = i;
     }
     pyib_string_table_capacity = count;
     pyib_next_string_id = count;
@@ -278,6 +287,7 @@ double pyib_str_adopt(char *buffer, int32_t length) {
      * occupant left its own hash here, so this must be cleared with the rest of
      * the row rather than left to the release. */
     pyib_string_hashes[id] = 0;
+    string_classes[id] = PYIB_TYPE_STR;
     return pyib_id_pack(id, pyib_string_gens[id]);
 }
 
@@ -287,6 +297,23 @@ double pyib_str_new(const char *data, int32_t length) {
         str_copy(buffer, data, (size_t)length);
     }
     return pyib_str_adopt(buffer, length);
+}
+
+int32_t pyib_str_type_id(double value) {
+    return string_classes[pyib_str_index(value)];
+}
+
+double pyib_str_subclass(double text, int32_t class_index) {
+    double value = pyib_str_new(str_ptr(text), str_len(text));
+    string_classes[pyib_str_index(value)] = class_index;
+    return value;
+}
+
+/* str(subclass) returns an exact str; str(exact_str) preserves identity. */
+static double str_base(double value) {
+    if (pyib_str_type_id(value) == PYIB_TYPE_STR) return value;
+    if (str_len(value) == 0 && empty_string_id >= 0) return empty_string_id;
+    return pyib_str_new(str_ptr(value), str_len(value));
 }
 
 /* Release one runtime string's buffer, leaving an empty row.
@@ -2086,7 +2113,7 @@ double pyib_str_format_value(double value, int32_t tag, const char *spec, int32_
 
     if (spec_len == 0) {
         if (rendered_string) {
-            return base_id;
+            return str_base(base_id);
         }
         return pyib_str_of(value, tag);
     }
@@ -2106,6 +2133,11 @@ double pyib_str_format_value(double value, int32_t tag, const char *spec, int32_
     }
     if (rendered_string && (parsed.sign != 0 || parsed.grouping || parsed.kind != 0)) {
         format_spec_error("numeric f-string format spec requires a number");
+    }
+    /* A nonempty format spec that leaves a string unchanged preserves the
+     * receiver, including its subclass identity. Empty specs call str(). */
+    if (rendered_string && parsed.precision < 0 && parsed.width <= pyib_str_char_count(base_id)) {
+        return base_id;
     }
 
     char base[512];
@@ -2561,6 +2593,7 @@ double pyib_str_of(double value, int32_t tag) {
     /* Already a string id. A Path's payload is one too, which is what makes
      * `str(Path("/a"))` the text rather than a repr. */
     case PYIB_TAG_STRING:
+        return str_base(value);
     case PYIB_TAG_PATH:
         return value;
 
@@ -2603,6 +2636,7 @@ double pyib_str_of(double value, int32_t tag) {
     case PYIB_TAG_DICT:
     case PYIB_TAG_SET:
     case PYIB_TAG_RANGE:
+    case PYIB_TAG_CLASS:
         return pyib_repr_of(value, tag);
 
     /* Numbers, and anything without a rendering of its own. */

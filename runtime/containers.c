@@ -45,6 +45,7 @@ double **pyib_list_value_ptrs = NULL;
 int32_t **pyib_list_tag_ptrs = NULL;
 int32_t *pyib_list_lengths = NULL;
 int32_t *pyib_list_capacities = NULL;
+int32_t *pyib_list_type_ids = NULL;
 /* The generation column (runtime/pyib_id.h). Zero-initialised and not yet
  * bumped -- that is Task 3. */
 uint32_t *pyib_list_gens = NULL;
@@ -130,6 +131,7 @@ __attribute__((noinline)) static int32_t list_fresh_row(void) {
         pyib_list_tag_ptrs = realloc(pyib_list_tag_ptrs, (size_t)capacity * sizeof(int32_t *));
         pyib_list_lengths = realloc(pyib_list_lengths, (size_t)capacity * sizeof(int32_t));
         pyib_list_capacities = realloc(pyib_list_capacities, (size_t)capacity * sizeof(int32_t));
+        pyib_list_type_ids = realloc(pyib_list_type_ids, (size_t)capacity * sizeof(int32_t));
         pyib_list_gens = realloc(pyib_list_gens, (size_t)capacity * sizeof(uint32_t));
         pyib_list_table_capacity = capacity;
     }
@@ -174,6 +176,7 @@ double pyib_list_new_reserved(int32_t room) {
     int32_t capacity = room > PYIB_INITIAL_LIST_CAPACITY ? room : PYIB_INITIAL_LIST_CAPACITY;
 
     pyib_list_lengths[id] = 0;
+    pyib_list_type_ids[id] = -1;
     pyib_list_capacities[id] = capacity;
     /* From the pool rather than `malloc`: a fresh list is two blocks of 64 and
      * 32 bytes, which is exactly the size the pool is for, and a loop that
@@ -187,6 +190,108 @@ double pyib_list_new_reserved(int32_t room) {
 
 double pyib_list_new(void) {
     return pyib_list_new_reserved(0);
+}
+
+/* Tuple subclasses share element storage, equality, hashing, and tracing with
+ * ordinary tuples. Only construction sets this identity; copies/slices start
+ * as plain rows. Metadata owns bytes rather than movable Python string rows. */
+typedef struct {
+    char *text;
+    char **fields;
+    int32_t count;
+} NamedTupleLayout;
+static NamedTupleLayout *namedtuple_layouts;
+static int32_t namedtuple_layout_count;
+static double (*tuple_text)(double);
+static double (*tuple_truth)(double);
+
+void pyib_register_tuple_text(double (*fn)(double)) { tuple_text = fn; }
+void pyib_register_tuple_truth(double (*fn)(double)) { tuple_truth = fn; }
+/* A negative text id means the class uses its generated field representation.
+ * Exceptions travel in the registered exception state, never in a string id. */
+double pyib_tuple_text_of(double value) {
+    return tuple_text ? tuple_text(value) : -1.0;
+}
+double pyib_tuple_truth_of(double value) {
+    return tuple_truth ? tuple_truth(value) : pyib_list_lengths[pyib_list_index(value)] != 0;
+}
+
+double pyib_tuple_subclass(double value, int32_t class_id, double specification) {
+    if (class_id < 0) abort();
+    int32_t row = pyib_list_index(value);
+    if (class_id >= namedtuple_layout_count) {
+        int32_t count = class_id + 1;
+        NamedTupleLayout *grown = realloc(namedtuple_layouts, (size_t)count * sizeof(*grown));
+        if (!grown) abort();
+        memset(grown + namedtuple_layout_count, 0, (size_t)(count - namedtuple_layout_count) * sizeof(*grown));
+        namedtuple_layouts = grown;
+        namedtuple_layout_count = count;
+    }
+    NamedTupleLayout *layout = &namedtuple_layouts[class_id];
+    if (!layout->text) {
+        int32_t length = pyib_str_length(specification);
+        layout->text = malloc((size_t)length + 1);
+        if (!layout->text) abort();
+        memcpy(layout->text, pyib_str_buffer(specification), (size_t)length);
+        layout->text[length] = 0;
+        for (int32_t i = 0; i < length; ++i) layout->count += layout->text[i] == '\n';
+        layout->fields = malloc((size_t)(layout->count ? layout->count : 1) * sizeof(char *));
+        if (!layout->fields) abort();
+        int32_t field = 0;
+        for (int32_t i = 0; i < length; ++i) {
+            if (layout->text[i] == '\n') {
+                layout->text[i] = 0;
+                layout->fields[field++] = layout->text + i + 1;
+            }
+        }
+    }
+    if (layout->count != pyib_list_lengths[row]) abort();
+    pyib_list_type_ids[row] = class_id;
+    return value;
+}
+
+int32_t pyib_tuple_type_id(double value) {
+    return pyib_list_type_ids[pyib_list_index(value)];
+}
+
+const char *pyib_tuple_type_name(double value) {
+    int32_t id = pyib_tuple_type_id(value);
+    return id < 0 ? NULL : namedtuple_layouts[id].text;
+}
+
+const char *pyib_tuple_field_name(double value, int32_t field) {
+    int32_t id = pyib_tuple_type_id(value);
+    return id < 0 || field < 0 || field >= namedtuple_layouts[id].count ? NULL : namedtuple_layouts[id].fields[field];
+}
+
+static int32_t tuple_field(double value, double name) {
+    int32_t id = pyib_tuple_type_id(value);
+    if (id < 0) return -1;
+    const char *text = pyib_str_buffer(name);
+    int32_t length = pyib_str_length(name);
+    for (int32_t i = 0; i < namedtuple_layouts[id].count; ++i) {
+        const char *field = namedtuple_layouts[id].fields[i];
+        if ((int32_t)strlen(field) == length && memcmp(field, text, (size_t)length) == 0) return i;
+    }
+    return -1;
+}
+
+double pyib_tuple_attr_value(double value, double name) {
+    int32_t field = tuple_field(value, name);
+    return field < 0 ? 0 : pyib_list_value_ptrs[pyib_list_index(value)][field];
+}
+
+int32_t pyib_tuple_attr_tag(double value, double name) {
+    int32_t field = tuple_field(value, name);
+    /* These members exist on tuples/records, but need runtime metadata or a
+     * bound callable. Never present their unfinished implementation as absence. */
+    if (field < 0) {
+        const char *text = pyib_str_buffer(name);
+        int32_t length = pyib_str_length(name);
+        if ((length > 0 && text[0] == '_') ||
+            (length == 5 && (memcmp(text, "count", 5) == 0 || memcmp(text, "index", 5) == 0))) return -2;
+    }
+    return field < 0 ? -1 : pyib_list_tag_ptrs[pyib_list_index(value)][field];
 }
 
 /* Make room to write at `index`.
@@ -1261,6 +1366,7 @@ void pyib_list_release(double packed) {
     pyib_list_value_ptrs[id] = NULL;
     pyib_list_tag_ptrs[id] = NULL;
     pyib_list_capacities[id] = 0;
+    pyib_list_type_ids[id] = -1;
     /* Bump the generation before the row is reachable again, so an id issued
      * against the previous occupant no longer matches what the row wears.
      * Masked to the 21 generation bits -- see pyib_id.h. */
@@ -1282,15 +1388,26 @@ void pyib_list_free_all(void) {
     free(pyib_list_tag_ptrs);
     free(pyib_list_lengths);
     free(pyib_list_capacities);
+    free(pyib_list_type_ids);
     free(pyib_list_gens);
     pyib_list_value_ptrs = NULL;
     pyib_list_tag_ptrs = NULL;
     pyib_list_lengths = NULL;
     pyib_list_capacities = NULL;
+    pyib_list_type_ids = NULL;
     pyib_list_gens = NULL;
     pyib_next_list_id = 0;
     pyib_list_table_capacity = 0;
     pyib_list_free_head = -1;
+    for (int32_t i = 0; i < namedtuple_layout_count; ++i) {
+        free(namedtuple_layouts[i].fields);
+        free(namedtuple_layouts[i].text);
+    }
+    free(namedtuple_layouts);
+    namedtuple_layouts = NULL;
+    namedtuple_layout_count = 0;
+    tuple_text = NULL;
+    tuple_truth = NULL;
 }
 
 /* --------------------------------------------------------------- dicts */
@@ -2326,9 +2443,10 @@ void pyib_object_release(double packed) {
     }
     /* Negative means the row is already on the free list; putting it there
      * twice would hand one row to two owners. */
-    if (pyib_object_class[id] < 0) {
+    if (pyib_object_class[id] < 0 || pyib_object_gens[id] != pyib_id_gen_of(packed)) {
         return;
     }
+    pyib_local_forget(packed);
     pyib_slots_release(pyib_object_attrs[id]);
     pyib_object_attrs[id] = 0;
     /* Bump the generation before the row is reachable again -- see
@@ -2339,6 +2457,7 @@ void pyib_object_release(double packed) {
 }
 
 void pyib_objects_free_all(void) {
+    pyib_locals_free_all();
     /* The rows own nothing but their slots id, and the slots table frees its own
      * buffers in `pyib_slots_free_all`, so there is nothing to walk here. */
     free(pyib_object_class);

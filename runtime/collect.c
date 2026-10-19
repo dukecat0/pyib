@@ -388,6 +388,10 @@ static void mark_slots(PyibMarks *marks, double packed) {
     mark_values(marks, pyib_slot_values[id], pyib_slot_tags[id], count);
 }
 
+static void mark_local_slots(void *context, double packed) {
+    mark_slots(context, packed);
+}
+
 /* An exception instance: its message, its args tuple, and whatever it was
  * raised `from`. Swept now, so the bitmap decides the row's fate as well as
  * terminating a `__cause__` cycle.
@@ -526,6 +530,7 @@ static void mark_value(PyibMarks *marks, double value, int32_t tag) {
             return;
         }
         mark_slots(marks, pyib_object_attrs[id]);
+        pyib_local_gc_trace(value, mark_local_slots, mark_retained, marks);
         return;
     case PYIB_TAG_RANGE:
         id = pyib_id_index_of(value);
@@ -617,6 +622,7 @@ static void mark_generator(PyibMarks *marks, double packed) {
 }
 
 static void mark_roots(PyibMarks *marks) {
+    pyib_local_gc_roots(mark_retained, marks);
     for (int32_t i = 0; i < pyib_gc_global_count; i++) {
         mark_value(marks, *pyib_gc_global_values[i], *pyib_gc_global_tags[i]);
     }

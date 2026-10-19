@@ -85,9 +85,14 @@ static bool dict_equal(double lhs, double rhs) {
  * `PYIB_TAG_OBJECT` arm below, and `pyib_register_object_text` in print.c for
  * the same arrangement on the printing side. */
 static bool (*pyib_object_eq)(double, double) = NULL;
+static void (*pyib_object_hash_check)(double) = NULL;
 
 void pyib_register_object_eq(bool (*fn)(double, double)) {
     pyib_object_eq = fn;
+}
+
+void pyib_register_object_hash_check(void (*fn)(double)) {
+    pyib_object_hash_check = fn;
 }
 
 bool pyib_deep_equal(double lhs, int32_t lhs_tag, double rhs, int32_t rhs_tag) {
@@ -346,6 +351,7 @@ static uint32_t hash_sequence(double id, int32_t tag, int32_t depth) {
 }
 
 static uint32_t hash_at(double value, int32_t tag, int32_t depth) {
+    if (pyib_exception_pending()) return 0;
     if (depth >= PYIB_HASH_MAX_DEPTH) {
         return 0;
     }
@@ -355,6 +361,9 @@ static uint32_t hash_at(double value, int32_t tag, int32_t depth) {
         return hash_double(value);
     }
     switch (tag) {
+    case PYIB_TAG_OBJECT:
+        if (pyib_object_hash_check != NULL) pyib_object_hash_check(value);
+        return hash_double(value) ^ mix32((uint64_t)(uint32_t)tag);
     /* Content, not the id: ids are not canonical, so the same text can be both
      * interned and rebuilt at runtime. The tag is folded in because a Path
      * never equals a str.

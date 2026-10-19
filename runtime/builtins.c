@@ -41,8 +41,9 @@ static bool pyib_truthy(double value, int32_t tag) {
     case PYIB_TAG_PATH:
         return pyib_str_length(value) != 0;
     case PYIB_TAG_LIST:
-    case PYIB_TAG_TUPLE:
         return pyib_list_lengths[pyib_list_index(value)] != 0;
+    case PYIB_TAG_TUPLE:
+        return pyib_tuple_truth_of(value) != 0;
     case PYIB_TAG_ARRAY:
         if (pyib_array_size(value) != 1) pyib_array_trap("numpy: ambiguous array truth value");
         return pyib_array_is_truthy(value);
@@ -58,10 +59,10 @@ static bool pyib_truthy(double value, int32_t tag) {
  * element-tagged, so the per-element test is `pyib_truthy`. */
 double pyib_any_all(double id, int32_t want_all) {
     int32_t list = pyib_list_index(id);
-    int32_t length = pyib_list_lengths[list];
-    for (int32_t i = 0; i < length; i++) {
-        if (pyib_truthy(pyib_list_value_ptrs[list][i],
-                        pyib_list_tag_ptrs[list][i]) != (want_all != 0)) {
+    for (int32_t i = 0; i < pyib_list_lengths[list]; i++) {
+        bool truth = pyib_truthy(pyib_list_value_ptrs[list][i], pyib_list_tag_ptrs[list][i]);
+        if (pyib_exception_pending()) return 0;
+        if (truth != (want_all != 0)) {
             return want_all ? 0.0 : 1.0;
         }
     }
@@ -466,6 +467,32 @@ static bool class_has_base(int32_t class_index, int32_t want) {
 }
 
 double pyib_class_is(double value, int32_t tag, double class_payload) {
+    int32_t enum_kind = tag == PYIB_TAG_ENUM ? pyib_enum_kind_of(value) : -1;
+    switch ((int32_t)class_payload) {
+    case PYIB_TYPE_STR: return tag == PYIB_TAG_STRING || enum_kind == 2;
+    case PYIB_TYPE_INT:
+        return tag == PYIB_TAG_INT || tag == PYIB_TAG_BOOL || enum_kind == 1 || enum_kind == 4;
+    case PYIB_TYPE_FLOAT:
+        return tag == PYIB_TAG_FLOAT ||
+               (tag == PYIB_TAG_ARRAY && pyib_array_is_scalar(value) &&
+                pyib_array_dtype(value) == PYIB_DTYPE_F64);
+    case PYIB_TYPE_BOOL: return tag == PYIB_TAG_BOOL;
+    }
+    if (tag == PYIB_TAG_STRING) {
+        int32_t actual = pyib_str_type_id(value);
+        int32_t want = (int32_t)class_payload;
+        return actual == want || class_has_base(actual, want);
+    }
+    if (tag == PYIB_TAG_TUPLE) {
+        int32_t actual = pyib_tuple_type_id(value);
+        int32_t want = (int32_t)class_payload;
+        return actual >= 0 && (actual == want || class_has_base(actual, want));
+    }
+    if (tag == PYIB_TAG_ENUM) {
+        int32_t actual = (int32_t)((uint32_t)(int64_t)value >> 16);
+        int32_t want = (int32_t)class_payload;
+        return actual == want || class_has_base(actual, want);
+    }
     if (tag != PYIB_TAG_OBJECT) {
         return 0.0;
     }
@@ -481,4 +508,85 @@ double pyib_class_is(double value, int32_t tag, double class_payload) {
                    class_has_base(pyib_object_class[id], want)
                ? 1.0
                : 0.0;
+}
+
+const char *pyib_builtin_type_name(double class_payload) {
+    switch ((int32_t)class_payload) {
+    case PYIB_TYPE_STR: return "str";
+    case PYIB_TYPE_INT: return "int";
+    case PYIB_TYPE_FLOAT: return "float";
+    case PYIB_TYPE_BOOL: return "bool";
+    default: return NULL;
+    }
+}
+
+/* Class identity for native scalars and user instances. Unsupported native
+ * layouts must never be read as rows in the object or string tables. */
+double pyib_instance_class(double value, int32_t tag) {
+    switch (tag) {
+    case PYIB_TAG_STRING: return pyib_str_type_id(value);
+    case PYIB_TAG_TUPLE: {
+        int32_t actual = pyib_tuple_type_id(value);
+        if (actual >= 0) return actual;
+        fputs("pyib: __class__ of plain tuples is not supported\n", stderr);
+        exit(1);
+    }
+    case PYIB_TAG_INT: return PYIB_TYPE_INT;
+    case PYIB_TAG_FLOAT: return PYIB_TYPE_FLOAT;
+    case PYIB_TAG_BOOL: return PYIB_TYPE_BOOL;
+    case PYIB_TAG_ENUM: return (uint32_t)(int64_t)value >> 16;
+    case PYIB_TAG_OBJECT: {
+        int32_t row = pyib_id_index_checked(value, "object", pyib_next_object_id, pyib_object_gens);
+        return pyib_object_class[row];
+    }
+    default:
+        fputs("pyib: __class__ of this native value is not supported\n", stderr);
+        exit(1);
+    }
+}
+
+double pyib_builtin_type_attr(double class_payload, int32_t attribute) {
+    const char *name = pyib_builtin_type_name(class_payload);
+    if (!name) { fputs("pyib: invalid built-in type identity\n", stderr); exit(1); }
+    const char *text = attribute == 2 ? "builtins" : name;
+    return pyib_str_new(text, (int32_t)strlen(text));
+}
+
+double pyib_builtin_str(double value, int32_t tag) {
+    switch (tag) {
+    case PYIB_TAG_FLOAT: case PYIB_TAG_INT: case PYIB_TAG_BOOL:
+    case PYIB_TAG_STRING: case PYIB_TAG_PATH: case PYIB_TAG_NONE:
+    case PYIB_TAG_EXCEPTION: case PYIB_TAG_ENUM: case PYIB_TAG_OBJECT:
+    case PYIB_TAG_LIST: case PYIB_TAG_TUPLE: case PYIB_TAG_DICT:
+    case PYIB_TAG_SET: case PYIB_TAG_RANGE:
+        return pyib_str_of(value, tag);
+    case PYIB_TAG_CLASS:
+        if (pyib_builtin_type_name(value)) return pyib_str_of(value, tag);
+        break;
+    }
+    fputs("pyib: str() of this native value is not supported\n", stderr);
+    exit(1);
+}
+
+double pyib_isinstance(double value, int32_t tag, double cls, int32_t cls_tag) {
+    if (cls_tag == PYIB_TAG_CLASS) return pyib_class_is(value, tag, cls);
+    if (cls_tag == PYIB_TAG_EXC_CLASS) {
+        if (tag != PYIB_TAG_EXCEPTION) return 0.0;
+        int32_t code = pyib_exc_codes[pyib_exc_index(value)];
+        int32_t want = (int32_t)cls;
+        while (code > 0 && code < pyib_exc_class_count) {
+            if (code == want) return 1.0;
+            code = pyib_exc_parents[code];
+        }
+        return 0.0;
+    }
+    if (cls_tag == PYIB_TAG_TUPLE) {
+        int32_t row = pyib_id_index_checked(cls, "list", pyib_next_list_id, pyib_list_gens);
+        for (int32_t i = 0; i < pyib_list_lengths[row]; ++i) {
+            double matches = pyib_isinstance(value, tag, pyib_list_value_ptrs[row][i], pyib_list_tag_ptrs[row][i]);
+            if (matches != 0.0) return matches; /* Including an invalid member. */
+        }
+        return 0.0;
+    }
+    return -1.0;
 }

@@ -15,6 +15,8 @@
 #include "pyib_rt.h"
 
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
 
 int32_t pyib_argc = 0;
@@ -23,6 +25,15 @@ char **pyib_argv = NULL;
 double pyib_time_time(void) {
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+double pyib_time_monotonic(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        fprintf(stderr, "pyib: cannot read the monotonic clock\n");
+        exit(1);
+    }
     return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 

@@ -254,6 +254,10 @@ int32_t pyib_str_char_count(double id);
  * business reaching a handle, so only the three operations cross. */
 double pyib_file_open_write(double path_id, int32_t append);
 double pyib_file_write(double file_id, double text_id);
+double pyib_file_standard(int32_t descriptor);
+void pyib_file_flush(double file_id);
+double pyib_file_fileno(double file_id);
+double pyib_file_isatty(double file_id);
 void pyib_file_writelines(double file_id, double list_id);
 void pyib_file_close(double file_id);
 /* Text-mode newline translation, applied to a buffer a read just filled: `\r\n`
@@ -399,6 +403,9 @@ void pyib_str_wellknown_init(int32_t none_id, int32_t true_id, int32_t false_id)
 /* `str(x)` for a tag only known at runtime, as a string id. The compile-time
  * cases stay in the emitter, where the dispatch folds to one arm. */
 double pyib_str_of(double value, int32_t tag);
+double pyib_str_subclass(double text, int32_t class_index);
+int32_t pyib_str_type_id(double value);
+double pyib_instance_class(double value, int32_t tag);
 
 /* ------------------------------------------------------------------- tags */
 
@@ -593,6 +600,12 @@ double pyib_list_new(void);
  * each `pyib_list_append` would have done, and the caller writes the elements
  * itself and sets the length last. */
 double pyib_list_new_reserved(int32_t room);
+double pyib_tuple_subclass(double value, int32_t class_id, double specification);
+int32_t pyib_tuple_type_id(double value);
+const char *pyib_tuple_type_name(double value);
+const char *pyib_tuple_field_name(double value, int32_t field);
+double pyib_tuple_attr_value(double value, double name);
+int32_t pyib_tuple_attr_tag(double value, double name);
 double pyib_dict_new(void);
 
 /* Sets -- runtime/sets.c. The columns are the whole slot table, holes included,
@@ -746,6 +759,11 @@ void pyib_release_value(double id, int32_t tag);
  * file cannot, because which class implements which is a compile-time fact.
  * Registered before any module body runs. See print.c. */
 void pyib_register_object_text(double (*fn)(double, int32_t));
+void pyib_register_tuple_text(double (*fn)(double));
+void pyib_register_tuple_truth(double (*fn)(double));
+double pyib_tuple_text_of(double tuple);
+double pyib_tuple_truth_of(double tuple);
+void pyib_register_object_hash_check(void (*fn)(double));
 /* The rendered text of an instance, as a string id. Shared by the printer and
  * by , so both render an instance the same way. */
 double pyib_object_text_of(double object, int32_t repr);
@@ -812,6 +830,38 @@ extern int32_t pyib_next_object_id;
 double pyib_object_new(int32_t class_index, int32_t slot_count);
 void pyib_object_release(double packed);
 void pyib_objects_free_all(void);
+
+/* Native local storage backend for generated local subclasses.
+ * The Python Thread API remains unsupported. Foreign threads must hold the
+ * recursive execution guard around every runtime operation, including GC and
+ * initializer callbacks; leave it before blocking on another runtime thread.
+ * Guards serialize tables, not suspended generated frames/exception state. */
+void pyib_runtime_enter(void);
+void pyib_runtime_leave(void);
+typedef int32_t (*PyibLocalInit)(double object, double arguments);
+typedef void (*PyibLocalSlotsVisit)(void *context, double slots);
+typedef void (*PyibLocalRetain)(void *context, double value, int32_t tag);
+/* Allocate identity only. Construction must also request attrs to initialize
+ * the constructing thread. Each thread's first request runs initialize once;
+ * a nonzero result discards that thread's partial slots and returns NaN, so
+ * callers can propagate the initializer's exception and retry on next access.
+ * Construct instead preserves partial slots on failure, matching an escaping
+ * receiver from __init__. Bind saves an internal tuple of already-bound init
+ * arguments once, before construction; trace retains it with the object.
+ * Reentrant requests during initialization return the partial slots. */
+double pyib_local_new(int32_t class_index, int32_t slot_count, PyibLocalInit initialize);
+double pyib_local_attrs(double object);
+double pyib_local_construct(double object);
+void pyib_local_bind(double object, double arguments);
+double pyib_object_storage(double object);
+void pyib_local_thread_clear(void);
+/* Collector/object-table hooks; all accesses use the execution guard when
+ * multiple foreign threads are present. Neither metadata nor idle entries root
+ * their owning object. Active initializers do root their own receiver. */
+void pyib_local_gc_roots(PyibLocalRetain retain, void *context);
+void pyib_local_gc_trace(double object, PyibLocalSlotsVisit visit, PyibLocalRetain retain, void *context);
+void pyib_local_forget(double object);
+void pyib_locals_free_all(void);
 
 /* Scans, both by `pyib_deep_equal`, which is what makes them agree with `==`.
  * `count` backs `xs.count(x)` and `x in xs`; `find` backs `xs.index(x)` and
@@ -993,6 +1043,17 @@ double pyib_str_format_value(double value, int32_t tag, const char *spec,
  * payload is the class index; the generated module's class-bases table (below)
  * is what makes a subclass check work. */
 double pyib_class_is(double value, int32_t tag, double class_payload);
+/* Reserved TAG_CLASS identities; kept in sync with ir/builtin_types.rs. */
+#define PYIB_BUILTIN_TYPE_BASE (1 << 30)
+#define PYIB_TYPE_STR (PYIB_BUILTIN_TYPE_BASE + 0)
+#define PYIB_TYPE_INT (PYIB_BUILTIN_TYPE_BASE + 1)
+#define PYIB_TYPE_FLOAT (PYIB_BUILTIN_TYPE_BASE + 2)
+#define PYIB_TYPE_BOOL (PYIB_BUILTIN_TYPE_BASE + 3)
+const char *pyib_builtin_type_name(double class_payload);
+double pyib_builtin_type_attr(double class_payload, int32_t attribute);
+double pyib_builtin_str(double value, int32_t tag);
+/* Returns -1 for an invalid class argument, otherwise a boolean payload. */
+double pyib_isinstance(double value, int32_t tag, double cls, int32_t cls_tag);
 
 /* `hex(i)`: the lowercase `0x`-prefixed rendering, as a fresh string id. */
 double pyib_hex_value(double value);
@@ -1117,6 +1178,7 @@ static inline int32_t pyib_complex_index(double id) {
  * unused; a code at or past the count renders as "BaseException". */
 extern const char *const pyib_exc_class_names[];
 extern const int32_t pyib_exc_class_count;
+extern const int32_t pyib_exc_parents[];
 
 /* The user-class hierarchy, for `isinstance`. The generated module emits it
  * because class indices are compile-time facts. `pyib_user_class_count` is how
@@ -1156,6 +1218,7 @@ double pyib_os_cpu_count(void);
 extern int32_t pyib_argc;
 extern char **pyib_argv;
 double pyib_time_time(void);
+double pyib_time_monotonic(void);
 double pyib_sys_argv(void);
 
 /* ------------------------------------------------------------- statistics */

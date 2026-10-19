@@ -23,6 +23,7 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 FILE **pyib_write_files = NULL;
 int32_t pyib_next_write_file_id = 0;
@@ -51,20 +52,13 @@ static FILE *pyib_file_handle(double id, const char *what) {
  *
  * The path arrives as a string id, and the table's buffers are NUL-terminated,
  * so the buffer is already the `const char *` fopen wants. */
-double pyib_file_open_write(double path_id, int32_t append) {
-    const char *path = pyib_str_buffer(path_id);
-    FILE *handle = fopen(path, append ? "ab" : "wb");
-    if (handle == NULL) {
-        fprintf(stderr, "pyib: cannot open file for writing: %s\n", path);
-        exit(1);
-    }
-
+static double pyib_register_write_file(FILE *handle) {
     if (pyib_next_write_file_id >= pyib_write_file_capacity) {
         int32_t capacity = pyib_write_file_capacity ? pyib_write_file_capacity * 2
                                                     : PYIB_INITIAL_WRITE_FILE_CAPACITY;
         FILE **grown = (FILE **)realloc(pyib_write_files, (size_t)capacity * sizeof(FILE *));
         if (grown == NULL) {
-            fclose(handle);
+            if (handle != stdout && handle != stderr) fclose(handle);
             fprintf(stderr, "pyib: out of memory opening a file\n");
             exit(1);
         }
@@ -76,6 +70,52 @@ double pyib_file_open_write(double path_id, int32_t append) {
     pyib_write_files[id] = handle;
     pyib_next_write_file_id = id + 1;
     return (double)(uint32_t)id;
+}
+
+double pyib_file_open_write(double path_id, int32_t append) {
+    const char *path = pyib_str_buffer(path_id);
+    FILE *handle = fopen(path, append ? "ab" : "wb");
+    if (handle == NULL) {
+        fprintf(stderr, "pyib: cannot open file for writing: %s\n", path);
+        exit(1);
+    }
+    return pyib_register_write_file(handle);
+}
+
+/* Borrow the process's actual streams, including their buffering and terminal
+ * attachment. Repeated reads and __stdout__/__stderr__ aliases share identity. */
+double pyib_file_standard(int32_t descriptor) {
+    static double out = -1, err = -1;
+    if (descriptor == STDOUT_FILENO) {
+        if (out < 0) out = pyib_register_write_file(stdout);
+        return out;
+    }
+    if (descriptor == STDERR_FILENO) {
+        if (err < 0) err = pyib_register_write_file(stderr);
+        return err;
+    }
+    fprintf(stderr, "pyib: unsupported standard output descriptor %d\n", descriptor);
+    exit(1);
+}
+
+void pyib_file_flush(double file_id) {
+    if (fflush(pyib_file_handle(file_id, "flush")) != 0) {
+        fprintf(stderr, "pyib: failed to flush a file\n");
+        exit(1);
+    }
+}
+
+double pyib_file_fileno(double file_id) {
+    int descriptor = fileno(pyib_file_handle(file_id, "fileno"));
+    if (descriptor < 0) {
+        fprintf(stderr, "pyib: file has no descriptor\n");
+        exit(1);
+    }
+    return (double)descriptor;
+}
+
+double pyib_file_isatty(double file_id) {
+    return isatty((int)pyib_file_fileno(file_id)) ? 1.0 : 0.0;
 }
 
 /* Write one string and return the number of *characters*, which is what
@@ -134,6 +174,13 @@ void pyib_file_close(double file_id) {
     FILE *handle = pyib_write_files[index];
     if (handle == NULL) {
         return;
+    }
+    // Generated print fast paths still use libc's stdout directly. Refuse
+    // closing a borrowed standard stream rather than leaving those with a
+    // dangling FILE pointer. Ordinary owned files retain normal close behavior.
+    if (handle == stdout || handle == stderr) {
+        fprintf(stderr, "pyib: closing standard output streams is unsupported\n");
+        exit(1);
     }
     pyib_write_files[index] = NULL;
     if (fclose(handle) != 0) {

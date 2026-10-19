@@ -146,20 +146,30 @@ static void print_element(pyib_render *r, double value, int32_t tag) {
 }
 
 static void print_sequence(pyib_render *r, double id_value, bool as_tuple) {
+    if (as_tuple) {
+        double text = pyib_tuple_text_of(id_value);
+        if (pyib_exception_pending()) return;
+        if (text >= 0) { print_string_id(r, text, 0); return; }
+    }
     int32_t id = pyib_list_index(id_value);
     int32_t length = pyib_list_lengths[id];
-    const double *values = pyib_list_value_ptrs[id];
-    const int32_t *tags = pyib_list_tag_ptrs[id];
 
+    const char *type_name = as_tuple ? pyib_tuple_type_name(id_value) : NULL;
+    if (type_name) render_text(r, type_name);
     render_text(r, as_tuple ? "(" : "[");
-    for (int32_t i = 0; i < length; i++) {
+    for (int32_t i = 0; i < pyib_list_lengths[id]; i++) {
         if (i > 0) {
             render_text(r, ", ");
         }
-        print_element(r, values[i], tags[i]);
+        if (type_name) {
+            render_text(r, pyib_tuple_field_name(id_value, i));
+            render_text(r, "=");
+        }
+        print_element(r, pyib_list_value_ptrs[id][i], pyib_list_tag_ptrs[id][i]);
+        if (pyib_exception_pending()) return;
     }
     /* CPython renders a single-element tuple with a trailing comma: (1,) */
-    if (as_tuple && length == 1) {
+    if (as_tuple && !type_name && length == 1) {
         render_text(r, ",");
     }
     render_text(r, as_tuple ? ")" : "]");
@@ -224,20 +234,22 @@ static void print_set(pyib_render *r, double id_value) {
 
 static void print_dict(pyib_render *r, double id_value) {
     int32_t id = pyib_dict_index(id_value);
-    int32_t length = pyib_dict_lengths[id];
-    const double *keys = pyib_dict_key_values[id];
-    const int32_t *key_tags = pyib_dict_key_tags[id];
-    const double *values = pyib_dict_values[id];
-    const int32_t *value_tags = pyib_dict_value_tags[id];
 
     render_text(r, "{");
-    for (int32_t i = 0; i < length; i++) {
+    for (int32_t i = 0; i < pyib_dict_lengths[id]; i++) {
+        // A representation can clear or resize the dictionary. Capture this
+        // pair before invoking either protocol, then reread the table on the
+        // next step, as Python's dictionary repr iteration does.
+        double key = pyib_dict_key_values[id][i], value = pyib_dict_values[id][i];
+        int32_t key_tag = pyib_dict_key_tags[id][i], value_tag = pyib_dict_value_tags[id][i];
         if (i > 0) {
             render_text(r, ", ");
         }
-        print_element(r, keys[i], key_tags[i]);
+        print_element(r, key, key_tag);
+        if (pyib_exception_pending()) return;
         render_text(r, ": ");
-        print_element(r, values[i], value_tags[i]);
+        print_element(r, value, value_tag);
+        if (pyib_exception_pending()) return;
     }
     render_text(r, "}");
 }
@@ -549,7 +561,8 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
      * the way a string *value* would be inside a container. */
     case PYIB_TAG_OBJECT:
         if (pyib_object_text != NULL) {
-            print_string_id(r, pyib_object_text(value, repr), 0);
+            double text = pyib_object_text(value, repr);
+            if (!pyib_exception_pending()) print_string_id(r, text, 0);
         } else {
             render_text(r, "<object>");
         }
@@ -649,7 +662,21 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
         print_string_id(r, value, repr);
         return;
 
-    /* Generators, files, classes: no rendering of their own,
+    case PYIB_TAG_CLASS: {
+        const char *name = pyib_builtin_type_name(value);
+        if (name) {
+            render_text(r, "<class '");
+            render_text(r, name);
+            render_text(r, "'>");
+            return;
+        }
+        /* User-class rendering remains on the existing path below. */
+        char buffer[PYIB_NUMBER_BUFFER];
+        pyib_format_number(buffer, value);
+        render_text(r, buffer);
+        return;
+    }
+    /* Generators, files: no rendering of their own,
      * so they fall through to the number format on their payload. Inherited
      * from the emitted printer, which had no arm for them either. */
     default: {
@@ -665,6 +692,7 @@ static void render_value_inner(pyib_render *r, double value, int32_t tag, int32_
  * container must still render twice. Frames live for one call, so releasing a
  * renderer never leaves stale ids in a global visited set. */
 static void render_value(pyib_render *r, double value, int32_t tag, int32_t repr) {
+    if (pyib_exception_pending()) return;
     const char *recursive = NULL;
     switch (tag) {
     case PYIB_TAG_LIST: recursive = "[...]"; break;
@@ -687,8 +715,12 @@ static void render_value(pyib_render *r, double value, int32_t tag, int32_t repr
     r->active = frame.previous;
 }
 
+static void print_buffered(double value, int32_t tag, int32_t repr);
 void pyib_print_value(double value, int32_t tag, int32_t repr) {
-    render_value(&stdout_render, value, tag, repr);
+    if (tag == PYIB_TAG_TUPLE || tag == PYIB_TAG_LIST || tag == PYIB_TAG_DICT ||
+            tag == PYIB_TAG_SET || tag == PYIB_TAG_OBJECT) {
+        print_buffered(value, tag, repr);
+    } else render_value(&stdout_render, value, tag, repr);
 }
 
 /* ------------------------------------------------------- repr()'s sink */
@@ -725,10 +757,27 @@ static void repr_write(const char *data, int32_t len, void *ctx) {
  * `pyib_print_value`, into a buffer sink with element semantics -- which is
  * exactly what `pyib_print_value(x, tag, 1)` does to stdout, so the two
  * cannot drift. */
+static void print_buffered(double value, int32_t tag, int32_t repr) {
+    repr_buffer buffer = {NULL, 0, 0};
+    pyib_render render = {repr_write, &buffer, NULL};
+    render_value(&render, value, tag, repr);
+    if (!pyib_exception_pending() && buffer.len) stdout_write(buffer.data, buffer.len, NULL);
+    free(buffer.data);
+}
+
 double pyib_repr_of(double value, int32_t tag) {
+    // Python returns a custom __repr__ result itself. Do not copy a borrowed
+    // string or lose its identity; only structural container rendering needs
+    // a new buffer. A missing tuple override has no user-code side effects.
+    if (tag == PYIB_TAG_TUPLE) {
+        double text = pyib_tuple_text_of(value);
+        if (pyib_exception_pending()) return 0;
+        if (text >= 0) return text;
+    }
     repr_buffer buffer = {NULL, 0, 0};
     pyib_render render = {repr_write, &buffer, NULL};
     render_value(&render, value, tag, 1);
+    if (pyib_exception_pending()) { free(buffer.data); return 0; }
     static const char empty = '\0';
     double id = pyib_str_new(buffer.len > 0 ? buffer.data : &empty, buffer.len);
     free(buffer.data);

@@ -192,6 +192,9 @@ runtime_api! {
     // String table.
     fn pyib_str_table_init(data: Ptr, lengths: Ptr, count: I32) -> Void;
     fn pyib_str_new(data: Ptr, length: I32) -> F64;
+    fn pyib_str_subclass(text: F64, class_index: I32) -> F64;
+    fn pyib_str_type_id(value: F64) -> I32;
+    fn pyib_instance_class(value: F64, tag: I32) -> F64;
     fn pyib_str_alloc(bytes: I32) -> Ptr;
     fn pyib_str_adopt(buffer: Ptr, length: I32) -> F64;
 
@@ -278,6 +281,10 @@ runtime_api! {
     // the contents as a string id.
     fn pyib_file_open_write(path: F64, append: I32) -> F64;
     fn pyib_file_write(file: F64, text: F64) -> F64;
+    fn pyib_file_standard(descriptor: I32) -> F64;
+    fn pyib_file_flush(file: F64) -> Void;
+    fn pyib_file_fileno(file: F64) -> F64;
+    fn pyib_file_isatty(file: F64) -> F64;
     fn pyib_file_writelines(file: F64, list: F64) -> Void;
     fn pyib_file_close(file: F64) -> Void;
     // Text-mode newline translation on a freshly read buffer.
@@ -349,7 +356,12 @@ runtime_api! {
     // because which class implements `__str__` is a compile-time fact, and
     // `print([a, b])` renders its elements inside the runtime.
     fn pyib_register_object_text(dispatch: Ptr) -> Void;
+    fn pyib_register_tuple_text(dispatch: Ptr) -> Void;
+    fn pyib_register_tuple_truth(dispatch: Ptr) -> Void;
+    fn pyib_tuple_text_of(value: F64) -> F64;
+    fn pyib_tuple_truth_of(value: F64) -> F64;
     fn pyib_register_object_eq(dispatch: Ptr) -> Void;
+    fn pyib_register_object_hash_check(dispatch: Ptr) -> Void;
     // An enum class's member tables, registered from `main` before any module
     // body runs. `class_index` is the `ClassInfo.index` an enum member packs in
     // its payload's high half; `names` are string ids, `values`/`tags` the
@@ -441,6 +453,10 @@ runtime_api! {
     // stores the elements in place and sets the length itself, which is what
     // takes the per-element `pyib_list_append` call out of a literal.
     fn pyib_list_new_reserved(room: I32) -> F64;
+    fn pyib_tuple_subclass(value: F64, class_id: I32, specification: F64) -> F64;
+    fn pyib_tuple_type_id(value: F64) -> I32;
+    fn pyib_tuple_attr_value(value: F64, name: F64) -> F64;
+    fn pyib_tuple_attr_tag(value: F64, name: F64) -> I32;
     fn pyib_dict_new() -> F64;
     // A range's row, carrying start, end and step in three columns the module
     // reads back through the externs. It is the one row that owns no memory, so
@@ -463,6 +479,16 @@ runtime_api! {
     // column stores the emitter used to build inline, back when the object
     // table was the generated module's.
     fn pyib_object_new(class_index: I32, slot_count: I32) -> F64;
+    // Per-thread local storage and retained constructor arguments. Generated
+    // local classes use this ABI; general threaded execution remains separate.
+    fn pyib_runtime_enter() -> Void;
+    fn pyib_runtime_leave() -> Void;
+    fn pyib_local_new(class_index: I32, slot_count: I32, initialize: Ptr) -> F64;
+    fn pyib_local_attrs(object: F64) -> F64;
+    fn pyib_local_construct(object: F64) -> F64;
+    fn pyib_local_bind(object: F64, arguments: F64) -> Void;
+    fn pyib_object_storage(object: F64) -> F64;
+    fn pyib_local_thread_clear() -> Void;
     fn pyib_objects_free_all() -> Void;
     fn pyib_list_count(id: F64, needle: F64, needle_tag: I32) -> F64;
     fn pyib_list_find(id: F64, needle: F64, needle_tag: I32) -> F64;
@@ -646,6 +672,9 @@ runtime_api! {
     fn pyib_zip2(lhs: F64, rhs: F64) -> F64;
     fn pyib_repr_of(value: F64, tag: I32) -> F64;
     fn pyib_class_is(value: F64, tag: I32, class_payload: F64) -> F64;
+    fn pyib_isinstance(value: F64, tag: I32, cls: F64, cls_tag: I32) -> F64;
+    fn pyib_builtin_type_attr(class_payload: F64, attribute: I32) -> F64;
+    fn pyib_builtin_str(value: F64, tag: I32) -> F64;
     fn pyib_hex_value(value: F64) -> F64;
     fn pyib_str_ord(id: F64) -> F64;
     fn pyib_str_chr(value: F64) -> F64;
@@ -861,6 +890,7 @@ runtime_api! {
     // globals (the module declares them extern, so the compiler never has to
     // name a `char **` type).
     fn pyib_time_time() -> F64;
+    fn pyib_time_monotonic() -> F64;
     fn pyib_sys_argv() -> F64;
 
     // `statistics` -- runtime/stats.c. Exact-rational computation matching
@@ -914,6 +944,7 @@ runtime_tables! {
     // that indexes it unreachable in pyib's own binary.
     pyib_exc_class_names: [*const u8; 1] = [std::ptr::null()];
     pyib_exc_class_count: i32 = 0;
+    pyib_exc_parents: [i32; 1] = [0];
     // The user-class hierarchy is module-defined per program, the same way
     // the exception columns are; these are the dummies for pyib's own link.
     // `pyib_user_class_bases` stays null and the count 0, which is what keeps

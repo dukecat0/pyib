@@ -106,6 +106,7 @@ const RUNTIME_SOURCES: &[&str] = &[
     "runtime/equal.c",
     "runtime/trap.c",
     "runtime/containers.c",
+    "runtime/thread_local.c",
     "runtime/sets.c",
     "runtime/arrays.c",
     "runtime/array_format.c",
@@ -221,6 +222,9 @@ fn tcl_available() -> Option<(String, String)> {
 }
 
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_FAMILY").is_ok_and(|family| family == "unix") {
+        println!("cargo:rustc-link-lib=pthread");
+    }
     println!("cargo:rerun-if-changed=runtime");
     generate_numpy_unary_api();
     println!("cargo:rerun-if-env-changed=PYIB_RT_CLANG");
@@ -335,6 +339,7 @@ fn archive(name: &str, instrumented: bool) {
         // optimizer, before any of this reaches a linker.
         .flag_if_supported("-ffunction-sections")
         .flag_if_supported("-fdata-sections");
+    build.flag_if_supported("-pthread");
     if let Some((inc, _)) = tcl_available() {
         build.include(inc);
         build.define("HAVE_TCL", Some("1"));
@@ -471,7 +476,7 @@ fn emit_bitcode() {
             .into_owned();
         let output = out_dir.join(&stem).with_extension("bc");
         let mut cmd = Command::new(&clang);
-        cmd.args(["-O2", "-emit-llvm", "-c", "-Iruntime", source, "-o"]);
+        cmd.args(["-O2", "-pthread", "-emit-llvm", "-c", "-Iruntime", source, "-o"]);
         cmd.arg(&output);
         if let Some(ref sdk) = sdk_path {
             cmd.arg("-isysroot");
