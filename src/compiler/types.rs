@@ -29,6 +29,8 @@ pub(crate) const TAG_PATH: u64 = 12;
 /// receiver. Classes are still resolved at compile time everywhere they are
 /// named directly; this tag exists for the case where the class travels --
 /// returned from a function, stored in a variable, and only then called.
+/// Builtin types use reserved ids from `ir::builtin_types::BuiltinType`, beyond
+/// the user-class table's range, and constructors preserve their result tags.
 pub(crate) const TAG_CLASS: u64 = 13;
 /// An open file being *read*. The payload is the string id of its contents,
 /// read in full by `Path.open()`, so `.read()` is a retag and `.close()` has
@@ -401,11 +403,20 @@ pub(crate) struct ClassInfo {
     /// preceding load, matching what `const_tag` and `const_json_runtime_value`
     /// already understand.
     pub(crate) class_consts: std::collections::BTreeMap<String, JsonValue>,
+    /// Data attributes captured during native module initialization.
+    pub(crate) class_globals: std::collections::BTreeMap<String, String>,
     /// If this class is an `Enum` (or `IntEnum` etc.), the kind and its
     /// members. `None` for an ordinary class. `Some` makes the class's
     /// `STORE_NAME` members be enum members rather than `class_consts`, so
     /// `Color.RED` is a `TAG_ENUM` value rather than a plain `TAG_INT`.
     pub(crate) enum_kind: Option<EnumKind>,
+    /// A marker-only subclass of str. Its instances use the string table,
+    /// with a separate class-id column, rather than the object slot table.
+    pub(crate) native_str: bool,
+    /// Immutable field names in tuple element order; instances use TAG_TUPLE.
+    pub(crate) native_tuple_fields: Option<Vec<String>>,
+    /// Attributes live in the current OS thread's local-storage row.
+    pub(crate) native_local: bool,
     /// Canonical members in definition order. Aliases are not in this vec —
     /// they live in `enum_aliases` and share the canonical's index. This is
     /// what `len(Color)` and `for c in Color` iterate over.
@@ -452,6 +463,13 @@ pub struct CodeUnit {
     #[allow(dead_code)]
     pub simple_name: String,
     pub arg_count: usize,
+    /// arg_count includes keyword-only parameters; only this leading subset
+    /// may receive positional arguments.
+    pub positional_count: usize,
+    pub posonly_count: usize,
+    pub method_default_globals: HashMap<String, String>,
+    pub method_default_error: Option<String>,
+    pub method_decorator_global: Option<String>,
     /// The `*args` parameter's name, when the function has one. It is not among
     /// the first `arg_count` varnames, so it needs naming separately; the call
     /// site packs whatever positional arguments are left over into a tuple and
@@ -656,6 +674,12 @@ pub(crate) struct CompilerState<'ctx> {
     /// Positional parameter names per function, in declaration order. Needed to
     /// bind keyword arguments, which arrive by name rather than by position.
     pub(crate) function_params: HashMap<String, Vec<String>>,
+    pub(crate) function_positional_counts: HashMap<String, usize>,
+    pub(crate) function_posonly_counts: HashMap<String, usize>,
+    pub(crate) function_keyword_defaults: HashMap<String, HashSet<String>>,
+    pub(crate) default_indices: HashMap<String, u64>,
+    pub(crate) function_method_defaults: HashMap<String, HashMap<String, String>>,
+    pub(crate) function_method_decorators: HashMap<String, String>,
     /// Constant default values per function, aligned to the *last* parameters
     /// (Python fills defaults right to left). Collected from the `MAKE_FUNCTION`
     /// defaults tuple.
@@ -856,40 +880,31 @@ impl<'ctx> CompilerState<'ctx> {
         self.known_modules.contains("numpy")
     }
 
-    /// Class names from `class` up through its bases, depth-first and
-    /// left-to-right -- the order Python resolves attributes in for the simple
-    /// hierarchies pyib supports. Cycles and repeats are skipped, so a diamond
-    /// visits each class once.
+    /// Class names in the C3 order used to validate and lay out this hierarchy.
     pub(crate) fn mro(&self, class: &str) -> Vec<String> {
-        let mut order = Vec::new();
-        let mut pending = vec![class.to_owned()];
-        while let Some(name) = pending.pop() {
-            if order.contains(&name) {
-                continue;
-            }
-            let Some(info) = self.classes.get(&name) else {
-                continue;
-            };
-            order.push(name);
-            for base in info.bases.iter().rev() {
-                pending.push(base.clone());
-            }
-        }
-        order
+        mro_over(&self.classes, class)
     }
 
     /// The qualname implementing `member` for `class`, searching its MRO.
     /// `properties` selects `@property` members instead of plain methods.
     pub(crate) fn resolve_member(&self, class: &str, member: &str, properties: bool) -> Option<String> {
-        self.mro(class).into_iter().find_map(|name| {
-            let info = self.classes.get(&name)?;
+        for name in self.mro(class) {
+            let info = &self.classes[&name];
             let table = if properties {
                 &info.properties
             } else {
                 &info.methods
             };
-            table.get(member).cloned()
-        })
+            if let Some(target) = table.get(member) {
+                return Some(target.clone());
+            }
+            if info.methods.contains_key(member) || info.properties.contains_key(member)
+                || info.class_consts.contains_key(member) || info.class_globals.contains_key(member)
+                || info.unsupported.contains(member) {
+                return None;
+            }
+        }
+        None
     }
 
     /// Every (class id, implementation) pair for `member`, one per class that
@@ -913,6 +928,22 @@ impl<'ctx> CompilerState<'ctx> {
         self.classes
             .keys()
             .any(|class_name| self.resolve_member(class_name, member, true).is_some())
+    }
+
+    /// A subclass replacing the getter creates a new descriptor, so it must
+    /// not inherit a setter from the descriptor it replaced.
+    pub(crate) fn resolve_property_accessor(&self, class: &str, member: &str, operation: &str) -> Option<String> {
+        for name in self.mro(class) {
+            let info = &self.classes[&name];
+            if info.properties.contains_key(member) {
+                return info.methods.get(&format!("$pyib${operation}${member}")).cloned();
+            }
+            if info.methods.contains_key(member) || info.class_consts.contains_key(member) || info.class_globals.contains_key(member)
+                || info.unsupported.contains(member) {
+                return None;
+            }
+        }
+        None
     }
 
     /// What a call to `member` binds as its first argument.
@@ -998,6 +1029,10 @@ impl<'ctx> CompilerState<'ctx> {
                 if let Some(value) = info.class_consts.get(member) {
                     return Some(value.clone());
                 }
+                if info.class_globals.contains_key(member) || info.methods.contains_key(member)
+                    || info.properties.contains_key(member) || info.unsupported.contains(member) {
+                    return None;
+                }
             }
         }
         None
@@ -1008,7 +1043,17 @@ impl<'ctx> CompilerState<'ctx> {
     pub(crate) fn has_class_const(&self, member: &str) -> bool {
         self.classes
             .keys()
-            .any(|class| self.class_const(class, member).is_some())
+            .any(|class| self.class_const(class, member).is_some() || self.class_global(class, member).is_some())
+    }
+
+    pub(crate) fn class_global(&self, class: &str, member: &str) -> Option<String> {
+        for name in self.mro(class) {
+            let info = &self.classes[&name];
+            if let Some(global) = info.class_globals.get(member) { return Some(global.clone()); }
+            if info.class_consts.contains_key(member) || info.methods.contains_key(member)
+                || info.properties.contains_key(member) || info.unsupported.contains(member) { return None; }
+        }
+        None
     }
 
     /// Whether `class` is an `Enum` (plain, Int, Str, Flag, IntFlag).

@@ -302,6 +302,8 @@ pub enum Inst {
         /// lowering rather than modelled, since `MakeClosure` carries no slot
         /// for one and the shape has never come up.
         defaults: Option<ValueId>,
+        /// Keyword defaults evaluated at the definition, stored by name.
+        kwdefaults: Option<ValueId>,
     },
     /// `super().name(...)` -- the *base's* implementation, called with this
     /// method's own receiver.
@@ -396,6 +398,8 @@ pub enum Inst {
         dst: ValueId,
         /// The class as named in the source, resolved against the unit's
         /// module by codegen exactly like `Construct`'s.
+        /// `$builtins:name` identifies a native builtin class instead; it is
+        /// not a source identifier or an index into user-class tables.
         name: String,
     },
     /// `container[index]`.
@@ -879,9 +883,9 @@ pub enum Builtin {
     /// `repr(x)`: the same rendering the printer gives a container element,
     /// as a string value instead of a trip to stdout.
     Repr,
-    /// `isinstance(x, cls)`: an instance check against a user class. The
-    /// class is the argument's payload, so this needs no special `type`
-    /// support.
+    /// `isinstance(x, cls)`: a runtime check against native scalar types,
+    /// user/exception classes, or a nested tuple of these. Class identities
+    /// travel as values; invalid class arguments raise TypeError.
     IsInstance,
     /// `ord(s)` / `chr(i)` / `hex(i)`: the UTF-8 code point of a character,
     /// the one-character string for a code point, and the `0x`-prefixed
@@ -1153,10 +1157,7 @@ impl Inst {
             }
             Inst::BuildString { parts, .. } => parts.iter_mut().collect(),
             Inst::BindClosure { .. } => Vec::new(),
-            Inst::MakeFunction { defaults, .. } => match defaults {
-                Some(value) => vec![value],
-                None => Vec::new(),
-            },
+            Inst::MakeFunction { defaults, kwdefaults, .. } => defaults.iter_mut().chain(kwdefaults.iter_mut()).collect(),
             Inst::MakeClosure { cells, .. } => vec![cells],
             Inst::GetAttr { obj, .. } => vec![obj],
             Inst::CallStar { sequence, .. } => vec![sequence],

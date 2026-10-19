@@ -187,6 +187,9 @@ static WFILE: BuiltinType = BuiltinType {
         method("write", Tag::Int),
         method("writelines", Tag::None),
         method("close", Tag::None),
+        method("flush", Tag::None),
+        method("fileno", Tag::Int),
+        method("isatty", Tag::Bool),
     ],
     attributes: &[],
 };
@@ -550,6 +553,12 @@ pub fn type_of(tag: Tag) -> Option<&'static BuiltinType> {
 
 /// The method `receiver.name(...)` resolves to, where the receiver is settled.
 pub fn method_of(receiver: Tag, name: &str) -> Option<&'static Method> {
+    // Tuple storage shares the list table, but tuple instances only inherit
+    // count/index. In particular a NamedTuple's own `extend` must never reach
+    // the mutating list implementation.
+    if receiver == Tag::Tuple && !matches!(name, "count" | "index") {
+        return None;
+    }
     type_of(receiver)?.methods.iter().find(|method| method.name == name)
 }
 

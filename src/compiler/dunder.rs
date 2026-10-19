@@ -77,6 +77,7 @@ pub(crate) fn emit_object_text_function<'ctx>(
     // chain is deterministic.
     let mut classes: Vec<(u64, Option<String>, Option<String>)> = Vec::new();
     for (index, name) in state.classes.iter().map(|(name, info)| (info.index, name.clone())) {
+        if state.classes[&name].native_tuple_fields.is_some() { continue; }
         let str_impl = state.resolve_member(&name, "__str__", false);
         let repr_impl = state.resolve_member(&name, "__repr__", false);
         if str_impl.is_some() || repr_impl.is_some() {
@@ -291,6 +292,98 @@ pub(crate) fn emit_object_eq_function<'ctx>(
         .builder
         .build_return(Some(&identical))
         .map_err(builder_error)?;
+    Ok(Some(function))
+}
+
+/// Hashability is a class property even when a dict/set hashes the object
+/// inside the C runtime. An explicit `__hash__ = None` must raise there too.
+pub(crate) fn emit_object_hash_check_function<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<Option<FunctionValue<'ctx>>, String> {
+    let mut classes: Vec<_> = state.classes.iter().filter_map(|(name, info)| {
+        let unhashable = state.mro(name).iter().find_map(|base| {
+            let own = &state.classes[base];
+            if let Some(value) = own.class_consts.get("__hash__") { Some(value.is_null()) }
+            else if own.methods.contains_key("__hash__") || own.properties.contains_key("__hash__")
+                || own.class_globals.contains_key("__hash__") || own.unsupported.contains("__hash__") { Some(false) }
+            else { None }
+        }).unwrap_or(false);
+        unhashable.then_some(info.index)
+    }).collect();
+    if classes.is_empty() { return Ok(None); }
+    classes.sort_unstable();
+    let function = state.module.add_function("pyib_object_hash_check_dispatch",
+        state.context.void_type().fn_type(&[state.f64_type.into()], false), None);
+    function.set_linkage(Linkage::Internal);
+    let entry = state.context.append_basic_block(function, "entry");
+    let bad = state.context.append_basic_block(function, "unhashable");
+    let done = state.context.append_basic_block(function, "hashable");
+    state.builder.position_at_end(entry);
+    let object = function.get_nth_param(0).ok_or("hash check missing object")?.into_float_value();
+    let unit = helper_unit_state(state)?;
+    let class_id = emit_object_class(state, &unit, RuntimeValue::new(object, tag_const(state, TAG_OBJECT)))?;
+    let cases: Vec<_> = classes.iter().map(|index| (state.i32_type.const_int(*index, false), bad)).collect();
+    state.builder.build_switch(class_id, done, &cases).map_err(builder_error)?;
+    state.builder.position_at_end(bad);
+    if state.uses_exceptions {
+        emit_raise_builtin(state, &unit, &placeholder_instruction("CALL", 0), EXC_CODE_TYPE, "unhashable type")?;
+    } else {
+        emit_trap(state, "pyib: unhashable type")?;
+    }
+    state.builder.position_at_end(done);
+    state.builder.build_return(None).map_err(builder_error)?;
+    Ok(Some(function))
+}
+
+/// Tuple callbacks use tuple storage and propagate exceptions before C reads
+/// their payload. Missing overrides keep the generated representation/length.
+pub(crate) fn emit_tuple_protocol_function<'ctx>(
+    state: &mut CompilerState<'ctx>, name: &str,
+) -> Result<Option<FunctionValue<'ctx>>, String> {
+    let mut implementations: Vec<_> = state.classes.iter()
+        .filter(|(_, info)| info.native_tuple_fields.is_some())
+        .filter_map(|(class, info)| state.resolve_member(class, name, false).map(|method| (info.index, method)))
+        .collect();
+    if implementations.is_empty() { return Ok(None); }
+    implementations.sort_by_key(|(index, _)| *index);
+    let function = state.module.add_function(
+        if name == "__repr__" { "pyib_tuple_text_dispatch" } else { "pyib_tuple_truth_dispatch" },
+        state.f64_type.fn_type(&[state.f64_type.into()], false), None);
+    function.set_linkage(Linkage::Internal);
+    let entry = state.context.append_basic_block(function, "entry");
+    state.builder.position_at_end(entry);
+    let value = function.get_nth_param(0).unwrap().into_float_value();
+    let receiver = RuntimeValue::new(value, tag_const(state, TAG_TUPLE));
+    let mut unit = helper_unit_state(state)?;
+    let instruction = placeholder_instruction("CALL", 0);
+    let class = state.builder.build_call(state.rt.get("pyib_tuple_type_id"), &[value.into()], "tuple_class")
+        .map_err(builder_error)?.try_as_basic_value().basic().ok_or("tuple class returned void")?.into_int_value();
+    for (index, method) in implementations {
+        let hit = state.context.append_basic_block(function, "tuple_protocol_hit");
+        let next = state.context.append_basic_block(function, "tuple_protocol_next");
+        let matches = state.builder.build_int_compare(inkwell::IntPredicate::EQ, class,
+            state.i32_type.const_int(index, false), "tuple_protocol_class").map_err(builder_error)?;
+        state.builder.build_conditional_branch(matches, hit, next).map_err(builder_error)?;
+        state.builder.position_at_end(hit);
+        let args = [StackValueInfo { runtime: receiver, known_string_id: None, known_tag: Some(TAG_TUPLE),
+            known_argparser_id: None, known_global_name: None }];
+        let result = emit_direct_call(state, &mut unit, &instruction, &method, &args, None)?;
+        emit_propagation_check(state, &unit, &instruction)?;
+        let expected = if name == "__repr__" { TAG_STRING } else { TAG_BOOL };
+        let invalid = state.builder.build_int_compare(inkwell::IntPredicate::NE, result.tag(),
+            tag_const(state, expected), "tuple_protocol_bad_return").map_err(builder_error)?;
+        emit_condition_error_check(state, &unit, &instruction, invalid, EXC_CODE_TYPE,
+            if name == "__repr__" { "__repr__ returned non-string" } else { "__bool__ should return bool" })?;
+        state.builder.build_return(Some(&result.payload())).map_err(builder_error)?;
+        state.builder.position_at_end(next);
+    }
+    let fallback = if name == "__repr__" { state.f64_type.const_float(-1.0) } else {
+        let length = emit_list_length(state, &unit, receiver)?;
+        let nonempty = state.builder.build_int_compare(inkwell::IntPredicate::NE, length,
+            state.i32_type.const_zero(), "tuple_nonempty").map_err(builder_error)?;
+        state.builder.build_unsigned_int_to_float(nonempty, state.f64_type, "tuple_default_truth").map_err(builder_error)?
+    };
+    state.builder.build_return(Some(&fallback)).map_err(builder_error)?;
     Ok(Some(function))
 }
 

@@ -15,6 +15,11 @@ pub(crate) fn emit_print_call<'ctx>(
     sep: Option<RuntimeValue<'ctx>>,
     end: Option<RuntimeValue<'ctx>>,
 ) -> Result<(), String> {
+    let after = if state.uses_exceptions {
+        let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+            .ok_or("print outside function")?;
+        Some(state.context.append_basic_block(function, "print_after"))
+    } else { None };
     for (index, arg) in args.iter().enumerate() {
         if index > 0 {
             match sep {
@@ -37,22 +42,37 @@ pub(crate) fn emit_print_call<'ctx>(
         }
         // Top level uses str() semantics, so strings print unquoted (repr = 0).
         emit_print_value_call(state, arg.runtime, false)?;
+        if let Some(after) = after {
+            let function = after.get_parent().unwrap();
+            let next = state.context.append_basic_block(function, "print_next");
+            let code = state.builder.build_load(state.i32_type, state.exc_type_ptr, "print_exception")
+                .map_err(builder_error)?.into_int_value();
+            let failed = state.builder.build_int_compare(inkwell::IntPredicate::NE, code,
+                state.i32_type.const_zero(), "print_failed").map_err(builder_error)?;
+            state.builder.build_conditional_branch(failed, after, next).map_err(builder_error)?;
+            state.builder.position_at_end(next);
+        }
     }
     if let Some(end) = end {
-        return emit_print_value_call(state, end, false);
+        emit_print_value_call(state, end, false)?;
+    } else {
+        let newline = state
+            .builder
+            .build_global_string_ptr("\n", "print_end")
+            .map_err(builder_error)?;
+        state
+            .builder
+            .build_call(
+                state.printf_fn,
+                &[newline.as_pointer_value().into()],
+                "print_end_call",
+            )
+            .map_err(builder_error)?;
     }
-    let newline = state
-        .builder
-        .build_global_string_ptr("\n", "print_end")
-        .map_err(builder_error)?;
-    state
-        .builder
-        .build_call(
-            state.printf_fn,
-            &[newline.as_pointer_value().into()],
-            "print_end_call",
-        )
-        .map_err(builder_error)?;
+    if let Some(after) = after {
+        state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+        state.builder.position_at_end(after);
+    }
     Ok(())
 }
 

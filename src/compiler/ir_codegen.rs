@@ -605,7 +605,7 @@ fn known_tag_of(tag: ir::tags::Tag) -> Option<u64> {
         Tag::ExcClass => Some(TAG_EXC_CLASS),
         // What a `CallValue`'s runtime dispatch reads to tell a class value
         // from anything else -- the same tag the emitter checks first.
-        Tag::Class => Some(TAG_CLASS),
+        Tag::Class | Tag::BuiltinType => Some(TAG_CLASS),
         // What a `CallValue`'s runtime dispatch switches on to run a function
         // held as a value, the same shape a class value uses.
         Tag::Function => Some(TAG_FUNCTION),
@@ -866,6 +866,9 @@ fn walks_a_sequence(builtin: &ir::Builtin) -> bool {
 }
 
 fn can_stringify(state: &CompilerState<'_>, tag: ir::tags::Tag) -> bool {
+    if tag == ir::tags::Tag::BuiltinType {
+        return true;
+    }
     match known_tag_of(tag) {
         // An instance stringifies when some class defines `__str__` or
         // `__repr__`; the dispatch function is emitted only then.
@@ -1153,6 +1156,19 @@ ir::Inst::GetIter { iterable, .. } => {
     }
 }
                 ir::Inst::CallMethod { obj, name, args, kwnames, .. } => {
+                    if matches!(tags.tag(*obj), ir::tags::Tag::Tuple | ir::tags::Tag::Top | ir::tags::Tag::Bottom)
+                        && ((matches!(name.as_str(), "count" | "index") && has_namedtuple_field(state, name))
+                            || name == "__init__" && state.classes.values().any(|info| info.native_tuple_fields.is_some())) {
+                        return Err("NamedTuple field calls, shadowed tuple methods, and explicit initialization are not supported".to_owned());
+                    }
+                    if name.starts_with("$pyib$set$") || name.starts_with("$pyib$del$") {
+                        let count = usize::from(name.starts_with("$pyib$set$"));
+                        if args.len() != count || !kwnames.is_empty() ||
+                            !(tags.tag(*obj).could_be_object() || tags.tag(*obj) == ir::tags::Tag::Tuple) {
+                            return Err("invalid property assignment receiver or arguments".to_owned());
+                        }
+                        continue;
+                    }
                     // `format` substitutes into a template that has to be a
                     // compile-time constant, and validates the whole template
                     // -- the placeholder count, the refusal of positional
@@ -1231,7 +1247,8 @@ ir::Inst::GetIter { iterable, .. } => {
                         .member_binding(name)
                         .map_err(|msg| format!("{msg}"))?;
                     let class_receiver = tags.tag(*obj) == ir::tags::Tag::Class
-                        && matches!(binding, MemberBinding::Static | MemberBinding::Class);
+                        && (matches!(binding, MemberBinding::Static | MemberBinding::Class)
+                            || class_ref_name(func, *obj).is_some() && state.symbols.is_opaque_method(name));
                     if tags.tag(*obj) == ir::tags::Tag::Enum {
                         let is_enum_method = state.classes.iter().any(|(cls, info)| {
                             info.enum_kind.is_some()
@@ -1245,7 +1262,7 @@ ir::Inst::GetIter { iterable, .. } => {
                             tags.tag(*obj)
                         ));
                     }
-                    if !class_receiver && !tags.tag(*obj).could_be_object() {
+                    if !class_receiver && !tags.tag(*obj).could_be_object() && tags.tag(*obj) != ir::tags::Tag::Tuple {
                         return Err(format!(
                             "'{name}' on a receiver inferred as {:?}",
                             tags.tag(*obj)
@@ -1278,8 +1295,13 @@ ir::Inst::GetIter { iterable, .. } => {
                         }
                     }
                 }
-                ir::Inst::CallStatic { func: callee, kwnames, .. } => {
+                ir::Inst::CallStatic { func: callee, args, kwnames, .. } => {
                     let qualname = resolve_ir_name(state, module, callee);
+                    if state.function_params.contains_key(&qualname)
+                        && !call_binds(state, &qualname, args.len(), keywords(kwnames))
+                    {
+                        return Err(format!("function '{qualname}' cannot bind these positional and keyword arguments"));
+                    }
                     if qualname == "enum:Enum"
                         || qualname.ends_with(":Enum")
                         || qualname.ends_with(".Enum")
@@ -1310,6 +1332,9 @@ ir::Inst::GetIter { iterable, .. } => {
                 // does; a name that reaches no class here is a compile error the
                 // emitter would also raise, so it has to refuse rather than emit.
                 ir::Inst::ClassRef { name, .. } => {
+                    if ir::builtin_types::BuiltinType::from_ref(name).is_some() {
+                        continue;
+                    }
                     let qualname = resolve_ir_name(state, module, name);
                     if !state.classes.contains_key(&qualname) {
                         return Err(format!("'{name}' is not a class this program defines"));
@@ -1346,7 +1371,7 @@ ir::Inst::GetIter { iterable, .. } => {
                     // than inventing a third.
                     match tags.tag(*callee) {
                         ir::tags::Tag::NumpyDtype => {}
-                        ir::tags::Tag::Class => {}
+                        ir::tags::Tag::Class | ir::tags::Tag::BuiltinType => {}
                         ir::tags::Tag::ExcClass => {}
                         // A function held as a value, dispatched by a switch
                         // over the program's functions.
@@ -1363,7 +1388,8 @@ ir::Inst::GetIter { iterable, .. } => {
                         // the program has something such a tag could name.
                         ir::tags::Tag::Top | ir::tags::Tag::Bottom
                             if !state.classes.is_empty()
-                                || !state.function_indices.is_empty() => {}
+                                || !state.function_indices.is_empty()
+                                || kwnames.is_empty() => {}
                         // An instance whose class defines `__call__`. Settled
                         // as an object here, so there is nothing to dispatch on
                         // -- the call is `obj.__call__(...)` and goes straight
@@ -1376,11 +1402,11 @@ ir::Inst::GetIter { iterable, .. } => {
                             return Err(format!("calling a value inferred as {other:?}"));
                         }
                     }
-                    // Keywords on a value callee are only meaningful to a class
-                    // constructor, which binds them; the emitter refuses them for
-                    // anything else, and this refuses where it cannot prove a
-                    // class rather than discovering the difference at emission.
-                    if !kwnames.is_empty() && tags.tag(*callee) != ir::tags::Tag::Class {
+                    // Native functions, closures, instances and classes bind
+                    // keyword names at their concrete dispatch arm.
+                    if !kwnames.is_empty() && !matches!(tags.tag(*callee), ir::tags::Tag::Class
+                        | ir::tags::Tag::Function | ir::tags::Tag::Closure | ir::tags::Tag::Object
+                        | ir::tags::Tag::Top | ir::tags::Tag::Bottom) {
                         return Err("keywords on a value callee that is not a class".to_owned());
                     }
                 }
@@ -1411,6 +1437,28 @@ ir::Inst::GetIter { iterable, .. } => {
                 ir::Inst::GetAttr { obj, name, .. } | ir::Inst::SetAttr { obj, name, .. } => {
                     let receiver = tags.tag(*obj);
                     let is_read = matches!(inst, ir::Inst::GetAttr { .. });
+                    if receiver == ir::tags::Tag::Tuple && is_read && state.is_method_name(name)
+                        && !state.is_property_name(name) && !has_namedtuple_field(state, name) {
+                        return Err("bound NamedTuple method values are not supported".to_owned());
+                    }
+                    if receiver == ir::tags::Tag::Tuple && state.classes.values().any(|info| info.native_tuple_fields.is_some()) {
+                        continue;
+                    }
+                    if matches!(receiver, ir::tags::Tag::Top | ir::tags::Tag::Bottom) && has_namedtuple_field(state, name) {
+                        continue;
+                    }
+                    if native_class_attribute(state, receiver, name) && is_read {
+                        continue;
+                    }
+                    if name == "__class__" && is_read && matches!(receiver, ir::tags::Tag::Top | ir::tags::Tag::Bottom) {
+                        return Err("ambiguous native __class__ attribute and user descriptor".to_owned());
+                    }
+                    if receiver == ir::tags::Tag::BuiltinType {
+                        if is_read && builtin_type_attribute(name).is_some() {
+                            continue;
+                        }
+                        return Err(format!("unsupported built-in type attribute '{name}'"));
+                    }
                     // A builtin's attributes live in that builtin's own tables
                     // -- an exception's in the exception tables, a path's in its
                     // string id -- nowhere near an attribute storage. Read through
@@ -1813,25 +1861,9 @@ ir::Inst::GetIter { iterable, .. } => {
                             tags.tag(args[0])
                         ));
                     }
-                    // `isinstance(x, cls)` needs the class as a value -- only
-                    // user classes are values here, so `isinstance(x, int)`
-                    // refused earlier, when `int` failed to load. An exception
-                    // as the subject would silently answer false, so that shape
-                    // is refused too.
-                    if matches!(builtin, ir::Builtin::IsInstance)
-                        && tags.tag(args[1]) != ir::tags::Tag::Class
-                    {
-                        return Err(format!(
-                            "isinstance() with a {:?} class",
-                            tags.tag(args[1])
-                        ));
-                    }
-                    if matches!(builtin, ir::Builtin::IsInstance)
-                        && tags.tag(args[0]) == ir::tags::Tag::Exception
-                    {
-                        return Err("isinstance() of an exception, whose class is \
-                                    not a value in pyib".to_owned());
-                    }
+                    // isinstance validates runtime classes and nested tuples,
+                    // including exception classes, in pyib_isinstance. Invalid
+                    // arguments raise TypeError at the call site.
                     // A generator can only be driven by a `for` loop, so the
                     // builtins that would otherwise consume one are refused --
                     // the same rule `emit_call` applies. The IR has no tags, so
@@ -3012,6 +3044,10 @@ pub(crate) fn emit_func_from_ir<'ctx>(
                 tags,
                 degen,
             )?;
+            if matches!(inst, ir::Inst::BuildMap { .. } | ir::Inst::BuildConstKeyMap { .. }
+                | ir::Inst::BuildSet { .. } | ir::Inst::SetAdd { .. } | ir::Inst::SetUpdate { .. }) {
+                emit_propagation_check(state, &scratch, &placeholder_instruction("CALL", 0))?;
+            }
             if root_call {
                 state
                     .builder
@@ -3281,6 +3317,10 @@ fn inst_can_allocate(tags: &ir::tags::TagInfo, inst: &ir::Inst) -> bool {
         | ir::Inst::CallMethod { .. }
         | ir::Inst::CallStar { .. }
         | ir::Inst::CallStdlib { .. } => true,
+        ir::Inst::CallBuiltin { builtin: ir::Builtin::Bool, args, .. }
+            if args.first().is_some_and(|arg| matches!(tags.tag(*arg),
+                ir::tags::Tag::Bool | ir::tags::Tag::Int | ir::tags::Tag::Float | ir::tags::Tag::Number |
+                ir::tags::Tag::Str | ir::tags::Tag::None)) => false,
         ir::Inst::CallBuiltin { builtin, .. } => builtin_can_allocate(*builtin),
         // Iterating a generator (or an enum class, whose members are
         // materialised as a list) runs another unit's body or builds a fresh
@@ -3418,13 +3458,10 @@ fn builtin_can_allocate(builtin: ir::Builtin) -> bool {
             | ir::Builtin::Sum
             | ir::Builtin::Min
             | ir::Builtin::Max
-            | ir::Builtin::Bool
             | ir::Builtin::Int
             | ir::Builtin::Float
             | ir::Builtin::Round
             | ir::Builtin::Pow
-            | ir::Builtin::Any
-            | ir::Builtin::All
             | ir::Builtin::IsInstance
             | ir::Builtin::Ord
             // `next` steps a generator when its argument is one, running the
@@ -4143,7 +4180,24 @@ fn emit_inst<'ctx>(
         // generator or a class body has no index -- the former is called by
         // name and never read as a value, the latter is consumed by the class
         // creation -- so those keep the placeholder the emitter pushed.
-        ir::Inst::MakeFunction { dst, func: qualname, defaults } => {
+        ir::Inst::MakeFunction { dst, func: qualname, defaults, kwdefaults } => {
+            if defaults.is_some() || kwdefaults.is_some() {
+                let positional = match defaults {
+                    Some(value) => lookup(values, *value, &func.name)?,
+                    None => emit_build_tuple_value(state, scratch, &[])?,
+                };
+                let keyword = match kwdefaults {
+                    Some(value) => lookup(values, *value, &func.name)?,
+                    None => RuntimeValue::new(allocate_dict(state, scratch)?, tag_const(state, TAG_DICT)),
+                };
+                let bundle = emit_build_tuple_value(state, scratch, &[positional, keyword])?;
+                let index = *state.default_indices.get(qualname)
+                    .ok_or_else(|| format!("'{qualname}' has no defaults index"))?;
+                let slot = unsafe { state.builder.build_in_bounds_gep(state.f64_type,
+                    state.fn_defaults_ptr, &[state.i32_type.const_int(index, false)], "fn_defaults_slot") }
+                    .map_err(builder_error)?;
+                state.builder.build_store(slot, bundle.payload()).map_err(builder_error)?;
+            }
             match state.function_indices.get(qualname).copied() {
                 Some(index) => {
                     // The defaults tuple the `def` built goes into the
@@ -4152,22 +4206,6 @@ fn emit_inst<'ctx>(
                     // and whatever it names -- lives as long as the program,
                     // which is CPython's rule: defaults are evaluated once, at
                     // the definition, and every defaulted call reads that value.
-                    if let Some(defaults) = defaults {
-                        let tuple = lookup(values, *defaults, &func.name)?;
-                        let slot = unsafe {
-                            state.builder.build_in_bounds_gep(
-                                state.f64_type,
-                                state.fn_defaults_ptr,
-                                &[state.i32_type.const_int(index, false)],
-                                "fn_defaults_slot",
-                            )
-                        }
-                        .map_err(builder_error)?;
-                        state
-                            .builder
-                            .build_store(slot, tuple.payload())
-                            .map_err(builder_error)?;
-                    }
                     values.insert(
                         *dst,
                         RuntimeValue::new(
@@ -4177,12 +4215,9 @@ fn emit_inst<'ctx>(
                     );
                 }
                 None => {
-                    // A generator has no function index -- it is called by
-                    // name, never held as a value -- so there is no slot for
-                    // its defaults and the tuple is dropped. Constant defaults
-                    // for a generator bind through `function_defaults` at the
-                    // call site; a *runtime* default on a generator is refused
-                    // there instead, which is the shape that always was.
+                    // Generators are called by name, so their value remains a
+                    // placeholder. Their defaults were stored above using the
+                    // independent defaults index shared with plain functions.
                     values.insert(
                         *dst,
                         RuntimeValue::new(state.f64_type.const_float(0.0), tag_const(state, TAG_FLOAT)),
@@ -4244,6 +4279,25 @@ fn emit_inst<'ctx>(
                 return Ok(());
             }
             let receiver = lookup(values, *obj, &func.name)?;
+            if native_class_attribute(state, tags.tag(*obj), name) {
+                emit_ensure_local_receiver(state, scratch, receiver)?;
+                let payload = state.builder.build_call(state.rt.get("pyib_instance_class"),
+                    &[receiver.payload().into(), receiver.tag().into()], "instance_class").map_err(builder_error)?
+                    .try_as_basic_value().basic().ok_or_else(|| "pyib_instance_class returned void".to_owned())?.into_float_value();
+                values.insert(*dst, RuntimeValue::new(payload, tag_const(state, TAG_CLASS)));
+                return Ok(());
+            }
+            if tags.tag(*obj) == ir::tags::Tag::Tuple ||
+                matches!(tags.tag(*obj), ir::tags::Tag::Top | ir::tags::Tag::Bottom) && has_namedtuple_field(state, name) {
+                let result = if state.is_property_name(name) {
+                    emit_property_load(state, scratch, &placeholder_instruction("LOAD_ATTR", 0), name, receiver)?;
+                    pop_value(state, scratch)?
+                } else {
+                    emit_namedtuple_attribute(state, scratch, name, receiver)?
+                };
+                values.insert(*dst, result);
+                return Ok(());
+            }
             // An exception carries `args` and `__cause__` in the exception
             // tables rather than in an attribute storage, and the emitter routes
             // them off exactly this tag. Sending them to the instance path
@@ -4298,6 +4352,12 @@ fn emit_inst<'ctx>(
             // it is dispatched over the classes implementing it and called.
             // `emit_property_load` pushes, so the result comes back off the
             // scratch stack.
+            if tags.tag(*obj) == ir::tags::Tag::BuiltinType {
+                let attribute = builtin_type_attribute(name).ok_or_else(|| format!("unsupported built-in type attribute '{name}'"))?;
+                let result = emit_builtin_type_attribute(state, receiver, attribute)?;
+                values.insert(*dst, result);
+                return Ok(());
+            }
             if state.is_property_name(name) {
                 let instruction = placeholder_instruction("LOAD_ATTR", 0);
                 emit_property_load(state, scratch, &instruction, name, receiver)?;
@@ -4415,7 +4475,11 @@ fn emit_inst<'ctx>(
                     }
                 }
                 if state.has_class_const(name) {
-                    let result = emit_class_load_const(state, receiver, name)?;
+                    let result = if tags.tag(*obj) == ir::tags::Tag::Class {
+                        emit_class_load_const(state, receiver, name)?
+                    } else {
+                        emit_class_or_object_load_const(state, scratch, name, receiver)?
+                    };
                     values.insert(*dst, result);
                     return Ok(());
                 }
@@ -4543,6 +4607,21 @@ fn emit_inst<'ctx>(
                 return Ok(());
             }
             let runtime = lookup(values, *val, &func.name)?;
+            if name.starts_with("$pyib$class_value$") {
+                emit_require_class_data(state, scratch, runtime)?;
+            }
+            if name.starts_with("$pyib$method$") {
+                let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+                    .ok_or("missing method decorator initialization function")?;
+                let bad = state.context.append_basic_block(function, "decorator_result_unsupported");
+                let good = state.context.append_basic_block(function, "decorator_result_function");
+                state.builder.build_switch(runtime.tag(), bad,
+                    &[(tag_const(state, TAG_FUNCTION), good), (tag_const(state, TAG_CLOSURE), good)])
+                    .map_err(builder_error)?;
+                state.builder.position_at_end(bad);
+                emit_trap(state, "pyib: method decorators must return a native function or closure; other descriptor layouts are not supported")?;
+                state.builder.position_at_end(good);
+            }
             state
                 .builder
                 .build_store(value_ptr, runtime.payload())
@@ -5978,6 +6057,18 @@ fn emit_inst<'ctx>(
                     lookup(values, *arg, &func.name).map(|value| tagged_by(value, tags, *arg))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            if let Some(property) = name.strip_prefix("$pyib$set$") {
+                let instruction = placeholder_instruction("STORE_ATTR", 0);
+                emit_property_modify(state, scratch, &instruction, property, receiver, Some(bound[0]))?;
+                values.insert(*dst, none_value(state));
+                return Ok(());
+            }
+            if let Some(property) = name.strip_prefix("$pyib$del$") {
+                let instruction = placeholder_instruction("DELETE_ATTR", 0);
+                emit_property_modify(state, scratch, &instruction, property, receiver, None)?;
+                values.insert(*dst, none_value(state));
+                return Ok(());
+            }
             // A single reaching constructor proves the receiver's exact class.
             if state.new_optimizations && tags.tag(*obj) == ir::tags::Tag::Object {
                 let definition = origins.of(*obj).unwrap_or(*obj);
@@ -5992,7 +6083,7 @@ fn emit_inst<'ctx>(
                         if let Some(callee) = state.resolve_member(&class, name, false) {
                             let mut call_args = vec![tagged(receiver)]; call_args.extend_from_slice(&bound);
                             let instruction = placeholder_instruction("CALL", 0);
-                            let result = emit_direct_call(state, scratch, &instruction, &callee, &call_args, keywords(kwnames))?;
+                            let result = emit_method_implementation(state, scratch, &instruction, &callee, &call_args, keywords(kwnames))?;
                             emit_propagation_check(state, scratch, &instruction)?;
                             region.track(state, *dst, result)?;
                             values.insert(*dst, result);
@@ -6272,11 +6363,11 @@ fn emit_inst<'ctx>(
             // same pair the emitter pushes for `Held = Dog` and `return Cat`,
             // and what a `CallValue`'s runtime switch dispatches on.
             let qualname = resolve_ir_name(state, &scratch.module, name);
-            let index = state
-                .classes
-                .get(&qualname)
-                .ok_or_else(|| format!("'{name}' is not a class this program defines"))?
-                .index;
+            let index = match ir::builtin_types::BuiltinType::from_ref(name) {
+                Some(ty) => ty.index(),
+                None => state.classes.get(&qualname)
+                    .ok_or_else(|| format!("'{name}' is not a class this program defines"))?.index,
+            };
             values.insert(
                 *dst,
                 RuntimeValue::new(
@@ -6373,7 +6464,7 @@ fn emit_inst<'ctx>(
                 bound.push(tagged(lookup(values, *arg, &func.name)?));
             }
             let instruction = placeholder_instruction("CALL", 0);
-            let result = emit_direct_call(
+            let result = emit_method_implementation(
                 state,
                 scratch,
                 &instruction,
@@ -6411,6 +6502,12 @@ fn emit_inst<'ctx>(
                     let instance = emit_construct_exception(state, scratch, code, &bound)?;
                     values.insert(*dst, instance);
                 }
+                ir::tags::Tag::BuiltinType => {
+                    emit_instantiate_dynamic(state, scratch, &instruction, callee_info, &bound, keywords(kwnames))?;
+                    let result = pop_value(state, scratch)?;
+                    emit_propagation_check(state, scratch, &instruction)?;
+                    values.insert(*dst, result);
+                }
                 ir::tags::Tag::Class => {
                     emit_instantiate_dynamic(
                         state,
@@ -6434,7 +6531,7 @@ fn emit_inst<'ctx>(
                 // any other, so the propagation check follows.
                 ir::tags::Tag::Function => {
                     let result =
-                        emit_dynamic_function_call(state, scratch, &instruction, callee_info, &bound)?;
+                        emit_dynamic_function_call(state, scratch, &instruction, callee_info, &bound, keywords(kwnames))?;
                     emit_propagation_check(state, scratch, &instruction)?;
                     values.insert(*dst, result);
                 }
@@ -6466,6 +6563,7 @@ fn emit_inst<'ctx>(
                         &instruction,
                         as_function,
                         &bound,
+                        keywords(kwnames),
                     )?;
                     emit_propagation_check(state, scratch, &instruction)?;
                     values.insert(*dst, result);
@@ -7416,19 +7514,25 @@ fn emit_inst<'ctx>(
                     let out = state
                         .builder
                         .build_call(
-                            state.rt.get("pyib_class_is"),
+                            state.rt.get("pyib_isinstance"),
                             &[
                                 bound[0].runtime.payload().into(),
                                 bound[0].runtime.tag().into(),
                                 bound[1].runtime.payload().into(),
+                                bound[1].runtime.tag().into(),
                             ],
                             "class_is",
                         )
                         .map_err(builder_error)?
                         .try_as_basic_value()
                         .basic()
-                        .ok_or_else(|| "pyib_class_is returned void".to_owned())?
+                        .ok_or_else(|| "pyib_isinstance returned void".to_owned())?
                         .into_float_value();
+                    let invalid = state.builder.build_float_compare(FloatPredicate::OLT, out,
+                        state.f64_type.const_zero(), "isinstance_invalid_class").map_err(builder_error)?;
+                    let instruction = placeholder_instruction("CALL", 0);
+                    emit_condition_error_check(state, scratch, &instruction, invalid, EXC_CODE_TYPE,
+                        "isinstance() arg 2 must be a type, a tuple of types, or a union")?;
                     RuntimeValue::new(out, tag_const(state, TAG_BOOL))
                 }
                 // `ord(s)` / `chr(i)` / `hex(i)`: character code, one-character
@@ -7560,6 +7664,7 @@ fn emit_inst<'ctx>(
             // return a number or an existing id, which `track` ignores because
             // their `dst` is not among the temporaries the escape analysis
             // named.
+            emit_propagation_check(state, scratch, &placeholder_instruction("CALL", 0))?;
             region.track(state, *dst, result)?;
             values.insert(*dst, result);
         }
@@ -7762,6 +7867,7 @@ fn emit_inst<'ctx>(
                 }
                 None => emit_to_string(state, value)?,
             };
+            emit_propagation_check(state, scratch, &placeholder_instruction("FORMAT_VALUE", 0))?;
             region.track(state, *dst, rendered)?;
             values.insert(*dst, rendered);
         }

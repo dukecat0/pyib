@@ -135,7 +135,7 @@ struct Entry {
 /// directly, so plain functions are keyed by their unit name — the name a call
 /// site resolves to against its own module, which is what `resolve_static_target`
 /// in `escape.rs` computes.
-fn fresh_returns(program: &Program, _symbols: &Symbols) -> escape::Fresh {
+fn fresh_returns(program: &Program, symbols: &Symbols) -> escape::Fresh {
     let mut fresh_methods: BTreeSet<String> = BTreeSet::new();
     let mut borrowed_methods: BTreeSet<String> = BTreeSet::new();
     let mut fresh_units: BTreeSet<String> = BTreeSet::new();
@@ -147,7 +147,7 @@ fn fresh_returns(program: &Program, _symbols: &Symbols) -> escape::Fresh {
         let fresh = escape::returns_fresh(func, tags, program.receivers());
         match method_name(&entry.name) {
             Some(method) => {
-                if fresh {
+                if fresh && !symbols.is_opaque_method(method) {
                     fresh_methods.insert(method.to_owned());
                 } else {
                     borrowed_methods.insert(method.to_owned());
@@ -170,13 +170,17 @@ fn fresh_returns(program: &Program, _symbols: &Symbols) -> escape::Fresh {
     }
 }
 
-fn safe_receivers(program: &Program) -> BTreeSet<String> {
+fn safe_receivers(program: &Program, symbols: &Symbols) -> BTreeSet<String> {
     let mut safe: BTreeSet<String> = BTreeSet::new();
     let mut retaining: BTreeSet<String> = BTreeSet::new();
     for entry in &program.entries {
         let Some(method) = method_name(&entry.name) else {
             continue;
         };
+        if symbols.is_opaque_method(method) {
+            retaining.insert(method.to_owned());
+            continue;
+        }
         match &entry.lowered {
             Lowered::Ok { func, tags, .. } if !escape::retains_receiver(func, tags) => {
                 safe.insert(method.to_owned());
@@ -207,6 +211,32 @@ fn method_name(unit: &str) -> Option<&str> {
 /// incoming, reported from a block whose name says nothing about which pass
 /// built it. `degen` empties parameter lists and renames uses, which is exactly
 /// the kind of edit the arity rule exists to catch.
+/// Truth tests can invoke a tuple's Python-defined __bool__. Make that call
+/// explicit before tag/escape/effect analysis, on both frontend paths. Handler
+/// edges already belong to the containing block, including conditional jumps.
+fn expose_tuple_truthiness(func: &mut Func) {
+    fn boolean(func: &mut Func, value: ValueId, out: &mut Vec<Inst>) -> ValueId {
+        let dst = func.new_value();
+        out.push(Inst::CallBuiltin { dst, builtin: super::types::Builtin::Bool, args: vec![value],
+            key: None, reverse: None, sep: None, end: None });
+        dst
+    }
+    for index in 0..func.blocks.len() {
+        let mut insts = Vec::new();
+        for mut inst in std::mem::take(&mut func.blocks[index].insts) {
+            if let Inst::Un { op: super::types::UnOp::Not, val, .. } = &mut inst {
+                *val = boolean(func, *val, &mut insts);
+            }
+            insts.push(inst);
+        }
+        if let Terminator::Branch { cond, .. } = func.blocks[index].term {
+            let tested = boolean(func, cond, &mut insts);
+            if let Terminator::Branch { cond, .. } = &mut func.blocks[index].term { *cond = tested; }
+        }
+        func.blocks[index].insts = insts;
+    }
+}
+
 fn lower_one(mut func: Func, blockers: BTreeSet<String>) -> Lowered {
     if let Err(error) = verify_func(&func) {
         return Lowered::Refused {
@@ -359,6 +389,7 @@ impl Program {
 
         for entry in &mut entries {
             if let Lowered::Ok { func, .. } = &mut entry.lowered {
+                if symbols.has_tuple_classes() { expose_tuple_truthiness(func); }
                 if optimizations { super::scalarize::run(func); }
                 if let Err(error) = super::verify::verify_func(func) {
                     entry.lowered = Lowered::Refused { reason: Refusal::Invalid(error), blockers: BTreeSet::new() };
@@ -617,7 +648,7 @@ impl Program {
         // it was called on. After the tag loop, because the summary reads the
         // tags -- a method body's own allocations are judged by the same
         // lattice as everything else.
-        program.receivers = escape::Receivers::KnownSafe(safe_receivers(&program));
+        program.receivers = escape::Receivers::KnownSafe(safe_receivers(&program, symbols));
         // After the receivers, and reading them: whether a constructed instance
         // may be given away depends on whether `__init__` kept it, which is a
         // receiver question. One direction only, so no fixpoint between them.
@@ -785,6 +816,12 @@ impl Program {
                         Inst::GetAttr { name, .. } | Inst::CallSuper { name, .. } => {
                             hidden.insert(name.clone());
                         }
+                        // A synthetic descriptor call may fall back to storing
+                        // a plain field on an unrelated class. Its real setter
+                        // implementations alone cannot summarize that escape.
+                        Inst::CallMethod { name, .. } if name.starts_with("$pyib$set$") || name.starts_with("$pyib$del$") => {
+                            hidden.insert(name.clone());
+                        }
                         Inst::ClassRef { .. } => {
                             hidden.insert("__init__".to_owned());
                         }
@@ -809,6 +846,7 @@ impl Program {
             let Some(method) = method_name_of(&func.name, symbols) else {
                 continue;
             };
+            if symbols.is_opaque_method(&method) { continue; }
             if method.starts_with("__") && method.ends_with("__") && method != "__init__" {
                 continue;
             }

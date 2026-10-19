@@ -616,7 +616,12 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
         // the region exactly as a dict's are. The `set()` builtin is covered
         // by the builtin arm below.
         Inst::BuildSet { .. } => Some("set"),
-        Inst::BuildString { .. } | Inst::FormatValue { .. } => Some("string"),
+        Inst::BuildString { .. } => Some("string"),
+        // Formatting may return its string argument unchanged. Such a result
+        // belongs to the source's owner and cannot be reclaimed as fresh.
+        Inst::FormatValue { val, conversion, .. } =>
+            ((*conversion == 2 && !matches!(tags.tag(*val), Tag::Tuple | Tag::Object | Tag::Top | Tag::Bottom))
+                || tags.tag(*val).is_number()).then_some("string"),
         Inst::Construct { .. } => Some("instance"),
         Inst::MakeExc { .. } => Some("exception"),
         // A call through a value allocates here only when the callee is known
@@ -679,9 +684,12 @@ fn allocates(inst: &Inst, tags: &TagInfo) -> Option<&'static str> {
             // table, one flag apart -- so it is the same allocation and was
             // missing only because the tag arm above was written for `set`.
             Builtin::Set | Builtin::Frozenset => Some("set"),
-            // `repr(x)` renders into a fresh string; `chr`/`hex` build one
+            // Custom __repr__ can return an existing string. The structural
+            // and scalar renderers build fresh strings.
+            Builtin::Repr => (!matches!(tags.tag(args[0]), Tag::Tuple | Tag::Object | Tag::Top | Tag::Bottom)).then_some("string"),
+            // `chr`/`hex` build a string
             // too, and `input()` copies the line into the string table.
-            Builtin::Repr | Builtin::Chr | Builtin::Hex | Builtin::Input => Some("string"),
+            Builtin::Chr | Builtin::Hex | Builtin::Input => Some("string"),
             // `any`/`all`/`round`/`pow`/`ord`/`isinstance` answer a number or a
             // bool, and `min`/`max` hand back an element, so those allocate
             // nothing here.
@@ -1070,8 +1078,10 @@ fn escaping_values_seeded(
                 // the region analysis from ever calling it frame-local; without
                 // this, a `def` inside a loop would free the tuple the table
                 // still names.
-                Inst::MakeFunction { defaults: Some(value), .. } => {
-                    escape(&mut escaping, *value, Reason::OwnedElsewhere);
+                Inst::MakeFunction { defaults, kwdefaults, .. } => {
+                    for value in defaults.iter().chain(kwdefaults.iter()) {
+                        escape(&mut escaping, *value, Reason::OwnedElsewhere);
+                    }
                 }
                 Inst::SetAttr { obj, val, .. } => stored_into.push((*val, *obj)),
                 // A slice store copies the value's *elements* in, so the
@@ -1247,7 +1257,8 @@ fn escaping_values_seeded(
                     // end of the iteration while the list still names it. That
                     // is `tests/object_regions.py`, which segfaults when this
                     // is widened to every builtin receiver.
-                    if *generator || !method_receiver_is_immutable(tags.tag(*obj)) {
+                    let tuple_method = tags.tag(*obj) == Tag::Tuple && super::builtins::method_of(Tag::Tuple, name).is_none();
+                    if *generator || tuple_method || !method_receiver_is_immutable(tags.tag(*obj)) {
                         for arg in args {
                             escape(&mut escaping, *arg, Reason::PassedTo(name.clone()));
                         }
@@ -1274,7 +1285,7 @@ fn escaping_values_seeded(
                             *obj,
                             Reason::CapturedByGenerator(name.clone()),
                         );
-                    } else if method_can_retain_receiver(tags.tag(*obj))
+                    } else if (tuple_method || method_can_retain_receiver(tags.tag(*obj)))
                         && receivers.can_retain(name)
                     {
                         escape(&mut escaping, *obj, Reason::PassedTo(name.clone()));
@@ -1307,10 +1318,34 @@ fn escaping_values_seeded(
                 // of `xs` -- except the builtins that provably build a fresh
                 // value here (`str(n)` of a number, `list`/`tuple`/`reversed`),
                 // which `allocates` names and which this frame therefore owns.
-                Inst::CallBuiltin { dst, .. } => {
+                Inst::CallBuiltin { dst, builtin, args, reverse, .. } => {
+                    // Rendering and truthiness may run user methods, even on
+                    // immutable tuples and elements nested inside containers.
+                    // A callback can retain its receiver in a global.
+                    if matches!(builtin, Builtin::Print | Builtin::Repr | Builtin::Str |
+                        Builtin::Bool | Builtin::Any | Builtin::All) {
+                        for arg in args {
+                            if matches!(tags.tag(*arg), Tag::Object | Tag::Tuple | Tag::List | Tag::Dict | Tag::Set | Tag::Top | Tag::Bottom) {
+                                escape(&mut escaping, *arg, Reason::PassedTo("a value protocol".into()));
+                            }
+                        }
+                    }
+                    if let Some(reverse) = reverse {
+                        escape(&mut escaping, *reverse, Reason::PassedTo("__bool__".into()));
+                    }
                     if allocates(inst, tags).is_none() {
                         escape(&mut escaping, *dst, Reason::OwnedElsewhere);
                     }
+                }
+                Inst::FormatValue { val, .. } if matches!(tags.tag(*val), Tag::Object | Tag::Tuple | Tag::List | Tag::Dict | Tag::Set | Tag::Top | Tag::Bottom) => {
+                    escape(&mut escaping, *val, Reason::PassedTo("a rendering protocol".into()));
+                }
+                Inst::FormatValue { dst, val, conversion, .. } if *conversion != 2
+                    && matches!(tags.tag(*val), Tag::Str | Tag::Path | Tag::Top | Tag::Bottom) => {
+                    // Formatting can return the input string. An escaping
+                    // result keeps its source alive without claiming that
+                    // every formatting operation has the same identity.
+                    views.push((*val, *dst));
                 }
                 Inst::Bin { dst, lhs, rhs, op, .. } if op.is_inplace() => {
                     views.push((*lhs, *dst));

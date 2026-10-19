@@ -58,7 +58,9 @@ pub fn of(inst: &Inst) -> Effects {
             unknown_mutation: true,
             ..Effects::default()
         },
-        Cmp { .. } | GetAttr { .. } | Subscript { .. } => Effects {
+        Cmp { .. } | GetAttr { .. } | SetAttr { .. } | Subscript { .. } | FormatValue { .. }
+        | BuildMap { .. } | BuildConstKeyMap { .. } | BuildSet { .. }
+        | SetAdd { .. } | SetUpdate { .. } => Effects {
             may_raise: true,
             may_trap: true,
             user_code: true,

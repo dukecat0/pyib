@@ -27,6 +27,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 // the change is that a fragment cannot hold a `cfg(test)` module, so the pure
 // analysis passes had nowhere to put unit tests.
 mod analysis;
+mod builtin_types;
+mod thread_local;
 mod declarations;
 mod argparse_builtins;
 mod csv_builtins;
@@ -70,6 +72,7 @@ mod stack;
 // The registry of natively provided stdlib modules. Adding a function is a row
 // there plus an emitter; see STDLIB.md.
 mod stdlib;
+pub(crate) use stdlib::builtin_module_names;
 mod stats_builtins;
 mod string_methods;
 mod strings;
@@ -92,6 +95,8 @@ use entry::*;
 pub use types::CodeUnit;
 
 use analysis::*;
+use builtin_types::*;
+use thread_local::*;
 use argparse_builtins::*;
 use csv_builtins::*;
 use dunder::*;

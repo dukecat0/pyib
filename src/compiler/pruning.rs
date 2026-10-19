@@ -410,6 +410,8 @@ pub(crate) fn prune_dead_code(
 /// importing `pkg.sub` runs `pkg/__init__.py` first.
 pub(crate) fn prune_unused_modules(units: &mut Vec<CodeUnit>) {
     let import_names = collect_import_names(units);
+    let import_members = collect_import_from_symbols(units);
+    let known: HashSet<&str> = units.iter().map(|unit| unit.module.as_str()).collect();
 
     let mut live: HashSet<String> = HashSet::new();
     let mut pending = vec!["__main__".to_owned()];
@@ -424,6 +426,20 @@ pub(crate) fn prune_unused_modules(units: &mut Vec<CodeUnit>) {
         }
         for unit in units.iter().filter(|unit| unit.module == module) {
             for instruction in &unit.instructions {
+                // `from pkg import child` loads pkg.child even when no unit
+                // spells IMPORT_NAME pkg.child. Discovery has already resolved
+                // whether that member is a submodule; retain its initializer
+                // and transitive imports instead of deleting its storage.
+                if instruction.opname == "IMPORT_FROM" {
+                    if let Some(target) = import_members.get(&(unit.name.clone(), instruction.offset)) {
+                        if let Some((source, member)) = target.rsplit_once(':') {
+                            let child = format!("{source}.{member}");
+                            if known.contains(child.as_str()) {
+                                pending.push(child);
+                            }
+                        }
+                    }
+                }
                 if instruction.opname != "IMPORT_NAME" {
                     continue;
                 }
@@ -485,8 +501,9 @@ pub(crate) fn resolve_unavailable_modules(
                 return Err(error_at(
                     instruction,
                     format!(
-                        "cannot import '{target}': only modules compiled alongside this \
-                         script and pyib's builtin modules are supported"
+                        "cannot import '{target}': no compilable Python source or native \
+                         builtin implementation was found; use PYIB_PACKAGE_PATH for \
+                         additional source directories"
                     ),
                 ));
             }

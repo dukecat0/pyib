@@ -45,6 +45,45 @@ pub(crate) fn is_list_method(name: &str) -> bool {
     )
 }
 
+/// Captured class assignments are data, not arbitrary runtime descriptors.
+/// Refuse values whose binding or class-creation hooks would be lost. Method
+/// defaults use separate captures and may still retain native functions.
+pub(crate) fn emit_require_class_data<'ctx>(
+    state: &mut CompilerState<'ctx>, unit: &UnitState<'ctx>, value: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    let mut descriptors: Vec<_> = state.classes.iter().filter_map(|(name, info)| {
+        state.mro(name).iter().any(|base| {
+            let own = &state.classes[base];
+            ["__get__", "__set__", "__delete__", "__set_name__"].iter().any(|member| {
+                own.methods.contains_key(*member) || own.properties.contains_key(*member)
+                    || own.class_globals.contains_key(*member) || own.unsupported.contains(*member)
+            })
+        }).then_some(info.index)
+    }).collect();
+    descriptors.sort_unstable();
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or("missing function for class data capture")?;
+    let bad = state.context.append_basic_block(function, "class_descriptor_unsupported");
+    let data = state.context.append_basic_block(function, "class_data");
+    let object = state.context.append_basic_block(function, "class_data_object");
+    let cases = vec![(tag_const(state, TAG_FUNCTION), bad), (tag_const(state, TAG_CLOSURE), bad),
+                     (tag_const(state, TAG_OBJECT), object)];
+    state.builder.build_switch(value.tag(), data, &cases).map_err(builder_error)?;
+    state.builder.position_at_end(object);
+    if descriptors.is_empty() {
+        state.builder.build_unconditional_branch(data).map_err(builder_error)?;
+    } else {
+        let class = emit_object_class(state, unit,
+            RuntimeValue::new(value.payload(), tag_const(state, TAG_OBJECT)))?;
+        let cases: Vec<_> = descriptors.iter().map(|index| (state.i32_type.const_int(*index, false), bad)).collect();
+        state.builder.build_switch(class, data, &cases).map_err(builder_error)?;
+    }
+    state.builder.position_at_end(bad);
+    emit_trap(state, "pyib: runtime descriptors in captured class assignments are not supported")?;
+    state.builder.position_at_end(data);
+    Ok(())
+}
+
 /// Build one instance: an object row, and the attribute storage that goes with
 /// it, as a packed id.
 ///
@@ -70,6 +109,14 @@ pub(crate) fn allocate_object<'ctx>(
         .find(|info| info.index == class_index)
         .map(|info| info.attr_slots.len())
         .unwrap_or_default();
+    if state.classes.values().any(|info| info.index == class_index && info.native_local) {
+        let initialize = state.module.get_function(&format!("pyib_local_init_{class_index}"))
+            .ok_or("missing native local initializer")?.as_global_value().as_pointer_value();
+        return Ok(state.builder.build_call(state.rt.get("pyib_local_new"),
+            &[state.i32_type.const_int(class_index, false).into(),
+              state.i32_type.const_int(count as u64, false).into(), initialize.into()], "local_new")
+            .map_err(builder_error)?.try_as_basic_value().basic().ok_or("local_new returned void")?.into_float_value());
+    }
     Ok(state
         .builder
         .build_call(
@@ -108,6 +155,14 @@ pub(crate) fn emit_object_slots<'ctx>(
     unit: &UnitState<'ctx>,
     object: RuntimeValue<'ctx>,
 ) -> Result<FloatValue<'ctx>, String> {
+    emit_require_object(state, unit, object)?;
+    if state.classes.values().any(|info| info.native_local) {
+        let attrs = state.builder.build_call(state.rt.get("pyib_object_storage"),
+            &[object.payload().into()], "object_storage").map_err(builder_error)?
+            .try_as_basic_value().basic().ok_or("object_storage returned void")?.into_float_value();
+        emit_propagation_check(state, unit, &placeholder_instruction("LOAD_ATTR", 0))?;
+        return Ok(attrs);
+    }
     let id = emit_id_index(state, object.payload(), "attrs_object_id")?;
     let slot = emit_id_table_slot(
         state,
@@ -166,6 +221,7 @@ pub(crate) fn emit_object_class<'ctx>(
     unit: &UnitState<'ctx>,
     object: RuntimeValue<'ctx>,
 ) -> Result<IntValue<'ctx>, String> {
+    emit_require_object(state, unit, object)?;
     // object table id
     let id = emit_id_index(state, object.payload(), "class_object_id")?;
     let slot = emit_object_i32_slot(state, unit.object_class_ptr, id, "class_slot")?;
@@ -174,6 +230,77 @@ pub(crate) fn emit_object_class<'ctx>(
         .build_load(state.i32_type, slot, "object_class_id")
         .map_err(builder_error)?
         .into_int_value())
+}
+
+/// Static/class methods can receive either an instance or a class value,
+/// including a class forwarded through a decorator's unknown-typed parameter.
+fn emit_method_receiver_class<'ctx>(
+    state: &mut CompilerState<'ctx>, unit: &UnitState<'ctx>, receiver: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or("missing method dispatch function")?;
+    let class_bb = state.context.append_basic_block(function, "method_receiver_class");
+    let object_bb = state.context.append_basic_block(function, "method_receiver_object");
+    let after = state.context.append_basic_block(function, "method_receiver_after");
+    let result = entry_alloca(state, state.i32_type, "method_receiver_id")?;
+    let is_class = state.builder.build_int_compare(inkwell::IntPredicate::EQ, receiver.tag(),
+        tag_const(state, TAG_CLASS), "method_receiver_is_class").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_class, class_bb, object_bb).map_err(builder_error)?;
+    state.builder.position_at_end(class_bb);
+    let id = float_to_i32(state, receiver.payload(), "method_class_id")?;
+    state.builder.build_store(result, id).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+    state.builder.position_at_end(object_bb);
+    let id = emit_instance_dispatch_class(state, unit, receiver)?;
+    state.builder.build_store(result, id).map_err(builder_error)?;
+    state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+    state.builder.position_at_end(after);
+    Ok(state.builder.build_load(state.i32_type, result, "method_receiver_class_id")
+        .map_err(builder_error)?.into_int_value())
+}
+
+/// Method/property dispatch accepts native tuple records without using their
+/// tuple row ids as object row ids. Plain tuples have no user class (-1).
+pub(crate) fn emit_instance_dispatch_class<'ctx>(
+    state: &mut CompilerState<'ctx>, unit: &UnitState<'ctx>, receiver: RuntimeValue<'ctx>,
+) -> Result<IntValue<'ctx>, String> {
+    if !state.classes.values().any(|info| info.native_tuple_fields.is_some()) {
+        return emit_object_class(state, unit, receiver);
+    }
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent()).ok_or("missing instance dispatch function")?;
+    let tuple_bb = state.context.append_basic_block(function, "dispatch_tuple_class");
+    let object_bb = state.context.append_basic_block(function, "dispatch_object_class");
+    let after = state.context.append_basic_block(function, "dispatch_instance_class");
+    let is_tuple = state.builder.build_int_compare(inkwell::IntPredicate::EQ, receiver.tag(),
+        tag_const(state, TAG_TUPLE), "dispatch_is_tuple").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_tuple, tuple_bb, object_bb).map_err(builder_error)?;
+    state.builder.position_at_end(tuple_bb);
+    let tuple_class = state.builder.build_call(state.rt.get("pyib_tuple_type_id"), &[receiver.payload().into()], "tuple_class_id")
+        .map_err(builder_error)?.try_as_basic_value().basic().ok_or("tuple_type_id returned void")?.into_int_value();
+    state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+    state.builder.position_at_end(object_bb);
+    let object_class = emit_object_class(state, unit, receiver)?;
+    let object_end = state.builder.get_insert_block().ok_or("missing object dispatch block")?;
+    state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+    state.builder.position_at_end(after);
+    let id = state.builder.build_phi(state.i32_type, "instance_dispatch_class").map_err(builder_error)?;
+    id.add_incoming(&[(&tuple_class, tuple_bb), (&object_class, object_end)]);
+    Ok(id.as_basic_value().into_int_value())
+}
+
+fn emit_require_object<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+    object: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    if object.tag().get_zero_extended_constant() == Some(TAG_OBJECT) {
+        return Ok(());
+    }
+    let bad = state.builder.build_int_compare(inkwell::IntPredicate::NE,
+        object.tag(), tag_const(state, TAG_OBJECT), "not_an_object").map_err(builder_error)?;
+    let instruction = placeholder_instruction("LOAD_ATTR", 0);
+    emit_condition_error_check(state, unit, &instruction, bad,
+        EXC_CODE_ATTRIBUTE, "object has no such attribute")
 }
 
 /// The slot-per-class lookup table for `name`, built once and cached.
@@ -383,6 +510,18 @@ pub(crate) fn emit_class_const_lookup<'ctx>(
     name: &str,
 ) -> Result<RuntimeValue<'ctx>, String> {
     let (values_table, tags_table) = emit_class_const_table(state, name)?;
+    // Builtin class values share TAG_CLASS, but never index these dense tables.
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or_else(|| "missing function for class attribute lookup".to_owned())?;
+    let valid = state.builder.build_int_compare(inkwell::IntPredicate::ULT, class_id,
+        state.i32_type.const_int(state.classes.len() as u64, false), "user_class_in_range")
+        .map_err(builder_error)?;
+    let hit = state.context.append_basic_block(function, "user_class_attribute");
+    let missing = state.context.append_basic_block(function, "builtin_class_attribute_missing");
+    state.builder.build_conditional_branch(valid, hit, missing).map_err(builder_error)?;
+    state.builder.position_at_end(missing);
+    emit_trap(state, "pyib: built-in type has no supported class attribute with this name")?;
+    state.builder.position_at_end(hit);
     let value_ptr = unsafe {
         state
             .builder
@@ -419,7 +558,27 @@ pub(crate) fn emit_class_const_lookup<'ctx>(
         .build_load(state.i32_type, tag_ptr, &format!("{name}_class_const_tag"))
         .map_err(builder_error)?
         .into_int_value();
-    Ok(RuntimeValue::new(payload, tag))
+    let mut result = RuntimeValue::new(payload, tag);
+    let mut captured: Vec<_> = state.classes.iter().filter_map(|(class, info)| {
+        state.class_global(class, name).map(|global| (info.index, global))
+    }).collect();
+    captured.sort_by_key(|(index, _)| *index);
+    for (index, global) in captured {
+        let (value_ptr, tag_ptr) = state.module_globals.get(&global).copied()
+            .ok_or_else(|| format!("class attribute '{global}' has no native storage"))?;
+        let value = state.builder.build_load(state.f64_type, value_ptr, "class_data_value")
+            .map_err(builder_error)?.into_float_value();
+        let tag = state.builder.build_load(state.i32_type, tag_ptr, "class_data_tag")
+            .map_err(builder_error)?.into_int_value();
+        let matches = state.builder.build_int_compare(inkwell::IntPredicate::EQ, class_id,
+            state.i32_type.const_int(index, false), "class_data_matches").map_err(builder_error)?;
+        result = RuntimeValue::new(
+            state.builder.build_select(matches, value, result.payload(), "class_data_selected")
+                .map_err(builder_error)?.into_float_value(),
+            state.builder.build_select(matches, tag, result.tag(), "class_data_selected_tag")
+                .map_err(builder_error)?.into_int_value());
+    }
+    Ok(result)
 }
 
 pub(crate) fn emit_class_load_const<'ctx>(
@@ -1077,6 +1236,38 @@ pub(crate) fn emit_instantiate<'ctx>(
         .get(class_name)
         .cloned()
         .ok_or_else(|| error_at(instruction, format!("class '{class_name}' is undefined")))?;
+    if info.native_str {
+        if args.len() > 1 || kw_names.is_some() {
+            return Err(error_at(instruction, format!("str subclass '{class_name}' supports zero or one positional argument")));
+        }
+        let text = emit_builtin_type_call(state, unit, instruction,
+            crate::ir::builtin_types::BuiltinType::Str, args, None)?;
+        if let Some(text) = text {
+            let value = state.builder.build_call(state.rt.get("pyib_str_subclass"),
+                &[text.payload().into(), state.i32_type.const_int(info.index, false).into()], "str_subclass")
+                .map_err(builder_error)?.try_as_basic_value().basic()
+                .ok_or_else(|| "pyib_str_subclass returned void".to_owned())?.into_float_value();
+            return push_value(state, unit, RuntimeValue::new(value, tag_const(state, TAG_STRING)));
+        }
+        return Ok(());
+    }
+    if info.native_tuple_fields.is_some() {
+        let initializer = state.resolve_member(class_name, "__init__", false)
+            .ok_or("native NamedTuple has no constructor signature")?;
+        let mut call_args = vec![StackValueInfo {
+            runtime: RuntimeValue::new(state.f64_type.const_float(info.index as f64), tag_const(state, TAG_CLASS)),
+            known_tag: Some(TAG_CLASS), known_string_id: None, known_argparser_id: None, known_global_name: None,
+        }];
+        call_args.extend_from_slice(args);
+        let tuple = emit_direct_call(state, unit, instruction, &initializer, &call_args, kw_names)?;
+        emit_propagation_check(state, unit, instruction)?;
+        let specification = info.class_consts["$pyib$namedtuple_layout$"].as_str().ok_or("invalid NamedTuple layout")?;
+        let value = state.builder.build_call(state.rt.get("pyib_tuple_subclass"),
+            &[tuple.payload().into(), state.i32_type.const_int(info.index, false).into(),
+              state.f64_type.const_float(string_id(state, specification)? as f64).into()], "tuple_subclass")
+            .map_err(builder_error)?.try_as_basic_value().basic().ok_or("tuple_subclass returned void")?.into_float_value();
+        return push_value(state, unit, RuntimeValue::new(value, tag_const(state, TAG_TUPLE)));
+    }
     // Packed by the runtime, which is the only side that knows the generation
     // the row is wearing. It used to be packed here with a constant zero,
     // because the object table never recycled a row and so never had one.
@@ -1087,7 +1278,28 @@ pub(crate) fn emit_instantiate<'ctx>(
 
     // `__init__` may be inherited, so resolve it through the MRO rather than
     // reading this class's own table.
-    match state.resolve_member(class_name, "__init__", false) {
+    if info.native_local {
+        let mut call_args = vec![StackValueInfo {
+            runtime: object, known_tag: Some(TAG_OBJECT), known_string_id: None,
+            known_argparser_id: None, known_global_name: None,
+        }];
+        call_args.extend_from_slice(args);
+        let bound = if let Some(initializer) = state.resolve_member(class_name, "__init__", false) {
+            bind_call_arguments(state, unit, instruction, &initializer, &call_args, kw_names)?
+        } else {
+            if !args.is_empty() {
+                return Err(error_at(instruction, "native thread-local class without __init__ does not support initialization arguments"));
+            }
+            vec![object]
+        };
+        let saved: Vec<_> = bound.iter().skip(1).copied().collect();
+        let captured = emit_build_sequence_value(state, unit, &saved, TAG_TUPLE)?;
+        state.builder.build_call(state.rt.get("pyib_local_bind"),
+            &[object.payload().into(), captured.payload().into()], "").map_err(builder_error)?;
+        state.builder.build_call(state.rt.get("pyib_local_construct"),
+            &[object.payload().into()], "local_construct").map_err(builder_error)?;
+        emit_propagation_check(state, unit, instruction)?;
+    } else { match state.resolve_member(class_name, "__init__", false) {
         Some(qualname) => {
             let mut call_args = vec![StackValueInfo {
                 runtime: object,
@@ -1110,7 +1322,7 @@ pub(crate) fn emit_instantiate<'ctx>(
             ));
         }
         None => {}
-    }
+    } }
 
     push_value_info(
         state,
@@ -1148,30 +1360,18 @@ fn constructible_classes(
     let mut constructible = Vec::new();
     let mut errors = Vec::new();
     for (index, class_name) in candidates {
+        if state.classes[&class_name].native_str {
+            if args.len() <= 1 && kw_names.is_none() {
+                constructible.push((index, class_name));
+            } else {
+                errors.push(format!("{class_name} requires zero or one positional argument"));
+            }
+            continue;
+        }
         // Ask first whether this class could take the call, so a class that
         // cannot does not abort the whole compile.
         if let Some(qualname) = state.resolve_member(&class_name, "__init__", false) {
-            let params = state.function_params.get(&qualname).cloned();
-            let arity_ok = params.is_some_and(|params| {
-                let keywords = kw_names.map_or(0, <[String]>::len);
-                // Both ends, not just the top. The upper bound was the only
-                // check here, and `cls()` inside a classmethod is what made the
-                // gap reachable: a switch over every constructible class
-                // included one whose `__init__` needs arguments, and the arm
-                // failed at *emission* with "missing a value for parameter" --
-                // a compile error about a class the call could never have
-                // named. `self` is bound by the constructor, hence the +1.
-                let defaults = state
-                    .function_defaults
-                    .get(&qualname)
-                    .map(Vec::len)
-                    .or_else(|| state.function_runtime_defaults.get(&qualname).copied())
-                    .unwrap_or(0);
-                let required = params.len().saturating_sub(defaults);
-                args.len() + 1 - keywords <= params.len()
-                    && args.len() + 1 + keywords >= required
-                    && kw_names.is_none_or(|names| names.iter().all(|name| params.contains(name)))
-            });
+            let arity_ok = call_binds(state, &qualname, args.len() + 1, kw_names);
             if !arity_ok {
                 errors.push(format!("{class_name} cannot take these arguments"));
                 continue;
@@ -1214,7 +1414,7 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
         .ok_or_else(|| error_at(instruction, "missing function for class call"))?;
 
     let (constructible, errors) = constructible_classes(state, args, kw_names);
-    if constructible.is_empty() {
+    if constructible.is_empty() && kw_names.is_some() {
         return Err(error_at(
             instruction,
             format!(
@@ -1228,6 +1428,7 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
         .context
         .append_basic_block(function, "class_call_after");
     let result_ptr = entry_alloca(state, state.f64_type, "class_call_result")?;
+    let tag_ptr = entry_alloca(state, state.i32_type, "class_call_result_tag")?;
 
     // A value that is not a class at all reaches the default arm too.
     let trap_bb = state
@@ -1265,10 +1466,14 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(switch_bb);
-    let switch_cases: Vec<_> = cases
+    let mut switch_cases: Vec<_> = cases
         .iter()
         .map(|(index, _, bb)| (state.i32_type.const_int(*index, false), *bb))
         .collect();
+    let builtin_cases: Vec<_> = crate::ir::builtin_types::BuiltinType::ALL.into_iter()
+        .map(|ty| (ty, state.context.append_basic_block(function, "builtin_type_call")))
+        .collect();
+    switch_cases.extend(builtin_cases.iter().map(|(ty, bb)| (state.i32_type.const_int(ty.index(), false), *bb)));
     state
         .builder
         .build_switch(class_id, trap_bb, &switch_cases)
@@ -1282,11 +1487,21 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
             .builder
             .build_store(result_ptr, object.payload())
             .map_err(builder_error)?;
+        state.builder.build_store(tag_ptr, object.tag()).map_err(builder_error)?;
         if !block_has_terminator(state) {
             state
                 .builder
                 .build_unconditional_branch(after_bb)
                 .map_err(builder_error)?;
+        }
+    }
+
+    for (ty, block) in builtin_cases {
+        state.builder.position_at_end(block);
+        if let Some(value) = emit_builtin_type_call(state, unit, instruction, ty, args, kw_names)? {
+            state.builder.build_store(result_ptr, value.payload()).map_err(builder_error)?;
+            state.builder.build_store(tag_ptr, value.tag()).map_err(builder_error)?;
+            state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
         }
     }
 
@@ -1302,19 +1517,9 @@ pub(crate) fn emit_instantiate_dynamic<'ctx>(
         .build_load(state.f64_type, result_ptr, "class_call_object")
         .map_err(builder_error)?
         .into_float_value();
-    // Every arm produced an instance, so the tag is known even though the
-    // class was not.
-    push_value_info(
-        state,
-        unit,
-        StackValueInfo {
-            runtime: RuntimeValue::new(value, tag_const(state, TAG_OBJECT)),
-            known_string_id: None,
-            known_tag: Some(TAG_OBJECT),
-            known_argparser_id: None,
-            known_global_name: None,
-        },
-    )
+    let tag = state.builder.build_load(state.i32_type, tag_ptr, "class_call_tag")
+        .map_err(builder_error)?.into_int_value();
+    push_value(state, unit, RuntimeValue::new(value, tag))
 }
 
 /// Call a function held as a value: a runtime switch over the program's plain
@@ -1334,6 +1539,7 @@ pub(crate) fn emit_dynamic_function_call<'ctx>(
     instruction: &PyInstruction,
     callee: StackValueInfo<'ctx>,
     args: &[StackValueInfo<'ctx>],
+    kw_names: Option<&[String]>,
 ) -> Result<RuntimeValue<'ctx>, String> {
     let function = state
         .builder
@@ -1403,24 +1609,7 @@ pub(crate) fn emit_dynamic_function_call<'ctx>(
         // per case. Checked at compile time because `args.len()` is constant --
         // the check still becomes a runtime trap, in the case body that is only
         // reached when the runtime index names this function.
-        let params = state
-            .function_params
-            .get(name)
-            .map(|p| p.len())
-            .unwrap_or(0);
-        let defaults = state
-            .function_defaults
-            .get(name)
-            .map(|d| d.len())
-            .or_else(|| state.function_runtime_defaults.get(name).copied())
-            .unwrap_or(0);
-        let minimum = params.saturating_sub(defaults);
-        let maximum = if state.function_varargs.contains_key(name) {
-            None
-        } else {
-            Some(params)
-        };
-        let arity_ok = args.len() >= minimum && maximum.is_none_or(|max| args.len() <= max);
+        let arity_ok = call_binds(state, name, args.len(), kw_names);
         if !arity_ok {
             emit_trap(
                 state,
@@ -1431,7 +1620,7 @@ pub(crate) fn emit_dynamic_function_call<'ctx>(
             )?;
             continue;
         }
-        let result = emit_direct_call(state, unit, instruction, name, args, None)?;
+        let result = emit_direct_call(state, unit, instruction, name, args, kw_names)?;
         state
             .builder
             .build_store(value_ptr, result.payload())
@@ -1501,18 +1690,17 @@ pub(crate) fn emit_call_unknown<'ctx>(
         .ok_or_else(|| error_at(instruction, "missing function for a call through a value"))?;
 
     let (constructible, class_errors) = constructible_classes(state, args, kw_names);
-    // Keywords reach a class through `__init__`'s parameter names; a function
-    // held as a value is called positionally, exactly as `Tag::Function` is.
-    // So a keyword call can only be a construction, and if no class can take it
-    // there is nothing left to dispatch to.
-    let callable_functions = !state.function_indices.is_empty() && kw_names.is_none();
+    // Class and function values use the same signature binder, including
+    // keyword-only parameters, defaults, *args and **kwargs.
+    let callable_functions = !state.function_indices.is_empty();
     // An *instance* is callable when its class defines `__call__`, and that is
     // an ordinary method call: `spl(t)` is `spl.__call__(t)`. It reaches here
     // rather than having its own path because the callee is a value like any
     // other, and the tag it carries is what says which of the four it is.
     let callable_objects = !state.member_implementations("__call__", false).is_empty();
     let callable_numpy = kw_names.is_none() && args.len() <= 1;
-    if constructible.is_empty() && !callable_functions && !callable_objects && !callable_numpy {
+    let callable_builtin_types = kw_names.is_none();
+    if constructible.is_empty() && !callable_builtin_types && !callable_functions && !callable_objects && !callable_numpy {
         return Err(error_at(
             instruction,
             match kw_names.is_some() {
@@ -1543,7 +1731,7 @@ pub(crate) fn emit_call_unknown<'ctx>(
         inkwell::values::IntValue<'ctx>,
         inkwell::basic_block::BasicBlock<'ctx>,
     )> = Vec::new();
-    let class_bb = (!constructible.is_empty()).then(|| {
+    let class_bb = (!constructible.is_empty() || callable_builtin_types).then(|| {
         let block = state
             .context
             .append_basic_block(function, "value_call_class");
@@ -1605,7 +1793,7 @@ pub(crate) fn emit_call_unknown<'ctx>(
 
     if let Some(function_bb) = function_bb {
         state.builder.position_at_end(function_bb);
-        let result = emit_dynamic_function_call(state, unit, instruction, callee, args)?;
+        let result = emit_dynamic_function_call(state, unit, instruction, callee, args, kw_names)?;
         store_call_result(state, value_ptr, tag_ptr, result)?;
         state
             .builder
@@ -1628,7 +1816,7 @@ pub(crate) fn emit_call_unknown<'ctx>(
             known_tag: Some(TAG_FUNCTION),
             ..callee
         };
-        let result = emit_dynamic_function_call(state, unit, instruction, as_function, args)?;
+        let result = emit_dynamic_function_call(state, unit, instruction, as_function, args, kw_names)?;
         store_call_result(state, value_ptr, tag_ptr, result)?;
         state
             .builder
@@ -1738,6 +1926,28 @@ pub(crate) fn emit_direct_call<'ctx>(
     ))
 }
 
+/// A method's definition-time decorator result is a rooted native callable.
+/// Raw function-value calls continue to use emit_direct_call: decorators must
+/// be able to call the undecorated function they received without recursing.
+pub(crate) fn emit_method_implementation<'ctx>(
+    state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>, instruction: &PyInstruction,
+    qualname: &str, args: &[StackValueInfo<'ctx>], kw_names: Option<&[String]>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    if let Some(global) = state.function_method_decorators.get(qualname).cloned() {
+        let (payload, tag) = state.module_globals.get(&global).copied()
+            .ok_or_else(|| format!("decorated method '{global}' has no native storage"))?;
+        let payload = state.builder.build_load(state.f64_type, payload, "decorated_method")
+            .map_err(builder_error)?.into_float_value();
+        let tag = state.builder.build_load(state.i32_type, tag, "decorated_method_tag")
+            .map_err(builder_error)?.into_int_value();
+        return emit_call_unknown(state, unit, instruction, StackValueInfo {
+            runtime: RuntimeValue::new(payload, tag), known_string_id: None, known_tag: None,
+            known_argparser_id: None, known_global_name: None,
+        }, args, kw_names);
+    }
+    emit_direct_call(state, unit, instruction, qualname, args, kw_names)
+}
+
 /// Dispatch `obj.<member>` over the classes that implement it, calling each
 /// implementation with `receiver` as its only argument. Used for `@property`
 /// reads, which look like attribute loads but run a method body.
@@ -1748,6 +1958,7 @@ pub(crate) fn emit_property_load<'ctx>(
     name: &str,
     receiver: RuntimeValue<'ctx>,
 ) -> Result<(), String> {
+    emit_ensure_local_receiver(state, unit, receiver)?;
     let candidates = state.member_implementations(name, true);
     let enum_indices: std::collections::HashSet<u64> = state
         .classes
@@ -1768,12 +1979,12 @@ pub(crate) fn emit_property_load<'ctx>(
     let call_args = [StackValueInfo {
         runtime: receiver,
         known_string_id: None,
-        known_tag: Some(if all_enum { TAG_ENUM } else { TAG_OBJECT }),
+        known_tag: if all_enum { Some(TAG_ENUM) } else { receiver.tag().get_zero_extended_constant() },
         known_argparser_id: None,
             known_global_name: None,
     }];
 
-    if candidates.len() == 1 {
+    if candidates.len() == 1 && state.classes.len() == 1 && !state.classes.values().any(|info| info.native_tuple_fields.is_some()) {
         let result =
             emit_direct_call(state, unit, instruction, &candidates[0].1, &call_args, None)?;
         emit_propagation_check(state, unit, instruction)?;
@@ -1797,7 +2008,7 @@ pub(crate) fn emit_property_load<'ctx>(
             )
             .map_err(builder_error)?
     } else {
-        emit_object_class(state, unit, receiver)?
+        emit_instance_dispatch_class(state, unit, receiver)?
     };
     let result_ptr = entry_alloca(state, state.f64_type, "property_value")?;
     let result_tag_ptr = entry_alloca(state, state.i32_type, "property_tag")?;
@@ -1837,15 +2048,20 @@ pub(crate) fn emit_property_load<'ctx>(
         state.builder.position_at_end(next_bb);
     }
 
-    state
-        .builder
-        .build_call(
-            state.exit_fn,
-            &[state.i32_type.const_int(1, false).into()],
-            "property_miss_exit",
-        )
-        .map_err(builder_error)?;
-    state.builder.build_unreachable().map_err(builder_error)?;
+    if all_enum {
+        emit_trap(state, "pyib: enum has no such property")?;
+    } else {
+        // Other classes may have a plain field with this name. A descriptor
+        // in one class must not change attribute reads on an unrelated class.
+        let value = if state.classes.values().any(|info| info.native_tuple_fields.is_some()) {
+            emit_namedtuple_attribute(state, unit, name, receiver)?
+        } else {
+            emit_object_load_attr(state, unit, name, receiver)?
+        };
+        state.builder.build_store(result_ptr, value.payload()).map_err(builder_error)?;
+        state.builder.build_store(result_tag_ptr, value.tag()).map_err(builder_error)?;
+        state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    }
 
     state.builder.position_at_end(after_bb);
     let value = state
@@ -1860,6 +2076,69 @@ pub(crate) fn emit_property_load<'ctx>(
         .into_int_value();
     emit_propagation_check(state, unit, instruction)?;
     push_value(state, unit, RuntimeValue::new(value, tag))
+}
+
+fn emit_missing_object_attribute<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &UnitState<'ctx>,
+) -> Result<(), String> {
+    if state.uses_exceptions {
+        let instruction = placeholder_instruction("LOAD_ATTR", 0);
+        emit_raise_builtin(state, unit, &instruction, EXC_CODE_ATTRIBUTE, "object has no such attribute")
+    } else {
+        emit_trap(state, "pyib: object has no such attribute")
+    }
+}
+
+pub(crate) fn has_namedtuple_field(state: &CompilerState<'_>, name: &str) -> bool {
+    state.classes.values().any(|info| info.native_tuple_fields.as_ref().is_some_and(|fields|
+        fields.iter().any(|field| field == name)))
+}
+
+/// A field read with an unsettled receiver must retain ordinary object/property
+/// dispatch on its other arm. Tuple rows never index the object slot table.
+pub(crate) fn emit_namedtuple_attribute<'ctx>(
+    state: &mut CompilerState<'ctx>, unit: &mut UnitState<'ctx>,
+    name: &str, receiver: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent()).ok_or("missing tuple field function")?;
+    let tuple_bb = state.context.append_basic_block(function, "tuple_field");
+    let object_bb = state.context.append_basic_block(function, "tuple_field_object");
+    let after = state.context.append_basic_block(function, "tuple_field_after");
+    let is_tuple = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+        receiver.tag(), tag_const(state, TAG_TUPLE), "field_is_tuple").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_tuple, tuple_bb, object_bb).map_err(builder_error)?;
+    state.builder.position_at_end(tuple_bb);
+    let name_id = state.f64_type.const_float(string_id(state, name)? as f64);
+    let args = [receiver.payload().into(), name_id.into()];
+    let tag = state.builder.build_call(state.rt.get("pyib_tuple_attr_tag"), &args, "tuple_field_tag")
+        .map_err(builder_error)?.try_as_basic_value().basic().ok_or("tuple_attr_tag returned void")?.into_int_value();
+    let unsupported = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+        tag, state.i32_type.const_int((-2i32) as u64, true), "tuple_field_unsupported").map_err(builder_error)?;
+    let unsupported_bb = state.context.append_basic_block(function, "tuple_metadata_unsupported");
+    let field_bb = state.context.append_basic_block(function, "tuple_field_supported");
+    state.builder.build_conditional_branch(unsupported, unsupported_bb, field_bb).map_err(builder_error)?;
+    state.builder.position_at_end(unsupported_bb);
+    emit_trap(state, "pyib: NamedTuple metadata, private attributes, and inherited method values are not supported")?;
+    state.builder.position_at_end(field_bb);
+    let missing = state.builder.build_int_compare(inkwell::IntPredicate::SLT,
+        tag, state.i32_type.const_zero(), "tuple_field_missing").map_err(builder_error)?;
+    let instruction = placeholder_instruction("LOAD_ATTR", 0);
+    emit_condition_error_check(state, unit, &instruction, missing, EXC_CODE_ATTRIBUTE, "object has no such attribute")?;
+    let payload = state.builder.build_call(state.rt.get("pyib_tuple_attr_value"), &args, "tuple_field_value")
+        .map_err(builder_error)?.try_as_basic_value().basic().ok_or("tuple_attr_value returned void")?.into_float_value();
+    let tuple_end = state.builder.get_insert_block().ok_or("missing tuple field block")?;
+    state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+    state.builder.position_at_end(object_bb);
+    let other = emit_object_load_attr(state, unit, name, receiver)?;
+    let other_end = state.builder.get_insert_block().ok_or("missing object field block")?;
+    state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+    state.builder.position_at_end(after);
+    let value_phi = state.builder.build_phi(state.f64_type, "field_value").map_err(builder_error)?;
+    value_phi.add_incoming(&[(&payload, tuple_end), (&other.payload(), other_end)]);
+    let tag_phi = state.builder.build_phi(state.i32_type, "field_tag").map_err(builder_error)?;
+    tag_phi.add_incoming(&[(&tag, tuple_end), (&other.tag(), other_end)]);
+    Ok(RuntimeValue::new(value_phi.as_basic_value().into_float_value(), tag_phi.as_basic_value().into_int_value()))
 }
 
 /// `obj.name` where `obj` is an instance: a load from its attribute slots.
@@ -1897,15 +2176,7 @@ pub(crate) fn emit_object_load_attr<'ctx>(
         .map_err(builder_error)?;
 
     state.builder.position_at_end(not_object_bb);
-    state
-        .builder
-        .build_call(
-            state.exit_fn,
-            &[state.i32_type.const_int(1, false).into()],
-            "attr_not_object_exit",
-        )
-        .map_err(builder_error)?;
-    state.builder.build_unreachable().map_err(builder_error)?;
+    emit_missing_object_attribute(state, unit)?;
 
     state.builder.position_at_end(object_bb);
     let slots_payload = emit_object_slots(state, unit, object)?;
@@ -1996,39 +2267,9 @@ pub(crate) fn emit_object_load_attr<'ctx>(
             .build_unconditional_branch(after_bb)
             .map_err(builder_error)?;
         state.builder.position_at_end(class_const_bb);
-        let (values_table, tags_table) = emit_class_const_table(state, name)?;
-        let cc_value_ptr = unsafe {
-            state
-                .builder
-                .build_in_bounds_gep(
-                    state.f64_type,
-                    values_table,
-                    &[class_id],
-                    "attr_class_const_value_ptr",
-                )
-                .map_err(builder_error)?
-        };
-        let cc_tag_ptr = unsafe {
-            state
-                .builder
-                .build_in_bounds_gep(
-                    state.i32_type,
-                    tags_table,
-                    &[class_id],
-                    "attr_class_const_tag_ptr",
-                )
-                .map_err(builder_error)?
-        };
-        let cc_payload = state
-            .builder
-            .build_load(state.f64_type, cc_value_ptr, "attr_class_const_value")
-            .map_err(builder_error)?
-            .into_float_value();
-        let cc_tag = state
-            .builder
-            .build_load(state.i32_type, cc_tag_ptr, "attr_class_const_tag")
-            .map_err(builder_error)?
-            .into_int_value();
+        let captured = emit_class_const_lookup(state, class_id, name)?;
+        let cc_payload = captured.payload();
+        let cc_tag = captured.tag();
         let cc_present = state
             .builder
             .build_int_compare(
@@ -2056,15 +2297,7 @@ pub(crate) fn emit_object_load_attr<'ctx>(
             .build_unconditional_branch(after_bb)
             .map_err(builder_error)?;
         state.builder.position_at_end(missing_bb);
-        state
-            .builder
-            .build_call(
-                state.exit_fn,
-                &[state.i32_type.const_int(1, false).into()],
-                "attr_missing_exit",
-            )
-            .map_err(builder_error)?;
-        state.builder.build_unreachable().map_err(builder_error)?;
+        emit_missing_object_attribute(state, unit)?;
         state.builder.position_at_end(after_bb);
         let final_value = state
             .builder
@@ -2113,15 +2346,7 @@ pub(crate) fn emit_object_load_attr<'ctx>(
             .map_err(builder_error)?;
 
         state.builder.position_at_end(missing_bb);
-        state
-            .builder
-            .build_call(
-                state.exit_fn,
-                &[state.i32_type.const_int(1, false).into()],
-                "attr_missing_exit",
-            )
-            .map_err(builder_error)?;
-        state.builder.build_unreachable().map_err(builder_error)?;
+        emit_missing_object_attribute(state, unit)?;
 
         state.builder.position_at_end(found_bb);
         Ok(RuntimeValue::new(
@@ -2134,13 +2359,39 @@ pub(crate) fn emit_object_load_attr<'ctx>(
         ))
     }
 }
-/// `obj.<name>` where the receiver's tag is only known at runtime.
-///
-/// The compile-time tag decides which path an attribute load takes, and when it
-/// is unknown the load used to assume an instance -- so a `Path` read back from
-/// a function or method return went to the attribute slots, which indexed the
-/// object tables with a string id. Branch on the tag instead and merge the two
-/// results, so each kind of receiver reaches its own attributes.
+/// A class constant's name may also be an instance slot. Test the receiver's
+/// runtime tag before interpreting its payload as a class index.
+pub(crate) fn emit_class_or_object_load_const<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    name: &str,
+    receiver: RuntimeValue<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let function = state.builder.get_insert_block().and_then(|b| b.get_parent())
+        .ok_or_else(|| "class/instance attribute outside a function".to_owned())?;
+    let class_bb = state.context.append_basic_block(function, "attr_class_receiver");
+    let object_bb = state.context.append_basic_block(function, "attr_instance_receiver");
+    let after_bb = state.context.append_basic_block(function, "attr_receiver_join");
+    let is_class = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+        receiver.tag(), tag_const(state, TAG_CLASS), "attr_is_class").map_err(builder_error)?;
+    state.builder.build_conditional_branch(is_class, class_bb, object_bb).map_err(builder_error)?;
+    state.builder.position_at_end(class_bb);
+    let class_value = emit_class_load_const(state, receiver, name)?;
+    let class_end = state.builder.get_insert_block().unwrap();
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    state.builder.position_at_end(object_bb);
+    let object_value = emit_object_load_attr(state, unit, name, receiver)?;
+    let object_end = state.builder.get_insert_block().unwrap();
+    state.builder.build_unconditional_branch(after_bb).map_err(builder_error)?;
+    state.builder.position_at_end(after_bb);
+    let payload = state.builder.build_phi(state.f64_type, "attr_receiver_value").map_err(builder_error)?;
+    payload.add_incoming(&[(&class_value.payload(), class_end), (&object_value.payload(), object_end)]);
+    let tag = state.builder.build_phi(state.i32_type, "attr_receiver_tag").map_err(builder_error)?;
+    tag.add_incoming(&[(&class_value.tag(), class_end), (&object_value.tag(), object_end)]);
+    Ok(RuntimeValue::new(payload.as_basic_value().into_float_value(), tag.as_basic_value().into_int_value()))
+}
+
+/// An unsettled receiver can be either a Path or an ordinary instance.
 pub(crate) fn emit_dynamic_load_attr<'ctx>(
     state: &mut CompilerState<'ctx>,
     unit: &mut UnitState<'ctx>,
@@ -2238,9 +2489,9 @@ pub(crate) fn emit_store_attr<'ctx>(
 ) -> Result<(), String> {
     let name = extract_name(instruction)
         .ok_or_else(|| error_at(instruction, "unable to resolve attribute name"))?;
-    // Only `@property` getters are modelled, so there is never a setter to run.
-    // Writing the attribute slot instead would shadow the property on reads,
-    // where CPython raises AttributeError.
+    // Descriptor writes must arrive as explicit accessor calls, so escape and
+    // effect analysis see the invoked code. A legacy SetAttr cannot bypass a
+    // descriptor by writing the ordinary attribute slot.
     if state.is_property_name(&name) {
         return Err(error_at(
             instruction,
@@ -2249,6 +2500,25 @@ pub(crate) fn emit_store_attr<'ctx>(
     }
     let object = pop_value_info(state, unit)?;
     let value = pop_value(state, unit)?;
+    emit_store_plain_attr(state, unit, instruction, &name, object, value)
+}
+
+fn emit_store_plain_attr<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    object: StackValueInfo<'ctx>,
+    value: RuntimeValue<'ctx>,
+) -> Result<(), String> {
+    if object.known_tag.or_else(|| object.runtime.tag().get_zero_extended_constant()) == Some(TAG_TUPLE) {
+        return emit_raise_builtin(state, unit, instruction, EXC_CODE_ATTRIBUTE, "object has no such attribute");
+    }
+    if state.classes.values().any(|info| info.native_tuple_fields.is_some()) {
+        let immutable = state.builder.build_int_compare(inkwell::IntPredicate::EQ,
+            object.runtime.tag(), tag_const(state, TAG_TUPLE), "immutable_tuple_field").map_err(builder_error)?;
+        emit_condition_error_check(state, unit, instruction, immutable, EXC_CODE_ATTRIBUTE, "object has no such attribute")?;
+    }
     if !state.uses_objects() {
         return Err(error_at(
             instruction,
@@ -2285,6 +2555,80 @@ pub(crate) fn emit_store_attr<'ctx>(
     Ok(())
 }
 
+/// A property write is lowered as a call so argument escape and GC rooting
+/// remain visible in IR. Dispatch includes classes with ordinary fields of the
+/// same name and classes whose overriding getter removed an inherited setter.
+pub(crate) fn emit_property_modify<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    name: &str,
+    receiver: RuntimeValue<'ctx>,
+    value: Option<StackValueInfo<'ctx>>,
+) -> Result<(), String> {
+    let bad = state.builder.build_int_compare(
+        inkwell::IntPredicate::NE, receiver.tag(), tag_const(state, TAG_OBJECT), "property_bad_receiver",
+    ).map_err(builder_error)?;
+    emit_condition_error_check(state, unit, instruction, bad, EXC_CODE_ATTRIBUTE, "property requires an object")?;
+    let function = state.builder.get_insert_block().and_then(|block| block.get_parent())
+        .ok_or_else(|| error_at(instruction, "no function for property assignment"))?;
+    let class_id = emit_object_class(state, unit, receiver)?;
+    let after = state.context.append_basic_block(function, "property_store_after");
+    let mut classes: Vec<_> = state.classes.iter().map(|(name, info)| (name.clone(), info.index)).collect();
+    classes.sort_by_key(|(_, index)| *index);
+    let operation = if value.is_some() { "set" } else { "del" };
+    let missing = if value.is_some() { "property has no setter" } else { "property has no deleter" };
+    for (class, index) in classes {
+        let hit = state.context.append_basic_block(function, "property_store_hit");
+        let next = state.context.append_basic_block(function, "property_store_next");
+        let matches = state.builder.build_int_compare(
+            inkwell::IntPredicate::EQ, class_id, state.i32_type.const_int(index, false), "property_store_class",
+        ).map_err(builder_error)?;
+        state.builder.build_conditional_branch(matches, hit, next).map_err(builder_error)?;
+        state.builder.position_at_end(hit);
+        if state.resolve_member(&class, name, true).is_some() {
+            if let Some(setter) = state.resolve_property_accessor(&class, name, operation) {
+                let object = StackValueInfo { runtime: receiver, known_tag: Some(TAG_OBJECT),
+                    known_string_id: None, known_argparser_id: None, known_global_name: None };
+                let mut args = vec![object];
+                args.extend(value);
+                emit_direct_call(state, unit, instruction, &setter, &args, None)?;
+                emit_propagation_check(state, unit, instruction)?;
+            } else if state.uses_exceptions {
+                emit_raise_builtin(state, unit, instruction, EXC_CODE_ATTRIBUTE, missing)?;
+            } else {
+                emit_trap(state, &format!("pyib: {missing}"))?;
+            }
+        } else if let Some(slot) = state.classes[&class].attr_slots.iter().position(|attribute| attribute == name) {
+            let object = StackValueInfo { runtime: receiver, known_tag: Some(TAG_OBJECT),
+                known_string_id: None, known_argparser_id: None, known_global_name: None };
+            if let Some(value) = value {
+                emit_store_plain_attr(state, unit, instruction, name, object, value.runtime)?;
+            } else {
+                let slots = emit_object_slots(state, unit, receiver)?;
+                let slots_id = emit_id_index(state, slots, "delete_slots")?;
+                let slot = state.i32_type.const_int(slot as u64, false);
+                let tag_ptr = emit_slot_tag_ptr(state, slots_id, slot)?;
+                let current = state.builder.build_load(state.i32_type, tag_ptr, "delete_tag").map_err(builder_error)?.into_int_value();
+                let absent = state.builder.build_int_compare(inkwell::IntPredicate::EQ, current, tag_const(state, TAG_UNSET), "delete_absent").map_err(builder_error)?;
+                emit_condition_error_check(state, unit, instruction, absent, EXC_CODE_ATTRIBUTE, "object has no such attribute")?;
+                state.builder.build_store(tag_ptr, tag_const(state, TAG_UNSET)).map_err(builder_error)?;
+            }
+        } else if state.uses_exceptions {
+            emit_raise_builtin(state, unit, instruction, EXC_CODE_ATTRIBUTE, "object has no such attribute")?;
+        } else {
+            emit_trap(state, "pyib: object has no such attribute")?;
+        }
+        if state.builder.get_insert_block().is_some_and(|block| block.get_terminator().is_none()) {
+            state.builder.build_unconditional_branch(after).map_err(builder_error)?;
+        }
+        state.builder.position_at_end(next);
+    }
+    emit_trap(state, "pyib: invalid class in property assignment")?;
+    state.builder.position_at_end(after);
+    Ok(())
+}
+
 /// `obj.m(args...)`. The receiver's class is only known at runtime, so this
 /// emits a chain of class-id comparisons over exactly those classes that define
 /// `m`. A receiver whose class defines no such method falls through to a trap.
@@ -2302,6 +2646,7 @@ pub(crate) fn emit_method_call<'ctx>(
     // `C.m()` resolves from the class it names rather than dispatching: there
     // is no instance to read a class column from, and two classes defining `m`
     // is not an ambiguity here -- the call said which one.
+    if receiver_class.is_none() { emit_ensure_local_receiver(state, unit, receiver)?; }
     let mut candidates = match receiver_class {
         Some(class) => match state.resolve_member(class, name, false) {
             Some(qualname) => vec![(0, qualname)],
@@ -2347,7 +2692,8 @@ pub(crate) fn emit_method_call<'ctx>(
         let argc = args.len() + usize::from(binding != MemberBinding::Static);
         let bindable: Vec<(u64, String)> = candidates
             .iter()
-            .filter(|(_, qualname)| call_binds(state, qualname, argc, kw_names))
+            .filter(|(_, qualname)| state.function_method_decorators.contains_key(qualname)
+                || call_binds(state, qualname, argc, kw_names))
             .cloned()
             .collect();
         if bindable.is_empty() {
@@ -2385,10 +2731,11 @@ pub(crate) fn emit_method_call<'ctx>(
     }
     let mut call_args = match binding {
         MemberBinding::Static => Vec::new(),
+        MemberBinding::Instance if receiver_class.is_some() => Vec::new(),
         MemberBinding::Instance => vec![StackValueInfo {
             runtime: receiver,
             known_string_id: None,
-            known_tag: Some(if all_enum { TAG_ENUM } else { TAG_OBJECT }),
+            known_tag: if all_enum { Some(TAG_ENUM) } else { receiver.tag().get_zero_extended_constant() },
             known_argparser_id: None,
             known_global_name: None,
         }],
@@ -2418,7 +2765,7 @@ pub(crate) fn emit_method_call<'ctx>(
                             .build_unsigned_int_to_float(id, state.f64_type, "classmethod_class")
                             .map_err(builder_error)?
                     } else {
-                        let id = emit_object_class(state, unit, receiver)?;
+                        let id = emit_method_receiver_class(state, unit, receiver)?;
                         state
                             .builder
                             .build_unsigned_int_to_float(id, state.f64_type, "classmethod_class")
@@ -2443,12 +2790,13 @@ pub(crate) fn emit_method_call<'ctx>(
     // merge the branches into an untagged value.
     let all_generators = candidates
         .iter()
-        .all(|(_, qualname)| state.generators.contains_key(qualname));
+        .all(|(_, qualname)| state.generators.contains_key(qualname) && !state.function_method_decorators.contains_key(qualname));
     let known_tag = all_generators.then_some(TAG_GENERATOR);
 
     // A sole implementation does not establish the receiver's class.
-    if candidates.len() == 1 && (receiver_class.is_some() || state.classes.len() == 1) {
-        let result = emit_direct_call(
+    if candidates.len() == 1 && (receiver_class.is_some() || state.classes.len() == 1
+        && !state.classes.values().any(|info| info.native_tuple_fields.is_some())) {
+        let result = emit_method_implementation(
             state,
             unit,
             instruction,
@@ -2486,8 +2834,10 @@ pub(crate) fn emit_method_call<'ctx>(
                 "dispatch_enum_class_id",
             )
             .map_err(builder_error)?
+    } else if binding != MemberBinding::Instance {
+        emit_method_receiver_class(state, unit, receiver)?
     } else {
-        emit_object_class(state, unit, receiver)?
+        emit_instance_dispatch_class(state, unit, receiver)?
     };
     let result_ptr = entry_alloca(state, state.f64_type, "dispatch_value")?;
     let result_tag_ptr = entry_alloca(state, state.i32_type, "dispatch_tag")?;
@@ -2511,7 +2861,7 @@ pub(crate) fn emit_method_call<'ctx>(
             .map_err(builder_error)?;
 
         state.builder.position_at_end(hit_bb);
-        let result = emit_direct_call(state, unit, instruction, qualname, &call_args, kw_names)?;
+        let result = emit_method_implementation(state, unit, instruction, qualname, &call_args, kw_names)?;
         state
             .builder
             .build_store(result_ptr, result.payload())

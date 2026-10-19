@@ -210,7 +210,7 @@ pub(crate) fn emit_gc_init<'ctx>(
     // otherwise be swept at the first safepoint and the call that reads it back
     // would read a recycled row.
     {
-        let count = state.function_indices.len().max(1);
+        let count = state.default_indices.len().max(1);
         // The table is an array global; the runtime reads it as `const double *`,
         // so hand over the address of its first element.
         let first = unsafe {
@@ -577,6 +577,7 @@ pub(crate) fn emit_to_string<'ctx>(
         .or_else(|| value.runtime.tag().get_zero_extended_constant());
     match known {
         // A Path's payload is a string id, so its text is the value itself.
+        Some(TAG_STRING) if state.classes.values().any(|info| info.native_str) => emit_to_string_runtime(state, value.runtime),
         Some(TAG_STRING) | Some(TAG_PATH) => Ok(RuntimeValue::new(
             value.runtime.payload(),
             tag_const(state, TAG_STRING)),
@@ -590,7 +591,7 @@ pub(crate) fn emit_to_string<'ctx>(
         // observable point of the split: `42` against `42.0`.
         Some(TAG_FLOAT) => emit_number_to_string(state, value.runtime.payload()),
         Some(TAG_INT) | Some(TAG_LIST) | Some(TAG_TUPLE) | Some(TAG_DICT)
-        | Some(TAG_SET) | Some(TAG_RANGE) => emit_to_string_runtime(state, value.runtime),
+        | Some(TAG_SET) | Some(TAG_RANGE) | Some(TAG_CLASS) => emit_to_string_runtime(state, value.runtime),
         Some(TAG_NONE) => Ok(RuntimeValue::new(
             state.f64_type.const_float(state.none_string_id as f64),
             tag_const(state, TAG_STRING),

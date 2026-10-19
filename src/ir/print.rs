@@ -121,9 +121,12 @@ fn render_inst(func: &Func, inst: &Inst) -> String {
             format!("{dst} = range({start}, {end}, {step})")
         }
         Inst::SetAttr { obj, name, val } => format!("{obj}.{name} = {val}"),
-        Inst::MakeFunction { dst, func, defaults } => match defaults {
+        Inst::MakeFunction { dst, func, defaults, kwdefaults } => {
+            let base = match defaults {
             Some(value) => format!("{dst} = makefunction {func} defaults={value}"),
             None => format!("{dst} = makefunction {func}"),
+            };
+            match kwdefaults { Some(value) => format!("{base} kwdefaults={value}"), None => base }
         },
         Inst::MakeClosure { dst, func, cells } => {
             format!("{dst} = makeclosure {func} over {cells}")

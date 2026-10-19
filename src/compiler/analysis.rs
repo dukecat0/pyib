@@ -719,19 +719,32 @@ pub(crate) fn collect_import_from_symbols(units: &[CodeUnit]) -> HashMap<(String
             .filter(|i| !matches!(i.opname.as_str(), "CACHE" | "NOP" | "EXTENDED_ARG"))
             .collect();
         let mut source: Option<String> = None;
+        let mut module_chain = false;
         for (index, instruction) in significant.iter().enumerate() {
             match instruction.opname.as_str() {
                 "IMPORT_NAME" => {
                     let raw = extract_name(instruction).unwrap_or_default();
                     let level = import_level(&significant, index);
-                    source = Some(resolve_import_name(unit, level, &raw));
+                    let absolute = resolve_import_name(unit, level, &raw);
+                    module_chain = import_has_no_fromlist(&significant, index);
+                    source = Some(if module_chain {
+                        absolute.split('.').next().unwrap_or(&absolute).to_owned()
+                    } else {
+                        absolute
+                    });
                 }
                 "IMPORT_FROM" => {
-                    if let (Some(source), Some(member)) = (&source, extract_name(instruction)) {
+                    if let (Some(parent), Some(member)) = (&source, extract_name(instruction)) {
                         symbols.insert(
                             (unit.name.clone(), instruction.offset),
-                            qualify(source, &member),
+                            qualify(parent, &member),
                         );
+                        if module_chain {
+                            let nested = format!("{parent}.{member}");
+                            // A dotted `import ... as ...` walks from the root
+                            // package, advancing at each IMPORT_FROM.
+                            source = Some(nested);
+                        }
                     }
                 }
                 _ => {}
@@ -755,6 +768,7 @@ pub(crate) fn collect_import_aliases(
             .filter(|i| !matches!(i.opname.as_str(), "CACHE" | "NOP" | "EXTENDED_ARG"))
             .collect();
         let mut imported: Option<String> = None;
+        let mut module_chain = false;
         for (index, instruction) in significant.iter().enumerate() {
             match instruction.opname.as_str() {
                 "IMPORT_NAME" => {
@@ -767,7 +781,8 @@ pub(crate) fn collect_import_aliases(
                     // uninitialised local and evaluates to 0 -- see the
                     // unavailable-module check in `emit_load`, which turns it
                     // into a trap naming the module instead.
-                    imported = Some(source);
+                    module_chain = import_has_no_fromlist(&significant, index);
+                    imported = Some(source.clone());
                     // `import m` binds the module itself, so a STORE_NAME
                     // directly after belongs to the module, not to a member.
                     // `import os.path` binds only `os`, and the submodule is
@@ -783,12 +798,24 @@ pub(crate) fn collect_import_aliases(
                             }
                         }
                     }
+                    if module_chain {
+                        imported = Some(source.split('.').next().unwrap_or(&source).to_owned());
+                    }
                 }
                 "IMPORT_FROM" => {
                     let (Some(source), Some(member)) = (&imported, extract_name(instruction))
                     else {
                         continue;
                     };
+                    let submodule = if source.is_empty() {
+                        member.clone()
+                    } else {
+                        format!("{source}.{member}")
+                    };
+                    let symbol = qualify(source, &member);
+                    if module_chain {
+                        imported = Some(submodule.clone());
+                    }
                     // The binding name comes from the STORE_NAME that follows,
                     // which is what `as` changes.
                     let Some(local) = significant
@@ -802,16 +829,11 @@ pub(crate) fn collect_import_aliases(
                     // `pkg`, whenever `pkg.sub` is itself compiled. It has to
                     // bind like `import pkg.sub` or the following `sub.f` would
                     // look for a member `f` of the package.
-                    let submodule = if source.is_empty() {
-                        member.clone()
-                    } else {
-                        format!("{source}.{member}")
-                    };
-                    if known_modules.contains(&submodule) {
+                    if module_chain || known_modules.contains(&submodule) {
                         module_refs.insert(qualify(&unit.module, &local), submodule);
                         continue;
                     }
-                    aliases.insert(qualify(&unit.module, &local), qualify(source, &member));
+                    aliases.insert(qualify(&unit.module, &local), symbol);
                 }
                 _ => {}
             }
@@ -831,6 +853,12 @@ fn import_level(significant: &[&PyInstruction], import_index: usize) -> usize {
         .and_then(|instruction| instruction.argval.as_u64())
         .and_then(|level| usize::try_from(level).ok())
         .unwrap_or(0)
+}
+
+fn import_has_no_fromlist(significant: &[&PyInstruction], import_index: usize) -> bool {
+    significant.get(import_index.wrapping_sub(1)).is_some_and(|instruction| {
+        instruction.opname == "LOAD_CONST" && instruction.argval.is_null()
+    })
 }
 
 /// The absolute module name an `IMPORT_NAME` refers to.
@@ -861,27 +889,11 @@ fn resolve_import_name(unit: &CodeUnit, level: usize, raw: &str) -> String {
     parts.join(".")
 }
 
-/// Reject a name that is both imported and bound again in the same module.
-///
-/// Python rebinds such a name at runtime, so which binding is live depends on
-/// where you are in the module body. pyib resolves names statically and has no
-/// notion of that ordering, so either choice would be wrong somewhere. Failing
-/// is the only answer that is never silently wrong.
-/// Refuse a class that builds a property with a setter (or deleter).
-///
-/// `@property` on its own is fine and stays fine: pyib reaches it as a method
-/// on attribute access, which is what a getter does. The pair is different.
-/// `@v.setter` makes `v` a *property object* holding two functions, and pyib
-/// has no such object -- both definitions arrive as code objects with one
-/// qualname, and whichever is kept is wrong for half the uses. Keeping the
-/// setter breaks every read (it wants an argument); keeping the getter makes
-/// `p.v = x` store an attribute the getter never looks at, so the write is
-/// silently lost.
-///
-/// So this refuses by name rather than picking. A plain redefinition -- the same
-/// `def` written twice with no decorators -- is *not* refused: there the last
-/// one wins, which is exactly what Python does, and the compile loop drops the
-/// earlier unit.
+/// Reject descriptor-building expressions the source extractor could not resolve.
+/// Direct same-class `@x.setter` and `@x.deleter` pairs have already become
+/// distinct accessor units. Forms still loading `.setter` or `.deleter` here
+/// need a runtime property object (for example `@Base.x.setter`); treating their
+/// last function as the getter would silently change both reads and writes.
 pub(crate) fn check_property_setters(units: &[CodeUnit], classes: &HashMap<String, ClassInfo>) -> Result<(), String> {
     for unit in units {
         if !classes.contains_key(&unit.name) {
@@ -897,9 +909,9 @@ pub(crate) fn check_property_setters(units: &[CodeUnit], classes: &HashMap<Strin
             if matches!(member, "setter" | "deleter") {
                 let class = unit.name.rsplit(':').next().unwrap_or(&unit.name);
                 return Err(format!(
-                    "class '{class}' defines a property {member}, which pyib cannot model \
-                     (a property here is reached as a method, and there is no property object \
-                     to hold a second function)"
+                    "class '{class}' defines an unresolved property {member}; \
+                     native accessors currently require @property and matching \
+                     @name.setter/@name.deleter definitions in the same class"
                 ));
             }
         }
@@ -1088,7 +1100,11 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                     bases,
                     unsupported: HashSet::new(),
                     class_consts: std::collections::BTreeMap::new(),
+                    class_globals: std::collections::BTreeMap::new(),
                     enum_kind: None,
+                    native_str: false,
+                    native_tuple_fields: None,
+                    native_local: false,
                     enum_members: Vec::new(),
                     enum_aliases: std::collections::BTreeMap::new(),
                     enum_all_names: Vec::new(),
@@ -1132,8 +1148,27 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
             let Some(member) = extract_name(instruction) else {
                 continue;
             };
+            if member == "$pyib$namedtuple_layout$" {
+                if let Some(text) = significant.get(index.wrapping_sub(1)).and_then(|i| i.argval.as_str()) {
+                    info.native_tuple_fields = Some(text.split('\n').skip(1).map(str::to_owned).collect());
+                    info.class_consts.insert(member, JsonValue::String(text.to_owned()));
+                }
+                continue;
+            }
+            // Preserve the implicit qualname for ordinary-class attribute
+            // lookup, without turning it into an Enum member.
+            if member == "__qualname__" {
+                if info.enum_kind.is_none() {
+                    if let Some(previous) = significant.get(index.wrapping_sub(1)) {
+                        if previous.opname == "LOAD_CONST" && previous.argval.is_string() {
+                            info.class_consts.insert(member, previous.argval.clone());
+                        }
+                    }
+                }
+                continue;
+            }
             // Emitted by the compiler for every class body, not user members.
-            if matches!(member.as_str(), "__module__" | "__qualname__" | "__doc__"
+            if matches!(member.as_str(), "__module__" | "__doc__"
                 | "__firstlineno__" | "__static_attributes__" | "__classdictcell__") {
                 continue;
             }
@@ -1149,6 +1184,24 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
             let defines_function = significant
                 .get(index.wrapping_sub(1))
                 .is_some_and(|previous| previous.opname == "MAKE_FUNCTION");
+            let method_alias = significant.get(index.wrapping_sub(1))
+                .filter(|previous| matches!(previous.opname.as_str(), "LOAD_NAME" | "LOAD_GLOBAL"))
+                .and_then(|previous| extract_name(previous))
+                .and_then(|target| info.methods.get(&target).cloned());
+            if info.enum_kind.is_none() {
+                // A class namespace rebinds in source order. In particular a
+                // fresh @property replaces the old descriptor, including its
+                // setter/deleter; a plain method or constant masks it as well.
+                info.methods.remove(&member);
+                info.properties.remove(&member);
+                info.class_consts.remove(&member);
+                info.class_globals.remove(&member);
+                info.unsupported.remove(&member);
+                info.statics.remove(&member);
+                info.classmethods.remove(&member);
+                info.methods.remove(&format!("$pyib$set${member}"));
+                info.methods.remove(&format!("$pyib$del${member}"));
+            }
             let qualname = format!("{class_name}.{member}");
             let has_unit = unit_names.contains(qualname.as_str());
             if defines_function && has_unit {
@@ -1169,14 +1222,7 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
             // Enums are left out: a bare name in an enum body is a *member*
             // alias, which the block below decides with its own rules.
             if !defines_function && info.enum_kind.is_none() {
-                let aliased = significant
-                    .get(index.wrapping_sub(1))
-                    .filter(|previous| {
-                        matches!(previous.opname.as_str(), "LOAD_NAME" | "LOAD_GLOBAL")
-                    })
-                    .and_then(|previous| extract_name(previous))
-                    .and_then(|target| info.methods.get(&target).cloned());
-                if let Some(target) = aliased {
+                if let Some(target) = method_alias {
                     info.methods.insert(member, target);
                     continue;
                 }
@@ -1290,6 +1336,13 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
                 // Not a recognized enum member shape — fall through to
                 // decorator/unsupported handling so it refuses by name.
             } else {
+                if let Some(global) = significant.get(index.wrapping_sub(1))
+                    .filter(|prev| matches!(prev.opname.as_str(), "LOAD_NAME" | "LOAD_GLOBAL"))
+                    .and_then(|prev| extract_name(prev))
+                    .filter(|name| name.starts_with("$pyib$class_value$")) {
+                    info.class_globals.insert(member.clone(), qualify(&body.module, &global));
+                    continue;
+                }
                 // A class-level constant: `LOAD_CONST <value>` / `STORE_NAME`.
                 // Only scalar constants that `const_tag` already folds are honest
                 // to treat as immediates — an expression like `RED = 1 + other`
@@ -1374,11 +1427,12 @@ pub(crate) fn collect_classes(units: &[CodeUnit]) -> HashMap<String, ClassInfo> 
 pub(crate) fn resolve_class_bases(
     classes: &mut HashMap<String, ClassInfo>,
     aliases: &HashMap<String, String>,
+    module_refs: &HashMap<String, String>,
 ) {
     let defined: HashSet<String> = classes.keys().cloned().collect();
     let resolve = |start: &String| -> String {
         let mut key = start.clone();
-        for _ in 0..=aliases.len() {
+        for _ in 0..=aliases.len() + module_refs.len() {
             if defined.contains(&key) {
                 return key;
             }
@@ -1388,9 +1442,17 @@ pub(crate) fn resolve_class_bases(
             }
             // Dotted base like `__main__:enum.Enum` where the prefix
             // `__main__:enum` is an alias for `enum` (from `import enum`).
-            if let Some(dot) = key.find('.') {
+            if let Some(dot) = key.split_once(':').and_then(|(_, name)| name.find('.')) {
+                let dot = key.find(':').unwrap() + 1 + dot;
                 let (prefix, suffix) = key.split_at(dot);
                 let prefix = prefix.to_owned();
+                if let Some(source) = module_refs.get(&prefix) {
+                    let dotted = format!("{source}{suffix}");
+                    if let Some((module, member)) = dotted.rsplit_once('.') {
+                        key = qualify(module, member);
+                        continue;
+                    }
+                }
                 if let Some(next) = aliases.get(&prefix) {
                     key = format!("{next}{suffix}");
                     continue;
@@ -1407,24 +1469,57 @@ pub(crate) fn resolve_class_bases(
 
 /// Class names from `class` up through its bases, over a bare class map.
 ///
-/// `CompilerState::mro` is the same walk, but this runs before there is a
-/// `CompilerState` to ask -- layouts have to be fixed before the emitter starts.
-fn mro_over(classes: &HashMap<String, ClassInfo>, class: &str) -> Vec<String> {
-    let mut order = Vec::new();
-    let mut pending = vec![class.to_owned()];
-    while let Some(name) = pending.pop() {
-        if order.contains(&name) {
-            continue;
-        }
-        let Some(info) = classes.get(&name) else {
-            continue;
-        };
-        order.push(name);
-        for base in info.bases.iter().rev() {
-            pending.push(base.clone());
+/// Layouts, methods, properties and constants share Python's C3 order. Builtin
+/// bases with separate native layouts are checked elsewhere and carry no user
+/// members here.
+pub(crate) fn mro_over(classes: &HashMap<String, ClassInfo>, class: &str) -> Vec<String> {
+    class_mro(classes, class, &mut HashMap::new(), &mut HashSet::new())
+        .expect("class hierarchies were validated before assigning layouts")
+}
+
+pub(crate) fn check_class_mros(classes: &HashMap<String, ClassInfo>) -> Result<(), String> {
+    let mut cache = HashMap::new();
+    for class in classes.keys() {
+        class_mro(classes, class, &mut cache, &mut HashSet::new())?;
+    }
+    Ok(())
+}
+
+fn class_mro(
+    classes: &HashMap<String, ClassInfo>,
+    class: &str,
+    cache: &mut HashMap<String, Vec<String>>,
+    active: &mut HashSet<String>,
+) -> Result<Vec<String>, String> {
+    if let Some(order) = cache.get(class) {
+        return Ok(order.clone());
+    }
+    let Some(info) = classes.get(class) else { return Ok(Vec::new()); };
+    if !active.insert(class.to_owned()) {
+        return Err(format!("cyclic class inheritance for '{class}'"));
+    }
+    let bases: Vec<String> = info.bases.iter().filter(|base| classes.contains_key(*base)).cloned().collect();
+    let mut sequences = Vec::new();
+    for base in &bases {
+        sequences.push(class_mro(classes, base, cache, active)?);
+    }
+    sequences.push(bases);
+    let mut order = vec![class.to_owned()];
+    loop {
+        sequences.retain(|sequence| !sequence.is_empty());
+        if sequences.is_empty() { break; }
+        let head = sequences.iter().map(|sequence| &sequence[0])
+            .find(|head| sequences.iter().all(|sequence| !sequence[1..].contains(head)))
+            .cloned()
+            .ok_or_else(|| format!("inconsistent or repeated class bases for '{class}'"))?;
+        order.push(head.clone());
+        for sequence in &mut sequences {
+            if sequence[0] == head { sequence.remove(0); }
         }
     }
-    order
+    active.remove(class);
+    cache.insert(class.to_owned(), order.clone());
+    Ok(order)
 }
 
 /// The local a `STORE_ATTR` stores through, when the bytecode says so plainly.
@@ -1644,24 +1739,34 @@ pub(crate) fn decorators_before(
     if make.opname != "MAKE_FUNCTION" {
         return None;
     }
-    let annotated = make.arg.is_some_and(|flags| flags & 0x04 != 0);
+    let flags = make.arg.unwrap_or(0);
     let code_idx = make_idx.checked_sub(1)?;
     let code = significant.get(code_idx)?;
     if code.opname != "LOAD_CONST" {
         return None;
     }
-    if annotated {
-        let ann = significant.get(code_idx - 1)?;
-        if ann.opname != "LOAD_CONST" {
-            return None;
-        }
+    // Defaults and annotations sit between decorator loads and the code
+    // object. Walk their literal/hoisted expressions rather than mistaking
+    // them for decorators or losing staticmethod/classmethod metadata.
+    fn skip_expression(code: &[&PyInstruction], end: usize) -> Option<usize> {
+        let at = end.checked_sub(1)?;
+        let instruction = code.get(at)?;
+        let inputs = match instruction.opname.as_str() {
+            "LOAD_CONST" | "LOAD_NAME" | "LOAD_GLOBAL" | "LOAD_CLOSURE" => 0,
+            "LOAD_ATTR" => 1,
+            "BUILD_TUPLE" | "BUILD_LIST" => usize::try_from(instruction.arg?).ok()?,
+            "BUILD_CONST_KEY_MAP" => usize::try_from(instruction.arg?).ok()? + 1,
+            "BUILD_MAP" => usize::try_from(instruction.arg?).ok()? * 2,
+            _ => return None,
+        };
+        let mut start = at;
+        for _ in 0..inputs { start = skip_expression(code, start)?; }
+        Some(start)
     }
-    // For annotated, decorators are before the annotations tuple.
-    let loads_end = if annotated {
-        code_idx.checked_sub(1)?
-    } else {
-        code_idx
-    };
+    let mut loads_end = code_idx;
+    for flag in [0x08, 0x04, 0x02, 0x01] {
+        if flags & flag != 0 { loads_end = skip_expression(significant, loads_end)?; }
+    }
     // Scan backwards for contiguous LOAD_NAME / LOAD_GLOBAL / LOAD_ATTR.
     let mut loads_start = loads_end;
     while loads_start > 0 {
@@ -1741,7 +1846,7 @@ pub(crate) fn collect_function_defaults(units: &[CodeUnit]) -> HashMap<String, V
                 continue;
             }
             let flags = instruction.arg.unwrap_or(0);
-            if flags & 0x01 == 0 {
+            if flags & 0x01 == 0 || flags & 0x02 != 0 {
                 continue;
             }
             let Some(code_const) = loads.get(index.wrapping_sub(1)) else {
@@ -2111,7 +2216,9 @@ pub(crate) use crate::ir::names::extract_name;
 pub(crate) fn sanitize_ident(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
+        // '$' only occurs in extractor-generated identifiers. Preserve it so
+        // `$pyib$set$x` cannot collide with the legal source name `_pyib_set_x`.
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '$' {
             out.push(ch);
         } else {
             out.push('_');
@@ -2398,6 +2505,44 @@ mod tests {
         assert_eq!(import_level(&significant, 2), 1);
         // An absolute import pushes 0, and anything unrecognised means 0 too.
         assert_eq!(import_level(&significant, 0), 0);
+    }
+
+    #[test]
+    fn dotted_import_aliases_walk_from_the_root_package() {
+        let mut unit = function("<module>", vec![
+            instruction("LOAD_CONST").val(json!(0)),
+            instruction("LOAD_CONST").val(json!(null)),
+            instruction("IMPORT_NAME").val(json!("models.nested.middle")),
+            instruction("IMPORT_FROM").val(json!("nested")),
+            instruction("SWAP").count(2),
+            instruction("POP_TOP"),
+            instruction("IMPORT_FROM").val(json!("middle")),
+            instruction("STORE_NAME").val(json!("models")),
+            instruction("POP_TOP"),
+            instruction("LOAD_CONST").val(json!(0)),
+            instruction("LOAD_CONST").val(json!(["middle"])),
+            instruction("IMPORT_NAME").val(json!("models.nested.middle")),
+            instruction("IMPORT_FROM").val(json!("middle")),
+            instruction("STORE_NAME").val(json!("member")),
+        ]);
+        for (offset, instruction) in unit.instructions.iter_mut().enumerate() {
+            instruction.offset = offset;
+        }
+        let module = unit.module.clone();
+        let unit_name = unit.name.clone();
+        let units = vec![unit];
+        let (aliases, modules) = collect_import_aliases(&units, &HashSet::new());
+        assert_eq!(modules.get(&qualify(&module, "models")).map(String::as_str),
+                   Some("models.nested.middle"));
+        assert_eq!(aliases.get(&qualify(&module, "member")).map(String::as_str),
+                   Some("models.nested.middle:middle"));
+        let members = collect_import_from_symbols(&units);
+        assert_eq!(members.get(&(unit_name.clone(), 3)).map(String::as_str),
+                   Some("models:nested"));
+        assert_eq!(members.get(&(unit_name.clone(), 6)).map(String::as_str),
+                   Some("models.nested:middle"));
+        assert_eq!(members.get(&(unit_name, 12)).map(String::as_str),
+                   Some("models.nested.middle:middle"));
     }
 
     #[test]

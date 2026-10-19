@@ -39,15 +39,17 @@ pub(crate) fn call_binds(
     let Some(positional) = argc.checked_sub(kw_names.len()) else {
         return false;
     };
-    if positional > params.len() && vararg.is_none() {
+    let positional_limit = state.function_positional_counts.get(name).copied().unwrap_or(params.len());
+    let posonly = state.function_posonly_counts.get(name).copied().unwrap_or(0);
+    if positional > positional_limit && vararg.is_none() {
         return false;
     }
     let mut filled = vec![false; params.len()];
-    for slot in filled.iter_mut().take(positional.min(params.len())) {
+    for slot in filled.iter_mut().take(positional.min(positional_limit)) {
         *slot = true;
     }
     for keyword in kw_names {
-        match params.iter().position(|param| param == keyword) {
+        match params.iter().enumerate().skip(posonly).find(|(_, param)| *param == keyword).map(|(i, _)| i) {
             // Already filled positionally: `f(1, a=2)` on `def f(a)`.
             Some(index) if filled[index] => return false,
             Some(index) => filled[index] = true,
@@ -61,11 +63,12 @@ pub(crate) fn call_binds(
         .map(Vec::len)
         .or_else(|| state.function_runtime_defaults.get(name).copied())
         .unwrap_or(0);
-    let first_defaulted = params.len() - defaults.min(params.len());
+    let first_defaulted = positional_limit - defaults.min(positional_limit);
     filled
         .iter()
         .enumerate()
-        .all(|(index, filled)| *filled || index >= first_defaulted)
+        .all(|(index, filled)| *filled || (index >= first_defaulted && index < positional_limit)
+            || state.function_keyword_defaults.get(name).is_some_and(|names| names.contains(&params[index])))
 }
 
 /// Resolve a call's arguments into one value per parameter, in declaration
@@ -94,25 +97,27 @@ pub(crate) fn bind_call_arguments<'ctx>(
     let kwarg = state.function_kwargs.get(name).cloned();
     let kw_names = kw_names.unwrap_or(&[]);
     let positional_count = args.len() - kw_names.len();
+    let positional_limit = state.function_positional_counts.get(name).copied().unwrap_or(params.len());
+    let posonly = state.function_posonly_counts.get(name).copied().unwrap_or(0);
 
-    if positional_count > params.len() && vararg.is_none() {
+    if positional_count > positional_limit && vararg.is_none() {
         return Err(error_at(
             instruction,
             format!(
                 "function '{name}' expects at most {} arguments, got {positional_count} positional",
-                params.len()
+                positional_limit
             ),
         ));
     }
 
     let mut slots: Vec<Option<RuntimeValue<'ctx>>> = vec![None; params.len()];
-    for (index, arg) in args.iter().take(positional_count.min(params.len())).enumerate() {
+    for (index, arg) in args.iter().take(positional_count.min(positional_limit)).enumerate() {
         slots[index] = Some(arg.runtime);
     }
 
     let mut extra_kwargs: Vec<(String, RuntimeValue<'ctx>)> = Vec::new();
     for (keyword, arg) in kw_names.iter().zip(args.iter().skip(positional_count)) {
-        if let Some(index) = params.iter().position(|param| param == keyword) {
+        if let Some(index) = params.iter().enumerate().skip(posonly).find(|(_, param)| *param == keyword).map(|(i, _)| i) {
             if slots[index].is_some() {
                 return Err(error_at(
                     instruction,
@@ -130,7 +135,7 @@ pub(crate) fn bind_call_arguments<'ctx>(
         }
     }
 
-    // Defaults cover the trailing parameters: with `def f(a, b=1, c=2)`, the
+    // Positional defaults cover the trailing positional parameters: with `def f(a, b=1, c=2)`, the
     // two defaults belong to `b` and `c`. A function whose defaults are
     // compile-time constants folds them in; one whose defaults were built at
     // the `def` from runtime values (`bodies=SYSTEM`) reads the tuple the
@@ -142,13 +147,21 @@ pub(crate) fn bind_call_arguments<'ctx>(
         (None, Some(count)) => count,
         (None, None) => 0,
     };
-    let first_defaulted = params.len() - default_count;
+    let first_defaulted = positional_limit.saturating_sub(default_count);
 
     let mut bound = Vec::with_capacity(params.len() + 1);
     for (index, slot) in slots.into_iter().enumerate() {
         match slot {
             Some(value) => bound.push(value),
-            None if index >= first_defaulted => match &const_defaults {
+            None if state.function_method_defaults.get(name).is_some_and(|defaults| defaults.contains_key(&params[index])) => {
+                let global = &state.function_method_defaults[name][&params[index]];
+                let (payload, tag) = state.module_globals.get(global).copied()
+                    .ok_or_else(|| error_at(instruction, format!("method default '{global}' has no native storage")))?;
+                let payload = state.builder.build_load(state.f64_type, payload, "method_default").map_err(builder_error)?.into_float_value();
+                let tag = state.builder.build_load(state.i32_type, tag, "method_default_tag").map_err(builder_error)?.into_int_value();
+                bound.push(RuntimeValue::new(payload, tag));
+            }
+            None if index >= first_defaulted && index < positional_limit => match &const_defaults {
                 Some(values) => {
                     bound.push(const_json_runtime_value(
                         state,
@@ -166,6 +179,12 @@ pub(crate) fn bind_call_arguments<'ctx>(
                     )?);
                 }
             },
+            None if index >= positional_limit && state.function_keyword_defaults.get(name)
+                .is_some_and(|names| names.contains(&params[index])) => {
+                let dictionary = emit_default_component(state, unit, instruction, name, 1, TAG_DICT)?;
+                let key = runtime_string_value(state, string_id(state, &params[index])?)?;
+                bound.push(emit_dict_load_key(state, unit, dictionary, key, Some(instruction))?);
+            }
             None => {
                 return Err(error_at(
                     instruction,
@@ -185,7 +204,7 @@ pub(crate) fn bind_call_arguments<'ctx>(
         let extra = args
             .iter()
             .take(positional_count)
-            .skip(params.len().min(positional_count))
+            .skip(positional_limit.min(positional_count))
             .map(|arg| arg.runtime)
             .collect::<Vec<_>>();
         bound.push(emit_build_tuple_value(state, unit, &extra)?);
@@ -237,8 +256,16 @@ fn emit_runtime_default<'ctx>(
     name: &str,
     offset: usize,
 ) -> Result<RuntimeValue<'ctx>, String> {
+    let tuple = emit_default_component(state, unit, instruction, name, 0, TAG_TUPLE)?;
+    emit_list_load_index(state, unit, tuple, state.i32_type.const_int(offset as u64, false))
+}
+
+fn emit_default_component<'ctx>(
+    state: &mut CompilerState<'ctx>, unit: &UnitState<'ctx>, instruction: &PyInstruction,
+    name: &str, component: u64, tag: u64,
+) -> Result<RuntimeValue<'ctx>, String> {
     let index = *state
-        .function_indices
+        .default_indices
         .get(name)
         .ok_or_else(|| error_at(instruction, format!("function '{name}' has no function index")))?;
     let slot = unsafe {
@@ -256,12 +283,35 @@ fn emit_runtime_default<'ctx>(
         .map_err(builder_error)?
         .into_float_value();
     let tuple = RuntimeValue::new(packed, tag_const(state, TAG_TUPLE));
-    emit_list_load_index(
+    let value = emit_list_load_index(
         state,
         unit,
         tuple,
-        state.i32_type.const_int(offset as u64, false),
-    )
+        state.i32_type.const_int(component, false),
+    )?;
+    Ok(RuntimeValue::new(value.payload(), tag_const(state, tag)))
+}
+
+/// CPython builds the keyword-default dictionary with literal parameter names;
+/// values may be arbitrary runtime expressions. Preserve just those names for
+/// validation, leaving the evaluated values in the native defaults bundle.
+pub(crate) fn keyword_default_names(func: &crate::ir::Func, value: crate::ir::ValueId) -> Result<HashSet<String>, String> {
+    use crate::ir::{Inst, Const};
+    let definition = |value| func.blocks.iter().flat_map(|b| &b.insts).find(|i| i.defined_value() == Some(value));
+    let names = match definition(value) {
+        Some(Inst::BuildConstKeyMap { keys, .. }) => match definition(*keys) {
+            Some(Inst::Const { value: Const::Tuple(keys), .. }) => keys.iter().map(|k| match k {
+                Const::Str(name) => Ok(name.clone()), _ => Err("non-string keyword default name".to_owned()),
+            }).collect::<Result<Vec<_>, _>>()?,
+            _ => return Err("computed keyword-default keys are not supported".to_owned()),
+        },
+        Some(Inst::BuildMap { pairs, .. }) => pairs.iter().map(|(key, _)| match definition(*key) {
+            Some(Inst::Const { value: Const::Str(name), .. }) => Ok(name.clone()),
+            _ => Err("computed keyword-default name is not supported".to_owned()),
+        }).collect::<Result<Vec<_>, _>>()?,
+        _ => return Err("unsupported keyword-default dictionary".to_owned()),
+    };
+    Ok(names.into_iter().collect())
 }
 
 /// A fresh TAG_TUPLE holding `items`, for packing a `*args` parameter.
@@ -1800,6 +1850,10 @@ pub(crate) fn emit_value_call_dispatch<'ctx>(
 ) -> Result<RuntimeValue<'ctx>, String> {
     match callee.known_tag {
         Some(TAG_NUMPY_DTYPE) => emit_numpy_scalar_call(state, instruction, callee.runtime, args, &[]),
+        Some(TAG_CLASS) => {
+            emit_instantiate_dynamic(state, unit, instruction, callee, args, None)?;
+            pop_value(state, unit)
+        }
         Some(TAG_CLOSURE) => {
             state
                 .builder
@@ -1812,9 +1866,10 @@ pub(crate) fn emit_value_call_dispatch<'ctx>(
                 known_tag: Some(TAG_FUNCTION),
                 ..callee
             };
-            emit_dynamic_function_call(state, unit, instruction, as_function, args)
+            emit_dynamic_function_call(state, unit, instruction, as_function, args, None)
         }
-        _ => emit_dynamic_function_call(state, unit, instruction, callee, args),
+        None => emit_call_unknown(state, unit, instruction, callee, args, None),
+        _ => emit_dynamic_function_call(state, unit, instruction, callee, args, None),
     }
 }
 

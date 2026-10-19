@@ -27,6 +27,7 @@ pub mod dict_updates;
 pub mod dictionary;
 pub mod scalarize;
 pub mod builtins;
+pub mod builtin_types;
 pub mod escape;
 pub mod lower;
 pub mod names;

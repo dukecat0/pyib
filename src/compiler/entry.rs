@@ -294,11 +294,14 @@ fn compile_units_inner<'ctx>(
         .collect();
     let declarations = super::declarations::Declarations::from_frontend(units, source, &imported_names);
     let mut classes = declarations.classes.clone();
-    resolve_class_bases(&mut classes, &aliases);
+    resolve_class_bases(&mut classes, &aliases, &module_refs);
+    check_class_mros(&classes)?;
     // After the bases resolve, so a subclass's layout can inherit the
     // attributes its base's `__init__` sets.
     assign_attribute_slots(units, &mut classes);
     check_enum_subclassing(&classes)?;
+    check_builtin_subclassing(units, &mut classes)?;
+    check_thread_local_classes(&mut classes)?;
     check_enum_dynamic_hooks(&classes)?;
     let uses_environ = units.iter().any(|unit| {
         unit.instructions.iter().any(|instr| {
@@ -549,7 +552,7 @@ fn compile_units_inner<'ctx>(
     let exc_classes = collect_exception_classes(&classes)?;
     let parents_type = i32_type.array_type(exc_classes.len() as u32);
     let parents_global = module.add_global(parents_type, None, "pyib_exc_parents");
-    parents_global.set_linkage(Linkage::Internal);
+    parents_global.set_linkage(Linkage::External);
     parents_global.set_constant(true);
     let parent_values: Vec<_> = exc_classes
         .parents
@@ -602,6 +605,9 @@ fn compile_units_inner<'ctx>(
     // bases are direct bases only; `pyib_class_is` walks the chain
     // transitively, which is CPython's MRO answer for a grandchild.
     let user_class_count = classes.len();
+    if user_class_count as u64 >= crate::ir::builtin_types::BuiltinType::BASE {
+        return Err("too many native user classes".to_owned());
+    }
     let mut class_bases_offsets: Vec<u64> = vec![0; user_class_count];
     let mut class_bases_flat: Vec<u64> = Vec::new();
     for info in classes.values() {
@@ -817,6 +823,14 @@ fn compile_units_inner<'ctx>(
     // The empty string is seeded either way: it is the message an argument-less
     // exception carries, and other paths want it too.
     intern_string(&mut string_ids, &mut string_values, "");
+    intern_string(&mut string_ids, &mut string_values, "unhashable type");
+    if classes.values().any(|info| info.native_tuple_fields.is_some()) {
+        intern_string(&mut string_ids, &mut string_values, "__repr__ returned non-string");
+        intern_string(&mut string_ids, &mut string_values, "__bool__ should return bool");
+    }
+    if classes.values().any(|info| info.native_local) {
+        intern_string(&mut string_ids, &mut string_values, "__init__() should return None");
+    }
     // What an instance of a class defining neither `__str__` nor `__repr__`
     // renders as. Reserved here because the table is frozen before any unit is
     // compiled, and the dispatch function in `dunder.rs` is emitted after that.
@@ -852,6 +866,9 @@ fn compile_units_inner<'ctx>(
             }
         }
     }
+    // The no-argument native str constructor returns the shared empty string,
+    // including when its type value arrives indirectly and no literal uses it.
+    intern_string(&mut string_ids, &mut string_values, "");
     if uses_exceptions {
         for text in exception_message_texts() {
             intern_string(&mut string_ids, &mut string_values, text);
@@ -932,12 +949,12 @@ fn compile_units_inner<'ctx>(
 
     // The payload of a `TAG_FUNCTION` value: a dense index per plain function,
     // in sorted order so the emitted switch is deterministic. A module body has
-    // no value form, and a generator builds a frame rather than running, so
-    // neither is here -- which is what keeps a function value from naming one.
+    // no value form. Generators passed to method decorators also get an index;
+    // emit_direct_call creates their frames instead of calling their step ABI.
     let mut callable_function_names: Vec<String> = units
         .iter()
         .filter(|unit| !unit.is_module_body)
-        .filter(|unit| !generators.contains_key(&unit.name))
+        .filter(|unit| !generators.contains_key(&unit.name) || unit.method_decorator_global.is_some())
         .filter(|unit| !classes.contains_key(&unit.name))
         .map(|unit| unit.name.clone())
         .collect();
@@ -986,13 +1003,28 @@ fn compile_units_inner<'ctx>(
         })
         .collect();
     let function_defaults = declarations.defaults.clone();
+    for unit in units {
+        if let Some(error) = &unit.method_default_error { return Err(format!("function '{}': {error}", unit.name)); }
+    }
+    let function_method_defaults = units.iter().filter(|u| !u.method_default_globals.is_empty())
+        .map(|u| (u.name.clone(), u.method_default_globals.iter()
+            .map(|(parameter, global)| (parameter.clone(), qualify(&u.module, global))).collect())).collect();
+    let function_method_decorators: HashMap<String, String> = units.iter().filter_map(|u|
+        u.method_decorator_global.as_ref().map(|name| (u.name.clone(), qualify(&u.module, name)))).collect();
+    let function_positional_counts = units.iter().map(|u| (u.name.clone(), u.positional_count)).collect();
+    let function_posonly_counts = units.iter().map(|u| (u.name.clone(), u.posonly_count)).collect();
+    let mut default_names: Vec<_> = units.iter().filter(|u| !u.is_module_body && !classes.contains_key(&u.name))
+        .map(|u| u.name.clone()).collect();
+    default_names.sort();
+    default_names.dedup();
+    let default_indices: HashMap<_, _> = default_names.into_iter().enumerate().map(|(i, name)| (name, i as u64)).collect();
 
     // The function-defaults table, one payload slot per plain function. A slot
     // is written by the `def` that carries defaults and read by any call that
     // omits one of them; it is registered with the collector below so the tuple
     // it names is marked for the life of the program. Zero-length only when the
     // program defines no callable functions, in which case nothing reads it.
-    let fn_defaults_type = f64_type.array_type(function_indices.len().max(1) as u32);
+    let fn_defaults_type = f64_type.array_type(default_indices.len().max(1) as u32);
     let fn_defaults_global = module.add_global(fn_defaults_type, None, "pyib_fn_defaults");
     fn_defaults_global.set_linkage(Linkage::Internal);
     fn_defaults_global.set_initializer(&fn_defaults_type.const_zero());
@@ -1074,6 +1106,8 @@ fn compile_units_inner<'ctx>(
         functions.keys().cloned().collect(),
     )
     .with_enum_members(enum_members)
+    .with_opaque_methods(units.iter().filter(|u| u.method_decorator_global.is_some())
+        .filter_map(|u| u.name.rsplit_once('.').map(|(_, name)| name.to_owned())).collect())
     // Which names are modules, and what a builtin module's members are. Kept
     // apart from the resolution tables above because they answer a different
     // question, and because the member shapes are derived from the registry
@@ -1105,7 +1139,7 @@ fn compile_units_inner<'ctx>(
             for (member, qualname) in &info.methods {
                 let seen = per_name.entry(member.as_str()).or_insert((0, 0));
                 seen.0 += 1;
-                seen.1 += usize::from(generators.contains_key(qualname));
+                seen.1 += usize::from(generators.contains_key(qualname) && !function_method_decorators.contains_key(qualname));
             }
         }
         per_name
@@ -1128,6 +1162,7 @@ fn compile_units_inner<'ctx>(
                     .keys()
                     .chain(info.properties.keys())
                     .chain(info.class_consts.keys())
+                    .chain(info.class_globals.keys())
                     .chain(info.unsupported.iter())
                     .cloned()
             })
@@ -1140,7 +1175,10 @@ fn compile_units_inner<'ctx>(
             .values()
             .flat_map(|info| info.statics.iter().chain(info.classmethods.iter()).cloned())
             .collect(),
-    );
+    )
+    .with_properties(classes.values().flat_map(|info| info.properties.keys().cloned()).collect())
+    .with_string_classes(classes.iter().filter(|(_, info)| info.native_str).map(|(name, _)| name.clone()).collect())
+    .with_tuple_classes(classes.iter().filter(|(_, info)| info.native_tuple_fields.is_some()).map(|(name, _)| name.clone()).collect());
 
     let mut state = CompilerState {
         new_optimizations: options.new_optimizations,
@@ -1215,6 +1253,12 @@ fn compile_units_inner<'ctx>(
         functions,
         function_indices,
         function_params,
+        function_positional_counts,
+        function_posonly_counts,
+        function_keyword_defaults: HashMap::new(),
+        default_indices,
+        function_method_defaults,
+        function_method_decorators,
         function_varargs,
         fn_defaults_ptr,
         function_kwargs,
@@ -1297,7 +1341,11 @@ fn compile_units_inner<'ctx>(
     // `__repr__`, in which case nothing is registered and the runtime keeps its
     // own default.
     let object_text_dispatch = emit_object_text_function(&mut state)?;
+    let tuple_text_dispatch = emit_tuple_protocol_function(&mut state, "__repr__")?;
+    let tuple_truth_dispatch = emit_tuple_protocol_function(&mut state, "__bool__")?;
     let object_eq_dispatch = emit_object_eq_function(&mut state)?;
+    let object_hash_check = emit_object_hash_check_function(&mut state)?;
+    emit_local_initializers(&mut state)?;
     // pyib_string_eq, pyib_string_cmp, pyib_print_value and pyib_deep_equal
     // used to be emitted here. They are C now (runtime/strings.c, print.c,
     // equal.c), so there is nothing to build -- the declarations from
@@ -1360,6 +1408,9 @@ fn compile_units_inner<'ctx>(
     let complex_globals: HashMap<String, PointerValue> =
         crate::compiler::ir_codegen::complex_parts_globals(&state, &ir_program)
             .into_iter()
+            // Method-default reads are made by the argument binder. Keep
+            // their globals tagged even when no explicit IR load names them.
+            .filter(|key| !state.function_method_defaults.values().any(|defaults| defaults.values().any(|name| name == key)))
             .map(|key| {
                 let ident = sanitize_ident(&key);
                 let slot = internal_global!(&state.module, f64_type, &format!("pyib_g_{ident}_im"));
@@ -1374,17 +1425,31 @@ fn compile_units_inner<'ctx>(
     // its compile-time record -- a call site prefers it, because a constant
     // binds without a table read -- so this only adds what the constant scan
     // could not see.
+    for unit in units {
+        if !unit.method_default_globals.is_empty() {
+            let positional = unit.varnames.iter().take(unit.positional_count)
+                .filter(|name| unit.method_default_globals.contains_key(*name)).count();
+            state.function_runtime_defaults.insert(unit.name.clone(), positional);
+            state.function_keyword_defaults.insert(unit.name.clone(), unit.varnames.iter().skip(unit.positional_count)
+                .take(unit.arg_count - unit.positional_count).filter(|name| unit.method_default_globals.contains_key(*name)).cloned().collect());
+        }
+    }
     for (_, lowered) in ir_program.units() {
         let crate::ir::program::Lowered::Ok { func, .. } = lowered else {
             continue;
         };
         for block in &func.blocks {
             for inst in &block.insts {
-                let crate::ir::Inst::MakeFunction { func: qualname, defaults: Some(value), .. } =
+                let crate::ir::Inst::MakeFunction { func: qualname, defaults, kwdefaults, .. } =
                     inst
                 else {
                     continue;
                 };
+                if let Some(value) = kwdefaults {
+                    let names = keyword_default_names(func, *value)?;
+                    state.function_keyword_defaults.insert(qualname.clone(), names);
+                }
+                let Some(value) = defaults else { continue; };
                 let count = func.blocks.iter().flat_map(|block| &block.insts).find_map(|other| {
                     match other {
                         crate::ir::Inst::BuildSeq { dst, items, tuple: true }
@@ -1392,6 +1457,7 @@ fn compile_units_inner<'ctx>(
                         {
                             Some(items.len())
                         }
+                        crate::ir::Inst::Const { dst, value: crate::ir::Const::Tuple(items) } if dst == value => Some(items.len()),
                         _ => None,
                     }
                 });
@@ -1576,6 +1642,9 @@ fn compile_units_inner<'ctx>(
     // run, so `sys.argv` builds its list from the real `main`'s `argc`/`argv`.
     // Both globals are runtime-owned (runtime/process.c), so the collector
     // never needs to see them: they are set once and never change.
+    if state.classes.values().any(|info| info.native_local) {
+        state.builder.build_call(state.rt.get("pyib_runtime_enter"), &[], "").map_err(builder_error)?;
+    }
     let argc = main_fn
         .get_nth_param(0)
         .ok_or_else(|| "main missing argc".to_owned())?
@@ -1604,7 +1673,10 @@ fn compile_units_inner<'ctx>(
     // src/compiler/dunder.rs.
     for (dispatch, register) in [
         (object_text_dispatch, "pyib_register_object_text"),
+        (tuple_text_dispatch, "pyib_register_tuple_text"),
+        (tuple_truth_dispatch, "pyib_register_tuple_truth"),
         (object_eq_dispatch, "pyib_register_object_eq"),
+        (object_hash_check, "pyib_register_object_hash_check"),
     ] {
         let Some(dispatch) = dispatch else {
             continue;
@@ -1686,6 +1758,7 @@ fn compile_units_inner<'ctx>(
     // `pyib_register_callback` (see runtime/tcl.c !HAVE_TCL).
     if uses_tk {
         for (qualname, idx) in &state.function_indices {
+        if state.generators.contains_key(qualname) { continue; }
         if let Some(func) = state.functions.get(qualname) {
             let ptr = func.as_global_value().as_pointer_value();
             state
@@ -1709,6 +1782,7 @@ fn compile_units_inner<'ctx>(
     // worth more than the 2048-pointer store loop it would save.
     if uses_readline {
         for (qualname, idx) in &state.function_indices {
+            if state.generators.contains_key(qualname) { continue; }
             if let Some(func) = state.functions.get(qualname) {
                 let ptr = func.as_global_value().as_pointer_value();
                 state
@@ -1740,6 +1814,10 @@ fn compile_units_inner<'ctx>(
         if state.uses_exceptions {
             emit_uncaught_report(&mut state, main_fn)?;
         }
+    }
+    if state.classes.values().any(|info| info.native_local) {
+        state.builder.build_call(state.rt.get("pyib_local_thread_clear"), &[], "").map_err(builder_error)?;
+        state.builder.build_call(state.rt.get("pyib_runtime_leave"), &[], "").map_err(builder_error)?;
     }
     state
         .builder

@@ -57,6 +57,11 @@ pub(crate) fn function(name: &str, instructions: Vec<PyInstruction>) -> CodeUnit
         is_package: false,
         simple_name: name.to_owned(),
         arg_count: 0,
+        positional_count: 0,
+        posonly_count: 0,
+        method_default_globals: HashMap::new(),
+        method_default_error: None,
+        method_decorator_global: None,
         vararg_name: None,
         kwarg_name: None,
         is_generator: false,
@@ -74,6 +79,7 @@ impl CodeUnit {
     pub(crate) fn with_params(mut self, names: &[&str]) -> Self {
         self.varnames = names.iter().map(|name| (*name).to_owned()).collect();
         self.arg_count = names.len();
+        self.positional_count = names.len();
         self
     }
 

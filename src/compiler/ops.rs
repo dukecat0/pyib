@@ -2210,6 +2210,9 @@ pub(crate) fn emit_truthy<'ctx>(
                     )
                     .map_err(builder_error)
             }
+            TAG_TUPLE if state.module.get_function("pyib_tuple_truth_dispatch").is_some() => {
+                emit_tuple_truth(state, value.runtime)
+            }
             TAG_LIST | TAG_TUPLE if state.uses_list => {
                 let len = emit_list_length(state, unit, value.runtime)?;
                 state
@@ -2447,6 +2450,15 @@ pub(crate) fn emit_truthy<'ctx>(
         rest_bb = miss_bb;
     }
 
+    if state.module.get_function("pyib_tuple_truth_dispatch").is_some() {
+        state.builder.position_at_end(rest_bb);
+        let (tuple_bb, miss_bb) = next_check(state, &[TAG_TUPLE], "tuple_protocol")?;
+        state.builder.position_at_end(tuple_bb);
+        let truth = emit_tuple_truth(state, value.runtime)?;
+        store_and_join!(state, truth);
+        rest_bb = miss_bb;
+    }
+
     if state.uses_list {
         state.builder.position_at_end(rest_bb);
         let (list_bb, miss_bb) = next_check(state, &[TAG_LIST, TAG_TUPLE], "list")?;
@@ -2477,6 +2489,13 @@ pub(crate) fn emit_truthy<'ctx>(
         .into_int_value())
 }
 
+
+fn emit_tuple_truth<'ctx>(state: &CompilerState<'ctx>, value: RuntimeValue<'ctx>) -> Result<IntValue<'ctx>, String> {
+    let truth = state.builder.build_call(state.rt.get("pyib_tuple_truth_of"), &[value.payload().into()], "tuple_truth")
+        .map_err(builder_error)?.try_as_basic_value().basic().ok_or("tuple truth returned void")?.into_float_value();
+    state.builder.build_float_compare(FloatPredicate::ONE, truth, state.f64_type.const_zero(), "tuple_truth_bit")
+        .map_err(builder_error)
+}
 
 pub(crate) fn push_number<'ctx>(
     state: &CompilerState<'ctx>,

@@ -64,6 +64,7 @@ static BUILTIN_EXCEPTIONS: &[(&str, u64)] = &[
     ("LookupError", EXC_CODE_EXCEPTION),
     ("AttributeError", EXC_CODE_EXCEPTION),
     ("EOFError", EXC_CODE_EXCEPTION),
+    ("NotImplementedError", EXC_CODE_RUNTIME),
 ];
 
 /// The names a program can write for a builtin exception class, `BaseException`
@@ -91,6 +92,12 @@ pub(crate) fn exception_message_texts() -> &'static [&'static str] {
         "division by zero",
         "negative shift count",
         "shift operands must be integers",
+        "write() argument must be str",
+        "property requires an object",
+        "property has no setter",
+        "property has no deleter",
+        "object has no such attribute",
+        "isinstance() arg 2 must be a type, a tuple of types, or a union",
         "rounded value too large to represent",
         "cannot convert float NaN to integer",
         "cannot convert float infinity to integer",

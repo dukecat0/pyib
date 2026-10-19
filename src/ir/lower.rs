@@ -512,6 +512,12 @@ impl<'a> Lowering<'a> {
         self.callees.last().map(|pending| &pending.callee)
     }
 
+    fn pending_call_here(&self) -> bool {
+        self.callees.last().is_some_and(|pending| {
+            pending.callee == Callee::Unresolved && pending.value_height == self.stack.len()
+        })
+    }
+
     fn pop(&mut self, instruction: &PyInstruction) -> Result<ValueId, LowerError> {
         if let Some(value) = self.stack.pop() {
             return Ok(value);
@@ -642,6 +648,14 @@ fn lower_module_member(
     // reached by attribute access. Leave a fresh marker and let the next load
     // resolve the member, which is how `os.path.join` chains too.
     let nested = format!("{source}.{name}");
+    if lowering.last_callee() == Some(&Callee::BuildClass)
+        && matches!(nested.as_str(), "threading.local" | "_thread._local")
+    {
+        let dst = lowering.func.new_value();
+        lowering.func.block_mut(block).insts.push(Inst::Const { dst, value: Const::Int(0) });
+        lowering.push(dst);
+        return Ok(());
+    }
     if lowering.symbols.is_module(&nested) {
         lowering.push_callee(Callee::ModuleRef(nested));
         return Ok(());
@@ -670,6 +684,15 @@ fn lower_module_member(
         return Ok(());
     }
     if lowering.symbols.is_class(&qualified) {
+        if lowering.last_callee() == Some(&Callee::BuildClass) {
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::ClassRef {
+                dst,
+                name: qualified,
+            });
+            lowering.push(dst);
+            return Ok(());
+        }
         take_marker(lowering);
         lowering.push_callee(Callee::Class(qualified));
         return Ok(());
@@ -886,6 +909,7 @@ fn is_supported_opcode(opname: &str) -> bool {
             | "LOAD_ATTR"
             | "LOAD_METHOD"
             | "STORE_ATTR"
+            | "DELETE_ATTR"
             | "GET_ITER"
             | "GET_YIELD_FROM_ITER"
             | "END_FOR"
@@ -1864,7 +1888,8 @@ fn method_call_callee(
         .block(block)
         .insts
         .iter()
-        .position(|inst| matches!(inst, Inst::GetAttr { dst, .. } if *dst == callee))?;
+        .position(|inst| matches!(inst, Inst::GetAttr { dst, name, .. } if *dst == callee
+            && !(name == "__class__" && !lowering.symbols.is_class_member(name))))?;
     let read_elsewhere = lowering
         .func
         .block(block)
@@ -2185,6 +2210,19 @@ fn lower_inst(
             let Some(name) = name_of(instruction) else {
                 return Err(lowering.refuse(Some(instruction), "load without a name"));
             };
+            // Source lowering emits this unspellable name only for a method
+            // passed to a native definition-time decorator. It denotes the raw
+            // compiled function, before its class has been bound at runtime.
+            if let Some(method) = name.strip_prefix("$pyib$raw_method$") {
+                let target = lowering.symbols.resolve(&lowering.unit.module, method);
+                if !lowering.unit.is_module_body || !lowering.symbols.is_raw_method(&target) {
+                    return Err(lowering.refuse(Some(instruction), "invalid native raw method reference"));
+                }
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::FunctionRef { dst, func: target });
+                lowering.push(dst);
+                return Ok(());
+            }
             // `super`, which is a name and not a value here: pyib resolves the
             // base at compile time, so there is no super *object* to build and
             // nothing for this load to push but the placeholder
@@ -2212,7 +2250,9 @@ fn lower_inst(
             // every program that subclasses anything. The emitter pushes a
             // placeholder here for the same reason, and nothing reads it: the
             // bases were resolved by `collect_classes` before this ran.
-            if lowering.last_callee() == Some(&Callee::BuildClass) {
+            if lowering.last_callee() == Some(&Callee::BuildClass)
+                && lowering.symbols.module_ref(&lowering.unit.module, &name).is_none()
+            {
                 let dst = lowering.func.new_value();
                 lowering.func.block_mut(block).insts.push(Inst::Const {
                     dst,
@@ -2234,7 +2274,7 @@ fn lower_inst(
                 // 0 of this very `LOAD_GLOBAL`. `raise ValueError("x")` from
                 // inside a function takes the second, so handling only the first
                 // left its `CALL` with no callee at all.
-                let pushed = lowering.last_callee() == Some(&Callee::Unresolved);
+                let pushed = lowering.pending_call_here();
                 let folded = instruction.opname == "LOAD_GLOBAL"
                     && instruction.arg.is_some_and(|arg| arg & 1 == 1);
                 if pushed {
@@ -2272,19 +2312,17 @@ fn lower_inst(
                 // A function in call position stays a direct call by name. Anywhere
                 // else it is a value -- `f = work`, `return work`, `build(work, x)`
                 // -- carried under `TAG_FUNCTION` and dispatched by `CallValue`. The
-                // same `in_call` split the class arm makes below. A generator has no
-                // value form: calling one builds a frame rather than running a body,
-                // so it keeps refusing.
-                let in_call = lowering.last_callee() == Some(&Callee::Unresolved)
+                // same `in_call` split the class arm makes below. Ordinary generator
+                // values still refuse; the internal decorator reference above is
+                // the bounded path that can carry a raw generator method.
+                let in_call = lowering.pending_call_here()
                     || (instruction.opname == "LOAD_GLOBAL"
                         && instruction.arg.is_some_and(|arg| arg & 1 == 1));
                 let qualified = lowering.symbols.resolve(&lowering.unit.module, &name);
                 if !in_call {
                     if lowering.symbols.is_generator(&qualified) {
-                        return Err(lowering.refuse(
-                            Some(instruction),
-                            format!("generator function '{name}' is used as a value, which is not supported"),
-                        ));
+                        return Err(lowering.refuse(Some(instruction),
+                            format!("generator function '{name}' is used as a value, which is not supported")));
                     }
                     let dst = lowering.func.new_value();
                     lowering.func.block_mut(block).insts.push(Inst::FunctionRef {
@@ -2295,7 +2333,8 @@ fn lower_inst(
                     return Ok(());
                 }
                 Some(Callee::Static(name.clone()))
-            } else if lowering.classes.contains(&name) {
+            } else if !names_a_local && (lowering.classes.contains(&name)
+                || lowering.symbols.is_class(&lowering.symbols.resolve(&lowering.unit.module, &name))) {
                 // A class in *call* position -- a `PUSH_NULL` marker is pending
                 // on the callee stack -- stays a compile-time callee, resolved
                 // to `Construct` by the `CALL`. Anywhere else the class is an
@@ -2307,7 +2346,7 @@ fn lower_inst(
                 // carrying its own NULL bit is call position too: in a function
                 // body 3.12 folds the marker into the load, so the pending-marker
                 // test alone would read `Cat("x")` there as a class value.
-                let in_call = lowering.last_callee() == Some(&Callee::Unresolved)
+                let in_call = lowering.pending_call_here()
                     || (instruction.opname == "LOAD_GLOBAL"
                         && instruction.arg.is_some_and(|arg| arg & 1 == 1));
                 if !in_call {
@@ -2338,6 +2377,20 @@ fn lower_inst(
             } else if name == "range" {
                 Some(Callee::Range)
             } else {
+                let in_call = lowering.pending_call_here()
+                    || (instruction.opname == "LOAD_GLOBAL"
+                        && instruction.arg.is_some_and(|arg| arg & 1 == 1));
+                if !in_call {
+                    if let Some(ty) = super::builtin_types::BuiltinType::from_name(&name) {
+                        let dst = lowering.func.new_value();
+                        lowering.func.block_mut(block).insts.push(Inst::ClassRef {
+                            dst,
+                            name: ty.reference(),
+                        });
+                        lowering.push(dst);
+                        return Ok(());
+                    }
+                }
                 Builtin::from_name(&name).map(Callee::Builtin)
             };
             if let Some(callee) = callee {
@@ -2351,7 +2404,7 @@ fn lower_inst(
                 // class out of a global, so the marker still has to be there for
                 // the CALL when the attribute load pushes a value.
                 let is_module = matches!(callee, Callee::ModuleRef(_));
-                if !is_module && lowering.last_callee() == Some(&Callee::Unresolved) {
+                if !is_module && lowering.pending_call_here() {
                     lowering.callees.pop();
                 }
                 lowering.push_callee(callee);
@@ -2502,13 +2555,9 @@ fn lower_inst(
             let Some(name) = name_of(instruction) else {
                 return Err(lowering.refuse(Some(instruction), "LOAD_CLOSURE without a name"));
             };
-            let local = lowering.func.local(&name);
-            let dst = lowering.func.new_value();
-            lowering
-                .func
-                .block_mut(block)
-                .insts
-                .push(Inst::LoadLocal { dst, local });
+            // An enclosing scope's free cell may be forwarded into another
+            // nested closure. It lives in the bound closure, not a local slot.
+            let dst = lowering.emit_cell_lookup(block, instruction, &name)?;
             lowering.push(dst);
         }
         "LOAD_DEREF" | "STORE_DEREF" => {
@@ -3490,6 +3539,16 @@ fn lower_inst(
                 lowering.callees.pop();
                 return lower_module_member(lowering, instruction, block, &source, &name);
             }
+            // __class__ is a value even in CPython's method-call spelling.
+            // Calling it invokes the class constructor, not an instance method.
+            if name == "__class__" && !lowering.symbols.is_class_member(&name) {
+                let obj = lowering.pop(instruction)?;
+                if is_method { lowering.push_callee(Callee::Unresolved); }
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::GetAttr { dst, obj, name });
+                lowering.push(dst);
+                return Ok(());
+            }
             // A `PUSH_NULL` directly below means this load *is* the callee of
             // the call that follows: CPython emits the marker only where a
             // callable is about to be loaded, and any load that resolved one
@@ -3553,11 +3612,28 @@ fn lower_inst(
             };
             let obj = lowering.pop(instruction)?;
             let val = lowering.pop(instruction)?;
+            if lowering.symbols.is_property_name(&name) {
+                let dst = lowering.func.new_value();
+                lowering.func.block_mut(block).insts.push(Inst::CallMethod {
+                    dst, obj, name: format!("$pyib$set${name}"), args: vec![val], kwnames: Vec::new(), generator: false,
+                });
+                return Ok(());
+            }
             lowering
                 .func
                 .block_mut(block)
                 .insts
                 .push(Inst::SetAttr { obj, name, val });
+        }
+        "DELETE_ATTR" => {
+            let Some(name) = name_of(instruction) else {
+                return Err(lowering.refuse(Some(instruction), "attribute without a name"));
+            };
+            let obj = lowering.pop(instruction)?;
+            let dst = lowering.func.new_value();
+            lowering.func.block_mut(block).insts.push(Inst::CallMethod {
+                dst, obj, name: format!("$pyib$del${name}"), args: Vec::new(), kwnames: Vec::new(), generator: false,
+            });
         }
         // `super().name(...)`, which arrives as three loads and this.
         //
@@ -3593,12 +3669,6 @@ fn lower_inst(
         // other.
         "MAKE_FUNCTION" => {
             let flags = instruction.arg.unwrap_or(0);
-            if flags & 0x02 != 0 {
-                return Err(lowering.refuse(
-                    Some(instruction),
-                    "keyword-only default arguments are not supported",
-                ));
-            }
             let code = lowering.pop(instruction)?;
             // The closure tuple sits directly under the code object: CPython
             // pushes defaults, kwdefaults, annotations, closure, code, in that
@@ -3617,6 +3687,16 @@ fn lower_inst(
             // exactly the value CPython would keep in the function object.
             if flags & 0x04 != 0 {
                 lowering.pop(instruction)?;
+            }
+            let kwdefaults = if flags & 0x02 != 0 { Some(lowering.pop(instruction)?) } else { None };
+            if kwdefaults.is_some() && !lowering.unit.is_module_body {
+                return Err(lowering.refuse(Some(instruction), "keyword defaults on nested functions require per-function storage, which is not supported"));
+            }
+            if kwdefaults.is_some() && lowering.unit.instructions.iter().any(|jump| {
+                jump.opname.contains("JUMP_BACKWARD") && jump.offset > instruction.offset
+                    && jump.argval.as_u64().is_some_and(|target| target as usize <= instruction.offset)
+            }) {
+                return Err(lowering.refuse(Some(instruction), "keyword defaults on repeatedly defined functions are not supported"));
             }
             let defaults = match flags & 0x01 != 0 {
                 true => Some(lowering.pop(instruction)?),
@@ -3656,7 +3736,7 @@ fn lower_inst(
             let dst = lowering.func.new_value();
             let inst = match cells {
                 Some(cells) => {
-                    if defaults.is_some() {
+                    if defaults.is_some() || kwdefaults.is_some() {
                         return Err(lowering.refuse(
                             Some(instruction),
                             "a closure with default arguments is not supported",
@@ -3664,7 +3744,7 @@ fn lower_inst(
                     }
                     Inst::MakeClosure { dst, func: qualified.clone(), cells }
                 }
-                None => Inst::MakeFunction { dst, func: qualified.clone(), defaults },
+                None => Inst::MakeFunction { dst, func: qualified.clone(), defaults, kwdefaults },
             };
             lowering.func.block_mut(block).insts.push(inst);
             lowering.push(dst);
@@ -3896,6 +3976,7 @@ fn lower_inst(
                     Callee::Static(_)
                         | Callee::Class(_)
                         | Callee::Method(_)
+                        | Callee::Super(_)
                         | Callee::Unresolved
                         | Callee::Stdlib(_)
                 )
@@ -4014,14 +4095,24 @@ fn lower_inst(
                     let generator = lowering.symbols.is_generator_method(&name);
                     Inst::CallMethod { dst, obj, name, args, kwnames, generator }
                 }
-                Callee::Builtin(builtin) => Inst::CallBuiltin {
-                    dst,
-                    builtin,
-                    args,
-                    key: None,
-                    reverse: None,
-                    sep: print_sep,
-                    end: print_end,
+                Callee::Builtin(builtin) => {
+                    let mut args = args;
+                    if args.is_empty() {
+                        let default = match builtin {
+                            Builtin::Str => Some(Const::Str(String::new())),
+                            Builtin::Int => Some(Const::Int(0)),
+                            Builtin::Float => Some(Const::Float(0.0)),
+                            Builtin::Bool => Some(Const::Bool(false)),
+                            _ => None,
+                        };
+                        if let Some(value) = default {
+                            let id = lowering.func.new_value();
+                            lowering.func.block_mut(block).insts.push(Inst::Const { dst: id, value });
+                            args.push(id);
+                        }
+                    }
+                    Inst::CallBuiltin { dst, builtin, args, key: None, reverse: None,
+                        sep: print_sep, end: print_end }
                 },
                 Callee::Stdlib(member) => {
                     // The registry declared the tag; arity, keywords and

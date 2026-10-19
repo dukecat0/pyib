@@ -84,6 +84,12 @@ pub struct Symbols {
     /// therefore may not claim one -- its rule is that a method call's receiver
     /// fills parameter 0, which for these two is not true.
     unbound_methods: HashSet<String>,
+    /// Names needing descriptor-aware assignment dispatch. Unrelated classes
+    /// can still use the same name for an ordinary instance field.
+    property_names: HashSet<String>,
+    string_classes: HashSet<String>,
+    tuple_classes: HashSet<String>,
+    opaque_methods: HashSet<String>,
 }
 
 impl Symbols {
@@ -111,6 +117,10 @@ impl Symbols {
             enum_members: HashSet::new(),
             class_members: HashSet::new(),
             unbound_methods: HashSet::new(),
+            property_names: HashSet::new(),
+            string_classes: HashSet::new(),
+            tuple_classes: HashSet::new(),
+            opaque_methods: HashSet::new(),
         }
     }
 
@@ -229,6 +239,38 @@ impl Symbols {
         self.class_members.contains(name)
     }
 
+    pub fn with_properties(mut self, names: HashSet<String>) -> Self {
+        self.property_names = names;
+        self
+    }
+
+    pub fn is_property_name(&self, name: &str) -> bool {
+        self.property_names.contains(name)
+    }
+
+    pub fn with_string_classes(mut self, names: HashSet<String>) -> Self {
+        self.string_classes = names;
+        self
+    }
+
+    pub fn constructed_tag(&self, module: &str, name: &str) -> Tag {
+        let resolved = if name.contains(':') { self.resolve_key(name) } else { self.resolve(module, name) };
+        if self.string_classes.contains(&resolved) { Tag::Str }
+        else if self.tuple_classes.contains(&resolved) { Tag::Tuple }
+        else { Tag::Object }
+    }
+
+    pub fn with_tuple_classes(mut self, names: HashSet<String>) -> Self {
+        self.tuple_classes = names;
+        self
+    }
+
+    pub fn has_tuple_classes(&self) -> bool { !self.tuple_classes.is_empty() }
+
+    pub fn dynamic_class_result(&self) -> Tag {
+        if self.string_classes.is_empty() && self.tuple_classes.is_empty() { Tag::Object } else { Tag::Top }
+    }
+
     pub fn is_enum_member(&self, name: &str) -> bool {
         self.enum_members.contains(name)
     }
@@ -279,6 +321,18 @@ impl Symbols {
     /// A generator is excluded deliberately: it is built with a different shape
     /// and the IR path refuses it, so seeding its parameters would claim a fact
     /// about a unit this path never emits.
+    pub fn with_opaque_methods(mut self, names: HashSet<String>) -> Self {
+        self.opaque_methods = names;
+        self
+    }
+
+    pub fn is_opaque_method(&self, name: &str) -> bool { self.opaque_methods.contains(name) }
+
+    pub fn is_raw_method(&self, name: &str) -> bool {
+        self.function_names.contains(name) && name.rsplit_once('.')
+            .is_some_and(|(class, _)| self.class_names.contains(class))
+    }
+
     pub fn is_static_callee(&self, qualname: &str) -> bool {
         self.emitted_units.contains(qualname) && !self.generators.contains(qualname)
     }

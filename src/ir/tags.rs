@@ -281,6 +281,10 @@ pub enum Tag {
     /// it for: a `CallValue` whose callee the lattice settled as `Class`
     /// constructs an instance of whichever class the payload names.
     Class,
+    /// A native built-in type value. It shares the runtime class tag, but a
+    /// constructor can return a scalar rather than a user object. Keeping this
+    /// distinct prevents instance escape/region rules from claiming its result.
+    BuiltinType,
     /// A function carried as a value rather than resolved at its load site: what
     /// `f = work` or `return work` put on the stack.
     ///
@@ -1363,7 +1367,7 @@ pub fn infer_tags_full_with_symbols(
                                     None => common = Some(item_tag),
                                     Some(seen) if seen == item_tag => {}
                                     Some(_) => {
-                                        common = None;
+                                        common = Some(Tag::Top);
                                         break;
                                     }
                                 }
@@ -1527,7 +1531,12 @@ pub fn infer_tags_full_with_symbols(
                         // instance's are the whole-program join.
                         let tag = match receiver {
                             Tag::Bottom => Tag::Bottom,
+                            Tag::Str | Tag::Int | Tag::Float | Tag::Bool | Tag::Object | Tag::Enum | Tag::Top
+                                // Builtin and user class identities share a
+                                // runtime tag but have different result layouts.
+                                if name == "__class__" => Tag::Top,
                             Tag::Class if symbols.is_enum_member(name) => Tag::Enum,
+                            Tag::BuiltinType if matches!(name.as_str(), "__name__" | "__qualname__" | "__module__") => Tag::Str,
                             Tag::Enum => match name.as_str() {
                                 "name" => Tag::Str,
                                 "value" => Tag::Top,
@@ -1620,7 +1629,11 @@ pub fn infer_tags_full_with_symbols(
                                 None => common = Some(item_tag),
                                 Some(seen) if seen == item_tag => {}
                                 Some(_) => {
-                                    common = None;
+                                    // Heterogeneity is known, rather than not
+                                    // inferred yet. Leaving Bottom here lets a
+                                    // later global load reuse an earlier type
+                                    // after the loop overwrote that binding.
+                                    common = Some(Tag::Top);
                                     break;
                                 }
                             }
@@ -1965,11 +1978,16 @@ pub fn infer_tags_full_with_symbols(
                         }
                     }
                     // The one call whose result type is known.
-                    Inst::Construct { dst, .. } => changed |= widen(&mut values, *dst, Tag::Object),
+                    Inst::Construct { dst, class, .. } => changed |= widen(&mut values, *dst, symbols.constructed_tag(module, class)),
                     // A class held as a value is the class id itself, so the
                     // payload's identity is known at compile time.
-                    Inst::ClassRef { dst, .. } => {
-                        changed |= widen(&mut values, *dst, Tag::Class)
+                    Inst::ClassRef { dst, name } => {
+                        let tag = if super::builtin_types::BuiltinType::from_ref(name).is_some() {
+                            Tag::BuiltinType
+                        } else {
+                            Tag::Class
+                        };
+                        changed |= widen(&mut values, *dst, tag)
                     }
                     // A function held as a value, the same way.
                     Inst::FunctionRef { dst, func: name } => {
@@ -1984,7 +2002,7 @@ pub fn infer_tags_full_with_symbols(
                     // instead of falling back.
                     Inst::CallValue { dst, callee, .. } => {
                         let tag = match values.get(callee).copied().unwrap_or(Tag::Bottom) {
-                            Tag::Class => Tag::Object,
+                            Tag::Class => symbols.dynamic_class_result(),
                             Tag::NumpyDtype => Tag::Array,
                             Tag::ExcClass => Tag::Exception,
                             _ => Tag::Top,

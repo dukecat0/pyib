@@ -37,6 +37,16 @@ struct ExtractedCodeUnit {
     is_package: bool,
     arg_count: usize,
     #[serde(default)]
+    positional_count: Option<usize>,
+    #[serde(default)]
+    posonly_count: usize,
+    #[serde(default)]
+    method_default_globals: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    method_default_error: Option<String>,
+    #[serde(default)]
+    method_decorator_global: Option<String>,
+    #[serde(default)]
     vararg_name: Option<String>,
     #[serde(default)]
     kwarg_name: Option<String>,
@@ -54,6 +64,13 @@ struct ExtractedCodeUnit {
 
 const EXTRACT_SCRIPT: &str = concat!(
     include_str!("python_bytecode.py"),
+    include_str!("python_packages.py"),
+    include_str!("python_overloads.py"),
+    include_str!("python_namedtuples.py"),
+    include_str!("python_descriptors.py"),
+    include_str!("python_class_specs.py"),
+    include_str!("python_dataclasses.py"),
+    include_str!("python_defaults.py"),
     r#"
 import ast
 import dis
@@ -193,7 +210,9 @@ def convert_code(code_obj, module, is_package, seen, rename_from="", rename_to="
             # which is the module itself for a package's __init__ and its
             # parent otherwise -- so the compiler needs to know which this is.
             "is_package": is_package,
-            "arg_count": code_obj.co_argcount,
+            "arg_count": code_obj.co_argcount + code_obj.co_kwonlyargcount,
+            "positional_count": code_obj.co_argcount,
+            "posonly_count": code_obj.co_posonlyargcount,
             "vararg_name": vararg_name(code_obj),
             "kwarg_name": kwarg_name(code_obj),
             # A generator suspends and resumes, so its frame outlives each call
@@ -307,6 +326,8 @@ def import_targets(tree, module, is_package):
             prefix = package_prefix(module, is_package, node.level)
             if node.module:
                 names.append(prefix + node.module)
+                names.extend(prefix + node.module + "." + alias.name
+                             for alias in node.names if alias.name != "*")
             elif prefix:
                 # `from . import sub`: each name may itself be a submodule.
                 names.extend(prefix + alias.name for alias in node.names)
@@ -316,32 +337,46 @@ def import_targets(tree, module, is_package):
 path = os.path.realpath(sys.argv[1])
 root = os.path.dirname(path)
 main_module = "__main__"
+resolver = PackageResolver(root, json.loads(sys.argv[2]))
 
 # Walk the import graph depth-first, emitting a module's units only after
 # everything it imports, so `main` can run the initialisers in list order.
 units = []
 done = set()
+native_class_specs = {}
 
 
 def find_module(name):
-    """`(path, is_package)` for a module sitting next to the script."""
-    relative = name.replace(".", "/")
-    candidate = os.path.join(root, relative + ".py")
-    if os.path.isfile(candidate):
-        return candidate, False
-    candidate = os.path.join(root, relative, "__init__.py")
-    if os.path.isfile(candidate):
-        return candidate, True
-    return None
+    return resolver.find(name)
 
 
 def load(module, file_path, is_package):
     if module in done:
         return
     done.add(module)
-    with open(file_path, encoding="utf-8") as stream:
-        source = stream.read()
+    if file_path is None:
+        source = ""
+        file_path = "<namespace %s>" % module
+    else:
+        # PEP 263 encoding cookies are part of Python source, including packages.
+        import tokenize
+        with tokenize.open(file_path) as stream:
+            source = stream.read()
     tree = ast.parse(source, str(file_path))
+    tree = erase_type_checking(tree, module)
+    try:
+        tree, has_overloads = lower_overloads(tree, find_module)
+        tree = lower_namedtuples(tree, find_module)
+    except ValueError as error:
+        sys.stderr.write(module + ": " + str(error) + "\n")
+        raise SystemExit(1)
+    if has_overloads and OVERLOAD_MODULE not in done:
+        done.add(OVERLOAD_MODULE)
+        dummy = native_overload_runtime()
+        dummy.name = OVERLOAD_DUMMY
+        runtime_tree = ast.fix_missing_locations(ast.Module(body=[dummy], type_ignores=[]))
+        units.extend(convert_code(compile(runtime_tree, "<native typing.overload>", "exec"), OVERLOAD_MODULE, False, {}))
+    tree = lower_property_accessors(tree)
     for name in import_targets(tree, module, is_package):
         # Importing `a.b.c` runs `a` and `a.b` first, so the ancestors are
         # loaded ahead of it -- the order Python itself uses, which matters
@@ -354,10 +389,23 @@ def load(module, file_path, is_package):
             if found:
                 load(ancestor, found[0], found[1])
 
+    tree, dataclass_errors = lower_dataclasses(tree, find_module,
+        NativeClassSpecs(tree, module, is_package, native_class_specs))
+    if dataclass_errors:
+        scope, error = next(iter(dataclass_errors.items()))
+        sys.stderr.write(module + ":" + scope + ": " + error + "\n")
+        raise SystemExit(1)
+    tree, method_defaults, method_default_errors, method_decorators = lower_method_defaults(tree)
 
     tree = EraseAnnotations().visit(tree)
     ast.fix_missing_locations(tree)
-    units.extend(convert_code(compile(tree, str(file_path), "exec"), module, is_package, {}))
+    converted = convert_code(compile(tree, str(file_path), "exec"), module, is_package, {})
+    for unit in converted:
+        scope = unit["name"].split(":", 1)[1]
+        unit["method_default_globals"] = method_defaults.get(scope, {})
+        unit["method_default_error"] = method_default_errors.get(scope)
+        unit["method_decorator_global"] = method_decorators.get(scope)
+    units.extend(converted)
 
 
 load(main_module, path, False)
@@ -402,6 +450,7 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
             .arg("-c")
             .arg(EXTRACT_SCRIPT)
             .arg(script_path)
+            .arg(serde_json::to_string(&crate::compiler::builtin_module_names())?)
             .output()
         {
             Ok(output) => output,
@@ -445,6 +494,11 @@ pub fn extract_code_units(script_path: &Path) -> Result<Vec<CodeUnit>, Box<dyn E
                 is_module_body: unit.is_module_body,
                 is_package: unit.is_package,
                 arg_count: unit.arg_count,
+                positional_count: unit.positional_count.unwrap_or(unit.arg_count),
+                posonly_count: unit.posonly_count,
+                method_default_globals: unit.method_default_globals,
+                method_default_error: unit.method_default_error,
+                method_decorator_global: unit.method_decorator_global,
                 vararg_name: unit.vararg_name,
                 kwarg_name: unit.kwarg_name,
                 is_generator: unit.is_generator,

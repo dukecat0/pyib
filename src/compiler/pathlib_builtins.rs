@@ -623,13 +623,45 @@ pub(crate) fn emit_path_open_write<'ctx>(
 /// it is `for line in lines: write(line)`.
 pub(crate) fn emit_wfile_method<'ctx>(
     state: &mut CompilerState<'ctx>,
-    _unit: &mut UnitState<'ctx>,
+    unit: &mut UnitState<'ctx>,
     instruction: &PyInstruction,
     name: &str,
     receiver: RuntimeValue<'ctx>,
     args: &[StackValueInfo<'ctx>],
 ) -> Result<RuntimeValue<'ctx>, String> {
     match name {
+        "flush" | "fileno" | "isatty" => {
+            if !args.is_empty() {
+                return Err(error_at(
+                    instruction,
+                    format!("file.{name}() takes no arguments"),
+                ));
+            }
+            let runtime_name = match name {
+                "flush" => "pyib_file_flush",
+                "fileno" => "pyib_file_fileno",
+                _ => "pyib_file_isatty",
+            };
+            let call = state
+                .builder
+                .build_call(
+                    state.rt.get(runtime_name),
+                    &[receiver.payload().into()],
+                    if name == "flush" { "" } else { name },
+                )
+                .map_err(builder_error)?;
+            if name == "flush" {
+                Ok(none_value(state))
+            } else {
+                let value = call
+                    .try_as_basic_value()
+                    .basic()
+                    .ok_or_else(|| error_at(instruction, format!("{runtime_name} returned void")))?
+                    .into_float_value();
+                let tag = if name == "isatty" { TAG_BOOL } else { TAG_INT };
+                Ok(RuntimeValue::new(value, tag_const(state, tag)))
+            }
+        }
         "close" => {
             if !args.is_empty() {
                 return Err(error_at(instruction, "file.close() takes no arguments"));
@@ -651,6 +683,13 @@ pub(crate) fn emit_wfile_method<'ctx>(
                     format!("file.write() takes one argument, got {}", args.len()),
                 ));
             };
+            let bad = state.builder.build_int_compare(
+                inkwell::IntPredicate::NE,
+                text.runtime.tag(), tag_const(state, TAG_STRING), "file_write_bad_type",
+            ).map_err(builder_error)?;
+            emit_condition_error_check(
+                state, unit, instruction, bad, EXC_CODE_TYPE, "write() argument must be str",
+            )?;
             let written = emit_wfile_write_one(state, receiver, text.runtime)?;
             let int_tag = tag_const(state, TAG_INT);
             Ok(RuntimeValue::new(written, int_tag))

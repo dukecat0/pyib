@@ -1419,7 +1419,11 @@ fn one_table_answers_what_a_builtin_has() {
 
     // A tuple shares list's storage and its two counting methods.
     assert_eq!(builtins::method_of(Tag::Tuple, "count").map(|m| m.returns), Some(Tag::Number));
-    assert!(builtins::method_of(Tag::Tuple, "append").is_some());
+    assert_eq!(builtins::method_of(Tag::Tuple, "index").map(|m| m.returns), Some(Tag::Number));
+    for name in ["append", "extend", "clear", "pop", "sort", "reverse", "insert", "remove"] {
+        assert!(builtins::method_of(Tag::Tuple, name).is_none(), "tuple claimed {name}");
+        assert!(builtins::method_of(Tag::List, name).is_some(), "list lost {name}");
+    }
 
     // Attributes, including the chaining one.
     assert_eq!(builtins::attribute_of(Tag::Path, "parent"), Some(Tag::Path));

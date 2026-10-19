@@ -589,13 +589,22 @@ fn build_registry() -> Vec<StdlibModule> {
                 // the script name -- the one deliberate divergence, and only
                 // visible to a program that prints it.
                 value("argv", TAG_LIST, emit_sys_argv_member).with_lists(),
+                value("stdout", TAG_WFILE, emit_sys_stdout_member).posix(),
+                value("stderr", TAG_WFILE, emit_sys_stderr_member).posix(),
+                value("__stdout__", TAG_WFILE, emit_sys_stdout_member).posix(),
+                value("__stderr__", TAG_WFILE, emit_sys_stderr_member).posix(),
             ],
         ),
         module(
             "time",
-            vec![function("time", Arity::Exactly(0), TAG_FLOAT, call_time_time)
-                .posix()],
+            vec![
+                function("time", Arity::Exactly(0), TAG_FLOAT, call_time_time).posix(),
+                function("monotonic", Arity::Exactly(0), TAG_FLOAT, call_time_monotonic).posix(),
+                function("perf_counter", Arity::Exactly(0), TAG_FLOAT, call_time_monotonic).posix(),
+            ],
         ),
+        module("threading", vec![untagged_function("local", Arity::AtLeast(0), emit_local_base).posix()]),
+        module("_thread", vec![untagged_function("_local", Arity::AtLeast(0), emit_local_base).posix()]),
         module(
             "random",
             vec![
@@ -1345,6 +1354,55 @@ fn emit_sys_argv_member<'ctx>(
         .ok_or_else(|| "pyib_sys_argv returned void".to_owned())?
         .into_float_value();
     Ok(RuntimeValue::new(list, tag_const(state, TAG_LIST)))
+}
+
+fn emit_sys_output_member<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    descriptor: u64,
+) -> Result<RuntimeValue<'ctx>, String> {
+    let handle = state
+        .builder
+        .build_call(
+            state.rt.get("pyib_file_standard"),
+            &[state.i32_type.const_int(descriptor, false).into()],
+            "standard_output",
+        )
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| "pyib_file_standard returned void".to_owned())?
+        .into_float_value();
+    Ok(RuntimeValue::new(handle, tag_const(state, TAG_WFILE)))
+}
+
+fn emit_sys_stdout_member<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_sys_output_member(state, 1)
+}
+
+fn emit_sys_stderr_member<'ctx>(
+    state: &mut CompilerState<'ctx>,
+) -> Result<RuntimeValue<'ctx>, String> {
+    emit_sys_output_member(state, 2)
+}
+
+fn call_time_monotonic<'ctx>(
+    state: &mut CompilerState<'ctx>,
+    _unit: &mut UnitState<'ctx>,
+    instruction: &PyInstruction,
+    _args: &[StackValueInfo<'ctx>],
+    _names: &[String],
+) -> Result<RuntimeValue<'ctx>, String> {
+    let value = state
+        .builder
+        .build_call(state.rt.get("pyib_time_monotonic"), &[], "monotonic")
+        .map_err(builder_error)?
+        .try_as_basic_value()
+        .basic()
+        .ok_or_else(|| error_at(instruction, "pyib_time_monotonic returned void"))?
+        .into_float_value();
+    Ok(RuntimeValue::new(value, tag_const(state, TAG_FLOAT)))
 }
 
 fn call_time_time<'ctx>(
