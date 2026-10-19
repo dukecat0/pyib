@@ -15,7 +15,9 @@ Python script, but in binary
   frontends produce the same IR, and everything downstream is shared. See
   DESIGN.md, *Frontend: source, not bytecode*.
 - Lowers supported bytecode ops into LLVM IR via the Inkwell API.
-- Automatically falls back to a runtime Python launcher executable when bytecode or lowering is unsupported.
+- Produces native code without a runtime Python dependency. Unsupported
+  constructs fail compilation or produce named refusal stubs; they do not
+  fall back to executing the script with Python.
 - Invokes `clang -O2` to emit an executable.
 - With `--jit`, hands the verified LLVM module directly to ORC LLJIT to execute
   native code in memory. Runtime bitcode is loaded from embedded bytes. See
@@ -25,6 +27,10 @@ Python script, but in binary
 
 NumPy's native subset and the shared ufunc implementation are described in
 [NUMPY_API.md](NUMPY_API.md).
+Large `float64` matrix products can use standalone OpenBLAS kernels in AOT and
+JIT modes, with automatic scalar fallback. No Python runtime is needed by the
+generated executable. See [NUMPY_BENCHMARK.md](NUMPY_BENCHMARK.md) for measurements
+and [backend setup](NUMPY_API.md#matrix-products).
 
 - **Values**: integers, floats (CPython-matching repr), strings, lists, dicts,
   sets, tuples, ranges, `None`, booleans; structural equality for containers,
@@ -36,15 +42,46 @@ NumPy's native subset and the shared ufunc implementation are described in
   strings, comprehensions, unpacking (`a, *rest, b = seq`). Direct dict loops
   detect size changes; iterable builtins consume insertion-ordered dict keys.
 - **Functions**: nested defs, closures with `nonlocal`, functions as values,
-  keyword arguments, constant defaults, decorators.
+  positional-only and keyword-only parameters, native runtime defaults,
+  keyword calls through function values, decorators. Default-scope limitations
+  are listed in [RICH_SUPPORT.md](RICH_SUPPORT.md).
+  Proven `typing.overload` groups compile their final implementation natively,
+  retaining stub-default evaluation and a shared dummy that raises `NotImplementedError`.
 - **Generators**: `yield` and `yield from`, driven by iteration only.
 - **Classes**: `__init__`, attributes, methods with `self`, single/multiple
-  inheritance, `@property`, `super()`, `@staticmethod`/`@classmethod`.
+  inheritance, `@property` with direct same-class setters and deleters,
+  `super()`, `@staticmethod`/`@classmethod`.
+  Classes with lowered method defaults capture straight-line class data and
+  defaults in source order, including reads of earlier class-local values.
+  Custom method decorators can return native functions or closures, with
+  retained captures, inheritance, `super()`, and outer static/class binding.
+  Statically described mutable dataclasses generate native constructors,
+  inherited fields and per-instance default factories, display methods, and field equality;
+  supported forms and remaining gaps are
+  listed in [RICH_SUPPORT.md](RICH_SUPPORT.md).
+  String marker subclasses with a single base and no custom members retain
+  native string behavior and class identity.
+  Plain `typing.NamedTuple` declarations use immutable native tuple storage,
+  with named fields, constructor defaults, tuple equality/hashing, and class identity.
+  Ordinary methods, generator methods, static/class methods, and read-only
+  properties use native dispatch. `__repr__` and `__bool__` overrides also run
+  natively, including nested rendering and `any`/`all`. Other special methods, class decorators,
+  runtime metadata APIs, and named-tuple subclasses remain unfinished.
+  Single-inheritance `threading.local` subclasses use per-thread native storage
+  and retain constructor arguments. Native thread creation and locks remain
+  unfinished; see [Rich status](RICH_SUPPORT.md).
+- **Built-in type values**: `str`, `int`, `float`, and `bool` can be stored,
+  passed, used as keys or callbacks, and called with zero or one positional
+  argument using native conversions. `isinstance` supports these types, user
+  and exception classes, and nested tuples. Broader type-object support remains
+  incomplete; see [RICH_SUPPORT.md](RICH_SUPPORT.md).
 - **Exceptions**: full `try`/`except`/`else`/`finally`, typed and bare clauses,
   user subclasses of `Exception`, `raise X from Y`, `assert`, and bare re-raise
   with nested handler state restored on exit.
-- **Imports**: local modules and packages compiled into one binary, with
-  aliases and transitive imports.
+- **Imports**: local and installed pure-Python modules and packages compiled
+  into one binary, with aliases, transitive imports, and namespace packages.
+  `PYIB_PACKAGE_PATH` adds build-time source search directories. Packages must
+  stay within the supported Python subset; see [Rich status](RICH_SUPPORT.md).
 - **Standard library** ([STDLIB.md](STDLIB.md)): selected `os`/`os.path`/
   `sys`/`string` members, `os.environ`, `pathlib.Path` (construction, `/`,
   `.name`, `.parent`, `mkdir`, `exists`, `open`), `readline` behind `input()`,
@@ -53,6 +90,9 @@ NumPy's native subset and the shared ufunc implementation are described in
   it blow up -- backreferences and lookaround are refused by name rather than
   approximated).
 - **Context managers**: `with` over files opened via `Path.open()`.
+- **Terminal output**: `sys.stdout`/`sys.stderr` and their original-stream
+  aliases, with `write`, `writelines`, `flush`, `fileno`, and `isatty` on POSIX.
+  `time.monotonic()` and `time.perf_counter()` use the OS monotonic clock.
 
 Unsupported constructs are rejected with an error naming them, or lowered to a
 stub that writes a line to stderr and exits if called (`PYIB_STRICT=1` makes

@@ -218,8 +218,15 @@ The calculation dtype follows strong promotion unless explicitly selected.
 The five stored dtypes and all five casting rules are supported. Integer
 products/sums wrap in their calculation dtype; bool uses AND products and OR
 accumulation. Half products accumulate in float32 and round once to float16.
-Float64 uses a native scalar reduction; it may differ in the last few bits
-from an optimized BLAS reduction. Numerical differential tests use a tolerance
+Float64 contractions with at least 512 multiply-adds per core matrix can use
+an optional LP64 OpenBLAS `cblas_dgemm` kernel. The runtime loads OpenBLAS on
+first use, in executable and archive/bitcode JIT modes, without Python or the
+NumPy extension. C-order, transposed and padded matrices are passed directly;
+other core strides are packed into reusable scratch buffers. Batch broadcasting,
+result layout and buffered `out` writes stay in the common contraction plan.
+Small/empty contractions, dimensions outside the LP64 domain, other dtypes and
+machines without OpenBLAS use the native scalar kernel. Float64 reductions
+can differ in their last few bits between kernels. Numerical differential tests use a tolerance
 only for non-exact float64 contraction inputs; dyadic, integer, bool and half
 cases remain exact.
 
@@ -231,6 +238,36 @@ inputs across batches. Fresh outputs own their buffer, keep core axes in
 C-order and choose batch stride order from the inputs. Empty contractions
 produce zeros. Scalar/0-D inputs, `@=`, `where`, alternate core axes/signatures,
 explicit memory-order options and floating-point warning handling are refused.
+
+The default `PYIB_BLAS=auto` defers loading until eligible products accumulate
+16,777,216 multiply-adds across their batches (one 256-square product or eight
+128-square products). This avoids paying cold library startup for small one-off
+products. After loading,
+the 512-multiply-add core threshold applies. Auto searches for
+`libopenblas.so.0`, `libopenblas.so` or `libopenblas.dylib` (including common
+Homebrew paths). `PYIB_BLAS=0` disables
+the backend. `PYIB_BLAS=1` requires a valid backend when an eligible contraction
+reaches it. `PYIB_BLAS_LIBRARY=/absolute/path/to/libopenblas.so.0` selects a
+specific library; a missing/incompatible explicit selection is a named error.
+OpenBLAS builds with `USE64BITINT` are rejected before calling their kernel.
+`PYIB_BLAS_VERBOSE=1` prints the loaded library and its configuration once.
+Backend selection is cached once loading is attempted or explicitly disabled.
+`OPENBLAS_NUM_THREADS` controls OpenBLAS's worker count; pyib does not override it.
+
+Install the standalone native library with `sudo apt-get install libopenblas0-pthread`
+on Ubuntu/WSL or `brew install openblas` on macOS. Distribute that native library
+alongside an executable when the destination machine does not provide it, and
+select it through `PYIB_BLAS_LIBRARY` or the system library search path. The
+executable still runs with its scalar kernel when no library is provided.
+
+Run `make bench-numpy` for allocation-inclusive warmed operation timings against
+the original scalar kernel and NumPy with one thread each. Pass
+`--baseline-source /path/to/preserved/arrays.c` to `tests/bench_numpy_matmul.py`
+to benchmark a literal pre-change source snapshot. For program execution and
+launch time, use `tests/bench_jit.py --filter benchmark_numpy_matmul --modes
+cpython,aot,aot-no-blas,jit,jit-no-blas,jit-bitcode,jit-bitcode-no-blas` with
+`PYIB_BLAS=1` and `OPENBLAS_NUM_THREADS=1`. See [NUMPY_BENCHMARK.md](NUMPY_BENCHMARK.md)
+for measured results and the cold library-loading cost.
 
 ## Verification
 
