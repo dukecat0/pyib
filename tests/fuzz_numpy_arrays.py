@@ -67,6 +67,7 @@ def build(tmp: Path) -> Path:
             str(ROOT / "runtime" / "shortest_float.c"),
             str(Path(__file__).parent / "numpy_support" / "array_driver.c"),
             "-lm",
+            *(["-ldl"] if sys.platform.startswith("linux") else []),
             "-o",
             str(binary),
         ],
@@ -815,6 +816,51 @@ def matmul_programs(np, count=600, seed=137):
     return programs
 
 
+def blas_programs(np, count=80, seed=811):
+    """Larger contractions cover direct, transposed and packed BLAS layouts.
+
+    Dyadic inputs permit exact comparisons of stored cells even when BLAS
+    changes the reduction order. Non-dyadic inputs use the existing tolerance.
+    """
+    rng = random.Random(seed)
+    programs = []
+    for trial in range(count):
+        p = Program(np)
+        rows, k, columns = rng.randint(8, 16), rng.randint(8, 32), rng.randint(8, 16)
+        operands = []
+        for shape in [(rows, k), (k, columns)]:
+            layout = trial % 5
+            storage = (shape[1], shape[0]) if layout == 1 else shape
+            if layout == 2: storage = (shape[1], shape[0] * 2)
+            if layout == 3: storage = (shape[0] + 1, shape[1])
+            a = p.reshape_nd(p.fromlist([rng.randint(-8, 8) / 8 for _ in range(math.prod(storage))], F64), storage)
+            if layout in (1, 2): a = p.transpose(a)
+            if layout == 2: a = p.slice(a, 0, shape[0] * 2, 2)
+            if layout == 3: a = p.slice(a, shape[0], 0, -1)
+            operands.append(a)
+        result = p.matmul(*operands)
+        p.elements(result); p.strides(result)
+        out = p.transpose(p.reshape_nd(p.fromlist([0] * rows * columns, F64), (columns, rows)))
+        p.elements(p.matmul(*operands, out=out))
+        programs.append(p)
+    for shape in [(2, 1, 8, 16), (2, 3, 8, 16)]:
+        p = Program(np)
+        a = p.reshape_nd(p.fromlist(range(math.prod(shape)), F64), shape[::-1])
+        a = p.transpose(a)
+        b = p.reshape_nd(p.fromlist(range(16 * 8), F64), (1, 1, 16, 8))
+        result = p.matmul(a, b)
+        p.elements(result); p.strides(result)
+        programs.append(p)
+    for transpose in (False, True):
+        p = Program(np)
+        a = p.reshape_nd(p.fromlist(range(256), F64), (16, 16))
+        b = p.transpose(a) if transpose else a
+        result = p.matmul(a, b, out=b)
+        p.elements(result); p.elements(a)
+        programs.append(p)
+    return programs
+
+
 def matmul_cast_programs(np):
     kinds = [np.float64, np.int64, np.bool_, np.float16, np.int8]
     programs, refusals = [], []
@@ -918,7 +964,7 @@ def main() -> int:
     cast_programs, cast_refusals = join_cast_programs(np)
     matrix_casts, matrix_refusals = matmul_cast_programs(np)
     cast_refusals += matrix_refusals
-    programs = matrix_casts + cast_programs + matmul_programs(np) + fixed_programs(np) + random_programs(np, 3000, seed=11) + ufunc_programs(np) + masked_programs(np) + half_repr_programs(np) + ndim_programs(np) + typed_reduction_programs(np) + reshape_alias_programs(np) + binary_edge_programs(np) + join_programs(np)
+    programs = blas_programs(np) + matrix_casts + cast_programs + matmul_programs(np) + fixed_programs(np) + random_programs(np, 3000, seed=11) + ufunc_programs(np) + masked_programs(np) + half_repr_programs(np) + ndim_programs(np) + typed_reduction_programs(np) + reshape_alias_programs(np) + binary_edge_programs(np) + join_programs(np)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         binary = build(Path(tmpdir))

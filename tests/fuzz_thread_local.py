@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Real OS-thread checks for native local storage; no LLVM or Python runtime needed.
+
+PYIB_SANITIZE=1 enables ASan/UBSan. Generated local subclasses are tested in
+native_packages; Python's threading.Thread remains unsupported.
+"""
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+
+def main():
+    root = Path(__file__).resolve().parents[1]
+    output = root / "tests/.pyib_artifacts/thread_local"
+    output.mkdir(parents=True, exist_ok=True)
+    flags = []
+    if os.environ.get("PYIB_SANITIZE") == "1":
+        flags = ["-fsanitize=address,undefined,float-cast-overflow",
+                 "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
+    binary = output / "check"
+    subprocess.run([
+        os.environ.get("CC", "clang"), "-std=gnu11", "-O2", "-g", "-pthread", *flags,
+        "-ffunction-sections", "-fdata-sections",
+        "-Wl,-dead_strip" if sys.platform == "darwin" else "-Wl,--gc-sections",
+        "-I", str(root / "runtime"), str(root / "tests/thread_local/check.c"),
+        *[str(path) for path in sorted((root / "runtime").glob("*.c"))],
+        *shlex.split(os.environ.get("LDFLAGS", "")), "-lm", "-o", str(binary),
+    ], check=True, timeout=120)
+    env = dict(os.environ)
+    env.setdefault("ASAN_OPTIONS", "detect_leaks=0")
+    for stress in (False, True):
+        subprocess.run([str(binary)], env={**env, **({"PYIB_GC_STRESS": "1"} if stress else {})},
+                       check=True, timeout=30)
+
+
+if __name__ == "__main__":
+    main()

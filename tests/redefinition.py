@@ -19,12 +19,7 @@ class Twice:
 
 
 class Held:
-    """A getter on its own, which pyib reaches as a method on attribute access.
-
-    The matching `@v.setter` is refused by name rather than compiled: it makes
-    `v` a property *object* holding two functions, and pyib has none -- keeping
-    the setter breaks every read, and keeping the getter loses every write.
-    """
+    """A getter on its own, reached as a method on attribute access."""
 
     def __init__(self):
         self._v = 7

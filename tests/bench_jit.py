@@ -33,12 +33,16 @@ WORKLOADS = (
     "function", "benchmark_float", "benchmark_dict", "benchmark_alloc",
     "benchmark_strings", "benchmark_objects", "benchmark_generators",
     "benchmark_dataset",
+    "benchmark_numpy_matmul",
 )
 MODES = {
     "cpython": {},
     "aot": {},
+    "aot-no-blas": {"PYIB_BLAS": "0"},
     "codon": {},
     "jit": {},
+    "jit-no-blas": {"PYIB_BLAS": "0"},
+    "jit-bitcode-no-blas": {"PYIB_JIT_BITCODE": "1", "PYIB_BLAS": "0"},
     "jit-generic": {"PYIB_DISABLE_NEW_OPTIMIZATIONS": "1"},
     "jit-archive": {"PYIB_NO_BITCODE": "1"},
     "jit-bitcode": {"PYIB_JIT_BITCODE": "1"},
@@ -137,7 +141,7 @@ def main():
         "pyib_sha256": hashlib.sha256(pyib.read_bytes()).hexdigest(),
         "compiler_source_sha256": compiler_source_hash(),
         "modes": modes, "environment_overrides": mode_envs,
-        "compiler_environment": {k: env.get(k) for k in ("LLVM_SYS_221_PREFIX", "PYIB_RT_CLANG", "PYIB_MODULE_OPT", "PYIB_CLANG_OPT", "PYIB_NO_OPT", "PYIB_TIMINGS")},
+        "compiler_environment": {k: env.get(k) for k in ("LLVM_SYS_221_PREFIX", "PYIB_RT_CLANG", "PYIB_MODULE_OPT", "PYIB_CLANG_OPT", "PYIB_NO_OPT", "PYIB_TIMINGS", "PYIB_BLAS", "PYIB_BLAS_LIBRARY", "OPENBLAS_NUM_THREADS", "OPENBLAS_DEFAULT_NUM_THREADS", "OMP_NUM_THREADS")},
         "git_commit": command(["git", "rev-parse", "HEAD"], env)[0].stdout.decode().strip(),
         "measured_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
@@ -190,14 +194,14 @@ def main():
         expected, _ = measure([sys.executable, str(script)], env, None)
         binary = directory / f"{name}_aot"
         builds = {}
-        if "aot" in modes:
+        if any(mode.startswith("aot") for mode in modes):
             _, builds["aot"] = command([str(pyib), str(script), str(binary)], env)
         codon_binary = directory / f"{name}_codon"
         if codon is not None:
             _, builds["codon"] = command([str(codon), "build", "-release", "-o", str(codon_binary), str(script)], env)
         commands = {
             mode: ([sys.executable, str(script)] if mode == "cpython" else
-                   [str(binary)] if mode == "aot" else
+                   [str(binary)] if mode.startswith("aot") else
                    [str(codon_binary)] if mode == "codon" else
                    [str(baseline if mode.startswith("before-") else pyib), "--jit", str(script)])
             for mode in modes

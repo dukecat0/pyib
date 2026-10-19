@@ -40,6 +40,8 @@ HARNESSES = {
     "run_compare.py",
     "run_jit.py",
     "bench_jit.py",
+    "bench_numpy_matmul.py",
+    "test_numpy_blas_backend.py",
     "bench_summary.py",
     "bench_compare.py",
     "bench_memory.py",

@@ -1,4 +1,4 @@
-.PHONY: test bench bench-jit compare compare-all compare-mem compare-mem-all bench-runtime cpython-audit python-compat
+.PHONY: test bench bench-jit bench-numpy compare compare-all compare-mem compare-mem-all bench-runtime cpython-audit python-compat
 
 # Override with e.g. make python-compat PYTHON=python3.14.
 PYTHON ?= python3.12
@@ -79,3 +79,6 @@ bench-runtime:
 bench-jit:
 	cargo build --release
 	python3.12 tests/bench_jit.py
+
+bench-numpy:
+	$(PYTHON) tests/bench_numpy_matmul.py
